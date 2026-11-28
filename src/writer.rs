@@ -331,6 +331,101 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_shutdown_retires_queued_work_and_waits_for_claimed_transactions() -> Result<()>
+    {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE accepted (name TEXT PRIMARY KEY);")?;
+        let writer = Writer::start(db, None)?;
+
+        let (active, entered) = oneshot::channel();
+        let (unblock, gate) = std::sync::mpsc::channel();
+        let foreground = writer.submit(false, move |_| {
+            active.send(()).unwrap();
+            gate.recv()?;
+            Ok(())
+        })?;
+        entered.await?;
+
+        let (shutdown, signal) = watch::channel(false);
+        let cancel_writer = writer.clone();
+        let waiting = tokio::task::spawn_blocking(move || {
+            cancel_writer.recovery_until(Instant::now() + WAIT_LIMIT, &signal, |db| {
+                db.execute("INSERT INTO accepted VALUES ('cancelled')", [])?;
+                Ok(())
+            })
+        });
+        tokio::time::timeout(WAIT_LIMIT, async {
+            let (mailbox, _) = &*writer.0;
+            while mailbox.lock().unwrap().background.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        shutdown.send_replace(true);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await??
+                .unwrap_err()
+                .is::<Unavailable>()
+        );
+        unblock.send(())?;
+        foreground.wait().await?;
+
+        let (shutdown, signal) = watch::channel(false);
+        let (claimed, entered) = oneshot::channel();
+        let (unblock, gate) = std::sync::mpsc::channel();
+        let claim_writer = writer.clone();
+        let mut recovery = tokio::task::spawn_blocking(move || {
+            let submitted = Instant::now();
+            let mut claimed = Some(claimed);
+            claim_writer.recovery_until(submitted + WAIT_LIMIT, &signal, |db| {
+                claimed.take().unwrap().send(submitted.elapsed()).unwrap();
+                gate.recv()?;
+                let started = Instant::now();
+                let tx = db.transaction()?;
+                tx.execute("INSERT INTO accepted VALUES ('recovery')", [])?;
+                tx.commit()?;
+                Ok(started.elapsed())
+            })
+        });
+        let recovery_wait = entered.await?;
+        let submitted = Instant::now();
+        let games = writer.submit(true, move |db| {
+            let wait = submitted.elapsed();
+            let started = Instant::now();
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO accepted VALUES ('games')", [])?;
+            tx.commit()?;
+            Ok((wait, started.elapsed()))
+        })?;
+        shutdown.send_replace(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut recovery)
+                .await
+                .is_err()
+        );
+        unblock.send(())?;
+        let recovery_commit = recovery.await??;
+        let (games_wait, games_commit) = games.wait().await?;
+        assert!(games_wait >= Duration::from_millis(50));
+        eprintln!(
+            "Writer contention: recovery admission {recovery_wait:?}, commit {recovery_commit:?}; Games admission {games_wait:?}, commit {games_commit:?}"
+        );
+        let accepted = writer
+            .submit(false, |db| {
+                Ok(db.query_row(
+                    "SELECT group_concat(name) FROM (SELECT name FROM accepted ORDER BY rowid)",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })?
+            .wait()
+            .await?;
+        assert_eq!(accepted, "recovery,games");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues() -> Result<()>
     {
         let writer = Writer::start(Connection::open_in_memory()?, None)?;

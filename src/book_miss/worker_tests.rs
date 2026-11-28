@@ -12,8 +12,7 @@ async fn until_ready(mut read: impl AsyncFnMut() -> Result<bool>) -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn games_archive_and_comparison_progress_during_held_and_failed_book_capture()
--> Result<()> {
+async fn games_archive_and_comparison_progress_during_held_and_failed_book_capture() -> Result<()> {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     const RUN: &str = "6be1d298-2fc0-4c64-85cf-6ca1746dd38d";
@@ -41,8 +40,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let server =
-        tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+    let server = tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()?;
@@ -84,7 +82,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
 
     let (entered, held) = oneshot::channel();
     let (release, hold) = std::sync::mpsc::channel();
-    let (failed, fault_observed) = oneshot::channel();
+    let (failed, mut fault_observed) = oneshot::channel();
     let configure = Box::new(move |db: &Connection| {
         let mut entry = Some(entered);
         let mut fault = Some(failed);
@@ -166,6 +164,13 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
         tokio::time::timeout(Duration::from_secs(4), held).await??;
         archive_and_compare("While capture is held").await?;
         ensure!(get(&status_path).await?["scanned"] == 0);
+        ensure!(
+            matches!(
+                fault_observed.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "Book preparation resumed before independent Games work completed"
+        );
         release.send(())?;
         tokio::time::timeout(Duration::from_secs(4), fault_observed).await??;
         archive_and_compare("After capture failed").await?;
@@ -237,10 +242,9 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     finished?;
     ensure!(read_exact()?.as_deref() == Some(finalized.as_str()));
     let db = Database::read(&database)?;
-    let receipts: i64 =
-        db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |row| {
-            row.get(0)
-        })?;
+    let receipts: i64 = db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |row| {
+        row.get(0)
+    })?;
     ensure!(receipts == 1);
     server.abort();
     Ok(())
