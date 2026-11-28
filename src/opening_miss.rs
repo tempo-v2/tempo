@@ -690,12 +690,8 @@ impl Apply {
         let now = Utc::now().timestamp();
         let (assessment, rating, repeat) = if introduced {
             let prior = memory(tx, &target.card_id)?;
-            let assessment = tx.query_row(
-                "INSERT INTO attempts(card_id,result)
-                 VALUES (?1,'{\"surface\":\"external_opening_miss_v1\"}') RETURNING id",
-                [&target.card_id],
-                |r| r.get::<_, i64>(0),
-            )?;
+            let assessment =
+                study_store::record_external_opening_miss_assessment(tx, &target.card_id)?;
             let (_, previous) = study_store::state(tx)?;
             // Keep 12 trigger-inclusive writes for deferral, goal, generation and receipt.
             let repeat = review::external_again(
@@ -919,9 +915,19 @@ mod tests {
         assert_eq!(count(&db, "repeat_obligation")?, 1);
         assert_eq!(count(&db, "opening_miss_receipts")?, 2);
         assert_eq!(study_store::state(&db)?, active);
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|ctx: AuthContext| match ctx.action {
+            AuthAction::Read {
+                table_name: "opening_miss_receipts" | "opening_miss_requests",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let dataset = db::dataset(&db)?;
+        let external_attempt = r1["assessment_id"].as_i64().unwrap();
         let forged = study::AnswerIntentV1 {
-            attempt: r1["assessment_id"].as_i64().unwrap(),
-            dataset: db::dataset(&db)?,
+            attempt: external_attempt,
+            dataset: dataset.clone(),
             action: study::AnswerAction::Play("c2c4".into()),
         };
         assert!(matches!(
@@ -931,6 +937,27 @@ mod tests {
                 .downcast_ref(),
             Some(study::Conflict::ExternalAssessment)
         ));
+        assert!(matches!(
+            study_store::context_source(&db, external_attempt)
+                .err()
+                .unwrap()
+                .downcast_ref(),
+            Some(study::Conflict::ExternalAssessment)
+        ));
+        let intent = || study::AnswerIntentV1 {
+            attempt: other,
+            dataset: dataset.clone(),
+            action: study::AnswerAction::Play("d2d4".into()),
+        };
+        let accepted = serde_json::to_value(review::answer(&mut db, intent())?)?;
+        assert_eq!(accepted["rating"], "Good");
+        study_store::context_source(&db, other)?;
+        let before_replay = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(review::answer(&mut db, intent())?)?,
+            accepted
+        );
+        assert_eq!(db.total_changes(), before_replay);
         Ok(())
     }
 
