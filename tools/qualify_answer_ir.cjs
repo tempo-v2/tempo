@@ -165,6 +165,17 @@ function preparePredecessorPack(root) {
   return { db, puzzle: keys[0] };
 }
 
+async function withRetainedCopy(root, source, run) {
+  const folder = fs.mkdtempSync(path.join(root, "replay-"));
+  const db = path.join(folder, "tempo.db");
+  try {
+    execFileSync("sqlite3", ["-readonly", source, ".backup " + shellArgument(db)]);
+    await run(db);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+}
+
 async function oldPuzzleCommand(browser, db, activity, accepted, legacyJournal, puzzle = "03N75") {
   const port = await unusedPort();
   const context = await browser.newContext();
@@ -1605,16 +1616,14 @@ async function openingPreview(browser, db) {
       if (!legacy) activities.push("study_played", "tactics_played");
       for (const activity of activities) {
         for (const accepted of [true, false]) {
-          const copy = path.join(root, `${activity}-${accepted}.db`);
-          execFileSync("sqlite3", ["-readonly", pack?.db ?? retainedDatabase, ".backup " + shellArgument(copy)]);
-          await oldPuzzleCommand(browser, copy, activity, accepted, legacy, pack?.puzzle);
+          await withRetainedCopy(root, pack?.db ?? retainedDatabase, copy =>
+            oldPuzzleCommand(browser, copy, activity, accepted, legacy, pack?.puzzle));
         }
       }
       if (!legacy) {
         for (const accepted of [true, false]) {
-          const copy = path.join(root, `retained-answer-${accepted}.db`);
-          execFileSync("sqlite3", ["-readonly", retainedDatabase, ".backup " + shellArgument(copy)]);
-          await predecessorRecovery(browser, copy, accepted, { retained: true });
+          await withRetainedCopy(root, retainedDatabase, copy =>
+            predecessorRecovery(browser, copy, accepted, { retained: true }));
         }
         await mixedTabs(browser, path.join(root, "mixed.db"));
       }
