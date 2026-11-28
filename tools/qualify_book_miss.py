@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from opening_miss import ClientError, LocalTempo, backfill_status
+from opening_miss import ClientError, LocalTempo, ReplyError, backfill_status
 
 
 @contextmanager
@@ -52,6 +52,16 @@ def sql(database, query, parameters=()):
         return db.execute(query, parameters).fetchall()
 
 
+def queue_upload(tempo, pgn):
+    for attempt in range(8):
+        try:
+            return tempo.request("/api/games/uploads", {"username": "Learner", "pgn": pgn})["id"]
+        except ReplyError as error:
+            if error.status != 503 or attempt == 7:
+                raise
+            time.sleep(0.2)
+
+
 def upload(tempo, database, name, date, moves, precision=False):
     chronology = ""
     if precision:
@@ -60,7 +70,7 @@ def upload(tempo, database, name, date, moves, precision=False):
 
     pgn = (f'[Event "Fixture"]\n[Site "?"]\n[Date "{date}"]\n'
            f'{chronology}[White "{name}"]\n[Black "Learner"]\n[Result "1-0"]\n\n{moves} 1-0\n')
-    job = tempo.request("/api/games/uploads", {"username": "Learner", "pgn": pgn})["id"]
+    job = queue_upload(tempo, pgn)
     wait(lambda: sql(database, "SELECT status FROM jobs WHERE id=?", (job,)),
          lambda status: status == [("done",)])
     return pgn
@@ -142,7 +152,7 @@ def main(binary):
             assert entry(again, "backfill", "introduction_priority") == 1, again
             ids = sql(database, "SELECT game_id FROM book_miss_item WHERE result='again'")
             assert len(ids) == 1
-            duplicate = tempo.request("/api/games/uploads", {"username": "Learner", "pgn": pgn})["id"]
+            duplicate = queue_upload(tempo, pgn)
             wait(lambda: sql(database, "SELECT status FROM jobs WHERE id=?", (duplicate,)),
                  lambda status: status == [("done",)])
             upload(tempo, database, "LaterOld", date(10), "1. e4 e5 2. Nf3 Nf6")
