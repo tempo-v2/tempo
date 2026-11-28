@@ -72,9 +72,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
         }),
     )
     .await?;
-    let repertoire = opening["repertoire_id"]
-        .as_str()
-        .context("Missing repertoire")?;
+    let repertoire = opening["id"].as_str().context("Missing repertoire root")?;
     let command = json!({"dataset":dataset, "run":RUN});
     let status_path = format!("openings/book-backfill?dataset={dataset}");
     let status = post("openings/book-backfill/prepare", command.clone()).await?;
