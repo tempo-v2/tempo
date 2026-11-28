@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const CONTRACT: u8 = 1;
-const WRITE_LIMIT: u64 = 128;
+pub(crate) const WRITE_LIMIT: u64 = 128;
 const VM_LIMIT: u64 = 2_000_000;
 
 #[derive(Debug)]
@@ -587,24 +587,26 @@ impl Apply {
     }
 
     fn accept_with_steps(self, db: &mut Connection, steps: u64) -> Result<Value> {
-        self.accept_and_record(db, steps, |_, _| Ok(()))
+        let before = db.total_changes();
+        self.accept_and_record(db, before, steps, |_, _| Ok(()))
     }
 
     pub(crate) fn accept_book(
         self,
         db: &mut Connection,
+        turn_start: u64,
         record: impl FnOnce(&Connection, &Value) -> Result<()>,
     ) -> Result<Value> {
-        self.accept_and_record(db, VM_LIMIT - 1_000, record)
+        self.accept_and_record(db, turn_start, VM_LIMIT - 1_000, record)
     }
 
     fn accept_and_record(
         self,
         db: &mut Connection,
+        before: u64,
         steps: u64,
         record: impl FnOnce(&Connection, &Value) -> Result<()>,
     ) -> Result<Value> {
-        let before = db.total_changes();
         let tx = db.transaction_with_behavior(Immediate)?;
         let mut remaining = steps;
         tx.progress_handler(
@@ -690,12 +692,8 @@ impl Apply {
         let now = Utc::now().timestamp();
         let (assessment, rating, repeat) = if introduced {
             let prior = memory(tx, &target.card_id)?;
-            let assessment = tx.query_row(
-                "INSERT INTO attempts(card_id,result)
-                 VALUES (?1,'{\"surface\":\"external_opening_miss_v1\"}') RETURNING id",
-                [&target.card_id],
-                |r| r.get::<_, i64>(0),
-            )?;
+            let assessment =
+                study_store::record_external_opening_miss_assessment(tx, &target.card_id)?;
             let (_, previous) = study_store::state(tx)?;
             // Keep 12 trigger-inclusive writes for deferral, goal, generation and receipt.
             let repeat = review::external_again(
@@ -919,9 +917,19 @@ mod tests {
         assert_eq!(count(&db, "repeat_obligation")?, 1);
         assert_eq!(count(&db, "opening_miss_receipts")?, 2);
         assert_eq!(study_store::state(&db)?, active);
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|ctx: AuthContext| match ctx.action {
+            AuthAction::Read {
+                table_name: "opening_miss_receipts" | "opening_miss_requests",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let dataset = db::dataset(&db)?;
+        let external_attempt = r1["assessment_id"].as_i64().unwrap();
         let forged = study::AnswerIntentV1 {
-            attempt: r1["assessment_id"].as_i64().unwrap(),
-            dataset: db::dataset(&db)?,
+            attempt: external_attempt,
+            dataset: dataset.clone(),
             action: study::AnswerAction::Play("c2c4".into()),
         };
         assert!(matches!(
@@ -931,6 +939,27 @@ mod tests {
                 .downcast_ref(),
             Some(study::Conflict::ExternalAssessment)
         ));
+        assert!(matches!(
+            study_store::context_source(&db, external_attempt)
+                .err()
+                .unwrap()
+                .downcast_ref(),
+            Some(study::Conflict::ExternalAssessment)
+        ));
+        let intent = || study::AnswerIntentV1 {
+            attempt: other,
+            dataset: dataset.clone(),
+            action: study::AnswerAction::Play("d2d4".into()),
+        };
+        let accepted = serde_json::to_value(review::answer(&mut db, intent())?)?;
+        assert_eq!(accepted["rating"], "Good");
+        study_store::context_source(&db, other)?;
+        let before_replay = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(review::answer(&mut db, intent())?)?,
+            accepted
+        );
+        assert_eq!(db.total_changes(), before_replay);
         Ok(())
     }
 

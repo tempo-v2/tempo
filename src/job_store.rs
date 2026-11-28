@@ -441,17 +441,6 @@ impl JobReads {
         archive_page(&self.0, after, through, limit)
     }
 
-    pub fn book_miss_turn(
-        &self,
-        writer: &crate::writer::Writer,
-        cache: &mut crate::opening_book::Cache,
-        deadline: Instant,
-    ) -> Result<bool> {
-        self.within_turn(deadline, || {
-            crate::book_miss::turn(&self.0, writer, cache, deadline)
-        })
-    }
-
     pub fn archive_ordinal(&self, id: &str) -> Result<i64> {
         Ok(self
             .0

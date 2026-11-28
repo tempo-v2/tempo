@@ -2,8 +2,10 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 27;
+const SCHEMA: i32 = 28;
 const TACTIC_SOURCE_UPGRADE: &str = "ALTER TABLE tactics ADD COLUMN source_url TEXT;";
+const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind TEXT
+    NOT NULL DEFAULT 'review' CHECK(assessment_kind IN ('review','external_opening_miss'));";
 
 pub struct Database;
 
@@ -75,6 +77,7 @@ impl Database {
         db.execute_batch(include_str!("opening_misses.sql"))?;
         db.execute_batch(include_str!("study_add_new.sql"))?;
         db.execute_batch(include_str!("book_miss.sql"))?;
+        db.execute_batch(ASSESSMENT_KIND)?;
         db.execute(
             "INSERT INTO metadata VALUES (?1)",
             [format!("{:032x}", rand::random::<u128>())],
@@ -168,7 +171,10 @@ impl Database {
             if version < 26 {
                 tx.execute_batch(include_str!("study_add_new.sql"))?;
             }
-            tx.execute_batch(include_str!("book_miss.sql"))?;
+            if version < 27 {
+                tx.execute_batch(include_str!("book_miss.sql"))?;
+            }
+            upgrade_assessment_kind(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -219,6 +225,7 @@ impl Database {
         upgrade_opening_misses(&tx)?;
         tx.execute_batch(include_str!("study_add_new.sql"))?;
         tx.execute_batch(include_str!("book_miss.sql"))?;
+        upgrade_assessment_kind(&tx)?;
         let valid: bool = tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
             [],
@@ -315,4 +322,36 @@ fn upgrade_views(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("capture_status.sql"))?;
     db.execute_batch(include_str!("coverage_views.sql"))?;
     crate::coverage::backfill_views(db)
+}
+
+fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
+    use crate::study_store::EXTERNAL_OPENING_MISS_V1_RESULT;
+    use rusqlite::OptionalExtension;
+
+    // These receipts were the schema-27 surface authority. Check both
+    // directions before transferring that authority to the attempt row.
+    let mismatch = db
+        .query_row(
+            "SELECT m.assessment FROM opening_miss_receipts m
+             LEFT JOIN attempts a ON a.id=m.assessment
+             WHERE m.assessment IS NOT NULL AND a.result IS NOT ?1
+             UNION ALL
+             SELECT a.id FROM attempts a WHERE a.result=?1
+             AND NOT EXISTS (SELECT 1 FROM opening_miss_receipts m WHERE m.assessment=a.id)
+             LIMIT 1",
+            [EXTERNAL_OPENING_MISS_V1_RESULT],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    ensure!(
+        mismatch.is_none(),
+        "Retained opening-miss receipt and attempt disagree for assessment {mismatch:?}"
+    );
+    db.execute_batch(ASSESSMENT_KIND)?;
+    db.execute(
+        "UPDATE attempts SET assessment_kind='external_opening_miss'
+         WHERE id IN (SELECT assessment FROM opening_miss_receipts WHERE assessment IS NOT NULL)",
+        [],
+    )?;
+    Ok(())
 }

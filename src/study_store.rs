@@ -2,6 +2,10 @@ use crate::{chess, learning::Rating, study::*};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
+// Preserve the historical result encoding. The stored kind owns surface checks.
+pub(crate) const EXTERNAL_OPENING_MISS_V1_RESULT: &str =
+    r#"{"surface":"external_opening_miss_v1"}"#;
+
 pub fn current(db: &Connection) -> Result<Option<Review>> {
     let row = db
         .query_row(
@@ -143,13 +147,23 @@ pub fn issue(db: &Connection, card: Option<(&str, &str)>) -> Result<()> {
 fn reject_external_assessment(db: &Connection, attempt: i64) -> Result<()> {
     ensure!(
         !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM opening_miss_receipts WHERE assessment=?1)",
+            "SELECT EXISTS(SELECT 1 FROM attempts WHERE id=?1 AND assessment_kind='external_opening_miss')",
             [attempt],
             |r| r.get::<_, bool>(0),
         )?,
         Conflict::ExternalAssessment
     );
     Ok(())
+}
+
+/// Assign an external assessment identity in the caller's acceptance transaction.
+pub(crate) fn record_external_opening_miss_assessment(db: &Connection, card: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "INSERT INTO attempts(card_id,result,assessment_kind)
+         VALUES (?1,?2,'external_opening_miss') RETURNING id",
+        params![card, EXTERNAL_OPENING_MISS_V1_RESULT],
+        |row| row.get(0),
+    )?)
 }
 
 pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerState> {

@@ -3,7 +3,7 @@ use crate::{catalog::MissTarget, chess, game_ir::Mainline};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Color, Position};
 use rusqlite::Connection;
-use std::{collections::HashMap, time::Instant};
+use std::collections::HashMap;
 
 const CAPTURE_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -15,10 +15,10 @@ impl Cache {
         &'a mut self,
         db: &Connection,
         revision: i64,
-        deadline: Instant,
+        stopping: &dyn Fn() -> bool,
     ) -> Result<&'a Book> {
         if self.0.as_ref().is_none_or(|(saved, _)| *saved != revision) {
-            self.0 = Some((revision, Book::capture(db, deadline)?));
+            self.0 = Some((revision, Book::capture(db, stopping)?));
         }
         Ok(&self.0.as_ref().expect("captured opening book").1)
     }
@@ -74,7 +74,7 @@ impl Book {
         id
     }
 
-    fn capture(db: &Connection, deadline: Instant) -> Result<Self> {
+    fn capture(db: &Connection, stopping: &dyn Fn() -> bool) -> Result<Self> {
         let mut bytes = 0;
         let mut replies = HashMap::new();
         let mut stmt = db.prepare(
@@ -98,7 +98,7 @@ impl Book {
                 + target.answer_version.len()
                 + answers.len()
                 + 256;
-            budget(bytes, deadline)?;
+            budget(bytes, stopping)?;
             if let Ok([expected_uci]) = serde_json::from_str::<[String; 1]>(&answers) {
                 replies.insert(
                     (target.repertoire_id.clone(), target.position_id.clone()),
@@ -121,9 +121,9 @@ impl Book {
             let color: String = row.get(1)?;
             let route: String = row.get(2)?;
             bytes += route.len() + repertoire.len() + 128;
-            budget(bytes, deadline)?;
+            budget(bytes, stopping)?;
             let route: chess::Route = serde_json::from_str(&route)?;
-            book.add_line(&repertoire, &color, route, &replies, &mut bytes, deadline)?;
+            book.add_line(&repertoire, &color, route, &replies, &mut bytes, stopping)?;
         }
         Ok(book)
     }
@@ -135,7 +135,7 @@ impl Book {
         route: chess::Route,
         replies: &HashMap<Key, MissTarget>,
         bytes: &mut usize,
-        deadline: Instant,
+        stopping: &dyn Fn() -> bool,
     ) -> Result<()> {
         let mut board = chess::position(&route.fen)?;
         let root = (color.to_owned(), chess::position_id(&board));
@@ -148,7 +148,7 @@ impl Book {
             }
         };
         for notation in route.moves {
-            budget(*bytes, deadline)?;
+            budget(*bytes, stopping)?;
             let movement = chess::parse_move(&board, &notation)?;
             let uci = chess::uci(movement);
             if !self.nodes[node].contains_key(&uci) {
@@ -176,10 +176,15 @@ impl Book {
             node = edge.next;
             board.play_unchecked(movement);
         }
-        budget(*bytes, deadline)
+        budget(*bytes, stopping)
     }
 
-    pub fn evaluate(&self, game: &Mainline, learner: Color, deadline: Instant) -> Result<Decision> {
+    pub fn evaluate(
+        &self,
+        game: &Mainline,
+        learner: Color,
+        stopping: &dyn Fn() -> bool,
+    ) -> Result<Decision> {
         let mut board = chess::position(game.start())?;
         let key = (
             chess::color_name(learner).into(),
@@ -193,7 +198,7 @@ impl Book {
         };
         let mut node = root;
         for (ply, played) in game.moves().enumerate() {
-            budget(0, deadline)?;
+            budget(0, stopping)?;
             let edges = &self.nodes[node];
             if edges.is_empty() {
                 break;
@@ -239,15 +244,12 @@ impl Book {
     }
 }
 
-fn budget(bytes: usize, deadline: Instant) -> Result<()> {
+fn budget(bytes: usize, stopping: &dyn Fn() -> bool) -> Result<()> {
     ensure!(
         bytes <= CAPTURE_LIMIT,
         "Authored book exceeds the 32 MiB capture budget."
     );
-    ensure!(
-        Instant::now() < deadline,
-        "Authored book preparation timed out."
-    );
+    ensure!(!stopping(), "Authored book preparation stopped.");
     Ok(())
 }
 
@@ -255,7 +257,7 @@ fn budget(bytes: usize, deadline: Instant) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{catalog, db::Database};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn route(moves: &[&str]) -> chess::Route {
         chess::Route {
@@ -285,10 +287,11 @@ mod tests {
         black_line(&db, "Open Games", &["e2e4", "e7e5", "g1f3", "b8c6"])?;
         black_line(&db, "Caro Kann", &["e2e4", "c7c6", "d2d4", "d7d5"])?;
         let deadline = Instant::now() + Duration::from_secs(5);
+        let stopping = || Instant::now() >= deadline;
         let check = |book: &Book, moves: &[&str]| {
-            book.evaluate(&Mainline::validate(&route(moves))?, Color::Black, deadline)
+            book.evaluate(&Mainline::validate(&route(moves))?, Color::Black, &stopping)
         };
-        let book = Book::capture(&db, deadline)?;
+        let book = Book::capture(&db, &stopping)?;
         assert!(matches!(
             check(&book, &["e2e4", "c7c6", "d2d4", "d7d5"])?,
             Decision::NoMiss {
@@ -317,7 +320,7 @@ mod tests {
         assert_eq!(ply, 3);
         assert_eq!(target.expected_uci, "b8c6");
         db.execute("UPDATE openings SET name='Display title changed'", [])?;
-        let renamed = Book::capture(&db, deadline)?;
+        let renamed = Book::capture(&db, &stopping)?;
         assert!(matches!(check(&renamed,&["e2e4","e7e5","g1f3","g8f6"])?,
             Decision::Miss {target:renamed,..} if renamed==target));
         Ok(())

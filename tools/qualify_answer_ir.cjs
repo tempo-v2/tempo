@@ -29,6 +29,13 @@ const reveal = page => page.getByRole("button", { name: "Reveal answer" });
 const next = page => page.getByRole("button", { name: "Next card" });
 const retry = page => page.getByRole("button", { name: "Retry", exact: true });
 
+async function expectEmptyNext(page, reply) {
+  assert.equal(reply.status(), 200);
+  assert.equal(await reply.json(), null);
+  // Counts are optional. Check deck reflects the accepted Next on its own.
+  await page.getByRole("button", { name: "Check deck", exact: true }).waitFor();
+}
+
 async function unusedPort() {
   const socket = net.createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
@@ -111,8 +118,8 @@ function puzzleCommandCount(db, intent) {
 
 function focusStudyCard(db, card) {
   // Move exactly the fixture card to the head. If its first direct assessment
-  // deferred a repeat, this setup replaces that pending placement with the slot.
-  execFileSync("sqlite3", [db, "PRAGMA busy_timeout=2000; BEGIN IMMEDIATE; " +
+  // deferred a repeat, replace that placement and cascade its order entry.
+  execFileSync("sqlite3", [db, "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000; BEGIN IMMEDIATE; " +
     "UPDATE study SET active=NULL; DELETE FROM deck; " +
     `DELETE FROM repeat_obligation WHERE card_id=${quotedSql(card)}; ` +
     `INSERT INTO deck SELECT 1,id FROM cards WHERE id=${quotedSql(card)}; COMMIT;`]);
@@ -163,6 +170,17 @@ function preparePredecessorPack(root) {
   `]);
   execFileSync(predecessor, ["import-lichess-packs", db, fixture]);
   return { db, puzzle: keys[0] };
+}
+
+async function withRetainedCopy(root, source, run) {
+  const folder = fs.mkdtempSync(path.join(root, "replay-"));
+  const db = path.join(folder, "tempo.db");
+  try {
+    execFileSync("sqlite3", ["-readonly", source, ".backup " + shellArgument(db)]);
+    await run(db);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
 }
 
 async function oldPuzzleCommand(browser, db, activity, accepted, legacyJournal, puzzle = "03N75") {
@@ -1019,9 +1037,10 @@ async function titleInvariance(browser, root) {
           if (good) {
             const board = await page.locator("cg-board").boundingBox();
             const x = board.x + 4.5 * board.width / 8;
+            const continued = page.waitForResponse(nextPattern);
             await page.mouse.click(x, board.y + 6.5 * board.height / 8);
             await page.mouse.click(x, board.y + 4.5 * board.height / 8);
-            await page.getByText(/^No cards are ready\b/).waitFor();
+            await expectEmptyNext(page, await continued);
           } else {
             await reveal(page).click();
             await next(page).click();
@@ -1170,6 +1189,8 @@ async function fullLineTitleInvariance(browser, root) {
   const baseline = path.join(root, "line-title-base.db");
   execFileSync(candidate, ["import-lichess-packs", baseline, packArtifact]);
   const issued = await serve(candidate, baseline, await unusedPort(), (_, api) => issuePackStudy(api, baseline));
+  assert.equal(execFileSync("sqlite3", ["-readonly", baseline, "PRAGMA foreign_key_check(repeat_order)"],
+    { encoding: "utf8" }), "");
   for (const solve of [true, false]) {
     let expected;
     for (const [variant, title] of ["Lichess puzzle 03N75", "Renamed", null].entries()) {
@@ -1205,9 +1226,19 @@ async function fullLineTitleInvariance(browser, root) {
             await fullLineReveal(page).click();
           }
           await page.getByRole("status").filter({ hasText: solve ? "Solved" : "Again" }).waitFor();
+          const continued = page.waitForResponse(nextPattern);
           await page.getByRole("button", { name: "Next", exact: true }).click();
-          if (solve) await page.getByText(/^No cards are ready\b/).waitFor();
-          else await fullLineReveal(page).waitFor();
+          const reply = await continued;
+          if (solve) {
+            await expectEmptyNext(page, reply);
+          } else {
+            assert.equal(reply.status(), 200);
+            const repeated = await reply.json();
+            assert.notEqual(repeated.attempt, issued.attempt);
+            assert.equal(repeated.puzzle.puzzle, issued.puzzle.puzzle);
+            assert.equal(repeated.puzzle.step, 0);
+            await fullLineReveal(page).waitFor();
+          }
           assert.deepEqual(await page.evaluate(pendingAnswers, "tempo-puzzle-command-journal"), []);
 
           const effects = execFileSync("sqlite3", ["-readonly", db, `
@@ -1414,8 +1445,9 @@ async function incompleteStartupNext(browser, db) {
       await page.goto(origin);
       await retry(page).waitFor();
       assert.equal(await page.getByText(/^No cards are ready\b/).count(), 0);
+      const continued = page.waitForResponse(nextPattern);
       await retry(page).click();
-      await page.getByText(/^No cards are ready\b/).waitFor();
+      await expectEmptyNext(page, await continued);
       assert.deepEqual(calls, [["current"], ["next", { after: null }], ["next", { after: null }]]);
     } finally {
       await page.close();
@@ -1605,16 +1637,14 @@ async function openingPreview(browser, db) {
       if (!legacy) activities.push("study_played", "tactics_played");
       for (const activity of activities) {
         for (const accepted of [true, false]) {
-          const copy = path.join(root, `${activity}-${accepted}.db`);
-          execFileSync("sqlite3", ["-readonly", pack?.db ?? retainedDatabase, ".backup " + shellArgument(copy)]);
-          await oldPuzzleCommand(browser, copy, activity, accepted, legacy, pack?.puzzle);
+          await withRetainedCopy(root, pack?.db ?? retainedDatabase, copy =>
+            oldPuzzleCommand(browser, copy, activity, accepted, legacy, pack?.puzzle));
         }
       }
       if (!legacy) {
         for (const accepted of [true, false]) {
-          const copy = path.join(root, `retained-answer-${accepted}.db`);
-          execFileSync("sqlite3", ["-readonly", retainedDatabase, ".backup " + shellArgument(copy)]);
-          await predecessorRecovery(browser, copy, accepted, { retained: true });
+          await withRetainedCopy(root, retainedDatabase, copy =>
+            predecessorRecovery(browser, copy, accepted, { retained: true }));
         }
         await mixedTabs(browser, path.join(root, "mixed.db"));
       }

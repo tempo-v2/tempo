@@ -9,7 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 const WAITING: usize = 8;
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
@@ -56,11 +56,29 @@ impl<T> Admission<T> {
             Err(_) => self.reply.await?,
         }
     }
+
+    async fn wait_until_shutdown(self, mut shutdown: watch::Receiver<bool>) -> Result<T> {
+        let claim = self.claim.clone();
+        let mut reply = std::pin::pin!(self.wait());
+        tokio::select! {
+            result = &mut reply => result,
+            _ = shutdown.wait_for(|stopping| *stopping) => {
+                if claim.compare_exchange(
+                    WAITING_FOR_CLAIM, EXPIRED, Ordering::AcqRel, Ordering::Acquire
+                ).is_ok() {
+                    Err(Unavailable.into())
+                } else {
+                    reply.await
+                }
+            }
+        }
+    }
 }
 
 struct Proposal {
     deadline: Instant,
     claim: Arc<AtomicU8>,
+    shutdown: Option<watch::Receiver<bool>>,
     apply: Apply,
 }
 #[derive(Default)]
@@ -107,7 +125,11 @@ impl Writer {
                             state.forecast.take().unwrap()
                         }
                     };
+                    // Do not let shutdown complete between observing the
+                    // running state and claiming its last possible write.
+                    let shutdown = proposal.shutdown.as_ref().map(watch::Receiver::borrow);
                     let claimed = Instant::now() < proposal.deadline
+                        && !shutdown.as_ref().is_some_and(|stopping| **stopping)
                         && proposal
                             .claim
                             .compare_exchange(
@@ -117,6 +139,7 @@ impl Writer {
                                 Ordering::Acquire,
                             )
                             .is_ok();
+                    drop(shutdown);
                     (proposal.apply)(&mut db, claimed);
                 }
             })?;
@@ -128,13 +151,14 @@ impl Writer {
         background: bool,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<Admission<T>> {
-        self.submit_before(background, Instant::now() + WAIT_LIMIT, apply)
+        self.submit_before(background, Instant::now() + WAIT_LIMIT, None, apply)
     }
 
     fn submit_before<T: Send + 'static>(
         &self,
         background: bool,
         deadline: Instant,
+        shutdown: Option<watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<Admission<T>> {
         let (send, receive) = oneshot::channel();
@@ -159,6 +183,7 @@ impl Writer {
         let proposal = Proposal {
             deadline,
             claim: claim.clone(),
+            shutdown,
             apply: Box::new(move |db, timely| {
                 let result = if timely {
                     apply(db)
@@ -204,6 +229,7 @@ impl Writer {
             state.forecast = Some(Proposal {
                 deadline,
                 claim: claim.clone(),
+                shutdown: None,
                 apply: Box::new(move |db, timely| {
                     let _ = send.send(if timely {
                         apply(db)
@@ -231,16 +257,45 @@ impl Writer {
         deadline: Instant,
         apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.background_before(deadline, None, apply)
+    }
+
+    /// A shutdown retires only unclaimed recovery work.
+    pub fn recovery_until<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        shutdown: &watch::Receiver<bool>,
+        apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.background_before(deadline, Some(shutdown), apply)
+    }
+
+    fn background_before<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        shutdown: Option<&watch::Receiver<bool>>,
+        apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let timer = tokio::runtime::Handle::current();
         let apply = Arc::new(Mutex::new(apply));
         loop {
             let now = Instant::now();
-            ensure!(now < deadline, Unavailable);
+            ensure!(
+                now < deadline && !shutdown.is_some_and(|s| *s.borrow()),
+                Unavailable
+            );
             let work = apply.clone();
-            let result = self.submit_before(true, (now + WAIT_LIMIT).min(deadline), move |db| {
-                (work.lock().unwrap())(db)
+            let result = self.submit_before(
+                true,
+                (now + WAIT_LIMIT).min(deadline),
+                shutdown.cloned(),
+                move |db| (work.lock().unwrap())(db),
+            );
+            let outcome = result.and_then(|admission| match shutdown {
+                Some(signal) => timer.block_on(admission.wait_until_shutdown(signal.clone())),
+                None => timer.block_on(admission.wait()),
             });
-            match result.and_then(|admission| timer.block_on(admission.wait())) {
+            match outcome {
                 Err(error) if error.is::<Unavailable>() => {
                     std::thread::sleep(
                         deadline
@@ -278,6 +333,101 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_shutdown_retires_queued_work_and_waits_for_claimed_transactions() -> Result<()>
+    {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE accepted (name TEXT PRIMARY KEY);")?;
+        let writer = Writer::start(db, None)?;
+
+        let (active, entered) = oneshot::channel();
+        let (unblock, gate) = std::sync::mpsc::channel();
+        let foreground = writer.submit(false, move |_| {
+            active.send(()).unwrap();
+            gate.recv()?;
+            Ok(())
+        })?;
+        entered.await?;
+
+        let (shutdown, signal) = watch::channel(false);
+        let cancel_writer = writer.clone();
+        let waiting = tokio::task::spawn_blocking(move || {
+            cancel_writer.recovery_until(Instant::now() + WAIT_LIMIT, &signal, |db| {
+                db.execute("INSERT INTO accepted VALUES ('cancelled')", [])?;
+                Ok(())
+            })
+        });
+        tokio::time::timeout(WAIT_LIMIT, async {
+            let (mailbox, _) = &*writer.0;
+            while mailbox.lock().unwrap().background.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        shutdown.send_replace(true);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await??
+                .unwrap_err()
+                .is::<Unavailable>()
+        );
+        unblock.send(())?;
+        foreground.wait().await?;
+
+        let (shutdown, signal) = watch::channel(false);
+        let (claimed, entered) = oneshot::channel();
+        let (unblock, gate) = std::sync::mpsc::channel();
+        let claim_writer = writer.clone();
+        let mut recovery = tokio::task::spawn_blocking(move || {
+            let submitted = Instant::now();
+            let mut claimed = Some(claimed);
+            claim_writer.recovery_until(submitted + WAIT_LIMIT, &signal, move |db| {
+                claimed.take().unwrap().send(submitted.elapsed()).unwrap();
+                gate.recv()?;
+                let started = Instant::now();
+                let tx = db.transaction()?;
+                tx.execute("INSERT INTO accepted VALUES ('recovery')", [])?;
+                tx.commit()?;
+                Ok(started.elapsed())
+            })
+        });
+        let recovery_wait = entered.await?;
+        let submitted = Instant::now();
+        let games = writer.submit(true, move |db| {
+            let wait = submitted.elapsed();
+            let started = Instant::now();
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO accepted VALUES ('games')", [])?;
+            tx.commit()?;
+            Ok((wait, started.elapsed()))
+        })?;
+        shutdown.send_replace(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut recovery)
+                .await
+                .is_err()
+        );
+        unblock.send(())?;
+        let recovery_commit = recovery.await??;
+        let (games_wait, games_commit) = games.wait().await?;
+        assert!(games_wait >= Duration::from_millis(50));
+        eprintln!(
+            "Writer contention: recovery admission {recovery_wait:?}, commit {recovery_commit:?}; Games admission {games_wait:?}, commit {games_commit:?}"
+        );
+        let accepted = writer
+            .submit(false, |db| {
+                Ok(db.query_row(
+                    "SELECT group_concat(name) FROM (SELECT name FROM accepted ORDER BY rowid)",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })?
+            .wait()
+            .await?;
+        assert_eq!(accepted, "recovery,games");
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues() -> Result<()>
