@@ -46,13 +46,15 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
         .build()?;
     let url = |endpoint: &str| format!("http://127.0.0.1:{port}/api/{endpoint}");
     let get = async |endpoint: &str| -> Result<Value> {
-        Ok(client
-            .get(url(endpoint))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let response = client.get(url(endpoint)).send().await?;
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            } else {
+                return Ok(response.error_for_status()?.json().await?);
+            }
+        }
     };
     let post = async |endpoint: &str, body: Value| -> Result<Value> {
         Ok(client
