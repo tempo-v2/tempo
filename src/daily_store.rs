@@ -62,6 +62,7 @@ struct Day {
     opening_head: i64,
     tactic_head: i64,
     opening_paused: bool,
+    intake_held: bool,
     tactic_first_grades: i64,
 }
 
@@ -84,7 +85,8 @@ fn day(db: &Connection, key: &str) -> Result<Option<Day>> {
         .query_row(
             "SELECT cutoff,high_water,daily_day.opening_limit+opening_extra,daily_day.tactic_limit+tactic_extra,
                 mode,due_head,due_coverage,openings_version,tactics_version,opening_order,
-                fresh_order,commitments,mix_balance,opening_new_head,tactic_new_head,paused,tactic_first_grades
+                fresh_order,commitments,mix_balance,opening_new_head,tactic_new_head,paused,tactic_first_grades,
+                intake_state<>'regular'
          FROM daily_day CROSS JOIN new_opening_settings WHERE day=?1",
             [key],
             |r| {
@@ -107,6 +109,7 @@ fn day(db: &Connection, key: &str) -> Result<Option<Day>> {
                     tactic_head: r.get(14)?,
                     opening_paused: r.get(15)?,
                     tactic_first_grades: r.get(16)?,
+                    intake_held: r.get(17)?,
                 })
             },
         )
@@ -151,10 +154,15 @@ fn open_day(db: &mut Connection, key: &str, now: i64) -> Result<()> {
 
 fn claim_day(tx: &Connection, key: &str, now: i64) -> Result<()> {
     let added = tx.execute(
-        "INSERT OR IGNORE INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
-         SELECT ?1,?2,c.sequence,CASE WHEN c.cutover_day=?1 THEN 0 ELSE s.opening_limit END,
-           CASE WHEN c.cutover_day=?1 THEN 0 ELSE s.tactic_limit END,s.ordering
-         FROM daily_clock c CROSS JOIN new_opening_settings s",
+        "WITH intake AS (
+           SELECT c.sequence,s.opening_limit,s.tactic_limit,s.ordering,c.cutover_day IS ?1 AS held
+           FROM daily_clock c CROSS JOIN new_opening_settings s
+         )
+         INSERT OR IGNORE INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode,intake_state)
+         SELECT ?1,?2,sequence,CASE WHEN held THEN 0 ELSE opening_limit END,
+           CASE WHEN held THEN 0 ELSE tactic_limit END,ordering,
+           CASE WHEN held THEN 'cutover_hold' ELSE 'regular' END
+         FROM intake",
         (key, now),
     )?;
     if added != 0 {
@@ -2521,7 +2529,10 @@ mod tests {
         let now = Utc::now().timestamp();
         let today = day_at(now)?;
         let dataset = db::dataset(&db)?;
-        db.execute("UPDATE new_opening_settings SET opening_limit=1", [])?;
+        db.execute(
+            "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0",
+            [],
+        )?;
         opening(
             &db,
             "Three moves",
@@ -2529,8 +2540,7 @@ mod tests {
         )?;
         while !queue_store::seed_batch(&mut db)? {}
         prepare_test_day(&mut db, now)?;
-        // Reproduce the retained day that already had a regular allowance
-        // when Add more encountered a matching migration marker.
+        // A marker added after an ordinary day opens cannot hold intake.
         db.execute("UPDATE daily_clock SET cutover_day=?1", [&today])?;
         let writer = Writer::start(db, None)?;
         let input = serde_json::from_value::<add_new::Command>(json!({
@@ -2550,7 +2560,7 @@ mod tests {
         let mut db = Database::open(&path)?;
         assert!(matches!(
             add_new::status(&db, "aabbccddeeff0123aabbccddeeff0123")?,
-            add_new::Reply::Added { added: 2 }
+            add_new::Reply::Added { added: 3 }
         ));
         assert_eq!(day(&db, &today)?.unwrap().opening_limit, 3);
         let mut next = open_study(&mut db)?;
@@ -2560,6 +2570,27 @@ mod tests {
             next = answer_and_next(&mut db, card, movement)?;
         }
         assert!(next.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_day_keeps_its_intake_decision_across_marker_changes_and_rollover() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("intake.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        let tomorrow = day_at(now + 86_400 + 3_600)?;
+        db.execute("UPDATE daily_clock SET cutover_day=?1", [&today])?;
+        open_day(&mut db, &today, now)?;
+        db.execute("UPDATE daily_clock SET cutover_day=NULL", [])?;
+        open_day(&mut db, &today, now)?;
+        let held = day(&db, &today)?.unwrap();
+        assert!(held.intake_held);
+        assert_eq!((held.opening_limit, held.tactic_limit), (0, 0));
+        open_day(&mut db, &tomorrow, now + 86_400 + 3_600)?;
+        let regular = day(&db, &tomorrow)?.unwrap();
+        assert!(!regular.intake_held);
+        assert_eq!((regular.opening_limit, regular.tactic_limit), (20, 20));
         Ok(())
     }
 
