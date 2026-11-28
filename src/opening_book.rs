@@ -1,0 +1,325 @@
+//! First-departure evidence over all live authored lines, independent of Games reports.
+use crate::{catalog::MissTarget, chess, game_ir::Mainline};
+use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::{Color, Position};
+use rusqlite::Connection;
+use std::{collections::HashMap, time::Instant};
+
+const CAPTURE_LIMIT: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct Cache(Option<(i64, Book)>);
+
+impl Cache {
+    pub fn current<'a>(
+        &'a mut self,
+        db: &Connection,
+        revision: i64,
+        deadline: Instant,
+    ) -> Result<&'a Book> {
+        if self.0.as_ref().is_none_or(|(saved, _)| *saved != revision) {
+            self.0 = Some((revision, Book::capture(db, deadline)?));
+        }
+        Ok(&self.0.as_ref().expect("captured opening book").1)
+    }
+}
+
+type Key = (String, String);
+
+#[derive(Default)]
+pub struct Book {
+    roots: HashMap<Key, usize>,
+    nodes: Vec<HashMap<String, Edge>>,
+}
+
+struct Edge {
+    next: usize,
+    owner: Owner,
+}
+
+#[derive(Default)]
+enum Owner {
+    #[default]
+    Unavailable,
+    Card(Box<MissTarget>),
+    Ambiguous,
+}
+
+impl Owner {
+    fn observe(&mut self, target: &MissTarget) {
+        match self {
+            Self::Unavailable => *self = Self::Card(Box::new(target.clone())),
+            Self::Card(prior) if prior.card_id != target.card_id => *self = Self::Ambiguous,
+            _ => {}
+        }
+    }
+}
+
+pub enum Decision {
+    Miss {
+        ply: usize,
+        played: String,
+        target: Box<MissTarget>,
+    },
+    NoMiss {
+        reason: &'static str,
+        ply: Option<usize>,
+    },
+}
+
+impl Book {
+    fn new_node(&mut self) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(HashMap::new());
+        id
+    }
+
+    fn capture(db: &Connection, deadline: Instant) -> Result<Self> {
+        let mut bytes = 0;
+        let mut replies = HashMap::new();
+        let mut stmt = db.prepare(
+            "SELECT repertoire_id,position_id,id,color,answers,answer_version
+             FROM active_cards WHERE kind='opening'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let target = MissTarget {
+                repertoire_id: row.get(0)?,
+                position_id: row.get(1)?,
+                card_id: row.get(2)?,
+                color: row.get(3)?,
+                expected_uci: String::new(),
+                answer_version: row.get(5)?,
+            };
+            let answers: String = row.get(4)?;
+            bytes += target.repertoire_id.len()
+                + target.position_id.len()
+                + target.card_id.len()
+                + target.answer_version.len()
+                + answers.len()
+                + 256;
+            budget(bytes, deadline)?;
+            if let Ok([expected_uci]) = serde_json::from_str::<[String; 1]>(&answers) {
+                replies.insert(
+                    (target.repertoire_id.clone(), target.position_id.clone()),
+                    MissTarget {
+                        expected_uci,
+                        ..target
+                    },
+                );
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        let mut book = Self::default();
+        let mut stmt =
+            db.prepare("SELECT repertoire_id,color,route FROM authored_openings ORDER BY id")?;
+        let mut lines = stmt.query([])?;
+        while let Some(row) = lines.next()? {
+            let repertoire: String = row.get(0)?;
+            let color: String = row.get(1)?;
+            let route: String = row.get(2)?;
+            bytes += route.len() + repertoire.len() + 128;
+            budget(bytes, deadline)?;
+            let route: chess::Route = serde_json::from_str(&route)?;
+            book.add_line(&repertoire, &color, route, &replies, &mut bytes, deadline)?;
+        }
+        Ok(book)
+    }
+
+    fn add_line(
+        &mut self,
+        repertoire: &str,
+        color: &str,
+        route: chess::Route,
+        replies: &HashMap<Key, MissTarget>,
+        bytes: &mut usize,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut board = chess::position(&route.fen)?;
+        let root = (color.to_owned(), chess::position_id(&board));
+        let mut node = match self.roots.get(&root) {
+            Some(&id) => id,
+            None => {
+                let id = self.new_node();
+                self.roots.insert(root, id);
+                id
+            }
+        };
+        for notation in route.moves {
+            budget(*bytes, deadline)?;
+            let movement = chess::parse_move(&board, &notation)?;
+            let uci = chess::uci(movement);
+            if !self.nodes[node].contains_key(&uci) {
+                let next = self.new_node();
+                *bytes += 768;
+                self.nodes[node].insert(
+                    uci.clone(),
+                    Edge {
+                        next,
+                        owner: Owner::Unavailable,
+                    },
+                );
+            }
+            let edge = self.nodes[node]
+                .get_mut(&uci)
+                .expect("registered book edge");
+            if chess::color_name(board.turn()) == color
+                && let Some(target) =
+                    replies.get(&(repertoire.to_owned(), chess::position_id(&board)))
+                && target.expected_uci == uci
+                && target.color == color
+            {
+                edge.owner.observe(target);
+            }
+            node = edge.next;
+            board.play_unchecked(movement);
+        }
+        budget(*bytes, deadline)
+    }
+
+    pub fn evaluate(&self, game: &Mainline, learner: Color, deadline: Instant) -> Result<Decision> {
+        let mut board = chess::position(game.start())?;
+        let key = (
+            chess::color_name(learner).into(),
+            chess::position_id(&board),
+        );
+        let Some(&root) = self.roots.get(&key) else {
+            return Ok(Decision::NoMiss {
+                reason: "no_book",
+                ply: None,
+            });
+        };
+        let mut node = root;
+        for (ply, played) in game.moves().enumerate() {
+            budget(0, deadline)?;
+            let edges = &self.nodes[node];
+            if edges.is_empty() {
+                break;
+            }
+            let Some(edge) = edges.get(&played) else {
+                if board.turn() != learner {
+                    return Ok(Decision::NoMiss {
+                        reason: "opponent_departure",
+                        ply: Some(ply),
+                    });
+                }
+                if edges.len() == 1 {
+                    match &edges.values().next().expect("singleton reply").owner {
+                        Owner::Card(target) => {
+                            return Ok(Decision::Miss {
+                                ply,
+                                played,
+                                target: target.clone(),
+                            });
+                        }
+                        Owner::Unavailable => {
+                            return Ok(Decision::NoMiss {
+                                reason: "unavailable_reply",
+                                ply: Some(ply),
+                            });
+                        }
+                        Owner::Ambiguous => {}
+                    }
+                }
+                return Ok(Decision::NoMiss {
+                    reason: "ambiguous_departure",
+                    ply: Some(ply),
+                });
+            };
+            node = edge.next;
+            let movement = chess::parse_move(&board, &played)?;
+            board.play_unchecked(movement);
+        }
+        Ok(Decision::NoMiss {
+            reason: "followed_book",
+            ply: None,
+        })
+    }
+}
+
+fn budget(bytes: usize, deadline: Instant) -> Result<()> {
+    ensure!(
+        bytes <= CAPTURE_LIMIT,
+        "Authored book exceeds the 32 MiB capture budget."
+    );
+    ensure!(
+        Instant::now() < deadline,
+        "Authored book preparation timed out."
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{catalog, db::Database};
+    use std::time::Duration;
+
+    fn route(moves: &[&str]) -> chess::Route {
+        chess::Route {
+            fen: String::new(),
+            moves: moves.iter().map(|m| (*m).into()).collect(),
+        }
+    }
+
+    fn black_line(db: &Connection, name: &str, moves: &[&str]) -> Result<()> {
+        catalog::save_opening(
+            db,
+            &catalog::OpeningInput {
+                name: name.into(),
+                color: "black".into(),
+                route: route(moves),
+                start_at: 0,
+            },
+            None,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn common_book_accepts_either_branch_and_reports_only_the_first_departure() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Database::init(&temp.path().join("book.sqlite3"))?;
+        black_line(&db, "Open Games", &["e2e4", "e7e5", "g1f3", "b8c6"])?;
+        black_line(&db, "Caro Kann", &["e2e4", "c7c6", "d2d4", "d7d5"])?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let check = |book: &Book, moves: &[&str]| {
+            book.evaluate(&Mainline::validate(&route(moves))?, Color::Black, deadline)
+        };
+        let book = Book::capture(&db, deadline)?;
+        assert!(matches!(
+            check(&book, &["e2e4", "c7c6", "d2d4", "d7d5"])?,
+            Decision::NoMiss {
+                reason: "followed_book",
+                ..
+            }
+        ));
+        assert!(matches!(
+            check(&book, &["e2e4", "c7c5", "g1f3", "b8c6"])?,
+            Decision::NoMiss {
+                reason: "ambiguous_departure",
+                ply: Some(1)
+            }
+        ));
+        assert!(matches!(
+            check(&book, &["d2d4", "d7d5", "e2e4", "e7e5"])?,
+            Decision::NoMiss {
+                reason: "opponent_departure",
+                ply: Some(0)
+            }
+        ));
+        let Decision::Miss { target, ply, .. } = check(&book, &["e2e4", "e7e5", "g1f3", "g8f6"])?
+        else {
+            panic!("one exact remaining target")
+        };
+        assert_eq!(ply, 3);
+        assert_eq!(target.expected_uci, "b8c6");
+        db.execute("UPDATE openings SET name='Display title changed'", [])?;
+        let renamed = Book::capture(&db, deadline)?;
+        assert!(matches!(check(&renamed,&["e2e4","e7e5","g1f3","g8f6"])?,
+            Decision::Miss {target:renamed,..} if renamed==target));
+        Ok(())
+    }
+}

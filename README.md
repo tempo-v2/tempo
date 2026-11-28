@@ -368,3 +368,32 @@ On the host, add the dedicated tailnet-only mapping with
 the mapping with `tailscale serve status`. To remove this entry, use
 `tailscale serve --https=10000 off`. The Mac and Lean service need to be
 awake. Pending actions are recovered by the browser that sent them.
+
+### Backfill opening misses from the archive
+
+The backfill considers all current authored lines for the learner's side. It
+uses the first learner departure and requires one exact active card. Ambiguous
+departures and opponent departures produce no learning action.
+
+```sh
+python3 tools/opening_miss.py --url http://127.0.0.1:41823 backfill prepare
+python3 tools/opening_miss.py --url http://127.0.0.1:41823 backfill apply RUN_UUID --enable-future
+python3 tools/opening_miss.py --url http://127.0.0.1:41823 backfill status
+```
+
+Prepare freezes the archive through the current instant, covering today and
+the 29 previous study-local dates. Games run in date order. Within a day,
+date-only entries use archive order and known times then use chronological order.
+Read the returned summary and use
+`backfill status --after NEXT_AFTER` for subsequent pages. An authoring change
+can require fresh preparation before apply. Reuse the same run UUID to resume
+a started backfill. Exit 3 means preparation or application remains in progress.
+Exit 2 signals a stale preview or deferred review items. Read status for details.
+
+`--enable-future` uses the same saved preference as **Automatic opening-miss
+recovery** in Settings. Future work starts after the frozen archive boundary
+as games arrive through existing imports. Date-only arrivals on the
+activation date are reported separately because their order relative to the
+cutoff is unknown. Turning the setting off pauses future applications. Turning
+it back on resumes from the same archive checkpoint. Existing grades and
+receipts remain available.

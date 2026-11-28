@@ -1,0 +1,678 @@
+//! Games-owned workflow for one archived window and subsequent accepted games.
+use crate::{
+    db,
+    games::{self, MissOrigin},
+    job_store,
+    opening_book::{Cache, Decision},
+    opening_miss::{self, Apply},
+    writer::Writer,
+};
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, Utc};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::time::Instant;
+
+const PAGE: u8 = 24;
+const BACKFILL: &str = "backfill";
+const FUTURE: &str = "future";
+
+#[derive(Debug)]
+pub struct Conflict(pub &'static str);
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            "stale_dataset" => "This command addresses another Tempo dataset.",
+            "run_changed" => "The backfill changed. Read its current status.",
+            "not_prepared" => "Prepare the backfill before applying it.",
+            "not_started" => "Start the backfill before turning on automatic recovery.",
+            "invalid_run" => "Use a UUID to identify the backfill.",
+            _ => "The opening book changed. Prepare a new preview.",
+        })
+    }
+}
+impl std::error::Error for Conflict {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunCommand {
+    pub dataset: String,
+    pub run: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusQuery {
+    pub dataset: String,
+    #[serde(default)]
+    pub after: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsCommand {
+    pub dataset: String,
+    pub enabled: bool,
+}
+
+struct Run {
+    id: String,
+    phase: String,
+    as_of: i64,
+    first_day: String,
+    last_day: String,
+    authoring: i64,
+    cutoff: i64,
+    scan_after: i64,
+    future_after: i64,
+    scanned: i64,
+    unknown_date: i64,
+    outside_window: i64,
+}
+
+fn run(db: &Connection) -> Result<Option<Run>> {
+    Ok(db
+        .query_row(
+            "SELECT run,phase,as_of,first_day,last_day,authoring,cutoff,scan_after,future_after,
+                scanned,unknown_date,outside_window FROM book_miss_run WHERE singleton=1",
+            [],
+            |r| {
+                Ok(Run {
+                    id: r.get(0)?,
+                    phase: r.get(1)?,
+                    as_of: r.get(2)?,
+                    first_day: r.get(3)?,
+                    last_day: r.get(4)?,
+                    authoring: r.get(5)?,
+                    cutoff: r.get(6)?,
+                    scan_after: r.get(7)?,
+                    future_after: r.get(8)?,
+                    scanned: r.get(9)?,
+                    unknown_date: r.get(10)?,
+                    outside_window: r.get(11)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn authoring(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("SELECT authoring FROM daily_clock", [], |r| r.get(0))?)
+}
+
+fn check_dataset(db: &Connection, expected: &str) -> Result<()> {
+    ensure!(db::dataset(db)? == expected, Conflict("stale_dataset"));
+    Ok(())
+}
+
+pub fn enabled(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT enabled FROM book_miss_settings WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn settings(db: &Connection) -> Result<Value> {
+    let can_enable: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM book_miss_run WHERE phase IN ('applying','done'))",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(json!({"dataset":db::dataset(db)?,"enabled":enabled(db)?,"can_enable":can_enable}))
+}
+
+pub fn save_settings(db: &mut Connection, input: SettingsCommand) -> Result<Value> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    check_dataset(&tx, &input.dataset)?;
+    if input.enabled {
+        ensure!(
+            run(&tx)?.is_some_and(|r| matches!(r.phase.as_str(), "applying" | "done")),
+            Conflict("not_started")
+        );
+    }
+    tx.execute(
+        "UPDATE book_miss_settings SET enabled=?1 WHERE singleton=1 AND enabled<>?1",
+        [input.enabled],
+    )?;
+    let response = settings(&tx)?;
+    tx.commit()?;
+    Ok(response)
+}
+
+pub fn prepare(db: &mut Connection, input: RunCommand) -> Result<Value> {
+    ensure!(uuid(&input.run), Conflict("invalid_run"));
+    let tx = db.transaction_with_behavior(Immediate)?;
+    check_dataset(&tx, &input.dataset)?;
+    let existing = run(&tx)?;
+    let revision = authoring(&tx)?;
+    let new_preview = existing.as_ref().is_none_or(|r| {
+        r.id != input.run
+            && (r.phase == "stale"
+                || (matches!(r.phase.as_str(), "ready" | "preparing") && r.authoring != revision))
+    });
+    if new_preview {
+        ensure!(
+            tx.execute(
+                "INSERT OR IGNORE INTO book_miss_preparations VALUES (?1)",
+                [&input.run]
+            )? == 1,
+            Conflict("run_changed")
+        );
+        let now = Utc::now();
+        let last_day = now.with_timezone(&Local).date_naive();
+        let first_day = last_day
+            .checked_sub_days(Days::new(29))
+            .context("Invalid backfill date")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO book_miss_run
+             (singleton,run,phase,as_of,first_day,last_day,authoring,cutoff,future_after)
+             VALUES(1,?1,'preparing',?2,?3,?4,?5,?6,?6)",
+            params![
+                input.run,
+                now.timestamp(),
+                first_day.to_string(),
+                last_day.to_string(),
+                revision,
+                job_store::archive_end(&tx)?
+            ],
+        )?;
+    }
+    let reply = header(&tx)?;
+    tx.commit()?;
+    Ok(reply)
+}
+
+pub fn apply(db: &mut Connection, input: RunCommand) -> Result<Value> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    check_dataset(&tx, &input.dataset)?;
+    let saved = run(&tx)?.ok_or(Conflict("not_prepared"))?;
+    ensure!(saved.id == input.run, Conflict("run_changed"));
+    match saved.phase.as_str() {
+        "ready" => {
+            if saved.authoring != authoring(&tx)? {
+                tx.execute(
+                    "UPDATE book_miss_run SET phase='stale' WHERE singleton=1",
+                    [],
+                )?;
+                tx.commit()?;
+                return Err(Conflict("book_changed").into());
+            }
+            tx.execute(
+                "UPDATE book_miss_run SET phase='applying' WHERE singleton=1",
+                [],
+            )?;
+        }
+        "done" | "applying" => {}
+        "stale" => return Err(Conflict("book_changed").into()),
+        _ => return Err(Conflict("not_prepared").into()),
+    }
+    let reply = header(&tx)?;
+    tx.commit()?;
+    Ok(reply)
+}
+
+fn uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn header(db: &Connection) -> Result<Value> {
+    let Some(run) = run(db)? else {
+        return Ok(json!({"state":"not_prepared","automatic_enabled":false}));
+    };
+    let phase =
+        if matches!(run.phase.as_str(), "ready" | "preparing") && run.authoring != authoring(db)? {
+            "stale"
+        } else {
+            &run.phase
+        };
+    let mut counts = json!({"backfill":{},"future":{}});
+    let mut stmt =
+        db.prepare("SELECT cohort,result,count FROM book_miss_counts WHERE run=?1 AND count>0")?;
+    let mut rows = stmt.query([&run.id])?;
+    while let Some(row) = rows.next()? {
+        let cohort: String = row.get(0)?;
+        let result: String = row.get(1)?;
+        counts[&cohort][&result] = json!(row.get::<_, i64>(2)?);
+    }
+    Ok(json!({"run":run.id,"state":phase,"as_of":run.as_of,
+        "first_day":run.first_day,"last_day":run.last_day,
+        "archive_cutoff":run.cutoff,"scanned":run.scanned,"unknown_date":run.unknown_date,
+        "outside_window":run.outside_window,"automatic_enabled":enabled(db)?,"counts":counts}))
+}
+
+pub fn status(db: &Connection, input: StatusQuery) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    check_dataset(&tx, &input.dataset)?;
+    let mut reply = header(&tx)?;
+    let Some(id) = reply["run"].as_str() else {
+        return Ok(reply);
+    };
+    let mut stmt = tx.prepare(
+        "SELECT ordinal,game_id,cohort,day,played_at,result,detail FROM book_miss_item
+         WHERE run=?1 AND ordinal>?2 ORDER BY ordinal LIMIT 33",
+    )?;
+    let mut rows = stmt.query(params![id, input.after.max(0)])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        let detail: String = row.get(6)?;
+        items.push(
+            json!({"ordinal":row.get::<_,i64>(0)?,"game_id":row.get::<_,String>(1)?,
+            "cohort":row.get::<_,String>(2)?,"day":row.get::<_,String>(3)?,
+            "played_at":row.get::<_,Option<i64>>(4)?,"result":row.get::<_,String>(5)?,
+            "detail":serde_json::from_str::<Value>(&detail)?}),
+        );
+    }
+    let more = items.len() > 32;
+    items.truncate(32);
+    reply["next_after"] = if more {
+        items.last().unwrap()["ordinal"].clone()
+    } else {
+        Value::Null
+    };
+    reply["items"] = json!(items);
+    Ok(reply)
+}
+
+struct Chronology {
+    day: String,
+    timestamp: Option<i64>,
+}
+
+fn chronology(origin: &MissOrigin) -> Option<Chronology> {
+    let day = origin.source_date.as_deref()?.parse::<NaiveDate>().ok()?;
+    let utc = origin
+        .source_time
+        .as_deref()
+        .and_then(|time| time.parse::<NaiveTime>().ok())
+        .map(|time| day.and_time(time).and_utc());
+    Some(Chronology {
+        day: utc
+            .map_or(day, |time| time.with_timezone(&Local).date_naive())
+            .to_string(),
+        timestamp: utc.map(|time| time.timestamp()),
+    })
+}
+
+impl Chronology {
+    fn exclusion(&self, run: &Run, cohort: &str, now: i64) -> Option<&'static str> {
+        if cohort == BACKFILL {
+            return (self.day < run.first_day
+                || self.day > run.last_day
+                || self.timestamp.is_some_and(|time| time > run.as_of))
+            .then_some("outside_window");
+        }
+        let today = DateTime::from_timestamp(now, 0)
+            .expect("current date")
+            .with_timezone(&Local)
+            .date_naive()
+            .to_string();
+        if self.day < run.last_day
+            || self.day > today
+            || self
+                .timestamp
+                .is_some_and(|time| time <= run.as_of || time > now)
+        {
+            return Some("outside_window");
+        }
+        if self.day == run.last_day && self.timestamp.is_none() {
+            return Some("indeterminate_activation_day");
+        }
+        None
+    }
+}
+
+struct Item {
+    ordinal: i64,
+    game_id: String,
+    day: String,
+    played_at: Option<i64>,
+    result: &'static str,
+    preview: Option<String>,
+    detail: Value,
+}
+
+impl Item {
+    fn from_archive(
+        tx: &Connection,
+        run: &Run,
+        cohort: &str,
+        revision: i64,
+        book: &mut Cache,
+        game: job_store::ArchiveGame,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let origin = games::miss_origin(tx, &game.id)?;
+        let date = chronology(&origin);
+        let mut item = Self {
+            ordinal: game.ordinal,
+            game_id: game.id,
+            day: date.as_ref().map_or("", |d| &d.day).into(),
+            played_at: date.as_ref().and_then(|d| d.timestamp),
+            result: "unknown_date",
+            preview: None,
+            detail: json!({"origin":origin}),
+        };
+        let Some(date) = date else { return Ok(item) };
+        if let Some(reason) = date.exclusion(run, cohort, Utc::now().timestamp()) {
+            item.result = reason;
+            return Ok(item);
+        }
+        let game = games::read(tx, &item.game_id)?;
+        let current = book.current(tx, revision, deadline)?;
+        match current.evaluate(&game.mainline, game.learner, deadline)? {
+            Decision::NoMiss { reason, ply } => {
+                item.result = reason;
+                item.detail["ply"] = json!(ply);
+            }
+            Decision::Miss {
+                ply,
+                played,
+                target,
+            } => {
+                let (apply, existing) = opening_miss::prepare_book(
+                    tx,
+                    item.game_id.clone(),
+                    *target.clone(),
+                    ply,
+                    json!({"ply":ply,"played_uci":played,"origin":origin}),
+                )?;
+                let (_, _, introduced) = apply.book_expectation();
+                item.result = if existing.is_some() {
+                    "already_processed"
+                } else if introduced {
+                    "selected_again"
+                } else {
+                    "selected_introduction"
+                };
+                item.detail["ply"] = json!(ply);
+                item.detail["played_uci"] = json!(played);
+                item.detail["target"] = json!(target);
+                item.detail["planned_effect"] = json!(if introduced {
+                    "again"
+                } else {
+                    "introduction_priority"
+                });
+                if let Some(receipt) = existing {
+                    item.detail["receipt_request"] = receipt["request_id"].clone();
+                } else {
+                    item.preview = Some(serde_json::to_string(&apply)?);
+                }
+            }
+        }
+        Ok(item)
+    }
+
+    fn persist(&self, db: &Connection, run: &str, cohort: &str) -> Result<()> {
+        db.execute(
+            "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,played_at,result,preview,detail)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![run,cohort,self.ordinal,self.game_id,self.day,self.played_at,self.result,self.preview,
+                serde_json::to_string(&self.detail)?],
+        )?;
+        Ok(())
+    }
+}
+
+pub fn turn(db: &Connection, writer: &Writer, book: &mut Cache, deadline: Instant) -> Result<bool> {
+    let tx = db.unchecked_transaction()?;
+    let Some(saved) = run(&tx)? else {
+        return Ok(false);
+    };
+    let automatic = enabled(&tx)?;
+    if matches!(saved.phase.as_str(), "preparing" | "ready") && authoring(&tx)? != saved.authoring {
+        tx.commit()?;
+        writer.background_until(deadline, move |db| {
+            db.execute("UPDATE book_miss_run SET phase='stale' WHERE run=?1 AND phase IN ('preparing','ready')",
+                [&saved.id])?;
+            Ok(())
+        })?;
+        return Ok(true);
+    }
+    match saved.phase.as_str() {
+        "preparing" => prepare_page(tx, writer, book, saved, BACKFILL, deadline),
+        "applying" => apply_one(tx, writer, saved, BACKFILL, deadline),
+        "done" if automatic => {
+            if apply_one(tx, writer, saved, FUTURE, deadline)? {
+                return Ok(true);
+            }
+            let tx = db.unchecked_transaction()?;
+            let Some(saved) = run(&tx)? else {
+                return Ok(false);
+            };
+            prepare_page(tx, writer, book, saved, FUTURE, deadline)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn prepare_page(
+    tx: rusqlite::Transaction<'_>,
+    writer: &Writer,
+    book: &mut Cache,
+    saved: Run,
+    cohort: &'static str,
+    deadline: Instant,
+) -> Result<bool> {
+    let revision = authoring(&tx)?;
+    let after = if cohort == BACKFILL {
+        saved.scan_after
+    } else {
+        saved.future_after
+    };
+    let through = if cohort == BACKFILL {
+        saved.cutoff
+    } else {
+        i64::MAX
+    };
+    let page = job_store::archive_page(
+        &tx,
+        after,
+        through,
+        if cohort == BACKFILL { PAGE } else { 1 },
+    )?;
+    if page.is_empty() && cohort == FUTURE {
+        return Ok(false);
+    }
+    let count = page.len();
+    let mut entries = Vec::with_capacity(count);
+    for game in page {
+        entries.push(Item::from_archive(
+            &tx, &saved, cohort, revision, book, game, deadline,
+        )?);
+    }
+    tx.commit()?;
+    writer.background_until(deadline, move |db| {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        let Some(current) = run(&tx)? else {
+            return Ok(false);
+        };
+        if current.id != saved.id
+            || current.phase != saved.phase
+            || revision != authoring(&tx)?
+            || (cohort == BACKFILL && current.scan_after != after)
+            || (cohort == FUTURE && (!enabled(&tx)? || current.future_after != after))
+        {
+            return Ok(false);
+        }
+        let mut skipped = [0, 0];
+        for item in &entries {
+            if cohort == BACKFILL && matches!(item.result, "unknown_date" | "outside_window") {
+                skipped[usize::from(item.result == "outside_window")] += 1;
+            } else {
+                item.persist(&tx, &current.id, cohort)?;
+            }
+        }
+        let last = entries.last().map_or(after, |item| item.ordinal);
+        if cohort == BACKFILL {
+            tx.execute(
+                "UPDATE book_miss_run SET scan_after=?1,scanned=scanned+?2,
+                 unknown_date=unknown_date+?3,outside_window=outside_window+?4,
+                 phase=CASE WHEN ?5 THEN 'ready' ELSE phase END WHERE singleton=1",
+                params![last, count, skipped[0], skipped[1], count < PAGE.into()],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE book_miss_run SET future_after=?1 WHERE singleton=1",
+                [last],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    })
+}
+
+struct Pending {
+    ordinal: i64,
+    preview: String,
+    finalized: Option<String>,
+    detail: String,
+}
+
+fn apply_one(
+    tx: rusqlite::Transaction<'_>,
+    writer: &Writer,
+    saved: Run,
+    cohort: &'static str,
+    deadline: Instant,
+) -> Result<bool> {
+    let pending = tx.query_row(
+        "SELECT ordinal,preview,finalized,detail FROM book_miss_item
+         WHERE run=?1 AND cohort=?2 AND result IN ('selected_again','selected_introduction') ORDER BY day,played_at,ordinal LIMIT 1",
+        (&saved.id,cohort), |r| Ok(Pending {
+            ordinal:r.get(0)?,preview:r.get(1)?,finalized:r.get(2)?,detail:r.get(3)?,
+        }),
+    ).optional()?;
+    tx.commit()?;
+    if pending.is_none() && cohort == FUTURE {
+        return Ok(false);
+    }
+    writer.background_until(deadline, move |db| {
+        let Some(current) = run(db)? else {
+            return Ok(false);
+        };
+        if current.id != saved.id
+            || current.phase != saved.phase
+            || (cohort == FUTURE && !enabled(db)?)
+        {
+            return Ok(false);
+        }
+        let Some(item) = &pending else {
+            db.execute(
+                "UPDATE book_miss_run SET phase='done' WHERE singleton=1",
+                [],
+            )?;
+            return Ok(true);
+        };
+        accept_item(db, &saved.id, cohort, item)
+    })
+}
+
+fn accept_item(db: &mut Connection, run: &str, cohort: &str, item: &Pending) -> Result<bool> {
+    let original: Apply = serde_json::from_str(&item.preview)?;
+    let (card, initial, _) = original.book_expectation();
+    let apply: Apply = if let Some(exact) = &item.finalized {
+        serde_json::from_str(exact)?
+    } else {
+        let mut apply: Apply = serde_json::from_str(&item.preview)?;
+        if cohort == BACKFILL && let Some(version) = db.query_row(
+            "SELECT accepted_version FROM book_miss_chain WHERE run=?1 AND card=?2 AND original_version=?3",
+            params![run,card,initial], |r| r.get(0),
+        ).optional()? {
+            apply.set_book_schedule(version)?;
+        }
+        db.execute(
+            "UPDATE book_miss_item SET finalized=?1 WHERE run=?2 AND cohort=?3 AND ordinal=?4",
+            params![serde_json::to_string(&apply)?, run, cohort, item.ordinal],
+        )?;
+        apply
+    };
+    let mut detail: Value = serde_json::from_str(&item.detail)?;
+    let accepted = apply.accept_book(db, |tx, reply| {
+        let receipt = &reply["receipt"];
+        detail["receipt_request"] = receipt["request_id"].clone();
+        detail["priority"] = receipt["priority"].clone();
+        let result = if reply["delivery"] == "already_processed" {
+            "already_processed"
+        } else if receipt["learning_effect"] == "again" {
+            if cohort == BACKFILL {
+                let accepted = receipt["rating"]["after"]["schedule_version"].as_i64()
+                    .context("Again receipt has no schedule version")?;
+                tx.execute("INSERT INTO book_miss_chain VALUES(?1,?2,?3,?4)
+                    ON CONFLICT(run,card,original_version) DO UPDATE SET accepted_version=excluded.accepted_version",
+                    params![run,card,initial,accepted])?;
+            }
+            "again"
+        } else {
+            "introduction_priority"
+        };
+        record_item(tx,run,cohort,item.ordinal,result,&detail)
+    });
+    if let Err(error) = accepted {
+        let Some(reason) = error.downcast_ref::<opening_miss::Rejected>() else {
+            return Err(error);
+        };
+        detail["conflict"] = json!(reason.code());
+        record_item(db, run, cohort, item.ordinal, "needs_review", &detail)?;
+    }
+    Ok(true)
+}
+
+fn record_item(
+    db: &Connection,
+    run: &str,
+    cohort: &str,
+    ordinal: i64,
+    result: &str,
+    detail: &Value,
+) -> Result<()> {
+    let changed = db.execute("UPDATE book_miss_item SET result=?1,detail=?2
+        WHERE run=?3 AND cohort=?4 AND ordinal=?5 AND result IN ('selected_again','selected_introduction')",
+        params![result,serde_json::to_string(detail)?,run,cohort,ordinal])?;
+    ensure!(changed == 1, "opening book item changed before acceptance");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_provably_later_games_on_activation_day_are_automatic() {
+        let now = Utc::now().timestamp();
+        let day = Local::now().date_naive().to_string();
+        let run = Run {
+            id: "test".into(),
+            phase: "done".into(),
+            as_of: now - 30,
+            first_day: day.clone(),
+            last_day: day.clone(),
+            authoring: 1,
+            cutoff: 0,
+            scan_after: 0,
+            future_after: 0,
+            scanned: 0,
+            unknown_date: 0,
+            outside_window: 0,
+        };
+        for (timestamp, expected) in [
+            (Some(now - 31), Some("outside_window")),
+            (Some(now - 29), None),
+            (None, Some("indeterminate_activation_day")),
+        ] {
+            let game = Chronology {
+                day: day.clone(),
+                timestamp,
+            };
+            assert_eq!(game.exclusion(&run, FUTURE, now), expected);
+        }
+    }
+}

@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Exercise the packaged opening-book workflow with disposable archived games."""
+
+import datetime as dt
+from contextlib import closing, contextmanager
+import json
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+from opening_miss import ClientError, LocalTempo, backfill_status
+
+
+@contextmanager
+def server(binary, database):
+    with closing(socket.socket()) as port:
+        port.bind(("127.0.0.1", 0))
+        number = port.getsockname()[1]
+    address = f"http://127.0.0.1:{number}"
+    with database.with_suffix(".log").open("ab") as log:
+        process = subprocess.Popen([binary, "serve", database, str(number)], stdout=log, stderr=log)
+        try:
+            tempo = LocalTempo(address)
+            wait(lambda: tempo.request("/api/study/counts"), lambda x: not x["preparing"])
+            yield tempo, address
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+
+
+def wait(read, expected, seconds=20):
+    until = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < until:
+        try:
+            last = read()
+            if expected(last):
+                return last
+        except (ClientError, TypeError):
+            pass
+        time.sleep(0.1)
+    raise AssertionError(f"Fixture timed out. Last value: {last}")
+
+
+def sql(database, query, parameters=()):
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute(query, parameters).fetchall()
+
+
+def upload(tempo, database, name, date, moves, precision=False):
+    chronology = ""
+    if precision:
+        clock = dt.datetime.now(dt.timezone.utc)
+        chronology = f'[UTCDate "{clock:%Y.%m.%d}"]\n[UTCTime "{clock:%H:%M:%S}"]\n'
+
+    pgn = (f'[Event "Fixture"]\n[Site "?"]\n[Date "{date}"]\n'
+           f'{chronology}[White "{name}"]\n[Black "Learner"]\n[Result "1-0"]\n\n{moves} 1-0\n')
+    job = tempo.request("/api/games/uploads", {"username": "Learner", "pgn": pgn})["id"]
+    wait(lambda: sql(database, "SELECT status FROM jobs WHERE id=?", (job,)),
+         lambda status: status == [("done",)])
+    return pgn
+
+
+def entry(status, cohort, result):
+    return status.get("counts", {}).get(cohort, {}).get(result, 0)
+
+
+def cli(address, *args):
+    client = Path(__file__).with_name("opening_miss.py")
+    run = subprocess.run([sys.executable, client, "--url", address, "backfill", *args],
+                         capture_output=True, text=True, timeout=100)
+    if run.returncode:
+        raise AssertionError(run.stderr + run.stdout)
+    return json.loads(run.stdout)
+
+
+def main(binary):
+    with tempfile.TemporaryDirectory(prefix="tempo-book-miss-") as folder:
+        database = Path(folder) / "trial.sqlite3"
+        today = dt.date.today()
+        date = lambda delta: (today - dt.timedelta(days=delta)).strftime("%Y.%m.%d")
+        with server(binary, database) as (tempo, address):
+            for name, moves in [
+                ("Open Games", ["e2e4", "e7e5", "g1f3", "b8c6"]),
+                ("Caro Kann", ["e2e4", "c7c6", "d2d4", "d7d5"]),
+            ]:
+                tempo.request("/api/openings", {"name": name, "color": "black",
+                                                 "route": {"fen": "", "moves": moves}})
+            upload(tempo, database, "Unique", date(29), "1. e4 e5 2. Nf3 Nf6")
+            upload(tempo, database, "Ambiguous", date(1), "1. e4 c5")
+            upload(tempo, database, "Followed", date(2), "1. e4 c6 2. d4 d5")
+            upload(tempo, database, "Old", date(30), "1. e4 e5 2. Nf3 Nf6")
+            upload(tempo, database, "Unknown", "????.??.??", "1. e4 e5 2. Nf3 Nf6")
+            prepared = cli(address, "prepare")
+            assert prepared["state"] == "ready", prepared
+            assert prepared["unknown_date"] == prepared["outside_window"] == 1, prepared
+            assert prepared["automatic_enabled"] is False
+            for result in ("selected_introduction", "ambiguous_departure", "followed_book"):
+                assert entry(prepared, "backfill", result) == 1, prepared
+            assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(0,)]
+            time.sleep(1.05)
+            upload(tempo, database, "Crossing", date(0), "1. e4 c6 2. d4 Nf6", precision=True)
+            upload(tempo, database, "Indeterminate", date(0), "1. e4 c6 2. d4 Nf6")
+            assert sql(database, "SELECT count(*) FROM learning") == [(0,)]
+
+        with server(binary, database) as (tempo, address):
+            dataset = tempo.dataset()
+            run = prepared["run"]
+            done = cli(address, "apply", run, "--enable-future")
+            assert done["state"] == "done" and done["automatic_enabled"], done
+            reader = lambda: backfill_status(tempo, dataset)
+            wait(reader, lambda x: entry(x, "future", "introduction_priority") == 1)
+            wait(reader, lambda x: entry(x, "future", "indeterminate_activation_day") == 1)
+            assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(2,)]
+            assert sql(database, "SELECT count(*) FROM learning") == [(0,)]
+            assert cli(address, "prepare")["run"] == run
+            assert cli(address, "apply", run)["state"] == "done"
+
+            next_input = {"after": None}
+            for move in ("e7e5", "b8c6"):
+                issued = wait(lambda: tempo.request("/api/study/next", next_input), bool)
+                assert issued["introduction_move"] == move, issued
+                reply = tempo.request("/api/study/answer",
+                                      {"dataset": dataset, "attempt": issued["attempt"], "played": move})
+                assert reply.get("rating") == "Good", reply
+                next_input = {"after": issued["attempt"], "dataset": dataset}
+
+            tempo.request("/api/settings/book-misses", {"dataset": dataset, "enabled": False})
+            pgn = upload(tempo, database, "WhilePaused", date(0), "1. e4 e5 2. Nf3 Nf6", precision=True)
+            assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(2,)]
+
+        with server(binary, database) as (tempo, _):
+            assert tempo.request("/api/settings/book-misses")["enabled"] is False
+            assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(2,)]
+            tempo.request("/api/settings/book-misses", {"dataset": dataset, "enabled": True})
+            again = wait(lambda: backfill_status(tempo, dataset), lambda x: entry(x, "future", "again") == 1)
+            assert entry(again, "backfill", "introduction_priority") == 1, again
+            ids = sql(database, "SELECT game_id FROM book_miss_item WHERE result='again'")
+            assert len(ids) == 1
+            duplicate = tempo.request("/api/games/uploads", {"username": "Learner", "pgn": pgn})["id"]
+            wait(lambda: sql(database, "SELECT status FROM jobs WHERE id=?", (duplicate,)),
+                 lambda status: status == [("done",)])
+            upload(tempo, database, "LaterOld", date(10), "1. e4 e5 2. Nf3 Nf6")
+            wait(lambda: backfill_status(tempo, dataset), lambda x: entry(x, "future", "outside_window") == 1)
+            assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(3,)]
+    print("Book-miss CLI, date window, restart, Study introduction, future Again, disable, and duplicate import passed.")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve())

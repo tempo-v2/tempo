@@ -1,3 +1,4 @@
+mod book_miss;
 mod capture_publication;
 mod catalog;
 mod chess;
@@ -21,6 +22,7 @@ mod learning;
 mod legacy;
 mod lichess_catalog;
 mod lichess_play;
+mod opening_book;
 mod opening_engine;
 mod opening_miss;
 mod opening_priority;
@@ -103,6 +105,13 @@ type ApiResult = std::result::Result<Json<Value>, ApiError>;
 struct ApiError(anyhow::Error);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(error) = self.0.downcast_ref::<book_miss::Conflict>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":error.0,"error":error.to_string()})),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<opening_miss::Rejected>() {
             use opening_miss::Rejected::*;
             let status = match error {
@@ -546,6 +555,44 @@ async fn capture_context(State(app): State<App>) -> ViewResult {
         Ok(json!({"dataset":db::dataset(db)?}))
     })
     .await
+}
+
+async fn prepare_book_misses(
+    State(app): State<App>,
+    Json(input): Json<book_miss::RunCommand>,
+) -> ApiResult {
+    write_db(app, move |db| book_miss::prepare(db, input)).await
+}
+
+async fn apply_book_misses(
+    State(app): State<App>,
+    Json(input): Json<book_miss::RunCommand>,
+) -> ApiResult {
+    write_db(app, move |db| book_miss::apply(db, input)).await
+}
+
+async fn book_miss_status(
+    State(app): State<App>,
+    Query(input): Query<book_miss::StatusQuery>,
+) -> ViewResult {
+    optional_view(app, optional_read::Reader::BookMissStatus, move |db| {
+        book_miss::status(db, input)
+    })
+    .await
+}
+
+async fn book_miss_settings(State(app): State<App>) -> ViewResult {
+    optional_view(app, optional_read::Reader::BookMissSettings, |db| {
+        book_miss::settings(db)
+    })
+    .await
+}
+
+async fn save_book_miss_settings(
+    State(app): State<App>,
+    Json(input): Json<book_miss::SettingsCommand>,
+) -> ApiResult {
+    write_db(app, move |db| book_miss::save_settings(db, input)).await
 }
 
 async fn preview_opening_miss(
@@ -1210,6 +1257,16 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             "/api/openings/pgn",
             post(preview_opening).layer(pgn_body_limit),
         )
+        .route("/api/openings/book-backfill", get(book_miss_status))
+        .route(
+            "/api/openings/book-backfill/prepare",
+            post(prepare_book_misses),
+        )
+        .route("/api/openings/book-backfill/apply", post(apply_book_misses))
+        .route(
+            "/api/settings/book-misses",
+            get(book_miss_settings).post(save_book_miss_settings),
+        )
         .route("/api/openings/misses/preview", post(preview_opening_miss))
         .route("/api/openings/misses", post(accept_opening_miss))
         .route(
@@ -1457,6 +1514,11 @@ mod preview_tests {
                 .is_success()
         );
         for (method, path) in [
+            (reqwest::Method::GET, "/api/openings/book-backfill"),
+            (reqwest::Method::POST, "/api/openings/book-backfill/prepare"),
+            (reqwest::Method::POST, "/api/openings/book-backfill/apply"),
+            (reqwest::Method::GET, "/api/settings/book-misses"),
+            (reqwest::Method::POST, "/api/settings/book-misses"),
             (reqwest::Method::POST, "/api/openings/misses/preview"),
             (reqwest::Method::POST, "/api/openings/misses"),
             (

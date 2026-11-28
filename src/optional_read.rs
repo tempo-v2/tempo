@@ -57,11 +57,13 @@ pub enum Reader {
     OpeningMissReceipt,
     OpeningPriorityStatus,
     StudyAddition,
+    BookMissStatus,
+    BookMissSettings,
 }
 
 impl Reader {
     fn slot(self) -> &'static Semaphore {
-        const LANES: usize = Reader::StudyAddition as usize + 1;
+        const LANES: usize = Reader::BookMissSettings as usize + 1;
         static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
         &SLOTS[self as usize]
     }
