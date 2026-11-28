@@ -18,6 +18,7 @@ use std::{
 
 pub const MAX_PGN: usize = 64 * 1024 * 1024;
 const GAME_TURN: Duration = Duration::from_secs(60);
+const BOOK_MISS_TURN: Duration = Duration::from_secs(15);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
@@ -82,7 +83,20 @@ pub fn worker(path: &Path, writer: Writer, staging: Staging) -> Result<()> {
     }
     let client = Provider::client()?;
     let mut failed: Option<FailedTurn> = None;
+    let mut opening_book = crate::opening_book::Cache::default();
+    let mut book_retry = Instant::now();
     loop {
+        let mut book_progress = false;
+        if Instant::now() >= book_retry {
+            let deadline = Instant::now() + BOOK_MISS_TURN;
+            match db.book_miss_turn(&writer, &mut opening_book, deadline) {
+                Ok(progress) => book_progress = progress,
+                Err(error) => {
+                    eprintln!("Opening miss recovery: {error:#}");
+                    book_retry = Instant::now() + CLAIM_WAIT;
+                }
+            }
+        }
         let prior = failed.clone();
         let admission_deadline = Instant::now() + CLAIM_WAIT;
         match writer.background_until(admission_deadline, move |db| {
@@ -111,7 +125,9 @@ pub fn worker(path: &Path, writer: Writer, staging: Staging) -> Result<()> {
             }
             Ok(None) => {
                 failed = None;
-                std::thread::sleep(Duration::from_secs(1));
+                if !book_progress {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
             Err(error) => {
                 eprintln!("Games worker could not claim work: {error}");

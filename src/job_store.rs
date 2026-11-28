@@ -349,6 +349,37 @@ pub struct ArchiveGame {
     pub id: String,
 }
 
+pub fn archive_end(db: &Connection) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT coalesce(max(ordinal),0) FROM games", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+pub fn archive_page(
+    db: &Connection,
+    after: i64,
+    through: i64,
+    limit: u8,
+) -> Result<Vec<ArchiveGame>> {
+    ensure!(
+        (1..=ARCHIVE_RESUME_PAGE).contains(&limit),
+        "invalid archive page size"
+    );
+    let mut query = db.prepare_cached(
+        "SELECT ordinal,id FROM games
+             WHERE ordinal>?1 AND ordinal<=?2 ORDER BY ordinal LIMIT ?3",
+    )?;
+    let rows = query.query_map(params![after, through, limit], |row| {
+        Ok(ArchiveGame {
+            ordinal: row.get(0)?,
+            id: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub struct JobReads(Connection);
 impl JobReads {
     pub fn open(path: &Path) -> Result<Self> {
@@ -403,29 +434,22 @@ impl JobReads {
     }
 
     pub fn archive_end(&self) -> Result<i64> {
-        Ok(self
-            .0
-            .query_row("SELECT coalesce(max(ordinal),0) FROM games", [], |row| {
-                row.get(0)
-            })?)
+        archive_end(&self.0)
     }
 
     pub fn archive_page(&self, after: i64, through: i64, limit: u8) -> Result<Vec<ArchiveGame>> {
-        ensure!(
-            (1..=ARCHIVE_RESUME_PAGE).contains(&limit),
-            "invalid archive page size"
-        );
-        let mut query = self.0.prepare_cached(
-            "SELECT ordinal,id FROM games
-             WHERE ordinal>?1 AND ordinal<=?2 ORDER BY ordinal LIMIT ?3",
-        )?;
-        let rows = query.query_map(params![after, through, limit], |row| {
-            Ok(ArchiveGame {
-                ordinal: row.get(0)?,
-                id: row.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        archive_page(&self.0, after, through, limit)
+    }
+
+    pub fn book_miss_turn(
+        &self,
+        writer: &crate::writer::Writer,
+        cache: &mut crate::opening_book::Cache,
+        deadline: Instant,
+    ) -> Result<bool> {
+        self.within_turn(deadline, || {
+            crate::book_miss::turn(&self.0, writer, cache, deadline)
+        })
     }
 
     pub fn archive_ordinal(&self, id: &str) -> Result<i64> {

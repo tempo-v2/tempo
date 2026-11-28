@@ -70,6 +70,11 @@ pub enum Source {
     Manual {
         event_id: String,
     },
+    AuthoredBook {
+        game_id: String,
+        repertoire_id: String,
+        ply: usize,
+    },
     ArchivedGame {
         game_id: String,
         repertoire_id: String,
@@ -89,7 +94,7 @@ struct Archived<'a> {
 impl Source {
     fn archived(&self) -> Option<Archived<'_>> {
         match self {
-            Self::Manual { .. } => None,
+            Self::Manual { .. } | Self::AuthoredBook { .. } => None,
             Self::ArchivedGame {
                 game_id,
                 repertoire_id,
@@ -115,6 +120,8 @@ impl Source {
     fn validate(&self) -> Result<()> {
         let valid = match self {
             Self::Manual { event_id } => uuid(event_id),
+            // Only the book worker can mint this source after validating its evidence.
+            Self::AuthoredBook { .. } => false,
             Self::ArchivedGame {
                 game_id,
                 repertoire_id,
@@ -144,6 +151,11 @@ impl Source {
         match self {
             Self::Manual { event_id } => json!([dataset, "manual", event_id.to_ascii_lowercase()]),
             Self::ArchivedGame {
+                game_id,
+                repertoire_id,
+                ..
+            }
+            | Self::AuthoredBook {
                 game_id,
                 repertoire_id,
                 ..
@@ -408,6 +420,7 @@ pub enum Prepared {
     Apply(Box<Apply>),
 }
 
+#[derive(Deserialize, Serialize)]
 pub struct Apply {
     command: Command,
     fingerprint: String,
@@ -470,6 +483,78 @@ impl Command {
     }
 }
 
+/// Build a delivery from the worker's current authored-book witness. Public
+/// commands cannot construct this source via the preview or apply endpoints.
+pub(crate) fn prepare_book(
+    db: &Connection,
+    game_id: String,
+    target: MissTarget,
+    ply: usize,
+    evidence: Value,
+) -> Result<(Apply, Option<Value>)> {
+    let mut event = [0u8; 16];
+    rand::fill(&mut event);
+    let hex = event.map(|b| format!("{b:02x}")).concat();
+    let request_id = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
+    let source = Source::AuthoredBook {
+        game_id,
+        repertoire_id: target.repertoire_id.clone(),
+        ply,
+    };
+    let command = Command {
+        contract_version: CONTRACT,
+        dataset: db::dataset(db)?,
+        request_id,
+        expected: current_expected(db, &target)?,
+        source,
+        target,
+        provenance: Provenance::default(),
+    };
+    let event = command
+        .source
+        .event(&command.dataset, &command.target.position_id);
+    let existing = read_event(db, &event)?.map(|delivery| delivery.receipt);
+    let seen_event = existing.is_some();
+    let fingerprint = blake3::hash(&serde_json::to_vec(&command)?)
+        .to_hex()
+        .to_string();
+    Ok((
+        Apply {
+            command,
+            fingerprint,
+            event,
+            evidence,
+            seen_event,
+        },
+        existing,
+    ))
+}
+
+impl Apply {
+    pub(crate) fn book_expectation(&self) -> (&str, i64, bool) {
+        (
+            &self.command.target.card_id,
+            self.command.expected.schedule_version,
+            self.command.expected.learning_state == LearningState::Introduced,
+        )
+    }
+
+    pub(crate) fn set_book_schedule(&mut self, version: i64) -> Result<()> {
+        self.command.expected.schedule_version = version;
+        self.fingerprint = blake3::hash(&serde_json::to_vec(&self.command)?)
+            .to_hex()
+            .to_string();
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 struct Memory {
     stability: f64,
@@ -502,6 +587,23 @@ impl Apply {
     }
 
     fn accept_with_steps(self, db: &mut Connection, steps: u64) -> Result<Value> {
+        self.accept_and_record(db, steps, |_, _| Ok(()))
+    }
+
+    pub(crate) fn accept_book(
+        self,
+        db: &mut Connection,
+        record: impl FnOnce(&Connection, &Value) -> Result<()>,
+    ) -> Result<Value> {
+        self.accept_and_record(db, VM_LIMIT - 1_000, record)
+    }
+
+    fn accept_and_record(
+        self,
+        db: &mut Connection,
+        steps: u64,
+        record: impl FnOnce(&Connection, &Value) -> Result<()>,
+    ) -> Result<Value> {
         let before = db.total_changes();
         let tx = db.transaction_with_behavior(Immediate)?;
         let mut remaining = steps;
@@ -512,7 +614,14 @@ impl Apply {
                 remaining == 0
             }),
         );
-        let result = self.accept_bounded(&tx, before);
+        let result = self.accept_bounded(&tx, before).and_then(|reply| {
+            record(&tx, &reply)?;
+            ensure!(
+                tx.total_changes() - before <= WRITE_LIMIT,
+                "opening miss exceeds its write bound"
+            );
+            Ok(reply)
+        });
         // An interruption can invalidate the whole transaction. Remove the
         // handler before the outer transaction commits or rolls back.
         tx.progress_handler(0, None::<fn() -> bool>);

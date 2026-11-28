@@ -23,6 +23,7 @@ MANIFEST_LIMIT = 1000
 RETRY_DELAYS = (0.25, 0.5, 1, 2, 4)
 MISSES = "/api/openings/misses"
 GOALS = "/api/openings/introduction-priorities"
+BACKFILL = "/api/openings/book-backfill"
 PAUSE_CARD = {"learning_changed", "eligibility_changed", "target_in_active_study",
               "target_changed", "authoring_changed"}
 STOP_BATCH = {"stale_dataset", "idempotency_conflict"}
@@ -463,6 +464,68 @@ def apply_entries(tempo, stream, journal, entries, finalized, outcomes):
     return 2 if rejected or skipped else 0
 
 
+def backfill_status(tempo, dataset, after=0):
+    query = urllib.parse.urlencode({"dataset": dataset, "after": after})
+    return tempo.request(f"{BACKFILL}?{query}")
+
+
+def wait_backfill(tempo, dataset, phase, run):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        try:
+            result = backfill_status(tempo, dataset)
+        except (TransportError, ReplyError) as error:
+            if isinstance(error, ReplyError) and error.status != 503:
+                raise
+            time.sleep(0.5)
+            continue
+        if result.get("run") != run:
+            raise ClientError("The backfill changed. Read its current status.")
+        if result["state"] != phase:
+            return result
+        time.sleep(0.5)
+    return backfill_status(tempo, dataset)
+
+
+def backfill(tempo, args):
+    dataset = tempo.dataset()
+    if args.action == "status":
+        result = backfill_status(tempo, dataset, args.after)
+    elif args.action == "prepare":
+        current = backfill_status(tempo, dataset)
+        if current["state"] in {"not_prepared", "stale"}:
+            request = {"dataset": dataset, "run": str(uuid.uuid4())}
+            try:
+                current = tempo.request(f"{BACKFILL}/prepare", request)
+            except TransportError:
+                current = backfill_status(tempo, dataset)
+                if "run" not in current or current["state"] == "stale":
+                    current = tempo.request(f"{BACKFILL}/prepare", request)
+        result = wait_backfill(tempo, dataset, "preparing", current["run"])
+    else:
+        request = {"dataset": dataset, "run": str(uuid.UUID(args.run))}
+        try:
+            result = tempo.request(f"{BACKFILL}/apply", request)
+        except TransportError:
+            result = backfill_status(tempo, dataset)
+            if result.get("run") != request["run"] or result["state"] not in {"applying", "done"}:
+                print(json.dumps(result, indent=2))
+                return 3
+        if args.enable_future:
+            endpoint = "/api/settings/book-misses"
+            try:
+                tempo.request(endpoint, {"dataset": dataset, "enabled": True})
+            except TransportError:
+                if tempo.request(endpoint).get("enabled") is not True:
+                    raise
+        result = wait_backfill(tempo, dataset, "applying", request["run"])
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if result["state"] in {"preparing", "applying"}:
+        return 3
+    return 2 if (result["state"] == "stale" or
+                 result.get("counts", {}).get("backfill", {}).get("needs_review", 0)) else 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", required=True, help="Tempo's loopback HTTP address")
@@ -478,9 +541,20 @@ def main(argv=None):
     identity.add_argument("--goal", type=int)
     cancel = sub.add_parser("cancel-priority", help="withdraw the goal's uncommitted priority")
     cancel.add_argument("goal", type=int)
+    book_run = sub.add_parser("backfill", help="process one 30-day archived opening book window")
+    book_actions = book_run.add_subparsers(dest="action", required=True)
+    book_actions.add_parser("prepare", help="freeze and preview the 30-day window")
+    book_apply = book_actions.add_parser("apply", help="apply the reviewed run")
+    book_apply.add_argument("run", help="run UUID returned by prepare")
+    book_apply.add_argument("--enable-future", action="store_true",
+                            help="enable the Settings preference for later archive arrivals")
+    book_status = book_actions.add_parser("status", help="read counters and one page of outcomes")
+    book_status.add_argument("--after", type=int, default=0, help="next_after from the prior page")
     args = parser.parse_args(argv)
     try:
         tempo = LocalTempo(args.url)
+        if args.operation == "backfill":
+            return backfill(tempo, args)
         if args.operation == "prepare":
             return prepare(tempo, args.selections, args.manifest)
         if args.operation == "apply":

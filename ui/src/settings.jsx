@@ -27,6 +27,7 @@ export function Settings({ sounds }) {
       Board sounds
     </label>
     <DailyQueueSettings />
+    <BookMissSettings />
     <section aria-labelledby="game-account-settings">
       <h2 id="game-account-settings">Game accounts</h2>
       <form onSubmit={async (e) => {
@@ -45,6 +46,48 @@ export function Settings({ sounds }) {
         <button onClick={() => retryRead((n) => n + 1)}>Retry usernames</button></p>}
       {error && <p className="error" role="alert">{error}</p>}
     </section>
+  </section>;
+}
+
+function BookMissSettings() {
+  const [settings, setSettings] = useState(null);
+  const [attempt, retry] = useState(0);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => visibleRead(async (signal) => {
+    try {
+      const saved = await readView("settings/book-misses", signal);
+      if (!signal.aborted) {
+        setSettings(saved);
+        setError("");
+      }
+    } catch (failure) {
+      if (!signal.aborted) setError(failure.message);
+    }
+  }), [attempt]);
+
+  return <section aria-labelledby="book-miss-settings">
+    <h2 id="book-miss-settings">Opening misses from games</h2>
+    <label className="settings-toggle">
+      <input type="checkbox" checked={settings?.enabled ?? false}
+        disabled={!settings?.can_enable || saving} onChange={async (event) => {
+          const enabled = event.target.checked;
+          setSaving(true);
+          setError("");
+          try {
+            setSettings(await api("settings/book-misses", { dataset: settings.dataset, enabled }));
+          } catch (failure) {
+            setError(failure.message);
+            retry((n) => n + 1);
+          } finally {
+            setSaving(false);
+          }
+        }} />
+      Automatic opening-miss recovery
+    </label>
+    {settings && !settings.can_enable && <p>Start the 30-day backfill before enabling this setting.</p>}
+    {error && <p role="alert">{error} <button onClick={() => retry((n) => n + 1)}>Reload setting</button></p>}
   </section>;
 }
 
