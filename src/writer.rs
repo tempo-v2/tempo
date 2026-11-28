@@ -382,7 +382,7 @@ mod tests {
         let mut recovery = tokio::task::spawn_blocking(move || {
             let submitted = Instant::now();
             let mut claimed = Some(claimed);
-            claim_writer.recovery_until(submitted + WAIT_LIMIT, &signal, |db| {
+            claim_writer.recovery_until(submitted + WAIT_LIMIT, &signal, move |db| {
                 claimed.take().unwrap().send(submitted.elapsed()).unwrap();
                 gate.recv()?;
                 let started = Instant::now();
