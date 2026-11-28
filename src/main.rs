@@ -1096,6 +1096,47 @@ fn lock_database(db: &Path) -> Result<std::fs::File> {
     Ok(lock)
 }
 
+fn start_game_workers(
+    db: &Path,
+    writer: &writer::Writer,
+    staging: &uploads::Staging,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    #[cfg(test)] configure_recovery_reader: Option<book_miss::ReaderSetup>,
+) -> std::io::Result<(
+    std::thread::JoinHandle<()>,
+    Option<std::thread::JoinHandle<()>>,
+)> {
+    let worker_db = db.to_owned();
+    let worker_writer = writer.clone();
+    let worker_staging = staging.clone();
+    let game_shutdown = shutdown.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let games = std::thread::Builder::new()
+        .name("games-worker".into())
+        .spawn(move || {
+            let _runtime = runtime.enter();
+            if let Err(error) =
+                jobs::worker(&worker_db, worker_writer, worker_staging, game_shutdown)
+            {
+                eprintln!("Games worker stopped: {error:#}");
+            }
+        })?;
+    let recovery = match book_miss::start(
+        db.to_owned(),
+        writer.clone(),
+        shutdown,
+        #[cfg(test)]
+        configure_recovery_reader,
+    ) {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            eprintln!("Could not start opening miss recovery: {error:#}");
+            None
+        }
+    };
+    Ok((games, recovery))
+}
+
 async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
     ensure!(
@@ -1148,20 +1189,20 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         })?;
     daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe());
     let staging = uploads::Staging::start(&db)?;
-    if !without_worker {
-        let worker_db = db.clone();
-        let worker_writer = writer.clone();
-        let worker_staging = staging.clone();
-        let runtime = tokio::runtime::Handle::current();
-        std::thread::Builder::new()
-            .name("games-worker".into())
-            .spawn(move || {
-                let _runtime = runtime.enter();
-                if let Err(error) = jobs::worker(&worker_db, worker_writer, worker_staging) {
-                    eprintln!("Games worker stopped: {error:#}");
-                }
-            })?;
-    }
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let recovery = if without_worker {
+        None
+    } else {
+        start_game_workers(
+            &db,
+            &writer,
+            &staging,
+            shutdown.subscribe(),
+            #[cfg(test)]
+            None,
+        )?
+        .1
+    };
     let mut runtime = Runtime::new(db, writer, staging);
     runtime.shutdown = shutdown;
     match tactic_worker_socket::start(&runtime.database, runtime.writer.clone()) {
@@ -1171,14 +1212,13 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         Err(error) => eprintln!("Tactic worker handoff unavailable: {error:#}"),
     }
     let shutdown = runtime.shutdown.clone();
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let runtime = Arc::new(runtime);
     let desktop_stop = shutdown.subscribe();
     let private_stop = shutdown.subscribe();
     let desktop = axum::serve(listener, router(&path, port, runtime.clone()))
         .with_graceful_shutdown(wait_for_shutdown(desktop_stop));
     println!("Tempo at http://127.0.0.1:{port}");
-    tokio::try_join!(
+    let served = tokio::try_join!(
         async { desktop.await },
         async {
             if let Some((listener, access)) = private
@@ -1195,8 +1235,17 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             shutdown.send_replace(true);
             Ok::<_, io::Error>(())
         }
-    )?;
-    Ok(())
+    );
+    shutdown.send_replace(true);
+    if let Some(worker) = recovery
+        && !matches!(
+            tokio::task::spawn_blocking(move || worker.join()).await,
+            Ok(Ok(()))
+        )
+    {
+        eprintln!("Opening miss recovery stopped unexpectedly");
+    }
+    served.map(|_| ()).map_err(Into::into)
 }
 
 async fn wait_for_shutdown(mut signal: tokio::sync::watch::Receiver<bool>) {
@@ -1469,6 +1518,10 @@ async fn main() -> Result<()> {
         ),
     }
 }
+
+#[cfg(test)]
+#[path = "book_miss/worker_tests.rs"]
+mod book_recovery_tests;
 
 #[cfg(test)]
 mod preview_tests {

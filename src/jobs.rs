@@ -18,7 +18,6 @@ use std::{
 
 pub const MAX_PGN: usize = 64 * 1024 * 1024;
 const GAME_TURN: Duration = Duration::from_secs(60);
-const BOOK_MISS_TURN: Duration = Duration::from_secs(15);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
@@ -69,9 +68,14 @@ pub fn valid_user(user: &str) -> Result<&str> {
     Ok(user)
 }
 
-pub fn worker(path: &Path, writer: Writer, staging: Staging) -> Result<()> {
+pub fn worker(
+    path: &Path,
+    writer: Writer,
+    staging: Staging,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     let db = JobReads::open(path)?;
-    loop {
+    while !*shutdown.borrow() {
         match writer.background_until(Instant::now() + CLAIM_WAIT, job_store::recover_running) {
             Ok(128) => {}
             Ok(_) => break,
@@ -83,20 +87,7 @@ pub fn worker(path: &Path, writer: Writer, staging: Staging) -> Result<()> {
     }
     let client = Provider::client()?;
     let mut failed: Option<FailedTurn> = None;
-    let mut opening_book = crate::opening_book::Cache::default();
-    let mut book_retry = Instant::now();
-    loop {
-        let mut book_progress = false;
-        if Instant::now() >= book_retry {
-            let deadline = Instant::now() + BOOK_MISS_TURN;
-            match db.book_miss_turn(&writer, &mut opening_book, deadline) {
-                Ok(progress) => book_progress = progress,
-                Err(error) => {
-                    eprintln!("Opening miss recovery: {error:#}");
-                    book_retry = Instant::now() + CLAIM_WAIT;
-                }
-            }
-        }
+    while !*shutdown.borrow() {
         let prior = failed.clone();
         let admission_deadline = Instant::now() + CLAIM_WAIT;
         match writer.background_until(admission_deadline, move |db| {
@@ -125,9 +116,7 @@ pub fn worker(path: &Path, writer: Writer, staging: Staging) -> Result<()> {
             }
             Ok(None) => {
                 failed = None;
-                if !book_progress {
-                    std::thread::sleep(Duration::from_secs(1));
-                }
+                std::thread::sleep(Duration::from_secs(1));
             }
             Err(error) => {
                 eprintln!("Games worker could not claim work: {error}");
@@ -135,6 +124,7 @@ pub fn worker(path: &Path, writer: Writer, staging: Staging) -> Result<()> {
             }
         }
     }
+    Ok(())
 }
 
 /// Each worker turn either seals one immutable game analysis or applies one

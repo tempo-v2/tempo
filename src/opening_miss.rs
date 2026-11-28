@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const CONTRACT: u8 = 1;
-const WRITE_LIMIT: u64 = 128;
+pub(crate) const WRITE_LIMIT: u64 = 128;
 const VM_LIMIT: u64 = 2_000_000;
 
 #[derive(Debug)]
@@ -587,24 +587,26 @@ impl Apply {
     }
 
     fn accept_with_steps(self, db: &mut Connection, steps: u64) -> Result<Value> {
-        self.accept_and_record(db, steps, |_, _| Ok(()))
+        let before = db.total_changes();
+        self.accept_and_record(db, before, steps, |_, _| Ok(()))
     }
 
     pub(crate) fn accept_book(
         self,
         db: &mut Connection,
+        turn_start: u64,
         record: impl FnOnce(&Connection, &Value) -> Result<()>,
     ) -> Result<Value> {
-        self.accept_and_record(db, VM_LIMIT - 1_000, record)
+        self.accept_and_record(db, turn_start, VM_LIMIT - 1_000, record)
     }
 
     fn accept_and_record(
         self,
         db: &mut Connection,
+        before: u64,
         steps: u64,
         record: impl FnOnce(&Connection, &Value) -> Result<()>,
     ) -> Result<Value> {
-        let before = db.total_changes();
         let tx = db.transaction_with_behavior(Immediate)?;
         let mut remaining = steps;
         tx.progress_handler(

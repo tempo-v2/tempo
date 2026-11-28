@@ -12,11 +12,19 @@ use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{
+    path::PathBuf,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
 
 const PAGE: u8 = 24;
 const BACKFILL: &str = "backfill";
 const FUTURE: &str = "future";
+const TURN_LIMIT: Duration = Duration::from_secs(15);
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+const RETRY_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub struct Conflict(pub &'static str);
@@ -348,8 +356,9 @@ impl Item {
         revision: i64,
         book: &mut Cache,
         game: job_store::ArchiveGame,
-        deadline: Instant,
+        stopping: &dyn Fn() -> bool,
     ) -> Result<Self> {
+        ensure!(!stopping(), "Opening miss preparation stopped");
         let origin = games::miss_origin(tx, &game.id)?;
         let date = chronology(&origin);
         let mut item = Self {
@@ -367,8 +376,8 @@ impl Item {
             return Ok(item);
         }
         let game = games::read(tx, &item.game_id)?;
-        let current = book.current(tx, revision, deadline)?;
-        match current.evaluate(&game.mainline, game.learner, deadline)? {
+        let current = book.current(tx, revision, stopping)?;
+        match current.evaluate(&game.mainline, game.learner, stopping)? {
             Decision::NoMiss { reason, ply } => {
                 item.result = reason;
                 item.detail["ply"] = json!(ply);
@@ -422,7 +431,103 @@ impl Item {
     }
 }
 
-pub fn turn(db: &Connection, writer: &Writer, book: &mut Cache, deadline: Instant) -> Result<bool> {
+#[cfg(test)]
+pub type ReaderSetup = Box<dyn FnOnce(&Connection) + Send>;
+
+pub fn start(
+    path: PathBuf,
+    writer: Writer,
+    shutdown: watch::Receiver<bool>,
+    #[cfg(test)] configure_reader: Option<ReaderSetup>,
+) -> std::io::Result<JoinHandle<()>> {
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("tempo-book-recovery".into())
+        .spawn(move || {
+            let _runtime = runtime.enter();
+            worker(
+                path,
+                writer,
+                shutdown,
+                #[cfg(test)]
+                configure_reader,
+            );
+        })
+}
+
+fn worker(
+    path: PathBuf,
+    writer: Writer,
+    mut shutdown: watch::Receiver<bool>,
+    #[cfg(test)] mut configure_reader: Option<ReaderSetup>,
+) {
+    let runtime = tokio::runtime::Handle::current();
+    let mut read = None;
+    let mut book = Cache::default();
+    while !*shutdown.borrow() {
+        let turn = Turn {
+            writer: &writer,
+            deadline: Instant::now() + TURN_LIMIT,
+            shutdown: &shutdown,
+        };
+        let result = (|| {
+            if read.is_none() {
+                let connection = db::Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                #[cfg(test)]
+                if let Some(configure) = configure_reader.take() {
+                    configure(&connection);
+                }
+                read = Some(connection);
+            }
+            turn.read(read.as_ref().expect("opened recovery reader"), &mut book)
+        })();
+        let delay = match result {
+            Ok(true) => continue,
+            Ok(false) => IDLE_WAIT,
+            Err(_) if *shutdown.borrow() => break,
+            Err(error) => {
+                eprintln!("Opening miss recovery: {error:#}");
+                RETRY_WAIT
+            }
+        };
+        let _ = runtime.block_on(async {
+            tokio::time::timeout(delay, shutdown.wait_for(|stopping| *stopping)).await
+        });
+    }
+}
+
+struct Turn<'a> {
+    writer: &'a Writer,
+    deadline: Instant,
+    shutdown: &'a watch::Receiver<bool>,
+}
+
+impl Turn<'_> {
+    fn stopping(&self) -> bool {
+        Instant::now() >= self.deadline || *self.shutdown.borrow()
+    }
+
+    fn read(&self, db: &Connection, book: &mut Cache) -> Result<bool> {
+        let (deadline, shutdown) = (self.deadline, self.shutdown.clone());
+        db.progress_handler(
+            1_000,
+            Some(move || Instant::now() >= deadline || *shutdown.borrow()),
+        );
+        let result = turn(db, book, self);
+        db.progress_handler(0, None::<fn() -> bool>);
+        result
+    }
+
+    fn write(
+        &self,
+        apply: impl FnMut(&mut Connection) -> Result<bool> + Send + 'static,
+    ) -> Result<bool> {
+        self.writer
+            .recovery_until(self.deadline, self.shutdown, apply)
+    }
+}
+
+fn turn(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
     let tx = db.unchecked_transaction()?;
     let Some(saved) = run(&tx)? else {
         return Ok(false);
@@ -430,25 +535,26 @@ pub fn turn(db: &Connection, writer: &Writer, book: &mut Cache, deadline: Instan
     let automatic = enabled(&tx)?;
     if matches!(saved.phase.as_str(), "preparing" | "ready") && authoring(&tx)? != saved.authoring {
         tx.commit()?;
-        writer.background_until(deadline, move |db| {
-            db.execute("UPDATE book_miss_run SET phase='stale' WHERE run=?1 AND phase IN ('preparing','ready')",
-                [&saved.id])?;
-            Ok(())
-        })?;
-        return Ok(true);
+        return turn.write(move |db| {
+            Ok(db.execute(
+                "UPDATE book_miss_run SET phase='stale'
+                 WHERE run=?1 AND phase IN ('preparing','ready')",
+                [&saved.id],
+            )? != 0)
+        });
     }
     match saved.phase.as_str() {
-        "preparing" => prepare_page(tx, writer, book, saved, BACKFILL, deadline),
-        "applying" => apply_one(tx, writer, saved, BACKFILL, deadline),
+        "preparing" => prepare_page(tx, book, saved, BACKFILL, turn),
+        "applying" => apply_one(tx, saved, BACKFILL, turn),
         "done" if automatic => {
-            if apply_one(tx, writer, saved, FUTURE, deadline)? {
+            if apply_one(tx, saved, FUTURE, turn)? {
                 return Ok(true);
             }
             let tx = db.unchecked_transaction()?;
             let Some(saved) = run(&tx)? else {
                 return Ok(false);
             };
-            prepare_page(tx, writer, book, saved, FUTURE, deadline)
+            prepare_page(tx, book, saved, FUTURE, turn)
         }
         _ => Ok(false),
     }
@@ -456,11 +562,10 @@ pub fn turn(db: &Connection, writer: &Writer, book: &mut Cache, deadline: Instan
 
 fn prepare_page(
     tx: rusqlite::Transaction<'_>,
-    writer: &Writer,
     book: &mut Cache,
     saved: Run,
     cohort: &'static str,
-    deadline: Instant,
+    turn: &Turn<'_>,
 ) -> Result<bool> {
     let revision = authoring(&tx)?;
     let after = if cohort == BACKFILL {
@@ -486,11 +591,17 @@ fn prepare_page(
     let mut entries = Vec::with_capacity(count);
     for game in page {
         entries.push(Item::from_archive(
-            &tx, &saved, cohort, revision, book, game, deadline,
+            &tx,
+            &saved,
+            cohort,
+            revision,
+            book,
+            game,
+            &|| turn.stopping(),
         )?);
     }
     tx.commit()?;
-    writer.background_until(deadline, move |db| {
+    turn.write(move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         let Some(current) = run(&tx)? else {
             return Ok(false);
@@ -503,6 +614,7 @@ fn prepare_page(
         {
             return Ok(false);
         }
+        let writes_before = tx.total_changes();
         let mut skipped = [0, 0];
         for item in &entries {
             if cohort == BACKFILL && matches!(item.result, "unknown_date" | "outside_window") {
@@ -525,6 +637,10 @@ fn prepare_page(
                 [last],
             )?;
         }
+        ensure!(
+            tx.total_changes() - writes_before <= opening_miss::WRITE_LIMIT,
+            "Opening miss preparation exceeds its write bound"
+        );
         tx.commit()?;
         Ok(true)
     })
@@ -539,10 +655,9 @@ struct Pending {
 
 fn apply_one(
     tx: rusqlite::Transaction<'_>,
-    writer: &Writer,
     saved: Run,
     cohort: &'static str,
-    deadline: Instant,
+    turn: &Turn<'_>,
 ) -> Result<bool> {
     let pending = tx.query_row(
         "SELECT ordinal,preview,finalized,detail FROM book_miss_item
@@ -555,7 +670,7 @@ fn apply_one(
     if pending.is_none() && cohort == FUTURE {
         return Ok(false);
     }
-    writer.background_until(deadline, move |db| {
+    turn.write(move |db| {
         let Some(current) = run(db)? else {
             return Ok(false);
         };
@@ -577,6 +692,7 @@ fn apply_one(
 }
 
 fn accept_item(db: &mut Connection, run: &str, cohort: &str, item: &Pending) -> Result<bool> {
+    let turn_start = db.total_changes();
     let original: Apply = serde_json::from_str(&item.preview)?;
     let (card, initial, _) = original.book_expectation();
     let apply: Apply = if let Some(exact) = &item.finalized {
@@ -596,7 +712,7 @@ fn accept_item(db: &mut Connection, run: &str, cohort: &str, item: &Pending) -> 
         apply
     };
     let mut detail: Value = serde_json::from_str(&item.detail)?;
-    let accepted = apply.accept_book(db, |tx, reply| {
+    let accepted = apply.accept_book(db, turn_start, |tx, reply| {
         let receipt = &reply["receipt"];
         detail["receipt_request"] = receipt["request_id"].clone();
         detail["priority"] = receipt["priority"].clone();

@@ -9,7 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 const WAITING: usize = 8;
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
@@ -56,11 +56,29 @@ impl<T> Admission<T> {
             Err(_) => self.reply.await?,
         }
     }
+
+    async fn wait_until_shutdown(self, mut shutdown: watch::Receiver<bool>) -> Result<T> {
+        let claim = self.claim.clone();
+        let mut reply = std::pin::pin!(self.wait());
+        tokio::select! {
+            result = &mut reply => result,
+            _ = shutdown.wait_for(|stopping| *stopping) => {
+                if claim.compare_exchange(
+                    WAITING_FOR_CLAIM, EXPIRED, Ordering::AcqRel, Ordering::Acquire
+                ).is_ok() {
+                    Err(Unavailable.into())
+                } else {
+                    reply.await
+                }
+            }
+        }
+    }
 }
 
 struct Proposal {
     deadline: Instant,
     claim: Arc<AtomicU8>,
+    shutdown: Option<watch::Receiver<bool>>,
     apply: Apply,
 }
 #[derive(Default)]
@@ -108,6 +126,7 @@ impl Writer {
                         }
                     };
                     let claimed = Instant::now() < proposal.deadline
+                        && !proposal.shutdown.is_some_and(|shutdown| *shutdown.borrow())
                         && proposal
                             .claim
                             .compare_exchange(
@@ -128,13 +147,14 @@ impl Writer {
         background: bool,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<Admission<T>> {
-        self.submit_before(background, Instant::now() + WAIT_LIMIT, apply)
+        self.submit_before(background, Instant::now() + WAIT_LIMIT, None, apply)
     }
 
     fn submit_before<T: Send + 'static>(
         &self,
         background: bool,
         deadline: Instant,
+        shutdown: Option<watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<Admission<T>> {
         let (send, receive) = oneshot::channel();
@@ -159,6 +179,7 @@ impl Writer {
         let proposal = Proposal {
             deadline,
             claim: claim.clone(),
+            shutdown,
             apply: Box::new(move |db, timely| {
                 let result = if timely {
                     apply(db)
@@ -204,6 +225,7 @@ impl Writer {
             state.forecast = Some(Proposal {
                 deadline,
                 claim: claim.clone(),
+                shutdown: None,
                 apply: Box::new(move |db, timely| {
                     let _ = send.send(if timely {
                         apply(db)
@@ -231,16 +253,45 @@ impl Writer {
         deadline: Instant,
         apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.background_before(deadline, None, apply)
+    }
+
+    /// A shutdown retires only unclaimed recovery work.
+    pub fn recovery_until<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        shutdown: &watch::Receiver<bool>,
+        apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.background_before(deadline, Some(shutdown), apply)
+    }
+
+    fn background_before<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        shutdown: Option<&watch::Receiver<bool>>,
+        apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let timer = tokio::runtime::Handle::current();
         let apply = Arc::new(Mutex::new(apply));
         loop {
             let now = Instant::now();
-            ensure!(now < deadline, Unavailable);
+            ensure!(
+                now < deadline && !shutdown.is_some_and(|s| *s.borrow()),
+                Unavailable
+            );
             let work = apply.clone();
-            let result = self.submit_before(true, (now + WAIT_LIMIT).min(deadline), move |db| {
-                (work.lock().unwrap())(db)
+            let result = self.submit_before(
+                true,
+                (now + WAIT_LIMIT).min(deadline),
+                shutdown.cloned(),
+                move |db| (work.lock().unwrap())(db),
+            );
+            let outcome = result.and_then(|admission| match shutdown {
+                Some(signal) => timer.block_on(admission.wait_until_shutdown(signal.clone())),
+                None => timer.block_on(admission.wait()),
             });
-            match result.and_then(|admission| timer.block_on(admission.wait())) {
+            match outcome {
                 Err(error) if error.is::<Unavailable>() => {
                     std::thread::sleep(
                         deadline
