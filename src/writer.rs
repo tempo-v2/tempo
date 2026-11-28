@@ -125,8 +125,11 @@ impl Writer {
                             state.forecast.take().unwrap()
                         }
                     };
+                    // Do not let shutdown complete between observing the
+                    // running state and claiming its last possible write.
+                    let shutdown = proposal.shutdown.as_ref().map(watch::Receiver::borrow);
                     let claimed = Instant::now() < proposal.deadline
-                        && !proposal.shutdown.is_some_and(|shutdown| *shutdown.borrow())
+                        && !shutdown.as_ref().is_some_and(|stopping| **stopping)
                         && proposal
                             .claim
                             .compare_exchange(
@@ -136,6 +139,7 @@ impl Writer {
                                 Ordering::Acquire,
                             )
                             .is_ok();
+                    drop(shutdown);
                     (proposal.apply)(&mut db, claimed);
                 }
             })?;
