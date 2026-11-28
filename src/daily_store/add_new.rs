@@ -185,17 +185,22 @@ pub(super) fn turn(db: &Connection, writer: &Writer, now: i64) -> Result<bool> {
     if clock.current_day.as_ref() != Some(&today) {
         return Ok(false);
     }
-    // Only the migration's deliberately closed introduction day overrides a
-    // zero Settings allowance.
-    let cutover: bool = tx.query_row(
-        "SELECT cutover_day IS ?1 FROM daily_clock",
+    // Day opening suppresses both regular allowances for the migration hold.
+    // A retained day with a regular allowance was already opened for intake.
+    let cutover_closed: bool = tx.query_row(
+        "SELECT c.cutover_day IS d.day AND d.opening_limit=0 AND d.tactic_limit=0
+         FROM daily_day d CROSS JOIN daily_clock c WHERE d.day=?1",
         [&today],
         |row| row.get(0),
     )?;
     let opening = request.kind == "opening";
-    if cutover || opening && day.opening_paused {
+    if cutover_closed || opening && day.opening_paused {
         tx.commit()?;
-        let outcome = if cutover { "unavailable" } else { "paused" };
+        let outcome = if cutover_closed {
+            "unavailable"
+        } else {
+            "paused"
+        };
         writer.background_until(deadline, move |db| {
             finish(db, &request.request, outcome, None)
         })?;

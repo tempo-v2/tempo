@@ -2529,6 +2529,9 @@ mod tests {
         )?;
         while !queue_store::seed_batch(&mut db)? {}
         prepare_test_day(&mut db, now)?;
+        // Reproduce the retained day that already had a regular allowance
+        // when Add more encountered a matching migration marker.
+        db.execute("UPDATE daily_clock SET cutover_day=?1", [&today])?;
         let writer = Writer::start(db, None)?;
         let input = serde_json::from_value::<add_new::Command>(json!({
             "request":"aabbccddeeff0123aabbccddeeff0123","day":today,"dataset":dataset,
