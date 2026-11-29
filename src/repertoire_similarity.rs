@@ -417,13 +417,13 @@ struct BrowseReply {
     coverage: Coverage,
 }
 
-pub async fn browse(app: SimilarityBrowse, request: BrowseRequest) -> crate::ViewResult {
+pub async fn browse(database: std::path::PathBuf, request: BrowseRequest) -> crate::ViewResult {
     use axum::response::IntoResponse;
     let position =
         PositionIr::parse(&request.fen).map_err(|error| crate::ApiError(error.into()))?;
     let bytes = crate::optional_read::read_until(
         crate::optional_read::Reader::RepertoireSimilarity,
-        app.database.clone(),
+        database.clone(),
         move |db, stopped| {
             let tx = db.transaction()?;
             let snapshot = snapshot(&tx, &request.repertoire_id, &request.color)?;
@@ -449,15 +449,4 @@ pub async fn browse(app: SimilarityBrowse, request: BrowseRequest) -> crate::Vie
         bytes,
     )
         .into_response())
-}
-
-#[derive(Clone)]
-pub(crate) struct SimilarityBrowse {
-    database: std::path::PathBuf,
-}
-
-impl SimilarityBrowse {
-    pub(crate) fn new(database: std::path::PathBuf) -> Self {
-        Self { database }
-    }
 }

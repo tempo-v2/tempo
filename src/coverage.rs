@@ -180,7 +180,6 @@ pub fn backfill_views(db: &Connection) -> Result<()> {
 pub mod review;
 mod scan;
 pub use catalog::authored_reply_revision as revision;
-pub(crate) use scan::ScanOperations;
 pub use scan::{ScanFailure, start};
 
 #[derive(Default, Deserialize)]
@@ -272,9 +271,9 @@ fn studied_coverage(db: &Connection, id: &str) -> Result<f64> {
         .sum())
 }
 
-pub async fn read(app: ReportOperations, id: String, page: Page) -> ViewResult {
+pub async fn read(database: std::path::PathBuf, id: String, page: Page) -> ViewResult {
     crate::application::read_view(
-        app.database.clone(),
+        database.clone(),
         optional_read::Reader::Coverage,
         move |c| {
             let tx = c.transaction()?;
@@ -286,9 +285,9 @@ pub async fn read(app: ReportOperations, id: String, page: Page) -> ViewResult {
     .await
 }
 
-pub async fn gaps(app: ReportOperations, id: String, page: Page) -> ViewResult {
+pub async fn gaps(database: std::path::PathBuf, id: String, page: Page) -> ViewResult {
     crate::application::read_view(
-        app.database.clone(),
+        database.clone(),
         optional_read::Reader::CoverageGaps,
         move |c| {
             let tx = c.transaction()?;
@@ -298,9 +297,9 @@ pub async fn gaps(app: ReportOperations, id: String, page: Page) -> ViewResult {
     .await
 }
 
-pub async fn studied(app: ReportOperations, id: String) -> ViewResult {
+pub async fn studied(database: std::path::PathBuf, id: String) -> ViewResult {
     crate::application::read_view(
-        app.database.clone(),
+        database.clone(),
         optional_read::Reader::CoverageStudied,
         move |c| {
             let tx = c.transaction()?;
@@ -330,7 +329,12 @@ pub struct Apply {
     command: String,
 }
 
-pub async fn apply(app: ReportOperations, id: String, input: Apply) -> ApiResult {
+pub async fn apply(
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    id: String,
+    input: Apply,
+) -> ApiResult {
     static APPLY: Semaphore = Semaphore::const_new(1);
     let permit = APPLY
         .try_acquire()
@@ -341,7 +345,7 @@ pub async fn apply(app: ReportOperations, id: String, input: Apply) -> ApiResult
             input.command.len() == 36 && input.command.is_ascii(),
             "Invalid apply command"
         );
-        let mut db = Database::read(&app.database)?;
+        let mut db = Database::read(&database)?;
         let tx = db.transaction()?;
         let prior: Option<(String,usize)> = tx.query_row(
             "SELECT a.report,i.card_count FROM applied_forecast a JOIN coverage_rank_input i ON i.report_id=a.report WHERE command=?1",
@@ -361,8 +365,8 @@ pub async fn apply(app: ReportOperations, id: String, input: Apply) -> ApiResult
         let reply=json!({"id":id,"command":input.command,"cards":reach.len()});
         let order=crate::opening_rank::StagedOrder::prepare(&tx,&id,&reach)?;
         tx.commit()?;
-        let bank = order.stage(&app.writer)?;
-        app.writer.background(move |c| {
+        let bank = order.stage(&writer)?;
+        writer.background(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             ensure!(
                 revision(&tx, &scan.repertoire)? == rev,
@@ -388,18 +392,6 @@ pub async fn apply(app: ReportOperations, id: String, input: Apply) -> ApiResult
     .map_err(|e| ApiError(e.into()))?
     .map_err(ApiError)?;
     Ok(Json(reply))
-}
-
-#[derive(Clone)]
-pub(crate) struct ReportOperations {
-    database: std::path::PathBuf,
-    writer: crate::writer::Writer,
-}
-
-impl ReportOperations {
-    pub(crate) fn new(database: std::path::PathBuf, writer: crate::writer::Writer) -> Self {
-        Self { database, writer }
-    }
 }
 
 #[cfg(test)]

@@ -140,18 +140,13 @@ macro_rules! operation_state {
 // These operations have existing persistence owners. Keep their resources
 // private and expose only the selected owner operation to the HTTP route.
 macro_rules! owned_operation {
-    ($name:ident, $owner:ty, $call:path, ($($arg:ident: $kind:ty),*) -> $reply:ty) => {
-        pub(super) struct $name($owner);
-
-        impl FromRef<App> for $name {
-            fn from_ref(app: &App) -> Self {
-                Self(<$owner>::from_ref(app))
-            }
-        }
+    ($name:ident { $($field:ident: $resource:ty),+ }, $call:path,
+        ($($arg:ident: $kind:ty),*) -> $reply:ty) => {
+        operation_state!($name { $($field: $resource),+ });
 
         impl $name {
             pub(super) async fn call(self, $($arg: $kind),*) -> $reply {
-                $call(self.0, $($arg),*).await
+                $call($(self.$field),+, $($arg),*).await
             }
         }
     };
@@ -966,75 +961,20 @@ impl OpponentMove {
     }
 }
 
-impl FromRef<App> for crate::coverage::ReportOperations {
-    fn from_ref(app: &App) -> Self {
-        Self::new(app.database.clone(), app.writer.clone())
-    }
-}
-
-impl FromRef<App> for crate::gap_edit::EditOperations {
-    fn from_ref(app: &App) -> Self {
-        Self::new(
-            app.database.clone(),
-            app.writer.clone(),
-            app.content_preparation.clone(),
-        )
-    }
-}
-
-impl FromRef<App> for crate::study_move_review::ReviewOperations {
-    fn from_ref(app: &App) -> Self {
-        Self::new(
-            app.database.clone(),
-            app.writer.clone(),
-            app.content_preparation.clone(),
-            app.opening_engine.clone(),
-        )
-    }
-}
-
-impl FromRef<App> for crate::coverage::ScanOperations {
-    fn from_ref(app: &App) -> Self {
-        Self::new(
-            app.database.clone(),
-            app.writer.clone(),
-            app.shutdown.clone(),
-        )
-    }
-}
-
-impl FromRef<App> for crate::coverage::review::GapReviewOperations {
-    fn from_ref(app: &App) -> Self {
-        Self::new(app.database.clone(), app.opening_engine.clone())
-    }
-}
-
-impl FromRef<App> for crate::opening_engine::EngineBrowse {
-    fn from_ref(app: &App) -> Self {
-        Self::new(app.opening_engine.clone())
-    }
-}
-
-impl FromRef<App> for crate::repertoire_similarity::SimilarityBrowse {
-    fn from_ref(app: &App) -> Self {
-        Self::new(app.database.clone())
-    }
-}
-
-owned_operation!(CoverageReport, crate::coverage::ReportOperations, crate::coverage::read, (id: String, page: crate::coverage::Page) -> ViewResult);
-owned_operation!(CoverageGaps, crate::coverage::ReportOperations, crate::coverage::gaps, (id: String, page: crate::coverage::Page) -> ViewResult);
-owned_operation!(CoverageStudied, crate::coverage::ReportOperations, crate::coverage::studied, (id: String) -> ViewResult);
-owned_operation!(ApplyCoverage, crate::coverage::ReportOperations, crate::coverage::apply, (id: String, input: crate::coverage::Apply) -> ApiResult);
-owned_operation!(StartCoverage, crate::coverage::ScanOperations, crate::coverage::start, (scan: crate::coverage::Scan) -> ApiResult);
-owned_operation!(ReviewGap, crate::coverage::review::GapReviewOperations, crate::coverage::review::review, (address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError>);
-owned_operation!(PreviewGapEdit, crate::gap_edit::EditOperations, crate::gap_edit::preview, (input: crate::gap_edit::Preview) -> ApiResult);
-owned_operation!(ReplaceGap, crate::gap_edit::EditOperations, crate::gap_edit::replace, (input: crate::gap_edit::Replace) -> ApiResult);
-owned_operation!(CorrectGap, crate::gap_edit::EditOperations, crate::gap_edit::correct, (input: crate::gap_edit::Correct) -> ApiResult);
-owned_operation!(SaveGap, crate::gap_edit::EditOperations, crate::gap_edit::save, (input: crate::gap_edit::Save) -> ApiResult);
-owned_operation!(GapSaveProgress, crate::gap_edit::EditOperations, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
-owned_operation!(StudyMoveReview, crate::study_move_review::ReviewOperations, crate::study_move_review::read, (address: crate::study_move_review::Address) -> ApiResult);
-owned_operation!(StudyMoveEvidence, crate::study_move_review::ReviewOperations, crate::study_move_review::evidence, (input: crate::study_move_review::Evidence) -> ApiResult);
-owned_operation!(PreviewStudyMoveEdit, crate::study_move_review::ReviewOperations, crate::study_move_review::preview, (edit: crate::study_move_review::Edit) -> ApiResult);
-owned_operation!(ApplyStudyMoveEdit, crate::study_move_review::ReviewOperations, crate::study_move_review::apply, (input: crate::study_move_review::Confirm) -> ApiResult);
-owned_operation!(BrowseEngineMoves, crate::opening_engine::EngineBrowse, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
-owned_operation!(BrowseSimilarMoves, crate::repertoire_similarity::SimilarityBrowse, crate::repertoire_similarity::browse, (request: crate::repertoire_similarity::BrowseRequest) -> crate::ViewResult);
+owned_operation!(CoverageReport { database: PathBuf }, crate::coverage::read, (id: String, page: crate::coverage::Page) -> ViewResult);
+owned_operation!(CoverageGaps { database: PathBuf }, crate::coverage::gaps, (id: String, page: crate::coverage::Page) -> ViewResult);
+owned_operation!(CoverageStudied { database: PathBuf }, crate::coverage::studied, (id: String) -> ViewResult);
+owned_operation!(ApplyCoverage { database: PathBuf, writer: writer::Writer }, crate::coverage::apply, (id: String, input: crate::coverage::Apply) -> ApiResult);
+owned_operation!(StartCoverage { database: PathBuf, writer: writer::Writer, shutdown: tokio::sync::watch::Sender<bool> }, crate::coverage::start, (scan: crate::coverage::Scan) -> ApiResult);
+owned_operation!(ReviewGap { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::coverage::review::review, (address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError>);
+owned_operation!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::gap_edit::preview, (input: crate::gap_edit::Preview) -> ApiResult);
+owned_operation!(ReplaceGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::replace, (input: crate::gap_edit::Replace) -> ApiResult);
+owned_operation!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::gap_edit::correct, (input: crate::gap_edit::Correct) -> ApiResult);
+owned_operation!(SaveGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::save, (input: crate::gap_edit::Save) -> ApiResult);
+owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
+owned_operation!(StudyMoveReview { database: PathBuf }, crate::study_move_review::read, (address: crate::study_move_review::Address) -> ApiResult);
+owned_operation!(StudyMoveEvidence { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::study_move_review::evidence, (input: crate::study_move_review::Evidence) -> ApiResult);
+owned_operation!(PreviewStudyMoveEdit { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::study_move_review::preview, (edit: crate::study_move_review::Edit) -> ApiResult);
+owned_operation!(ApplyStudyMoveEdit { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::study_move_review::apply, (input: crate::study_move_review::Confirm) -> ApiResult);
+owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
+owned_operation!(BrowseSimilarMoves { database: PathBuf }, crate::repertoire_similarity::browse, (request: crate::repertoire_similarity::BrowseRequest) -> crate::ViewResult);

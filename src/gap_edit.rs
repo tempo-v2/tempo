@@ -322,10 +322,14 @@ fn describe_conflict(
     })
 }
 
-async fn prepare_edit(app: &EditOperations, draft: Draft) -> Result<Edit, ApiError> {
-    let path = app.database.clone();
+async fn prepare_edit(
+    database: &std::path::Path,
+    content_preparation: &std::sync::Arc<tokio::sync::Semaphore>,
+    draft: Draft,
+) -> Result<Edit, ApiError> {
+    let path = database.to_path_buf();
     prepare(
-        &app.content_preparation,
+        content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || {
             let mut c = Database::read(&path)?;
@@ -343,15 +347,19 @@ pub struct Preview {
     replacements: opening_replacement::Choices,
 }
 
-pub async fn preview(app: EditOperations, input: Preview) -> ApiResult {
+pub async fn preview(
+    database: std::path::PathBuf,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    input: Preview,
+) -> ApiResult {
     if input.replacements.is_empty() {
-        let edit = prepare_edit(&app, input.draft).await?;
-        check_fresh(&app, edit.repertoire, edit.revision).await?;
+        let edit = prepare_edit(&database, &content_preparation, input.draft).await?;
+        check_fresh(&database, edit.repertoire, edit.revision).await?;
         return Ok(Json(edit.preview));
     }
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let (repertoire, revision, line_revision, view) = prepare(
-        &app.content_preparation,
+        &content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || {
             let mut c = Database::read(&path)?;
@@ -381,8 +389,8 @@ pub async fn preview(app: EditOperations, input: Preview) -> ApiResult {
         },
     )
     .await?;
-    check_fresh(&app, repertoire.clone(), revision).await?;
-    let path = app.database.clone();
+    check_fresh(&database, repertoire.clone(), revision).await?;
+    let path = database.to_path_buf();
     let current = tokio::task::spawn_blocking(move || {
         opening_replacement::revision(&Database::read(&path)?, &repertoire)
     })
@@ -468,7 +476,12 @@ pub struct Replace {
     line_revision: i64,
 }
 
-pub async fn replace(app: EditOperations, input: Replace) -> ApiResult {
+pub async fn replace(
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    input: Replace,
+) -> ApiResult {
     let identity = replacement_id(
         &input.draft,
         &input.replacements,
@@ -481,7 +494,7 @@ pub async fn replace(app: EditOperations, input: Replace) -> ApiResult {
             "Preview and confirm the replacement before saving."
         )));
     }
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let key = identity.clone();
     let prior = tokio::task::spawn_blocking(move || receipt(&Database::read(&path)?, &key))
         .await
@@ -490,9 +503,9 @@ pub async fn replace(app: EditOperations, input: Replace) -> ApiResult {
     if let Some(prior) = prior {
         return Ok(Json(prior));
     }
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let prepared = prepare(
-        &app.content_preparation,
+        &content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || {
             let mut c = Database::read(&path)?;
@@ -523,10 +536,8 @@ pub async fn replace(app: EditOperations, input: Replace) -> ApiResult {
     .await?;
     match prepared {
         Ok((edit, replacement)) => {
-            crate::application::accept(&app.writer, move |c| {
-                commit_replacement(c, edit, replacement)
-            })
-            .await
+            crate::application::accept(&writer, move |c| commit_replacement(c, edit, replacement))
+                .await
         }
         Err(prior) => Ok(Json(prior)),
     }
@@ -563,11 +574,11 @@ fn commit_replacement(
 }
 
 async fn check_fresh(
-    app: &EditOperations,
+    database: &std::path::Path,
     repertoire: String,
     revision: i64,
 ) -> Result<(), ApiError> {
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let current = tokio::task::spawn_blocking(move || {
         coverage::revision(&Database::read(&path)?, &repertoire)
     })
@@ -587,11 +598,15 @@ pub struct Correct {
     movement: Option<String>,
 }
 
-pub async fn correct(app: EditOperations, input: Correct) -> ApiResult {
+pub async fn correct(
+    database: std::path::PathBuf,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    input: Correct,
+) -> ApiResult {
     use anyhow::Context;
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let (repertoire, revision, result) = prepare(
-        &app.content_preparation,
+        &content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || -> Result<_> {
             let mut c = Database::read(&path)?;
@@ -634,7 +649,7 @@ pub async fn correct(app: EditOperations, input: Correct) -> ApiResult {
         },
     )
     .await?;
-    check_fresh(&app, repertoire, revision).await?;
+    check_fresh(&database, repertoire, revision).await?;
     Ok(Json(result))
 }
 
@@ -644,7 +659,12 @@ pub struct Save {
     command: String,
 }
 
-pub async fn save(app: EditOperations, input: Save) -> ApiResult {
+pub async fn save(
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    input: Save,
+) -> ApiResult {
     let identity = chess::id(&[
         "gap-save-v1",
         &serde_json::to_string(&input.draft).map_err(|e| ApiError(e.into()))?,
@@ -652,7 +672,7 @@ pub async fn save(app: EditOperations, input: Save) -> ApiResult {
     if input.command != identity {
         return Err(ApiError(anyhow::anyhow!("Preview this PGN before saving.")));
     }
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let key = identity.clone();
     let prior = tokio::task::spawn_blocking(move || receipt(&Database::read(&path)?, &key))
         .await
@@ -661,9 +681,9 @@ pub async fn save(app: EditOperations, input: Save) -> ApiResult {
     if let Some(prior) = prior {
         return Ok(Json(prior));
     }
-    let edit = prepare_edit(&app, input.draft).await?;
+    let edit = prepare_edit(&database, &content_preparation, input.draft).await?;
     if !edit.batched {
-        return crate::application::accept(&app.writer, move |c| commit(c, edit, true)).await;
+        return crate::application::accept(&writer, move |c| commit(c, edit, true)).await;
     }
     static BATCH_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = BATCH_SLOT
@@ -671,7 +691,7 @@ pub async fn save(app: EditOperations, input: Save) -> ApiResult {
         .map_err(|_| ApiError(writer::Unavailable.into()))?;
     let reply = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        apply_batches(&app.writer, &app.database, edit)
+        apply_batches(&writer, &database, edit)
     })
     .await
     .map_err(|error| ApiError(error.into()))?
@@ -903,9 +923,9 @@ fn batch_turn(
     Ok(result)
 }
 
-pub async fn progress(app: EditOperations, command: String) -> crate::ViewResult {
+pub async fn progress(database: std::path::PathBuf, command: String) -> crate::ViewResult {
     crate::application::read_view(
-        app.database.clone(),
+        database.clone(),
         crate::optional_read::Reader::Coverage,
         move |c| {
             Ok(c.query_row(
@@ -917,27 +937,6 @@ pub async fn progress(app: EditOperations, command: String) -> crate::ViewResult
         },
     )
     .await
-}
-
-#[derive(Clone)]
-pub(crate) struct EditOperations {
-    database: std::path::PathBuf,
-    writer: crate::writer::Writer,
-    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
-}
-
-impl EditOperations {
-    pub(crate) fn new(
-        database: std::path::PathBuf,
-        writer: crate::writer::Writer,
-        content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
-    ) -> Self {
-        Self {
-            database,
-            writer,
-            content_preparation,
-        }
-    }
 }
 
 #[cfg(test)]

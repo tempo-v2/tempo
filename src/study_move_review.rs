@@ -71,36 +71,32 @@ fn matching(db: &Connection, basis: &Basis) -> Result<study_store::CompletedOpen
     Ok(issued)
 }
 
-pub async fn read(app: ReviewOperations, address: Address) -> ApiResult {
-    optional_read::read_value(
-        Reader::StudyMoveReview,
-        app.database.clone(),
-        move |db, _| {
-            let tx = db.transaction()?;
-            let (basis, issued) = current(&tx, &address)?;
-            let repertoire =
-                catalog::repertoire(&tx, &issued.repertoire, &issued.color)?.ok_or(Stale)?;
-            let mut routes = catalog::reply_contexts(
-                &tx,
-                &issued.repertoire,
-                &issued.color,
-                BTreeMap::from([(issued.position.clone(), issued.version)]),
-            )?;
-            let proved_route = routes.routes.remove(&issued.position);
-            let editing = if proved_route.is_some() {
-                "available"
-            } else {
-                "route_unavailable"
-            };
-            let route = proved_route
-                .map(|route| gap_pgn::line_text(&route, &issued.position, &issued.movement))
-                .transpose()?;
-            Ok(Json(json!({
-                "basis": basis, "fen": issued.fen, "issued_move": issued.movement,
-                "repertoire": repertoire.example_line, "route": route, "editing": editing,
-            })))
-        },
-    )
+pub async fn read(database: std::path::PathBuf, address: Address) -> ApiResult {
+    optional_read::read_value(Reader::StudyMoveReview, database.clone(), move |db, _| {
+        let tx = db.transaction()?;
+        let (basis, issued) = current(&tx, &address)?;
+        let repertoire =
+            catalog::repertoire(&tx, &issued.repertoire, &issued.color)?.ok_or(Stale)?;
+        let mut routes = catalog::reply_contexts(
+            &tx,
+            &issued.repertoire,
+            &issued.color,
+            BTreeMap::from([(issued.position.clone(), issued.version)]),
+        )?;
+        let proved_route = routes.routes.remove(&issued.position);
+        let editing = if proved_route.is_some() {
+            "available"
+        } else {
+            "route_unavailable"
+        };
+        let route = proved_route
+            .map(|route| gap_pgn::line_text(&route, &issued.position, &issued.movement))
+            .transpose()?;
+        Ok(Json(json!({
+            "basis": basis, "fen": issued.fen, "issued_move": issued.movement,
+            "repertoire": repertoire.example_line, "route": route, "editing": editing,
+        })))
+    })
     .await
     .map_err(ApiError)
 }
@@ -119,13 +115,17 @@ pub struct Evidence {
     source: Source,
 }
 
-pub async fn evidence(app: ReviewOperations, input: Evidence) -> ApiResult {
+pub async fn evidence(
+    database: std::path::PathBuf,
+    opening_engine: Option<crate::opening_engine::Endpoint>,
+    input: Evidence,
+) -> ApiResult {
     let basis = input.basis.clone();
     let value = match input.source {
         Source::Engine => {
             let issued = optional_read::read_value(
                 Reader::StudyMoveReview,
-                app.database.clone(),
+                database.clone(),
                 move |db, _| {
                     let tx = db.transaction()?;
                     matching(&tx, &basis)
@@ -134,7 +134,7 @@ pub async fn evidence(app: ReviewOperations, input: Evidence) -> ApiResult {
             .await
             .map_err(ApiError)?;
             let reply = opening_engine::evaluate(
-                app.opening_engine.as_ref(),
+                opening_engine.as_ref(),
                 EngineRequest {
                     fen: issued.fen.clone(),
                     mode: EngineMode::ScoredRoots,
@@ -161,7 +161,7 @@ pub async fn evidence(app: ReviewOperations, input: Evidence) -> ApiResult {
         }
         Source::Similarity => optional_read::read_value(
             Reader::RepertoireSimilarity,
-            app.database.clone(),
+            database.clone(),
             move |db, stopped| {
                 let tx = db.transaction()?;
                 let issued = matching(&tx, &basis)?;
@@ -181,7 +181,7 @@ pub async fn evidence(app: ReviewOperations, input: Evidence) -> ApiResult {
         Source::Engine => Reader::StudyMoveReview,
         Source::Similarity => Reader::RepertoireSimilarity,
     };
-    optional_read::read_value(reader, app.database.clone(), move |db, _| {
+    optional_read::read_value(reader, database.clone(), move |db, _| {
         let tx = db.transaction()?;
         matching(&tx, &basis)?;
         Ok(())
@@ -240,11 +240,15 @@ fn plan(db: &Connection, edit: &Edit) -> Result<Replacement> {
     )
 }
 
-pub async fn preview(app: ReviewOperations, edit: Edit) -> ApiResult {
-    let path = app.database.clone();
+pub async fn preview(
+    database: std::path::PathBuf,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    edit: Edit,
+) -> ApiResult {
+    let path = database.clone();
     let basis = edit.basis.clone();
     let result = prepare(
-        &app.content_preparation,
+        &content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || {
             let mut db = Database::read(&path)?;
@@ -262,15 +266,11 @@ pub async fn preview(app: ReviewOperations, edit: Edit) -> ApiResult {
         },
     )
     .await?;
-    optional_read::read_value(
-        Reader::StudyMovePreview,
-        app.database.clone(),
-        move |db, _| {
-            let tx = db.transaction()?;
-            matching(&tx, &basis)?;
-            Ok(())
-        },
-    )
+    optional_read::read_value(Reader::StudyMovePreview, database.clone(), move |db, _| {
+        let tx = db.transaction()?;
+        matching(&tx, &basis)?;
+        Ok(())
+    })
     .await
     .map_err(ApiError)?;
     Ok(Json(result))
@@ -283,18 +283,23 @@ pub struct Confirm {
     command: String,
 }
 
-pub async fn apply(app: ReviewOperations, input: Confirm) -> ApiResult {
+pub async fn apply(
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    input: Confirm,
+) -> ApiResult {
     let command = input.edit.command().map_err(ApiError)?;
     if input.command != command {
         return Err(ApiError(anyhow::anyhow!(
             "Preview the change before confirming."
         )));
     }
-    let path = app.database.clone();
+    let path = database.clone();
     let edit = input.edit;
     let key = command.clone();
     let prepared = prepare(
-        &app.content_preparation,
+        &content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || {
             let mut db = Database::read(&path)?;
@@ -310,10 +315,8 @@ pub async fn apply(app: ReviewOperations, input: Confirm) -> ApiResult {
     .await?;
     match prepared {
         Ok((edit, replacement)) => {
-            crate::application::accept(&app.writer, move |db| {
-                commit(db, &edit, &command, &replacement)
-            })
-            .await
+            crate::application::accept(&writer, move |db| commit(db, &edit, &command, &replacement))
+                .await
         }
         Err(prior) => Ok(Json(prior)),
     }
@@ -340,30 +343,6 @@ fn commit(
     );
     tx.commit()?;
     Ok(receipt)
-}
-
-#[derive(Clone)]
-pub(crate) struct ReviewOperations {
-    database: std::path::PathBuf,
-    writer: crate::writer::Writer,
-    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
-    opening_engine: Option<crate::opening_engine::Endpoint>,
-}
-
-impl ReviewOperations {
-    pub(crate) fn new(
-        database: std::path::PathBuf,
-        writer: crate::writer::Writer,
-        content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
-        opening_engine: Option<crate::opening_engine::Endpoint>,
-    ) -> Self {
-        Self {
-            database,
-            writer,
-            content_preparation,
-            opening_engine,
-        }
-    }
 }
 
 #[cfg(test)]

@@ -77,10 +77,14 @@ struct Choice {
     example: Option<Example>,
 }
 
-pub async fn review(app: GapReviewOperations, address: Address) -> Result<Json<Reply>, ApiError> {
+pub async fn review(
+    database: std::path::PathBuf,
+    opening_engine: Option<crate::opening_engine::Endpoint>,
+    address: Address,
+) -> Result<Json<Reply>, ApiError> {
     let result = match SLOT.try_acquire() {
         Ok(_permit) => {
-            let work = inspect(&app.database, app.opening_engine.as_ref(), &address);
+            let work = inspect(&database, opening_engine.as_ref(), &address);
             match tokio::time::timeout(REVIEW_LIMIT, work).await {
                 Ok(result) => result.map_err(ApiError)?,
                 Err(_) => Review::Unavailable,
@@ -267,24 +271,6 @@ fn rank(board: &Chess, candidates: Option<Vec<Candidate>>, lines: Vec<Root>) -> 
         similarity_available,
         choices,
     })
-}
-
-#[derive(Clone)]
-pub(crate) struct GapReviewOperations {
-    database: std::path::PathBuf,
-    opening_engine: Option<crate::opening_engine::Endpoint>,
-}
-
-impl GapReviewOperations {
-    pub(crate) fn new(
-        database: std::path::PathBuf,
-        opening_engine: Option<crate::opening_engine::Endpoint>,
-    ) -> Self {
-        Self {
-            database,
-            opening_engine,
-        }
-    }
 }
 
 #[cfg(test)]

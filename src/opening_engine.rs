@@ -85,11 +85,14 @@ pub struct BrowseRequest {
     fen: String,
 }
 
-pub async fn browse(app: EngineBrowse, request: BrowseRequest) -> ViewResult {
+pub async fn browse(
+    opening_engine: Option<crate::opening_engine::Endpoint>,
+    request: BrowseRequest,
+) -> ViewResult {
     PositionIr::parse(&request.fen).map_err(|error| ApiError(error.into()))?;
     Ok(Json(
         evaluate(
-            app.opening_engine.as_ref(),
+            opening_engine.as_ref(),
             wire::EngineRequest {
                 fen: request.fen,
                 mode: wire::EngineMode::TopFive,
@@ -121,16 +124,5 @@ pub async fn evaluate(
     match result {
         Ok(Ok(reply)) => reply,
         _ => wire::EngineReply::Unavailable,
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct EngineBrowse {
-    opening_engine: Option<crate::opening_engine::Endpoint>,
-}
-
-impl EngineBrowse {
-    pub(crate) fn new(opening_engine: Option<crate::opening_engine::Endpoint>) -> Self {
-        Self { opening_engine }
     }
 }
