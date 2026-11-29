@@ -266,7 +266,7 @@ fn run(
 pub async fn start(
     database: std::path::PathBuf,
     writer: crate::writer::Writer,
-    shutdown: tokio::sync::watch::Sender<bool>,
+    shutdown: watch::Receiver<bool>,
     scan: Scan,
 ) -> ApiResult {
     let permit = SLOT
@@ -276,7 +276,7 @@ pub async fn start(
     let life = Lifetime {
         deadline: Instant::now() + BUDGET,
         caller,
-        shutdown: shutdown.subscribe(),
+        shutdown,
     };
     let deadline = life.deadline;
     let worker = tokio::task::spawn_blocking(move || {

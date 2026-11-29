@@ -965,7 +965,28 @@ owned_operation!(CoverageReport { database: PathBuf }, crate::coverage::read, (i
 owned_operation!(CoverageGaps { database: PathBuf }, crate::coverage::gaps, (id: String, page: crate::coverage::Page) -> ViewResult);
 owned_operation!(CoverageStudied { database: PathBuf }, crate::coverage::studied, (id: String) -> ViewResult);
 owned_operation!(ApplyCoverage { database: PathBuf, writer: writer::Writer }, crate::coverage::apply, (id: String, input: crate::coverage::Apply) -> ApiResult);
-owned_operation!(StartCoverage { database: PathBuf, writer: writer::Writer, shutdown: tokio::sync::watch::Sender<bool> }, crate::coverage::start, (scan: crate::coverage::Scan) -> ApiResult);
+pub(super) struct StartCoverage {
+    database: PathBuf,
+    writer: writer::Writer,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+impl FromRef<App> for StartCoverage {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            database: app.database.clone(),
+            writer: app.writer.clone(),
+            shutdown: app.shutdown.subscribe(),
+        }
+    }
+}
+
+impl StartCoverage {
+    pub(super) async fn call(self, scan: crate::coverage::Scan) -> ApiResult {
+        crate::coverage::start(self.database, self.writer, self.shutdown, scan).await
+    }
+}
+
 owned_operation!(ReviewGap { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::coverage::review::review, (address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError>);
 owned_operation!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::gap_edit::preview, (input: crate::gap_edit::Preview) -> ApiResult);
 owned_operation!(ReplaceGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::replace, (input: crate::gap_edit::Replace) -> ApiResult);
