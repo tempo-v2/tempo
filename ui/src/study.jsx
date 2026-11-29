@@ -1,12 +1,16 @@
-import { decodeOpeningLine, OpeningLineBoard, recoverOpeningActions, submitOpeningAction } from "./opening_line.jsx";
+import {
+  decodeOpeningLine, finishOpeningHandoff, openingActionDelivery, OpeningLineBoard, recoverOpeningActions,
+  recoverOpeningLeaveAcknowledgements, settledOpeningLeave,
+} from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { decodePuzzle, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
-  answerIntent, answerPayload, importPredecessorAnswer, isMove, nextSavedAnswer, resolveAnswer, saveAnswer,
+  answerIntent, answerPayload, hasOpeningLeave, importPredecessorAnswer, isMove, nextSavedAnswer, resolveAnswer,
+  saveAnswer, savedOpeningLeave,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -217,10 +221,13 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [epoch, setEpoch] = useState(0);
   const [advanceAfter, setAdvanceAfter] = useState(null);
+  const [queuedNext, setQueuedNext] = useState(null);
   const mounted = useRef(true);
+  const covered = useRef(overlayOpen);
   const [openingProgress, setOpeningProgress] = useState(null);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
+  useLayoutEffect(() => { covered.current = overlayOpen; }, [overlayOpen]);
   const reviewing = Boolean(card?.result && reviewOpen === attemptKey);
   const canReview = allowOpeningEdits && card?.kind === "opening" && card.activity_mode === "single_answer";
 
@@ -268,47 +275,102 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     setLoaded(true);
     invalidateCounts.current?.();
   }
-  async function loadNext(payload) {
+  async function requestNext(payload) {
     const body = await api("study/next", payload, undefined, { requireJson: true });
-    const view = decodeStudyReply(body, payload.dataset);
+    return decodeStudyReply(body, payload.dataset);
+  }
+  async function loadNext(payload) {
+    const view = await requestNext(payload);
     if (mounted.current) showCard(view);
+  }
+  async function loadOpeningNext(leave) {
+    const requeue = () => setQueuedNext({ leave });
+    retry.current = requeue;
+    const stillPending = await hasOpeningLeave(leave);
+    if (!mounted.current) return;
+    if (!stillPending) {
+      showCard(null);
+      return;
+    }
+    if (document.hidden || covered.current) {
+      requeue();
+      return;
+    }
+    let view;
+    let staleDataset;
+    try {
+      view = await requestNext({ after: null, dataset: leave.dataset });
+    } catch (error) {
+      if (error.code !== "stale_dataset") throw error;
+      staleDataset = error;
+    }
+    // Once Next is resolved, a journal error only retries cleanup.
+    async function finishNext() {
+      await finishOpeningHandoff(leave);
+      if (!mounted.current) return;
+      if (staleDataset) {
+        retry.current = resumeStudy;
+        throw staleDataset;
+      }
+      showCard(view);
+    }
+    retry.current = finishNext;
+    await finishNext();
   }
   function next(after = null) {
     setAdvanceAfter(null);
     const payload = { after, dataset: card?.dataset };
     return run(() => loadNext(payload));
   }
-  useEffect(() => {
+  const resumeQueuedNext = useEffectEvent(({ leave, ...payload }) => {
+    if (!mounted.current || document.hidden || overlayOpen || waiting.current) return;
+    setQueuedNext(null);
+    void run(leave ? () => loadOpeningNext(leave) : () => loadNext(payload));
+  });
+  useLayoutEffect(() => {
+    if (!queuedNext || overlayOpen || pending) return;
+    const resume = () => resumeQueuedNext(queuedNext);
+    document.addEventListener("visibilitychange", resume);
+    resume();
+    return () => document.removeEventListener("visibilitychange", resume);
+  }, [queuedNext, overlayOpen, pending]);
+
+  async function resumeCurrent() {
+    const active = await loadCurrent();
+    if (!mounted.current) return;
+    if (active !== null) showCard(active);
+    else setQueuedNext({ after: null });
+  }
+  async function resumeStudy() {
+    const knownLeave = await recoverOpeningLeaveAcknowledgements();
+    await importPredecessorAnswer();
+    let intent;
+    while ((intent = await nextSavedAnswer(intent))) {
+      await deliverAnswer(intent);
+    }
+    await recoverPuzzleActions("study");
+    const recoveredLeave = await recoverOpeningActions();
+    const leave = await savedOpeningLeave();
+    if (!mounted.current) return;
+    if (leave) {
+      setQueuedNext({ leave });
+      return;
+    }
+    if (knownLeave || recoveredLeave) {
+      showCard(null);
+      return;
+    }
+    retry.current = resumeCurrent;
+    await resumeCurrent();
+  }
+  useLayoutEffect(() => {
     mounted.current = true;
-    run(async () => {
-      await importPredecessorAnswer();
-      let intent;
-      while ((intent = await nextSavedAnswer(intent))) {
-        await deliverAnswer(intent);
-      }
-      await recoverPuzzleActions("study");
-      await recoverOpeningActions();
-      if (!mounted.current) return;
-      async function resumeCurrent() {
-        const active = await loadCurrent();
-        if (!mounted.current) return;
-        if (active !== null) {
-          showCard(active);
-          return;
-        }
-        const payload = { after: null };
-        const initialNext = () => loadNext(payload);
-        retry.current = initialNext;
-        await initialNext();
-      }
-      retry.current = resumeCurrent;
-      await resumeCurrent();
-    });
     return () => {
       mounted.current = false;
       currentRead.current?.abort();
     };
   }, []);
+  useEffect(() => { void run(resumeStudy); }, []);
   useEffect(() => {
     if (!attemptKey || card.kind === "opening" || card.activity_mode === "full_line") return;
     const request = new AbortController();
@@ -402,26 +464,28 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
-    overlay={overlayOpen} nextButton={nextButton} canEdit={allowOpeningEdits} saveEdit={openingEdit}
+    overlay={overlayOpen} nextButton={nextButton} completionPauseMs={successPauseMs}
+    canEdit={allowOpeningEdits} saveEdit={openingEdit}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
+      const deliver = openingActionDelivery(intent, card);
       return run(async () => {
-        const view = await submitOpeningAction(intent, card);
+        const view = await deliver();
         if (!mounted.current) return;
-        if (view === undefined) {
+        if (view === null) {
+          setCard(null);
+          setLoaded(false);
+          invalidateCounts.current?.();
+          setQueuedNext({ leave: intent });
+        } else if (view === undefined) {
           const refresh = async () => {
             const current = await loadCurrent();
             if (mounted.current) showCard(current);
           };
           retry.current = refresh;
           await refresh();
-        } else if (view === null) {
-          showCard(null);
-          const load = () => loadNext({ after: null, dataset: intent.dataset });
-          retry.current = load;
-          await load();
         } else {
-          showCard(view);
+          showCard(view === settledOpeningLeave ? null : view);
         }
       });
     }}>

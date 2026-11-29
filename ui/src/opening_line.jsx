@@ -1,7 +1,10 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
-import { isMove, nextOpeningAction, resolveOpeningAction, saveOpeningAction, validRepeat } from "./answer-journal.js";
+import {
+  acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningLeave, isMove, nextOpeningAction, resolveOpeningAction,
+  resolveOpeningLeave, saveOpeningAction, validRepeat,
+} from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
@@ -10,6 +13,41 @@ import { StudyMoveReview } from "./study_move_review.jsx";
 const phases = ["prompt", "accepted", "correction", "complete", "changed"];
 const roles = ["scheduled", "recall", "rehearsal", "teach", "replay"];
 const terminal = ["stale_attempt", "stale_dataset", "answer_conflict", "illegal_move"];
+
+// Keep known receipts through guarded Next, including when recovery already
+// read a pending Leave before its acknowledgement committed. A hard reload
+// before that commit can only recover the immutable pending command.
+const acceptedOpeningLeaves = new Map();
+const openingLeaveDeliveries = new Map();
+export const settledOpeningLeave = Symbol("settled opening Leave");
+
+const leaveIdentity = ({ dataset, run, revision }) => JSON.stringify([dataset, run, revision]);
+const knownOpeningLeave = intent => intent.action?.kind === "leave" && acceptedOpeningLeaves.has(leaveIdentity(intent));
+
+function settleOpeningLeave(intent) {
+  const key = leaveIdentity(intent);
+  let accepted = acceptedOpeningLeaves.get(key);
+  if (!accepted) {
+    accepted = { intent, acknowledged: false, commit: null };
+    acceptedOpeningLeaves.set(key, accepted);
+  }
+  if (!accepted.commit) {
+    const settle = accepted.acknowledged ? hasOpeningLeave : acknowledgeOpeningLeave;
+    accepted.commit = settle(accepted.intent).then(hasHandoff => {
+      accepted.acknowledged = hasHandoff;
+      if (!hasHandoff && acceptedOpeningLeaves.get(key) === accepted) acceptedOpeningLeaves.delete(key);
+      return hasHandoff;
+    }).finally(() => { accepted.commit = null; });
+  }
+  return accepted.commit;
+}
+
+export async function finishOpeningHandoff(leave) {
+  const key = leaveIdentity(leave);
+  const accepted = acceptedOpeningLeaves.get(key);
+  await resolveOpeningLeave(leave);
+  if (acceptedOpeningLeaves.get(key) === accepted) acceptedOpeningLeaves.delete(key);
+}
 
 export function decodeOpeningLine(body, dataset) {
   const invalid = () => new Error("The opening exercise reply was incomplete. Retry.");
@@ -157,7 +195,7 @@ function openingReceipt(body, { intent, issued }) {
   return view;
 }
 
-async function deliverOpeningAction(entry) {
+async function postOpeningAction(entry) {
   const { intent } = entry;
   let view;
   try {
@@ -165,24 +203,64 @@ async function deliverOpeningAction(entry) {
     view = openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;
-    view = undefined;
   }
+  if (view === null) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
   void resolveOpeningAction(intent).catch(() => {});
   return view;
 }
 
-export async function recoverOpeningActions() {
-  let entry;
-  while ((entry = await nextOpeningAction(entry))) await deliverOpeningAction(entry);
+async function deliverOpeningLeave(entry) {
+  const { intent } = entry;
+  if (knownOpeningLeave(intent)) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
+  // A journal cursor can outlive the entry it read during another mount.
+  if (!await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
+  return postOpeningAction(entry);
 }
 
-export async function submitOpeningAction(intent, card) {
+function deliverOpeningAction(entry) {
+  if (entry.intent.action?.kind !== "leave") return postOpeningAction(entry);
+  const key = leaveIdentity(entry.intent);
+  let delivery = openingLeaveDeliveries.get(key);
+  if (!delivery) {
+    delivery = deliverOpeningLeave(entry).finally(() => {
+      if (openingLeaveDeliveries.get(key) === delivery) openingLeaveDeliveries.delete(key);
+    });
+    openingLeaveDeliveries.set(key, delivery);
+  }
+  return delivery;
+}
+
+export async function recoverOpeningLeaveAcknowledgements() {
+  const hadAcceptedLeave = acceptedOpeningLeaves.size > 0;
+  for (const { intent } of acceptedOpeningLeaves.values()) await settleOpeningLeave(intent);
+  return hadAcceptedLeave;
+}
+
+export async function recoverOpeningActions() {
+  let handledLeave = false;
+  let entry;
+  while ((entry = await nextOpeningAction(entry))) {
+    const result = await deliverOpeningAction(entry);
+    if (result === null || result === settledOpeningLeave) handledLeave = true;
+  }
+  return handledLeave;
+}
+
+export function openingActionDelivery(intent, card) {
   const { index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted } = card.opening;
   const entry = { intent, issued: {
     index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted, fen: card.fen,
   } };
-  await saveOpeningAction(entry);
-  return deliverOpeningAction(entry);
+  let saved = false;
+  return async () => {
+    if (!saved) {
+      const status = await saveOpeningAction(entry);
+      if (status === "settled") return settledOpeningLeave;
+      if (status === "handoff") return null;
+      saved = true;
+    }
+    return deliverOpeningAction(entry);
+  };
 }
 
 function arraysEqual(a, b) {
@@ -197,7 +275,7 @@ const roleLabels = {
 };
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, canEdit, saveEdit, children,
+  card, heading, sounds, send, blocked, overlay, nextButton, completionPauseMs, canEdit, saveEdit, children,
 }) {
   const line = card.opening;
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -211,6 +289,7 @@ export function OpeningLineBoard({
   const [editPosition, setEditPosition] = useState(null);
   const previous = useRef(line);
   const auto = useRef(null);
+  const openedReview = useRef(null);
   const submittedRevision = useRef(null);
   const pendingAnimation = useRef(null);
   const lastMove = useRef(null);
@@ -292,11 +371,12 @@ export function OpeningLineBoard({
     result: { answers: [feedback.review_move] },
   } : null, [feedback, card.dataset, card.color, line.assessment, canEdit]);
 
+  const markResolved = marked === line.index && line.phase !== "prompt";
   useEffect(() => {
-    if (marked !== line.index || line.phase === "prompt") return;
+    if (!markResolved) return;
     setMarked(null);
-    if (assessment) setReviewMark(assessment);
-  }, [marked, line.index, line.phase, assessment]);
+    setReviewMark({ assessment });
+  }, [markResolved, assessment]);
 
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || blocked || held || arrival || displayedAnimation ||
@@ -304,6 +384,28 @@ export function OpeningLineBoard({
     auto.current = line.revision;
     send({ kind: replay ? "replay" : "advance" });
   }, [line, replay, arrival, held, blocked, displayedAnimation, send]);
+
+  const complete = line.phase === "complete";
+  const reviewRequested = canEdit && (markResolved || reviewMark !== null);
+  const finalReview = markResolved ? assessment : reviewMark?.assessment;
+  const completionReady = complete && !blocked && !held && !displayedAnimation;
+  const leaveCompleted = useEffectEvent(revision => {
+    if (!completionReady || document.hidden || line.revision !== revision ||
+        pendingAnimation.current === revision || auto.current === revision) return;
+    auto.current = revision;
+    send({ kind: "leave" });
+  });
+  useLayoutEffect(() => {
+    const { revision } = line;
+    if (!completionReady || pendingAnimation.current === revision || auto.current === revision) return;
+    if (reviewRequested && openedReview.current !== revision) {
+      openedReview.current = revision;
+      setEditing({ assessment: finalReview });
+      return;
+    }
+    const timer = setTimeout(() => leaveCompleted(revision), completionPauseMs);
+    return () => clearTimeout(timer);
+  }, [completionReady, completionPauseMs, line.revision, reviewRequested, finalReview]);
 
   const game = new Chess(arrival?.fen ?? displayedAnimation?.fen ?? card.fen);
   if (submitted) play(game, submitted.movement);
@@ -318,30 +420,36 @@ export function OpeningLineBoard({
   const shown = line.guide ?? feedback?.shown;
   const shapes = shown && !arrival && (line.phase === "correction" || line.role === "teach")
     ? [{ orig: shown.slice(0, 2), dest: shown.slice(2, 4), brush: line.role === "teach" ? "yellow" : "green" }] : [];
-  const board = editing
-    ? <ChessBoard game={new Chess(editPosition?.fen ?? editing.fen)} orientation={card.color}
-        identity={`opening-review/${editing.attempt}`} shapes={editPosition?.move
+  const editCard = editing?.assessment;
+  function closeReview() {
+    setEditing(null);
+    setEditPosition(null);
+  }
+  const board = editCard
+    ? <ChessBoard game={new Chess(editPosition?.fen ?? editCard.fen)} orientation={card.color}
+        identity={`opening-review/${editCard.attempt}`} shapes={editPosition?.move
           ? [{ orig: editPosition.move.slice(0, 2), dest: editPosition.move.slice(2, 4), brush: "green" }] : []} />
     : <ChessBoard game={game} legal={correction ? [line.guide] : card.legal} orientation={card.color}
         identity={`opening/${card.dataset}/${line.run}`} locked={locked}
         lastMove={submitted ? [submitted.movement.slice(0, 2), submitted.movement.slice(2, 4)] : lastMove.current}
         promotionTarget={promotionTarget} shapes={shapes}
         onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
-  const finished = ["complete", "changed"].includes(line.phase);
-  const editCard = line.phase === "complete" && (reviewMark ?? assessment);
+  const changed = line.phase === "changed";
   return <ExerciseLayout label="Study" board={board}>
     {heading}
     <h2>{line.practice ? "Practice this line" : "Opening line"}</h2>
-    <p>Move {line.index + 1} of {line.prompts}{!line.practice && !line.rooted &&
-      ` · ${line.reviews_remaining} ${line.reviews_remaining === 1 ? "review" : "reviews"} remaining in this line`}</p>
     {line.role === "teach" && !arrival
       ? <p>Play {play(new Chess(card.fen), shown).san}</p>
       : line.role && roleLabels[line.role] && <p>{roleLabels[line.role]}</p>}
     <div ref={setPromotionTarget} />
     {children}
-    {editing && <StudyMoveReview key={editing.attempt} card={editing}
-      boardPosition={setEditPosition} save={saveEdit} onClose={() => { setEditing(null); setEditPosition(null); }} />}
-    {!editing && <div className="controls">
+    {editCard && <StudyMoveReview key={editCard.attempt} card={editCard}
+      boardPosition={setEditPosition} save={saveEdit} onClose={closeReview} />}
+    {editing && !editCard && <div className="controls">
+      <span role="status">Review is unavailable for the marked move.</span>
+      <button onClick={closeReview}>Close review</button>
+    </div>}
+    {!complete && <div className="controls">
       {line.phase === "prompt" && !replay && <>
         <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal move</button>
         {canEdit && ["scheduled", "teach"].includes(line.role) && <button disabled={locked} aria-pressed={marked === line.index}
@@ -358,17 +466,10 @@ export function OpeningLineBoard({
       {line.phase === "accepted" && <span role="status">
         {feedback.rating ?? "Move accepted"} · Loading next move…
       </span>}
-      {line.phase === "complete" && <>
-        <strong role="status">{line.practice ? "Practice complete" : "Line complete"}</strong>
-        <button disabled={blocked || held} onClick={() => send({ kind: "repeat" })}>Repeat this line</button>
-      </>}
-      {line.phase === "changed" && <span role="status">Opening work changed. Return to Study to continue.</span>}
-      {editCard && <button disabled={blocked || held} onClick={() => setEditing(editCard)}>
-        {reviewMark ? "Review marked move" : "Review move"}
-      </button>}
-      <button ref={finished ? nextButton : undefined} aria-keyshortcuts={finished ? "Space" : undefined}
+      {changed && <span role="status">Opening work changed. Return to Study to continue.</span>}
+      <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
         disabled={blocked || held || Boolean(displayedAnimation)}
-        onClick={() => send({ kind: "leave" })}>{finished ? "Next card" : "Leave line"}</button>
+        onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>
     </div>}
   </ExerciseLayout>;
 }

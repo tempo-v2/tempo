@@ -8,13 +8,34 @@ const { createServer, request } = require("node:http");
 const { chromium, webkit } = require("playwright-core");
 const { Chess } = require("../ui/node_modules/chess.js");
 
-const [upstream, database, mode] = process.argv.slice(2);
+const [upstream, database, mode, scenario, title] = process.argv.slice(2);
 const phone = mode === "private";
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 const path = "**/api/study/opening-line";
-const assessed = () => Number(execFileSync("sqlite3", [
-  "-readonly", database, "SELECT count(*) FROM opening_line_assessment",
+const nextPath = "**/api/study/next";
+const sql = (query) => Number(execFileSync("sqlite3", [
+  "-readonly", database, query,
 ], { encoding: "utf8" }));
+const assessed = () => sql("SELECT count(*) FROM opening_line_assessment");
+const nextDay = () => sql("SELECT count(*) FROM opening_next_study_day");
+const attempts = () => sql("SELECT count(*) FROM attempts");
+const action = request => request.postDataJSON().action.kind;
+const waitForAction = (page, kind) => page.waitForResponse(response =>
+  response.url().endsWith("/api/study/opening-line") && action(response.request()) === kind);
+const noProgress = async page => {
+  assert.equal(await page.getByText(/Move \d+ of \d+|reviews? remaining in this line/).count(), 0);
+};
+const noCompletionControls = async page => {
+  await noProgress(page);
+  assert.equal(await page.getByText(/^(Line|Practice) complete$/).count(), 0);
+  assert.equal(await button(page, "Repeat this line").count(), 0);
+  assert.equal(await button(page, "Next card").count(), 0);
+};
+const setBackgrounded = (page, hidden) => page.evaluate(hidden => {
+  if (hidden) Object.defineProperty(document, "hidden", { configurable: true, value: true });
+  else delete document.hidden;
+  document.dispatchEvent(new Event("visibilitychange"));
+}, hidden);
 
 async function proxy() {
   const host = "lean.example.ts.net:10000";
@@ -46,15 +67,458 @@ async function move(page, uci) {
   }
 }
 
+async function finalCorrection(page, base) {
+  const commands = [];
+  const start = page.waitForResponse(response => response.url().endsWith("/api/study") && response.ok());
+  const setTitle = view => {
+    if (view?.activity_mode !== "opening_line") return;
+    if (title) view.title = title;
+    else delete view.title;
+  };
+  await page.route("**/api/study", async route => {
+    const response = await route.fetch();
+    const view = await response.json();
+    setTitle(view);
+    await route.fulfill({ response, json: view });
+  });
+  await page.route(path, async route => {
+    const response = await route.fetch();
+    const receipt = await response.json();
+    setTitle(receipt.view);
+    await route.fulfill({ response, json: receipt });
+  });
+  page.on("request", request => {
+    const url = request.url();
+    if (url.endsWith("/api/study/opening-line") || url.endsWith("/api/study/next")) {
+      commands.push(request.postDataJSON());
+    }
+  });
+  await page.goto(base);
+  const issued = await (await start).json();
+  const { dataset, opening: { run, revision } } = issued;
+  assert.equal(issued.title, title || undefined);
+  if (!phone) await button(page, "Review after line").click();
+  const reveal = button(page, "Reveal move");
+  await (phone ? reveal.tap() : reveal.click());
+  await page.getByText("Play Nf3", { exact: true }).waitFor();
+  await noProgress(page);
+  assert.equal(assessed(), 2);
+  assert.equal(nextDay(), 1);
+  const response = waitForAction(page, "play");
+  await move(page, "g1f3");
+  assert.equal((await (await response).json()).view.opening.phase, "complete");
+  if (!phone) {
+    await page.getByText("Saved reply Nf3", { exact: true }).waitFor();
+    assert.equal(commands.length, 2);
+    await button(page, "Close review").click();
+  }
+  await button(page, "Reveal answer").waitFor();
+  assert.deepEqual(commands, [
+    { dataset, run, revision, action: { kind: "reveal" } },
+    { dataset, run, revision: revision + 1, action: { kind: "play", movement: "g1f3" } },
+    { dataset, run, revision: revision + 2, action: { kind: "leave" } },
+    { after: null, dataset },
+  ]);
+  const current = await page.evaluate(() => fetch("/api/study").then(response => response.json()));
+  assert.equal(current.kind, "tactic");
+  assert.equal(assessed(), 2);
+  assert.equal(nextDay(), 1);
+}
+
+async function retainedPractice(page) {
+  await page.getByText("Play e4", { exact: true }).waitFor();
+  await noProgress(page);
+  await page.reload();
+  await page.getByText("Play e4", { exact: true }).waitFor();
+  assert.equal(assessed(), 2);
+  let correction;
+  await page.route(path, async route => {
+    const response = await route.fetch();
+    const receipt = await response.json();
+    correction = route.request().postDataJSON();
+    receipt.view.opening.phase = "complete";
+    await route.fulfill({ response, json: receipt });
+  }, { times: 1 });
+  await move(page, "e2e4");
+  const retry = button(page, "Retry");
+  await retry.waitFor();
+  const exactCorrection = waitForAction(page, "play");
+  const progression = waitForAction(page, "advance");
+  await retry.click();
+  assert.deepEqual((await exactCorrection).request().postDataJSON(), correction);
+  assert.equal((await (await progression).json()).view.opening.role, "rehearsal");
+  await page.getByText("Practice · ungraded", { exact: true }).waitFor();
+  await noProgress(page);
+  const next = page.waitForResponse(response => response.url().endsWith("/api/study/next"));
+  const accepted = waitForAction(page, "play");
+  await move(page, "g1f3");
+  assert.equal((await (await accepted).json()).view.opening.phase, "complete");
+  assert.equal((await (await next).json()).code, "study_preparing");
+  await button(page, "Retry").waitFor();
+  await noCompletionControls(page);
+  assert.equal(assessed(), 2);
+  assert.equal(nextDay(), 0);
+  assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
+}
+
+async function unavailableReview(page) {
+  let reviewReads = 0;
+  let leaves = 0;
+  page.on("request", request => {
+    if (request.url().includes("/api/openings/study-review")) reviewReads += 1;
+    if (request.url().endsWith("/api/study/opening-line") && action(request) === "leave") leaves += 1;
+  });
+  const mark = button(page, "Review after line");
+  await mark.click();
+  const advanced = waitForAction(page, "advance");
+  await move(page, "e2e4");
+  await advanced;
+  await mark.click();
+  const finished = waitForAction(page, "play");
+  await move(page, "b1c3");
+  const { opening } = (await (await finished).json()).view;
+  assert.equal(opening.phase, "complete");
+  assert.equal(opening.feedback.rating, "Good");
+  assert.equal(opening.feedback.review_move, null);
+  await page.getByText("Review is unavailable for the marked move.", { exact: true }).waitFor();
+  await noCompletionControls(page);
+  await page.waitForTimeout(900);
+  assert.equal(reviewReads, 0);
+  assert.equal(leaves, 0);
+  await button(page, "Close review").click();
+  await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
+  assert.equal(leaves, 1);
+  assert.equal(assessed(), 2);
+}
+
+async function leaveTeach(page) {
+  await page.getByRole("heading", { name: "Opening line" }).waitFor();
+  await page.getByText("Play e4", { exact: true }).waitFor();
+  await noProgress(page);
+  const leave = waitForAction(page, "leave");
+  const next = page.waitForResponse(response => response.url().endsWith("/api/study/next"));
+  await button(page, "Leave line").tap();
+  assert.equal((await (await leave).json()).view, null);
+  const view = await (await next).json();
+  assert.equal(view.activity_mode, "single_answer");
+  assert.equal(view.introduction_move, "e2e4");
+  await page.getByRole("heading", { name: "Play e4" }).waitFor();
+  assert.equal(assessed(), 0);
+  assert.equal(attempts(), 1);
+}
+
+function leaveJournalMatches({ pending, dataset, handoff = true, settled }) {
+  return new Promise((resolve, reject) => {
+    const database = indexedDB.open("tempo-study-answer-journal", 1);
+    database.onerror = () => reject(database.error);
+    database.onsuccess = () => {
+      const db = database.result;
+      const tx = db.transaction("metadata");
+      const keys = tx.objectStore("metadata").getAllKeys();
+      tx.onabort = () => { db.close(); reject(tx.error); };
+      tx.oncomplete = () => {
+        db.close();
+        const hasPending = keys.result.some(key => key[0] === "opening-line-v1" && key[4] === "leave");
+        const hasHandoff = keys.result.some(key => key[0] === "opening-line-next-v1" && key[1] === dataset);
+        const hasSettled = keys.result.some(key => key[0] === "opening-line-settled-v1" && key[1] === dataset);
+        resolve(hasPending === pending && (dataset === undefined || hasHandoff === handoff) &&
+          (settled === undefined || hasSettled === settled));
+      };
+    };
+  });
+}
+
+async function recoverLeave(page, base, scenario) {
+  const failDrain = scenario === "recovery-retry";
+  const remount = scenario === "recovery-ack-navigation";
+  const failAcknowledgement = scenario === "recovery-ack-retry" || remount;
+  const leaves = [];
+  const nexts = [];
+  let currentReads = 0;
+  let releaseReplay;
+  const resumeReplay = new Promise(resolve => { releaseReplay = resolve; });
+  await page.route(path, async route => {
+    leaves.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    if (leaves.length === 1) return route.abort();
+    await resumeReplay;
+    await route.fulfill({ response });
+  });
+  await page.route(nextPath, async route => {
+    nexts.push(route.request().postDataJSON());
+    await route.continue();
+  });
+  await page.goto(base);
+  await button(page, "Retry").waitFor();
+  assert.equal(leaves.length, 1);
+  assert.equal(nexts.length, 0);
+
+  page.on("request", request => {
+    if (request.url().endsWith("/api/study")) currentReads += 1;
+  });
+  if (failDrain) {
+    await page.addInitScript(() => {
+      const getAll = IDBObjectStore.prototype.getAll;
+      let failed = false;
+      IDBObjectStore.prototype.getAll = function (query, count) {
+        if (!failed && this.name === "metadata" && query?.lower?.[0] === "opening-line-v1" && query.lowerOpen) {
+          failed = true;
+          throw new DOMException("Injected opening journal read failure", "UnknownError");
+        }
+        return getAll.call(this, query, count);
+      };
+    });
+  }
+  if (failAcknowledgement) {
+    await page.addInitScript(() => {
+      const remove = IDBObjectStore.prototype.delete;
+      let failed = false;
+      IDBObjectStore.prototype.delete = function (key) {
+        const deletion = remove.call(this, key);
+        if (!failed && this.name === "metadata" && key[0] === "opening-line-v1" && key[4] === "leave") {
+          failed = true;
+          this.transaction.abort();
+        }
+        return deletion;
+      };
+    });
+  }
+  const replay = page.waitForRequest(request =>
+    request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
+  const accepted = waitForAction(page, "leave");
+  await page.reload();
+  await replay;
+  await button(page, "Capture").click();
+  await page.getByRole("dialog").waitFor();
+  releaseReplay();
+  assert.equal((await (await accepted).json()).view, null);
+  assert.deepEqual(leaves, [leaves[0], leaves[0]]);
+  if (failDrain || failAcknowledgement) {
+    await page.getByRole("alert", { includeHidden: true })
+      .filter({ hasText: "Study could not access its saved Answers. Retry." }).waitFor({ state: "attached" });
+    assert.equal(await page.evaluate(leaveJournalMatches, { pending: failAcknowledgement }), true);
+    await button(page, "Close").click();
+    if (remount) {
+      await button(page, "Tactics").click();
+      await page.getByRole("heading", { name: "Study", exact: true }).waitFor({ state: "detached" });
+    }
+    await setBackgrounded(page, true);
+    await button(page, remount ? "Study" : "Retry").click();
+    await page.getByText("Loading your deck…", { exact: true }).waitFor();
+    await page.waitForFunction(leaveJournalMatches, { pending: false, dataset: leaves[0].dataset });
+  } else {
+    await page.waitForFunction(leaveJournalMatches, { pending: false });
+    assert.equal(nexts.length, 0);
+    await page.addInitScript(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
+    await page.reload();
+    await page.getByText("Loading your deck…", { exact: true }).waitFor();
+  }
+  await page.waitForTimeout(900);
+  assert.equal(nexts.length, 0);
+  assert.equal(leaves.length, 2);
+  assert.equal(currentReads, 0);
+  await setBackgrounded(page, false);
+  await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
+  assert.deepEqual(nexts, [{ after: null, dataset: leaves[0].dataset }]);
+  assert.equal(currentReads, 0);
+  assert.equal(assessed(), 2);
+  assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
+}
+
+async function leaveAfterNavigation(page, base, remountInFlight) {
+  const leaves = [];
+  const nexts = [];
+  let currentReads = 0;
+  let sendLeave;
+  const deliverLeave = new Promise(resolve => { sendLeave = resolve; });
+  await page.route(path, async route => {
+    leaves.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    await deliverLeave;
+    await route.fulfill({ response });
+  });
+  await page.route(nextPath, async route => {
+    nexts.push(route.request().postDataJSON());
+    await route.continue();
+  });
+  const inFlight = page.waitForRequest(request =>
+    request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
+  await page.goto(base);
+  const { dataset } = (await inFlight).postDataJSON();
+  page.on("request", request => {
+    if (request.url().endsWith("/api/study")) currentReads += 1;
+  });
+  await button(page, "Tactics").click();
+  await page.getByRole("heading", { name: "Study", exact: true }).waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(leaveJournalMatches, { pending: true }), true);
+  await setBackgrounded(page, true);
+  if (remountInFlight) {
+    await button(page, "Study").click();
+    await page.getByText("Loading your deck…", { exact: true }).waitFor();
+    await page.waitForTimeout(900);
+    assert.equal(leaves.length, 1);
+    assert.equal(currentReads, 0);
+  }
+  const accepted = waitForAction(page, "leave");
+  sendLeave();
+  assert.equal((await (await accepted).json()).view, null);
+  await page.waitForFunction(leaveJournalMatches, { pending: false, dataset });
+  assert.equal(nexts.length, 0);
+  if (!remountInFlight) await button(page, "Study").click();
+  await page.getByText("Loading your deck…", { exact: true }).waitFor();
+  await page.waitForTimeout(900);
+  assert.equal(leaves.length, 1);
+  assert.equal(currentReads, 0);
+  assert.equal(nexts.length, 0);
+  await setBackgrounded(page, false);
+  await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
+  assert.deepEqual(nexts, [{ after: null, dataset }]);
+  assert.equal(leaves.length, 1);
+  assert.equal(currentReads, 0);
+  assert.equal(assessed(), 2);
+  assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
+}
+
+async function holdNextJournalCheck(page) {
+  await page.evaluate(() => {
+    const reads = new WeakSet();
+    const source = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      if (this.transaction.mode === "readonly" && key[0] === "opening-line-next-v1") reads.add(this.transaction);
+      return source.call(this, key);
+    };
+    const completion = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "oncomplete");
+    Object.defineProperty(IDBTransaction.prototype, "oncomplete", {
+      ...completion,
+      set(callback) {
+        if (typeof callback !== "function") return completion.set.call(this, callback);
+        completion.set.call(this, function (event) {
+          if (reads.has(this) && !window.releaseNextJournalCheck) {
+            window.releaseNextJournalCheck = () => callback.call(this, event);
+          } else {
+            callback.call(this, event);
+          }
+        });
+      },
+    });
+  });
+}
+
+async function leaveAcrossTabs(page, base, scenario) {
+  const queued = scenario === "queued-next-other-tab";
+  const displayed = scenario === "stale-complete-other-tab";
+  const leaves = [];
+  const nexts = [];
+  let currentReads = 0;
+  let sendLeave;
+  const deliverLeave = new Promise(resolve => { sendLeave = resolve; });
+  await page.route(path, async route => {
+    leaves.push(route.request().postDataJSON());
+    if (displayed) return route.continue();
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    await deliverLeave;
+    await route.fulfill({ response });
+  });
+  const recordNext = async route => {
+    nexts.push(route.request().postDataJSON());
+    await route.continue();
+  };
+  await page.route(nextPath, recordNext);
+  let dataset;
+  if (displayed) {
+    await page.addInitScript(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
+    const current = page.waitForResponse(response => response.url().endsWith("/api/study") && response.ok());
+    await page.goto(base);
+    const view = await (await current).json();
+    assert.equal(view.opening.phase, "complete");
+    dataset = view.dataset;
+    await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+  } else {
+    const inFlight = page.waitForRequest(request =>
+      request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
+    await page.goto(base);
+    ({ dataset } = (await inFlight).postDataJSON());
+  }
+  if (queued) {
+    await button(page, "Capture").click();
+    await page.getByRole("dialog").waitFor();
+    sendLeave();
+    await page.waitForFunction(leaveJournalMatches, { pending: false, dataset });
+    await holdNextJournalCheck(page);
+    await button(page, "Close").click();
+    await page.waitForFunction(() => Boolean(window.releaseNextJournalCheck));
+    await button(page, "Capture").click();
+    await page.getByRole("dialog").waitFor();
+    await page.evaluate(() => window.releaseNextJournalCheck());
+    await page.waitForTimeout(300);
+    assert.equal(nexts.length, 0);
+  }
+  const countCurrent = request => { if (request.url().endsWith("/api/study")) currentReads += 1; };
+  page.on("request", countCurrent);
+  const other = await page.context().newPage();
+  try {
+    other.on("request", countCurrent);
+    await other.route(nextPath, recordNext);
+    await other.route(path, async route => {
+      leaves.push(route.request().postDataJSON());
+      await route.continue();
+    });
+    await other.bringToFront();
+    await other.goto(base);
+    await button(other, "Check deck").waitFor();
+    const closed = { pending: false, dataset, handoff: false, settled: true };
+    assert.equal(await other.evaluate(leaveJournalMatches, closed), true);
+    await page.bringToFront();
+    if (queued) await button(page, "Close").click();
+    else if (displayed) await setBackgrounded(page, false);
+    else {
+      const accepted = waitForAction(page, "leave");
+      sendLeave();
+      assert.equal((await (await accepted).json()).view, null);
+    }
+    await button(page, "Check deck").waitFor();
+    assert.equal(await page.evaluate(leaveJournalMatches, closed), true);
+    assert.deepEqual(leaves, queued || displayed ? [leaves[0]] : [leaves[0], leaves[0]]);
+    assert.deepEqual(nexts, [{ after: null, dataset }]);
+    assert.equal(currentReads, displayed ? 1 : 0);
+    assert.equal(assessed(), 2);
+    assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
+  } finally {
+    await other.close();
+  }
+}
+
 async function journey(base) {
   const browser = await (phone ? webkit : chromium).launch(phone ? {} : {
     executablePath: process.env.TEMPO_QUALIFY_CHROME,
   });
   try {
-    const page = await browser.newPage({ viewport: phone ? {width:390,height:844} : {width:1200,height:900},
+    const context = await browser.newContext({ viewport: phone ? {width:390,height:844} : {width:1200,height:900},
       hasTouch: phone, isMobile: phone });
+    const page = await context.newPage();
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
+    if (scenario !== "line") {
+      if (scenario === "correction") await finalCorrection(page, base);
+      else if (["recovered", "recovery-retry", "recovery-ack-retry", "recovery-ack-navigation"].includes(scenario)) {
+        await recoverLeave(page, base, scenario);
+      } else if (["leave-navigation", "leave-in-flight-remount"].includes(scenario)) {
+        await leaveAfterNavigation(page, base, scenario === "leave-in-flight-remount");
+      } else if (["leave-other-tab", "queued-next-other-tab", "stale-complete-other-tab"].includes(scenario)) {
+        await leaveAcrossTabs(page, base, scenario);
+      } else {
+        await page.goto(base);
+        if (scenario === "practice") await retainedPractice(page);
+        if (scenario === "unavailable") await unavailableReview(page);
+        if (scenario === "teach") await leaveTeach(page);
+      }
+      assert.deepEqual(errors, []);
+      console.log(`${mode}: ${scenario} handoff${title ? ` (${title})` : ""}`);
+      return;
+    }
     if (!phone) {
       const sizes = Object.fromEntries(["move-self", "move-opponent"].map(cue => [
         statSync(join(__dirname, "../ui/dist/assets/", cue + ".mp3")).size, cue,
@@ -85,23 +549,31 @@ async function journey(base) {
         };
       }, sizes);
     }
-    const onMove = index => page.getByText(new RegExp("Move " + index + " of 6")).waitFor();
-    const playable = () => page.waitForFunction(() => Array.from(document.querySelectorAll("button"))
-      .some(button => button.textContent === "Reveal move" && !button.disabled));
-    const action = request => request.postDataJSON().action.kind;
-    const waitForAction = kind => page.waitForResponse(response =>
-      response.url().endsWith("/api/study/opening-line") && action(response.request()) === kind);
+    const playable = async () => {
+      await page.waitForFunction(() => Array.from(document.querySelectorAll("button"))
+        .some(button => button.textContent === "Reveal move" && !button.disabled));
+      await noProgress(page);
+      assert.equal(await button(page, "Leave line").count(), 1);
+    };
+    const waitFor = kind => waitForAction(page, kind);
     const press = locator => phone ? locator.tap() : locator.click();
     const retry = button(page, "Retry");
     await page.goto(base);
-    try { await onMove(1); }
+    try { await playable(); }
     catch (error) { console.error(mode, await page.locator("body").innerText(), errors); throw error; }
-    await playable();
     assert.equal(await button(page, "Review after line").count(), 0);
     const originalBoard = await page.locator("cg-board").elementHandle();
     let dropped;
     let lostAdvance;
     let corruptAdvance;
+    let leaveCount = 0;
+    let lostLeave;
+    let lostNext;
+    let nextCount = 0;
+    let nextAttempt;
+    page.on("request", request => {
+      if (request.url().endsWith("/api/study/opening-line") && action(request) === "leave") leaveCount += 1;
+    });
     await page.route(path, async route => {
       if (action(route.request()) === "play" && !dropped) {
         dropped = route.request().postDataJSON();
@@ -121,25 +593,38 @@ async function journey(base) {
         corrupted.view.legal = start.moves({verbose:true}).map(movement => movement.lan);
         return route.fulfill({response:result, json:corrupted});
       }
+      if (!phone && action(route.request()) === "leave" && !lostLeave) {
+        lostLeave = route.request().postDataJSON();
+        assert.equal((await route.fetch()).status(), 200);
+        return route.abort();
+      }
       await route.continue();
+    });
+    await page.route(nextPath, async route => {
+      nextCount += 1;
+      if (phone || lostNext) return route.continue();
+      lostNext = route.request().postDataJSON();
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      nextAttempt = (await response.json()).attempt;
+      await route.abort();
     });
     await move(page, "e2e4");
     await retry.waitFor();
-    const delivery = waitForAction("play");
+    const delivery = waitFor("play");
     await press(retry);
     assert.deepEqual((await delivery).request().postDataJSON(), dropped);
     await retry.waitFor();
     await page.getByText(/Move accepted · Loading next move/).waitFor();
-    const progression = waitForAction("advance");
+    const progression = waitFor("advance");
     await press(retry);
     assert.deepEqual((await progression).request().postDataJSON(), lostAdvance);
     if (!phone) {
       await retry.waitFor();
-      const exact = waitForAction("advance");
+      const exact = waitFor("advance");
       await press(retry);
       assert.deepEqual((await exact).request().postDataJSON(), corruptAdvance);
     }
-    await onMove(2);
     await playable();
     if (!phone) {
       const trace = await page.evaluate(() => window.openingCueTrace);
@@ -173,7 +658,7 @@ async function journey(base) {
           line.feedback.review_move = "a2a3";
           await route.fulfill({ response: result, json: corrupted });
         }, { times: 1 });
-        let exact = waitForAction("play");
+        let exact = waitFor("play");
         await press(retry);
         assert.deepEqual((await exact).request().postDataJSON(), committed);
         await retry.waitFor();
@@ -183,15 +668,14 @@ async function journey(base) {
           corrupted.view.opening.reviews_remaining += 1;
           await route.fulfill({ response: result, json: corrupted });
         }, { times: 1 });
-        exact = waitForAction("play");
+        exact = waitFor("play");
         await press(retry);
         assert.deepEqual((await exact).request().postDataJSON(), committed);
         await retry.waitFor();
-        exact = waitForAction("play");
+        exact = waitFor("play");
         await press(retry);
         assert.deepEqual((await exact).request().postDataJSON(), committed);
         assert.equal(assessed(), 1);
-        await onMove(3);
         await playable();
         continue;
       }
@@ -208,64 +692,116 @@ async function journey(base) {
         await move(page, "b5c4");
         await retry.waitFor();
         assert.equal(assessed(), 2);
-        const exact = waitForAction("play");
+        const exact = waitFor("play");
         await press(retry);
         assert.deepEqual((await exact).request().postDataJSON(), committed);
         await page.getByText("Play Ba4", { exact: true }).waitFor();
         await move(page, "b5a4");
-        await onMove(5);
         await playable();
         continue;
       }
-      const response = waitForAction("play");
+      let revealFinalReply;
+      if (phone && index === 4) {
+        const ready = new Promise(resolve => { revealFinalReply = resolve; });
+        await page.route(path, async route => {
+          const response = await route.fetch();
+          await ready;
+          await route.fulfill({ response });
+        }, { times: 1 });
+      }
+      const response = waitFor("play");
       await move(page, move_);
+      if (revealFinalReply) {
+        await press(button(page, "Capture"));
+        await page.getByRole("dialog").waitFor();
+        revealFinalReply();
+      }
       const accepted = (await (await response).json()).view.opening;
       assert.equal(accepted.feedback.rating, index % 2 === 0 ? "Good" : null);
       if (index < 4) {
-        await onMove(index + 3);
         await playable();
+      } else {
+        assert.equal(accepted.phase, "complete");
+        await noCompletionControls(page);
       }
     }
-    await page.getByText("Line complete", { exact: true }).waitFor();
     assert.equal(assessed(), 3);
-    assert.ok(await page.evaluate(board => board === document.querySelector("cg-board"), originalBoard));
+
     if (!phone) {
-      await press(button(page, "Review marked move"));
       await page.getByText("Saved reply Nf3", { exact: true }).waitFor();
+      await page.waitForTimeout(900);
+      assert.equal(leaveCount, 0);
+      assert.equal(nextCount, 0);
+      assert.equal(nextDay(), 1);
       await press(button(page, "Close review"));
-    }
-    if (phone) {
+      await retry.waitFor();
+      assert.equal(leaveCount, 1);
+      assert.equal(nextCount, 0);
+      const leave = waitFor("leave");
+      await press(retry);
+      assert.deepEqual((await leave).request().postDataJSON(), lostLeave);
+      await retry.waitFor();
+      assert.equal(nextCount, 1);
+      const issuedCount = attempts();
+      const next = page.waitForResponse(response => response.url().endsWith("/api/study/next") && response.ok());
+      await press(retry);
+      const retriedNext = await next;
+      assert.deepEqual(retriedNext.request().postDataJSON(), lostNext);
+      assert.equal((await retriedNext.json()).attempt, nextAttempt);
+      await button(page, "Reveal answer").waitFor();
+      assert.equal(leaveCount, 2);
+      assert.equal(nextCount, 2);
+      assert.equal(attempts(), issuedCount);
+      assert.equal(nextDay(), 1);
+    } else {
       const box = await page.locator("cg-board").boundingBox();
       assert.ok(box.x + box.width <= 390);
-      assert.equal(await button(page, "Review move").count(), 0);
+      await page.waitForTimeout(900);
+      assert.equal(leaveCount, 0);
+      assert.ok(await page.evaluate(board => board === document.querySelector("cg-board"), originalBoard));
+      await setBackgrounded(page, true);
+      await press(button(page, "Close"));
+      await page.waitForTimeout(900);
+      assert.equal(leaveCount, 0);
+      await press(button(page, "Tactics"));
+      await setBackgrounded(page, false);
+      await page.waitForTimeout(900);
+      assert.equal(leaveCount, 0);
+      assert.equal(nextCount, 0);
+      let releaseLeave;
+      const resumeLeave = new Promise(resolve => { releaseLeave = resolve; });
+      await page.route(path, async route => {
+        if (action(route.request()) !== "leave") return route.fallback();
+        const response = await route.fetch();
+        await resumeLeave;
+        await route.fulfill({ response });
+      });
+      const leaving = page.waitForRequest(request =>
+        request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
+      const acceptedLeave = waitFor("leave");
+      await press(button(page, "Study"));
+      await leaving;
+      await press(button(page, "Capture"));
+      await page.getByRole("dialog").waitFor();
+      releaseLeave();
+      assert.equal((await (await acceptedLeave).json()).view, null);
+      await page.getByText("Loading your deck…", { exact: true }).waitFor({ state: "attached" });
+      await page.waitForTimeout(900);
+      assert.equal(nextCount, 0);
+      await setBackgrounded(page, true);
+      await press(button(page, "Close"));
+      await page.waitForTimeout(900);
+      assert.equal(nextCount, 0);
+      await setBackgrounded(page, false);
+      await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
+      assert.equal(leaveCount, 1);
+      assert.equal(nextCount, 1);
     }
-    await press(button(page, "Repeat this line"));
-    await page.getByText("Practice · ungraded", { exact: true }).waitFor();
-    let response = waitForAction("play");
-    await move(page, "d2d4");
-    assert.equal((await (await response).json()).view.opening.phase, "correction");
-    await page.getByText("Play e4", { exact: true }).waitFor();
-    await page.reload();
-    await page.getByText("Play e4", { exact: true }).waitFor();
-    let correction;
-    await page.route(path, async route => {
-      const result = await route.fetch();
-      const corrupted = await result.json();
-      correction = route.request().postDataJSON();
-      corrupted.view.opening.phase = "complete";
-      await route.fulfill({ response: result, json: corrupted });
-    }, { times: 1 });
-    await move(page, "e2e4");
-    await retry.waitFor();
-    const exactCorrection = waitForAction("play");
-    await press(retry);
-    assert.deepEqual((await exactCorrection).request().postDataJSON(), correction);
-    await onMove(2);
-    await press(button(page, "Leave line"));
-    await button(page, phone ? "Check deck" : "Reveal answer").waitFor();
     assert.equal(assessed(), 3);
     assert.deepEqual(errors, []);
-    console.log(`${mode}: continuous board, ${phone ? "undelivered" : "accepted"} answer replay, advance-only retry, 3 grades, ungraded replay and correction reload${phone ? "" : ", malformed Good/Again/continuation recovery and marked move review"}`);
+    console.log(`${mode}: continuous board, exact Answer and Advance retries, 3 grades, ${phone
+      ? "visibility and navigation guards, automatic empty queue handoff"
+      : "marked move review, separate exact Leave and Next retries"}`);
   } finally {
     await browser.close();
   }

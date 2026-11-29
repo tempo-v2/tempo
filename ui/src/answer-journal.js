@@ -97,6 +97,11 @@ export async function importPredecessorAnswer() {
 
 // Keep the predecessor stores and schema readable by tabs from either release.
 const openingPrefix = "opening-line-v1";
+const openingNextPrefix = "opening-line-next-v1";
+const openingSettledPrefix = "opening-line-settled-v1";
+
+// Study retains closed runs and allocates increasing run IDs within a dataset.
+const compareOpeningLeaves = (a, b) => a.run - b.run || a.revision - b.revision;
 
 function openingKey(intent) {
   const { dataset, run, revision, action } = intent;
@@ -109,8 +114,30 @@ function openingKey(intent) {
   return [openingPrefix, dataset, run, revision, action.kind, action.movement ?? ""];
 }
 
-export function saveOpeningAction(entry) {
-  return journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").put(entry, openingKey(entry.intent)));
+export async function saveOpeningAction(entry) {
+  const { intent } = entry;
+  const key = openingKey(intent);
+  if (intent.action.kind !== "leave") {
+    await journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").put(entry, key));
+    return "pending";
+  }
+  let status = "settled";
+  await journal(["metadata"], "readwrite", tx => {
+    const store = tx.objectStore("metadata");
+    const settled = store.get([openingSettledPrefix, intent.dataset]);
+    const handoff = store.get([openingNextPrefix, intent.dataset]);
+    handoff.onsuccess = () => {
+      if (settled.result && compareOpeningLeaves(intent, settled.result) <= 0) return;
+      const order = handoff.result ? compareOpeningLeaves(intent, handoff.result) : 1;
+      if (order <= 0) {
+        if (order === 0) status = "handoff";
+        return;
+      }
+      store.put(entry, key);
+      status = "pending";
+    };
+  });
+  return status;
 }
 
 export function resolveOpeningAction(intent) {
@@ -122,6 +149,92 @@ export function nextOpeningAction(after) {
   return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getAll(
     IDBKeyRange.bound(lower, [openingPrefix, []], Boolean(after), true), 1
   )).then(([intent]) => intent);
+}
+
+export async function hasPendingOpeningLeave(intent) {
+  const key = openingKey(intent);
+  let pending = false;
+  await journal(["metadata"], "readwrite", tx => {
+    const store = tx.objectStore("metadata");
+    const settled = store.get([openingSettledPrefix, intent.dataset]);
+    const envelope = store.getKey(key);
+    envelope.onsuccess = () => {
+      if (envelope.result === undefined) return;
+      if (settled.result && compareOpeningLeaves(intent, settled.result) <= 0) store.delete(key);
+      else pending = true;
+    };
+  });
+  return pending;
+}
+
+export async function acknowledgeOpeningLeave(intent) {
+  const pending = openingKey(intent);
+  const { dataset, run, revision } = intent;
+  const key = [openingNextPrefix, dataset];
+  let hasHandoff = false;
+  await journal(["metadata"], "readwrite", tx => {
+    const store = tx.objectStore("metadata");
+    const envelope = store.getKey(pending);
+    const settled = store.get([openingSettledPrefix, dataset]);
+    const previous = store.get(key);
+    previous.onsuccess = () => {
+      if (settled.result && compareOpeningLeaves(intent, settled.result) <= 0) {
+        if (envelope.result !== undefined) store.delete(pending);
+        return;
+      }
+      const saved = previous.result;
+      hasHandoff = Boolean(saved && compareOpeningLeaves(intent, saved) === 0);
+      // A delayed receipt cannot reopen a handoff after its envelope is gone.
+      if (envelope.result === undefined) return;
+      // Commit the accepted handoff and remove the Leave envelope together.
+      if (!saved || compareOpeningLeaves(intent, saved) > 0) {
+        store.put({ dataset, run, revision }, key);
+        hasHandoff = true;
+      }
+      store.delete(pending);
+    };
+  });
+  return hasHandoff;
+}
+
+export function savedOpeningLeave() {
+  return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getAll(
+    IDBKeyRange.bound([openingNextPrefix], [openingNextPrefix, []], false, true), 1
+  )).then(([leave]) => leave);
+}
+
+export async function hasOpeningLeave(leave) {
+  let pending = false;
+  await journal(["metadata"], "readonly", tx => {
+    const store = tx.objectStore("metadata");
+    const settled = store.get([openingSettledPrefix, leave.dataset]);
+    const handoff = store.get([openingNextPrefix, leave.dataset]);
+    handoff.onsuccess = () => {
+      const saved = handoff.result;
+      pending = Boolean(saved && compareOpeningLeaves(leave, saved) === 0 &&
+        (!settled.result || compareOpeningLeaves(leave, settled.result) > 0));
+    };
+  });
+  return pending;
+}
+
+export function resolveOpeningLeave(leave) {
+  const { dataset, run, revision } = leave;
+  const key = [openingNextPrefix, dataset];
+  return journal(["metadata"], "readwrite", tx => {
+    const store = tx.objectStore("metadata");
+    const settledKey = [openingSettledPrefix, dataset];
+    const settled = store.get(settledKey);
+    const previous = store.get(key);
+    previous.onsuccess = () => {
+      const saved = previous.result;
+      if (!saved || compareOpeningLeaves(leave, saved) !== 0) return;
+      if (!settled.result || compareOpeningLeaves(leave, settled.result) > 0) {
+        store.put({ dataset, run, revision }, settledKey);
+      }
+      store.delete(key);
+    };
+  });
 }
 
 export function validRepeat(repeat) {
