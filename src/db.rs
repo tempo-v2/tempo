@@ -2,8 +2,9 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 30;
+const SCHEMA: i32 = 31;
 const STUDY_DAY_INTAKE: &str = include_str!("study_day_intake.sql");
+const DAILY_GAME_SYNC: &str = include_str!("daily_game_sync.sql");
 const TACTIC_SOURCE_UPGRADE: &str = "ALTER TABLE tactics ADD COLUMN source_url TEXT;";
 const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind TEXT
     NOT NULL DEFAULT 'review' CHECK(assessment_kind IN ('review','external_opening_miss'));";
@@ -80,6 +81,7 @@ impl Database {
         db.execute_batch(include_str!("book_miss.sql"))?;
         db.execute_batch(ASSESSMENT_KIND)?;
         db.execute_batch(STUDY_DAY_INTAKE)?;
+        db.execute_batch(DAILY_GAME_SYNC)?;
         db.execute(
             "INSERT INTO metadata VALUES (?1)",
             [format!("{:032x}", rand::random::<u128>())],
@@ -182,7 +184,10 @@ impl Database {
             if version < 29 {
                 tx.execute_batch(STUDY_DAY_INTAKE)?;
             }
-            crate::tactic_capture::upgrade_study_solutions(&tx)?;
+            if version < 30 {
+                crate::tactic_capture::upgrade_study_solutions(&tx)?;
+            }
+            tx.execute_batch(DAILY_GAME_SYNC)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -235,6 +240,7 @@ impl Database {
         tx.execute_batch(include_str!("book_miss.sql"))?;
         upgrade_assessment_kind(&tx)?;
         tx.execute_batch(STUDY_DAY_INTAKE)?;
+        tx.execute_batch(DAILY_GAME_SYNC)?;
         let valid: bool = tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
             [],

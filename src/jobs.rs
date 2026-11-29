@@ -7,7 +7,7 @@ use crate::{
     writer::Writer,
 };
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
+use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,6 +19,16 @@ use std::{
 pub const MAX_PGN: usize = 64 * 1024 * 1024;
 const GAME_TURN: Duration = Duration::from_secs(60);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
+const DAILY_SYNC_POLL: Duration = Duration::from_secs(60);
+
+fn daily_sync_day(now: NaiveDateTime) -> NaiveDate {
+    let cutoff = NaiveTime::from_hms_opt(23, 45, 0).unwrap();
+    if now.time() >= cutoff {
+        now.date().succ_opt().unwrap_or(now.date())
+    } else {
+        now.date()
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,7 +97,17 @@ pub fn worker(
     }
     let client = Provider::client()?;
     let mut failed: Option<FailedTurn> = None;
+    let mut next_sync_check = Instant::now();
     while !*shutdown.borrow() {
+        if Instant::now() >= next_sync_check {
+            next_sync_check = Instant::now() + DAILY_SYNC_POLL;
+            let day = daily_sync_day(Local::now().naive_local());
+            if let Err(error) = writer.background_until(Instant::now() + CLAIM_WAIT, move |db| {
+                job_store::admit_daily_sync(db, day)
+            }) {
+                eprintln!("Could not schedule game sync: {error:#}");
+            }
+        }
         let prior = failed.clone();
         let admission_deadline = Instant::now() + CLAIM_WAIT;
         match writer.background_until(admission_deadline, move |db| {
@@ -771,5 +791,20 @@ mod tests {
         assert_eq!(lichess.next, 1);
         assert_eq!(lichess.advance(2), 2);
         Ok(())
+    }
+
+    #[test]
+    fn sync_window_rolls_to_the_next_study_day_before_midnight() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let tomorrow = day.succ_opt().unwrap();
+        assert_eq!(daily_sync_day(day.and_hms_opt(23, 44, 59).unwrap()), day);
+        assert_eq!(
+            daily_sync_day(day.and_hms_opt(23, 45, 0).unwrap()),
+            tomorrow
+        );
+        assert_eq!(
+            daily_sync_day(tomorrow.and_hms_opt(8, 0, 0).unwrap()),
+            tomorrow
+        );
     }
 }

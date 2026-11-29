@@ -35,6 +35,35 @@ pub fn save_settings(
     Ok(())
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameSyncSettings {
+    pub enabled: bool,
+}
+
+pub fn game_sync_settings(db: &Connection) -> Result<GameSyncSettings> {
+    Ok(db.query_row(
+        "SELECT enabled FROM game_sync_settings WHERE singleton=1",
+        [],
+        |row| {
+            Ok(GameSyncSettings {
+                enabled: row.get(0)?,
+            })
+        },
+    )?)
+}
+
+pub fn save_game_sync_settings(
+    db: &Connection,
+    settings: GameSyncSettings,
+) -> Result<GameSyncSettings> {
+    db.execute(
+        "UPDATE game_sync_settings SET enabled=?1 WHERE singleton=1",
+        [settings.enabled],
+    )?;
+    Ok(settings)
+}
+
 pub fn views(db: &Connection) -> Result<Vec<JobView>> {
     let mut q = db.prepare(
         "WITH visible(id) AS (
@@ -70,15 +99,18 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn check_user_job_capacity(db: &Connection) -> Result<()> {
-    let full: bool = db.query_row(
+fn user_job_capacity_available(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_user
          WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game') AND status IN ('queued','running')
          LIMIT 1 OFFSET 3)",
         [],
-        |r| r.get(0),
-    )?;
-    ensure!(!full, "the import queue is full");
+        |r| r.get::<_, bool>(0).map(|full| !full),
+    )?)
+}
+
+fn check_user_job_capacity(db: &Connection) -> Result<()> {
+    ensure!(user_job_capacity_available(db)?, "the import queue is full");
     Ok(())
 }
 
@@ -124,13 +156,75 @@ pub fn start(db: &mut Connection, input: NewJob) -> Result<i64> {
         }
         NewJob::Upload { username, file } => ("pgn".into(), "upload".into(), username, Some(file)),
     };
-    tx.execute(
+    let id = enqueue_import(&tx, &provider, &username, &operation, upload.as_deref())?;
+    tx.commit()?;
+    Ok(id)
+}
+
+fn enqueue_import(
+    db: &Transaction<'_>,
+    provider: &str,
+    username: &str,
+    operation: &str,
+    upload: Option<&str>,
+) -> Result<i64> {
+    db.execute(
         "INSERT INTO jobs(provider,username,operation,upload_file,status) VALUES (?1,?2,?3,?4,'queued')",
         params![provider, username, operation, upload],
     )?;
-    let id = tx.last_insert_rowid();
+    Ok(db.last_insert_rowid())
+}
+
+/// Record one accepted incremental job per saved account and target Study day.
+pub fn admit_daily_sync(db: &mut Connection, day: chrono::NaiveDate) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !game_sync_settings(&tx)?.enabled {
+        return Ok(());
+    }
+    let day = day.to_string();
+    let mut query = tx.prepare_cached(
+        "SELECT s.provider,s.username,d.job_id FROM settings s LEFT JOIN daily_game_sync d
+          ON d.provider=s.provider AND d.username=s.username
+         WHERE s.provider IN ('chesscom','lichess') AND (d.study_day IS NULL OR d.study_day<?1)
+         ORDER BY s.provider",
+    )?;
+    let accounts = query
+        .query_map([&day], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    for (provider, username, previous_job) in accounts {
+        let job = if let Some(job) = active_user_job(&tx, &provider, "new", &username)? {
+            let unstarted: bool = tx.query_row(
+                "SELECT status='queued' AND cursor IS NULL FROM jobs WHERE id=?1",
+                [job],
+                |row| row.get(0),
+            )?;
+            if !unstarted || previous_job == Some(job) {
+                continue;
+            }
+            job
+        } else {
+            if active_user_job(&tx, &provider, "all", &username)?.is_some()
+                || !user_job_capacity_available(&tx)?
+            {
+                continue;
+            }
+            enqueue_import(&tx, &provider, &username, "new", None)?
+        };
+        tx.execute(
+            "INSERT INTO daily_game_sync VALUES (?1,?2,?3,?4)
+             ON CONFLICT(provider,username) DO UPDATE SET study_day=excluded.study_day,job_id=excluded.job_id",
+            params![provider, username, day, job],
+        )?;
+    }
     tx.commit()?;
-    Ok(id)
+    Ok(())
 }
 
 pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
@@ -693,6 +787,91 @@ mod tests {
         let jobs = views(&db)?;
         assert_eq!(jobs[0].status, "queued");
         assert_eq!(jobs.iter().filter(|job| job.status == "failed").count(), 12);
+        Ok(())
+    }
+
+    #[test]
+    fn daily_sync_uses_the_existing_import_slot_and_survives_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sync.sqlite3");
+        let mut db = Database::init(&path)?;
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let tomorrow = day.succ_opt().unwrap();
+        save_settings(
+            &mut db,
+            [("lichess".to_owned(), "player".to_owned())].into(),
+        )?;
+        admit_daily_sync(&mut db, day)?;
+        assert!(views(&db)?.is_empty());
+        let manual = start(
+            &mut db,
+            NewJob::Command(crate::jobs::StartJob {
+                provider: "lichess".to_owned(),
+                operation: "new".to_owned(),
+            }),
+        )?;
+        save_game_sync_settings(&db, GameSyncSettings { enabled: true })?;
+        admit_daily_sync(&mut db, day)?;
+        drop(db);
+
+        let mut db = Database::open(&path)?;
+        admit_daily_sync(&mut db, day)?;
+        admit_daily_sync(&mut db, tomorrow)?;
+        assert_eq!(
+            views(&db)?.iter().map(|job| job.id).collect::<Vec<_>>(),
+            [manual]
+        );
+
+        db.execute("UPDATE jobs SET status='failed' WHERE id=?1", [manual])?;
+        admit_daily_sync(&mut db, day)?;
+        assert_eq!(views(&db)?.len(), 1);
+        admit_daily_sync(&mut db, tomorrow)?;
+        let jobs = views(&db)?;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(
+            (&*jobs[0].provider, &*jobs[0].operation),
+            ("lichess", "new")
+        );
+        assert_eq!((&*jobs[1].status, jobs[1].id), ("failed", manual));
+        Ok(())
+    }
+
+    #[test]
+    fn daily_sync_waits_for_an_incremental_import_with_a_frozen_window() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("sync.sqlite3"))?;
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        save_settings(
+            &mut db,
+            [("lichess".to_owned(), "player".to_owned())].into(),
+        )?;
+        save_game_sync_settings(&db, GameSyncSettings { enabled: true })?;
+        let manual = start(
+            &mut db,
+            NewJob::Command(crate::jobs::StartJob {
+                provider: "lichess".to_owned(),
+                operation: "new".to_owned(),
+            }),
+        )?;
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1", [manual])?;
+        admit_daily_sync(&mut db, day)?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM daily_game_sync", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        db.execute(
+            "UPDATE jobs SET status='queued',cursor='{}' WHERE id=?1",
+            [manual],
+        )?;
+        admit_daily_sync(&mut db, day)?;
+        assert_eq!(views(&db)?.len(), 1);
+
+        db.execute("UPDATE jobs SET status='done' WHERE id=?1", [manual])?;
+        admit_daily_sync(&mut db, day)?;
+        let jobs = views(&db)?;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!((&*jobs[0].operation, &*jobs[0].status), ("new", "queued"));
         Ok(())
     }
 }
