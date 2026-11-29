@@ -843,6 +843,22 @@ async fn new_opening_settings(State(db): State<App>) -> ViewResult {
     .await
 }
 
+async fn game_sync_settings(State(db): State<App>) -> ViewResult {
+    optional_view(
+        db,
+        optional_read::Reader::GameSyncSettings,
+        job_store::game_sync_settings,
+    )
+    .await
+}
+
+async fn save_game_sync_settings(
+    State(db): State<App>,
+    Json(settings): Json<job_store::GameSyncSettings>,
+) -> ApiResult {
+    write_db(db, move |c| job_store::save_game_sync_settings(c, settings)).await
+}
+
 async fn save_new_opening_settings(
     State(db): State<App>,
     Json(input): Json<queue::UpdateNewOpeningSettings>,
@@ -1361,6 +1377,10 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         )
         .route("/api/games/jobs/{id}/retry", post(retry_job))
         .route("/api/settings", get(settings).post(save_settings))
+        .route(
+            "/api/settings/game-sync",
+            get(game_sync_settings).post(save_game_sync_settings),
+        )
         .route(
             "/api/settings/new-openings",
             get(new_opening_settings).post(save_new_opening_settings),

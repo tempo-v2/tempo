@@ -45,8 +45,48 @@ export function Settings({ sounds }) {
       {readError && <p className="error" role="alert">{readError}{" "}
         <button onClick={() => retryRead((n) => n + 1)}>Retry usernames</button></p>}
       {error && <p className="error" role="alert">{error}</p>}
+      <GameSyncSettings />
     </section>
   </section>;
+}
+
+function GameSyncSettings() {
+  const [settings, setSettings] = useState(null);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [attempt, retry] = useState(0);
+  useEffect(() => visibleRead(async (signal) => {
+    try {
+      const values = await readView("settings/game-sync", signal);
+      if (!signal.aborted) {
+        setSettings(values);
+        setError("");
+      }
+    } catch (failure) {
+      if (!signal.aborted) setError(failure.message);
+    }
+  }), [attempt]);
+  return <>
+    <label className="settings-toggle">
+      <input type="checkbox" checked={settings?.enabled ?? false} disabled={!settings || saving}
+        aria-describedby="daily-game-sync-time" onChange={async (event) => {
+          const enabled = event.target.checked;
+          setSaving(true);
+          setError("");
+          try {
+            setSettings(await api("settings/game-sync", { enabled }));
+          } catch (failure) {
+            setError(failure.message);
+          } finally {
+            setSaving(false);
+          }
+        }} />
+      Sync games daily
+    </label>
+    <small id="daily-game-sync-time">Starts at 11:45 p.m. local time for saved game accounts.</small>
+    {error && <p className="error" role="alert">{error}{" "}
+      <button onClick={() => retry((n) => n + 1)}>Reload sync setting</button></p>}
+  </>;
 }
 
 function BookMissSettings() {
