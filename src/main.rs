@@ -844,11 +844,9 @@ async fn new_opening_settings(State(db): State<App>) -> ViewResult {
 }
 
 async fn game_sync_settings(State(db): State<App>) -> ViewResult {
-    optional_view(
-        db,
-        optional_read::Reader::GameSyncSettings,
-        job_store::game_sync_settings,
-    )
+    optional_view(db, optional_read::Reader::GameSyncSettings, |c| {
+        job_store::game_sync_settings(c)
+    })
     .await
 }
 
