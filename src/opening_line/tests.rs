@@ -666,8 +666,8 @@ fn receipt_failure_rolls_back_and_racing_delivery_has_one_outcome() -> Result<()
             barrier.wait();
             command(&mut db, serde_json::from_value(payload)?, f.now)
         };
-        let answer = scope.spawn(|| run(play));
-        let cancel = scope.spawn(|| run(leave));
+        let answer = scope.spawn(move || run(play));
+        let cancel = scope.spawn(move || run(leave));
         [answer.join().unwrap(), cancel.join().unwrap()]
     });
     assert_eq!(outcomes.iter().filter(|reply| reply.is_ok()).count(), 1);
