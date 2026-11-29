@@ -1200,11 +1200,12 @@ fn guided_reply_and_accepted_alternate_are_both_presented() -> Result<()> {
     assert_eq!(teach["opening"]["role"], "teach");
     assert_eq!(teach["opening"]["guide"], "e2e4");
     let day = daily_store::day_at(f.now)?;
+    let card = f.cards[0].clone();
     let visible = |db: &Connection| -> Result<Vec<String>> {
         let mut q = db.prepare(
             "SELECT movement FROM opening_root_seen WHERE day=?1 AND identity=?2 ORDER BY movement",
         )?;
-        Ok(q.query_map((&day, &f.cards[0]), |r| r.get(0))?
+        Ok(q.query_map((&day, &card), |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     };
     assert_eq!(visible(&f.db)?, ["e2e4"]);
