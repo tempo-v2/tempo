@@ -1196,6 +1196,14 @@ fn guided_reply_and_accepted_alternate_are_both_presented() -> Result<()> {
         [&f.cards[0]],
     )?;
     f.prepare()?;
+    // The normal authoring planner admits singleton replies. Model a retained
+    // selected slot with multiple accepted answers to exercise the issued wire.
+    f.db.execute(
+        "INSERT INTO daily_new(day,card_id,kind,ordinal,availability_version,parents,waiting,committed,generation)
+         SELECT d.day,p.card_id,'opening',0,p.availability_version,'[]',0,0,d.opening_new_head
+         FROM daily_day d CROSS JOIN prepared_queue p WHERE p.card_id=?1",
+        [&f.cards[0]],
+    )?;
     let teach = f.next()?;
     assert_eq!(teach["opening"]["role"], "teach");
     assert_eq!(teach["opening"]["guide"], "e2e4");
