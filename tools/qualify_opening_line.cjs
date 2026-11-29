@@ -4,6 +4,7 @@ const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const { createServer, request } = require("node:http");
 const { chromium, webkit } = require("playwright-core");
+const { Chess } = require("../ui/node_modules/chess.js");
 
 const [upstream, database, mode] = process.argv.slice(2);
 const phone = mode === "private";
@@ -68,6 +69,7 @@ async function journey(base) {
     const originalBoard = await page.locator("cg-board").elementHandle();
     let dropped;
     let lostAdvance;
+    let corruptAdvance;
     await page.route(path, async route => {
       if (action(route.request()) === "play" && !dropped) {
         dropped = route.request().postDataJSON();
@@ -77,6 +79,15 @@ async function journey(base) {
       if (action(route.request()) === "advance" && !lostAdvance) {
         lostAdvance = route.request().postDataJSON();
         return route.abort();
+      }
+      if (action(route.request()) === "advance" && !phone && !corruptAdvance) {
+        corruptAdvance = route.request().postDataJSON();
+        const result = await route.fetch();
+        const corrupted = await result.json();
+        const start = new Chess();
+        corrupted.view.fen = start.fen();
+        corrupted.view.legal = start.moves({verbose:true}).map(movement => movement.lan);
+        return route.fulfill({response:result, json:corrupted});
       }
       await route.continue();
     });
@@ -90,6 +101,12 @@ async function journey(base) {
     const progression = waitForAction("advance");
     await press(retry);
     assert.deepEqual((await progression).request().postDataJSON(), lostAdvance);
+    if (!phone) {
+      await retry.waitFor();
+      const exact = waitForAction("advance");
+      await press(retry);
+      assert.deepEqual((await exact).request().postDataJSON(), corruptAdvance);
+    }
     await onMove(2);
     await playable();
 
@@ -176,7 +193,7 @@ async function journey(base) {
     await button(page, phone ? "Check deck" : "Reveal answer").waitFor();
     assert.equal(assessed(), 3);
     assert.deepEqual(errors, []);
-    console.log(`${mode}: continuous board, ${phone ? "undelivered" : "accepted"} answer replay, advance-only retry, 3 grades, ungraded replay and correction reload${phone ? "" : ", malformed Good/Again recovery and marked move review"}`);
+    console.log(`${mode}: continuous board, ${phone ? "undelivered" : "accepted"} answer replay, advance-only retry, 3 grades, ungraded replay and correction reload${phone ? "" : ", malformed Good/Again/continuation recovery and marked move review"}`);
   } finally {
     await browser.close();
   }

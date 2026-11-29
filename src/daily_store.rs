@@ -751,7 +751,7 @@ fn capture_groups(
     db: &Connection,
     day: &Day,
     rows: &[Due],
-    deadline: Instant,
+    expired: impl Fn() -> bool,
 ) -> Result<Option<opening_review_store::Draft>> {
     let openings = rows
         .iter()
@@ -767,10 +767,10 @@ fn capture_groups(
                 + std::mem::size_of::<Due>()
         })
         .sum();
-    match opening_review_store::capture(db, &day.key, &openings, bytes, deadline) {
+    match opening_review_store::capture(db, &day.key, &openings, bytes, &expired) {
         Err(error)
             if error.is::<crate::opening_review_plan::Expired>()
-                || (Instant::now() >= deadline
+                || (expired()
                     && error
                         .downcast_ref::<rusqlite::Error>()
                         .and_then(rusqlite::Error::sqlite_error_code)
@@ -1698,12 +1698,49 @@ enum Lane {
     AddNew,
 }
 
+#[derive(Default)]
+struct DuePreparation<'a> {
+    retry: Option<((String, i64, i64), Instant)>,
+    shutdown: Option<&'a tokio::sync::watch::Receiver<bool>>,
+}
+
+impl DuePreparation<'_> {
+    fn cancelled(&self) -> bool {
+        self.shutdown.is_some_and(|shutdown| *shutdown.borrow())
+    }
+
+    fn waiting(&self, basis: &(String, i64, i64)) -> bool {
+        self.retry
+            .as_ref()
+            .is_some_and(|(pending, until)| pending == basis && Instant::now() < *until)
+    }
+}
+
+#[cfg(test)]
 fn turn(
     path: &Path,
     writer: &Writer,
     now: i64,
     lane: Lane,
     priority: &mut Option<priority::Pass>,
+) -> Result<bool> {
+    turn_controlled(
+        path,
+        writer,
+        now,
+        lane,
+        priority,
+        &mut DuePreparation::default(),
+    )
+}
+
+fn turn_controlled(
+    path: &Path,
+    writer: &Writer,
+    now: i64,
+    lane: Lane,
+    priority: &mut Option<priority::Pass>,
+    due_control: &mut DuePreparation<'_>,
 ) -> Result<bool> {
     let key = day_at(now)?;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1734,16 +1771,23 @@ fn turn(
     if matches!(lane, Lane::Due)
         && (day.due_coverage != Some(clock.coverage) || !grouped_head_current(&tx, &day, &clock)?)
     {
-        let reserve_day = key.clone();
-        let Some(generation) = writer
-            .background_until(deadline, move |db| reserve_due_generation(db, &reserve_day))?
-        else {
-            return Ok(true);
-        };
+        let basis = (key.clone(), clock.authoring, clock.coverage);
+        if due_control.waiting(&basis) {
+            return Ok(false);
+        }
         let rows = due_rows(&tx, &day)?;
-        let groups = capture_groups(&tx, &day, &rows, read_deadline)?;
+        let groups = capture_groups(&tx, &day, &rows, || {
+            Instant::now() >= read_deadline || due_control.cancelled()
+        })?;
         tx.commit()?;
+        if due_control.cancelled() {
+            return Ok(false);
+        }
+        due_control.retry = groups
+            .is_none()
+            .then(|| (basis, Instant::now() + Duration::from_secs(30)));
         if groups.is_none()
+            && day.due_coverage == Some(clock.coverage)
             && review_head(
                 &read,
                 &day,
@@ -1753,7 +1797,16 @@ fn turn(
         {
             return Ok(false);
         }
+        let reserve_day = key.clone();
+        let Some(generation) = writer
+            .background_until(deadline, move |db| reserve_due_generation(db, &reserve_day))?
+        else {
+            return Ok(true);
+        };
         for (batch, rows) in rows.chunks(BATCH).enumerate() {
+            if due_control.cancelled() {
+                return Ok(false);
+            }
             let draft = day.clone();
             let rows = rows.to_vec();
             writer.background_until(deadline, move |db| {
@@ -1763,6 +1816,9 @@ fn turn(
         let grouped = groups.is_some();
         if let Some(groups) = groups {
             for batch in groups.batches()? {
+                if due_control.cancelled() {
+                    return Ok(false);
+                }
                 let day = key.clone();
                 writer.background_until(deadline, move |db| {
                     opening_review_store::stage(db, &day, generation, &batch)
@@ -1833,6 +1889,10 @@ fn turn(
 
 pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<bool>) {
     let mut last_cleanup = Instant::now();
+    let mut due_control = DuePreparation {
+        shutdown: Some(&shutdown),
+        ..DuePreparation::default()
+    };
     let mut priority = None;
     let mut lanes = [
         Lane::Day,
@@ -1852,7 +1912,7 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
             if Instant::now() < *retry {
                 continue;
             }
-            match turn(path, &writer, now, *lane, &mut priority) {
+            match turn_controlled(path, &writer, now, *lane, &mut priority, &mut due_control) {
                 Ok(work) => progressed |= work,
                 Err(error) => {
                     eprintln!("Daily Study {lane:?} preparation: {error:#}");
@@ -1897,7 +1957,8 @@ pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
     for (batch, rows) in rows.chunks(BATCH).enumerate() {
         stage_due(db, &day, generation, batch * BATCH, rows)?;
     }
-    let groups = capture_groups(db, &day, &rows, Instant::now() + READ_BUDGET)?
+    let deadline = Instant::now() + READ_BUDGET;
+    let groups = capture_groups(db, &day, &rows, || Instant::now() >= deadline)?
         .context("Fixture opening groups should prepare before expiry")?;
     for batch in groups.batches()? {
         opening_review_store::stage(db, &key, generation, &batch)?;

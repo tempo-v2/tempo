@@ -99,6 +99,13 @@ function openingReceipt(body, { intent, issued }) {
         (line.phase === "changed" && line.index === issued.index)
       : ["accepted", "complete"].includes(line.phase) && line.index === issued.index;
     if (!advanced || line.prompts !== issued.prompts) throw invalid();
+    const sameBoard = (a, b) => new Chess(a).fen() === new Chess(b).fen();
+    if (issued.phase === "accepted") {
+      if (!sameBoard(view.fen, issued.fen)) throw invalid();
+    } else if (!feedback || !sameBoard(feedback.before, issued.fen) || feedback.correct ||
+        feedback.moves[0] !== issued.feedback.shown || feedback.rating !== issued.feedback.rating ||
+        JSON.stringify(feedback.repeat) !== JSON.stringify(issued.feedback.repeat) ||
+        line.assessment !== issued.assessment) throw invalid();
   }
   if (action.kind === "repeat" && (line.phase !== "changed" || line.index !== issued.index)) throw invalid();
   return view;
@@ -124,8 +131,8 @@ export async function recoverOpeningActions() {
 }
 
 export async function submitOpeningAction(intent, card) {
-  const { index, phase, prompts, practice, role } = card.opening;
-  const entry = { intent, issued: { index, phase, prompts, practice, role, fen: card.fen } };
+  const { index, phase, prompts, practice, role, feedback, assessment } = card.opening;
+  const entry = { intent, issued: { index, phase, prompts, practice, role, feedback, assessment, fen: card.fen } };
   await saveOpeningAction(entry);
   return deliverOpeningAction(entry);
 }

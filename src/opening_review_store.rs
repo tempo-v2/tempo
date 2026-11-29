@@ -23,7 +23,7 @@ pub fn capture(
     day: &str,
     opening_due: &[&str],
     due_bytes: usize,
-    deadline: Instant,
+    expired: impl Fn() -> bool,
 ) -> Result<Draft> {
     let mut bytes = due_bytes;
     let mut routes = Vec::new();
@@ -38,7 +38,7 @@ pub fn capture(
         let repertoire: String = row.get(0)?;
         let key: String = row.get(1)?;
         bytes += encoded.len() + repertoire.len() + key.len() + std::mem::size_of::<Route>();
-        anyhow::ensure!(Instant::now() < deadline, plan::Expired);
+        anyhow::ensure!(!expired(), plan::Expired);
         if bytes > CAPTURE_BYTES {
             return Ok(Draft::default());
         }
@@ -77,7 +77,7 @@ pub fn capture(
             + answers.len()
             + prefix.as_ref().map_or(0, String::len)
             + std::mem::size_of::<Reply>();
-        anyhow::ensure!(Instant::now() < deadline, plan::Expired);
+        anyhow::ensure!(!expired(), plan::Expired);
         if bytes > CAPTURE_BYTES {
             return Ok(Draft::default());
         }
@@ -117,15 +117,14 @@ pub fn capture(
     while let Some(row) = rows.next()? {
         let card: String = row.get(0)?;
         bytes += card.len() + std::mem::size_of::<String>();
-        anyhow::ensure!(Instant::now() < deadline, plan::Expired);
+        anyhow::ensure!(!expired(), plan::Expired);
         if bytes > CAPTURE_BYTES {
             return Ok(Draft::default());
         }
         singleton.insert(card);
     }
-    let expired = || Instant::now() >= deadline;
-    let routes = plan::compile(&routes, &replies, expired)?;
-    let segments = plan::group(&routes, opening_due, &singleton, expired)?;
+    let routes = plan::compile(&routes, &replies, &expired)?;
+    let segments = plan::group(&routes, opening_due, &singleton, &expired)?;
     let setups = prefixes
         .into_iter()
         .take_while(|_| !expired())

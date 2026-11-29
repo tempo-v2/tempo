@@ -46,3 +46,11 @@ separate continuation failure.
 Increasing the number of compatible due targets can change selected group
 membership. Changing the title of the same supported route cannot change
 membership, command sequence, grading or Learning.
+
+If a planning slice expires after capturing the frozen due rows, it can
+publish those rows as safe direct-position reviews while the authored
+grouping remains preparing. This provisional head never contains partial
+group or setup data. The worker coalesces another attempt after 30 seconds
+for the same day, authoring and Coverage basis, and recognizes a new basis
+without that delay. Record-count and route limits select deterministic
+singleton fallbacks independent of the elapsed clock.
