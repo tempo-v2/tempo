@@ -1,3 +1,4 @@
+import { decodeOpeningLine, OpeningLineBoard, recoverOpeningActions, submitOpeningAction } from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { decodePuzzle, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
@@ -128,6 +129,7 @@ function decodeResult(body, incompleteReply, playable) {
 
 function decodeStudyReply(body, dataset) {
   if (body === null) return null;
+  if (body?.activity_mode === "opening_line") return decodeOpeningLine(body, dataset);
   const incomplete = "The Study reply was incomplete. Retry.";
   if (!Number.isSafeInteger(body?.attempt) || body.attempt <= 0 ||
       typeof body.dataset !== "string" || !body.dataset || (dataset && body.dataset !== dataset) ||
@@ -217,7 +219,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const [advanceAfter, setAdvanceAfter] = useState(null);
   const mounted = useRef(true);
   const [openingProgress, setOpeningProgress] = useState(null);
-  const attemptKey = card ? `${card.dataset}/${card.attempt}` : null;
+  const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
   const reviewing = Boolean(card?.result && reviewOpen === attemptKey);
   const canReview = allowOpeningEdits && card?.kind === "opening" && card.activity_mode === "single_answer";
@@ -285,6 +287,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
         await deliverAnswer(intent);
       }
       await recoverPuzzleActions("study");
+      await recoverOpeningActions();
       if (!mounted.current) return;
       async function resumeCurrent() {
         const active = await loadCurrent();
@@ -396,6 +399,36 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     </>}
     <StudyAddNew day={counts?.day} dataset={counts?.dataset} refreshCounts={invalidateCounts} />
   </>;
+  if (card?.activity_mode === "opening_line") return <OpeningLineBoard
+    key={`${card.dataset}/${card.opening.run}`}
+    card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
+    overlay={overlayOpen} nextButton={nextButton} canEdit={allowOpeningEdits} saveEdit={openingEdit}
+    send={action => {
+      const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
+      return run(async () => {
+        const view = await submitOpeningAction(intent, card);
+        if (!mounted.current) return;
+        if (view === undefined) {
+          const refresh = async () => {
+            const current = await loadCurrent();
+            if (mounted.current) showCard(current);
+          };
+          retry.current = refresh;
+          await refresh();
+        } else if (view === null) {
+          showCard(null);
+          const load = () => loadNext({ after: null, dataset: intent.dataset });
+          retry.current = load;
+          await load();
+        } else {
+          showCard(view);
+        }
+      });
+    }}>
+    {allowOpeningEdits && <OpeningEditStatus save={openingEdit}
+      card={card.opening.assessment ? { ...card, attempt: card.opening.assessment } : null} />}
+    {error && <div role="alert">{error.message} <button disabled={pending} onClick={() => run(retry.current)}>Retry</button></div>}
+  </OpeningLineBoard>;
   if (card?.activity_mode === "full_line") return <PuzzleBoard key={card.puzzle.play} view={card.puzzle} scope="study" sounds={sounds}
     onView={(puzzle) => showCard({ ...card, puzzle })}
     onRefresh={async () => {

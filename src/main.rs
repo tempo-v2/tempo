@@ -26,10 +26,13 @@ mod lichess_catalog;
 mod lichess_play;
 mod opening_book;
 mod opening_engine;
+mod opening_line;
 mod opening_miss;
 mod opening_priority;
 mod opening_rank;
 mod opening_replacement;
+mod opening_review_plan;
+mod opening_review_store;
 mod optional_read;
 mod private_web;
 mod providers;
@@ -694,6 +697,12 @@ async fn answer(
 ) -> ApiResult {
     api.answer(input).await
 }
+async fn opening_line_command(
+    State(api): State<application::OpeningLineCommand>,
+    Json(input): Json<opening_line::Command>,
+) -> ApiResult {
+    api.opening_line(input).await
+}
 async fn pack_index(State(api): State<application::PackIndex>) -> ViewResult {
     api.pack_index().await
 }
@@ -1189,6 +1198,7 @@ fn common_routes(app: &App) -> Router<App> {
         .route("/api/study/add-new/{request}", get(study_add_new_status))
         .route("/api/study/next", post(next_review))
         .route("/api/study/answer", post(answer))
+        .route("/api/study/opening-line", post(opening_line_command))
         .route("/api/study/{id}/context", get(context))
         .route("/api/study/{id}/opponent-move", get(opponent_move))
 }

@@ -807,7 +807,10 @@ impl Current {
         read_view(
             self.database.clone(),
             optional_read::Reader::CurrentStudy,
-            move |c| study_store::current(c),
+            move |c| {
+                let snapshot = c.transaction()?;
+                study_store::current(&snapshot)
+            },
         )
         .await
     }
@@ -873,6 +876,19 @@ operation_state!(Answer {
 impl Answer {
     pub(super) async fn answer(&self, input: study::AnswerWire) -> ApiResult {
         accept(&self.writer, move |c| review::answer(c, input.into())).await
+    }
+}
+
+operation_state!(OpeningLineCommand {
+    writer: writer::Writer
+});
+
+impl OpeningLineCommand {
+    pub(super) async fn opening_line(&self, input: crate::opening_line::Command) -> ApiResult {
+        accept(&self.writer, move |c| {
+            crate::opening_line::accept(c, input, chrono::Utc::now().timestamp())
+        })
+        .await
     }
 }
 

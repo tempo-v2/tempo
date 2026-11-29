@@ -202,6 +202,10 @@ pub enum Activity {
         #[serde(skip_serializing_if = "Option::is_none")]
         introduction_move: Option<String>,
     },
+    OpeningLine {
+        result: (),
+        opening: crate::opening_line::View,
+    },
     FullLine {
         // Preserve the top-level null expected by browsers from the prior release.
         result: (),

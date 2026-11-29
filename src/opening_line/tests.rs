@@ -1,0 +1,755 @@
+use super::*;
+use crate::{catalog, daily_plan, queue_store, study_store};
+use chrono::Utc;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use serde_json::json;
+
+const OPENING: [&str; 11] = [
+    "e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6", "e1g1", "f8e7", "f1e1",
+];
+
+struct Fixture {
+    _files: tempfile::TempDir,
+    db: Connection,
+    dataset: String,
+    cards: Vec<String>,
+    now: i64,
+}
+
+impl Fixture {
+    fn new(due: &[usize]) -> Result<Self> {
+        let files = tempfile::tempdir()?;
+        let db = crate::db::Database::init(&files.path().join("opening.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let route = chess::Route {
+            fen: String::new(),
+            moves: OPENING.into_iter().map(str::to_owned).collect(),
+        };
+        let repertoire = catalog::apply_opening(
+            &db,
+            &catalog::prepare_opening(&catalog::OpeningInput {
+                name: "Authored line".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: route.clone(),
+            })?,
+            None,
+            false,
+        )?;
+        let mut cards = Vec::new();
+        for index in 0..6 {
+            let position = chess::position_id(&chess::board_at(&route, index * 2)?);
+            let card: String = db.query_row(
+                "SELECT id FROM cards WHERE repertoire_id=?1 AND position_id=?2",
+                (&repertoire, position),
+                |r| r.get(0),
+            )?;
+            let date = if due.contains(&index) {
+                now - 100 + index as i64
+            } else {
+                now + 86_400
+            };
+            db.execute(
+                "INSERT INTO learning VALUES(?1,3.0,5.0,?2,?3)",
+                (&card, now - 172_800, date),
+            )?;
+            cards.push(card);
+        }
+        let dataset = db::dataset(&db)?;
+        Ok(Self {
+            _files: files,
+            db,
+            dataset,
+            cards,
+            now,
+        })
+    }
+
+    fn prepare(&mut self) -> Result<()> {
+        while !queue_store::seed_batch(&mut self.db)? {}
+        daily_store::prepare_test_day(&mut self.db, self.now)?;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Value> {
+        Ok(serde_json::to_value(review::next(
+            &mut self.db,
+            study::Next {
+                after: None,
+                dataset: None,
+            },
+        )?)?)
+    }
+
+    fn input(&self, view: &Value, action: Value) -> Value {
+        json!({"dataset":self.dataset,"run":view["opening"]["run"],
+               "revision":view["opening"]["revision"], "action":action})
+    }
+
+    fn command_at(&mut self, input: Value, now: i64) -> Result<Value> {
+        Ok(command(&mut self.db, serde_json::from_value(input)?, now)?["view"].clone())
+    }
+
+    fn send(&mut self, view: &Value, action: Value) -> Result<Value> {
+        self.command_at(self.input(view, action), self.now)
+    }
+
+    fn play(&mut self, view: &Value, movement: &str) -> Result<Value> {
+        self.send(view, json!({"kind":"play","movement":movement}))
+    }
+
+    fn advance(&mut self, view: &Value) -> Result<Value> {
+        self.send(view, json!({"kind":"advance"}))
+    }
+
+    fn schedules(&self) -> Result<Vec<(String, i64, i64)>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT card_id,last_at,due_at FROM learning ORDER BY card_id")?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[test]
+fn continuous_due_reviews_each_grade_and_only_those_move_learning() -> Result<()> {
+    let mut f = Fixture::new(&[1, 3, 5])?;
+    f.prepare()?;
+    let initial = f.schedules()?;
+    let mut view = f.next()?;
+    assert_eq!(view["activity_mode"], "opening_line");
+    assert_eq!(view["opening"]["role"], "recall");
+    assert_eq!(view["opening"]["reviews_remaining"], 3);
+    assert_eq!(review::counts(&mut f.db)?.unwrap()["reviews"], 3);
+    let run = view["opening"]["run"].clone();
+    for (index, movement) in OPENING.into_iter().step_by(2).enumerate() {
+        assert_eq!(view["opening"]["index"], index);
+        assert_eq!(view["opening"]["run"], run);
+        assert_eq!(
+            view["opening"]["role"],
+            if index % 2 == 0 {
+                "recall"
+            } else {
+                "scheduled"
+            }
+        );
+        let before = f.schedules()?;
+        if index % 2 == 0 {
+            f.db.flush_prepared_statement_cache();
+            f.db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {
+                    table_name:
+                        "learning"
+                        | "deck"
+                        | "daily_due"
+                        | "openings"
+                        | "opening_review_plan"
+                        | "opening_miss_receipts",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+        }
+        let intent = f.input(&view, json!({"kind":"play","movement":movement}));
+        let accepted = f.command_at(intent.clone(), f.now)?;
+        f.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        if index % 2 == 0 {
+            assert_eq!(f.schedules()?, before);
+            assert!(accepted["opening"]["feedback"]["rating"].is_null());
+        } else {
+            assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+            assert_eq!(accepted["opening"]["reviews_remaining"], 2 - index / 2);
+            assert_eq!(
+                review::counts(&mut f.db)?.unwrap()["reviews"],
+                2 - index / 2
+            );
+        }
+        view = if index < 5 {
+            f.advance(&accepted)?
+        } else {
+            accepted.clone()
+        };
+        let changes = f.db.total_changes();
+        assert_eq!(f.command_at(intent, f.now + 1)?, accepted);
+        assert_eq!(f.db.total_changes(), changes);
+    }
+    assert_eq!(view["opening"]["phase"], "complete");
+    assert_eq!(
+        f.schedules()?
+            .iter()
+            .zip(initial)
+            .filter(|(a, b)| *a != b)
+            .count(),
+        3
+    );
+    let after = f.schedules()?;
+    let practice = f.send(&view, json!({"kind":"repeat"}))?;
+    assert_ne!(practice["opening"]["run"], run);
+    assert_eq!(practice["opening"]["role"], "rehearsal");
+    let correction = f.play(&practice, "a2a3")?;
+    assert_eq!(correction["opening"]["phase"], "correction");
+    assert_eq!(correction["opening"]["feedback"]["shown"], "e2e4");
+    assert!(correction["opening"]["feedback"]["rating"].is_null());
+    let transition = f.advance(&correction)?;
+    let practice_second = f.advance(&transition)?;
+    assert_eq!(practice_second["opening"]["index"], 1);
+    assert_eq!(
+        f.send(&practice_second, json!({"kind":"leave"}))?,
+        Value::Null
+    );
+    assert_eq!(f.schedules()?, after);
+    assert!(f.next()?.is_null());
+    Ok(())
+}
+
+#[test]
+fn misses_have_an_independent_retry_and_correction_survives_reopen() -> Result<()> {
+    for due in [vec![0, 3, 5], vec![1, 3, 5]] {
+        let mut f = Fixture::new(&due)?;
+        f.prepare()?;
+        let v = f.next()?;
+        assert_eq!(
+            study_store::unanswered_card(&f.db)?.as_ref(),
+            Some(&f.cards[0])
+        );
+        let before = f.schedules()?;
+        let rejected = f.play(&v, "e2e5").unwrap_err();
+        assert_eq!(
+            rejected.downcast_ref::<Conflict>().unwrap().code(),
+            "illegal_move"
+        );
+        assert_eq!(f.schedules()?, before);
+        let intent = f.input(&v, json!({"kind":"play","movement":"d2d4"}));
+        let correction = f.command_at(intent.clone(), f.now)?;
+        assert_eq!(correction["opening"]["phase"], "correction");
+        assert_eq!(correction["opening"]["feedback"]["rating"], "Again");
+        assert_eq!(correction["opening"]["feedback"]["moves"], json!([]));
+        assert_eq!(correction["opening"]["feedback"]["shown"], "e2e4");
+        assert_eq!(
+            correction["opening"]["reviews_remaining"],
+            if due[0] == 0 { 2 } else { 3 }
+        );
+        let queued: i64 = f.db.query_row(
+            "SELECT (SELECT count(*) FROM deck WHERE card_id=?1) +
+                    (SELECT count(*) FROM repeat_obligation WHERE card_id=?1)",
+            [&f.cards[0]],
+            |r| r.get(0),
+        )?;
+        assert_eq!(queued, 1);
+        f.db = db::Database::open(&f._files.path().join("opening.sqlite3"))?;
+        assert_eq!(
+            serde_json::to_value(study_store::current(&f.db)?)?,
+            correction
+        );
+        let before = f.schedules()?;
+        let continued = f.advance(&correction)?;
+        let next = f.advance(&continued)?;
+        assert_eq!(next["opening"]["index"], 1);
+        assert_eq!(f.command_at(intent, f.now)?, correction);
+        let rejected = f.send(&v, json!({"kind":"reveal"})).unwrap_err();
+        assert_eq!(
+            rejected.downcast_ref::<Conflict>().unwrap().code(),
+            "answer_conflict"
+        );
+        assert_eq!(f.schedules()?, before);
+        f.send(&next, json!({"kind":"leave"}))?;
+        assert_eq!(
+            f.db.query_row("SELECT count(*) FROM opening_review_claim", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(f.schedules()?, before);
+        assert_eq!(
+            f.db.query_row(
+                "SELECT count(*) FROM attempts WHERE card_id=?1",
+                [&f.cards[0]],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn abandon_and_rollover_keep_unvisited_work_and_exact_old_receipts() -> Result<()> {
+    let mut f = Fixture::new(&[0, 1, 2, 3, 4, 5])?;
+    f.prepare()?;
+    let mut view = f.next()?;
+    let mut original = None;
+    for movement in ["e2e4", "g1f3"] {
+        let intent = f.input(&view, json!({"kind":"play","movement":movement}));
+        let accepted = f.command_at(intent.clone(), f.now)?;
+        original = Some((intent, accepted.clone()));
+        view = f.advance(&accepted)?;
+    }
+    let (intent, accepted) = original.unwrap();
+    let tomorrow = f.now + 86_400;
+    let before = f.schedules()?;
+    let release = f.input(&view, json!({"kind":"leave"}));
+    daily_store::prepare_test_day(&mut f.db, tomorrow)?;
+    assert_eq!(f.command_at(release, tomorrow)?, Value::Null);
+    assert_eq!(f.command_at(intent, tomorrow)?, accepted);
+    assert_eq!(f.schedules()?, before);
+    let day = daily_store::day_at(tomorrow)?;
+    assert_eq!(
+        f.db.query_row(
+            "SELECT count(*) FROM opening_review_singleton WHERE day=?1",
+            [&day],
+            |r| r.get::<_, i64>(0)
+        )?,
+        4
+    );
+    assert_eq!(f.db.query_row(
+        "SELECT count(*) FROM daily_due q JOIN daily_day d ON d.day=q.day
+           AND d.due_head=q.generation WHERE d.day=?1 AND q.kind='opening'
+           AND EXISTS(SELECT 1 FROM opening_review_singleton s WHERE s.day=q.day AND s.card=q.card_id)",
+           [&day], |r| r.get::<_,i64>(0))?, 4);
+    Ok(())
+}
+
+#[test]
+fn accepted_mix_is_applied_before_the_real_again_fill() -> Result<()> {
+    let mut f = Fixture::new(&[0, 1, 2, 3, 4, 5])?;
+    f.db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<9)
+         INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+         SELECT 'due-'||i,'tactic','Due','white',?1,'due-'||i,'[\"e2e4\"]' FROM n",
+        [chess::fen(&chess::position("")?)],
+    )?;
+    f.db.execute(
+        "INSERT INTO learning SELECT id,2.0,4.0,?1,?2 FROM cards WHERE kind='tactic'",
+        (f.now - 172_800, f.now - 20),
+    )?;
+    f.db.execute(
+        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+         VALUES('fresh','tactic','New','white',?1,'fresh','[\"e2e4\"]')",
+        [chess::fen(&chess::position("")?)],
+    )?;
+    f.prepare()?;
+    let key = daily_store::day_at(f.now)?;
+    let view = f.next()?;
+    assert_eq!(view["opening"]["reviews_remaining"], 6);
+    let balance = (0..650_000)
+        .step_by(1_000)
+        .find(|&balance| {
+            daily_plan::mix(&key, balance, 14, 1).0 == daily_plan::Group::Review
+                && daily_plan::mix(
+                    &key,
+                    daily_plan::grouped_review_balance(balance, 15, 1),
+                    14,
+                    1,
+                )
+                .0 == daily_plan::Group::Introduction
+        })
+        .unwrap();
+    f.db.execute(
+        "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
+        (&key, balance),
+    )?;
+    let missed = f.send(&view, json!({"kind":"reveal"}))?;
+    assert!(missed["opening"]["feedback"]["repeat"]["Placed"].is_number());
+    let first: String =
+        f.db.query_row("SELECT card_id FROM deck ORDER BY slot LIMIT 1", [], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(first, "fresh");
+    assert_eq!(
+        f.db.query_row(
+            "SELECT count(*) FROM deck WHERE card_id IN (SELECT card FROM opening_review_claim)",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    assert_eq!(
+        f.db.query_row(
+            "SELECT count(*) FROM daily_new WHERE card_id='fresh' AND day=?1 AND committed=1",
+            [&key],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn external_again_conflicts_only_with_the_current_question() -> Result<()> {
+    use crate::opening_miss::{self, Command, Prepared, Rejected};
+    let mut f = Fixture::new(&[0, 1, 2, 3, 4, 5])?;
+    f.prepare()?;
+    let active = f.next()?;
+    let event = |db: &mut Connection, card: &str, i: usize| -> Result<Command> {
+        let prepared = opening_miss::preview(
+            db,
+            serde_json::from_value(json!({
+                "dataset": db::dataset(db)?, "card_id": card,
+                "request_id":format!("12345678-1234-1234-1234-{i:012}"),
+                "source":{"kind":"manual","event_id":format!("87654321-1234-1234-1234-{i:012}")}
+            }))?,
+        )?;
+        Ok(serde_json::from_value(prepared["command"].clone())?)
+    };
+    let submit = |db: &mut Connection, command: Command| -> Result<Value> {
+        let Prepared::Apply(prepared) = command.prepare(db)? else {
+            panic!("new event")
+        };
+        prepared.accept(db)
+    };
+    let current = event(&mut f.db, &f.cards[0], 1)?;
+    let before = f.db.total_changes();
+    let error = submit(&mut f.db, current).unwrap_err();
+    assert!(matches!(error.downcast_ref(), Some(Rejected::ActiveStudy)));
+    assert_eq!(f.db.total_changes(), before);
+    let later = event(&mut f.db, &f.cards[1], 2)?;
+    let receipt = submit(&mut f.db, later)?;
+    assert_eq!(receipt["receipt"]["learning_effect"], "again");
+    let projected = serde_json::to_value(study_store::current(&f.db)?)?;
+    assert_eq!(projected["opening"]["reviews_remaining"], 5);
+    let good = f.play(&active, "e2e4")?;
+    let changed = f.advance(&good)?;
+    assert_eq!(changed["opening"]["phase"], "changed");
+    assert_eq!(changed["opening"]["reviews_remaining"], 0);
+    f.send(&changed, json!({"kind":"leave"}))?;
+    assert!(f.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deck WHERE card_id=?1) OR
+                EXISTS(SELECT 1 FROM repeat_obligation WHERE card_id=?1)",
+        [&f.cards[1]],
+        |r| r.get::<_, bool>(0)
+    )?);
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_review_claim", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    let mut practice = Fixture::new(&[0, 1])?;
+    practice.prepare()?;
+    let first = practice.next()?;
+    let accepted = practice.play(&first, "e2e4")?;
+    let second = practice.advance(&accepted)?;
+    let completed = practice.play(&second, "g1f3")?;
+    practice.send(&completed, json!({"kind":"repeat"}))?;
+    let current = event(&mut practice.db, &practice.cards[0], 3)?;
+    let writes = practice.db.total_changes();
+    let error = submit(&mut practice.db, current).unwrap_err();
+    assert!(matches!(error.downcast_ref(), Some(Rejected::ActiveStudy)));
+    assert_eq!(practice.db.total_changes(), writes);
+    Ok(())
+}
+
+#[test]
+fn addressed_commands_do_not_scale_with_unrelated_openings() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    fn measure(size: usize) -> Result<Vec<usize>> {
+        let mut f = Fixture::new(&[0, 2, 4])?;
+        f.prepare()?;
+        // Inactive, unrelated cards and routes can accumulate independently.
+        f.db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers,opening_retired,repertoire_id)
+             SELECT 'retired-'||i,'opening','Other','white',?2,'other-'||i,'[\"d2d4\"]',1,'unrelated' FROM n",
+            (size, chess::fen(&chess::position("")?)),
+        )?;
+        f.db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,archived)
+             SELECT 'other-'||i,'unrelated','Other','white','{\"fen\":\"\",\"moves\":[\"d2d4\"]}',0,'other-'||i,1 FROM n",
+            [size],
+        )?;
+        // The fixture added archived rows with no authority to change the prepared result.
+        f.db.execute(
+            "UPDATE opening_review_head SET authoring=(SELECT authoring FROM daily_clock)",
+            [],
+        )?;
+        f.db.flush_prepared_statement_cache();
+        f.db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "cards",
+                column_name: "title",
+                ..
+            } => Authorization::Deny,
+            AuthAction::Read {
+                table_name:
+                    "games"
+                    | "jobs"
+                    | "opening_miss_receipts"
+                    | "forecast_order_state"
+                    | "maia_order"
+                    | "authored_openings",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let visited = counter.clone();
+        f.db.progress_handler(
+            1,
+            Some(move || {
+                visited.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        );
+        let initial = f.next()?;
+        let next = counter.swap(0, Ordering::Relaxed);
+        assert_eq!(initial["activity_mode"], "opening_line");
+        let _ = study_store::current(&f.db)?;
+        let current = counter.swap(0, Ordering::Relaxed);
+        let _ = f.play(&initial, "e2e4")?;
+        let answer = counter.load(Ordering::Relaxed);
+        Ok(vec![next, current, answer])
+    }
+    let base = measure(100)?;
+    let growth = measure(1000)?;
+    eprintln!("Opening Next/Current/Answer SQLite VM steps: {base:?} vs {growth:?}");
+    assert_eq!(base, growth);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the built web UI, Node and local Playwright browsers"]
+async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
+    use std::{future::IntoFuture, path::Path, sync::Arc};
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
+    for private in [false, true] {
+        let mut fixture = Fixture::new(&[1, 3, 5])?;
+        fixture.prepare()?;
+        let database = fixture._files.path().join("opening.sqlite3");
+        let app = Arc::new(crate::Runtime::new(
+            database.clone(),
+            crate::writer::Writer::start(fixture.db, None)?,
+            crate::uploads::Staging::start(&database)?,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let router = if private {
+            let access = crate::private_web::Access::new(
+                "https://lean.example.ts.net:10000",
+                "owner@example.com",
+            )?;
+            crate::private_router(&assets, access, app)
+        } else {
+            crate::router(&assets, address.port(), app)
+        };
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let result = tokio::process::Command::new("node")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/qualify_opening_line.cjs"))
+            .arg(format!("http://{address}"))
+            .arg(&database)
+            .arg(if private { "private" } else { "desktop" })
+            .status()
+            .await?;
+        server.abort();
+        assert!(
+            result.success(),
+            "Mounted Study failed for private={private}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn completed_line_practice_keeps_a_distinct_again_across_midnight() -> Result<()> {
+    let mut f = Fixture::new(&[0, 1])?;
+    let now = f.now;
+    f.prepare()?;
+    let first = f.next()?;
+    let missed = f.send(&first, json!({"kind":"reveal"}))?;
+    let corrected = f.advance(&missed)?;
+    let second = f.advance(&corrected)?;
+    let completed = f.play(&second, "g1f3")?;
+    let next_day = now + 86_400 * 2;
+    // Keep the retry in the deck; the ordinary reviewed second position is
+    // scheduled beyond this cutoff for this independent fixture.
+    f.db.execute(
+        "UPDATE learning SET due_at=?2 WHERE card_id=?1",
+        (&f.cards[1], next_day + 86_400),
+    )?;
+    daily_store::prepare_test_day(&mut f.db, next_day)?;
+    let queued = || {
+        "SELECT EXISTS(SELECT 1 FROM deck WHERE card_id=?1)
+        OR EXISTS(SELECT 1 FROM repeat_obligation WHERE card_id=?1)"
+    };
+    assert!(f.db.query_row(queued(), [&f.cards[0]], |row| row.get::<_, bool>(0))?);
+    let practice = f.command_at(f.input(&completed, json!({"kind":"repeat"})), next_day)?;
+    assert_eq!(practice["opening"]["practice"], true);
+    let state = f.schedules()?;
+    let rehearsed = f.command_at(f.input(&practice, json!({"kind":"reveal"})), next_day)?;
+    assert!(rehearsed["opening"]["feedback"]["rating"].is_null());
+    assert_eq!(f.schedules()?, state);
+    assert!(f.db.query_row(queued(), [&f.cards[0]], |row| row.get::<_, bool>(0))?);
+    Ok(())
+}
+
+#[test]
+fn continuing_a_rehearsal_correction_records_the_actual_study_day() -> Result<()> {
+    let mut f = Fixture::new(&[0, 1])?;
+    f.prepare()?;
+    let first = f.next()?;
+    let first = f.play(&first, "e2e4")?;
+    let next = f.advance(&first)?;
+    let finished = f.play(&next, "g1f3")?;
+    let practice = f.send(&finished, json!({"kind":"repeat"}))?;
+    let failed = f.send(&practice, json!({"kind":"reveal"}))?;
+    let tomorrow = f.now + 86_400;
+    let intent = f.input(&failed, json!({"kind":"advance"}));
+    let schedules = f.schedules()?;
+    f.command_at(intent.clone(), tomorrow)?;
+    let next_key = daily_store::day_at(tomorrow)?;
+    assert!(f.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_recall_seen WHERE day=?1 AND card=?2)",
+        (&next_key, &f.cards[0]),
+        |r| r.get::<_, bool>(0)
+    )?);
+    let writes = f.db.total_changes();
+    f.command_at(intent, tomorrow + 1)?;
+    assert_eq!(writes, f.db.total_changes());
+    assert_eq!(schedules, f.schedules()?);
+    Ok(())
+}
+
+#[test]
+fn stale_dataset_cannot_issue_work_after_accepted_leave() -> Result<()> {
+    let mut f = Fixture::new(&[0, 1])?;
+    f.prepare()?;
+    let view = f.next()?;
+    f.send(&view, json!({"kind":"leave"}))?;
+    f.db.execute("UPDATE metadata SET dataset='replacement'", [])?;
+    let before = f.db.total_changes();
+    let error = review::next(
+        &mut f.db,
+        study::Next {
+            after: None,
+            dataset: Some(f.dataset),
+        },
+    )
+    .err()
+    .expect("originating dataset must fence this Next");
+    assert!(matches!(error.downcast_ref(), Some(Conflict::Dataset)));
+    assert_eq!(f.db.total_changes(), before);
+    assert!(study_store::current(&f.db)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn receipt_failure_rolls_back_and_racing_delivery_has_one_outcome() -> Result<()> {
+    use std::sync::{Arc, Barrier};
+    let mut f = Fixture::new(&[0, 1, 2])?;
+    f.prepare()?;
+    let current = f.next()?;
+    let before = f.schedules()?;
+    f.db.execute_batch(
+        "CREATE TRIGGER reject_receipt BEFORE INSERT ON opening_line_receipt
+         BEGIN SELECT raise(ABORT, 'test receipt failure'); END;",
+    )?;
+    let play = f.input(&current, json!({"kind":"play","movement":"e2e4"}));
+    assert!(f.command_at(play.clone(), f.now).is_err());
+    assert_eq!(f.schedules()?, before);
+    assert_eq!(serde_json::to_value(study_store::current(&f.db)?)?, current);
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    f.db.execute_batch("DROP TRIGGER reject_receipt")?;
+
+    let leave = f.input(&current, json!({"kind":"leave"}));
+    let barrier = Arc::new(Barrier::new(2));
+    let database = f._files.path().join("opening.sqlite3");
+    let outcomes = std::thread::scope(|scope| {
+        let run = |payload| {
+            let barrier = barrier.clone();
+            let mut db = db::Database::open(&database)?;
+            barrier.wait();
+            command(&mut db, serde_json::from_value(payload)?, f.now)
+        };
+        let answer = scope.spawn(move || run(play));
+        let cancel = scope.spawn(move || run(leave));
+        [answer.join().unwrap(), cancel.join().unwrap()]
+    });
+    assert_eq!(outcomes.iter().filter(|reply| reply.is_ok()).count(), 1);
+    assert!(
+        outcomes
+            .iter()
+            .find_map(|reply| reply.as_ref().err())
+            .unwrap()
+            .is::<Conflict>()
+    );
+    let accepted = usize::from(outcomes[0].is_ok());
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| {
+            r.get::<_, usize>(0)
+        })?,
+        accepted
+    );
+    assert_eq!(
+        f.schedules()?
+            .iter()
+            .zip(before)
+            .filter(|(a, b)| *a != b)
+            .count(),
+        accepted
+    );
+    Ok(())
+}
+
+#[test]
+fn committed_setup_omits_pending_original_moves_and_alternate_releases_suffix() -> Result<()> {
+    let mut f = Fixture::new(&[0, 2, 4])?;
+    f.prepare()?;
+    f.db.execute("INSERT INTO deck VALUES(1,?1)", [&f.cards[3]])?;
+    let committed = f.next()?;
+    assert_eq!(committed["activity_mode"], "single_answer");
+    assert!(committed.get("lead_in").is_none());
+
+    let mut f = Fixture::new(&[0, 2, 4])?;
+    f.db.execute(
+        "UPDATE cards SET answers='[\"e2e4\",\"d2d4\"]' WHERE id=?1",
+        [&f.cards[0]],
+    )?;
+    f.prepare()?;
+    let prompt = f.next()?;
+    let accepted = f.play(&prompt, "d2d4")?;
+    assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(accepted["opening"]["feedback"]["moves"], json!(["d2d4"]));
+    assert_eq!(accepted["opening"]["phase"], "complete");
+    assert_eq!(accepted["opening"]["prompts"], 1);
+    assert_eq!(review::counts(&mut f.db)?.unwrap()["reviews"], 2);
+    Ok(())
+}
+
+#[test]
+fn captured_group_preparation_resumes_the_same_authoritative_plan_across_slices() -> Result<()> {
+    use std::cell::Cell;
+    let f = Fixture::new(&[0, 2, 4])?;
+    let key = daily_store::day_at(f.now)?;
+    let due = [0, 2, 4]
+        .into_iter()
+        .map(|index| f.cards[index].clone())
+        .collect::<Vec<_>>();
+    let capture = || opening_review_store::capture(&f.db, &key, due.clone(), 0, || false);
+    let mut paused = capture()?;
+    let mut slices = 0;
+    let completed = loop {
+        let checks = Cell::new(0);
+        slices += 1;
+        assert!(
+            slices <= 12,
+            "each slice must make durable-in-worker progress"
+        );
+        if let Some(draft) = paused.advance(|| {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        })? {
+            break draft;
+        }
+        assert_eq!(checks.get(), 2);
+    };
+    assert!(slices > 1);
+    let uninterrupted = capture()?.advance(|| false)?.unwrap();
+    assert_eq!(completed.batches()?, uninterrupted.batches()?);
+    Ok(())
+}

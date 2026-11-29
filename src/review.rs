@@ -2,7 +2,7 @@
 use crate::{
     chess, daily_store, db, full_line, full_line_store,
     learning::{self, Rating},
-    queue_store,
+    opening_line, queue_store,
     study::{
         AcceptedView, AnswerAction, AnswerIntentV1, AnswerState, Conflict, Next, NextState,
         RepeatDisposition, Review,
@@ -17,7 +17,7 @@ pub use crate::daily_store::Preparing;
 
 pub fn counts(db: &mut Connection) -> Result<Option<serde_json::Value>> {
     let snapshot = db.transaction()?;
-    let unanswered = study_store::unanswered_card(&snapshot)?;
+    let unanswered = study_store::ordinary_unanswered_card(&snapshot)?;
     daily_store::counts(&snapshot, Utc::now().timestamp(), unanswered.as_deref())
 }
 
@@ -42,6 +42,13 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
         now,
         None,
     )?;
+    if tx.query_row(
+        "SELECT kind='opening' FROM cards WHERE id=?1",
+        [&issued.card],
+        |row| row.get::<_, bool>(0),
+    )? {
+        crate::opening_review_store::mark_seen(&tx, &daily_store::day_at(now)?, &issued.card)?;
+    }
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
     tx.commit()?;
     Ok(accepted)
@@ -152,6 +159,27 @@ pub fn record_rating(
     Ok((repeat.study(), day))
 }
 
+pub fn record_grouped_rating(
+    db: &Connection,
+    card: &str,
+    attempt: i64,
+    rating: Rating,
+    now: i64,
+    budget: u64,
+) -> Result<RepeatDisposition> {
+    let (repeat, _) = apply_rating(
+        db,
+        card,
+        attempt,
+        Some("opening"),
+        rating,
+        now,
+        None,
+        Some(budget),
+    )?;
+    Ok(repeat.study())
+}
+
 pub fn external_again(
     db: &Connection,
     card: &str,
@@ -160,6 +188,7 @@ pub fn external_again(
     now: i64,
     write_budget: u64,
 ) -> Result<queue_store::RepeatOutcome> {
+    crate::opening_review_store::mark_seen(db, &daily_store::day_at(now)?, card)?;
     Ok(apply_rating(
         db,
         card,
@@ -209,6 +238,12 @@ fn apply_rating(
 
 pub fn next(db: &mut Connection, input: Next) -> Result<Option<Review>> {
     let tx = db.transaction_with_behavior(Immediate)?;
+    if opening_line::has_current(&tx)? {
+        if input.after.is_some() || input.dataset.is_some() {
+            crate::study::check_dataset(input.dataset.as_deref(), &db::dataset(&tx)?)?;
+        }
+        return opening_line::current(&tx);
+    }
     let NextState::Select { previous_kind } = study_store::begin_next(&tx, &input)? else {
         return study_store::current(&tx);
     };
@@ -222,13 +257,28 @@ pub fn next(db: &mut Connection, input: Next) -> Result<Option<Review>> {
         Some((id, kind))
     } else {
         anyhow::ensure!(prepared, Preparing);
-        daily_store::take_fresh(&tx, previous_kind.as_deref(), now)?
+        if let Some(choice) = daily_store::fresh_choice(&tx, previous_kind.as_deref(), now)? {
+            if choice.kind == "opening"
+                && choice.group == crate::daily_plan::Group::Review
+                && let Some(generation) = choice.generation
+                && opening_line::start(&tx, &choice.card, generation, now)?
+            {
+                let view = opening_line::current(&tx)?;
+                tx.commit()?;
+                return Ok(view);
+            }
+            daily_store::commit_fresh(&tx, &choice, now)?;
+            Some((choice.card, choice.kind))
+        } else {
+            None
+        }
     };
-    study_store::issue(
+    study_store::issue_at(
         &tx,
         selected
             .as_ref()
             .map(|(id, kind)| (id.as_str(), kind.as_str())),
+        now,
     )?;
     if let Some((id, _)) = selected {
         queue_store::consume(&tx, &id)?;
