@@ -250,21 +250,14 @@ pub fn practice(db: &Connection, source: i64, run: i64) -> Result<Rooted> {
 }
 
 pub fn seen(db: &Connection, fact: &Fact, day: &str) -> Result<bool> {
+    let step = &fact.step;
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM opening_root_seen WHERE day=?1 AND identity=?2 AND availability=?3)",
-        (day, &fact.identity, fact.step.availability),
+        "SELECT EXISTS(SELECT 1 FROM opening_root_seen
+          WHERE (day,identity,availability,movement)=(?1,?2,?3,?4))",
+        (day, &fact.identity, step.availability, &step.movement),
         |row| row.get(0),
     )?)
 }
-
-pub fn mark_seen(db: &Connection, fact: &Fact, day: &str) -> Result<()> {
-    db.execute(
-        "INSERT OR IGNORE INTO opening_root_seen VALUES(?1,?2,?3)",
-        (day, &fact.identity, fact.step.availability),
-    )?;
-    Ok(())
-}
-
 pub fn target(db: &Connection, run: i64, cursor: usize) -> Result<Option<Role>> {
     let name: Option<String> = db.query_row(
         "SELECT json_extract(work,?2) FROM opening_root_run WHERE run=?1",

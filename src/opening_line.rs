@@ -113,16 +113,24 @@ impl Run {
         Ok(())
     }
 
-    fn mark_seen(&self, db: &Connection, day: &str) -> Result<()> {
+    fn mark_seen(&self, db: &Connection, day: &str, feedback: &Feedback) -> Result<()> {
+        let movement = feedback
+            .shown
+            .as_ref()
+            .or_else(|| feedback.moves.first())
+            .expect("Accepted feedback contains the presented move");
+        let step = self.step();
         if let Some(root) = &self.rooted {
-            rooted_opening::mark_seen(db, &root.fact, day)
-        } else {
-            opening_review_store::mark_seen_version(
+            opening_review_store::mark_presented(
                 db,
                 day,
-                &self.step().card,
-                Some(self.step().availability),
+                &root.fact.identity,
+                step.availability,
+                movement,
             )
+        } else {
+            opening_review_store::mark_seen(db, day, &step.card)?;
+            opening_review_store::mark_presented(db, day, &step.card, step.availability, movement)
         }
     }
 }
@@ -357,7 +365,8 @@ struct Target {
 fn memory(db: &Connection, card: &str) -> Result<Option<Target>> {
     Ok(db
         .query_row(
-            "SELECT p.availability_version,p.schedule_version,p.reserved,l.last_at,l.due_at
+            "SELECT p.availability_version,p.schedule_version,p.reserved OR EXISTS(
+               SELECT 1 FROM repeat_obligation o WHERE o.card_id=p.card_id),l.last_at,l.due_at
          FROM prepared_queue p JOIN learning l ON l.card_id=p.card_id
          WHERE p.card_id=?1 AND p.active=1",
             [card],
@@ -544,7 +553,11 @@ fn advance(db: &Connection, run: &mut Run, now: i64) -> Result<()> {
     // A resumed correction or displayed transition records exposure on the
     // day this command actually continues it. Current remains a passive read.
     let key = daily_store::day_at(now)?;
-    run.mark_seen(db, &key)?;
+    run.mark_seen(
+        db,
+        &key,
+        run.feedback.as_ref().expect("Accepted step feedback"),
+    )?;
     if run.phase == Phase::Correction {
         let step = run.step();
         let moves = std::iter::once(step.movement.clone())
@@ -727,7 +740,7 @@ fn answer(
             feedback.review_move = Some(movement.clone());
         }
     }
-    run.mark_seen(db, &key)?;
+    run.mark_seen(db, &key, &feedback)?;
     run.assessment = assessment;
     if alternate {
         release(db, run, now)?;
@@ -848,8 +861,8 @@ fn command(db: &mut Connection, input: Command, now: i64) -> Result<Value> {
         }
         Action::Replay => replay_step(&tx, &mut run, now)?,
         Action::Leave => {
-            if run.feedback.is_some() {
-                run.mark_seen(&tx, &daily_store::day_at(now)?)?;
+            if let Some(feedback) = &run.feedback {
+                run.mark_seen(&tx, &daily_store::day_at(now)?, feedback)?;
             }
             release(&tx, &run, now)?;
             if run.role == Some(Role::Teach) {
@@ -864,8 +877,8 @@ fn command(db: &mut Connection, input: Command, now: i64) -> Result<Value> {
         }
         Action::Repeat => {
             next = repeat(&tx, &run, now)?;
-            if run.feedback.is_some() {
-                run.mark_seen(&tx, &daily_store::day_at(now)?)?;
+            if let Some(feedback) = &run.feedback {
+                run.mark_seen(&tx, &daily_store::day_at(now)?, feedback)?;
             }
             if next.is_none() {
                 run.phase = Phase::Changed;

@@ -7,10 +7,29 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
 use std::collections::{HashMap, VecDeque};
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum Exposure {
+    Exact {
+        card: String,
+        availability: i64,
+        movement: String,
+    },
+    Predecessor(String),
+}
+
+impl Exposure {
+    fn card(&self) -> &str {
+        match self {
+            Self::Exact { card, .. } | Self::Predecessor(card) => card,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Draft {
     projections: Vec<Projection>,
-    setups: Vec<(String, i64, Vec<String>)>,
+    setups: Vec<(String, i64, Vec<Exposure>)>,
 }
 
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
@@ -126,7 +145,7 @@ pub struct Preparation {
     prefixes: VecDeque<Prefix>,
     projections: Vec<Projection>,
     projection_bytes: usize,
-    setups: Vec<(String, i64, Vec<String>)>,
+    setups: Vec<(String, i64, Vec<Exposure>)>,
 }
 
 impl Preparation {
@@ -176,7 +195,7 @@ impl Preparation {
 fn setup_proof(
     (card, repertoire, color, availability, prefix): Prefix,
     replies: &plan::Replies,
-) -> Option<(String, i64, Vec<String>)> {
+) -> Option<(String, i64, Vec<Exposure>)> {
     use pgn_reader::shakmaty::Position;
     let prefix = serde_json::from_str::<chess::Route>(&prefix).ok()?;
     if prefix.moves.len() > SETUP_PLIES {
@@ -188,7 +207,11 @@ fn setup_proof(
             && let Some(reply) = replies.get(&(repertoire.clone(), chess::position_id(board)))
             && reply.answers.contains(&chess::uci(movement))
         {
-            seen.push(reply.card.clone());
+            seen.push(Exposure::Exact {
+                card: reply.card.clone(),
+                availability: reply.availability,
+                movement: chess::uci(movement),
+            });
         }
         Ok(())
     })
@@ -356,33 +379,27 @@ pub fn predecessor_exposure(db: &Connection, day: &str, card: &str) -> Result<bo
     )?)
 }
 
+/// Preserve the predecessor's conservative card-only record where the issued
+/// board or older payload did not bind an exact presented movement.
 pub fn mark_seen(db: &Connection, day: &str, card: &str) -> Result<()> {
-    let availability = db
-        .query_row(
-            "SELECT availability_version FROM prepared_queue WHERE card_id=?1",
-            [card],
-            |row| row.get(0),
-        )
-        .optional()?;
-    mark_seen_version(db, day, card, availability)
-}
-
-pub fn mark_seen_version(
-    db: &Connection,
-    day: &str,
-    card: &str,
-    availability: Option<i64>,
-) -> Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO opening_recall_seen VALUES (?1,?2)",
         (day, card),
     )?;
-    if let Some(availability) = availability {
-        db.execute(
-            "INSERT OR IGNORE INTO opening_root_seen VALUES (?1,?2,?3)",
-            (day, card, availability),
-        )?;
-    }
+    Ok(())
+}
+
+pub fn mark_presented(
+    db: &Connection,
+    day: &str,
+    identity: &str,
+    availability: i64,
+    movement: &str,
+) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO opening_root_seen VALUES (?1,?2,?3,?4)",
+        (day, identity, availability, movement),
+    )?;
     Ok(())
 }
 
@@ -401,17 +418,26 @@ pub fn setup(db: &Connection, attempt: i64, card: &str, day: &str, now: i64) -> 
         .optional()?;
     let mut route = None;
     if let Some((prefix, encoded)) = proof {
-        let targets: Vec<String> = serde_json::from_str(&encoded)?;
+        let targets: Vec<Exposure> = serde_json::from_str(&encoded)?;
         let mut safe = true;
         for target in &targets {
-            if target == card || original_owed(db, day, target, now)? {
+            if target.card() == card || original_owed(db, day, target.card(), now)? {
                 safe = false;
                 break;
             }
         }
         if safe {
             for target in targets {
-                mark_seen(db, day, &target)?;
+                match target {
+                    Exposure::Predecessor(card) => mark_seen(db, day, &card)?,
+                    Exposure::Exact {
+                        card,
+                        availability,
+                        movement,
+                    } => {
+                        mark_presented(db, day, &card, availability, &movement)?;
+                    }
+                }
             }
             route = Some(prefix);
         }

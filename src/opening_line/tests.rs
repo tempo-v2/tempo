@@ -723,6 +723,14 @@ fn committed_setup_omits_pending_original_moves_and_alternate_releases_suffix() 
     assert_eq!(accepted["opening"]["phase"], "complete");
     assert_eq!(accepted["opening"]["prompts"], 1);
     assert_eq!(review::counts(&mut f.db)?.unwrap()["reviews"], 2);
+    assert_eq!(
+        f.db.query_row(
+            "SELECT movement FROM opening_root_seen WHERE identity=?1",
+            [&f.cards[0]],
+            |r| r.get::<_, String>(0),
+        )?,
+        "d2d4"
+    );
     Ok(())
 }
 

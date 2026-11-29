@@ -51,12 +51,24 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
         )
         .optional()?
     {
-        crate::opening_review_store::mark_seen_version(
-            &tx,
-            &daily_store::day_at(now)?,
-            &issued.card,
+        let day = daily_store::day_at(now)?;
+        match (
             availability,
-        )?;
+            if matches!(rating, Rating::Good) {
+                issued.action.played()
+            } else {
+                issued.answers.first().map(String::as_str)
+            },
+        ) {
+            (Some(version), Some(movement)) => crate::opening_review_store::mark_presented(
+                &tx,
+                &day,
+                &issued.card,
+                version,
+                movement,
+            )?,
+            _ => crate::opening_review_store::mark_seen(&tx, &day, &issued.card)?,
+        }
     }
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
     tx.commit()?;

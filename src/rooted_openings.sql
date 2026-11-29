@@ -51,7 +51,8 @@ CREATE TABLE opening_root_seen (
   day TEXT NOT NULL,
   identity TEXT NOT NULL,
   availability INTEGER NOT NULL,
-  PRIMARY KEY(day,identity,availability)
+  movement TEXT NOT NULL,
+  PRIMARY KEY(day,identity,availability,movement)
 ) STRICT;
 
 -- The FSRS interval remains in Learning. This independent dated obligation
