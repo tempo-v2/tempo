@@ -8,6 +8,7 @@ use crate::{
     study::{AnswerAction, AnswerIntentV1, Next},
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use serde_json::{Value, json};
 use std::{
     sync::{
         Arc,
@@ -443,6 +444,34 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
         } => Authorization::Deny,
         _ => Authorization::Allow,
     }));
+    let reveal = |db: &mut Connection, view: &crate::study::Review| -> Result<Value> {
+        let view_json = serde_json::to_value(view)?;
+        if view_json["activity_mode"] == "opening_line" {
+            let deliver = |db: &mut Connection, view: &Value, kind: &str| {
+                crate::opening_line::accept(
+                    db,
+                    serde_json::from_value(json!({
+                        "run":view["attempt"],"dataset":view["dataset"],
+                        "revision":view["opening"]["revision"],"action":{"kind":kind}
+                    }))?,
+                    chrono::Utc::now().timestamp(),
+                )
+            };
+            let accepted = deliver(db, &view_json, "reveal")?;
+            deliver(db, &accepted["view"], "leave")?;
+            Ok(accepted["view"]["opening"]["feedback"]["rating"].clone())
+        } else {
+            let accepted = review::answer(
+                db,
+                AnswerIntentV1 {
+                    attempt: view.attempt,
+                    dataset: view.dataset.clone(),
+                    action: AnswerAction::Reveal,
+                },
+            )?;
+            Ok(serde_json::to_value(accepted)?["rating"].clone())
+        }
+    };
     let first = review::next(
         &mut db,
         Next {
@@ -451,15 +480,7 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
         },
     )?
     .unwrap();
-    let first_feedback = review::answer(
-        &mut db,
-        AnswerIntentV1 {
-            attempt: first.attempt,
-            dataset: first.dataset.clone(),
-            action: AnswerAction::Reveal,
-        },
-    )?;
-    assert_eq!(serde_json::to_value(first_feedback)?["rating"], "Again");
+    assert_eq!(reveal(&mut db, &first)?, "Again");
     db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
     db.execute(
         "UPDATE jobs SET status='failed',error='fixture' WHERE id=?1",
@@ -473,23 +494,17 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
         } => Authorization::Deny,
         _ => Authorization::Allow,
     }));
+    let after = matches!(first.activity, crate::study::Activity::SingleAnswer { .. })
+        .then_some(first.attempt);
     let second = review::next(
         &mut db,
         Next {
             dataset: Some(first.dataset),
-            after: Some(first.attempt),
+            after,
         },
     )?
     .unwrap();
-    let second_feedback = review::answer(
-        &mut db,
-        AnswerIntentV1 {
-            attempt: second.attempt,
-            dataset: second.dataset,
-            action: AnswerAction::Reveal,
-        },
-    )?;
-    assert_eq!(serde_json::to_value(second_feedback)?["rating"], "Again");
+    assert_eq!(reveal(&mut db, &second)?, "Again");
     Ok(())
 }
 

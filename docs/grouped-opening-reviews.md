@@ -1,58 +1,47 @@
-# Lean grouped opening reviews
+# Lean rooted opening Study
 
-The grouped-opening handoff governs the Lean profile on desktop and private
-Study. Queue still selects review versus introduction and alternates kinds
-between exercises. A fresh opening review may activate a prepared authored
-segment. Existing active attempts, committed repeats, introductions and
-tactics use their existing paths. An ungroupable due row is a prepared
-direct-position singleton.
+Study starts an ordinary prepared opening exercise from the saved route's
+initial position and ends at its last eligible target. Queue chooses the anchor
+using its ordinary mix and order. A compatible authored route can include both
+ready due work and today's selected introductions. Earlier openings already
+presented today replay quickly through the same board. Desktop and private Study
+use the same controller and journal.
 
-| Owner and operation | Authority and lifetime |
+| Owner and operation | Authority and effect |
 | --- | --- |
-| Openings prepares membership | Legal canonical repertoire, route key, training start, position, current answer and availability version. Display name and import formatting are independent. Each occurrence has its own ply. |
-| Queue prepares a segment | Frozen day/cutoff due rows, existing order, introduced cards, prepared commitments, and legal memberships. Visit at most 32 candidates per anchor. Order by most due targets, fewest other learner prompts, shortest segment, then canonical route and ply. Keep at most six due targets, 12 prompts and 24 plies. |
-| Queue activates and releases | Claim exact card/schedule/day obligations without issuing them or crediting mix. Keep claims separate from repeat and deck ownership. Release the exact unvisited obligation on cancellation or invalidation and use singletons for an abandoned remainder. |
-| Study issues and accepts | Issue one immutable board, answer set and role at a time. Check exact receipt before live progression. Check future versions when advancing. Retain the current issued step across rollover and keep its unvisited commitments out of competing selection. |
-| Learning grades | Due Good/Again and eligible first-blind Again use the shared transition. First-blind success and all rehearsal save Study progress only. Correction and explicit practice never satisfy a retry. |
-| Browser delivers | One exact journaled command per run revision. Only the current reveal or an accepted transition can disclose a move. Accepted-step recovery and progressing to the next prompt are distinct. |
+| Openings prepares membership | The existing active repertoire, practice side, canonical authored route, start ply and exact position/reply version supply each occurrence. An earlier saved reply can be recalled before the authored training start. Only the authored training scope can authorize a new introduction. A setup move outside licensed work can be practiced without creating a card. |
+| Queue selects and activates | From at most 32 authored routes for the selected opening anchor, prefer most compatible due and eligible introduction work, then fewer setup prompts, then canonical route order. Use current frozen due membership and the selected introduction rows and prerequisites. An unresolved earlier original blocks a route that cannot assess it. The indexed projection permits direct-position work when the anchor has no safe candidate. |
+| Queue holds and issues | Hold at most six exact due schedule versions per window. A hold leaves the original in the due count and leaves other committed deck work under its existing owner. Replenish through the same run and board. An introduction consumes its allowance when its current guided prompt is issued, after the selected parents were accepted. Leaving a pending introduction retains that exact issued attempt. |
+| Study accepts and continues | Deliver one issued prompt or authorized replay at a time. Check the exact immutable receipt first. Current and Answer address the run, revision and current position. Progression checks the next position and fences changed versions. Releasing a run preserves accepted effects and returns still-valid original claims to Queue. |
+| Learning accepts | Scheduled and guided prompts use ordinary Good or Again. First blind recall of an already introduced non-due reply saves a Good only as Study progress. A qualifying miss uses the shared Again transition. Ungraded setup, correction, implicit replay and explicit practice create no Learning, due, allowance or repeat effects. |
+| Learning keeps tomorrow | An opening Study Again saves the ordinary FSRS state and the independent requirement for the next local Study day. A successful same-day retry leaves that dated requirement in place. A later Study assessment for the same issued reply version can settle it, and an Again starts a new next-day requirement. |
+| Browser delivers | One immutable journaled command per revision. Each blind reveal exposes the current answer. Corrections use the displayed move on the same ply. Opponent moves and same-day replay wait for their board animations before progression. |
 
-For each accepted original target, take the pre-consumption review count
-including still-claimed obligations and the existing ready introduction
-count. Add the existing rounded introduction share
-`(1_000_000 * introductions + total / 2) / total` when both counts are
-positive. Retain accrued credit when a lane is unavailable during the run.
-Only a subsequent ordinary selection can spend credit on an introduction.
-Settle the original and write the mix before the shared Again placement
-reads the queue. A filler inserted into the deck uses existing accounting.
-Repeat spacing measures deck entries. The active line finishes ahead of
-those entries.
+An accepted scheduled review applies the existing proportional mix transition
+before repeat placement. Issuing a guided introduction consumes the selected
+new slot and its mix transition. Repeat fillers use normal Queue accounting.
+Fresh filler placement can wait behind a route's next window or prospective
+introductions while the repeat, spacing draw and grade are already durable.
 
-First-blind scope is dataset, authoritative local day and exact card answer
-identity, across plans and runs. Record observed practice, recall or exposure
-against the day of acceptance. Read ordinary accepted assessments through
-addressed Learning facts. A later external event on a future target fences
-its old opportunity without allowing its stale claim to erase the new retry.
+Blind exposure is scoped to dataset, local day and the exact issued card reply
+version. Ungraded setup without a card uses the saved repertoire, canonical
+position and authored move. A transposition can share the same assessed reply
+without joining separate repertoires. A future external miss can invalidate a
+held original and create its own retry. An already-graded reply and exact
+receipt remain durable across editing, leaving, restart and midnight.
 
-Preparation uses the existing required daily worker, coherent capture bounded
-to 32 MiB and 15-second work slices, bounded staged writes and a generation
-fence. Current and Answer use addressed rows and a bounded active segment.
-Activation checks no more than 32 facts and holds at most six claims.
-Commands are limited to 16 KiB and receipts to 32 KiB. Step acceptance and
-staging are limited to 128 trigger-inclusive attempted effects per turn
-under existing writer admission. An unaccepted command can be retried from
-its immutable journal. Earlier accepted steps remain visible during a
-separate continuation failure.
+The required daily worker traverses authored routes and publishes indexed rows
+with the due generation. Capture is capped at 32 MiB, work is sliced at 15
+seconds, and publication uses the existing generation fence and bounded write
+batches. Interactive selection reads up to 32 addressed route memberships,
+each within the authored 1,024-ply limit. Current and ordinary continuation
+hydrate one position. Commands are limited to 16 KiB, receipts to 32 KiB, and
+step acceptance to 128 trigger-inclusive attempted writes. Preparation delay
+uses the existing preparing result for opening work. No Study command calls a
+game provider, rating model or engine.
 
-Increasing the number of compatible due targets can change selected group
-membership. Changing the title of the same supported route cannot change
-membership, command sequence, grading or Learning.
-
-If a planning slice expires after capturing the frozen due rows, it can
-publish those rows as safe direct-position reviews while the authored
-grouping remains preparing. This provisional head never contains partial
-group or setup data. The worker resumes captured routes, anchor decisions
-and setup proofs on its next bounded turn for the same basis. If the
-coherent SQL capture itself expires, the worker coalesces another read
-after 30 seconds for the same day, authoring and Coverage basis. A new
-basis starts without that delay. Deterministic data and route limits
-select singleton fallbacks independent of the elapsed clock.
+Schema 33 preserves schema-32 active runs, their serialized receipts, pending
+Answer envelopes, existing Learning and committed deck work. The predecessor
+run remains resumable in its issued form. Its exact versioned exposure carries forward
+when the issued version is available. Ambiguous predecessor exposure stays
+interactive and ungraded for that day.

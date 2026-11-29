@@ -2,8 +2,9 @@
 use crate::{
     chess, daily_store, db,
     learning::Rating,
-    opening_review_plan::{Role, Segment, Step},
+    opening_review_plan::{Arrival, Role, Segment, Step},
     opening_review_store, review,
+    rooted_opening::{self, Rooted},
     study::{self, Activity, AnswerAction, AnswerReceipt, AnswerResultV1, Conflict, Review},
 };
 use anyhow::{Result, ensure};
@@ -29,6 +30,7 @@ enum Action {
     Play { movement: String },
     Reveal,
     Advance,
+    Replay,
     Leave,
     Repeat,
 }
@@ -67,6 +69,12 @@ pub struct View {
     practice: bool,
     feedback: Option<Feedback>,
     assessment: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guide: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arrival: Option<Arrival>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    rooted: bool,
 }
 
 struct Run {
@@ -80,11 +88,43 @@ struct Run {
     role: Option<Role>,
     feedback: Option<Feedback>,
     assessment: Option<i64>,
+    rooted: Option<Rooted>,
 }
 
 impl Run {
     fn step(&self) -> &Step {
-        &self.segment.steps[self.cursor]
+        match &self.rooted {
+            Some(root) => root.final_step.as_ref().unwrap_or(&root.fact.step),
+            None => &self.segment.steps[self.cursor],
+        }
+    }
+
+    fn prompts(&self) -> usize {
+        self.rooted
+            .as_ref()
+            .map_or(self.segment.steps.len(), |root| root.prompts)
+    }
+
+    fn move_to(&mut self, db: &Connection, cursor: usize) -> Result<()> {
+        if self.rooted.is_some() {
+            self.rooted = Some(rooted_opening::move_to(db, self.id, cursor)?);
+        }
+        self.cursor = cursor;
+        Ok(())
+    }
+
+    fn mark_seen(&self, db: &Connection, day: &str, feedback: &Feedback) -> Result<()> {
+        let movement = feedback
+            .shown
+            .as_ref()
+            .or_else(|| feedback.moves.first())
+            .expect("Accepted feedback contains the presented move");
+        let step = self.step();
+        let identity = self
+            .rooted
+            .as_ref()
+            .map_or(step.card.as_str(), |root| &root.fact.identity);
+        opening_review_store::mark_presented(db, day, identity, step.availability, movement)
     }
 }
 
@@ -109,6 +149,12 @@ fn load(db: &Connection) -> Result<Option<Run>> {
     ).optional()?;
     row.map(
         |(id, segment, day, practice, cursor, revision, phase, role, feedback, assessment)| {
+            let rooted = rooted_opening::load(db, id)?;
+            let cursor = rooted.as_ref().map_or(cursor, |root| root.cursor);
+            let role = match &rooted {
+                Some(root) => root.role,
+                None => role.map(decode_value).transpose()?,
+            };
             Ok(Run {
                 id,
                 segment: serde_json::from_str(&segment)?,
@@ -117,11 +163,12 @@ fn load(db: &Connection) -> Result<Option<Run>> {
                 cursor,
                 revision,
                 phase: decode_value(phase)?,
-                role: role.map(decode_value).transpose()?,
+                role,
                 feedback: feedback
                     .map(|value| serde_json::from_str(&value))
                     .transpose()?,
                 assessment,
+                rooted,
             })
         },
     )
@@ -129,11 +176,14 @@ fn load(db: &Connection) -> Result<Option<Run>> {
 }
 
 fn persist(db: &Connection, run: &Run) -> Result<()> {
+    if let Some(root) = &run.rooted {
+        rooted_opening::persist(db, run.id, root, run.role)?;
+    }
     db.execute(
         "UPDATE opening_line_run SET cursor=?2,revision=?3,phase=?4,role=?5,feedback=?6,assessment=?7
          WHERE id=?1",
-        (run.id, run.cursor, run.revision, store_value(&run.phase)?,
-         run.role.as_ref().map(store_value).transpose()?,
+        (run.id, if run.rooted.is_some() { 0 } else { run.cursor }, run.revision, store_value(&run.phase)?,
+         run.role.filter(|_| run.rooted.is_none()).as_ref().map(store_value).transpose()?,
          run.feedback.as_ref().map(serde_json::to_string).transpose()?, run.assessment),
     )?;
     Ok(())
@@ -149,7 +199,18 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
             board.play_unchecked(parsed);
         }
     }
-    let legal = if run.phase == Phase::Prompt {
+    let rooted = run.rooted.is_some();
+    let prompts = run.prompts();
+    let guide = (run.phase == Phase::Prompt && run.role == Some(Role::Teach)
+        || rooted && run.phase == Phase::Correction)
+        .then(|| step.movement.clone());
+    let arrival = run
+        .rooted
+        .as_ref()
+        .and_then(|root| (run.revision == 0).then(|| root.arrival.clone()).flatten());
+    let legal = if run.phase == Phase::Prompt && run.role != Some(Role::Replay)
+        || rooted && run.phase == Phase::Correction
+    {
         chess::legal(&board)
     } else {
         Vec::new()
@@ -183,11 +244,14 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
                 phase: run.phase,
                 role: run.role,
                 index: run.cursor,
-                prompts: run.segment.steps.len(),
+                prompts,
                 reviews_remaining,
                 practice: run.practice,
                 feedback: run.feedback,
                 assessment: run.assessment,
+                guide,
+                arrival,
+                rooted,
             },
         },
     })
@@ -208,16 +272,24 @@ pub fn has_current(db: &Connection) -> Result<bool> {
 pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            "SELECT json_extract(r.segment,'$.steps[' || r.cursor || '].card')
-         FROM opening_line_current c JOIN opening_line_run r ON r.id=c.run
-         WHERE r.phase='prompt'",
+            "SELECT CASE WHEN rr.run IS NULL THEN json_extract(r.segment,'$.steps[' || r.cursor || '].card')
+                WHEN s.matches=1 THEN s.card END
+             FROM opening_line_current c JOIN opening_line_run r ON r.id=c.run
+             LEFT JOIN opening_root_run rr ON rr.run=r.id
+             LEFT JOIN opening_root_step s ON (s.day,s.generation,s.route,s.ordinal)
+                =(rr.day,rr.generation,rr.route,rr.cursor)
+             WHERE r.phase='prompt' AND (rr.role IS NULL OR rr.role<>'replay')",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, Option<String>>(0),
         )
-        .optional()?)
+        .optional()?.flatten())
 }
 
-fn route_current(db: &Connection, segment: &Segment) -> Result<bool> {
+fn route_current(db: &Connection, run: &Run) -> Result<bool> {
+    if run.rooted.is_some() && rooted_opening::authoring_current(db, run.id)? {
+        return Ok(true);
+    }
+    let segment = &run.segment;
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM openings WHERE repertoire_id=?1 AND color=?2
          AND line_key=?3 AND archived=0 AND alias_of IS NULL)",
@@ -248,65 +320,28 @@ fn insert_run(db: &Connection, key: &str, segment: Segment, practice: bool) -> R
         role: None,
         feedback: None,
         assessment: None,
+        rooted: None,
     })
 }
 
-/// Activate only when every original member remains unfenced and every setup
-/// is exposure-safe in the current queue. The caller can issue the anchor as
-/// the prepared direct-position singleton if its segment no longer qualifies.
-pub fn start(db: &Connection, anchor: &str, generation: i64, now: i64) -> Result<bool> {
-    let key = daily_store::day_at(now)?;
-    let Some(segment) = opening_review_store::planned(db, &key, generation, anchor)? else {
+/// Activate a rooted route for the ordinary Queue-selected opening anchor.
+pub fn start(db: &Connection, choice: &daily_store::FreshChoice, now: i64) -> Result<bool> {
+    let scope = daily_store::rooted_scope(db, choice)?;
+    let introduction = choice.group == crate::daily_plan::Group::Introduction;
+    let Some(prepared) = rooted_opening::select(db, &scope, &choice.card, introduction)? else {
         return Ok(false);
     };
-    if segment.steps.len() < 2 || !route_current(db, &segment)? {
-        return Ok(false);
-    }
-    let mut scheduled_prefix = std::collections::HashSet::new();
-    for step in &segment.steps {
-        if step.role == Role::Scheduled {
-            let available: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM daily_due q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-                 WHERE q.day=?1 AND q.generation=?2 AND q.card_id=?3 AND q.schedule_version=?4
-                   AND p.schedule_version=q.schedule_version AND p.availability_version=?5
-                   AND p.active=1 AND p.reserved=0
-                   AND NOT EXISTS(SELECT 1 FROM opening_review_claim WHERE card=q.card_id)
-                   AND NOT EXISTS(SELECT 1 FROM opening_review_singleton
-                       WHERE day=q.day AND card=q.card_id AND schedule=q.schedule_version))",
-                (&key, generation, &step.card, step.schedule, step.availability), |r| r.get(0),
-            )?;
-            if !available {
-                return Ok(false);
-            }
-            scheduled_prefix.insert(step.card.as_str());
-        } else if !scheduled_prefix.contains(step.card.as_str())
-            && opening_review_store::original_owed(db, &key, &step.card, now)?
-        {
-            return Ok(false);
-        }
-    }
-    let first = &segment.steps[0];
-    if first.role != Role::Scheduled
-        && memory(db, &first.card)?.is_none_or(|current| current.availability != first.availability)
-    {
-        return Ok(false);
-    }
-    let mut run = insert_run(db, &key, segment, false)?;
-    for step in run
-        .segment
-        .steps
-        .iter()
-        .filter(|step| step.role == Role::Scheduled)
-    {
-        db.execute(
-            "INSERT INTO opening_review_claim VALUES(?1,?2,?3,?4,?5)",
-            (&step.card, run.id, &key, step.schedule, step.availability),
-        )?;
-    }
-    anyhow::ensure!(
-        issue_role(db, &mut run, now)?,
-        "Prepared opening step changed inside activation"
-    );
+    let mut run = insert_run(db, &scope.day, prepared.segment, false)?;
+    run.rooted = Some(rooted_opening::insert(
+        db,
+        run.id,
+        &scope.day,
+        scope.generation,
+        prepared.route,
+        &prepared.work,
+    )?);
+    rooted_opening::reserve(db, run.id, &scope.day, 0)?;
+    ensure!(issue_role(db, &mut run, now)?, daily_store::Preparing);
     db.execute("UPDATE study SET active=NULL,last_kind='opening'", [])?;
     persist(db, &run)?;
     Ok(true)
@@ -323,7 +358,8 @@ struct Target {
 fn memory(db: &Connection, card: &str) -> Result<Option<Target>> {
     Ok(db
         .query_row(
-            "SELECT p.availability_version,p.schedule_version,p.reserved,l.last_at,l.due_at
+            "SELECT p.availability_version,p.schedule_version,p.reserved OR EXISTS(
+               SELECT 1 FROM repeat_obligation o WHERE o.card_id=p.card_id),l.last_at,l.due_at
          FROM prepared_queue p JOIN learning l ON l.card_id=p.card_id
          WHERE p.card_id=?1 AND p.active=1",
             [card],
@@ -350,6 +386,9 @@ fn authored_step_current(db: &Connection, step: &Step) -> Result<bool> {
 }
 
 fn issue_role(db: &Connection, run: &mut Run, now: i64) -> Result<bool> {
+    if run.rooted.is_some() {
+        return issue_rooted(db, run, now);
+    }
     let step = run.step();
     let key = daily_store::day_at(now)?;
     if run.practice {
@@ -389,10 +428,13 @@ fn issue_role(db: &Connection, run: &mut Run, now: i64) -> Result<bool> {
         return Ok(false);
     }
     let seen = daily_store::day_at(last)? == key
-        || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM opening_recall_seen WHERE day=?1 AND card=?2)",
-            (&key, &step.card),
-            |r| r.get::<_, bool>(0),
+        || opening_review_store::predecessor_exposure(db, &key, &step.card)?
+        || opening_review_store::presented(
+            db,
+            &key,
+            &step.card,
+            step.availability,
+            &step.movement,
         )?;
     run.role = Some(
         if step.role == Role::Recall
@@ -407,6 +449,85 @@ fn issue_role(db: &Connection, run: &mut Run, now: i64) -> Result<bool> {
         },
     );
     Ok(true)
+}
+
+fn issue_rooted(db: &Connection, run: &mut Run, now: i64) -> Result<bool> {
+    let root = run.rooted.as_ref().expect("Rooted exercise");
+    let step = run.step();
+    let key = daily_store::day_at(now)?;
+    if !step.card.is_empty() && !authored_step_current(db, step)? {
+        return Ok(false);
+    }
+    let role = if run.practice {
+        if !rooted_opening::show_is_safe(db, &key, &root.fact, now)? {
+            return Ok(false);
+        }
+        Role::Rehearsal
+    } else {
+        if key != run.day {
+            return Ok(false);
+        }
+        match rooted_opening::target(db, run.id, root.cursor)? {
+            Some(Role::Scheduled) => {
+                rooted_opening::reserve(db, run.id, &key, root.cursor)?;
+                let held = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM opening_review_claim g JOIN prepared_queue p ON p.card_id=g.card
+                      WHERE g.card=?1 AND g.run=?2 AND g.schedule=p.schedule_version AND p.reserved=0)",
+                    (&step.card, run.id), |r| r.get::<_, bool>(0))?;
+                if !held {
+                    return Ok(false);
+                }
+                Role::Scheduled
+            }
+            Some(Role::Teach) => {
+                if !daily_store::issue_rooted_teach(db, &step.card, step.availability, now)? {
+                    return Ok(false);
+                }
+                let attempt = insert_attempt(db, step)?;
+                db.execute("INSERT INTO study_opening_setup(attempt,route,availability,issued_day) VALUES(?1,NULL,?2,?3)",
+                    (attempt, step.availability, &run.day))?;
+                db.execute(
+                    "UPDATE opening_root_run SET teach_attempt=?2 WHERE run=?1",
+                    (run.id, attempt),
+                )?;
+                opening_review_store::mark_presented(
+                    db,
+                    &key,
+                    &root.fact.identity,
+                    step.availability,
+                    &step.movement,
+                )?;
+                Role::Teach
+            }
+            None => {
+                if !rooted_opening::show_is_safe(db, &key, &root.fact, now)? {
+                    return Ok(false);
+                }
+                if rooted_opening::seen(db, &root.fact, &key)? {
+                    Role::Replay
+                } else if let Some(learned) = memory(db, &step.card)?
+                    && !opening_review_store::predecessor_exposure(db, &key, &step.card)?
+                    && !learned.committed
+                    && learned.due > now
+                {
+                    Role::Recall
+                } else {
+                    Role::Rehearsal
+                }
+            }
+            Some(_) => unreachable!("Prepared work is a scheduled review or introduction"),
+        }
+    };
+    run.role = Some(role);
+    Ok(true)
+}
+
+fn insert_attempt(db: &Connection, step: &Step) -> Result<i64> {
+    db.execute(
+        "INSERT INTO attempts(card_id,issued_answers) VALUES(?1,?2)",
+        (&step.card, serde_json::to_string(&step.answers)?),
+    )?;
+    Ok(db.last_insert_rowid())
 }
 
 fn release(db: &Connection, run: &Run, now: i64) -> Result<()> {
@@ -435,7 +556,11 @@ fn advance(db: &Connection, run: &mut Run, now: i64) -> Result<()> {
     // A resumed correction or displayed transition records exposure on the
     // day this command actually continues it. Current remains a passive read.
     let key = daily_store::day_at(now)?;
-    opening_review_store::mark_seen(db, &key, &run.step().card)?;
+    run.mark_seen(
+        db,
+        &key,
+        run.feedback.as_ref().expect("Accepted step feedback"),
+    )?;
     if run.phase == Phase::Correction {
         let step = run.step();
         let moves = std::iter::once(step.movement.clone())
@@ -445,29 +570,69 @@ fn advance(db: &Connection, run: &mut Run, now: i64) -> Result<()> {
             .as_mut()
             .expect("correction has feedback")
             .moves = moves;
-        run.phase = if run.cursor + 1 == run.segment.steps.len() {
+        run.phase = if run.cursor + 1 == run.prompts() {
             Phase::Complete
         } else {
             Phase::Accepted
         };
         return Ok(());
     }
-    if run.cursor + 1 == run.segment.steps.len() {
+    if run.cursor + 1 == run.prompts() {
         run.phase = Phase::Complete;
         run.role = None;
         return Ok(());
     }
-    run.cursor += 1;
-    if route_current(db, &run.segment)? && issue_role(db, run, now)? {
+    let previous = run.cursor;
+    run.move_to(db, previous + 1)?;
+    if route_current(db, run)? && issue_role(db, run, now)? {
         run.phase = Phase::Prompt;
         run.feedback = None;
         run.assessment = None;
     } else {
-        run.cursor -= 1;
+        run.move_to(db, previous)?;
         run.phase = Phase::Changed;
         run.role = None;
         release(db, run, now)?;
     }
+    Ok(())
+}
+
+fn replay_step(db: &Connection, run: &mut Run, now: i64) -> Result<()> {
+    ensure!(
+        run.phase == Phase::Prompt && run.role == Some(Role::Replay),
+        Conflict::Attempt
+    );
+    let root = run.rooted.as_ref().ok_or(Conflict::Attempt)?;
+    let key = daily_store::day_at(now)?;
+    if key != run.day
+        || !route_current(db, run)?
+        || !rooted_opening::show_is_safe(db, &key, &root.fact, now)?
+        || !run.step().card.is_empty() && !authored_step_current(db, run.step())?
+    {
+        run.phase = Phase::Changed;
+        run.role = None;
+        release(db, run, now)?;
+        return Ok(());
+    }
+    let step = run.step();
+    run.feedback = Some(Feedback {
+        before: step.fen.clone(),
+        moves: [Some(step.movement.clone()), step.opponent.clone()]
+            .into_iter()
+            .flatten()
+            .collect(),
+        correct: true,
+        shown: None,
+        rating: None,
+        repeat: None,
+        review_move: None,
+    });
+    run.phase = if run.cursor + 1 == run.prompts() {
+        Phase::Complete
+    } else {
+        Phase::Accepted
+    };
+    run.role = None;
     Ok(())
 }
 
@@ -478,7 +643,32 @@ fn answer(
     now: i64,
     budget: u64,
 ) -> Result<()> {
-    ensure!(run.phase == Phase::Prompt, Conflict::Attempt);
+    if run.rooted.is_some() && run.phase == Phase::Correction {
+        let step = run.step();
+        let canonical = action
+            .canonical(&step.fen)
+            .map_err(|_| Conflict::IllegalMove)?;
+        ensure!(
+            canonical.played() == Some(step.movement.as_str()),
+            Conflict::IllegalMove
+        );
+        return advance(db, run, now);
+    }
+    ensure!(
+        run.phase == Phase::Prompt && run.role != Some(Role::Replay),
+        Conflict::Attempt
+    );
+    if let Some(root) = &run.rooted
+        && matches!(run.role, Some(Role::Recall | Role::Rehearsal))
+    {
+        let key = daily_store::day_at(now)?;
+        if key != run.day && !rooted_opening::show_is_safe(db, &key, &root.fact, now)? {
+            run.phase = Phase::Changed;
+            run.role = None;
+            release(db, run, now)?;
+            return Ok(());
+        }
+    }
     let step = run.step();
     let canonical = action
         .canonical(&step.fen)
@@ -486,11 +676,20 @@ fn answer(
     let correct = chess::answer_matches(&step.answers, canonical.played());
     let role = run.role.expect("a prompt has an issued role");
     let rating = match (role, correct) {
-        (Role::Scheduled, true) => Some(Rating::Good),
-        (Role::Scheduled | Role::Recall, false) => Some(Rating::Again),
+        (Role::Scheduled | Role::Teach, true) => Some(Rating::Good),
+        (Role::Scheduled | Role::Recall | Role::Teach, false) => Some(Rating::Again),
         _ => None,
     };
     let key = daily_store::day_at(now)?;
+    if role == Role::Teach {
+        opening_review_store::mark_presented(
+            db,
+            &key,
+            &step.card,
+            step.availability,
+            &step.movement,
+        )?;
+    }
     let movement = correct.then(|| canonical.played().unwrap());
     let alternate = movement.is_some_and(|played| played != step.movement);
     let mut feedback = Feedback {
@@ -510,11 +709,26 @@ fn answer(
         if role == Role::Scheduled {
             daily_store::settle_grouped_review(db, run.id, &step.card, step.schedule, now)?;
         }
-        db.execute(
-            "INSERT INTO attempts(card_id,issued_answers) VALUES(?1,?2)",
-            (&step.card, serde_json::to_string(&step.answers)?),
-        )?;
-        let attempt = db.last_insert_rowid();
+        let attempt = if role == Role::Teach {
+            let attempt = db.query_row(
+                "SELECT teach_attempt FROM opening_root_run WHERE run=?1",
+                [run.id],
+                |r| r.get(0),
+            )?;
+            db.execute(
+                "UPDATE opening_root_run SET teach_attempt=NULL WHERE run=?1",
+                [run.id],
+            )?;
+            attempt
+        } else {
+            insert_attempt(db, step)?
+        };
+        if role != Role::Teach {
+            db.execute(
+                "INSERT INTO study_opening_setup(attempt,route,availability,issued_day) VALUES(?1,NULL,?2,?3)",
+                (attempt, step.availability, &run.day),
+            )?;
+        }
         let repeat = review::record_grouped_rating(db, &step.card, attempt, rating, now, budget)?;
         let receipt = AnswerReceipt::Versioned {
             v1: AnswerResultV1 {
@@ -532,29 +746,32 @@ fn answer(
             "INSERT INTO opening_line_assessment VALUES(?1,?2,?3,?4)",
             (attempt, run.id, run.revision, &step.fen),
         )?;
-        db.execute("INSERT INTO study_opening_setup VALUES(?1,NULL)", [attempt])?;
         assessment = Some(attempt);
         feedback.repeat = Some(repeat);
         if let [movement] = step.answers.as_slice() {
             feedback.review_move = Some(movement.clone());
         }
     }
-    opening_review_store::mark_seen(db, &key, &step.card)?;
+    run.mark_seen(db, &key, &feedback)?;
     run.assessment = assessment;
     if alternate {
         release(db, run, now)?;
-        run.segment.steps.truncate(run.cursor + 1);
-        let step = &mut run.segment.steps[run.cursor];
-        step.movement = canonical.played().unwrap().to_owned();
-        step.opponent = None;
-        db.execute(
-            "UPDATE opening_line_run SET segment=?2 WHERE id=?1",
-            (run.id, serde_json::to_string(&run.segment)?),
-        )?;
+        if let Some(root) = &mut run.rooted {
+            rooted_opening::finish_with_alternate(db, run.id, root, canonical.played().unwrap())?;
+        } else {
+            run.segment.steps.truncate(run.cursor + 1);
+            let step = &mut run.segment.steps[run.cursor];
+            step.movement = canonical.played().unwrap().to_owned();
+            step.opponent = None;
+            db.execute(
+                "UPDATE opening_line_run SET segment=?2 WHERE id=?1",
+                (run.id, serde_json::to_string(&run.segment)?),
+            )?;
+        }
         run.phase = Phase::Complete;
     } else if !correct {
         run.phase = Phase::Correction;
-    } else if run.cursor + 1 == run.segment.steps.len() {
+    } else if run.cursor + 1 == run.prompts() {
         run.phase = Phase::Complete;
     } else {
         run.phase = Phase::Accepted;
@@ -567,8 +784,21 @@ fn answer(
 fn repeat(db: &Connection, run: &Run, now: i64) -> Result<Option<Run>> {
     ensure!(run.phase == Phase::Complete, Conflict::Attempt);
     let key = daily_store::day_at(now)?;
-    if !route_current(db, &run.segment)? {
+    if !route_current(db, run)? {
         return Ok(None);
+    }
+    if let Some(root) = &run.rooted {
+        if !rooted_opening::practice_safe(db, run.id, &key, now)? {
+            return Ok(None);
+        }
+        let mut next = insert_run(db, &key, run.segment.clone(), true)?;
+        next.rooted = Some(rooted_opening::practice(db, run.id, next.id)?);
+        ensure!(
+            next.prompts() == root.prompts && issue_role(db, &mut next, now)?,
+            Conflict::Attempt
+        );
+        persist(db, &next)?;
+        return Ok(Some(next));
     }
     for step in &run.segment.steps {
         if !authored_step_current(db, step)?
@@ -625,29 +855,42 @@ fn command(db: &mut Connection, input: Command, now: i64) -> Result<Value> {
             &mut run,
             AnswerAction::Play(movement),
             now,
-            writes + WRITE_LIMIT - 12,
+            writes + WRITE_LIMIT - 24,
         )?,
         Action::Reveal => answer(
             &tx,
             &mut run,
             AnswerAction::Reveal,
             now,
-            writes + WRITE_LIMIT - 12,
+            writes + WRITE_LIMIT - 24,
         )?,
-        Action::Advance => advance(&tx, &mut run, now)?,
+        Action::Advance => {
+            ensure!(
+                run.rooted.is_none() || run.phase != Phase::Correction,
+                Conflict::Attempt
+            );
+            advance(&tx, &mut run, now)?;
+        }
+        Action::Replay => replay_step(&tx, &mut run, now)?,
         Action::Leave => {
-            if run.feedback.is_some() {
-                opening_review_store::mark_seen(&tx, &daily_store::day_at(now)?, &run.step().card)?;
+            if let Some(feedback) = &run.feedback {
+                run.mark_seen(&tx, &daily_store::day_at(now)?, feedback)?;
             }
             release(&tx, &run, now)?;
+            if run.role == Some(Role::Teach) {
+                tx.execute(
+                    "UPDATE study SET active=(SELECT teach_attempt FROM opening_root_run WHERE run=?1)",
+                    [run.id],
+                )?;
+            }
             run.phase = Phase::Closed;
             run.role = None;
             tx.execute("DELETE FROM opening_line_current WHERE run=?1", [run.id])?;
         }
         Action::Repeat => {
             next = repeat(&tx, &run, now)?;
-            if run.feedback.is_some() {
-                opening_review_store::mark_seen(&tx, &daily_store::day_at(now)?, &run.step().card)?;
+            if let Some(feedback) = &run.feedback {
+                run.mark_seen(&tx, &daily_store::day_at(now)?, feedback)?;
             }
             if next.is_none() {
                 run.phase = Phase::Changed;
@@ -659,6 +902,7 @@ fn command(db: &mut Connection, input: Command, now: i64) -> Result<Value> {
     if run.phase == Phase::Closed || next.is_some() {
         // Immutable receipts retain their existing replies. Once a run stops
         // offering practice, its copied route has no remaining consumer.
+        tx.execute("DELETE FROM opening_root_run WHERE run=?1", [run.id])?;
         tx.execute(
             "UPDATE opening_line_run SET segment='null',feedback=NULL WHERE id=?1",
             [run.id],

@@ -1,35 +1,63 @@
 //! Prepared opening review and display facts, published with the daily due head.
 use crate::{
     chess,
-    opening_review_plan::{self as plan, Reply, Route, Segment},
+    opening_review_plan::{self as plan, Projection, Reply, Route},
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum Exposure {
+    Exact {
+        card: String,
+        availability: i64,
+        movement: String,
+    },
+    Predecessor(String),
+}
+
+impl Exposure {
+    fn card(&self) -> &str {
+        match self {
+            Self::Exact { card, .. } | Self::Predecessor(card) => card,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Draft {
-    segments: Vec<(String, Segment)>,
-    setups: Vec<(String, i64, Vec<String>)>,
+    projections: Vec<Projection>,
+    setups: Vec<(String, i64, Vec<Exposure>)>,
 }
 
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const SETUP_PLIES: usize = 24;
-pub const ALGORITHM: i64 = 1;
+pub const ALGORITHM: i64 = 2;
 pub const DIRECT_WHILE_PREPARING: i64 = 0;
+
+#[derive(Debug)]
+pub struct ProjectionCapacity;
+
+impl std::fmt::Display for ProjectionCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opening route preparation exceeds its 32 MiB limit")
+    }
+}
+impl std::error::Error for ProjectionCapacity {}
 
 pub fn capture(
     db: &Connection,
-    day: &str,
-    opening_due: Vec<String>,
     due_bytes: usize,
     expired: impl Fn() -> bool,
 ) -> Result<Preparation> {
     let mut bytes = due_bytes;
     let mut routes = Vec::new();
     let mut stmt = db.prepare(
-        "SELECT o.repertoire_id,o.line_key,o.color,o.start_at,a.route
+        "SELECT o.repertoire_id,o.line_key,o.color,o.start_at,a.route,coalesce(v.revision,0)
          FROM authored_openings a JOIN openings o ON o.id=a.id
+         LEFT JOIN opening_line_revision v ON v.repertoire=o.repertoire_id
          ORDER BY o.repertoire_id,o.line_key",
     )?;
     let mut rows = stmt.query([])?;
@@ -39,13 +67,12 @@ pub fn capture(
         let key: String = row.get(1)?;
         bytes += encoded.len() + repertoire.len() + key.len() + std::mem::size_of::<Route>();
         anyhow::ensure!(!expired(), plan::Expired);
-        if bytes > CAPTURE_BYTES {
-            return Ok(Preparation::default());
-        }
+        anyhow::ensure!(bytes <= CAPTURE_BYTES, ProjectionCapacity);
         let Ok(route) = serde_json::from_str(&encoded) else {
             continue;
         };
         routes.push(Route {
+            revision: row.get(5)?,
             repertoire,
             key,
             color: row.get(2)?,
@@ -57,8 +84,7 @@ pub fn capture(
     let mut prefixes = Vec::new();
     let mut stmt = db.prepare(
         "SELECT c.repertoire_id,c.position_id,c.id,c.answers,c.context,p.availability_version,
-                p.schedule_version,p.due_at IS NOT NULL,p.reserved,c.color,
-                EXISTS(SELECT 1 FROM opening_due_deck WHERE card=c.id AND purpose='original')
+                p.schedule_version,c.color
          FROM active_cards c JOIN prepared_queue p ON p.card_id=c.id
          WHERE c.kind='opening' ORDER BY c.id",
     )?;
@@ -70,7 +96,7 @@ pub fn capture(
         let answers: String = row.get(3)?;
         let prefix: Option<String> = row.get(4)?;
         let availability: i64 = row.get(5)?;
-        let color: String = row.get(9)?;
+        let color: String = row.get(7)?;
         bytes += repertoire.len()
             + position.len()
             + card.len()
@@ -78,9 +104,7 @@ pub fn capture(
             + prefix.as_ref().map_or(0, String::len)
             + std::mem::size_of::<Reply>();
         anyhow::ensure!(!expired(), plan::Expired);
-        if bytes > CAPTURE_BYTES {
-            return Ok(Preparation::default());
-        }
+        anyhow::ensure!(bytes <= CAPTURE_BYTES, ProjectionCapacity);
         if let Some(prefix) = prefix {
             prefixes.push((
                 card.clone(),
@@ -100,34 +124,14 @@ pub fn capture(
                 answers,
                 availability,
                 schedule: row.get(6)?,
-                introduced: row.get(7)?,
-                committed: row.get(8)?,
-                blocks_setup: row.get(10)?,
             },
         );
     }
 
-    let mut stmt = db.prepare(
-        "SELECT s.card FROM opening_review_singleton s
-         JOIN prepared_queue p ON p.card_id=s.card AND p.schedule_version=s.schedule
-         WHERE s.day=?1",
-    )?;
-    let mut singleton = HashSet::new();
-    let mut rows = stmt.query([day])?;
-    while let Some(row) = rows.next()? {
-        let card: String = row.get(0)?;
-        bytes += card.len() + std::mem::size_of::<String>();
-        anyhow::ensure!(!expired(), plan::Expired);
-        if bytes > CAPTURE_BYTES {
-            return Ok(Preparation::default());
-        }
-        singleton.insert(card);
-    }
     Ok(Preparation {
         routes: routes.into(),
         replies,
         prefixes: prefixes.into(),
-        grouping: plan::Grouping::new(opening_due, singleton),
         ..Preparation::default()
     })
 }
@@ -139,9 +143,9 @@ pub struct Preparation {
     routes: VecDeque<Route>,
     replies: plan::Replies,
     prefixes: VecDeque<Prefix>,
-    grouping: plan::Grouping,
+    projections: Vec<Projection>,
     projection_bytes: usize,
-    setups: Vec<(String, i64, Vec<String>)>,
+    setups: Vec<(String, i64, Vec<Exposure>)>,
 }
 
 impl Preparation {
@@ -153,28 +157,24 @@ impl Preparation {
                 return Ok(None);
             }
             let route = self.routes.pop_front().unwrap();
-            let segments = plan::compile(&[route], &self.replies, || false)?;
-            for segment in segments {
-                self.projection_bytes += segment
-                    .steps
-                    .iter()
-                    .map(|step| {
-                        std::mem::size_of::<plan::Step>()
-                            + step.fen.len()
-                            + step.card.len()
-                            + step.answers.iter().map(String::len).sum::<usize>()
-                            + 24
-                    })
-                    .sum::<usize>();
-                if self.projection_bytes > CAPTURE_BYTES {
-                    self.routes.clear();
-                    break;
-                }
-                self.grouping.add(segment);
-            }
-        }
-        if !self.grouping.advance(&expired) {
-            return Ok(None);
+            let Ok(projection) = plan::compile(route, &self.replies) else {
+                continue;
+            };
+            self.projection_bytes += projection
+                .positions
+                .iter()
+                .map(|occurrence| {
+                    let step = &occurrence.fact.step;
+                    std::mem::size_of::<plan::Occurrence>()
+                        + occurrence.fact.identity.len()
+                        + step.fen.len()
+                        + step.card.len()
+                        + step.answers.iter().map(String::len).sum::<usize>()
+                        + 24
+                })
+                .sum::<usize>();
+            anyhow::ensure!(self.projection_bytes <= CAPTURE_BYTES, ProjectionCapacity);
+            self.projections.push(projection);
         }
         while !self.prefixes.is_empty() {
             if expired() {
@@ -186,7 +186,7 @@ impl Preparation {
             }
         }
         Ok(Some(Draft {
-            segments: std::mem::take(&mut self.grouping).finish(),
+            projections: std::mem::take(&mut self.projections),
             setups: std::mem::take(&mut self.setups),
         }))
     }
@@ -195,7 +195,7 @@ impl Preparation {
 fn setup_proof(
     (card, repertoire, color, availability, prefix): Prefix,
     replies: &plan::Replies,
-) -> Option<(String, i64, Vec<String>)> {
+) -> Option<(String, i64, Vec<Exposure>)> {
     use pgn_reader::shakmaty::Position;
     let prefix = serde_json::from_str::<chess::Route>(&prefix).ok()?;
     if prefix.moves.len() > SETUP_PLIES {
@@ -207,7 +207,11 @@ fn setup_proof(
             && let Some(reply) = replies.get(&(repertoire.clone(), chess::position_id(board)))
             && reply.answers.contains(&chess::uci(movement))
         {
-            seen.push(reply.card.clone());
+            seen.push(Exposure::Exact {
+                card: reply.card.clone(),
+                availability: reply.availability,
+                movement: chess::uci(movement),
+            });
         }
         Ok(())
     })
@@ -218,8 +222,42 @@ fn setup_proof(
 impl Draft {
     pub fn batches(self) -> Result<Vec<Vec<StageRow>>> {
         let mut rows = Vec::new();
-        for (anchor, segment) in self.segments {
-            rows.push(StageRow::Segment(anchor, serde_json::to_string(&segment)?));
+        let mut memberships = HashMap::new();
+        for (key, route) in self.projections.into_iter().enumerate() {
+            rows.push(StageRow::Route(
+                key,
+                route.repertoire,
+                route.line,
+                route.color,
+                route.revision,
+                route
+                    .arrival
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+            ));
+            for (ordinal, occurrence) in route.positions.into_iter().enumerate() {
+                let step = &occurrence.fact.step;
+                if occurrence.matches {
+                    let (previous, count) =
+                        memberships.entry(step.card.clone()).or_insert((None, 0));
+                    if *count < plan::ROUTES && *previous != Some(key) {
+                        *previous = Some(key);
+                        *count += 1;
+                        rows.push(StageRow::Anchor(step.card.clone(), key));
+                    }
+                }
+                rows.push(StageRow::Position(
+                    key,
+                    ordinal,
+                    occurrence.card,
+                    step.availability,
+                    step.schedule,
+                    occurrence.matches,
+                    occurrence.teaches,
+                    serde_json::to_string(&occurrence.fact)?,
+                ));
+            }
         }
         for (card, version, setup) in self.setups {
             rows.push(StageRow::Setup(
@@ -245,7 +283,9 @@ impl Draft {
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub enum StageRow {
-    Segment(String, String),
+    Route(usize, String, String, String, i64, Option<String>),
+    Position(usize, usize, Option<String>, i64, i64, bool, bool, String),
+    Anchor(String, usize),
     Setup(String, i64, String),
 }
 
@@ -253,10 +293,44 @@ pub fn stage(db: &mut Connection, day: &str, generation: i64, rows: &[StageRow])
     let tx = db.transaction_with_behavior(Immediate)?;
     for row in rows {
         match row {
-            StageRow::Segment(anchor, value) => {
+            StageRow::Route(key, repertoire, line, color, revision, arrival) => {
                 tx.execute(
-                    "INSERT INTO opening_review_plan VALUES (?1,?2,?3,?4)",
-                    (day, generation, anchor, value),
+                    "INSERT INTO opening_root_route VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    (
+                        day, generation, key, repertoire, line, color, revision, arrival,
+                    ),
+                )?;
+            }
+            StageRow::Position(
+                key,
+                ordinal,
+                card,
+                availability,
+                schedule,
+                matches,
+                teaches,
+                fact,
+            ) => {
+                tx.execute(
+                    "INSERT INTO opening_root_step VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    (
+                        day,
+                        generation,
+                        key,
+                        ordinal,
+                        card,
+                        availability,
+                        schedule,
+                        matches,
+                        teaches,
+                        fact,
+                    ),
+                )?;
+            }
+            StageRow::Anchor(card, key) => {
+                tx.execute(
+                    "INSERT INTO opening_root_anchor VALUES(?1,?2,?3,?4)",
+                    (day, generation, card, key),
                 )?;
             }
             StageRow::Setup(card, version, value) => {
@@ -269,22 +343,6 @@ pub fn stage(db: &mut Connection, day: &str, generation: i64, rows: &[StageRow])
     }
     tx.commit()?;
     Ok(())
-}
-
-pub fn planned(
-    db: &Connection,
-    day: &str,
-    generation: i64,
-    anchor: &str,
-) -> Result<Option<Segment>> {
-    db.query_row(
-        "SELECT segment FROM opening_review_plan WHERE day=?1 AND generation=?2 AND anchor=?3",
-        (day, generation, anchor),
-        |row| row.get::<_, String>(0),
-    )
-    .optional()?
-    .map(|value| Ok(serde_json::from_str(&value)?))
-    .transpose()
 }
 
 // The prior schema has no deck purpose. When its frozen due version still
@@ -313,10 +371,69 @@ pub fn original_owed(db: &Connection, day: &str, card: &str, now: i64) -> Result
     )?)
 }
 
+pub fn predecessor_exposure(db: &Connection, day: &str, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_recall_seen WHERE day=?1 AND card=?2)",
+        (day, card),
+        |row| row.get(0),
+    )?)
+}
+
+/// Preserve the predecessor's conservative card-only record where the issued
+/// board or older payload did not bind an exact presented movement.
 pub fn mark_seen(db: &Connection, day: &str, card: &str) -> Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO opening_recall_seen VALUES (?1,?2)",
         (day, card),
+    )?;
+    Ok(())
+}
+
+pub fn presented(
+    db: &Connection,
+    day: &str,
+    identity: &str,
+    availability: i64,
+    movement: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_root_seen
+          WHERE (day,identity,availability,movement)=(?1,?2,?3,?4)) OR EXISTS(
+              SELECT 1 FROM opening_direct_seen s CROSS JOIN json_each(s.answers) a
+              WHERE (s.day,s.card,s.availability)=(?1,?2,?3) AND a.value=?4)",
+        (day, identity, availability, movement),
+        |row| row.get(0),
+    )?)
+}
+
+pub fn mark_direct_result(
+    db: &Connection,
+    day: &str,
+    card: &str,
+    availability: Option<i64>,
+    answers: &[String],
+) -> Result<()> {
+    if let Some(availability) = availability {
+        db.execute(
+            "INSERT OR IGNORE INTO opening_direct_seen VALUES (?1,?2,?3,?4)",
+            (day, card, availability, serde_json::to_string(answers)?),
+        )?;
+        Ok(())
+    } else {
+        mark_seen(db, day, card)
+    }
+}
+
+pub fn mark_presented(
+    db: &Connection,
+    day: &str,
+    identity: &str,
+    availability: i64,
+    movement: &str,
+) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO opening_root_seen VALUES (?1,?2,?3,?4)",
+        (day, identity, availability, movement),
     )?;
     Ok(())
 }
@@ -336,29 +453,58 @@ pub fn setup(db: &Connection, attempt: i64, card: &str, day: &str, now: i64) -> 
         .optional()?;
     let mut route = None;
     if let Some((prefix, encoded)) = proof {
-        let targets: Vec<String> = serde_json::from_str(&encoded)?;
+        let targets: Vec<Exposure> = serde_json::from_str(&encoded)?;
         let mut safe = true;
         for target in &targets {
-            if target == card || original_owed(db, day, target, now)? {
+            if target.card() == card || original_owed(db, day, target.card(), now)? {
                 safe = false;
                 break;
             }
         }
         if safe {
             for target in targets {
-                mark_seen(db, day, &target)?;
+                match target {
+                    Exposure::Predecessor(card) => mark_seen(db, day, &card)?,
+                    Exposure::Exact {
+                        card,
+                        availability,
+                        movement,
+                    } => {
+                        mark_presented(db, day, &card, availability, &movement)?;
+                    }
+                }
             }
             route = Some(prefix);
         }
     }
     db.execute(
-        "INSERT INTO study_opening_setup VALUES (?1,?2)",
-        (attempt, route),
+        "INSERT INTO study_opening_setup(attempt,route,availability,issued_day)
+         VALUES (?1,?2,(SELECT availability_version FROM prepared_queue WHERE card_id=?3),?4)",
+        (attempt, route, card, day),
     )?;
     Ok(())
 }
 
 pub fn prune(db: &Connection, day: &str) -> Result<()> {
+    for table in [
+        "opening_root_anchor",
+        "opening_root_step",
+        "opening_root_route",
+    ] {
+        // Keep the authoritative prepared route of the sole resumable run.
+        db.execute(&format!(
+            "DELETE FROM {table} WHERE rowid IN (
+                SELECT rowid FROM {table} a WHERE a.day<date(?1,'-1 day')
+                AND NOT EXISTS(SELECT 1 FROM opening_line_current c JOIN opening_root_run r ON r.run=c.run
+                    WHERE r.day=a.day AND r.generation=a.generation AND r.route=a.route)
+                UNION ALL
+                SELECT rowid FROM {table} a WHERE a.day=?1
+                    AND a.generation<(SELECT due_head FROM daily_day WHERE day=?1)
+                    AND NOT EXISTS(SELECT 1 FROM opening_line_current c JOIN opening_root_run r ON r.run=c.run
+                        WHERE r.day=a.day AND r.generation=a.generation AND r.route=a.route)
+                LIMIT 24)"
+        ), [day])?;
+    }
     for table in ["opening_review_plan", "opening_review_setup"] {
         db.execute(
             &format!(
@@ -376,6 +522,8 @@ pub fn prune(db: &Connection, day: &str) -> Result<()> {
         "opening_review_singleton",
         "opening_review_head",
         "opening_recall_seen",
+        "opening_root_seen",
+        "opening_direct_seen",
     ] {
         db.execute(
             &format!(

@@ -2,7 +2,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 32;
+const SCHEMA: i32 = 33;
+const ROOTED_OPENINGS: &str = include_str!("rooted_openings.sql");
 const OPENING_REVIEWS: &str = include_str!("opening_reviews.sql");
 const STUDY_DAY_INTAKE: &str = include_str!("study_day_intake.sql");
 const DAILY_GAME_SYNC: &str = include_str!("daily_game_sync.sql");
@@ -84,6 +85,7 @@ impl Database {
         db.execute_batch(STUDY_DAY_INTAKE)?;
         db.execute_batch(DAILY_GAME_SYNC)?;
         db.execute_batch(OPENING_REVIEWS)?;
+        db.execute_batch(ROOTED_OPENINGS)?;
         db.execute(
             "INSERT INTO metadata VALUES (?1)",
             [format!("{:032x}", rand::random::<u128>())],
@@ -192,7 +194,10 @@ impl Database {
             if version < 31 {
                 tx.execute_batch(DAILY_GAME_SYNC)?;
             }
-            tx.execute_batch(OPENING_REVIEWS)?;
+            if version < 32 {
+                tx.execute_batch(OPENING_REVIEWS)?;
+            }
+            tx.execute_batch(ROOTED_OPENINGS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -247,6 +252,7 @@ impl Database {
         tx.execute_batch(STUDY_DAY_INTAKE)?;
         tx.execute_batch(DAILY_GAME_SYNC)?;
         tx.execute_batch(OPENING_REVIEWS)?;
+        tx.execute_batch(ROOTED_OPENINGS)?;
         let valid: bool = tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
             [],

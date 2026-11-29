@@ -62,12 +62,16 @@ pub fn draw_pack_days() -> u8 {
 }
 
 pub fn first_pack_due(now: i64, days: u8) -> Result<(i64, String)> {
+    anyhow::ensure!((7..=20).contains(&days), "Invalid first pack interval");
     due_in_zone(now, days, &Local)
+}
+
+pub fn next_study_day(now: i64) -> Result<(i64, String)> {
+    due_in_zone(now, 1, &Local)
 }
 
 fn due_in_zone<T: chrono::TimeZone>(now: i64, days: u8, zone: &T) -> Result<(i64, String)> {
     use chrono::Days;
-    anyhow::ensure!((7..=20).contains(&days), "Invalid first pack interval");
     let today = DateTime::from_timestamp(now, 0)
         .ok_or_else(|| anyhow::anyhow!("Invalid acceptance time"))?
         .with_timezone(zone)

@@ -211,8 +211,8 @@ async function journey(base) {
         const exact = waitForAction("play");
         await press(retry);
         assert.deepEqual((await exact).request().postDataJSON(), committed);
-        await button(page, "Continue").waitFor();
-        await press(button(page, "Continue"));
+        await page.getByText("Play Ba4", { exact: true }).waitFor();
+        await move(page, "b5a4");
         await onMove(5);
         await playable();
         continue;
@@ -244,9 +244,9 @@ async function journey(base) {
     let response = waitForAction("play");
     await move(page, "d2d4");
     assert.equal((await (await response).json()).view.opening.phase, "correction");
-    await button(page, "Continue").waitFor();
+    await page.getByText("Play e4", { exact: true }).waitFor();
     await page.reload();
-    await button(page, "Continue").waitFor();
+    await page.getByText("Play e4", { exact: true }).waitFor();
     let correction;
     await page.route(path, async route => {
       const result = await route.fetch();
@@ -255,9 +255,9 @@ async function journey(base) {
       corrupted.view.opening.phase = "complete";
       await route.fulfill({ response: result, json: corrupted });
     }, { times: 1 });
-    await press(button(page, "Continue"));
+    await move(page, "e2e4");
     await retry.waitFor();
-    const exactCorrection = waitForAction("advance");
+    const exactCorrection = waitForAction("play");
     await press(retry);
     assert.deepEqual((await exactCorrection).request().postDataJSON(), correction);
     await onMove(2);
