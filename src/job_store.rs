@@ -201,7 +201,7 @@ pub fn admit_daily_sync(db: &mut Connection, day: chrono::NaiveDate) -> Result<(
     for (provider, username, previous_job) in accounts {
         let job = if let Some(job) = active_user_job(&tx, &provider, "new", &username)? {
             let unstarted: bool = tx.query_row(
-                "SELECT cursor IS NULL FROM jobs WHERE id=?1",
+                "SELECT status='queued' AND cursor IS NULL FROM jobs WHERE id=?1",
                 [job],
                 |row| row.get(0),
             )?;
@@ -853,7 +853,17 @@ fn daily_sync_waits_for_an_incremental_import_with_a_frozen_window() -> Result<(
             operation: "new".to_owned(),
         }),
     )?;
-    db.execute("UPDATE jobs SET cursor='{}' WHERE id=?1", [manual])?;
+    db.execute("UPDATE jobs SET status='running' WHERE id=?1", [manual])?;
+    admit_daily_sync(&mut db, day)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM daily_game_sync", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    db.execute(
+        "UPDATE jobs SET status='queued',cursor='{}' WHERE id=?1",
+        [manual],
+    )?;
     admit_daily_sync(&mut db, day)?;
     assert_eq!(views(&db)?.len(), 1);
 
