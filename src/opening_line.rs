@@ -140,9 +140,6 @@ fn persist(db: &Connection, run: &Run) -> Result<()> {
 
 fn project(db: &Connection, run: Run) -> Result<Review> {
     let step = run.step();
-    let title = db.query_row("SELECT title FROM cards WHERE id=?1", [&step.card], |r| {
-        r.get(0)
-    })?;
     let mut board = chess::position(&step.fen)?;
     if let Some(feedback) = &run.feedback {
         board = chess::position(&feedback.before)?;
@@ -159,17 +156,20 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
     let reviews_remaining = if run.practice {
         0
     } else {
+        let issued = (run.phase == Phase::Prompt && run.role == Some(Role::Scheduled))
+            .then_some(step.card.as_str());
         db.query_row(
-            "SELECT count(*) FROM opening_review_claim WHERE run=?1",
-            [run.id],
-            |r| r.get(0),
+            "SELECT count(*) FROM opening_review_claim g CROSS JOIN prepared_queue p ON p.card_id=g.card
+             WHERE g.run=?1 AND (g.card=?2 OR
+                 (p.active=1 AND p.schedule_version=g.schedule AND p.availability_version=g.availability))",
+            (run.id, issued), |r| r.get(0),
         )?
     };
     Ok(Review {
         attempt: run.id,
         dataset: db::dataset(db)?,
         kind: "opening".into(),
-        title,
+        title: "Opening line".into(),
         color: run.segment.color,
         fen: chess::fen(&board),
         legal,
@@ -298,8 +298,8 @@ pub fn start(db: &Connection, anchor: &str, generation: i64, now: i64) -> Result
         .filter(|step| step.role == Role::Scheduled)
     {
         db.execute(
-            "INSERT INTO opening_review_claim VALUES(?1,?2,?3,?4)",
-            (&step.card, run.id, &key, step.schedule),
+            "INSERT INTO opening_review_claim VALUES(?1,?2,?3,?4,?5)",
+            (&step.card, run.id, &key, step.schedule, step.availability),
         )?;
     }
     anyhow::ensure!(
@@ -417,7 +417,8 @@ fn release(db: &Connection, run: &Run, now: i64) -> Result<()> {
             "INSERT OR IGNORE INTO opening_review_singleton
              SELECT ?1,g.card,g.schedule FROM opening_review_claim g
              CROSS JOIN prepared_queue p ON p.card_id=g.card
-             WHERE g.run=?2 AND p.active=1 AND p.schedule_version=g.schedule",
+             WHERE g.run=?2 AND p.active=1 AND p.schedule_version=g.schedule
+                 AND p.availability_version=g.availability",
             (day, run.id),
         )?;
     }
@@ -503,11 +504,11 @@ fn answer(
         if role == Role::Scheduled {
             daily_store::settle_grouped_review(db, run.id, &step.card, step.schedule, now)?;
         }
-        let attempt: i64 = db.query_row(
-            "INSERT INTO attempts(card_id,issued_answers) VALUES(?1,?2) RETURNING id",
+        db.execute(
+            "INSERT INTO attempts(card_id,issued_answers) VALUES(?1,?2)",
             (&step.card, serde_json::to_string(&step.answers)?),
-            |r| r.get(0),
         )?;
+        let attempt = db.last_insert_rowid();
         let repeat = review::record_grouped_rating(db, &step.card, attempt, rating, now, budget)?;
         let receipt = AnswerReceipt::Versioned {
             v1: AnswerResultV1 {
@@ -648,11 +649,15 @@ fn command(db: &mut Connection, input: Command, now: i64) -> Result<Value> {
             [run.id],
         )?;
     }
-    let reply = if run.phase == Phase::Closed {
+    let view = if run.phase == Phase::Closed {
         Value::Null
     } else {
         serde_json::to_value(project(&tx, next.unwrap_or(run))?)?
     };
+    let reply = serde_json::json!({
+        "dataset": input.dataset, "run": input.run, "revision": input.revision,
+        "action": serde_json::from_str::<Value>(&action)?, "view": view,
+    });
     tx.execute(
         "INSERT INTO opening_line_receipt VALUES(?1,?2,?3,?4)",
         (

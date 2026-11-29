@@ -242,7 +242,13 @@ fn ready_work(db: &Connection, day: &Day) -> Result<ReadyWork> {
 fn carried_reviews(db: &Connection, day: &Day) -> Result<i64> {
     Ok(db.query_row(
         "SELECT count(*) FROM opening_review_claim g CROSS JOIN prepared_queue p ON p.card_id=g.card
-         WHERE g.day<>?1 AND p.active=1 AND p.schedule_version=g.schedule AND NOT EXISTS(
+         WHERE (g.day<>?1 OR NOT (p.active=1 AND p.schedule_version=g.schedule
+                AND p.availability_version=g.availability))
+           AND ((p.active=1 AND p.schedule_version=g.schedule AND p.availability_version=g.availability)
+             OR g.card=(SELECT json_extract(r.segment,'$.steps[' || r.cursor || '].card')
+                        FROM opening_line_current c JOIN opening_line_run r ON r.id=c.run
+                        WHERE r.phase='prompt' AND r.role='scheduled'))
+           AND NOT EXISTS(
             SELECT 1 FROM daily_due WHERE day=?1 AND generation=?2 AND card_id=g.card)",
         (&day.key, day.due_head), |r| r.get(0),
     )?)
@@ -334,7 +340,10 @@ pub fn take_fresh(
     };
     commit_fresh(db, &choice, now)?;
     if choice.kind == "opening" && choice.group == Group::Review {
-        db.execute("INSERT INTO opening_due_deck VALUES(?1)", [&choice.card])?;
+        db.execute(
+            "INSERT INTO opening_due_deck VALUES(?1,'original')",
+            [&choice.card],
+        )?;
     }
     Ok(Some((choice.card, choice.kind)))
 }

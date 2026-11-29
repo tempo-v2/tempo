@@ -36,7 +36,8 @@ CREATE TABLE opening_review_claim (
   card TEXT PRIMARY KEY REFERENCES cards(id),
   run INTEGER NOT NULL REFERENCES opening_line_run(id),
   day TEXT NOT NULL,
-  schedule INTEGER NOT NULL
+  schedule INTEGER NOT NULL,
+  availability INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX opening_review_claim_run ON opening_review_claim(run);
 
@@ -80,8 +81,12 @@ CREATE TABLE opening_review_setup (
 -- Deck's existing API does not distinguish original due filler from retries.
 -- Keep the existing deck/repeat reservation projection and this separate purpose.
 CREATE TABLE opening_due_deck (
-  card TEXT PRIMARY KEY REFERENCES cards(id)
+  card TEXT PRIMARY KEY REFERENCES cards(id),
+  purpose TEXT NOT NULL CHECK(purpose IN ('original','predecessor'))
 ) STRICT;
+INSERT INTO opening_due_deck
+SELECT d.card_id,'predecessor' FROM deck d JOIN cards c ON c.id=d.card_id
+WHERE c.kind='opening';
 CREATE TRIGGER opening_due_deck_release AFTER DELETE ON deck
 WHEN EXISTS(SELECT 1 FROM opening_due_deck WHERE card=old.card_id) BEGIN
   DELETE FROM opening_due_deck WHERE card=old.card_id;

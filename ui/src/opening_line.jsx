@@ -11,9 +11,8 @@ const phases = ["prompt", "accepted", "correction", "complete", "changed"];
 const roles = ["scheduled", "recall", "rehearsal"];
 const terminal = ["stale_attempt", "stale_dataset", "answer_conflict", "illegal_move"];
 
-export function decodeOpeningLine(body, dataset, intent, issuedFen) {
+export function decodeOpeningLine(body, dataset) {
   const invalid = () => new Error("The opening exercise reply was incomplete. Retry.");
-  if (body === null && intent?.action.kind === "leave") return null;
   const line = body?.opening;
   const prompt = line?.phase === "prompt";
   if (body?.activity_mode !== "opening_line" || body.kind !== "opening" || body.result !== null ||
@@ -55,30 +54,58 @@ export function decodeOpeningLine(body, dataset, intent, issuedFen) {
         if (prior.fen() !== board.fen()) throw invalid();
       }
     }
-    if (intent) {
-      const practiceStart = intent.action.kind === "repeat" && line.run !== intent.run;
-      if (practiceStart) {
-        if (!prompt || !line.practice || line.revision !== 0 || line.index !== 0) throw invalid();
-      } else if (line.run !== intent.run || line.revision !== intent.revision + 1 ||
-          intent.action.kind === "leave") throw invalid();
-      if (["play", "reveal"].includes(intent.action.kind)) {
-        if (!feedback || prompt ||
-            issuedFen && new Chess(feedback.before).fen() !== new Chess(issuedFen).fen() ||
-            intent.action.kind === "reveal" && feedback.correct ||
-            feedback.correct && feedback.moves[0] !== intent.action.movement) throw invalid();
-      }
-    }
   } catch {
     throw invalid();
   }
   return body;
 }
 
-export async function deliverOpeningAction(intent, fen) {
+function openingReceipt(body, { intent, issued }) {
+  const invalid = () => new Error("The opening exercise receipt was incomplete. Retry.");
+  const { dataset, run, revision, action } = intent;
+  if (body?.dataset !== dataset || body.run !== run || body.revision !== revision ||
+      body.action?.kind !== action.kind || body.action.movement !== action.movement) throw invalid();
+  if (action.kind === "leave") {
+    if (body.view !== null) throw invalid();
+    return null;
+  }
+  const view = decodeOpeningLine(body.view, dataset);
+  const { opening: line } = view;
+  const feedback = line.feedback;
+  if (action.kind === "repeat" && line.run !== run) {
+    if (line.phase !== "prompt" || !line.practice || line.revision !== 0 || line.index !== 0 ||
+        line.prompts !== issued.prompts) throw invalid();
+    return view;
+  }
+  if (line.run !== run || line.revision !== revision + 1 || line.practice !== issued.practice) throw invalid();
+  if (action.kind === "play" || action.kind === "reveal") {
+    if (line.index !== issued.index || !feedback ||
+        new Chess(feedback.before).fen() !== new Chess(issued.fen).fen() ||
+        (action.kind === "reveal" && feedback.correct) ||
+        (feedback.correct && feedback.moves[0] !== action.movement)) throw invalid();
+    const expected = issued.role === "scheduled" ? (feedback.correct ? "Good" : "Again")
+      : issued.role === "recall" && !feedback.correct ? "Again" : null;
+    if (feedback.rating !== expected ||
+        (feedback.correct ? !["accepted", "complete"].includes(line.phase) : line.phase !== "correction") ||
+        (line.phase === "complete" ? line.prompts !== line.index + 1 : line.prompts !== issued.prompts)) throw invalid();
+  }
+  if (action.kind === "advance") {
+    const advanced = issued.phase === "accepted"
+      ? (line.phase === "prompt" && line.index === issued.index + 1) ||
+        (line.phase === "changed" && line.index === issued.index)
+      : ["accepted", "complete"].includes(line.phase) && line.index === issued.index;
+    if (!advanced || line.prompts !== issued.prompts) throw invalid();
+  }
+  if (action.kind === "repeat" && (line.phase !== "changed" || line.index !== issued.index)) throw invalid();
+  return view;
+}
+
+async function deliverOpeningAction(entry) {
+  const { intent } = entry;
   let view;
   try {
     const body = await api("study/opening-line", intent, undefined, { requireJson: true });
-    view = decodeOpeningLine(body, intent.dataset, intent, fen);
+    view = openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;
     view = undefined;
@@ -92,9 +119,11 @@ export async function recoverOpeningActions() {
   while ((entry = await nextOpeningAction(entry))) await deliverOpeningAction(entry);
 }
 
-export async function submitOpeningAction(intent, fen) {
-  await saveOpeningAction(intent);
-  return deliverOpeningAction(intent, fen);
+export async function submitOpeningAction(intent, card) {
+  const { index, phase, prompts, practice, role } = card.opening;
+  const entry = { intent, issued: { index, phase, prompts, practice, role, fen: card.fen } };
+  await saveOpeningAction(entry);
+  return deliverOpeningAction(entry);
 }
 
 function arraysEqual(a, b) {

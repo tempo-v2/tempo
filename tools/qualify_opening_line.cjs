@@ -94,9 +94,31 @@ async function journey(base) {
     await playable();
 
     for (const [index, move_] of ["g1f3", "f1b5", "b5a4", "e1g1", "f1e1"].entries()) {
+      if (index === 0 && !phone) {
+        let committed;
+        await page.route(path, async route => {
+          const result = await route.fetch();
+          const corrupted = await result.json();
+          committed = route.request().postDataJSON();
+          corrupted.view.opening.assessment = null;
+          corrupted.view.opening.feedback.rating = null;
+          corrupted.view.opening.feedback.repeat = null;
+          await route.fulfill({ response: result, json: corrupted });
+        }, { times: 1 });
+        await move(page, move_);
+        await retry.waitFor();
+        assert.equal(assessed(), 1);
+        const exact = waitForAction("play");
+        await press(retry);
+        assert.deepEqual((await exact).request().postDataJSON(), committed);
+        assert.equal(assessed(), 1);
+        await onMove(3);
+        await playable();
+        continue;
+      }
       const response = waitForAction("play");
       await move(page, move_);
-      const accepted = (await (await response).json()).opening;
+      const accepted = (await (await response).json()).view.opening;
       assert.equal(accepted.feedback.rating, index % 2 === 0 ? "Good" : null);
       if (index < 4) {
         await onMove(index + 3);
@@ -115,7 +137,7 @@ async function journey(base) {
     await page.getByText("Practice · ungraded", { exact: true }).waitFor();
     let response = waitForAction("play");
     await move(page, "d2d4");
-    assert.equal((await (await response).json()).opening.phase, "correction");
+    assert.equal((await (await response).json()).view.opening.phase, "correction");
     await button(page, "Continue").waitFor();
     await page.reload();
     await button(page, "Continue").waitFor();

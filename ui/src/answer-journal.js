@@ -109,8 +109,8 @@ function openingKey(intent) {
   return [openingPrefix, dataset, run, revision, action.kind, action.movement ?? ""];
 }
 
-export function saveOpeningAction(intent) {
-  return journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").put(intent, openingKey(intent)));
+export function saveOpeningAction(entry) {
+  return journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").put(entry, openingKey(entry.intent)));
 }
 
 export function resolveOpeningAction(intent) {
@@ -118,7 +118,7 @@ export function resolveOpeningAction(intent) {
 }
 
 export function nextOpeningAction(after) {
-  const lower = after ? openingKey(after) : [openingPrefix];
+  const lower = after ? openingKey(after.intent) : [openingPrefix];
   return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getAll(
     IDBKeyRange.bound(lower, [openingPrefix, []], Boolean(after), true), 1
   )).then(([intent]) => intent);

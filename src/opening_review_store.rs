@@ -56,7 +56,7 @@ pub fn capture(
     let mut stmt = db.prepare(
         "SELECT c.repertoire_id,c.position_id,c.id,c.answers,c.context,p.availability_version,
                 p.schedule_version,p.due_at IS NOT NULL,p.reserved,c.color,
-                EXISTS(SELECT 1 FROM opening_due_deck WHERE card=c.id)
+                EXISTS(SELECT 1 FROM opening_due_deck WHERE card=c.id AND purpose='original')
          FROM active_cards c JOIN prepared_queue p ON p.card_id=c.id
          WHERE c.kind='opening' ORDER BY c.id",
     )?;
@@ -222,15 +222,15 @@ pub fn original_owed(db: &Connection, day: &str, card: &str, now: i64) -> Result
             WHERE q.day=?1 AND q.card_id=?2
           ) OR EXISTS(
             SELECT 1 FROM opening_review_claim g JOIN prepared_queue p ON p.card_id=g.card
-            WHERE g.card=?2 AND p.active=1 AND p.schedule_version=g.schedule
-          ) OR EXISTS(SELECT 1 FROM opening_due_deck WHERE card=?2)
-            OR EXISTS(
-              SELECT 1 FROM deck x JOIN prepared_queue p ON p.card_id=x.card_id
-              JOIN daily_day d ON d.day=?1 WHERE x.card_id=?2
-              AND p.due_at<=d.cutoff AND p.schedule_version<=d.high_water
+            WHERE g.card=?2 AND p.active=1 AND p.schedule_version=g.schedule AND p.availability_version=g.availability
+          ) OR EXISTS(
+              SELECT 1 FROM opening_due_deck x JOIN prepared_queue p ON p.card_id=x.card
+              LEFT JOIN daily_day d ON d.day=?1 WHERE x.card=?2
+              AND (x.purpose='original' OR (p.due_at<=coalesce(d.cutoff,?3)
+                AND p.schedule_version<=coalesce(d.high_water,p.schedule_version)))
             ) OR EXISTS(
               SELECT 1 FROM prepared_queue p LEFT JOIN daily_day d ON d.day=?1
-              WHERE p.card_id=?2 AND p.active=1 AND d.due_head IS NULL
+              WHERE p.card_id=?2 AND p.active=1 AND p.reserved=0 AND d.due_head IS NULL
                 AND p.due_at<=coalesce(d.cutoff,?3) AND p.schedule_version<=coalesce(d.high_water,p.schedule_version)
                 AND p.availability_version<=coalesce(d.high_water,p.availability_version)
             )",

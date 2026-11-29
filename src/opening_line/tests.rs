@@ -87,7 +87,7 @@ impl Fixture {
     }
 
     fn command_at(&mut self, input: Value, now: i64) -> Result<Value> {
-        command(&mut self.db, serde_json::from_value(input)?, now)
+        Ok(command(&mut self.db, serde_json::from_value(input)?, now)?["view"].clone())
     }
 
     fn send(&mut self, view: &Value, action: Value) -> Result<Value> {
@@ -405,20 +405,19 @@ fn external_again_conflicts_only_with_the_current_question() -> Result<()> {
     let later = event(&mut f.db, &f.cards[1], 2)?;
     let receipt = submit(&mut f.db, later)?;
     assert_eq!(receipt["receipt"]["learning_effect"], "again");
+    let projected = serde_json::to_value(study_store::current(&f.db)?)?;
+    assert_eq!(projected["opening"]["reviews_remaining"], 5);
     let good = f.play(&active, "e2e4")?;
     let changed = f.advance(&good)?;
     assert_eq!(changed["opening"]["phase"], "changed");
     assert_eq!(changed["opening"]["reviews_remaining"], 0);
     f.send(&changed, json!({"kind":"leave"}))?;
-    assert_eq!(
-        f.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deck WHERE card_id=?1) OR
+    assert!(f.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deck WHERE card_id=?1) OR
                 EXISTS(SELECT 1 FROM repeat_obligation WHERE card_id=?1)",
-            [&f.cards[1]],
-            |r| r.get::<_, bool>(0)
-        )?,
-        true
-    );
+        [&f.cards[1]],
+        |r| r.get::<_, bool>(0)
+    )?);
     assert_eq!(
         f.db.query_row("SELECT count(*) FROM opening_review_claim", [], |r| r
             .get::<_, i64>(0))?,
@@ -456,6 +455,11 @@ fn addressed_commands_do_not_scale_with_unrelated_openings() -> Result<()> {
         )?;
         f.db.flush_prepared_statement_cache();
         f.db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "cards",
+                column_name: "title",
+                ..
+            } => Authorization::Deny,
             AuthAction::Read {
                 table_name:
                     "games"
@@ -532,5 +536,38 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
             "Mounted Study failed for private={private}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn completed_line_practice_keeps_a_distinct_again_across_midnight() -> Result<()> {
+    let mut f = Fixture::new(&[0, 1])?;
+    let now = f.now;
+    f.prepare()?;
+    let first = f.next()?;
+    let missed = f.send(&first, json!({"kind":"reveal"}))?;
+    let corrected = f.advance(&missed)?;
+    let second = f.advance(&corrected)?;
+    let completed = f.play(&second, "g1f3")?;
+    let next_day = now + 86_400 * 2;
+    // Keep the retry in the deck; the ordinary reviewed second position is
+    // scheduled beyond this cutoff for this independent fixture.
+    f.db.execute(
+        "UPDATE learning SET due_at=?2 WHERE card_id=?1",
+        (&f.cards[1], next_day + 86_400),
+    )?;
+    daily_store::prepare_test_day(&mut f.db, next_day)?;
+    let queued = || {
+        "SELECT EXISTS(SELECT 1 FROM deck WHERE card_id=?1)
+        OR EXISTS(SELECT 1 FROM repeat_obligation WHERE card_id=?1)"
+    };
+    assert!(f.db.query_row(queued(), [&f.cards[0]], |row| row.get::<_, bool>(0))?);
+    let practice = f.command_at(f.input(&completed, json!({"kind":"repeat"})), next_day)?;
+    assert_eq!(practice["opening"]["practice"], true);
+    let state = f.schedules()?;
+    let rehearsed = f.command_at(f.input(&practice, json!({"kind":"reveal"})), next_day)?;
+    assert!(rehearsed["opening"]["feedback"]["rating"].is_null());
+    assert_eq!(f.schedules()?, state);
+    assert!(f.db.query_row(queued(), [&f.cards[0]], |row| row.get::<_, bool>(0))?);
     Ok(())
 }

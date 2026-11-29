@@ -424,7 +424,7 @@ mod tests {
         assert_eq!(first[0].card, second[0].card);
         assert_eq!(first[2].card, second[2].card);
         assert_ne!(first[1].card, second[1].card);
-        let due = vec![
+        let due = [
             first[0].card.clone(),
             first[1].card.clone(),
             second[1].card.clone(),

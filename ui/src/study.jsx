@@ -406,7 +406,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
       return run(async () => {
-        const view = await submitOpeningAction(intent, card.fen);
+        const view = await submitOpeningAction(intent, card);
         if (!mounted.current) return;
         if (view === undefined) {
           const refresh = async () => {
