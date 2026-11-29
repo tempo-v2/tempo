@@ -529,6 +529,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (false, "practice", ""),
         (false, "unavailable", ""),
         (false, "recovered", ""),
+        (false, "recovery-retry", ""),
         (true, "teach", ""),
     ] {
         let mut fixture = Fixture::new(match scenario {
@@ -547,7 +548,10 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
                 .execute("DELETE FROM learning WHERE card_id=?1", [&fixture.cards[0]])?;
         };
         fixture.prepare()?;
-        if matches!(scenario, "correction" | "practice" | "recovered") {
+        if matches!(
+            scenario,
+            "correction" | "practice" | "recovered" | "recovery-retry"
+        ) {
             let prompt = fixture.next()?;
             let prefix = fixture.play(&prompt, "e2e4")?;
             let final_prompt = fixture.advance(&prefix)?;

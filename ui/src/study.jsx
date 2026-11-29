@@ -304,6 +304,10 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
       await recoverPuzzleActions("study");
       await recoverOpeningActions(dataset => { leftDataset = dataset; });
       if (!mounted.current) return;
+      if (leftDataset) {
+        setQueuedNext({ after: null, dataset: leftDataset });
+        return;
+      }
       async function resumeCurrent() {
         const active = await loadCurrent();
         if (!mounted.current) return;
@@ -311,7 +315,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
           showCard(active);
           return;
         }
-        setQueuedNext({ after: null, dataset: leftDataset });
+        setQueuedNext({ after: null });
       }
       retry.current = resumeCurrent;
       await resumeCurrent();
