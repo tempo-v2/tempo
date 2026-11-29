@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
-use std::{collections::HashSet, time::Instant};
+use std::collections::HashSet;
 
 #[derive(Default)]
 pub struct Draft {

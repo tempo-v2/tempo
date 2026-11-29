@@ -633,3 +633,90 @@ fn stale_dataset_cannot_issue_work_after_accepted_leave() -> Result<()> {
     assert!(study_store::current(&f.db)?.is_none());
     Ok(())
 }
+
+#[test]
+fn receipt_failure_rolls_back_and_racing_delivery_has_one_outcome() -> Result<()> {
+    use std::sync::{Arc, Barrier};
+    let mut f = Fixture::new(&[0, 1, 2])?;
+    f.prepare()?;
+    let current = f.next()?;
+    let before = f.schedules()?;
+    f.db.execute_batch(
+        "CREATE TRIGGER reject_receipt BEFORE INSERT ON opening_line_receipt
+         BEGIN SELECT raise(ABORT, 'test receipt failure'); END;",
+    )?;
+    let play = f.input(&current, json!({"kind":"play","movement":"e2e4"}));
+    assert!(f.command_at(play.clone(), f.now).is_err());
+    assert_eq!(f.schedules()?, before);
+    assert_eq!(serde_json::to_value(study_store::current(&f.db)?)?, current);
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    f.db.execute_batch("DROP TRIGGER reject_receipt")?;
+
+    let leave = f.input(&current, json!({"kind":"leave"}));
+    let barrier = Arc::new(Barrier::new(2));
+    let database = f._files.path().join("opening.sqlite3");
+    let outcomes = std::thread::scope(|scope| {
+        let run = |payload| {
+            let barrier = barrier.clone();
+            let mut db = db::Database::open(&database)?;
+            barrier.wait();
+            command(&mut db, serde_json::from_value(payload)?, f.now)
+        };
+        let answer = scope.spawn(|| run(play));
+        let cancel = scope.spawn(|| run(leave));
+        [answer.join().unwrap(), cancel.join().unwrap()]
+    });
+    assert_eq!(outcomes.iter().filter(|reply| reply.is_ok()).count(), 1);
+    assert!(
+        outcomes
+            .iter()
+            .find_map(|reply| reply.as_ref().err())
+            .unwrap()
+            .is::<Conflict>()
+    );
+    let accepted = usize::from(outcomes[0].is_ok());
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| {
+            r.get::<_, usize>(0)
+        })?,
+        accepted
+    );
+    assert_eq!(
+        f.schedules()?
+            .iter()
+            .zip(before)
+            .filter(|(a, b)| *a != b)
+            .count(),
+        accepted
+    );
+    Ok(())
+}
+
+#[test]
+fn committed_setup_omits_pending_original_moves_and_alternate_releases_suffix() -> Result<()> {
+    let mut f = Fixture::new(&[0, 2, 4])?;
+    f.prepare()?;
+    f.db.execute("INSERT INTO deck VALUES(1,?1)", [&f.cards[3]])?;
+    let committed = f.next()?;
+    assert_eq!(committed["activity_mode"], "single_answer");
+    assert!(committed.get("lead_in").is_none());
+
+    let mut f = Fixture::new(&[0, 2, 4])?;
+    f.db.execute(
+        "UPDATE cards SET answers='[\"e2e4\",\"d2d4\"]' WHERE id=?1",
+        [&f.cards[0]],
+    )?;
+    f.prepare()?;
+    let prompt = f.next()?;
+    let accepted = f.play(&prompt, "d2d4")?;
+    assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(accepted["opening"]["feedback"]["moves"], json!(["d2d4"]));
+    assert_eq!(accepted["opening"]["phase"], "complete");
+    assert_eq!(accepted["opening"]["prompts"], 1);
+    assert_eq!(review::counts(&mut f.db)?.unwrap()["reviews"], 2);
+    Ok(())
+}
