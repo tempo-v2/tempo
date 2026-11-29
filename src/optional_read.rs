@@ -14,7 +14,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 pub(crate) const DEADLINE: Duration = Duration::from_millis(250);
-const VM_BUDGET: u32 = 2_000_000;
+pub(crate) const VM_BUDGET: u32 = 2_000_000;
 const CLOCK_CHECK_INTERVAL: u32 = 1_000;
 const MAX_JSON: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
@@ -96,7 +96,15 @@ pub async fn read_until<T: Serialize + 'static>(
     database: PathBuf,
     work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
 ) -> Result<Vec<u8>> {
-    project_before(reader, database, Instant::now() + DEADLINE, work, encode).await
+    project_before(
+        reader,
+        database,
+        Instant::now() + DEADLINE,
+        VM_BUDGET,
+        work,
+        encode,
+    )
+    .await
 }
 
 /// Serialize while the read's deadline and response size limit still apply.
@@ -125,6 +133,7 @@ pub async fn read_value<T: Send + 'static>(
         reader,
         database,
         Instant::now() + DEADLINE,
+        VM_BUDGET,
         work,
         |value, _, _| Ok(value),
     )
@@ -135,13 +144,14 @@ pub(crate) async fn project_before<T: 'static, U: Send + 'static>(
     reader: Reader,
     database: PathBuf,
     deadline: Instant,
+    sql_steps: u32,
     work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
     project: impl FnOnce(T, Instant, Arc<AtomicBool>) -> Result<U> + Send + 'static,
 ) -> Result<U> {
     run_before(reader.slot(), deadline, move |deadline, cancelled| {
         let mut db =
             Database::read_with_busy_timeout(&database, Duration::ZERO).map_err(|_| Unavailable)?;
-        limit_query(&db, deadline, VM_BUDGET, cancelled.clone());
+        limit_query(&db, deadline, sql_steps, cancelled.clone());
         let stopped = || Instant::now() >= deadline || cancelled.load(Ordering::Relaxed);
         let value = work(&mut db, &stopped).map_err(|error| {
             let wrong_surface = matches!(

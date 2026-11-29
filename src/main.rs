@@ -50,7 +50,7 @@ mod uploads;
 mod writer;
 
 use anyhow::{Context, Result, ensure};
-use application::{App, Games, Openings, Runtime, Study, Tactics};
+use application::{App, Runtime};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Extension, FromRequest, Path as UrlPath, Query, Request, State},
@@ -292,7 +292,7 @@ struct Page {
     after: String,
 }
 
-async fn openings(State(api): State<Openings>, Query(q): Query<Page>) -> ViewResult {
+async fn openings(State(api): State<application::Openings>, Query(q): Query<Page>) -> ViewResult {
     api.openings(q).await
 }
 #[derive(Deserialize)]
@@ -319,14 +319,14 @@ struct RepertoirePage {
 }
 
 async fn repertoires(
-    State(api): State<Openings>,
+    State(api): State<application::Repertoires>,
     Query(page): Query<RepertoirePage>,
 ) -> ViewResult {
     api.repertoires(page).await
 }
 
 async fn repertoire(
-    State(api): State<Openings>,
+    State(api): State<application::Repertoire>,
     UrlPath((id, color)): UrlPath<(String, String)>,
 ) -> ViewResult {
     api.repertoire(id, color).await
@@ -354,7 +354,10 @@ fn apply_opening(
     Ok(id)
 }
 
-async fn save_opening(State(api): State<Openings>, Json(input): Json<SaveOpening>) -> ApiResult {
+async fn save_opening(
+    State(api): State<application::SaveOpeningOperation>,
+    Json(input): Json<SaveOpening>,
+) -> ApiResult {
     api.save_opening(input).await
 }
 
@@ -428,7 +431,7 @@ async fn run_preview<T: Send + 'static>(
         .map_err(|_| optional_read::Unavailable)?
 }
 
-async fn tactics(State(api): State<Tactics>, Query(q): Query<Page>) -> ViewResult {
+async fn tactics(State(api): State<application::Tactics>, Query(q): Query<Page>) -> ViewResult {
     api.tactics(q).await
 }
 #[derive(Clone, Copy)]
@@ -476,64 +479,64 @@ fn apply_puzzle(
 }
 
 async fn save_tactic(
-    State(api): State<Tactics>,
+    State(api): State<application::SaveTactic>,
     Json(input): Json<tactic_import::Input>,
 ) -> ApiResult {
     api.save_tactic(input).await
 }
 
-async fn capture_context(State(api): State<Tactics>) -> ViewResult {
+async fn capture_context(State(api): State<application::CaptureContext>) -> ViewResult {
     api.capture_context().await
 }
 
 async fn prepare_book_misses(
-    State(api): State<Games>,
+    State(api): State<application::PrepareBookMisses>,
     Json(input): Json<book_miss::RunCommand>,
 ) -> ApiResult {
     api.prepare_book_misses(input).await
 }
 
 async fn apply_book_misses(
-    State(api): State<Games>,
+    State(api): State<application::ApplyBookMisses>,
     Json(input): Json<book_miss::RunCommand>,
 ) -> ApiResult {
     api.apply_book_misses(input).await
 }
 
 async fn book_miss_status(
-    State(api): State<Games>,
+    State(api): State<application::BookMissStatus>,
     Query(input): Query<book_miss::StatusQuery>,
 ) -> ViewResult {
     api.book_miss_status(input).await
 }
 
-async fn book_miss_settings(State(api): State<Games>) -> ViewResult {
+async fn book_miss_settings(State(api): State<application::BookMissSettings>) -> ViewResult {
     api.book_miss_settings().await
 }
 
 async fn save_book_miss_settings(
-    State(api): State<Games>,
+    State(api): State<application::SaveBookMissSettings>,
     Json(input): Json<book_miss::SettingsCommand>,
 ) -> ApiResult {
     api.save_book_miss_settings(input).await
 }
 
 async fn preview_opening_miss(
-    State(api): State<Openings>,
+    State(api): State<application::PreviewOpeningMiss>,
     Json(input): Json<opening_miss::Preview>,
 ) -> ViewResult {
     api.preview_opening_miss(input).await
 }
 
 async fn accept_opening_miss(
-    State(api): State<Openings>,
+    State(api): State<application::AcceptOpeningMiss>,
     Json(command): Json<opening_miss::Command>,
 ) -> ApiResult {
     api.accept_opening_miss(command).await
 }
 
 async fn opening_miss_receipt(
-    State(api): State<Openings>,
+    State(api): State<application::OpeningMissReceipt>,
     UrlPath(request): UrlPath<String>,
     Query(query): Query<opening_miss::DatasetQuery>,
 ) -> ViewResult {
@@ -541,7 +544,7 @@ async fn opening_miss_receipt(
 }
 
 async fn opening_priority_status(
-    State(api): State<Openings>,
+    State(api): State<application::OpeningPriorityStatus>,
     UrlPath(goal): UrlPath<i64>,
     Query(query): Query<opening_miss::DatasetQuery>,
 ) -> ViewResult {
@@ -549,7 +552,7 @@ async fn opening_priority_status(
 }
 
 async fn cancel_opening_priority(
-    State(api): State<Openings>,
+    State(api): State<application::CancelOpeningPriority>,
     UrlPath(goal): UrlPath<i64>,
     Json(query): Json<opening_miss::DatasetQuery>,
 ) -> ApiResult {
@@ -557,50 +560,56 @@ async fn cancel_opening_priority(
 }
 
 async fn save_pgn_capture(
-    State(api): State<Tactics>,
+    State(api): State<application::SavePgnCapture>,
     Json(command): Json<tactic_capture::Command<tactic_import::Input>>,
 ) -> ApiResult {
     api.save_pgn_capture(command).await
 }
 
 async fn save_lichess_capture(
-    State(api): State<Tactics>,
+    State(api): State<application::SaveLichessCapture>,
     Json(command): Json<tactic_capture::Command<tactic_capture::LichessInput>>,
 ) -> ApiResult {
     api.save_lichess_capture(command).await
 }
 
-async fn archives(State(api): State<Games>, Query(q): Query<Page>) -> ViewResult {
+async fn archives(State(api): State<application::Archives>, Query(q): Query<Page>) -> ViewResult {
     api.archives(q).await
 }
-async fn read_game(State(api): State<Games>, UrlPath(id): UrlPath<String>) -> ViewResult {
+async fn read_game(
+    State(api): State<application::ReadGame>,
+    UrlPath(id): UrlPath<String>,
+) -> ViewResult {
     api.read_game(id).await
 }
 async fn feedback_repertoires(
-    State(api): State<Games>,
+    State(api): State<application::FeedbackRepertoires>,
     UrlPath(game): UrlPath<String>,
     Query(query): Query<game_feedback::ChoicesQuery>,
 ) -> ViewResult {
     api.feedback_repertoires(game, query).await
 }
 async fn feedback_view(
-    State(api): State<Games>,
+    State(api): State<application::FeedbackView>,
     UrlPath((game, repertoire)): UrlPath<(String, String)>,
     Query(query): Query<game_feedback::ReadQuery>,
 ) -> ViewResult {
     api.feedback_view(game, repertoire, query).await
 }
 async fn request_feedback(
-    State(api): State<Games>,
+    State(api): State<application::RequestFeedback>,
     UrlPath((game, repertoire)): UrlPath<(String, String)>,
     Json(input): Json<game_feedback::Request>,
 ) -> ApiResult {
     api.request_feedback(game, repertoire, input).await
 }
-async fn job_views(State(api): State<Games>) -> ViewResult {
+async fn job_views(State(api): State<application::JobViews>) -> ViewResult {
     api.job_views().await
 }
-async fn start_job(State(api): State<Games>, Json(input): Json<jobs::StartJob>) -> ApiResult {
+async fn start_job(
+    State(api): State<application::StartJob>,
+    Json(input): Json<jobs::StartJob>,
+) -> ApiResult {
     api.start_job(input).await
 }
 
@@ -611,72 +620,81 @@ struct GamesUpload {
     pgn: String,
 }
 
-async fn upload_games(State(api): State<Games>, Json(input): Json<GamesUpload>) -> ApiResult {
+async fn upload_games(
+    State(api): State<application::UploadGames>,
+    Json(input): Json<GamesUpload>,
+) -> ApiResult {
     api.upload_games(input).await
 }
 async fn retry_job(
-    State(api): State<Games>,
+    State(api): State<application::RetryJob>,
     UrlPath(id): UrlPath<i64>,
     Json(_): Json<Value>,
 ) -> ApiResult {
     api.retry_job(id).await
 }
-async fn settings(State(api): State<Games>) -> ViewResult {
+async fn settings(State(api): State<application::Settings>) -> ViewResult {
     api.settings().await
 }
 async fn save_settings(
-    State(api): State<Games>,
+    State(api): State<application::SaveSettings>,
     Json(names): Json<std::collections::BTreeMap<String, String>>,
 ) -> ApiResult {
     api.save_settings(names).await
 }
-async fn new_opening_settings(State(api): State<Openings>) -> ViewResult {
+async fn new_opening_settings(State(api): State<application::NewOpeningSettings>) -> ViewResult {
     api.new_opening_settings().await
 }
 
-async fn game_sync_settings(State(api): State<Games>) -> ViewResult {
+async fn game_sync_settings(State(api): State<application::GameSyncSettings>) -> ViewResult {
     api.game_sync_settings().await
 }
 
 async fn save_game_sync_settings(
-    State(api): State<Games>,
+    State(api): State<application::SaveGameSyncSettings>,
     Json(settings): Json<job_store::GameSyncSettings>,
 ) -> ApiResult {
     api.save_game_sync_settings(settings).await
 }
 
 async fn save_new_opening_settings(
-    State(api): State<Openings>,
+    State(api): State<application::SaveNewOpeningSettings>,
     Json(input): Json<queue::UpdateNewOpeningSettings>,
 ) -> ApiResult {
     api.save_new_opening_settings(input).await
 }
 
-async fn current(State(api): State<Study>) -> ViewResult {
+async fn current(State(api): State<application::Current>) -> ViewResult {
     api.current().await
 }
-async fn study_counts(State(api): State<Study>) -> impl IntoResponse {
+async fn study_counts(State(api): State<application::StudyCounts>) -> impl IntoResponse {
     api.study_counts().await
 }
 async fn add_study_new(
-    State(api): State<Study>,
+    State(api): State<application::AddStudyNew>,
     Json(command): Json<daily_store::add_new::Command>,
 ) -> ApiResult {
     api.add_study_new(command).await
 }
 async fn study_add_new_status(
-    State(api): State<Study>,
+    State(api): State<application::StudyAddNewStatus>,
     UrlPath(request): UrlPath<String>,
 ) -> impl IntoResponse {
     api.study_add_new_status(request).await
 }
-async fn next_review(State(api): State<Study>, Json(input): Json<study::Next>) -> ApiResult {
+async fn next_review(
+    State(api): State<application::NextReview>,
+    Json(input): Json<study::Next>,
+) -> ApiResult {
     api.next_review(input).await
 }
-async fn answer(State(api): State<Study>, Json(input): Json<study::AnswerWire>) -> ApiResult {
+async fn answer(
+    State(api): State<application::Answer>,
+    Json(input): Json<study::AnswerWire>,
+) -> ApiResult {
     api.answer(input).await
 }
-async fn pack_index(State(api): State<Tactics>) -> ViewResult {
+async fn pack_index(State(api): State<application::PackIndex>) -> ViewResult {
     api.pack_index().await
 }
 #[derive(Deserialize)]
@@ -685,46 +703,58 @@ struct PackCursor {
     after: i64,
 }
 async fn pack_theme(
-    State(api): State<Tactics>,
+    State(api): State<application::PackTheme>,
     UrlPath(theme): UrlPath<String>,
     Query(page): Query<PackCursor>,
 ) -> ViewResult {
     api.pack_theme(theme, page).await
 }
 async fn pack_members(
-    State(api): State<Tactics>,
+    State(api): State<application::PackMembers>,
     UrlPath((theme, band)): UrlPath<(String, i64)>,
 ) -> ViewResult {
     api.pack_members(theme, band).await
 }
-async fn pack_pending(State(api): State<Tactics>, Query(page): Query<PackCursor>) -> ViewResult {
+async fn pack_pending(
+    State(api): State<application::PackPending>,
+    Query(page): Query<PackCursor>,
+) -> ViewResult {
     api.pack_pending(page).await
 }
-async fn pack_resume(State(api): State<Tactics>, UrlPath(play): UrlPath<i64>) -> ViewResult {
+async fn pack_resume(
+    State(api): State<application::PackResume>,
+    UrlPath(play): UrlPath<i64>,
+) -> ViewResult {
     api.pack_resume(play).await
 }
 async fn pack_start(
-    State(api): State<Tactics>,
+    State(api): State<application::PackStart>,
     Json(input): Json<lichess_play::Start>,
 ) -> ApiResult {
     api.pack_start(input).await
 }
-async fn pack_move(State(api): State<Tactics>, Json(input): Json<full_line::Move>) -> ApiResult {
+async fn pack_move(
+    State(api): State<application::PackMove>,
+    Json(input): Json<full_line::Move>,
+) -> ApiResult {
     api.pack_move(input).await
 }
 async fn study_puzzle_move(
-    State(api): State<Study>,
+    State(api): State<application::StudyPuzzleMove>,
     Json(input): Json<full_line::Move>,
 ) -> ApiResult {
     api.study_puzzle_move(input).await
 }
 type ViewResult = std::result::Result<Response, ApiError>;
 
-async fn context(State(api): State<Study>, UrlPath(id): UrlPath<i64>) -> ViewResult {
+async fn context(State(api): State<application::Context>, UrlPath(id): UrlPath<i64>) -> ViewResult {
     api.context(id).await
 }
 
-async fn opponent_move(State(api): State<Study>, UrlPath(id): UrlPath<i64>) -> ViewResult {
+async fn opponent_move(
+    State(api): State<application::OpponentMove>,
+    UrlPath(id): UrlPath<i64>,
+) -> ViewResult {
     api.opponent_move(id).await
 }
 
