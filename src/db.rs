@@ -29,7 +29,7 @@ impl Database {
     pub fn read_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(busy_timeout)?;
-        Self::configure_pragmas(&db)?;
+        Self::configure_connection_policies(&db)?;
         Ok(db)
     }
 
@@ -258,11 +258,15 @@ impl Database {
 
     fn configure(db: &Connection) -> Result<()> {
         db.busy_timeout(Duration::from_secs(2))?;
-        Self::configure_pragmas(db)
+        Self::configure_connection_policies(db)
     }
 
-    fn configure_pragmas(db: &Connection) -> Result<()> {
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")?;
+    fn configure_connection_policies(db: &Connection) -> Result<()> {
+        use rusqlite::config::DbConfig;
+        // Reader setup precedes its SQL step counter. Configure these
+        // connection flags without executing a SQLite VM program.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
 }
@@ -369,4 +373,36 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
         [],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::config::DbConfig;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn connection_policies_require_no_sql_vm_steps() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        // Validate both policy transitions independent of SQLite defaults.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, false)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, true)?;
+        let steps = Arc::new(AtomicUsize::new(0));
+        let measured = steps.clone();
+        db.progress_handler(
+            1,
+            Some(move || {
+                measured.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        );
+        Database::configure_connection_policies(&db)?;
+        assert_eq!(steps.load(Ordering::Relaxed), 0);
+        assert!(db.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY)?);
+        assert!(!db.db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA)?);
+        Ok(())
+    }
 }
