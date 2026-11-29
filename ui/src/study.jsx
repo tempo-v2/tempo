@@ -6,7 +6,8 @@ import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
-  answerIntent, answerPayload, importPredecessorAnswer, isMove, nextSavedAnswer, resolveAnswer, saveAnswer,
+  acknowledgeOpeningLeave, answerIntent, answerPayload, importPredecessorAnswer, isMove,
+  nextSavedAnswer, resolveAnswer, resolveOpeningLeave, saveAnswer, savedOpeningLeave,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -218,6 +219,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const [epoch, setEpoch] = useState(0);
   const [advanceAfter, setAdvanceAfter] = useState(null);
   const [queuedNext, setQueuedNext] = useState(null);
+  const acceptedOpeningLeave = useRef(null);
   const mounted = useRef(true);
   const [openingProgress, setOpeningProgress] = useState(null);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
@@ -269,20 +271,46 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     setLoaded(true);
     invalidateCounts.current?.();
   }
-  async function loadNext(payload) {
+  async function requestNext(payload) {
     const body = await api("study/next", payload, undefined, { requireJson: true });
-    const view = decodeStudyReply(body, payload.dataset);
+    return decodeStudyReply(body, payload.dataset);
+  }
+  async function loadNext(payload) {
+    const view = await requestNext(payload);
     if (mounted.current) showCard(view);
+  }
+  async function loadOpeningNext(leave) {
+    retry.current = () => setQueuedNext({ leave });
+    let view;
+    let staleDataset;
+    try {
+      view = await requestNext({ after: null, dataset: leave.dataset });
+    } catch (error) {
+      if (error.code !== "stale_dataset") throw error;
+      staleDataset = error;
+    }
+    // Once Next is resolved, a journal error only retries cleanup.
+    async function finishNext() {
+      await resolveOpeningLeave(leave);
+      if (!mounted.current) return;
+      if (staleDataset) {
+        retry.current = resumeStudy;
+        throw staleDataset;
+      }
+      showCard(view);
+    }
+    retry.current = finishNext;
+    await finishNext();
   }
   function next(after = null) {
     setAdvanceAfter(null);
     const payload = { after, dataset: card?.dataset };
     return run(() => loadNext(payload));
   }
-  const resumeQueuedNext = useEffectEvent(payload => {
-    if (document.hidden || overlayOpen || waiting.current) return;
+  const resumeQueuedNext = useEffectEvent(({ leave, ...payload }) => {
+    if (!mounted.current || document.hidden || overlayOpen || waiting.current) return;
     setQueuedNext(null);
-    void run(() => loadNext(payload));
+    void run(leave ? () => loadOpeningNext(leave) : () => loadNext(payload));
   });
   useLayoutEffect(() => {
     if (!queuedNext || overlayOpen || pending) return;
@@ -292,39 +320,44 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     return () => document.removeEventListener("visibilitychange", resume);
   }, [queuedNext, overlayOpen, pending]);
 
-  useEffect(() => {
+  async function settleOpeningLeave(intent) {
+    // A failed journal commit keeps this accepted receipt available to Retry.
+    acceptedOpeningLeave.current = intent;
+    await acknowledgeOpeningLeave(intent);
+    acceptedOpeningLeave.current = null;
+  }
+  async function resumeCurrent() {
+    const active = await loadCurrent();
+    if (!mounted.current) return;
+    if (active !== null) showCard(active);
+    else setQueuedNext({ after: null });
+  }
+  async function resumeStudy() {
+    if (acceptedOpeningLeave.current) await settleOpeningLeave(acceptedOpeningLeave.current);
+    await importPredecessorAnswer();
+    let intent;
+    while ((intent = await nextSavedAnswer(intent))) {
+      await deliverAnswer(intent);
+    }
+    await recoverPuzzleActions("study");
+    await recoverOpeningActions(settleOpeningLeave);
+    const leave = await savedOpeningLeave();
+    if (!mounted.current) return;
+    if (leave) {
+      setQueuedNext({ leave });
+      return;
+    }
+    retry.current = resumeCurrent;
+    await resumeCurrent();
+  }
+  useLayoutEffect(() => {
     mounted.current = true;
-    let leftDataset;
-    run(async () => {
-      await importPredecessorAnswer();
-      let intent;
-      while ((intent = await nextSavedAnswer(intent))) {
-        await deliverAnswer(intent);
-      }
-      await recoverPuzzleActions("study");
-      await recoverOpeningActions(dataset => { leftDataset = dataset; });
-      if (!mounted.current) return;
-      if (leftDataset) {
-        setQueuedNext({ after: null, dataset: leftDataset });
-        return;
-      }
-      async function resumeCurrent() {
-        const active = await loadCurrent();
-        if (!mounted.current) return;
-        if (active !== null) {
-          showCard(active);
-          return;
-        }
-        setQueuedNext({ after: null });
-      }
-      retry.current = resumeCurrent;
-      await resumeCurrent();
-    });
     return () => {
       mounted.current = false;
       currentRead.current?.abort();
     };
   }, []);
+  useEffect(() => { void run(resumeStudy); }, []);
   useEffect(() => {
     if (!attemptKey || card.kind === "opening" || card.activity_mode === "full_line") return;
     const request = new AbortController();
@@ -433,10 +466,16 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
           retry.current = refresh;
           await refresh();
         } else if (view === null) {
-          setCard(null);
-          setLoaded(false);
-          invalidateCounts.current?.();
-          setQueuedNext({ after: null, dataset: intent.dataset });
+          const continueAfterLeave = async () => {
+            await settleOpeningLeave(intent);
+            if (!mounted.current) return;
+            setCard(null);
+            setLoaded(false);
+            invalidateCounts.current?.();
+            setQueuedNext({ leave: intent });
+          };
+          retry.current = continueAfterLeave;
+          await continueAfterLeave();
         } else {
           showCard(view);
         }

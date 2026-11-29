@@ -530,6 +530,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (false, "unavailable", ""),
         (false, "recovered", ""),
         (false, "recovery-retry", ""),
+        (false, "recovery-ack-retry", ""),
         (true, "teach", ""),
     ] {
         let mut fixture = Fixture::new(match scenario {
@@ -550,7 +551,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         fixture.prepare()?;
         if matches!(
             scenario,
-            "correction" | "practice" | "recovered" | "recovery-retry"
+            "correction" | "practice" | "recovered" | "recovery-retry" | "recovery-ack-retry"
         ) {
             let prompt = fixture.next()?;
             let prefix = fixture.play(&prompt, "e2e4")?;

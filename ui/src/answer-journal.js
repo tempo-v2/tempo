@@ -97,6 +97,7 @@ export async function importPredecessorAnswer() {
 
 // Keep the predecessor stores and schema readable by tabs from either release.
 const openingPrefix = "opening-line-v1";
+const openingNextPrefix = "opening-line-next-v1";
 
 function openingKey(intent) {
   const { dataset, run, revision, action } = intent;
@@ -122,6 +123,42 @@ export function nextOpeningAction(after) {
   return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getAll(
     IDBKeyRange.bound(lower, [openingPrefix, []], Boolean(after), true), 1
   )).then(([intent]) => intent);
+}
+
+export function acknowledgeOpeningLeave(intent) {
+  const pending = openingKey(intent);
+  const { dataset, run, revision } = intent;
+  const key = [openingNextPrefix, dataset];
+  return journal(["metadata"], "readwrite", tx => {
+    const store = tx.objectStore("metadata");
+    const previous = store.get(key);
+    previous.onsuccess = () => {
+      const saved = previous.result;
+      // Commit the accepted handoff and remove the Leave envelope together.
+      if (!saved || saved.run < run || (saved.run === run && saved.revision < revision)) {
+        store.put({ dataset, run, revision }, key);
+      }
+      store.delete(pending);
+    };
+  });
+}
+
+export function savedOpeningLeave() {
+  return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getAll(
+    IDBKeyRange.bound([openingNextPrefix], [openingNextPrefix, []], false, true), 1
+  )).then(([leave]) => leave);
+}
+
+export function resolveOpeningLeave({ dataset, run, revision }) {
+  const key = [openingNextPrefix, dataset];
+  return journal(["metadata"], "readwrite", tx => {
+    const store = tx.objectStore("metadata");
+    const previous = store.get(key);
+    previous.onsuccess = () => {
+      const saved = previous.result;
+      if (saved?.run === run && saved.revision === revision) store.delete(key);
+    };
+  });
 }
 
 export function validRepeat(repeat) {

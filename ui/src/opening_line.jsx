@@ -167,14 +167,15 @@ async function deliverOpeningAction(entry) {
     if (!terminal.includes(error.code)) throw error;
     view = undefined;
   }
-  void resolveOpeningAction(intent).catch(() => {});
+  // An accepted Leave is replaced by the guarded Next handoff in the journal.
+  if (view !== null) void resolveOpeningAction(intent).catch(() => {});
   return view;
 }
 
 export async function recoverOpeningActions(onLeave) {
   let entry;
   while ((entry = await nextOpeningAction(entry))) {
-    if (await deliverOpeningAction(entry) === null) onLeave(entry.intent.dataset);
+    if (await deliverOpeningAction(entry) === null) await onLeave(entry.intent);
   }
 }
 

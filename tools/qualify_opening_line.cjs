@@ -207,7 +207,27 @@ async function leaveTeach(page) {
   assert.equal(attempts(), 1);
 }
 
-async function recoverLeave(page, base, failDrain) {
+function pendingLeaveMatches(expected) {
+  return new Promise((resolve, reject) => {
+    const database = indexedDB.open("tempo-study-answer-journal", 1);
+    database.onerror = () => reject(database.error);
+    database.onsuccess = () => {
+      const db = database.result;
+      const tx = db.transaction("metadata");
+      const keys = tx.objectStore("metadata").getAllKeys();
+      tx.onabort = () => { db.close(); reject(tx.error); };
+      tx.oncomplete = () => {
+        db.close();
+        const pending = keys.result.some(key => key[0] === "opening-line-v1" && key[4] === "leave");
+        resolve(pending === expected);
+      };
+    };
+  });
+}
+
+async function recoverLeave(page, base, scenario) {
+  const failDrain = scenario === "recovery-retry";
+  const failAcknowledgement = scenario === "recovery-ack-retry";
   const leaves = [];
   const nexts = [];
   let currentReads = 0;
@@ -246,6 +266,20 @@ async function recoverLeave(page, base, failDrain) {
       };
     });
   }
+  if (failAcknowledgement) {
+    await page.addInitScript(() => {
+      const remove = IDBObjectStore.prototype.delete;
+      let failed = false;
+      IDBObjectStore.prototype.delete = function (key) {
+        const deletion = remove.call(this, key);
+        if (!failed && this.name === "metadata" && key[0] === "opening-line-v1" && key[4] === "leave") {
+          failed = true;
+          this.transaction.abort();
+        }
+        return deletion;
+      };
+    });
+  }
   const replay = page.waitForRequest(request =>
     request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
   const accepted = waitForAction(page, "leave");
@@ -256,19 +290,26 @@ async function recoverLeave(page, base, failDrain) {
   releaseReplay();
   assert.equal((await (await accepted).json()).view, null);
   assert.deepEqual(leaves, [leaves[0], leaves[0]]);
-  if (failDrain) {
+  if (failDrain || failAcknowledgement) {
     await page.getByRole("alert", { includeHidden: true })
       .filter({ hasText: "Study could not access its saved Answers. Retry." }).waitFor({ state: "attached" });
+    assert.equal(await page.evaluate(pendingLeaveMatches, failAcknowledgement), true);
     await button(page, "Close").click();
     await setBackgrounded(page, true);
     await button(page, "Retry").click();
+    await page.getByText("Loading your deck…", { exact: true }).waitFor();
+  } else {
+    await page.waitForFunction(pendingLeaveMatches, false);
+    assert.equal(nexts.length, 0);
+    await page.addInitScript(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
+    await page.reload();
     await page.getByText("Loading your deck…", { exact: true }).waitFor();
   }
   await page.waitForTimeout(900);
   assert.equal(nexts.length, 0);
   assert.equal(leaves.length, 2);
-  if (failDrain) await setBackgrounded(page, false);
-  else await button(page, "Close").click();
+  assert.equal(currentReads, 0);
+  await setBackgrounded(page, false);
   await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
   assert.deepEqual(nexts, [{ after: null, dataset: leaves[0].dataset }]);
   assert.equal(currentReads, 0);
@@ -287,8 +328,8 @@ async function journey(base) {
     page.on("pageerror", error => errors.push(error.message));
     if (scenario !== "line") {
       if (scenario === "correction") await finalCorrection(page, base);
-      else if (["recovered", "recovery-retry"].includes(scenario)) {
-        await recoverLeave(page, base, scenario === "recovery-retry");
+      else if (["recovered", "recovery-retry", "recovery-ack-retry"].includes(scenario)) {
+        await recoverLeave(page, base, scenario);
       }
       else {
         await page.goto(base);
