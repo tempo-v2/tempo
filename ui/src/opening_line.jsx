@@ -22,6 +22,8 @@ export function decodeOpeningLine(body, dataset) {
       !Number.isSafeInteger(line.revision) || line.revision < 0 || !phases.includes(line.phase) ||
       !Number.isInteger(line.index) || line.index < 0 || !Number.isInteger(line.prompts) ||
       line.prompts <= line.index || line.prompts > 12 || typeof line.practice !== "boolean" ||
+      (line.phase === "complete" && line.index + 1 !== line.prompts) ||
+      (line.phase === "accepted" && line.index + 1 >= line.prompts) ||
       !Number.isInteger(line.reviews_remaining) || line.reviews_remaining < 0 || line.reviews_remaining > 6 ||
       (["complete", "changed"].includes(line.phase) && line.reviews_remaining !== 0) ||
       (prompt && line.role === "scheduled" && line.reviews_remaining === 0) ||
@@ -38,7 +40,7 @@ export function decodeOpeningLine(body, dataset) {
           board.turn() !== body.color[0] || body.legal.length !== playable.size ||
           new Set(body.legal).size !== playable.size || body.legal.some(move => !playable.has(move))) throw invalid();
     } else {
-      if (body.legal.length || (line.phase !== "changed" && !feedback)) throw invalid();
+      if (body.legal.length || !feedback) throw invalid();
       if (feedback) {
         if (typeof feedback.before !== "string" || !feedback.before) throw invalid();
         const prior = new Chess(feedback.before);
@@ -55,7 +57,10 @@ export function decodeOpeningLine(body, dataset) {
               feedback.review_move === (feedback.correct ? feedback.moves[0] : feedback.shown))) ||
             (feedback.correct ? feedback.shown !== null : !isMove(feedback.shown)) ||
             (line.phase === "correction" && (feedback.correct || feedback.moves.length)) ||
-            (line.phase === "complete" && !feedback.moves.length)) throw invalid();
+            (line.phase !== "correction" && !feedback.moves.length) ||
+            (line.phase === "accepted" && feedback.moves.length !== 2) ||
+            (line.phase === "complete" && feedback.moves.length !== 1) ||
+            (!feedback.correct && feedback.moves.length && feedback.moves[0] !== feedback.shown)) throw invalid();
         if (feedback.shown) play(new Chess(feedback.before), feedback.shown);
         if (feedback.review_move) play(new Chess(feedback.before), feedback.review_move);
         for (const movement of feedback.moves) play(prior, movement);

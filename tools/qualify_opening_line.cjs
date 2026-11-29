@@ -247,7 +247,19 @@ async function journey(base) {
     await button(page, "Continue").waitFor();
     await page.reload();
     await button(page, "Continue").waitFor();
+    let correction;
+    await page.route(path, async route => {
+      const result = await route.fetch();
+      const corrupted = await result.json();
+      correction = route.request().postDataJSON();
+      corrupted.view.opening.phase = "complete";
+      await route.fulfill({ response: result, json: corrupted });
+    }, { times: 1 });
     await press(button(page, "Continue"));
+    await retry.waitFor();
+    const exactCorrection = waitForAction("advance");
+    await press(retry);
+    assert.deepEqual((await exactCorrection).request().postDataJSON(), correction);
     await onMove(2);
     await press(button(page, "Leave line"));
     await button(page, phone ? "Check deck" : "Reveal answer").waitFor();
