@@ -527,14 +527,26 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (true, "correction", "Changed title"),
         (false, "correction", ""),
         (false, "practice", ""),
+        (false, "unavailable", ""),
+        (true, "teach", ""),
     ] {
-        let mut fixture = if scenario == "line" {
-            Fixture::new(&[1, 3, 5])?
-        } else {
-            Fixture::new(&[0, 1])?
+        let mut fixture = Fixture::new(match scenario {
+            "line" => &[1, 3, 5],
+            "teach" => &[],
+            _ => &[0, 1],
+        })?;
+        if scenario == "unavailable" {
+            fixture.db.execute(
+                "UPDATE cards SET answers='[\"g1f3\",\"b1c3\"]' WHERE id=?1",
+                [&fixture.cards[1]],
+            )?;
+        } else if scenario == "teach" {
+            fixture
+                .db
+                .execute("DELETE FROM learning WHERE card_id=?1", [&fixture.cards[0]])?;
         };
         fixture.prepare()?;
-        if scenario != "line" {
+        if matches!(scenario, "correction" | "practice") {
             let prompt = fixture.next()?;
             let prefix = fixture.play(&prompt, "e2e4")?;
             let final_prompt = fixture.advance(&prefix)?;

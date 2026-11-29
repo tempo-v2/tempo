@@ -293,12 +293,12 @@ export function OpeningLineBoard({
     result: { answers: [feedback.review_move] },
   } : null, [feedback, card.dataset, card.color, line.assessment, canEdit]);
 
-  const markedAssessment = marked === line.index && assessment;
+  const markResolved = marked === line.index && line.phase !== "prompt";
   useEffect(() => {
-    if (marked !== line.index || line.phase === "prompt") return;
+    if (!markResolved) return;
     setMarked(null);
-    if (markedAssessment) setReviewMark(markedAssessment);
-  }, [marked, line.index, line.phase, markedAssessment]);
+    setReviewMark({ assessment });
+  }, [markResolved, assessment]);
 
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || blocked || held || arrival || displayedAnimation ||
@@ -308,7 +308,8 @@ export function OpeningLineBoard({
   }, [line, replay, arrival, held, blocked, displayedAnimation, send]);
 
   const complete = line.phase === "complete";
-  const finalReview = canEdit && (markedAssessment || reviewMark);
+  const reviewRequested = canEdit && (markResolved || reviewMark !== null);
+  const finalReview = markResolved ? assessment : reviewMark?.assessment;
   const completionReady = complete && !blocked && !held && !displayedAnimation;
   const leaveCompleted = useEffectEvent(revision => {
     if (!completionReady || document.hidden || line.revision !== revision ||
@@ -319,14 +320,14 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     const { revision } = line;
     if (!completionReady || pendingAnimation.current === revision || auto.current === revision) return;
-    if (finalReview && openedReview.current !== revision) {
+    if (reviewRequested && openedReview.current !== revision) {
       openedReview.current = revision;
-      setEditing(finalReview);
+      setEditing({ assessment: finalReview });
       return;
     }
     const timer = setTimeout(() => leaveCompleted(revision), completionPauseMs);
     return () => clearTimeout(timer);
-  }, [completionReady, completionPauseMs, line.revision, finalReview]);
+  }, [completionReady, completionPauseMs, line.revision, reviewRequested, finalReview]);
 
   const game = new Chess(arrival?.fen ?? displayedAnimation?.fen ?? card.fen);
   if (submitted) play(game, submitted.movement);
@@ -341,9 +342,14 @@ export function OpeningLineBoard({
   const shown = line.guide ?? feedback?.shown;
   const shapes = shown && !arrival && (line.phase === "correction" || line.role === "teach")
     ? [{ orig: shown.slice(0, 2), dest: shown.slice(2, 4), brush: line.role === "teach" ? "yellow" : "green" }] : [];
-  const board = editing
-    ? <ChessBoard game={new Chess(editPosition?.fen ?? editing.fen)} orientation={card.color}
-        identity={`opening-review/${editing.attempt}`} shapes={editPosition?.move
+  const editCard = editing?.assessment;
+  function closeReview() {
+    setEditing(null);
+    setEditPosition(null);
+  }
+  const board = editCard
+    ? <ChessBoard game={new Chess(editPosition?.fen ?? editCard.fen)} orientation={card.color}
+        identity={`opening-review/${editCard.attempt}`} shapes={editPosition?.move
           ? [{ orig: editPosition.move.slice(0, 2), dest: editPosition.move.slice(2, 4), brush: "green" }] : []} />
     : <ChessBoard game={game} legal={correction ? [line.guide] : card.legal} orientation={card.color}
         identity={`opening/${card.dataset}/${line.run}`} locked={locked}
@@ -359,8 +365,12 @@ export function OpeningLineBoard({
       : line.role && roleLabels[line.role] && <p>{roleLabels[line.role]}</p>}
     <div ref={setPromotionTarget} />
     {children}
-    {editing && <StudyMoveReview key={editing.attempt} card={editing}
-      boardPosition={setEditPosition} save={saveEdit} onClose={() => { setEditing(null); setEditPosition(null); }} />}
+    {editCard && <StudyMoveReview key={editCard.attempt} card={editCard}
+      boardPosition={setEditPosition} save={saveEdit} onClose={closeReview} />}
+    {editing && !editCard && <div className="controls">
+      <span role="status">Review is unavailable for the marked move.</span>
+      <button onClick={closeReview}>Close review</button>
+    </div>}
     {!complete && <div className="controls">
       {line.phase === "prompt" && !replay && <>
         <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal move</button>

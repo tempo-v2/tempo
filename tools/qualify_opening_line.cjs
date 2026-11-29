@@ -156,6 +156,52 @@ async function retainedPractice(page) {
   assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
 }
 
+async function unavailableReview(page) {
+  let reviewReads = 0;
+  let leaves = 0;
+  page.on("request", request => {
+    if (request.url().includes("/api/openings/study-review")) reviewReads += 1;
+    if (request.url().endsWith("/api/study/opening-line") && action(request) === "leave") leaves += 1;
+  });
+  const mark = button(page, "Review after line");
+  await mark.click();
+  const advanced = waitForAction(page, "advance");
+  await move(page, "e2e4");
+  await advanced;
+  await mark.click();
+  const finished = waitForAction(page, "play");
+  await move(page, "b1c3");
+  const { opening } = (await (await finished).json()).view;
+  assert.equal(opening.phase, "complete");
+  assert.equal(opening.feedback.rating, "Good");
+  assert.equal(opening.feedback.review_move, null);
+  await page.getByText("Review is unavailable for the marked move.", { exact: true }).waitFor();
+  await noCompletionControls(page);
+  await page.waitForTimeout(900);
+  assert.equal(reviewReads, 0);
+  assert.equal(leaves, 0);
+  await button(page, "Close review").click();
+  await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
+  assert.equal(leaves, 1);
+  assert.equal(assessed(), 2);
+}
+
+async function leaveTeach(page) {
+  await page.getByRole("heading", { name: "Opening line" }).waitFor();
+  await page.getByText("Play e4", { exact: true }).waitFor();
+  await noProgress(page);
+  const leave = waitForAction(page, "leave");
+  const next = page.waitForResponse(response => response.url().endsWith("/api/study/next"));
+  await button(page, "Leave line").tap();
+  assert.equal((await (await leave).json()).view, null);
+  const view = await (await next).json();
+  assert.equal(view.activity_mode, "single_answer");
+  assert.equal(view.introduction_move, "e2e4");
+  await page.getByRole("heading", { name: "Play e4" }).waitFor();
+  assert.equal(assessed(), 0);
+  assert.equal(attempts(), 1);
+}
+
 async function journey(base) {
   const browser = await (phone ? webkit : chromium).launch(phone ? {} : {
     executablePath: process.env.TEMPO_QUALIFY_CHROME,
@@ -169,7 +215,9 @@ async function journey(base) {
       if (scenario === "correction") await finalCorrection(page, base);
       else {
         await page.goto(base);
-        await retainedPractice(page);
+        if (scenario === "practice") await retainedPractice(page);
+        if (scenario === "unavailable") await unavailableReview(page);
+        if (scenario === "teach") await leaveTeach(page);
       }
       assert.deepEqual(errors, []);
       console.log(`${mode}: ${scenario} handoff${title ? ` (${title})` : ""}`);
