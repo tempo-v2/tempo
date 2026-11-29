@@ -2,7 +2,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 28;
+const SCHEMA: i32 = 29;
+const STUDY_DAY_INTAKE: &str = include_str!("study_day_intake.sql");
 const TACTIC_SOURCE_UPGRADE: &str = "ALTER TABLE tactics ADD COLUMN source_url TEXT;";
 const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind TEXT
     NOT NULL DEFAULT 'review' CHECK(assessment_kind IN ('review','external_opening_miss'));";
@@ -78,6 +79,7 @@ impl Database {
         db.execute_batch(include_str!("study_add_new.sql"))?;
         db.execute_batch(include_str!("book_miss.sql"))?;
         db.execute_batch(ASSESSMENT_KIND)?;
+        db.execute_batch(STUDY_DAY_INTAKE)?;
         db.execute(
             "INSERT INTO metadata VALUES (?1)",
             [format!("{:032x}", rand::random::<u128>())],
@@ -174,7 +176,10 @@ impl Database {
             if version < 27 {
                 tx.execute_batch(include_str!("book_miss.sql"))?;
             }
-            upgrade_assessment_kind(&tx)?;
+            if version < 28 {
+                upgrade_assessment_kind(&tx)?;
+            }
+            tx.execute_batch(STUDY_DAY_INTAKE)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -226,6 +231,7 @@ impl Database {
         tx.execute_batch(include_str!("study_add_new.sql"))?;
         tx.execute_batch(include_str!("book_miss.sql"))?;
         upgrade_assessment_kind(&tx)?;
+        tx.execute_batch(STUDY_DAY_INTAKE)?;
         let valid: bool = tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
             [],
