@@ -207,7 +207,7 @@ async function leaveTeach(page) {
   assert.equal(attempts(), 1);
 }
 
-function leaveJournalMatches({ pending, dataset, handoff = true }) {
+function leaveJournalMatches({ pending, dataset, handoff = true, settled }) {
   return new Promise((resolve, reject) => {
     const database = indexedDB.open("tempo-study-answer-journal", 1);
     database.onerror = () => reject(database.error);
@@ -220,7 +220,9 @@ function leaveJournalMatches({ pending, dataset, handoff = true }) {
         db.close();
         const hasPending = keys.result.some(key => key[0] === "opening-line-v1" && key[4] === "leave");
         const hasHandoff = keys.result.some(key => key[0] === "opening-line-next-v1" && key[1] === dataset);
-        resolve(hasPending === pending && (dataset === undefined || hasHandoff === handoff));
+        const hasSettled = keys.result.some(key => key[0] === "opening-line-settled-v1" && key[1] === dataset);
+        resolve(hasPending === pending && (dataset === undefined || hasHandoff === handoff) &&
+          (settled === undefined || hasSettled === settled));
       };
     };
   });
@@ -379,7 +381,34 @@ async function leaveAfterNavigation(page, base, remountInFlight) {
   assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
 }
 
-async function lateLeaveAfterOtherTab(page, base) {
+async function holdNextJournalCheck(page) {
+  await page.evaluate(() => {
+    const reads = new WeakSet();
+    const source = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      if (this.transaction.mode === "readonly" && key[0] === "opening-line-next-v1") reads.add(this.transaction);
+      return source.call(this, key);
+    };
+    const completion = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "oncomplete");
+    Object.defineProperty(IDBTransaction.prototype, "oncomplete", {
+      ...completion,
+      set(callback) {
+        if (typeof callback !== "function") return completion.set.call(this, callback);
+        completion.set.call(this, function (event) {
+          if (reads.has(this) && !window.releaseNextJournalCheck) {
+            window.releaseNextJournalCheck = () => callback.call(this, event);
+          } else {
+            callback.call(this, event);
+          }
+        });
+      },
+    });
+  });
+}
+
+async function leaveAcrossTabs(page, base, scenario) {
+  const queued = scenario === "queued-next-other-tab";
+  const displayed = scenario === "stale-complete-other-tab";
   const leaves = [];
   const nexts = [];
   let currentReads = 0;
@@ -387,6 +416,7 @@ async function lateLeaveAfterOtherTab(page, base) {
   const deliverLeave = new Promise(resolve => { sendLeave = resolve; });
   await page.route(path, async route => {
     leaves.push(route.request().postDataJSON());
+    if (displayed) return route.continue();
     const response = await route.fetch();
     assert.equal(response.status(), 200);
     await deliverLeave;
@@ -397,10 +427,35 @@ async function lateLeaveAfterOtherTab(page, base) {
     await route.continue();
   };
   await page.route(nextPath, recordNext);
-  const inFlight = page.waitForRequest(request =>
-    request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
-  await page.goto(base);
-  const { dataset } = (await inFlight).postDataJSON();
+  let dataset;
+  if (displayed) {
+    await page.addInitScript(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
+    const current = page.waitForResponse(response => response.url().endsWith("/api/study") && response.ok());
+    await page.goto(base);
+    const view = await (await current).json();
+    assert.equal(view.opening.phase, "complete");
+    dataset = view.dataset;
+    await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+  } else {
+    const inFlight = page.waitForRequest(request =>
+      request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
+    await page.goto(base);
+    ({ dataset } = (await inFlight).postDataJSON());
+  }
+  if (queued) {
+    await button(page, "Capture").click();
+    await page.getByRole("dialog").waitFor();
+    sendLeave();
+    await page.waitForFunction(leaveJournalMatches, { pending: false, dataset });
+    await holdNextJournalCheck(page);
+    await button(page, "Close").click();
+    await page.waitForFunction(() => Boolean(window.releaseNextJournalCheck));
+    await button(page, "Capture").click();
+    await page.getByRole("dialog").waitFor();
+    await page.evaluate(() => window.releaseNextJournalCheck());
+    await page.waitForTimeout(300);
+    assert.equal(nexts.length, 0);
+  }
   const countCurrent = request => { if (request.url().endsWith("/api/study")) currentReads += 1; };
   page.on("request", countCurrent);
   const other = await page.context().newPage();
@@ -414,17 +469,21 @@ async function lateLeaveAfterOtherTab(page, base) {
     await other.bringToFront();
     await other.goto(base);
     await button(other, "Check deck").waitFor();
-    const closed = { pending: false, dataset, handoff: false };
+    const closed = { pending: false, dataset, handoff: false, settled: true };
     assert.equal(await other.evaluate(leaveJournalMatches, closed), true);
     await page.bringToFront();
-    const accepted = waitForAction(page, "leave");
-    sendLeave();
-    assert.equal((await (await accepted).json()).view, null);
+    if (queued) await button(page, "Close").click();
+    else if (displayed) await setBackgrounded(page, false);
+    else {
+      const accepted = waitForAction(page, "leave");
+      sendLeave();
+      assert.equal((await (await accepted).json()).view, null);
+    }
     await button(page, "Check deck").waitFor();
     assert.equal(await page.evaluate(leaveJournalMatches, closed), true);
-    assert.deepEqual(leaves, [leaves[0], leaves[0]]);
+    assert.deepEqual(leaves, queued || displayed ? [leaves[0]] : [leaves[0], leaves[0]]);
     assert.deepEqual(nexts, [{ after: null, dataset }]);
-    assert.equal(currentReads, 0);
+    assert.equal(currentReads, displayed ? 1 : 0);
     assert.equal(assessed(), 2);
     assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
   } finally {
@@ -437,8 +496,9 @@ async function journey(base) {
     executablePath: process.env.TEMPO_QUALIFY_CHROME,
   });
   try {
-    const page = await browser.newPage({ viewport: phone ? {width:390,height:844} : {width:1200,height:900},
+    const context = await browser.newContext({ viewport: phone ? {width:390,height:844} : {width:1200,height:900},
       hasTouch: phone, isMobile: phone });
+    const page = await context.newPage();
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     if (scenario !== "line") {
@@ -447,8 +507,9 @@ async function journey(base) {
         await recoverLeave(page, base, scenario);
       } else if (["leave-navigation", "leave-in-flight-remount"].includes(scenario)) {
         await leaveAfterNavigation(page, base, scenario === "leave-in-flight-remount");
-      } else if (scenario === "leave-other-tab") await lateLeaveAfterOtherTab(page, base);
-      else {
+      } else if (["leave-other-tab", "queued-next-other-tab", "stale-complete-other-tab"].includes(scenario)) {
+        await leaveAcrossTabs(page, base, scenario);
+      } else {
         await page.goto(base);
         if (scenario === "practice") await retainedPractice(page);
         if (scenario === "unavailable") await unavailableReview(page);

@@ -2,7 +2,7 @@ import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, use
 import { Chess } from "chess.js";
 import { api } from "./api.js";
 import {
-  acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningAction, isMove, nextOpeningAction, resolveOpeningAction,
+  acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningLeave, isMove, nextOpeningAction, resolveOpeningAction,
   resolveOpeningLeave, saveOpeningAction, validRepeat,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
@@ -213,7 +213,7 @@ async function deliverOpeningLeave(entry) {
   const { intent } = entry;
   if (knownOpeningLeave(intent)) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
   // A journal cursor can outlive the entry it read during another mount.
-  if (!await hasPendingOpeningAction(intent)) return settledOpeningLeave;
+  if (!await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
   return postOpeningAction(entry);
 }
 
@@ -254,7 +254,9 @@ export function openingActionDelivery(intent, card) {
   let saved = false;
   return async () => {
     if (!saved) {
-      await saveOpeningAction(entry);
+      const status = await saveOpeningAction(entry);
+      if (status === "settled") return settledOpeningLeave;
+      if (status === "handoff") return null;
       saved = true;
     }
     return deliverOpeningAction(entry);

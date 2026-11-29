@@ -535,6 +535,8 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (false, "leave-navigation", ""),
         (false, "leave-in-flight-remount", ""),
         (false, "leave-other-tab", ""),
+        (false, "queued-next-other-tab", ""),
+        (false, "stale-complete-other-tab", ""),
         (true, "teach", ""),
     ] {
         let mut fixture = Fixture::new(match scenario {
@@ -564,6 +566,8 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
                 | "leave-navigation"
                 | "leave-in-flight-remount"
                 | "leave-other-tab"
+                | "queued-next-other-tab"
+                | "stale-complete-other-tab"
         ) {
             let prompt = fixture.next()?;
             let prefix = fixture.play(&prompt, "e2e4")?;

@@ -9,7 +9,7 @@ import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
-  answerIntent, answerPayload, importPredecessorAnswer, isMove, nextSavedAnswer, resolveAnswer,
+  answerIntent, answerPayload, hasOpeningLeave, importPredecessorAnswer, isMove, nextSavedAnswer, resolveAnswer,
   saveAnswer, savedOpeningLeave,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
@@ -223,9 +223,11 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const [advanceAfter, setAdvanceAfter] = useState(null);
   const [queuedNext, setQueuedNext] = useState(null);
   const mounted = useRef(true);
+  const covered = useRef(overlayOpen);
   const [openingProgress, setOpeningProgress] = useState(null);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
+  useLayoutEffect(() => { covered.current = overlayOpen; }, [overlayOpen]);
   const reviewing = Boolean(card?.result && reviewOpen === attemptKey);
   const canReview = allowOpeningEdits && card?.kind === "opening" && card.activity_mode === "single_answer";
 
@@ -282,7 +284,18 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     if (mounted.current) showCard(view);
   }
   async function loadOpeningNext(leave) {
-    retry.current = () => setQueuedNext({ leave });
+    const requeue = () => setQueuedNext({ leave });
+    retry.current = requeue;
+    const stillPending = await hasOpeningLeave(leave);
+    if (!mounted.current) return;
+    if (!stillPending) {
+      showCard(null);
+      return;
+    }
+    if (document.hidden || covered.current) {
+      requeue();
+      return;
+    }
     let view;
     let staleDataset;
     try {
