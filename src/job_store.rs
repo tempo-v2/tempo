@@ -200,7 +200,12 @@ pub fn admit_daily_sync(db: &mut Connection, day: chrono::NaiveDate) -> Result<(
     drop(query);
     for (provider, username, previous_job) in accounts {
         let job = if let Some(job) = active_user_job(&tx, &provider, "new", &username)? {
-            if previous_job == Some(job) {
+            let unstarted: bool = tx.query_row(
+                "SELECT cursor IS NULL FROM jobs WHERE id=?1",
+                [job],
+                |row| row.get(0),
+            )?;
+            if !unstarted || previous_job == Some(job) {
                 continue;
             }
             job
@@ -828,5 +833,34 @@ fn daily_sync_uses_the_existing_import_slot_and_survives_restart() -> Result<()>
         ("lichess", "new")
     );
     assert_eq!((&*jobs[1].status, jobs[1].id), ("failed", manual));
+    Ok(())
+}
+
+#[test]
+fn daily_sync_waits_for_an_incremental_import_with_a_frozen_window() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Database::init(&root.path().join("sync.sqlite3"))?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+    save_settings(
+        &mut db,
+        [("lichess".to_owned(), "player".to_owned())].into(),
+    )?;
+    save_game_sync_settings(&db, GameSyncSettings { enabled: true })?;
+    let manual = start(
+        &mut db,
+        NewJob::Command(crate::jobs::StartJob {
+            provider: "lichess".to_owned(),
+            operation: "new".to_owned(),
+        }),
+    )?;
+    db.execute("UPDATE jobs SET cursor='{}' WHERE id=?1", [manual])?;
+    admit_daily_sync(&mut db, day)?;
+    assert_eq!(views(&db)?.len(), 1);
+
+    db.execute("UPDATE jobs SET status='done' WHERE id=?1", [manual])?;
+    admit_daily_sync(&mut db, day)?;
+    let jobs = views(&db)?;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!((&*jobs[0].operation, &*jobs[0].status), ("new", "queued"));
     Ok(())
 }
