@@ -1,6 +1,8 @@
 // Run through opening_line::tests::mounted_desktop_and_private_opening_lines.
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
+const { statSync } = require("node:fs");
+const { join } = require("node:path");
 const { once } = require("node:events");
 const { createServer, request } = require("node:http");
 const { chromium, webkit } = require("playwright-core");
@@ -53,6 +55,36 @@ async function journey(base) {
       hasTouch: phone, isMobile: phone });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
+    if (!phone) {
+      const sizes = Object.fromEntries(["move-self", "move-opponent"].map(cue => [
+        statSync(join(__dirname, "../ui/dist/assets/", cue + ".mp3")).size, cue,
+      ]));
+      await page.addInitScript(sizes => {
+        const events = [];
+        window.openingCueTrace = events;
+        window.AudioContext = class {
+          state = "running";
+          destination = {};
+          decodeAudioData(bytes) { return Promise.resolve({ cue: sizes[bytes.byteLength] }); }
+          createGain() { return { gain: {}, connect() {}, disconnect() {} }; }
+          createBufferSource() {
+            const voice = {
+              connect(node) { return node; },
+              disconnect() {},
+              stop() {},
+              start() { events.push(voice.buffer.cue); },
+            };
+            return voice;
+          }
+        };
+        const fetch = window.fetch.bind(window);
+        window.fetch = (url, options) => {
+          if (String(url).includes("/api/study/opening-line") && options?.body &&
+              JSON.parse(options.body).action?.kind === "advance") events.push("advance");
+          return fetch(url, options);
+        };
+      }, sizes);
+    }
     const onMove = index => page.getByText(new RegExp("Move " + index + " of 6")).waitFor();
     const playable = () => page.waitForFunction(() => Array.from(document.querySelectorAll("button"))
       .some(button => button.textContent === "Reveal move" && !button.disabled));
@@ -109,6 +141,11 @@ async function journey(base) {
     }
     await onMove(2);
     await playable();
+    if (!phone) {
+      const trace = await page.evaluate(() => window.openingCueTrace);
+      assert.ok(trace.indexOf("move-opponent") >= 0 && trace.indexOf("move-opponent") < trace.indexOf("advance"),
+        JSON.stringify(trace));
+    }
 
     for (const [index, move_] of ["g1f3", "f1b5", "b5a4", "e1g1", "f1e1"].entries()) {
       if (index === 0 && !phone) {
@@ -137,6 +174,16 @@ async function journey(base) {
           await route.fulfill({ response: result, json: corrupted });
         }, { times: 1 });
         let exact = waitForAction("play");
+        await press(retry);
+        assert.deepEqual((await exact).request().postDataJSON(), committed);
+        await retry.waitFor();
+        await page.route(path, async route => {
+          const result = await route.fetch();
+          const corrupted = await result.json();
+          corrupted.view.opening.reviews_remaining += 1;
+          await route.fulfill({ response: result, json: corrupted });
+        }, { times: 1 });
+        exact = waitForAction("play");
         await press(retry);
         assert.deepEqual((await exact).request().postDataJSON(), committed);
         await retry.waitFor();

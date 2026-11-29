@@ -86,7 +86,11 @@ function openingReceipt(body, { intent, issued }) {
     return view;
   }
   if (line.run !== run || line.revision !== revision + 1 || line.practice !== issued.practice) throw invalid();
-  if (action.kind === "play" || action.kind === "reveal") {
+  const answering = action.kind === "play" || action.kind === "reveal";
+  const settled = answering && issued.role === "scheduled" ? 1 : 0;
+  // External changes can invalidate future claims. A live run never gains any.
+  if (line.reviews_remaining > issued.reviews_remaining - settled) throw invalid();
+  if (answering) {
     if (line.index !== issued.index || !feedback ||
         new Chess(feedback.before).fen() !== new Chess(issued.fen).fen() ||
         (action.kind === "reveal" && feedback.correct) ||
@@ -135,8 +139,10 @@ export async function recoverOpeningActions() {
 }
 
 export async function submitOpeningAction(intent, card) {
-  const { index, phase, prompts, practice, role, feedback, assessment } = card.opening;
-  const entry = { intent, issued: { index, phase, prompts, practice, role, feedback, assessment, fen: card.fen } };
+  const { index, phase, prompts, practice, role, feedback, assessment, reviews_remaining } = card.opening;
+  const entry = { intent, issued: {
+    index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, fen: card.fen,
+  } };
   await saveOpeningAction(entry);
   return deliverOpeningAction(entry);
 }
@@ -166,6 +172,7 @@ export function OpeningLineBoard({
   const previous = useRef(line);
   const auto = useRef(null);
   const submittedRevision = useRef(null);
+  const pendingAnimation = useRef(null);
   const lastMove = useRef(null);
   const feedback = line.feedback;
   const displayedAnimation = animation?.revision === line.revision ? animation : null;
@@ -191,6 +198,9 @@ export function OpeningLineBoard({
     lastMove.current = [own.from, own.to];
     if (prior.phase === "correction" && !held) sounds.play(moveCue(own, board));
     if (feedback.moves.length === 2) {
+      // Passive effects for this render may run before React displays the
+      // animation state set here. Hold continuation synchronously.
+      pendingAnimation.current = line.revision;
       setAnimation({ revision: line.revision, fen: board.fen(), opponent: feedback.moves[1] });
     }
   }, [line, feedback, held, sounds]);
@@ -201,6 +211,7 @@ export function OpeningLineBoard({
       const move = play(board, displayedAnimation.opponent);
       lastMove.current = [move.from, move.to];
       sounds.play(moveCue(move, board, "move-opponent"));
+      pendingAnimation.current = null;
       setAnimation(null);
     }, 100);
     return () => clearTimeout(timer);
@@ -223,7 +234,7 @@ export function OpeningLineBoard({
 
   useEffect(() => {
     if (line.phase !== "accepted" || blocked || held || displayedAnimation ||
-        auto.current === line.revision) return;
+        pendingAnimation.current === line.revision || auto.current === line.revision) return;
     auto.current = line.revision;
     send({ kind: "advance" });
   }, [line, held, blocked, displayedAnimation, send]);
