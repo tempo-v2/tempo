@@ -758,8 +758,12 @@ pub fn apply_authored_tactic(
             params![id, source_url],
         )?;
     }
+    authored_tactic(db, &id)
+}
+
+pub fn authored_tactic(db: &Connection, id: &str) -> Result<Tactic> {
     Ok(db.query_row(
-        &format!("SELECT {TACTIC_FIELDS} FROM tactics WHERE id=?1"),
+        &format!("SELECT {TACTIC_FIELDS} FROM tactics WHERE id=?1 AND game_id IS NULL"),
         [id],
         tactic_row,
     )?)

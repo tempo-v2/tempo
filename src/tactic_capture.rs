@@ -1,5 +1,5 @@
 //! Explicit Capture acceptance, separate from background publication and Study.
-use crate::{catalog, chess, db, tactic_import};
+use crate::{catalog, chess, db, full_line::PublishedExercise, full_line_store, tactic_import};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,7 @@ impl Key {
         }
         let puzzle =
             catalog::apply_authored_tactic(&tx, &prepared.plan, prepared.source_url.as_deref())?;
+        bind_solution(&tx, &puzzle)?;
         tx.execute(
             "UPDATE cards SET capture_order=(SELECT sequence+1 FROM daily_clock)
              WHERE id=?1 AND capture_order IS NULL AND quarantined=0 AND retired=0
@@ -120,6 +121,29 @@ impl Key {
         tx.commit()?;
         Ok(reply)
     }
+}
+
+fn bind_solution(tx: &rusqlite::Transaction<'_>, puzzle: &catalog::Tactic) -> Result<()> {
+    let exercise = PublishedExercise::from_source(
+        "capture",
+        &puzzle.id,
+        "1".to_owned(),
+        puzzle.route.clone(),
+    )?;
+    full_line_store::bind_existing_card(tx, &exercise, &puzzle.id)
+}
+
+/// Upgrade accepted captures only. Already-issued attempts retain their original mode.
+pub fn upgrade_study_solutions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let mut query =
+        tx.prepare("SELECT DISTINCT card_id FROM tactic_capture_receipts ORDER BY card_id")?;
+    for card in query.query_map([], |row| row.get::<_, String>(0))? {
+        let card = card?;
+        catalog::authored_tactic(tx, &card)
+            .and_then(|puzzle| bind_solution(tx, &puzzle))
+            .with_context(|| format!("Failed to publish saved Capture solution for card {card}"))?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

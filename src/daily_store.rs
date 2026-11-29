@@ -2944,7 +2944,7 @@ mod tests {
             assert_eq!(key.apply(db, &plan)?, accepted);
             Ok(accepted["id"].as_str().unwrap().to_owned())
         };
-        let first = capture(&mut db, 1, "1. h4 *")?;
+        let first = capture(&mut db, 1, "1. h4 d5 2. h5 *")?;
         let second = capture(&mut db, 2, "1. a4 *")?;
         let current = day(&db, &key)?.unwrap();
         let measure = |db: &Connection| -> Result<(Draft, usize)> {
@@ -2994,9 +2994,35 @@ mod tests {
             crate::study_store::unanswered_card(&db)?.as_deref(),
             Some(first.as_str())
         );
-        assert!(answer_and_next(&mut db, captured, "h2h4")?.is_none());
+        let crate::study::Activity::FullLine { puzzle, .. } = captured.activity else {
+            panic!("Capture must issue a full-line Study attempt");
+        };
+        let move_at = |step, played: &str| crate::full_line::Move {
+            dataset: puzzle.dataset.clone(),
+            play: puzzle.play,
+            step,
+            played: Some(played.to_owned()),
+        };
+        let progress = crate::review::move_full_line(
+            &mut db,
+            move_at(0, "h2h4"),
+            crate::review::FullLineSurface::Study,
+        )?;
+        assert_eq!(progress.view.step, 2);
+        assert!(progress.view.result.is_none() && progress.view.solution.is_none());
+        assert!(crate::db::prior_review(&db, &first)?.is_none());
+        let solution = crate::review::move_full_line(
+            &mut db,
+            move_at(2, "h4h5"),
+            crate::review::FullLineSurface::Study,
+        )?;
+        assert!(matches!(
+            solution.view.result.unwrap().rating,
+            crate::learning::Rating::Good
+        ));
+        assert!(crate::db::prior_review(&db, &first)?.is_some());
         let version = clock(&db)?.tactics;
-        assert_eq!(capture(&mut db, 3, "1. h4 *")?, first);
+        assert_eq!(capture(&mut db, 3, "1. h4 d5 2. h5 *")?, first);
         assert_eq!(clock(&db)?.tactics, version);
         let extra = capture(&mut db, 4, "1. c4 *")?;
         let current = day(&db, &key)?.unwrap();

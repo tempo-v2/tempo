@@ -248,6 +248,35 @@ pub fn publish(db: &Transaction<'_>, exercise: &PublishedExercise) -> Result<()>
     Ok(())
 }
 
+/// Bind a published solution to a catalog card without replacing its Study identity.
+pub fn bind_existing_card(
+    db: &Transaction<'_>,
+    exercise: &PublishedExercise,
+    card: &str,
+) -> Result<()> {
+    ensure!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND kind='tactic' AND fen=?2)",
+            params![card, exercise.route().fen],
+            |row| row.get::<_, bool>(0),
+        )?,
+        "Full-line solution does not match the tactic card"
+    );
+    publish(db, exercise)?;
+    db.execute(
+        "INSERT INTO lichess_cards(puzzle,version,card) VALUES (?1,?2,?3)
+         ON CONFLICT(puzzle) DO NOTHING",
+        params![exercise.key(), exercise.version(), card],
+    )?;
+    let matches = db.query_row(
+        "SELECT version=?2 AND card=?3 FROM lichess_cards WHERE puzzle=?1",
+        params![exercise.key(), exercise.version(), card],
+        |row| row.get::<_, bool>(0),
+    )?;
+    ensure!(matches, "Conflicting full-line card registration");
+    Ok(())
+}
+
 /// Register a new tactic for a previously published exercise in the caller's transaction.
 #[cfg_attr(
     not(test),
