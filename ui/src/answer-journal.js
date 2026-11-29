@@ -102,7 +102,7 @@ function openingKey(intent) {
   const { dataset, run, revision, action } = intent;
   if (typeof dataset !== "string" || !dataset || !Number.isSafeInteger(run) || run < 1 ||
       !Number.isSafeInteger(revision) || revision < 0 ||
-      !["play", "reveal", "advance", "leave", "repeat"].includes(action?.kind) ||
+      !["play", "reveal", "advance", "replay", "leave", "repeat"].includes(action?.kind) ||
       (action.kind === "play" && !isMove(action.movement))) {
     throw new Error("The saved opening move is invalid.");
   }

@@ -252,9 +252,12 @@ fn carried_reviews(db: &Connection, day: &Day) -> Result<i64> {
          WHERE (g.day<>?1 OR NOT (p.active=1 AND p.schedule_version=g.schedule
                 AND p.availability_version=g.availability))
            AND ((p.active=1 AND p.schedule_version=g.schedule AND p.availability_version=g.availability)
-             OR g.card=(SELECT json_extract(r.segment,'$.steps[' || r.cursor || '].card')
+             OR g.card=(SELECT CASE WHEN rr.run IS NULL THEN json_extract(r.segment,'$.steps[' || r.cursor || '].card') ELSE s.card END
                         FROM opening_line_current c JOIN opening_line_run r ON r.id=c.run
-                        WHERE r.phase='prompt' AND r.role='scheduled'))
+                        LEFT JOIN opening_root_run rr ON rr.run=r.id
+                        LEFT JOIN opening_root_step s ON (s.day,s.generation,s.route,s.ordinal)
+                             =(rr.day,rr.generation,rr.route,rr.cursor)
+                        WHERE r.phase='prompt' AND coalesce(rr.role,r.role)='scheduled' ))
            AND NOT EXISTS(
             SELECT 1 FROM daily_due WHERE day=?1 AND generation=?2 AND card_id=g.card)",
         (&day.key, day.due_head), |r| r.get(0),
@@ -325,6 +328,74 @@ pub(crate) fn fresh_choice(
 ) -> Result<Option<FreshChoice>> {
     let day = day(db, &day_at(now)?)?.ok_or(Preparing)?;
     select(db, &day, previous)
+}
+
+pub(crate) struct RootScope {
+    pub day: String,
+    pub generation: i64,
+    pub introductions: Option<i64>,
+}
+
+pub(crate) fn rooted_scope(db: &Connection, choice: &FreshChoice) -> Result<RootScope> {
+    let day = day(db, &choice.day)?.ok_or(Preparing)?;
+    let clock = clock(db)?;
+    ensure!(grouped_head_current(db, &day, &clock)?, Preparing);
+    Ok(RootScope {
+        day: choice.day.clone(),
+        generation: choice.generation.ok_or(Preparing)?,
+        introductions: (day.openings_ready(&clock) && day.opening_limit != 0 && taking_new(db)?)
+            .then_some(day.opening_head),
+    })
+}
+
+// The current move owns an allowance slot only when its daily prerequisite
+// row is ready. A prospective Teach in the route has no durable charge.
+pub(crate) fn issue_rooted_teach(
+    db: &Connection,
+    card: &str,
+    availability: i64,
+    now: i64,
+) -> Result<bool> {
+    let key = day_at(now)?;
+    let Some(day) = day(db, &key)? else {
+        return Ok(false);
+    };
+    if !day.openings_ready(&clock(db)?) || day.opening_limit == 0 || !taking_new(db)? {
+        return Ok(false);
+    }
+    let eligible = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daily_new n CROSS JOIN prepared_queue p ON p.card_id=n.card_id
+         WHERE (n.day,n.generation,n.card_id)=(?1,?2,?3)
+           AND n.kind='opening' AND n.committed=0 AND n.availability_version=?4
+           AND (n.waiting=0 OR NOT EXISTS(SELECT 1 FROM json_each(n.parents) j
+             WHERE NOT EXISTS(SELECT 1 FROM learning l WHERE l.card_id=j.value)))
+           AND p.active=1 AND p.reserved=0 AND p.due_at IS NULL AND p.availability_version=?4)",
+        (&key, day.opening_head, card, availability),
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !eligible {
+        return Ok(false);
+    }
+    db.execute(
+        "UPDATE daily_new SET waiting=0 WHERE (day,generation,card_id)=(?1,?2,?3) AND waiting>0",
+        (&key, day.opening_head, card),
+    )?;
+    let ready = ready_work(db, &day)?;
+    let balance =
+        daily_plan::grouped_review_balance(day.mix_balance, ready.reviews, ready.introductions)
+            - if ready.reviews > 0 && ready.introductions > 0 {
+                1_000_000
+            } else {
+                day.mix_balance
+            };
+    if balance != day.mix_balance {
+        db.execute(
+            "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
+            (&key, balance),
+        )?;
+    }
+    commit_slot(db, card, now)?;
+    Ok(true)
 }
 
 pub(crate) fn commit_fresh(db: &Connection, choice: &FreshChoice, now: i64) -> Result<()> {
@@ -573,8 +644,10 @@ pub fn counts(db: &Connection, now: i64, unanswered: Option<&str>) -> Result<Opt
     reviews += carried_reviews(db, &day)? as u32;
     let mut committed = db.prepare_cached(
         "WITH committed(card_id) AS (
-        SELECT card_id FROM deck UNION SELECT ?1 WHERE ?1 IS NOT NULL UNION
-        SELECT card_id FROM (SELECT card_id FROM repeat_order ORDER BY seq LIMIT 10001))
+        SELECT card_id FROM deck UNION SELECT ?1 WHERE ?1 IS NOT NULL
+        UNION SELECT a.card_id FROM opening_line_current c JOIN opening_root_run r ON r.run=c.run
+          JOIN attempts a ON a.id=r.teach_attempt WHERE a.result IS NULL
+        UNION SELECT card_id FROM (SELECT card_id FROM repeat_order ORDER BY seq LIMIT 10001))
         SELECT p.due_at IS NULL FROM committed c CROSS JOIN prepared_queue p ON p.card_id=c.card_id
         WHERE p.active=1",
     )?;
@@ -749,15 +822,9 @@ fn publish_due(
 
 fn capture_groups(
     db: &Connection,
-    day: &Day,
     rows: &[Due],
     expired: impl Fn() -> bool,
 ) -> Result<Option<opening_review_store::Preparation>> {
-    let openings = rows
-        .iter()
-        .filter(|due| due.kind == "opening")
-        .map(|due| due.card.clone())
-        .collect::<Vec<_>>();
     let bytes = rows
         .iter()
         .map(|row| {
@@ -767,7 +834,7 @@ fn capture_groups(
                 + std::mem::size_of::<Due>()
         })
         .sum();
-    match opening_review_store::capture(db, &day.key, openings, bytes, &expired) {
+    match opening_review_store::capture(db, bytes, &expired) {
         Err(error)
             if error.is::<crate::opening_review_plan::Expired>()
                 || (expired()
@@ -797,6 +864,21 @@ fn reserve_due_generation(db: &mut Connection, day: &str) -> Result<Option<i64>>
              AND generation IS NOT (SELECT due_head FROM daily_day WHERE day=?1) LIMIT 32)",
         [day],
     )?;
+    let mut removed = removed;
+    for table in [
+        "opening_root_anchor",
+        "opening_root_step",
+        "opening_root_route",
+    ] {
+        removed += tx.execute(&format!(
+            "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} a WHERE a.day=?1
+                 AND a.generation=(SELECT due_generation FROM daily_clock)
+                 AND a.generation IS NOT (SELECT due_head FROM daily_day WHERE day=?1)
+                 AND NOT EXISTS(SELECT 1 FROM opening_line_current c JOIN opening_root_run r ON r.run=c.run
+                    WHERE r.day=a.day AND r.generation=a.generation AND r.route=a.route)
+                 LIMIT 32)"
+        ), [day])?;
+    }
     if removed != 0 {
         tx.commit()?;
         return Ok(None);
@@ -1792,7 +1874,7 @@ fn turn_controlled(
             (pending.rows, Some(pending.groups))
         } else {
             let rows = due_rows(&tx, &day)?;
-            let builder = capture_groups(&tx, &day, &rows, || {
+            let builder = capture_groups(&tx, &rows, || {
                 Instant::now() >= read_deadline || due_control.cancelled()
             })?;
             (rows, builder)
@@ -1979,30 +2061,42 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
 }
 
 #[cfg(test)]
-pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
-    let key = day_at(now)?;
-    open_day(db, &key, now)?;
-    let day = day(db, &key)?.unwrap();
-    let clock = clock(db)?;
-    let rows = due_rows(db, &day)?;
+fn prepare_test_due(db: &mut Connection, day: &Day, clock: &Clock) -> Result<()> {
+    let rows = due_rows(db, day)?;
     let generation = loop {
-        if let Some(generation) = reserve_due_generation(db, &key)? {
+        if let Some(generation) = reserve_due_generation(db, &day.key)? {
             break generation;
         }
     };
     for (batch, rows) in rows.chunks(BATCH).enumerate() {
-        stage_due(db, &day, generation, batch * BATCH, rows)?;
+        stage_due(db, day, generation, batch * BATCH, rows)?;
     }
     let deadline = Instant::now() + READ_BUDGET;
-    let mut groups = capture_groups(db, &day, &rows, || Instant::now() >= deadline)?
+    let mut groups = capture_groups(db, &rows, || Instant::now() >= deadline)?
         .context("Fixture opening groups should capture before expiry")?;
     let draft = groups
         .advance(|| Instant::now() >= deadline)?
         .context("Fixture opening groups should prepare before expiry")?;
     for batch in draft.batches()? {
-        opening_review_store::stage(db, &key, generation, &batch)?;
+        opening_review_store::stage(db, &day.key, generation, &batch)?;
     }
-    publish_due(db, &key, generation, clock.coverage, clock.authoring, true)?;
+    publish_due(
+        db,
+        &day.key,
+        generation,
+        clock.coverage,
+        clock.authoring,
+        true,
+    )
+}
+
+#[cfg(test)]
+pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
+    let key = day_at(now)?;
+    open_day(db, &key, now)?;
+    let day = day(db, &key)?.unwrap();
+    let clock = clock(db)?;
+    prepare_test_due(db, &day, &clock)?;
     let tactics = tactic_draft(db, &day, clock.tactics)?;
     activate_new(db, &day, &tactics)?;
     let input = openings(db, &day, &clock)?;
@@ -2672,18 +2766,12 @@ mod tests {
         drop(read);
 
         let first = writer
-            .submit(false, |db| {
+            .submit(false, move |db| {
+                let day = day(db, &day_at(now)?)?.unwrap();
+                prepare_test_due(db, &day, &clock(db)?)?;
                 let first = open_study(db)?.expect("priority opening");
-                assert_eq!(serde_json::to_value(&first)?["introduction_move"], "d2d4");
-                review::answer(
-                    db,
-                    AnswerIntentV1 {
-                        attempt: first.attempt,
-                        dataset: first.dataset.clone(),
-                        action: AnswerAction::Play("d2d4".to_owned()),
-                    },
-                )?;
-                Ok(first)
+                assert_eq!(introduction(&serde_json::to_value(&first)?), "d2d4");
+                answer_and_next(db, first, "d2d4")
             })?
             .wait()
             .await?;
@@ -2694,19 +2782,10 @@ mod tests {
         })?;
         writer
             .submit(false, move |db| {
-                let mut issued = review::next(
-                    db,
-                    Next {
-                        after: Some(first.attempt),
-                        dataset: Some(first.dataset),
-                    },
-                )?;
+                let mut issued = first;
                 for movement in ["c2c4", "b1c3"] {
                     let current = issued.take().expect("priority Study card");
-                    assert_eq!(
-                        serde_json::to_value(&current)?["introduction_move"],
-                        movement
-                    );
+                    assert_eq!(introduction(&serde_json::to_value(&current)?), movement);
                     issued = answer_and_next(db, current, movement)?;
                 }
                 assert_eq!(
@@ -2746,11 +2825,58 @@ mod tests {
         )
     }
 
+    fn opening_action(db: &mut Connection, issued: &Value, action: Value) -> Result<Value> {
+        let command = serde_json::from_value(json!({
+            "dataset":issued["dataset"], "run":issued["opening"]["run"],
+            "revision":issued["opening"]["revision"], "action":action
+        }))?;
+        Ok(crate::opening_line::accept(db, command, Utc::now().timestamp())?["view"].clone())
+    }
+
+    fn skip_root_replays(
+        db: &mut Connection,
+        mut review: Option<crate::study::Review>,
+    ) -> Result<Option<crate::study::Review>> {
+        while let Some(card) = &review {
+            let view = serde_json::to_value(card)?;
+            if view["opening"]["role"] != "replay" {
+                break;
+            }
+            let played = opening_action(db, &view, json!({"kind":"replay"}))?;
+            opening_action(db, &played, json!({"kind":"advance"}))?;
+            review = open_study(db)?;
+        }
+        Ok(review)
+    }
+
+    fn introduction(view: &Value) -> &Value {
+        if view["activity_mode"] == "opening_line" {
+            &view["opening"]["guide"]
+        } else {
+            &view["introduction_move"]
+        }
+    }
+
     fn answer_and_next(
         db: &mut Connection,
         issued: crate::study::Review,
         movement: &str,
     ) -> Result<Option<crate::study::Review>> {
+        if matches!(issued.activity, crate::study::Activity::OpeningLine { .. }) {
+            let view = serde_json::to_value(&issued)?;
+            let accepted = opening_action(db, &view, json!({"kind":"play","movement":movement}))?;
+            match accepted["opening"]["phase"].as_str() {
+                Some("accepted") => {
+                    opening_action(db, &accepted, json!({"kind":"advance"}))?;
+                }
+                Some("complete") => {
+                    opening_action(db, &accepted, json!({"kind":"leave"}))?;
+                }
+                _ => anyhow::bail!("Unexpected opening continuation {accepted}"),
+            }
+            let next = open_study(db)?;
+            return skip_root_replays(db, next);
+        }
         review::answer(
             db,
             AnswerIntentV1 {
@@ -2759,13 +2885,14 @@ mod tests {
                 action: AnswerAction::Play(movement.to_owned()),
             },
         )?;
-        review::next(
+        let next = review::next(
             db,
             Next {
                 after: Some(issued.attempt),
                 dataset: Some(issued.dataset),
             },
-        )
+        )?;
+        skip_root_replays(db, next)
     }
 
     #[tokio::test]
@@ -2919,7 +3046,7 @@ mod tests {
         let mut next = open_study(&mut db)?;
         for movement in ["d2d4", "c2c4", "b1c3"] {
             let card = next.unwrap();
-            assert_eq!(serde_json::to_value(&card)?["introduction_move"], movement);
+            assert_eq!(introduction(&serde_json::to_value(&card)?), movement);
             next = answer_and_next(&mut db, card, movement)?;
         }
         assert!(next.is_none());
@@ -2996,10 +3123,13 @@ mod tests {
             add_new::status(&db, "0123456789abcdef0123456789abcdef")?,
             add_new::Reply::Added { added: 3 }
         ));
+        let current = day(&db, &today)?.unwrap();
+        let basis_clock = clock(&db)?;
+        prepare_test_due(&mut db, &current, &basis_clock)?;
         let mut next = open_study(&mut db)?;
         for movement in ["d2d4", "c2c4", "b1c3"] {
             let card = next.unwrap();
-            assert_eq!(serde_json::to_value(&card)?["introduction_move"], movement);
+            assert_eq!(introduction(&serde_json::to_value(&card)?), movement);
             next = answer_and_next(&mut db, card, movement)?;
         }
         assert!(next.is_none());
@@ -3648,21 +3778,14 @@ mod tests {
                 r.get(0)
             })?;
         assert_eq!(waiting, 1, "issuing the parent cannot authorize the child");
-        let input = || AnswerIntentV1 {
-            attempt: parent.attempt,
-            dataset: parent.dataset.clone(),
-            action: AnswerAction::Play("e2e4".into()),
-        };
-        review::answer(&mut db, input())?;
-        review::answer(&mut db, input())?;
-        let child = review::next(
-            &mut db,
-            Next {
-                after: Some(parent.attempt),
-                dataset: Some(parent.dataset),
-            },
-        )?
-        .unwrap();
+        let before = serde_json::to_value(&parent)?;
+        assert_eq!(introduction(&before), "e2e4");
+        let action = json!({"kind":"play","movement":"e2e4"});
+        let accepted = opening_action(&mut db, &before, action.clone())?;
+        assert_eq!(opening_action(&mut db, &before, action)?, accepted);
+        opening_action(&mut db, &accepted, json!({"kind":"advance"}))?;
+        let child = open_study(&mut db)?.unwrap();
+        assert_eq!(child.attempt, parent.attempt);
         assert_ne!(parent.fen, child.fen);
         let learned: i64 = db.query_row("SELECT count(*) FROM learning", [], |r| r.get(0))?;
         assert_eq!(learned, 1);
@@ -3851,6 +3974,15 @@ mod tests {
         while !queue_store::seed_batch(&mut db)? {}
         let now = Utc::now().timestamp();
         prepare_test_day(&mut db, now)?;
+        for (slot, movement) in [(1, "d2d4"), (2, "g1f3")] {
+            let active: String = db.query_row(
+                "SELECT id FROM cards WHERE answers=json_array(?1)",
+                [movement],
+                |row| row.get(0),
+            )?;
+            commit_slot(&db, &active, now)?;
+            db.execute("INSERT INTO deck VALUES(?1,?2)", (slot, active))?;
+        }
         let parent = review::next(
             &mut db,
             Next {

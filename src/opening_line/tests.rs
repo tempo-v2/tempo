@@ -99,6 +99,11 @@ impl Fixture {
     }
 
     fn advance(&mut self, view: &Value) -> Result<Value> {
+        if view["opening"]["phase"] == "correction"
+            && let Some(move_) = view["opening"]["guide"].as_str()
+        {
+            return self.play(view, move_);
+        }
         self.send(view, json!({"kind":"advance"}))
     }
 
@@ -595,12 +600,12 @@ fn continuing_a_rehearsal_correction_records_the_actual_study_day() -> Result<()
     let practice = f.send(&finished, json!({"kind":"repeat"}))?;
     let failed = f.send(&practice, json!({"kind":"reveal"}))?;
     let tomorrow = f.now + 86_400;
-    let intent = f.input(&failed, json!({"kind":"advance"}));
+    let intent = f.input(&failed, json!({"kind":"play","movement":"e2e4"}));
     let schedules = f.schedules()?;
     f.command_at(intent.clone(), tomorrow)?;
     let next_key = daily_store::day_at(tomorrow)?;
     assert!(f.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM opening_recall_seen WHERE day=?1 AND card=?2)",
+        "SELECT EXISTS(SELECT 1 FROM opening_root_seen WHERE day=?1 AND identity=?2)",
         (&next_key, &f.cards[0]),
         |r| r.get::<_, bool>(0)
     )?);
@@ -725,12 +730,7 @@ fn committed_setup_omits_pending_original_moves_and_alternate_releases_suffix() 
 fn captured_group_preparation_resumes_the_same_authoritative_plan_across_slices() -> Result<()> {
     use std::cell::Cell;
     let f = Fixture::new(&[0, 2, 4])?;
-    let key = daily_store::day_at(f.now)?;
-    let due = [0, 2, 4]
-        .into_iter()
-        .map(|index| f.cards[index].clone())
-        .collect::<Vec<_>>();
-    let capture = || opening_review_store::capture(&f.db, &key, due.clone(), 0, || false);
+    let capture = || opening_review_store::capture(&f.db, 0, || false);
     let mut paused = capture()?;
     let mut slices = 0;
     let completed = loop {
@@ -751,5 +751,206 @@ fn captured_group_preparation_resumes_the_same_authoritative_plan_across_slices(
     assert!(slices > 1);
     let uninterrupted = capture()?.advance(|| false)?.unwrap();
     assert_eq!(completed.batches()?, uninterrupted.batches()?);
+    Ok(())
+}
+
+#[test]
+fn london_setup_and_two_guided_introductions_use_the_same_rooted_run() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let db = db::Database::init(&files.path().join("london.sqlite3"))?;
+    let now = Utc::now().timestamp();
+    let route = chess::Route {
+        fen: String::new(),
+        moves: [
+            "d2d4", "d7d5", "c1f4", "g8f6", "g1f3", "c7c5", "e2e3", "b8c6",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    };
+    let prepared = |start_at, length| {
+        catalog::prepare_opening(&catalog::OpeningInput {
+            name: "London".into(),
+            color: "black".into(),
+            start_at,
+            route: chess::Route {
+                fen: route.fen.clone(),
+                moves: route.moves[..length].to_vec(),
+            },
+        })
+    };
+    let repertoire = catalog::apply_opening(&db, &prepared(1, 4)?, None, false)?;
+    catalog::apply_opening(&db, &prepared(3, 8)?, Some(&repertoire), false)?;
+    let mut cards = Vec::new();
+    for ply in [1, 3, 5, 7] {
+        let id = chess::position_id(&chess::board_at(&route, ply)?);
+        let card: String = db.query_row(
+            "SELECT id FROM active_cards WHERE repertoire_id=?1 AND position_id=?2",
+            (&repertoire, id),
+            |r| r.get(0),
+        )?;
+        if ply < 5 {
+            db.execute(
+                "INSERT INTO learning VALUES(?1,3.0,5.0,?2,?3)",
+                (&card, now - 172_800, now + 86_400),
+            )?;
+        }
+        cards.push(card);
+    }
+    let dataset = db::dataset(&db)?;
+    let mut f = Fixture {
+        _files: files,
+        db,
+        dataset,
+        cards,
+        now,
+    };
+    f.prepare()?;
+    let mut view = f.next()?;
+    let run = view["opening"]["run"].clone();
+    assert_eq!(view["opening"]["arrival"]["movement"], "d2d4");
+    let initial = f.schedules()?;
+    for (index, (movement, role)) in [
+        ("d7d5", "recall"),
+        ("g8f6", "recall"),
+        ("c7c5", "teach"),
+        ("b8c6", "teach"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(view["opening"]["run"], run);
+        assert_eq!(view["opening"]["index"], index);
+        assert_eq!(view["opening"]["prompts"], 4);
+        assert_eq!(view["opening"]["role"], role);
+        if role == "teach" {
+            assert_eq!(view["opening"]["guide"], movement);
+            let charged: i64 =
+                f.db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get(0))?;
+            assert_eq!(charged, (index - 1) as i64);
+        } else {
+            assert!(view["opening"].get("guide").is_none());
+        }
+        let accepted = f.play(&view, movement)?;
+        if role == "recall" {
+            assert!(accepted["opening"]["feedback"]["rating"].is_null());
+            assert_eq!(f.schedules()?, initial);
+        } else {
+            assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+        }
+        if index < 3 {
+            view = f.advance(&accepted)?;
+        } else {
+            assert_eq!(accepted["opening"]["phase"], "complete");
+            assert_eq!(accepted["opening"]["feedback"]["moves"], json!(["b8c6"]));
+        }
+    }
+    assert_eq!(f.schedules()?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn blind_setup_again_and_successful_same_day_retry_still_require_tomorrow() -> Result<()> {
+    let mut f = Fixture::new(&[2])?;
+    f.prepare()?;
+    let first = f.next()?;
+    let missed = f.play(&first, "d2d4")?;
+    assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
+    assert_eq!(missed["opening"]["guide"], "e2e4");
+    let state = f.schedules()?;
+    let corrected = f.play(&missed, "e2e4")?;
+    assert_eq!(corrected["opening"]["index"], first["opening"]["index"]);
+    assert_eq!(corrected["opening"]["feedback"]["rating"], "Again");
+    assert_eq!(f.schedules()?, state);
+    let other = f.advance(&corrected)?;
+    let other = f.play(&other, "g1f3")?;
+    let scheduled = f.advance(&other)?;
+    let complete = f.play(&scheduled, "f1b5")?;
+    assert_eq!(complete["opening"]["phase"], "complete");
+    f.send(&complete, json!({"kind":"leave"}))?;
+    let retry = f.next()?;
+    assert_eq!(retry["activity_mode"], "single_answer");
+    let result = review::answer(
+        &mut f.db,
+        study::AnswerIntentV1 {
+            attempt: retry["attempt"].as_i64().unwrap(),
+            dataset: f.dataset.clone(),
+            action: AnswerAction::Play("e2e4".into()),
+        },
+    )?;
+    assert_eq!(serde_json::to_value(result)?["rating"], "Good");
+    let (due, day) = crate::learning::next_study_day(f.now)?;
+    assert_eq!(f.db.query_row(
+        "SELECT o.due_day,p.due_at FROM opening_next_study_day o JOIN prepared_queue p ON p.card_id=o.card
+         WHERE o.card=?1", [&f.cards[0]], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    )?, (day.clone(), due));
+    daily_store::prepare_test_day(&mut f.db, due + 1)?;
+    assert!(f.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daily_due q JOIN daily_day d ON (d.day,d.due_head)=(q.day,q.generation)
+         WHERE q.day=?1 AND q.card_id=?2)", (&day, &f.cards[0]), |r| r.get::<_, bool>(0),
+    )?);
+    Ok(())
+}
+
+#[test]
+fn a_long_authored_route_keeps_one_run_through_multiple_due_windows() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let db = db::Database::init(&files.path().join("long.sqlite3"))?;
+    let now = Utc::now().timestamp();
+    let movements = [
+        "a2a3", "a7a6", "b2b3", "b7b6", "c2c3", "c7c6", "d2d3", "d7d6", "e2e3", "e7e6", "f2f3",
+        "f7f6", "g2g3", "g7g6", "h2h3", "h7h6", "a3a4", "a6a5", "b3b4", "b6b5", "c3c4", "c6c5",
+        "d3d4", "d6d5", "e3e4", "e6e5", "f3f4",
+    ];
+    catalog::apply_opening(
+        &db,
+        &catalog::prepare_opening(&catalog::OpeningInput {
+            name: "Long".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::Route {
+                fen: String::new(),
+                moves: movements.map(str::to_owned).to_vec(),
+            },
+        })?,
+        None,
+        false,
+    )?;
+    db.execute(
+        "INSERT INTO learning SELECT id,3,5,?1,?2 FROM active_cards",
+        (now - 172_800, now - 1),
+    )?;
+    let dataset = db::dataset(&db)?;
+    let mut f = Fixture {
+        _files: files,
+        db,
+        dataset,
+        cards: vec![],
+        now,
+    };
+    f.prepare()?;
+    let mut view = f.next()?;
+    let run = view["opening"]["run"].clone();
+    for (index, movement) in movements.into_iter().step_by(2).enumerate() {
+        assert_eq!(view["opening"]["index"], index);
+        assert_eq!(view["opening"]["role"], "scheduled");
+        assert_eq!(view["opening"]["run"], run);
+        let held: usize =
+            f.db.query_row("SELECT count(*) FROM opening_review_claim", [], |r| {
+                r.get(0)
+            })?;
+        assert!((1..=6).contains(&held));
+        let accepted = f.play(&view, movement)?;
+        if index < 13 {
+            view = f.advance(&accepted)?;
+        } else {
+            assert_eq!(accepted["opening"]["phase"], "complete");
+        }
+    }
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| {
+            r.get::<_, usize>(0)
+        })?,
+        14
+    );
     Ok(())
 }

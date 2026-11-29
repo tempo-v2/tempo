@@ -40,6 +40,7 @@ mod queue;
 mod queue_store;
 mod repertoire_similarity;
 mod review;
+mod rooted_opening;
 mod scanner;
 mod study;
 mod study_move_review;
@@ -1324,6 +1325,13 @@ mod preview_tests {
         catalog::save_opening(&db, &opening, None)?;
         while !crate::queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        let committed: String = db.query_row(
+            "SELECT id FROM cards WHERE answers=json_array('e7e5')",
+            [],
+            |row| row.get(0),
+        )?;
+        daily_store::commit_slot(&db, &committed, chrono::Utc::now().timestamp())?;
+        db.execute("INSERT INTO deck VALUES(1,?1)", [&committed])?;
         db.execute_batch(
             "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
                  VALUES ('fixture','White','Black','black',zeroblob(8),'{}','*');

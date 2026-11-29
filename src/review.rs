@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{Connection, TransactionBehavior::Immediate};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
 
 pub use crate::daily_store::Preparing;
 
@@ -42,12 +42,21 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
         now,
         None,
     )?;
-    if tx.query_row(
-        "SELECT kind='opening' FROM cards WHERE id=?1",
-        [&issued.card],
-        |row| row.get::<_, bool>(0),
-    )? {
-        crate::opening_review_store::mark_seen(&tx, &daily_store::day_at(now)?, &issued.card)?;
+    if let Some(availability) = tx
+        .query_row(
+            "SELECT s.availability FROM cards c LEFT JOIN study_opening_setup s ON s.attempt=?2
+         WHERE c.id=?1 AND c.kind='opening'",
+            (&issued.card, input.attempt),
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+    {
+        crate::opening_review_store::mark_seen_version(
+            &tx,
+            &daily_store::day_at(now)?,
+            &issued.card,
+            availability,
+        )?;
     }
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
     tx.commit()?;
@@ -155,7 +164,9 @@ pub fn record_rating(
     now: i64,
     first_due: Option<(i64, String)>,
 ) -> Result<(RepeatDisposition, Option<String>)> {
-    let (repeat, day) = apply_rating(db, card, attempt, previous, rating, now, first_due, None)?;
+    let (repeat, day) = apply_rating(
+        db, card, attempt, previous, rating, now, first_due, None, true,
+    )?;
     Ok((repeat.study(), day))
 }
 
@@ -176,6 +187,7 @@ pub fn record_grouped_rating(
         now,
         None,
         Some(budget),
+        true,
     )?;
     Ok(repeat.study())
 }
@@ -198,6 +210,7 @@ pub fn external_again(
         now,
         None,
         Some(write_budget),
+        false,
     )?
     .0)
 }
@@ -212,6 +225,7 @@ fn apply_rating(
     now: i64,
     first_due: Option<(i64, String)>,
     write_budget: Option<u64>,
+    study: bool,
 ) -> Result<(queue_store::RepeatOutcome, Option<String>)> {
     let prior = db::prior_review(db, card)?;
     let first_review = prior.is_none();
@@ -224,7 +238,45 @@ fn apply_rating(
         schedule.due_at = due;
         day
     });
+    let due = schedule.due_at;
     db::save_review(db, card, now, schedule)?;
+    if let Some(availability) = db
+        .query_row(
+            "SELECT availability_version FROM prepared_queue WHERE card_id=?1 AND kind='opening'",
+            [card],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        let issuance = if study {
+            db.query_row(
+                "SELECT availability,issued_day FROM study_opening_setup WHERE attempt=?1",
+                [attempt],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or_default()
+        } else {
+            (None, None)
+        };
+        let study = study && issuance.0.is_none_or(|issued| issued == availability);
+        let today = daily_store::day_at(now)?;
+        apply_opening_due_day(
+            db,
+            card,
+            availability,
+            rating,
+            study,
+            now,
+            due,
+            issuance.1.as_deref().unwrap_or(&today),
+        )?;
+    }
     if first_review {
         daily_store::refresh_parent(db, card, now)?;
     }
@@ -234,6 +286,46 @@ fn apply_rating(
         queue_store::RepeatOutcome::None
     };
     Ok((repeat, day))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_opening_due_day(
+    db: &Connection,
+    card: &str,
+    availability: i64,
+    rating: Rating,
+    study: bool,
+    now: i64,
+    fsrs_due: i64,
+    issued_day: &str,
+) -> Result<()> {
+    if study {
+        match rating {
+            Rating::Again => {
+                let (due, day) = learning::next_study_day(now)?;
+                db.execute(
+                    "INSERT INTO opening_next_study_day VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(card) DO UPDATE SET availability=excluded.availability,
+                        due_day=excluded.due_day,due_at=excluded.due_at",
+                    (card, availability, day, due),
+                )?;
+            }
+            Rating::Good => {
+                db.execute(
+                    "DELETE FROM opening_next_study_day WHERE card=?1 AND availability=?2 AND due_day<=?3",
+                    (card, availability, issued_day),
+                )?;
+            }
+        }
+    }
+    db.execute(
+        "UPDATE prepared_queue SET due_at=(SELECT min(?2,o.due_at) FROM opening_next_study_day o
+            WHERE o.card=?1 AND o.availability=prepared_queue.availability_version)
+         WHERE card_id=?1 AND EXISTS(SELECT 1 FROM opening_next_study_day o
+            WHERE o.card=?1 AND o.availability=prepared_queue.availability_version AND o.due_at<?2)",
+        (card, fsrs_due),
+    )?;
+    Ok(())
 }
 
 pub fn next(db: &mut Connection, input: Next) -> Result<Option<Review>> {
@@ -258,11 +350,7 @@ pub fn next(db: &mut Connection, input: Next) -> Result<Option<Review>> {
     } else {
         anyhow::ensure!(prepared, Preparing);
         if let Some(choice) = daily_store::fresh_choice(&tx, previous_kind.as_deref(), now)? {
-            if choice.kind == "opening"
-                && choice.group == crate::daily_plan::Group::Review
-                && let Some(generation) = choice.generation
-                && opening_line::start(&tx, &choice.card, generation, now)?
-            {
+            if choice.kind == "opening" && opening_line::start(&tx, &choice, now)? {
                 let view = opening_line::current(&tx)?;
                 tx.commit()?;
                 return Ok(view);

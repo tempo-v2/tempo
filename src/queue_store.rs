@@ -120,7 +120,8 @@ pub fn admit_repeat(
         return Ok(RepeatOutcome::AlreadyPending { obligation });
     }
     let draw = queue::draw_repeat_offset();
-    if can_place_now(db)?
+    if !crate::rooted_opening::requires_filler_hold(db)?
+        && can_place_now(db)?
         && let Some(offset) = place_repeat_bounded(db, card, previous, now, draw, write_budget)?
     {
         return Ok(RepeatOutcome::Placed { offset, draw });
