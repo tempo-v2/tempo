@@ -212,7 +212,6 @@ pub fn external_again(
     now: i64,
     write_budget: u64,
 ) -> Result<queue_store::RepeatOutcome> {
-    crate::opening_review_store::mark_seen(db, &daily_store::day_at(now)?, card)?;
     Ok(apply_rating(
         db,
         card,

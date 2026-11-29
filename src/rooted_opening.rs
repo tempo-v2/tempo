@@ -251,12 +251,7 @@ pub fn practice(db: &Connection, source: i64, run: i64) -> Result<Rooted> {
 
 pub fn seen(db: &Connection, fact: &Fact, day: &str) -> Result<bool> {
     let step = &fact.step;
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM opening_root_seen
-          WHERE (day,identity,availability,movement)=(?1,?2,?3,?4))",
-        (day, &fact.identity, step.availability, &step.movement),
-        |row| row.get(0),
-    )?)
+    opening_review_store::presented(db, day, &fact.identity, step.availability, &step.movement)
 }
 pub fn target(db: &Connection, run: i64, cursor: usize) -> Result<Option<Role>> {
     let name: Option<String> = db.query_row(

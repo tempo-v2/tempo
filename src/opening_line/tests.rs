@@ -1103,3 +1103,47 @@ fn one_position_line_can_repeat_without_reopening_learning() -> Result<()> {
     assert_eq!(f.schedules()?, state);
     Ok(())
 }
+
+#[test]
+fn retained_exact_reply_does_not_hide_another_reply_on_the_same_card() -> Result<()> {
+    let mut f = Fixture::new(&[1])?;
+    f.db.execute(
+        "UPDATE cards SET answers='[\"e2e4\",\"d2d4\"]' WHERE id=?1",
+        [&f.cards[0]],
+    )?;
+    f.prepare()?;
+    let (repertoire, line, color, encoded): (String, String, String, String) = f.db.query_row(
+        "SELECT r.repertoire,r.line,r.color,s.fact FROM opening_root_route r
+         JOIN opening_root_step s USING(day,generation,route) WHERE s.ordinal=0",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let fact: crate::opening_review_plan::Fact = serde_json::from_str(&encoded)?;
+    let legacy = Segment {
+        repertoire,
+        line,
+        color,
+        start_at: 0,
+        steps: vec![fact.step],
+    };
+    let day = daily_store::day_at(f.now)?;
+    let mut retained = insert_run(&f.db, &day, legacy, false)?;
+    retained.role = Some(Role::Recall);
+    persist(&f.db, &retained)?;
+    let legacy_view = serde_json::to_value(current(&f.db)?.unwrap())?;
+    assert!(legacy_view["opening"].get("rooted").is_none());
+    let accepted = f.play(&legacy_view, "d2d4")?;
+    assert_eq!(accepted["opening"]["phase"], "complete");
+    f.send(&accepted, json!({"kind":"leave"}))?;
+    let rooted = f.next()?;
+    assert_eq!(rooted["opening"]["role"], "recall");
+    let miss = f.play(&rooted, "c2c4")?;
+    assert_eq!(miss["opening"]["feedback"]["rating"], "Again");
+    assert_eq!(miss["opening"]["guide"], "e2e4");
+    assert!(f.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_next_study_day WHERE card=?1)",
+        [&f.cards[0]],
+        |r| r.get::<_, bool>(0),
+    )?);
+    Ok(())
+}

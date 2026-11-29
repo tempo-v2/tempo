@@ -389,6 +389,21 @@ pub fn mark_seen(db: &Connection, day: &str, card: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn presented(
+    db: &Connection,
+    day: &str,
+    identity: &str,
+    availability: i64,
+    movement: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_root_seen
+          WHERE (day,identity,availability,movement)=(?1,?2,?3,?4))",
+        (day, identity, availability, movement),
+        |row| row.get(0),
+    )?)
+}
+
 pub fn mark_presented(
     db: &Connection,
     day: &str,

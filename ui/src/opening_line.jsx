@@ -350,8 +350,10 @@ export function OpeningLineBoard({
       {line.phase === "correction" && <>
         <strong role="status">{feedback.rating ?? "Try this move"}</strong>
         <span>Play {play(new Chess(feedback.before), shown).san}</span>
-        {!correction && <button ref={nextButton} aria-keyshortcuts="Space" disabled={blocked || held}
-          onClick={() => send({ kind: "advance" })}>Continue</button>}
+        <button ref={nextButton} aria-keyshortcuts="Space" disabled={correction ? locked : blocked || held}
+          onClick={() => correction ? acceptMove(shown) : send({ kind: "advance" })}>
+          {correction ? "Play shown move" : "Continue"}
+        </button>
       </>}
       {line.phase === "accepted" && <span role="status">
         {feedback.rating ?? "Move accepted"} · Loading next move…

@@ -120,18 +120,11 @@ impl Run {
             .or_else(|| feedback.moves.first())
             .expect("Accepted feedback contains the presented move");
         let step = self.step();
-        if let Some(root) = &self.rooted {
-            opening_review_store::mark_presented(
-                db,
-                day,
-                &root.fact.identity,
-                step.availability,
-                movement,
-            )
-        } else {
-            opening_review_store::mark_seen(db, day, &step.card)?;
-            opening_review_store::mark_presented(db, day, &step.card, step.availability, movement)
-        }
+        let identity = self
+            .rooted
+            .as_ref()
+            .map_or(step.card.as_str(), |root| &root.fact.identity);
+        opening_review_store::mark_presented(db, day, identity, step.availability, movement)
     }
 }
 
@@ -435,10 +428,13 @@ fn issue_role(db: &Connection, run: &mut Run, now: i64) -> Result<bool> {
         return Ok(false);
     }
     let seen = daily_store::day_at(last)? == key
-        || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM opening_recall_seen WHERE day=?1 AND card=?2)",
-            (&key, &step.card),
-            |r| r.get::<_, bool>(0),
+        || opening_review_store::predecessor_exposure(db, &key, &step.card)?
+        || opening_review_store::presented(
+            db,
+            &key,
+            &step.card,
+            step.availability,
+            &step.movement,
         )?;
     run.role = Some(
         if step.role == Role::Recall
