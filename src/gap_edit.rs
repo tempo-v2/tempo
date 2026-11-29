@@ -1,10 +1,12 @@
 use crate::opening_replacement::receipt;
 use crate::{
-    ApiError, ApiResult, App, Database, catalog, chess, coverage, gap_pgn, opening_replacement,
-    prepare, write_db, writer,
+    ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, prepare,
+    writer,
 };
 use anyhow::{Result, ensure};
-use axum::{Json, extract::State};
+use axum::Json;
+#[cfg(test)]
+use axum::extract::State;
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -320,10 +322,14 @@ fn describe_conflict(
     })
 }
 
-async fn prepare_edit(app: &App, draft: Draft) -> Result<Edit, ApiError> {
-    let path = app.database.clone();
+async fn prepare_edit(
+    database: &std::path::Path,
+    content_preparation: &std::sync::Arc<tokio::sync::Semaphore>,
+    draft: Draft,
+) -> Result<Edit, ApiError> {
+    let path = database.to_path_buf();
     prepare(
-        &app.content_preparation,
+        content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || {
             let mut c = Database::read(&path)?;
@@ -341,15 +347,19 @@ pub struct Preview {
     replacements: opening_replacement::Choices,
 }
 
-pub async fn preview(State(app): State<App>, Json(input): Json<Preview>) -> ApiResult {
+pub async fn preview(
+    database: std::path::PathBuf,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    input: Preview,
+) -> ApiResult {
     if input.replacements.is_empty() {
-        let edit = prepare_edit(&app, input.draft).await?;
-        check_fresh(&app, edit.repertoire, edit.revision).await?;
+        let edit = prepare_edit(&database, &content_preparation, input.draft).await?;
+        check_fresh(&database, edit.repertoire, edit.revision).await?;
         return Ok(Json(edit.preview));
     }
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let (repertoire, revision, line_revision, view) = prepare(
-        &app.content_preparation,
+        &content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || {
             let mut c = Database::read(&path)?;
@@ -379,8 +389,8 @@ pub async fn preview(State(app): State<App>, Json(input): Json<Preview>) -> ApiR
         },
     )
     .await?;
-    check_fresh(&app, repertoire.clone(), revision).await?;
-    let path = app.database.clone();
+    check_fresh(&database, repertoire.clone(), revision).await?;
+    let path = database.to_path_buf();
     let current = tokio::task::spawn_blocking(move || {
         opening_replacement::revision(&Database::read(&path)?, &repertoire)
     })
@@ -466,7 +476,12 @@ pub struct Replace {
     line_revision: i64,
 }
 
-pub async fn replace(State(app): State<App>, Json(input): Json<Replace>) -> ApiResult {
+pub async fn replace(
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    input: Replace,
+) -> ApiResult {
     let identity = replacement_id(
         &input.draft,
         &input.replacements,
@@ -479,7 +494,7 @@ pub async fn replace(State(app): State<App>, Json(input): Json<Replace>) -> ApiR
             "Preview and confirm the replacement before saving."
         )));
     }
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let key = identity.clone();
     let prior = tokio::task::spawn_blocking(move || receipt(&Database::read(&path)?, &key))
         .await
@@ -488,9 +503,9 @@ pub async fn replace(State(app): State<App>, Json(input): Json<Replace>) -> ApiR
     if let Some(prior) = prior {
         return Ok(Json(prior));
     }
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let prepared = prepare(
-        &app.content_preparation,
+        &content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || {
             let mut c = Database::read(&path)?;
@@ -521,7 +536,8 @@ pub async fn replace(State(app): State<App>, Json(input): Json<Replace>) -> ApiR
     .await?;
     match prepared {
         Ok((edit, replacement)) => {
-            write_db(app, move |c| commit_replacement(c, edit, replacement)).await
+            crate::application::accept(&writer, move |c| commit_replacement(c, edit, replacement))
+                .await
         }
         Err(prior) => Ok(Json(prior)),
     }
@@ -557,8 +573,12 @@ fn commit_replacement(
     Ok(reply)
 }
 
-async fn check_fresh(app: &App, repertoire: String, revision: i64) -> Result<(), ApiError> {
-    let path = app.database.clone();
+async fn check_fresh(
+    database: &std::path::Path,
+    repertoire: String,
+    revision: i64,
+) -> Result<(), ApiError> {
+    let path = database.to_path_buf();
     let current = tokio::task::spawn_blocking(move || {
         coverage::revision(&Database::read(&path)?, &repertoire)
     })
@@ -578,11 +598,15 @@ pub struct Correct {
     movement: Option<String>,
 }
 
-pub async fn correct(State(app): State<App>, Json(input): Json<Correct>) -> ApiResult {
+pub async fn correct(
+    database: std::path::PathBuf,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    input: Correct,
+) -> ApiResult {
     use anyhow::Context;
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let (repertoire, revision, result) = prepare(
-        &app.content_preparation,
+        &content_preparation,
         || ApiError(writer::Unavailable.into()),
         move || -> Result<_> {
             let mut c = Database::read(&path)?;
@@ -625,7 +649,7 @@ pub async fn correct(State(app): State<App>, Json(input): Json<Correct>) -> ApiR
         },
     )
     .await?;
-    check_fresh(&app, repertoire, revision).await?;
+    check_fresh(&database, repertoire, revision).await?;
     Ok(Json(result))
 }
 
@@ -635,7 +659,12 @@ pub struct Save {
     command: String,
 }
 
-pub async fn save(State(app): State<App>, Json(input): Json<Save>) -> ApiResult {
+pub async fn save(
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    input: Save,
+) -> ApiResult {
     let identity = chess::id(&[
         "gap-save-v1",
         &serde_json::to_string(&input.draft).map_err(|e| ApiError(e.into()))?,
@@ -643,7 +672,7 @@ pub async fn save(State(app): State<App>, Json(input): Json<Save>) -> ApiResult 
     if input.command != identity {
         return Err(ApiError(anyhow::anyhow!("Preview this PGN before saving.")));
     }
-    let path = app.database.clone();
+    let path = database.to_path_buf();
     let key = identity.clone();
     let prior = tokio::task::spawn_blocking(move || receipt(&Database::read(&path)?, &key))
         .await
@@ -652,9 +681,9 @@ pub async fn save(State(app): State<App>, Json(input): Json<Save>) -> ApiResult 
     if let Some(prior) = prior {
         return Ok(Json(prior));
     }
-    let edit = prepare_edit(&app, input.draft).await?;
+    let edit = prepare_edit(&database, &content_preparation, input.draft).await?;
     if !edit.batched {
-        return write_db(app, move |c| commit(c, edit, true)).await;
+        return crate::application::accept(&writer, move |c| commit(c, edit, true)).await;
     }
     static BATCH_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = BATCH_SLOT
@@ -662,7 +691,7 @@ pub async fn save(State(app): State<App>, Json(input): Json<Save>) -> ApiResult 
         .map_err(|_| ApiError(writer::Unavailable.into()))?;
     let reply = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        apply_batches(&app.writer, &app.database, edit)
+        apply_batches(&writer, &database, edit)
     })
     .await
     .map_err(|error| ApiError(error.into()))?
@@ -894,18 +923,19 @@ fn batch_turn(
     Ok(result)
 }
 
-pub async fn progress(
-    State(app): State<App>,
-    axum::extract::Path(command): axum::extract::Path<String>,
-) -> crate::ViewResult {
-    crate::optional_view(app, crate::optional_read::Reader::Coverage, move |c| {
-        Ok(c.query_row(
-            "SELECT line,total FROM gap_batch WHERE command=?1",
-            [&command],
-            |row| Ok(json!({"finished":row.get::<_,usize>(0)?,"total":row.get::<_,usize>(1)?})),
-        )
-        .optional()?)
-    })
+pub async fn progress(database: std::path::PathBuf, command: String) -> crate::ViewResult {
+    crate::application::read_view(
+        database.clone(),
+        crate::optional_read::Reader::Coverage,
+        move |c| {
+            Ok(c.query_row(
+                "SELECT line,total FROM gap_batch WHERE command=?1",
+                [&command],
+                |row| Ok(json!({"finished":row.get::<_,usize>(0)?,"total":row.get::<_,usize>(1)?})),
+            )
+            .optional()?)
+        },
+    )
     .await
 }
 
@@ -1149,10 +1179,14 @@ mod tests {
             crate::uploads::Staging::start(&database)?,
         ));
         let request = |value: Value| serde_json::from_value::<Replace>(value).unwrap();
-        let old = replace(State(app.clone()), Json(request(confirmation.clone()))).await;
+        let old = crate::http_analysis::replace_gap(
+            State(axum::extract::FromRef::from_ref(&app)),
+            Json(request(confirmation.clone())),
+        )
+        .await;
         assert!(old.err().unwrap().0.is::<Stale>());
-        let view = preview(
-            State(app.clone()),
+        let view = crate::http_analysis::preview_gap_edit(
+            State(axum::extract::FromRef::from_ref(&app)),
             Json(Preview {
                 draft: draft.clone(),
                 replacements: choices.clone(),
@@ -1163,14 +1197,20 @@ mod tests {
         .0;
         assert_eq!(view["replacement"]["impact"].as_array().unwrap().len(), 3);
         let confirmed = json!({"draft":draft,"replacements":choices,"command":view["replacement"]["command"],"revision":view["replacement"]["revision"],"line_revision":view["replacement"]["line_revision"]});
-        let first = replace(State(app.clone()), Json(request(confirmed.clone())))
-            .await
-            .map_err(|e| e.0)?
-            .0;
-        let retry = replace(State(app.clone()), Json(request(confirmed)))
-            .await
-            .map_err(|e| e.0)?
-            .0;
+        let first = crate::http_analysis::replace_gap(
+            State(axum::extract::FromRef::from_ref(&app)),
+            Json(request(confirmed.clone())),
+        )
+        .await
+        .map_err(|e| e.0)?
+        .0;
+        let retry = crate::http_analysis::replace_gap(
+            State(axum::extract::FromRef::from_ref(&app)),
+            Json(request(confirmed)),
+        )
+        .await
+        .map_err(|e| e.0)?
+        .0;
         assert_eq!(first, retry);
         let mut c = Database::open(&database)?;
         for id in [&repertoire, &other, &sibling] {

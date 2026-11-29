@@ -1,11 +1,8 @@
-use crate::{
-    ApiError, ApiResult, App, Database, ViewResult, catalog, chess, optional_read, optional_view,
-};
+use crate::{ApiError, ApiResult, Database, ViewResult, catalog, chess, optional_read};
 use anyhow::{Context, Result, ensure};
-use axum::{
-    Json,
-    extract::{Path, State},
-};
+use axum::Json;
+#[cfg(test)]
+use axum::extract::{Path, State};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -274,37 +271,41 @@ fn studied_coverage(db: &Connection, id: &str) -> Result<f64> {
         .sum())
 }
 
-pub async fn read(
-    State(app): State<App>,
-    Path(id): Path<String>,
-    axum::extract::Query(page): axum::extract::Query<Page>,
-) -> ViewResult {
-    optional_view(app, optional_read::Reader::Coverage, move |c| {
-        let tx = c.transaction()?;
-        let mut view = page_view(&tx, &id, page.offset)?;
-        view["studied"] = json!(studied_coverage(&tx, &id)?);
-        Ok(view)
-    })
+pub async fn read(database: std::path::PathBuf, id: String, page: Page) -> ViewResult {
+    crate::application::read_view(
+        database.clone(),
+        optional_read::Reader::Coverage,
+        move |c| {
+            let tx = c.transaction()?;
+            let mut view = page_view(&tx, &id, page.offset)?;
+            view["studied"] = json!(studied_coverage(&tx, &id)?);
+            Ok(view)
+        },
+    )
     .await
 }
 
-pub async fn gaps(
-    State(app): State<App>,
-    Path(id): Path<String>,
-    axum::extract::Query(page): axum::extract::Query<Page>,
-) -> ViewResult {
-    optional_view(app, optional_read::Reader::CoverageGaps, move |c| {
-        let tx = c.transaction()?;
-        page_view(&tx, &id, page.offset)
-    })
+pub async fn gaps(database: std::path::PathBuf, id: String, page: Page) -> ViewResult {
+    crate::application::read_view(
+        database.clone(),
+        optional_read::Reader::CoverageGaps,
+        move |c| {
+            let tx = c.transaction()?;
+            page_view(&tx, &id, page.offset)
+        },
+    )
     .await
 }
 
-pub async fn studied(State(app): State<App>, Path(id): Path<String>) -> ViewResult {
-    optional_view(app, optional_read::Reader::CoverageStudied, move |c| {
-        let tx = c.transaction()?;
-        Ok(json!({"id":id,"studied":studied_coverage(&tx, &id)?}))
-    })
+pub async fn studied(database: std::path::PathBuf, id: String) -> ViewResult {
+    crate::application::read_view(
+        database.clone(),
+        optional_read::Reader::CoverageStudied,
+        move |c| {
+            let tx = c.transaction()?;
+            Ok(json!({"id":id,"studied":studied_coverage(&tx, &id)?}))
+        },
+    )
     .await
 }
 
@@ -329,9 +330,10 @@ pub struct Apply {
 }
 
 pub async fn apply(
-    State(app): State<App>,
-    Path(id): Path<String>,
-    Json(input): Json<Apply>,
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    id: String,
+    input: Apply,
 ) -> ApiResult {
     static APPLY: Semaphore = Semaphore::const_new(1);
     let permit = APPLY
@@ -343,7 +345,7 @@ pub async fn apply(
             input.command.len() == 36 && input.command.is_ascii(),
             "Invalid apply command"
         );
-        let mut db = Database::read(&app.database)?;
+        let mut db = Database::read(&database)?;
         let tx = db.transaction()?;
         let prior: Option<(String,usize)> = tx.query_row(
             "SELECT a.report,i.card_count FROM applied_forecast a JOIN coverage_rank_input i ON i.report_id=a.report WHERE command=?1",
@@ -363,8 +365,8 @@ pub async fn apply(
         let reply=json!({"id":id,"command":input.command,"cards":reach.len()});
         let order=crate::opening_rank::StagedOrder::prepare(&tx,&id,&reach)?;
         tx.commit()?;
-        let bank = order.stage(&app.writer)?;
-        app.writer.background(move |c| {
+        let bank = order.stage(&writer)?;
+        writer.background(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             ensure!(
                 revision(&tx, &scan.repertoire)? == rev,
@@ -547,8 +549,8 @@ mod tests {
             crate::uploads::Staging::start(&database)?,
         ));
         let order = |id: &str, command: &str| {
-            apply(
-                State(app.clone()),
+            crate::http_analysis::apply_coverage(
+                State(axum::extract::FromRef::from_ref(&app)),
                 Path(id.into()),
                 Json(Apply {
                     command: command.into(),
@@ -556,8 +558,8 @@ mod tests {
             )
         };
         for (id, superseded) in [("old", true), ("new", false)] {
-            let response = read(
-                State(app.clone()),
+            let response = crate::http_analysis::coverage_report(
+                State(axum::extract::FromRef::from_ref(&app)),
                 Path(id.into()),
                 axum::extract::Query(Page::default()),
             )
@@ -581,16 +583,16 @@ mod tests {
         assert_eq!(applied["cards"], 1);
 
         let draft = json!({"report":"old","gap":0,"pgn":"1. e4 e5 2. Nf3"});
-        let preview = crate::gap_edit::preview(
-            State(app.clone()),
+        let preview = crate::http_analysis::preview_gap_edit(
+            State(axum::extract::FromRef::from_ref(&app)),
             Json(serde_json::from_value(draft.clone())?),
         )
         .await
         .map_err(|error| error.0)?;
         let save = json!({"draft":draft,"command":preview["command"]});
         let submit = || {
-            crate::gap_edit::save(
-                State(app.clone()),
+            crate::http_analysis::save_gap(
+                State(axum::extract::FromRef::from_ref(&app)),
                 Json(serde_json::from_value(save.clone()).unwrap()),
             )
         };

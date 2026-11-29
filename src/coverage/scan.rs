@@ -1,7 +1,7 @@
 use super::{CURRENT_MODEL, Forecast, Projection, Scan, revision};
-use crate::{ApiError, ApiResult, App, Database, catalog, chess, db};
+use crate::{ApiError, ApiResult, Database, catalog, chess, db};
 use anyhow::{Context, Result, ensure};
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, http::StatusCode};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Serialize;
 use serde_json::json;
@@ -185,14 +185,19 @@ async fn evaluate(mut command: Command, input: Vec<u8>, life: &Lifetime) -> Resu
     result
 }
 
-fn run(app: App, mut scan: Scan, life: Lifetime) -> Result<String> {
+fn run(
+    database: &Path,
+    writer: &crate::writer::Writer,
+    mut scan: Scan,
+    life: Lifetime,
+) -> Result<String> {
     ensure!(
         scan.through > 0 && scan.through <= 100 && scan.route.moves.len() <= 200,
         "Choose a horizon from 1 to 100 and a starting line of at most 200 plies."
     );
     scan.route.fen = chess::fen(&chess::position(&scan.route.fen)?);
     chess::board_at(&scan.route, scan.route.moves.len())?;
-    let snapshot = snapshot(&app.database, &scan, &life);
+    let snapshot = snapshot(database, &scan, &life);
     life.check()?;
     let Snapshot {
         id,
@@ -222,7 +227,7 @@ fn run(app: App, mut scan: Scan, life: Lifetime) -> Result<String> {
     let reach = serde_json::to_string(&forecast.reach)?;
     let card_count = forecast.reach.len();
     life.check()?;
-    let reply = app.writer.submit(false, move |c: &mut Connection| {
+    let reply = writer.submit(false, move |c: &mut Connection| {
         life.check()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
@@ -258,7 +263,12 @@ fn run(app: App, mut scan: Scan, life: Lifetime) -> Result<String> {
     runtime.block_on(reply.wait())
 }
 
-pub async fn start(State(app): State<App>, Json(scan): Json<Scan>) -> ApiResult {
+pub async fn start(
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    shutdown: watch::Receiver<bool>,
+    scan: Scan,
+) -> ApiResult {
     let permit = SLOT
         .try_acquire()
         .map_err(|_| ApiError(ScanFailure::Busy.into()))?;
@@ -266,12 +276,12 @@ pub async fn start(State(app): State<App>, Json(scan): Json<Scan>) -> ApiResult 
     let life = Lifetime {
         deadline: Instant::now() + BUDGET,
         caller,
-        shutdown: app.shutdown.subscribe(),
+        shutdown,
     };
     let deadline = life.deadline;
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        run(app, scan, life)
+        run(&database, &writer, scan, life)
     });
     let result = tokio::time::timeout_at(deadline.into(), worker)
         .await

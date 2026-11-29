@@ -417,16 +417,13 @@ struct BrowseReply {
     coverage: Coverage,
 }
 
-pub async fn browse(
-    axum::extract::State(app): axum::extract::State<crate::App>,
-    axum::Json(request): axum::Json<BrowseRequest>,
-) -> crate::ViewResult {
+pub async fn browse(database: std::path::PathBuf, request: BrowseRequest) -> crate::ViewResult {
     use axum::response::IntoResponse;
     let position =
         PositionIr::parse(&request.fen).map_err(|error| crate::ApiError(error.into()))?;
     let bytes = crate::optional_read::read_until(
         crate::optional_read::Reader::RepertoireSimilarity,
-        app.database.clone(),
+        database.clone(),
         move |db, stopped| {
             let tx = db.transaction()?;
             let snapshot = snapshot(&tx, &request.repertoire_id, &request.color)?;
