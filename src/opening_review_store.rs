@@ -16,6 +16,7 @@ pub struct Draft {
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const SETUP_PLIES: usize = 24;
 pub const ALGORITHM: i64 = 1;
+pub const DIRECT_WHILE_PREPARING: i64 = 0;
 
 pub fn capture(
     db: &Connection,
@@ -37,7 +38,8 @@ pub fn capture(
         let repertoire: String = row.get(0)?;
         let key: String = row.get(1)?;
         bytes += encoded.len() + repertoire.len() + key.len() + std::mem::size_of::<Route>();
-        if bytes > CAPTURE_BYTES || Instant::now() >= deadline {
+        anyhow::ensure!(Instant::now() < deadline, plan::Expired);
+        if bytes > CAPTURE_BYTES {
             return Ok(Draft::default());
         }
         let Ok(route) = serde_json::from_str(&encoded) else {
@@ -75,7 +77,8 @@ pub fn capture(
             + answers.len()
             + prefix.as_ref().map_or(0, String::len)
             + std::mem::size_of::<Reply>();
-        if bytes > CAPTURE_BYTES || Instant::now() >= deadline {
+        anyhow::ensure!(Instant::now() < deadline, plan::Expired);
+        if bytes > CAPTURE_BYTES {
             return Ok(Draft::default());
         }
         if let Some(prefix) = prefix {
@@ -114,14 +117,15 @@ pub fn capture(
     while let Some(row) = rows.next()? {
         let card: String = row.get(0)?;
         bytes += card.len() + std::mem::size_of::<String>();
-        if bytes > CAPTURE_BYTES || Instant::now() >= deadline {
+        anyhow::ensure!(Instant::now() < deadline, plan::Expired);
+        if bytes > CAPTURE_BYTES {
             return Ok(Draft::default());
         }
         singleton.insert(card);
     }
     let expired = || Instant::now() >= deadline;
     let routes = plan::compile(&routes, &replies, expired)?;
-    let segments = plan::group(&routes, opening_due, &singleton, expired);
+    let segments = plan::group(&routes, opening_due, &singleton, expired)?;
     let setups = prefixes
         .into_iter()
         .take_while(|_| !expired())
@@ -146,6 +150,7 @@ pub fn capture(
             Some((card, availability, seen))
         })
         .collect();
+    anyhow::ensure!(!expired(), plan::Expired);
     Ok(Draft { segments, setups })
 }
 

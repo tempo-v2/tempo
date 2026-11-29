@@ -423,6 +423,18 @@ fn external_again_conflicts_only_with_the_current_question() -> Result<()> {
             .get::<_, i64>(0))?,
         0
     );
+    let mut practice = Fixture::new(&[0, 1])?;
+    practice.prepare()?;
+    let first = practice.next()?;
+    let accepted = practice.play(&first, "e2e4")?;
+    let second = practice.advance(&accepted)?;
+    let completed = practice.play(&second, "g1f3")?;
+    practice.send(&completed, json!({"kind":"repeat"}))?;
+    let current = event(&mut practice.db, &practice.cards[0], 3)?;
+    let writes = practice.db.total_changes();
+    let error = submit(&mut practice.db, current).unwrap_err();
+    assert!(matches!(error.downcast_ref(), Some(Rejected::ActiveStudy)));
+    assert_eq!(practice.db.total_changes(), writes);
     Ok(())
 }
 
@@ -596,5 +608,28 @@ fn continuing_a_rehearsal_correction_records_the_actual_study_day() -> Result<()
     f.command_at(intent, tomorrow + 1)?;
     assert_eq!(writes, f.db.total_changes());
     assert_eq!(schedules, f.schedules()?);
+    Ok(())
+}
+
+#[test]
+fn stale_dataset_cannot_issue_work_after_accepted_leave() -> Result<()> {
+    let mut f = Fixture::new(&[0, 1])?;
+    f.prepare()?;
+    let view = f.next()?;
+    f.send(&view, json!({"kind":"leave"}))?;
+    f.db.execute("UPDATE metadata SET dataset='replacement'", [])?;
+    let before = f.db.total_changes();
+    let error = review::next(
+        &mut f.db,
+        study::Next {
+            after: None,
+            dataset: Some(f.dataset),
+        },
+    )
+    .err()
+    .expect("originating dataset must fence this Next");
+    assert!(matches!(error.downcast_ref(), Some(Conflict::Dataset)));
+    assert_eq!(f.db.total_changes(), before);
+    assert!(study_store::current(&f.db)?.is_none());
     Ok(())
 }

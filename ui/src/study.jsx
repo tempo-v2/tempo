@@ -417,7 +417,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
           await refresh();
         } else if (view === null) {
           showCard(null);
-          const load = () => loadNext({ after: null });
+          const load = () => loadNext({ after: null, dataset: intent.dataset });
           retry.current = load;
           await load();
         } else {

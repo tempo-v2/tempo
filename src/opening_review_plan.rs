@@ -12,6 +12,15 @@ const ROUTES: usize = 32;
 const PROJECTION_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
+pub struct Expired;
+impl std::fmt::Display for Expired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opening route preparation expired")
+    }
+}
+impl std::error::Error for Expired {}
+
+#[derive(Debug)]
 struct Limit;
 impl std::fmt::Display for Limit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -78,13 +87,12 @@ pub fn compile(
     let mut segments = Vec::new();
     let mut bytes = 0;
     for route in routes {
-        if expired() {
-            break;
-        }
+        anyhow::ensure!(!expired(), Expired);
         let mut steps = Vec::new();
         let mut supported = Vec::new();
         let walked = chess::visit_route(&route.route, |ply, board, movement| {
-            anyhow::ensure!(!expired() && bytes < PROJECTION_BYTES, Limit);
+            anyhow::ensure!(!expired(), Expired);
+            anyhow::ensure!(bytes < PROJECTION_BYTES, Limit);
             let canonical = chess::uci(movement);
             if chess::color_name(board.turn()) == route.color {
                 let key = (route.repertoire.clone(), chess::position_id(board));
@@ -132,6 +140,7 @@ pub fn compile(
                 add_segment(&mut supported, route, &mut steps);
                 segments.extend(supported);
             }
+            Err(error) if error.is::<Expired>() => return Err(error),
             Err(error) if error.is::<Limit>() => break,
             // An unusable source route contributes no membership. Independent
             // legal routes and direct-position due work remain available.
@@ -161,15 +170,13 @@ pub fn group(
     due: &[&str],
     singleton: &HashSet<String>,
     mut expired: impl FnMut() -> bool,
-) -> Vec<(String, Segment)> {
+) -> Result<Vec<(String, Segment)>> {
     let mut ordered: Vec<_> = routes.iter().collect();
     ordered.sort_unstable_by_key(|r| (&r.repertoire, &r.line, r.steps[0].ply));
     let mut index = HashMap::<&str, Vec<(&Segment, usize)>>::new();
     let pending: HashSet<_> = due.iter().copied().collect();
     for route in ordered {
-        if expired() {
-            break;
-        }
+        anyhow::ensure!(!expired(), Expired);
         for (at, step) in route.steps.iter().enumerate() {
             if pending.contains(step.card.as_str()) {
                 let candidates = index.entry(&step.card).or_default();
@@ -183,9 +190,7 @@ pub fn group(
     let mut exposure = HashSet::new();
     let mut result = Vec::new();
     for &anchor in due {
-        if expired() {
-            break;
-        }
+        anyhow::ensure!(!expired(), Expired);
         if assigned.contains(anchor) {
             continue;
         }
@@ -228,7 +233,8 @@ pub fn group(
             exposure.insert(anchor.to_owned());
         }
     }
-    result
+    anyhow::ensure!(!expired(), Expired);
+    Ok(result)
 }
 
 fn candidate(
@@ -432,7 +438,7 @@ mod tests {
         ];
         let due = due.iter().map(String::as_str).collect::<Vec<_>>();
         let make = |segments: &[Segment]| group(segments, &due, &HashSet::new(), || false);
-        let grouped = make(&segments);
+        let grouped = make(&segments)?;
         assert_eq!(grouped[0].1.line, "first");
         assert_eq!(grouped[1].1.line, "second");
         assert_eq!(grouped[1].1.steps[0].role, Role::Rehearsal);
@@ -447,9 +453,42 @@ mod tests {
         );
         segments.reverse();
         assert_eq!(
-            serde_json::to_value(make(&segments))?,
+            serde_json::to_value(make(&segments)?)?,
             serde_json::to_value(grouped)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_planning_cannot_return_an_authoritative_partial_draft() -> Result<()> {
+        let routes = [fixture(
+            "white",
+            "long",
+            "",
+            "white",
+            0,
+            &["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"],
+        )];
+        let facts = replies(&routes)?;
+        let expired_compile = compile(&routes, &facts, || true).unwrap_err();
+        assert!(expired_compile.is::<Expired>());
+        let full = compile(&routes, &facts, || false)?;
+        let due = full[0]
+            .steps
+            .iter()
+            .map(|step| step.card.as_str())
+            .collect::<Vec<_>>();
+        let mut checks = 0;
+        let expired = || {
+            checks += 1;
+            checks > 2
+        };
+        assert!(
+            group(&full, &due, &HashSet::new(), expired)
+                .unwrap_err()
+                .is::<Expired>()
+        );
+        assert_eq!(group(&full, &due, &HashSet::new(), || false)?.len(), 1);
         Ok(())
     }
 
@@ -475,7 +514,7 @@ mod tests {
             .map(|s| s.card.as_str())
             .rev()
             .collect::<Vec<_>>();
-        let planned = group(&segments, &due, &HashSet::new(), || false);
+        let planned = group(&segments, &due, &HashSet::new(), || false)?;
         assert_eq!(&planned[0].0, due[0]);
         assert!(planned.iter().all(|(_, segment)| {
             segment.steps.len() <= PROMPTS

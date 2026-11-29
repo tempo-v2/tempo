@@ -210,7 +210,7 @@ pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
         .query_row(
             "SELECT json_extract(r.segment,'$.steps[' || r.cursor || '].card')
          FROM opening_line_current c JOIN opening_line_run r ON r.id=c.run
-         WHERE r.phase='prompt' AND r.role IN ('scheduled','recall')",
+         WHERE r.phase='prompt'",
             [],
             |r| r.get(0),
         )
@@ -646,6 +646,9 @@ fn command(db: &mut Connection, input: Command, now: i64) -> Result<Value> {
         }
         Action::Repeat => {
             next = repeat(&tx, &run, now)?;
+            if run.feedback.is_some() {
+                opening_review_store::mark_seen(&tx, &daily_store::day_at(now)?, &run.step().card)?;
+            }
             if next.is_none() {
                 run.phase = Phase::Changed;
                 run.role = None;

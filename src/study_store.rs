@@ -122,7 +122,7 @@ pub fn ordinary_unanswered_card(db: &Connection) -> Result<Option<String>> {
 
 pub fn begin_next(db: &Connection, input: &Next) -> Result<NextState> {
     let dataset = crate::db::dataset(db)?;
-    if input.after.is_some() {
+    if input.after.is_some() || input.dataset.is_some() {
         check_dataset(input.dataset.as_deref(), &dataset)?;
     }
     let (active, previous_kind) = state(db)?;
