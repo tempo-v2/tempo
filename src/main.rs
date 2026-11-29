@@ -1,3 +1,4 @@
+mod application;
 mod book_miss;
 mod capture_publication;
 mod catalog;
@@ -16,6 +17,7 @@ mod game_pipeline;
 mod games;
 mod gap_edit;
 mod gap_pgn;
+mod http_analysis;
 mod job_store;
 mod jobs;
 mod learning;
@@ -48,6 +50,7 @@ mod uploads;
 mod writer;
 
 use anyhow::{Context, Result, ensure};
+use application::{App, Games, Openings, Runtime, Study, Tactics};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Extension, FromRequest, Path as UrlPath, Query, Request, State},
@@ -72,34 +75,6 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tower_http::services::{ServeDir, ServeFile};
 
-type App = Arc<Runtime>;
-struct Runtime {
-    database: PathBuf,
-    opening_engine: Option<opening_engine::Endpoint>,
-    shutdown: tokio::sync::watch::Sender<bool>,
-    writer: writer::Writer,
-    staging: uploads::Staging,
-    content_preparation: Arc<Semaphore>,
-    games_upload_staging: Arc<Semaphore>,
-    games_pgn_receive: Arc<Semaphore>,
-    tactics_pgn_receive: Arc<Semaphore>,
-}
-
-impl Runtime {
-    fn new(database: PathBuf, writer: writer::Writer, staging: uploads::Staging) -> Self {
-        Self {
-            database,
-            opening_engine: None,
-            shutdown: tokio::sync::watch::channel(false).0,
-            writer,
-            staging,
-            content_preparation: Arc::new(Semaphore::new(2)),
-            games_upload_staging: Arc::new(Semaphore::new(2)),
-            games_pgn_receive: Arc::new(Semaphore::new(1)),
-            tactics_pgn_receive: Arc::new(Semaphore::new(1)),
-        }
-    }
-}
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
 
 struct ApiError(anyhow::Error);
@@ -294,17 +269,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-async fn write_db<T: Serialize + Send + 'static>(
-    app: App,
-    apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-) -> ApiResult {
-    let reply = app.writer.submit(false, apply).map_err(ApiError)?;
-    let value = reply.wait().await.map_err(ApiError)?;
-    Ok(Json(
-        serde_json::to_value(value).map_err(|error| ApiError(error.into()))?,
-    ))
-}
-
 async fn prepare<T: Send + 'static>(
     slots: &Arc<Semaphore>,
     busy: fn() -> ApiError,
@@ -328,11 +292,8 @@ struct Page {
     after: String,
 }
 
-async fn openings(State(db): State<App>, Query(q): Query<Page>) -> ViewResult {
-    optional_view(db, optional_read::Reader::Openings, move |c| {
-        catalog::openings(c, &q.after)
-    })
-    .await
+async fn openings(State(api): State<Openings>, Query(q): Query<Page>) -> ViewResult {
+    api.openings(q).await
 }
 #[derive(Deserialize)]
 struct SaveOpening {
@@ -357,21 +318,18 @@ struct RepertoirePage {
     color: String,
 }
 
-async fn repertoires(State(db): State<App>, Query(page): Query<RepertoirePage>) -> ViewResult {
-    optional_view(db, optional_read::Reader::Repertoires, move |c| {
-        catalog::repertoires(c, &page.after, &page.color)
-    })
-    .await
+async fn repertoires(
+    State(api): State<Openings>,
+    Query(page): Query<RepertoirePage>,
+) -> ViewResult {
+    api.repertoires(page).await
 }
 
 async fn repertoire(
-    State(db): State<App>,
+    State(api): State<Openings>,
     UrlPath((id, color)): UrlPath<(String, String)>,
 ) -> ViewResult {
-    optional_view(db, optional_read::Reader::RepertoireChoice, move |c| {
-        catalog::repertoire(c, &id, &color)
-    })
-    .await
+    api.repertoire(id, color).await
 }
 
 fn apply_opening(
@@ -396,24 +354,8 @@ fn apply_opening(
     Ok(id)
 }
 
-async fn save_opening(State(db): State<App>, Json(input): Json<SaveOpening>) -> ApiResult {
-    let plan = prepare(
-        &db.content_preparation,
-        || ApiError(writer::Unavailable.into()),
-        move || catalog::prepare_opening(&input.opening),
-    )
-    .await?;
-    write_db(db, move |c| {
-        let id = apply_opening(
-            c,
-            &plan,
-            input.destination.as_ref(),
-            input.source_opening.as_deref(),
-            true,
-        )?;
-        Ok(json!({"id":id}))
-    })
-    .await
+async fn save_opening(State(api): State<Openings>, Json(input): Json<SaveOpening>) -> ApiResult {
+    api.save_opening(input).await
 }
 
 #[derive(Deserialize)]
@@ -486,11 +428,8 @@ async fn run_preview<T: Send + 'static>(
         .map_err(|_| optional_read::Unavailable)?
 }
 
-async fn tactics(State(db): State<App>, Query(q): Query<Page>) -> ViewResult {
-    optional_view(db, optional_read::Reader::Tactics, move |c| {
-        catalog::tactics(c, &q.after)
-    })
-    .await
+async fn tactics(State(api): State<Tactics>, Query(q): Query<Page>) -> ViewResult {
+    api.tactics(q).await
 }
 #[derive(Clone, Copy)]
 struct PgnReceiveDeadline(Instant);
@@ -536,247 +475,133 @@ fn apply_puzzle(
     Ok(puzzle)
 }
 
-async fn save_tactic(State(db): State<App>, Json(input): Json<tactic_import::Input>) -> ApiResult {
-    let prepared = prepare(
-        &db.content_preparation,
-        || ApiError(writer::Unavailable.into()),
-        move || tactic_import::prepare_authored(input),
-    )
-    .await?;
-    write_db(db, move |c| {
-        let puzzle = apply_puzzle(c, &prepared)?;
-        Ok(json!({"id":puzzle.id,"puzzle":puzzle}))
-    })
-    .await
+async fn save_tactic(
+    State(api): State<Tactics>,
+    Json(input): Json<tactic_import::Input>,
+) -> ApiResult {
+    api.save_tactic(input).await
 }
 
-async fn capture_context(State(app): State<App>) -> ViewResult {
-    optional_view(app, optional_read::Reader::CaptureContext, |db| {
-        Ok(json!({"dataset":db::dataset(db)?}))
-    })
-    .await
+async fn capture_context(State(api): State<Tactics>) -> ViewResult {
+    api.capture_context().await
 }
 
 async fn prepare_book_misses(
-    State(app): State<App>,
+    State(api): State<Games>,
     Json(input): Json<book_miss::RunCommand>,
 ) -> ApiResult {
-    write_db(app, move |db| book_miss::prepare(db, input)).await
+    api.prepare_book_misses(input).await
 }
 
 async fn apply_book_misses(
-    State(app): State<App>,
+    State(api): State<Games>,
     Json(input): Json<book_miss::RunCommand>,
 ) -> ApiResult {
-    write_db(app, move |db| book_miss::apply(db, input)).await
+    api.apply_book_misses(input).await
 }
 
 async fn book_miss_status(
-    State(app): State<App>,
+    State(api): State<Games>,
     Query(input): Query<book_miss::StatusQuery>,
 ) -> ViewResult {
-    optional_view(app, optional_read::Reader::BookMissStatus, move |db| {
-        book_miss::status(db, input)
-    })
-    .await
+    api.book_miss_status(input).await
 }
 
-async fn book_miss_settings(State(app): State<App>) -> ViewResult {
-    optional_view(app, optional_read::Reader::BookMissSettings, |db| {
-        book_miss::settings(db)
-    })
-    .await
+async fn book_miss_settings(State(api): State<Games>) -> ViewResult {
+    api.book_miss_settings().await
 }
 
 async fn save_book_miss_settings(
-    State(app): State<App>,
+    State(api): State<Games>,
     Json(input): Json<book_miss::SettingsCommand>,
 ) -> ApiResult {
-    write_db(app, move |db| book_miss::save_settings(db, input)).await
+    api.save_book_miss_settings(input).await
 }
 
 async fn preview_opening_miss(
-    State(app): State<App>,
+    State(api): State<Openings>,
     Json(input): Json<opening_miss::Preview>,
 ) -> ViewResult {
-    optional_view(app, optional_read::Reader::OpeningMissPreview, |db| {
-        opening_miss::preview(db, input)
-    })
-    .await
+    api.preview_opening_miss(input).await
 }
 
 async fn accept_opening_miss(
-    State(app): State<App>,
+    State(api): State<Openings>,
     Json(command): Json<opening_miss::Command>,
 ) -> ApiResult {
-    let database = app.database.clone();
-    let prepared = prepare(
-        &app.content_preparation,
-        || ApiError(writer::Unavailable.into()),
-        move || command.prepare(&mut db::Database::read(&database)?),
-    )
-    .await?;
-    match prepared {
-        opening_miss::Prepared::Replay(value) => Ok(Json(value)),
-        opening_miss::Prepared::Apply(apply) => write_db(app, move |db| apply.accept(db)).await,
-    }
+    api.accept_opening_miss(command).await
 }
 
 async fn opening_miss_receipt(
-    State(app): State<App>,
+    State(api): State<Openings>,
     UrlPath(request): UrlPath<String>,
     Query(query): Query<opening_miss::DatasetQuery>,
 ) -> ViewResult {
-    optional_view(app, optional_read::Reader::OpeningMissReceipt, move |db| {
-        opening_miss::receipt(db, &query.dataset, &request)
-    })
-    .await
+    api.opening_miss_receipt(request, query).await
 }
 
 async fn opening_priority_status(
-    State(app): State<App>,
+    State(api): State<Openings>,
     UrlPath(goal): UrlPath<i64>,
     Query(query): Query<opening_miss::DatasetQuery>,
 ) -> ViewResult {
-    optional_view(
-        app,
-        optional_read::Reader::OpeningPriorityStatus,
-        move |db| opening_miss::status(db, &query.dataset, goal),
-    )
-    .await
+    api.opening_priority_status(goal, query).await
 }
 
 async fn cancel_opening_priority(
-    State(app): State<App>,
+    State(api): State<Openings>,
     UrlPath(goal): UrlPath<i64>,
     Json(query): Json<opening_miss::DatasetQuery>,
 ) -> ApiResult {
-    write_db(app, move |db| {
-        opening_miss::cancel(db, &query.dataset, goal)
-    })
-    .await
+    api.cancel_opening_priority(goal, query).await
 }
 
 async fn save_pgn_capture(
-    State(app): State<App>,
+    State(api): State<Tactics>,
     Json(command): Json<tactic_capture::Command<tactic_import::Input>>,
 ) -> ApiResult {
-    let database = app.database.clone();
-    let prepared = prepare(
-        &app.content_preparation,
-        || ApiError(writer::Unavailable.into()),
-        move || {
-            let key = command.key("capture-pgn-v1")?;
-            if let Some(reply) = key.delivered(&database)? {
-                return Ok(Err(reply));
-            }
-            let puzzle = tactic_import::prepare(command.input)
-                .map_err(|error| tactic_capture::Rejected::Invalid(error.to_string()))?;
-            Ok(Ok((key, puzzle)))
-        },
-    )
-    .await?;
-    match prepared {
-        Ok((key, puzzle)) => write_db(app, move |db| key.apply(db, &puzzle)).await,
-        Err(reply) => Ok(Json(reply)),
-    }
+    api.save_pgn_capture(command).await
 }
-
-static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
 
 async fn save_lichess_capture(
-    State(app): State<App>,
+    State(api): State<Tactics>,
     Json(command): Json<tactic_capture::Command<tactic_capture::LichessInput>>,
 ) -> ApiResult {
-    let permit = LICHESS_CAPTURE
-        .try_acquire()
-        .map_err(|_| ApiError(writer::Unavailable.into()))?;
-    let deadline = Instant::now() + tactic_capture::LOOKUP_DEADLINE;
-    let key = command.key("capture-lichess-id-v1").map_err(ApiError)?;
-    let database = app.database.clone();
-    let (key, reply) = prepare(
-        &app.content_preparation,
-        || ApiError(writer::Unavailable.into()),
-        move || {
-            let reply = key.delivered(&database)?;
-            Ok((key, reply))
-        },
-    )
-    .await?;
-    if let Some(reply) = reply {
-        return Ok(Json(reply));
-    }
-    let puzzle = tokio::time::timeout_at(
-        deadline.into(),
-        tactic_capture::download_lichess(&command.input),
-    )
-    .await
-    .map_err(|_| {
-        ApiError(
-            tactic_capture::Rejected::Lookup("Lichess lookup timed out. Try again.".into()).into(),
-        )
-    })?
-    .map_err(ApiError)?;
-    write_db(app, move |db| {
-        let _permit = permit;
-        key.apply(db, &puzzle)
-    })
-    .await
+    api.save_lichess_capture(command).await
 }
 
-async fn archives(State(db): State<App>, Query(q): Query<Page>) -> ViewResult {
-    optional_view(db, optional_read::Reader::GamesArchive, move |c| {
-        games::archive(c, &q.after, 50)
-    })
-    .await
+async fn archives(State(api): State<Games>, Query(q): Query<Page>) -> ViewResult {
+    api.archives(q).await
 }
-async fn read_game(State(db): State<App>, UrlPath(id): UrlPath<String>) -> ViewResult {
-    optional_view(db, optional_read::Reader::GameReplay, move |c| {
-        games::replay(c, &id)
-    })
-    .await
+async fn read_game(State(api): State<Games>, UrlPath(id): UrlPath<String>) -> ViewResult {
+    api.read_game(id).await
 }
 async fn feedback_repertoires(
-    State(db): State<App>,
+    State(api): State<Games>,
     UrlPath(game): UrlPath<String>,
     Query(query): Query<game_feedback::ChoicesQuery>,
 ) -> ViewResult {
-    optional_view(db, optional_read::Reader::FeedbackRepertoires, move |c| {
-        game_feedback::choices(c, game, query)
-    })
-    .await
+    api.feedback_repertoires(game, query).await
 }
 async fn feedback_view(
-    State(db): State<App>,
+    State(api): State<Games>,
     UrlPath((game, repertoire)): UrlPath<(String, String)>,
     Query(query): Query<game_feedback::ReadQuery>,
 ) -> ViewResult {
-    optional_view(db, optional_read::Reader::GameFeedback, move |c| {
-        game_feedback::read(c, game_feedback::Pair { game, repertoire }, query)
-    })
-    .await
+    api.feedback_view(game, repertoire, query).await
 }
 async fn request_feedback(
-    State(db): State<App>,
+    State(api): State<Games>,
     UrlPath((game, repertoire)): UrlPath<(String, String)>,
     Json(input): Json<game_feedback::Request>,
 ) -> ApiResult {
-    write_db(db, move |c| {
-        game_feedback::request(c, game_feedback::Pair { game, repertoire }, input)
-    })
-    .await
+    api.request_feedback(game, repertoire, input).await
 }
-async fn job_views(State(db): State<App>) -> ViewResult {
-    optional_view(db, optional_read::Reader::GamesStatus, |c| {
-        job_store::views(c)
-    })
-    .await
+async fn job_views(State(api): State<Games>) -> ViewResult {
+    api.job_views().await
 }
-async fn start_job(State(db): State<App>, Json(input): Json<jobs::StartJob>) -> ApiResult {
-    write_db(db, move |c| {
-        Ok(json!({"id":job_store::start(c, jobs::NewJob::Command(input))?}))
-    })
-    .await
+async fn start_job(State(api): State<Games>, Json(input): Json<jobs::StartJob>) -> ApiResult {
+    api.start_job(input).await
 }
 
 #[derive(Deserialize)]
@@ -786,127 +611,73 @@ struct GamesUpload {
     pgn: String,
 }
 
-async fn upload_games(State(db): State<App>, Json(input): Json<GamesUpload>) -> ApiResult {
-    let username = jobs::valid_user(&input.username)
-        .map_err(ApiError)?
-        .to_owned();
-    let staging = db.staging.clone();
-    let staged = prepare(
-        &db.games_upload_staging,
-        || ApiError(uploads::Unavailable.into()),
-        move || staging.manual(&input.pgn),
-    )
-    .await?;
-    write_db(db, move |c| {
-        let id = job_store::start(
-            c,
-            jobs::NewJob::Upload {
-                username,
-                file: staged.id().to_owned(),
-            },
-        )?;
-        Ok(json!({"id":id}))
-    })
-    .await
+async fn upload_games(State(api): State<Games>, Json(input): Json<GamesUpload>) -> ApiResult {
+    api.upload_games(input).await
 }
 async fn retry_job(
-    State(db): State<App>,
+    State(api): State<Games>,
     UrlPath(id): UrlPath<i64>,
     Json(_): Json<Value>,
 ) -> ApiResult {
-    write_db(db, move |c| {
-        job_store::retry(c, id)?;
-        Ok(json!({"id":id}))
-    })
-    .await
+    api.retry_job(id).await
 }
-async fn settings(State(db): State<App>) -> ViewResult {
-    optional_view(db, optional_read::Reader::ProviderSettings, move |c| {
-        job_store::settings(c)
-    })
-    .await
+async fn settings(State(api): State<Games>) -> ViewResult {
+    api.settings().await
 }
 async fn save_settings(
-    State(db): State<App>,
+    State(api): State<Games>,
     Json(names): Json<std::collections::BTreeMap<String, String>>,
 ) -> ApiResult {
-    write_db(db, move |c| {
-        job_store::save_settings(c, names)?;
-        job_store::settings(c)
-    })
-    .await
+    api.save_settings(names).await
 }
-async fn new_opening_settings(State(db): State<App>) -> ViewResult {
-    optional_view(db, optional_read::Reader::OpeningSettings, |c| {
-        queue_store::new_opening_settings(c)
-    })
-    .await
+async fn new_opening_settings(State(api): State<Openings>) -> ViewResult {
+    api.new_opening_settings().await
 }
 
-async fn game_sync_settings(State(db): State<App>) -> ViewResult {
-    optional_view(db, optional_read::Reader::GameSyncSettings, |c| {
-        job_store::game_sync_settings(c)
-    })
-    .await
+async fn game_sync_settings(State(api): State<Games>) -> ViewResult {
+    api.game_sync_settings().await
 }
 
 async fn save_game_sync_settings(
-    State(db): State<App>,
+    State(api): State<Games>,
     Json(settings): Json<job_store::GameSyncSettings>,
 ) -> ApiResult {
-    write_db(db, move |c| job_store::save_game_sync_settings(c, settings)).await
+    api.save_game_sync_settings(settings).await
 }
 
 async fn save_new_opening_settings(
-    State(db): State<App>,
+    State(api): State<Openings>,
     Json(input): Json<queue::UpdateNewOpeningSettings>,
 ) -> ApiResult {
-    write_db(db, |c| queue_store::save_new_opening_settings(c, input)).await
+    api.save_new_opening_settings(input).await
 }
 
-async fn current(State(db): State<App>) -> ViewResult {
-    optional_view(db, optional_read::Reader::CurrentStudy, move |c| {
-        study_store::current(c)
-    })
-    .await
+async fn current(State(api): State<Study>) -> ViewResult {
+    api.current().await
 }
-async fn study_counts(State(db): State<App>) -> impl IntoResponse {
-    let response = optional_view(db, optional_read::Reader::Counts, review::counts)
-        .await
-        .into_response();
-    ([(axum::http::header::CACHE_CONTROL, "no-store")], response)
+async fn study_counts(State(api): State<Study>) -> impl IntoResponse {
+    api.study_counts().await
 }
 async fn add_study_new(
-    State(app): State<App>,
+    State(api): State<Study>,
     Json(command): Json<daily_store::add_new::Command>,
 ) -> ApiResult {
-    write_db(app, move |db| {
-        daily_store::add_new::submit(db, command, chrono::Utc::now().timestamp())
-    })
-    .await
+    api.add_study_new(command).await
 }
 async fn study_add_new_status(
-    State(app): State<App>,
+    State(api): State<Study>,
     UrlPath(request): UrlPath<String>,
 ) -> impl IntoResponse {
-    let response = optional_view(app, optional_read::Reader::StudyAddition, move |db| {
-        daily_store::add_new::status(db, &request)
-    })
-    .await
-    .into_response();
-    ([(axum::http::header::CACHE_CONTROL, "no-store")], response)
+    api.study_add_new_status(request).await
 }
-async fn next_review(State(db): State<App>, Json(input): Json<study::Next>) -> ApiResult {
-    write_db(db, move |c| review::next(c, input)).await
+async fn next_review(State(api): State<Study>, Json(input): Json<study::Next>) -> ApiResult {
+    api.next_review(input).await
 }
-async fn answer(State(db): State<App>, Json(input): Json<study::AnswerWire>) -> ApiResult {
-    write_db(db, move |c| review::answer(c, input.into())).await
+async fn answer(State(api): State<Study>, Json(input): Json<study::AnswerWire>) -> ApiResult {
+    api.answer(input).await
 }
-async fn pack_index(State(db): State<App>) -> ViewResult {
-    optional_view(db, optional_read::Reader::LichessPacks, |c| {
-        lichess_catalog::index(c)
-    })
-    .await
+async fn pack_index(State(api): State<Tactics>) -> ViewResult {
+    api.pack_index().await
 }
 #[derive(Deserialize)]
 struct PackCursor {
@@ -914,99 +685,47 @@ struct PackCursor {
     after: i64,
 }
 async fn pack_theme(
-    State(db): State<App>,
+    State(api): State<Tactics>,
     UrlPath(theme): UrlPath<String>,
     Query(page): Query<PackCursor>,
 ) -> ViewResult {
-    optional_view(db, optional_read::Reader::LichessPacks, move |c| {
-        lichess_catalog::theme(c, &theme, page.after)
-    })
-    .await
+    api.pack_theme(theme, page).await
 }
 async fn pack_members(
-    State(db): State<App>,
+    State(api): State<Tactics>,
     UrlPath((theme, band)): UrlPath<(String, i64)>,
 ) -> ViewResult {
-    optional_view(db, optional_read::Reader::LichessMembers, move |c| {
-        lichess_catalog::members(c, &theme, band)
-    })
-    .await
+    api.pack_members(theme, band).await
 }
-async fn pack_pending(State(db): State<App>, Query(page): Query<PackCursor>) -> ViewResult {
-    optional_view(db, optional_read::Reader::LichessPlays, move |c| {
-        full_line_store::pending(c, page.after)
-    })
-    .await
+async fn pack_pending(State(api): State<Tactics>, Query(page): Query<PackCursor>) -> ViewResult {
+    api.pack_pending(page).await
 }
-async fn pack_resume(State(db): State<App>, UrlPath(play): UrlPath<i64>) -> ViewResult {
-    optional_view(db, optional_read::Reader::LichessPlays, move |c| {
-        full_line_store::resume_tactics(c, play)
-    })
-    .await
+async fn pack_resume(State(api): State<Tactics>, UrlPath(play): UrlPath<i64>) -> ViewResult {
+    api.pack_resume(play).await
 }
-async fn pack_start(State(db): State<App>, Json(input): Json<lichess_play::Start>) -> ApiResult {
-    write_db(db, move |c| lichess_play::start(c, input)).await
+async fn pack_start(
+    State(api): State<Tactics>,
+    Json(input): Json<lichess_play::Start>,
+) -> ApiResult {
+    api.pack_start(input).await
 }
-async fn pack_move(State(db): State<App>, Json(input): Json<full_line::Move>) -> ApiResult {
-    write_db(db, move |c| {
-        review::move_full_line(
-            c,
-            input,
-            review::FullLineSurface::Tactics {
-                first_card: lichess_play::first_card,
-            },
-        )
-    })
-    .await
+async fn pack_move(State(api): State<Tactics>, Json(input): Json<full_line::Move>) -> ApiResult {
+    api.pack_move(input).await
 }
-async fn study_puzzle_move(State(db): State<App>, Json(input): Json<full_line::Move>) -> ApiResult {
-    write_db(db, move |c| {
-        review::move_full_line(c, input, review::FullLineSurface::Study)
-    })
-    .await
+async fn study_puzzle_move(
+    State(api): State<Study>,
+    Json(input): Json<full_line::Move>,
+) -> ApiResult {
+    api.study_puzzle_move(input).await
 }
 type ViewResult = std::result::Result<Response, ApiError>;
 
-async fn optional_view<T: Serialize + 'static>(
-    db: App,
-    reader: optional_read::Reader,
-    work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-) -> ViewResult {
-    let bytes = optional_read::read(reader, db.database.clone(), work)
-        .await
-        .map_err(ApiError)?;
-    Ok((
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        bytes,
-    )
-        .into_response())
+async fn context(State(api): State<Study>, UrlPath(id): UrlPath<i64>) -> ViewResult {
+    api.context(id).await
 }
 
-async fn context(State(db): State<App>, UrlPath(id): UrlPath<i64>) -> ViewResult {
-    optional_view(db, optional_read::Reader::StudyContext, move |c| {
-        let source = study_store::context_source(c, id)?;
-        let mut context = source.context;
-        if let (Some(repertoire), Some(version)) = (source.repertoire_id, source.answer_version)
-            && let Some((game, ply, played)) =
-                games::mismatch_context(c, &source.position_id, &repertoire, &version)?
-        {
-            context.game_id = Some(game);
-            context.ply = Some(ply);
-            context.played = Some(played);
-        }
-        Ok(context)
-    })
-    .await
-}
-
-async fn opponent_move(State(db): State<App>, UrlPath(id): UrlPath<i64>) -> ViewResult {
-    optional_view(db, optional_read::Reader::StudyContext, move |c| {
-        let Some(anchor) = study_store::game_anchor(c, id)? else {
-            return Ok(None);
-        };
-        games::preceding_move(c, &anchor.game_id, anchor.ply, &anchor.fen)
-    })
-    .await
+async fn opponent_move(State(api): State<Study>, UrlPath(id): UrlPath<i64>) -> ViewResult {
+    api.opponent_move(id).await
 }
 
 async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next: Next) -> Response {
@@ -1217,16 +936,7 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         )?
         .1
     };
-    let mut runtime = Runtime::new(db, writer, staging);
-    runtime.shutdown = shutdown;
-    match tactic_worker_socket::start(&runtime.database, runtime.writer.clone()) {
-        Ok(owner) => {
-            runtime.opening_engine = Some(opening_engine::Endpoint::new(&runtime.database, owner));
-        }
-        Err(error) => eprintln!("Tactic worker handoff unavailable: {error:#}"),
-    }
-    let shutdown = runtime.shutdown.clone();
-    let runtime = Arc::new(runtime);
+    let runtime = Arc::new(Runtime::new(db, writer, staging).with_workers(shutdown.clone()));
     let desktop_stop = shutdown.subscribe();
     let private_stop = shutdown.subscribe();
     let desktop = axum::serve(listener, router(&path, port, runtime.clone()))
@@ -1269,53 +979,65 @@ async fn wait_for_shutdown(mut signal: tokio::sync::watch::Receiver<bool>) {
 fn router(path: &Path, port: u16, app: App) -> Router {
     let pgn_body_limit = DefaultBodyLimit::max(PGN_BODY_LIMIT);
     common_routes(&app)
-        .route("/api/coverage", post(coverage::start))
-        .route("/api/coverage/{id}", get(coverage::read))
-        .route("/api/coverage/{id}/gaps", get(coverage::gaps))
-        .route("/api/coverage/{id}/studied", get(coverage::studied))
-        .route("/api/coverage/gaps/review", post(coverage::review::review))
-        .route("/api/coverage/{id}/apply", post(coverage::apply))
+        .route("/api/coverage", post(http_analysis::start_coverage))
+        .route("/api/coverage/{id}", get(http_analysis::coverage_report))
+        .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
+        .route(
+            "/api/coverage/{id}/studied",
+            get(http_analysis::coverage_studied),
+        )
+        .route("/api/coverage/gaps/review", post(http_analysis::review_gap))
+        .route(
+            "/api/coverage/{id}/apply",
+            post(http_analysis::apply_coverage),
+        )
         .route(
             "/api/coverage/preview",
-            post(gap_edit::preview).layer(DefaultBodyLimit::max(800 * 1024)),
+            post(http_analysis::preview_gap_edit).layer(DefaultBodyLimit::max(800 * 1024)),
         )
         .route(
             "/api/coverage/correct",
-            post(gap_edit::correct).layer(DefaultBodyLimit::max(800 * 1024)),
+            post(http_analysis::correct_gap).layer(DefaultBodyLimit::max(800 * 1024)),
         )
         .route(
             "/api/coverage/replace",
-            post(gap_edit::replace).layer(DefaultBodyLimit::max(800 * 1024)),
+            post(http_analysis::replace_gap).layer(DefaultBodyLimit::max(800 * 1024)),
         )
         .route(
             "/api/coverage/save",
-            post(gap_edit::save).layer(DefaultBodyLimit::max(800 * 1024)),
+            post(http_analysis::save_gap).layer(DefaultBodyLimit::max(800 * 1024)),
         )
-        .route("/api/coverage/save/{command}", get(gap_edit::progress))
+        .route(
+            "/api/coverage/save/{command}",
+            get(http_analysis::gap_save_progress),
+        )
         .route("/api/openings", get(openings).post(save_opening))
         .route("/api/openings/repertoires", get(repertoires))
         .route("/api/openings/repertoires/{id}/{color}", get(repertoire))
         .route(
             "/api/openings/similar-moves",
-            post(repertoire_similarity::browse),
+            post(http_analysis::browse_similar_moves),
         )
         .route(
             "/api/openings/study-review",
-            post(study_move_review::read).layer(DefaultBodyLimit::max(16 * 1024)),
+            post(http_analysis::study_move_review).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/openings/study-review/evidence",
-            post(study_move_review::evidence).layer(DefaultBodyLimit::max(16 * 1024)),
+            post(http_analysis::study_move_evidence).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/openings/study-review/preview",
-            post(study_move_review::preview).layer(DefaultBodyLimit::max(16 * 1024)),
+            post(http_analysis::preview_study_move_edit).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/openings/study-review/apply",
-            post(study_move_review::apply).layer(DefaultBodyLimit::max(16 * 1024)),
+            post(http_analysis::apply_study_move_edit).layer(DefaultBodyLimit::max(16 * 1024)),
         )
-        .route("/api/openings/engine-moves", post(opening_engine::browse))
+        .route(
+            "/api/openings/engine-moves",
+            post(http_analysis::browse_engine_moves),
+        )
         .route(
             "/api/openings/pgn",
             post(preview_opening).layer(pgn_body_limit),
@@ -1349,7 +1071,7 @@ fn router(path: &Path, port: u16, app: App) -> Router {
                 .route("/api/tactics", post(save_tactic))
                 .layer(pgn_body_limit)
                 .layer(middleware::from_fn_with_state(
-                    app.tactics_pgn_receive.clone(),
+                    app.tactics_pgn_receive(),
                     receive_pgn,
                 )),
         )
@@ -1369,7 +1091,7 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             post(upload_games)
                 .layer(pgn_body_limit)
                 .layer(middleware::from_fn_with_state(
-                    app.games_pgn_receive.clone(),
+                    app.games_pgn_receive(),
                     receive_pgn,
                 )),
         )
@@ -1417,7 +1139,7 @@ fn common_routes(app: &App) -> Router<App> {
                 .route("/api/tactics/import-options", post(puzzle_import_options))
                 .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
                 .layer(middleware::from_fn_with_state(
-                    app.tactics_pgn_receive.clone(),
+                    app.tactics_pgn_receive(),
                     receive_pgn,
                 )),
         )
@@ -1548,6 +1270,126 @@ mod preview_tests {
     use tokio::sync::oneshot;
 
     #[tokio::test]
+    async fn study_context_survives_busy_and_failed_games_enrichment() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("context.sqlite3");
+        let mut db = Database::init(&database)?;
+        let opening = serde_json::from_value(json!({
+            "name": "Context",
+            "color": "black",
+            "route": {"fen":chess::fen(&chess::position("")?), "moves":["e2e4","e7e5","g1f3","b8c6"]}
+        }))?;
+        catalog::save_opening(&db, &opening, None)?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        db.execute_batch(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+                 VALUES ('fixture','White','Black','black',zeroblob(8),'{}','*');
+             INSERT INTO mismatches(game_id,ply,position_id,repertoire_id,answer_version,played_move,detector_version)
+                 SELECT 'fixture',1,position_id,repertoire_id,answer_version,'c7c5',1
+                 FROM cards WHERE kind='opening';",
+        )?;
+        db.authorizer(Some(|call: AuthContext<'_>| match call.action {
+            AuthAction::Read {
+                table_name: "games" | "mismatches" | "jobs",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let application = Arc::new(Runtime::new(
+            database.clone(),
+            writer::Writer::start(db, None)?,
+            uploads::Staging::start(&database)?,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(
+            axum::serve(listener, router(root.path(), port, application)).into_future(),
+        );
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let base = format!("http://127.0.0.1:{port}/api/study");
+            let post = |path: &str, input: Value| {
+                client.post(format!("{base}/{path}")).json(&input).send()
+            };
+            let first: Value = post("next", json!({"after":null}))
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let context = format!("{base}/{}/context", first["attempt"]);
+            assert!(!client.get(&context).send().await?.status().is_success());
+            let command =
+                json!({"dataset":first["dataset"],"attempt":first["attempt"],"played":"e7e5"});
+            let accepted: Value = post("answer", command.clone())
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(accepted["rating"], "Good");
+            let read = || async {
+                Ok::<Value, anyhow::Error>(
+                    client
+                        .get(&context)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?,
+                )
+            };
+            let enriched = read().await?;
+            assert_eq!(enriched["lead_in"]["moves"], json!(["e2e4"]));
+            assert_eq!(enriched["game_id"], "fixture");
+            assert_eq!(enriched["played"], "c7c5");
+
+            let busy = optional_read::Reader::StudyGameContext
+                .slot()
+                .acquire()
+                .await?;
+            let base_context = read().await?;
+            assert_eq!(base_context["lead_in"], enriched["lead_in"]);
+            assert!(base_context["game_id"].is_null());
+            drop(busy);
+
+            // A bad optional partition must give the same successful response
+            // as temporary admission pressure, with the normal command effects.
+            let fault = Connection::open(&database)?;
+            fault.execute_batch("DROP TABLE mismatches")?;
+            assert_eq!(read().await?, base_context);
+            let next: Value = post(
+                "next",
+                json!({"after":first["attempt"],"dataset":first["dataset"]}),
+            )
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+            assert_ne!(next["attempt"], first["attempt"]);
+            assert!(next["attempt"].is_number());
+            let replay: Value = post("answer", command)
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(replay, accepted);
+            assert_eq!(
+                fault.query_row("SELECT count(*) FROM learning", [], |row| row
+                    .get::<_, i64>(0))?,
+                1
+            );
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
     async fn external_opening_miss_routes_are_absent_from_private_web() -> Result<()> {
         const HOST: &str = "lean.example.ts.net:10000";
         const ORIGIN: &str = "https://lean.example.ts.net:10000";
@@ -1637,7 +1479,7 @@ mod preview_tests {
         let post =
             |path: &str, body: Value| client.post(format!("{base}/{path}")).json(&body).send();
 
-        let writes_busy = app.content_preparation.clone().try_acquire_many_owned(2)?;
+        let writes_busy = app.test_content_slots().try_acquire_many_owned(2)?;
         let detected: Value = post("tactics/import-options", json!({"pgn":PGN}))
             .await?
             .error_for_status()?
@@ -1666,7 +1508,7 @@ mod preview_tests {
             json!(["f4e4", "e8d8", "e4d4", "h8e8", "e1f1"])
         );
 
-        app.writer
+        app.test_writer()
             .submit(true, |db| {
                 daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())
             })?
@@ -1895,14 +1737,14 @@ mod preview_tests {
                 &upload,
                 "tactics",
                 &tactic,
-                &app.games_pgn_receive,
+                &app.games_pgn_receive(),
             ),
             (
                 "tactics",
                 &tactic,
                 "games/uploads",
                 &upload,
-                &app.tactics_pgn_receive,
+                &app.tactics_pgn_receive(),
             ),
         ] {
             let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
@@ -1996,7 +1838,7 @@ mod preview_tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
 
-        let staging_slots = app.games_upload_staging.clone().try_acquire_many_owned(2)?;
+        let staging_slots = app.test_upload_slots().try_acquire_many_owned(2)?;
         let upload_payload = json!({"username":"Learner",
             "pgn":"[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 e5 1-0"});
         let blocked = post("games/uploads", upload_payload.clone()).await?;
@@ -2020,7 +1862,7 @@ mod preview_tests {
             post(route, payload).await?.error_for_status()?;
         }
         drop(staging_slots);
-        let content_slots = app.content_preparation.clone().try_acquire_many_owned(2)?;
+        let content_slots = app.test_content_slots().try_acquire_many_owned(2)?;
         let mut upload = post("games/uploads", upload_payload.clone()).await?;
         if upload.status() == StatusCode::SERVICE_UNAVAILABLE {
             assert_eq!(upload.json::<Value>().await?["code"], "staging_unavailable");
@@ -2028,7 +1870,7 @@ mod preview_tests {
             upload = post("games/uploads", upload_payload).await?;
         }
         upload.error_for_status()?;
-        app.writer
+        app.test_writer()
             .submit(true, |c| {
                 daily_store::prepare_test_day(c, chrono::Utc::now().timestamp())
             })?

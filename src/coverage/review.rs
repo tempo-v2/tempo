@@ -1,11 +1,11 @@
 //! Optional move evidence for one addressed Coverage gap.
 use crate::{
-    ApiError, App, chess, opening_engine, optional_read,
+    ApiError, chess, opening_engine, optional_read,
     repertoire_similarity::{self as similarity, Candidate, Example, PositionIr},
     tactic_worker_protocol::{EngineMode, EngineReply, EngineRequest, Root, Score, Side},
 };
 use anyhow::{Result, ensure};
-use axum::{Json, extract::State};
+use axum::Json;
 use pgn_reader::shakmaty::{Chess, Color, Position, san::SanPlus};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, time::Duration};
@@ -77,10 +77,7 @@ struct Choice {
     example: Option<Example>,
 }
 
-pub async fn review(
-    State(app): State<App>,
-    Json(address): Json<Address>,
-) -> Result<Json<Reply>, ApiError> {
+pub async fn review(app: GapReviewOperations, address: Address) -> Result<Json<Reply>, ApiError> {
     let result = match SLOT.try_acquire() {
         Ok(_permit) => {
             let work = inspect(&app.database, app.opening_engine.as_ref(), &address);
@@ -270,6 +267,24 @@ fn rank(board: &Chess, candidates: Option<Vec<Candidate>>, lines: Vec<Root>) -> 
         similarity_available,
         choices,
     })
+}
+
+#[derive(Clone)]
+pub(crate) struct GapReviewOperations {
+    database: std::path::PathBuf,
+    opening_engine: Option<crate::opening_engine::Endpoint>,
+}
+
+impl GapReviewOperations {
+    pub(crate) fn new(
+        database: std::path::PathBuf,
+        opening_engine: Option<crate::opening_engine::Endpoint>,
+    ) -> Self {
+        Self {
+            database,
+            opening_engine,
+        }
+    }
 }
 
 #[cfg(test)]

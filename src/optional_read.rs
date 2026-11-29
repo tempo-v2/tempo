@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const DEADLINE: Duration = Duration::from_millis(250);
+pub(crate) const DEADLINE: Duration = Duration::from_millis(250);
 const VM_BUDGET: u32 = 2_000_000;
 const CLOCK_CHECK_INTERVAL: u32 = 1_000;
 const MAX_JSON: usize = 2 * 1024 * 1024;
@@ -60,11 +60,13 @@ pub enum Reader {
     BookMissStatus,
     BookMissSettings,
     GameSyncSettings,
+    StudyGameContext,
+    StudyOpponentMove,
 }
 
 impl Reader {
-    fn slot(self) -> &'static Semaphore {
-        const LANES: usize = Reader::GameSyncSettings as usize + 1;
+    pub(super) fn slot(self) -> &'static Semaphore {
+        const LANES: usize = Reader::StudyOpponentMove as usize + 1;
         static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
         &SLOTS[self as usize]
     }
@@ -72,7 +74,11 @@ impl Reader {
     fn hides_read_errors(self) -> bool {
         matches!(
             self,
-            Self::Counts | Self::StudyContext | Self::GamesStatus | Self::Repertoires
+            Self::Counts
+                | Self::StudyContext
+                | Self::StudyOpponentMove
+                | Self::GamesStatus
+                | Self::Repertoires
         )
     }
 }
@@ -90,17 +96,23 @@ pub async fn read_until<T: Serialize + 'static>(
     database: PathBuf,
     work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
 ) -> Result<Vec<u8>> {
-    read_projected(reader, database, work, |value, deadline, cancelled| {
-        let mut output = JsonBody {
-            bytes: Vec::new(),
-            deadline,
-            cancelled,
-        };
-        serde_json::to_writer(&mut output, &value).map_err(|_| Unavailable)?;
-        ensure!(Instant::now() < deadline, Unavailable);
-        Ok(output.bytes)
-    })
-    .await
+    project_before(reader, database, Instant::now() + DEADLINE, work, encode).await
+}
+
+/// Serialize while the read's deadline and response size limit still apply.
+pub(crate) fn encode<T: Serialize>(
+    value: T,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Vec<u8>> {
+    let mut output = JsonBody {
+        bytes: Vec::new(),
+        deadline,
+        cancelled,
+    };
+    serde_json::to_writer(&mut output, &value).map_err(|_| Unavailable)?;
+    ensure!(Instant::now() < deadline, Unavailable);
+    Ok(output.bytes)
 }
 
 /// Intermediates bounded by the addressed operation's own row and field limits.
@@ -109,16 +121,24 @@ pub async fn read_value<T: Send + 'static>(
     database: PathBuf,
     work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    read_projected(reader, database, work, |value, _, _| Ok(value)).await
+    project_before(
+        reader,
+        database,
+        Instant::now() + DEADLINE,
+        work,
+        |value, _, _| Ok(value),
+    )
+    .await
 }
 
-async fn read_projected<T: 'static, U: Send + 'static>(
+pub(crate) async fn project_before<T: 'static, U: Send + 'static>(
     reader: Reader,
     database: PathBuf,
+    deadline: Instant,
     work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
     project: impl FnOnce(T, Instant, Arc<AtomicBool>) -> Result<U> + Send + 'static,
 ) -> Result<U> {
-    run(reader.slot(), DEADLINE, move |deadline, cancelled| {
+    run_before(reader.slot(), deadline, move |deadline, cancelled| {
         let mut db =
             Database::read_with_busy_timeout(&database, Duration::ZERO).map_err(|_| Unavailable)?;
         limit_query(&db, deadline, VM_BUDGET, cancelled.clone());
@@ -181,12 +201,21 @@ impl Drop for CancelRead {
     }
 }
 
+#[cfg(test)]
 async fn run<T: Send + 'static>(
     slot: &'static Semaphore,
     timeout: Duration,
     work: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let deadline = Instant::now() + timeout;
+    run_before(slot, Instant::now() + timeout, work).await
+}
+
+async fn run_before<T: Send + 'static>(
+    slot: &'static Semaphore,
+    deadline: Instant,
+    work: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    ensure!(Instant::now() < deadline, Unavailable);
     let permit = slot.try_acquire().map_err(|_| Unavailable)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();

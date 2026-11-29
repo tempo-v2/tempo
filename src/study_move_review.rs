@@ -1,14 +1,14 @@
 //! Optional, version-bound evidence and Openings edits for an accepted Study decision.
 use crate::{
-    ApiError, ApiResult, App, Database, catalog, chess, gap_pgn, opening_engine,
+    ApiError, ApiResult, Database, catalog, chess, gap_pgn, opening_engine,
     opening_replacement::{self, Replacement},
     optional_read::{self, Reader},
     prepare, repertoire_similarity as similarity, study_store,
     tactic_worker_protocol::{EngineMode, EngineReply, EngineRequest},
-    write_db, writer,
+    writer,
 };
 use anyhow::{Result, ensure};
-use axum::{Json, extract::State};
+use axum::Json;
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -71,7 +71,7 @@ fn matching(db: &Connection, basis: &Basis) -> Result<study_store::CompletedOpen
     Ok(issued)
 }
 
-pub async fn read(State(app): State<App>, Json(address): Json<Address>) -> ApiResult {
+pub async fn read(app: ReviewOperations, address: Address) -> ApiResult {
     optional_read::read_value(
         Reader::StudyMoveReview,
         app.database.clone(),
@@ -119,7 +119,7 @@ pub struct Evidence {
     source: Source,
 }
 
-pub async fn evidence(State(app): State<App>, Json(input): Json<Evidence>) -> ApiResult {
+pub async fn evidence(app: ReviewOperations, input: Evidence) -> ApiResult {
     let basis = input.basis.clone();
     let value = match input.source {
         Source::Engine => {
@@ -240,7 +240,7 @@ fn plan(db: &Connection, edit: &Edit) -> Result<Replacement> {
     )
 }
 
-pub async fn preview(State(app): State<App>, Json(edit): Json<Edit>) -> ApiResult {
+pub async fn preview(app: ReviewOperations, edit: Edit) -> ApiResult {
     let path = app.database.clone();
     let basis = edit.basis.clone();
     let result = prepare(
@@ -283,7 +283,7 @@ pub struct Confirm {
     command: String,
 }
 
-pub async fn apply(State(app): State<App>, Json(input): Json<Confirm>) -> ApiResult {
+pub async fn apply(app: ReviewOperations, input: Confirm) -> ApiResult {
     let command = input.edit.command().map_err(ApiError)?;
     if input.command != command {
         return Err(ApiError(anyhow::anyhow!(
@@ -310,7 +310,10 @@ pub async fn apply(State(app): State<App>, Json(input): Json<Confirm>) -> ApiRes
     .await?;
     match prepared {
         Ok((edit, replacement)) => {
-            write_db(app, move |db| commit(db, &edit, &command, &replacement)).await
+            crate::application::accept(&app.writer, move |db| {
+                commit(db, &edit, &command, &replacement)
+            })
+            .await
         }
         Err(prior) => Ok(Json(prior)),
     }
@@ -337,6 +340,30 @@ fn commit(
     );
     tx.commit()?;
     Ok(receipt)
+}
+
+#[derive(Clone)]
+pub(crate) struct ReviewOperations {
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    opening_engine: Option<crate::opening_engine::Endpoint>,
+}
+
+impl ReviewOperations {
+    pub(crate) fn new(
+        database: std::path::PathBuf,
+        writer: crate::writer::Writer,
+        content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+        opening_engine: Option<crate::opening_engine::Endpoint>,
+    ) -> Self {
+        Self {
+            database,
+            writer,
+            content_preparation,
+            opening_engine,
+        }
+    }
 }
 
 #[cfg(test)]

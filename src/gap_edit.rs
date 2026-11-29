@@ -1,10 +1,12 @@
 use crate::opening_replacement::receipt;
 use crate::{
-    ApiError, ApiResult, App, Database, catalog, chess, coverage, gap_pgn, opening_replacement,
-    prepare, write_db, writer,
+    ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, prepare,
+    writer,
 };
 use anyhow::{Result, ensure};
-use axum::{Json, extract::State};
+use axum::Json;
+#[cfg(test)]
+use axum::extract::State;
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -320,7 +322,7 @@ fn describe_conflict(
     })
 }
 
-async fn prepare_edit(app: &App, draft: Draft) -> Result<Edit, ApiError> {
+async fn prepare_edit(app: &EditOperations, draft: Draft) -> Result<Edit, ApiError> {
     let path = app.database.clone();
     prepare(
         &app.content_preparation,
@@ -341,7 +343,7 @@ pub struct Preview {
     replacements: opening_replacement::Choices,
 }
 
-pub async fn preview(State(app): State<App>, Json(input): Json<Preview>) -> ApiResult {
+pub async fn preview(app: EditOperations, input: Preview) -> ApiResult {
     if input.replacements.is_empty() {
         let edit = prepare_edit(&app, input.draft).await?;
         check_fresh(&app, edit.repertoire, edit.revision).await?;
@@ -466,7 +468,7 @@ pub struct Replace {
     line_revision: i64,
 }
 
-pub async fn replace(State(app): State<App>, Json(input): Json<Replace>) -> ApiResult {
+pub async fn replace(app: EditOperations, input: Replace) -> ApiResult {
     let identity = replacement_id(
         &input.draft,
         &input.replacements,
@@ -521,7 +523,10 @@ pub async fn replace(State(app): State<App>, Json(input): Json<Replace>) -> ApiR
     .await?;
     match prepared {
         Ok((edit, replacement)) => {
-            write_db(app, move |c| commit_replacement(c, edit, replacement)).await
+            crate::application::accept(&app.writer, move |c| {
+                commit_replacement(c, edit, replacement)
+            })
+            .await
         }
         Err(prior) => Ok(Json(prior)),
     }
@@ -557,7 +562,11 @@ fn commit_replacement(
     Ok(reply)
 }
 
-async fn check_fresh(app: &App, repertoire: String, revision: i64) -> Result<(), ApiError> {
+async fn check_fresh(
+    app: &EditOperations,
+    repertoire: String,
+    revision: i64,
+) -> Result<(), ApiError> {
     let path = app.database.clone();
     let current = tokio::task::spawn_blocking(move || {
         coverage::revision(&Database::read(&path)?, &repertoire)
@@ -578,7 +587,7 @@ pub struct Correct {
     movement: Option<String>,
 }
 
-pub async fn correct(State(app): State<App>, Json(input): Json<Correct>) -> ApiResult {
+pub async fn correct(app: EditOperations, input: Correct) -> ApiResult {
     use anyhow::Context;
     let path = app.database.clone();
     let (repertoire, revision, result) = prepare(
@@ -635,7 +644,7 @@ pub struct Save {
     command: String,
 }
 
-pub async fn save(State(app): State<App>, Json(input): Json<Save>) -> ApiResult {
+pub async fn save(app: EditOperations, input: Save) -> ApiResult {
     let identity = chess::id(&[
         "gap-save-v1",
         &serde_json::to_string(&input.draft).map_err(|e| ApiError(e.into()))?,
@@ -654,7 +663,7 @@ pub async fn save(State(app): State<App>, Json(input): Json<Save>) -> ApiResult 
     }
     let edit = prepare_edit(&app, input.draft).await?;
     if !edit.batched {
-        return write_db(app, move |c| commit(c, edit, true)).await;
+        return crate::application::accept(&app.writer, move |c| commit(c, edit, true)).await;
     }
     static BATCH_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = BATCH_SLOT
@@ -894,19 +903,41 @@ fn batch_turn(
     Ok(result)
 }
 
-pub async fn progress(
-    State(app): State<App>,
-    axum::extract::Path(command): axum::extract::Path<String>,
-) -> crate::ViewResult {
-    crate::optional_view(app, crate::optional_read::Reader::Coverage, move |c| {
-        Ok(c.query_row(
-            "SELECT line,total FROM gap_batch WHERE command=?1",
-            [&command],
-            |row| Ok(json!({"finished":row.get::<_,usize>(0)?,"total":row.get::<_,usize>(1)?})),
-        )
-        .optional()?)
-    })
+pub async fn progress(app: EditOperations, command: String) -> crate::ViewResult {
+    crate::application::read_view(
+        app.database.clone(),
+        crate::optional_read::Reader::Coverage,
+        move |c| {
+            Ok(c.query_row(
+                "SELECT line,total FROM gap_batch WHERE command=?1",
+                [&command],
+                |row| Ok(json!({"finished":row.get::<_,usize>(0)?,"total":row.get::<_,usize>(1)?})),
+            )
+            .optional()?)
+        },
+    )
     .await
+}
+
+#[derive(Clone)]
+pub(crate) struct EditOperations {
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl EditOperations {
+    pub(crate) fn new(
+        database: std::path::PathBuf,
+        writer: crate::writer::Writer,
+        content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        Self {
+            database,
+            writer,
+            content_preparation,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1149,10 +1180,14 @@ mod tests {
             crate::uploads::Staging::start(&database)?,
         ));
         let request = |value: Value| serde_json::from_value::<Replace>(value).unwrap();
-        let old = replace(State(app.clone()), Json(request(confirmation.clone()))).await;
+        let old = crate::http_analysis::replace_gap(
+            State(axum::extract::FromRef::from_ref(&app)),
+            Json(request(confirmation.clone())),
+        )
+        .await;
         assert!(old.err().unwrap().0.is::<Stale>());
-        let view = preview(
-            State(app.clone()),
+        let view = crate::http_analysis::preview_gap_edit(
+            State(axum::extract::FromRef::from_ref(&app)),
             Json(Preview {
                 draft: draft.clone(),
                 replacements: choices.clone(),
@@ -1163,14 +1198,20 @@ mod tests {
         .0;
         assert_eq!(view["replacement"]["impact"].as_array().unwrap().len(), 3);
         let confirmed = json!({"draft":draft,"replacements":choices,"command":view["replacement"]["command"],"revision":view["replacement"]["revision"],"line_revision":view["replacement"]["line_revision"]});
-        let first = replace(State(app.clone()), Json(request(confirmed.clone())))
-            .await
-            .map_err(|e| e.0)?
-            .0;
-        let retry = replace(State(app.clone()), Json(request(confirmed)))
-            .await
-            .map_err(|e| e.0)?
-            .0;
+        let first = crate::http_analysis::replace_gap(
+            State(axum::extract::FromRef::from_ref(&app)),
+            Json(request(confirmed.clone())),
+        )
+        .await
+        .map_err(|e| e.0)?
+        .0;
+        let retry = crate::http_analysis::replace_gap(
+            State(axum::extract::FromRef::from_ref(&app)),
+            Json(request(confirmed)),
+        )
+        .await
+        .map_err(|e| e.0)?
+        .0;
         assert_eq!(first, retry);
         let mut c = Database::open(&database)?;
         for id in [&repertoire, &other, &sibling] {

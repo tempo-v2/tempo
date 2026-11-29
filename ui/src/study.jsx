@@ -201,7 +201,6 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const waiting = useRef(false);
   const retry = useRef(null);
   const nextButton = useRef(null);
-  const opponentRead = useRef(null);
   const currentRead = useRef(null);
   async function loadCurrent() {
     currentRead.current?.abort();
@@ -310,7 +309,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   useEffect(() => {
     if (!attemptKey || card.kind === "opening" || card.activity_mode === "full_line") return;
     const request = new AbortController();
-    opponentRead.current = readView(`study/${card.attempt}/opponent-move`, request.signal)
+    readView(`study/${card.attempt}/opponent-move`, request.signal)
       .then((move) => {
         if (!request.signal.aborted && move) {
           setOpponent({ key: attemptKey, move: [move.slice(0, 2), move.slice(2, 4)] });
@@ -318,7 +317,6 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
       }).catch(() => {});
     return () => {
       request.abort();
-      opponentRead.current = null;
     };
   }, [attemptKey, card?.kind, card?.activity_mode]);
 
@@ -326,9 +324,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     setSource(null);
     if (!card?.result) return;
     const request = new AbortController();
-    Promise.resolve(opponentRead.current).then(async () => {
-      if (request.signal.aborted) return;
-      const result = await readView(`study/${card.attempt}/context`, request.signal);
+    readView(`study/${card.attempt}/context`, request.signal).then((result) => {
       if (!request.signal.aborted) setSource({ key: attemptKey, result });
     }).catch(() => {});
     return () => request.abort();

@@ -1,10 +1,9 @@
 //! Forward optional one-position analysis to the local Stockfish companion.
 use crate::{
-    ApiError, App, ViewResult, chess, repertoire_similarity::PositionIr,
-    tactic_worker_protocol as wire,
+    ApiError, ViewResult, chess, repertoire_similarity::PositionIr, tactic_worker_protocol as wire,
 };
 use anyhow::{Result, ensure};
-use axum::{Json, extract::State, response::IntoResponse};
+use axum::{Json, response::IntoResponse};
 use pgn_reader::shakmaty::{Chess, Color, Position};
 use std::{
     io,
@@ -54,6 +53,7 @@ pub fn rank_roots(board: &Chess, mut lines: Vec<wire::Root>) -> Result<Vec<wire:
 
 static SLOT: Semaphore = Semaphore::const_new(1);
 
+#[derive(Clone)]
 pub struct Endpoint {
     path: PathBuf,
     owner: u32,
@@ -85,7 +85,7 @@ pub struct BrowseRequest {
     fen: String,
 }
 
-pub async fn browse(State(app): State<App>, Json(request): Json<BrowseRequest>) -> ViewResult {
+pub async fn browse(app: EngineBrowse, request: BrowseRequest) -> ViewResult {
     PositionIr::parse(&request.fen).map_err(|error| ApiError(error.into()))?;
     Ok(Json(
         evaluate(
@@ -121,5 +121,16 @@ pub async fn evaluate(
     match result {
         Ok(Ok(reply)) => reply,
         _ => wire::EngineReply::Unavailable,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct EngineBrowse {
+    opening_engine: Option<crate::opening_engine::Endpoint>,
+}
+
+impl EngineBrowse {
+    pub(crate) fn new(opening_engine: Option<crate::opening_engine::Endpoint>) -> Self {
+        Self { opening_engine }
     }
 }

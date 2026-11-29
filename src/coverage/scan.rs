@@ -1,7 +1,7 @@
 use super::{CURRENT_MODEL, Forecast, Projection, Scan, revision};
-use crate::{ApiError, ApiResult, App, Database, catalog, chess, db};
+use crate::{ApiError, ApiResult, Database, catalog, chess, db};
 use anyhow::{Context, Result, ensure};
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, http::StatusCode};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Serialize;
 use serde_json::json;
@@ -185,7 +185,7 @@ async fn evaluate(mut command: Command, input: Vec<u8>, life: &Lifetime) -> Resu
     result
 }
 
-fn run(app: App, mut scan: Scan, life: Lifetime) -> Result<String> {
+fn run(app: ScanOperations, mut scan: Scan, life: Lifetime) -> Result<String> {
     ensure!(
         scan.through > 0 && scan.through <= 100 && scan.route.moves.len() <= 200,
         "Choose a horizon from 1 to 100 and a starting line of at most 200 plies."
@@ -258,7 +258,7 @@ fn run(app: App, mut scan: Scan, life: Lifetime) -> Result<String> {
     runtime.block_on(reply.wait())
 }
 
-pub async fn start(State(app): State<App>, Json(scan): Json<Scan>) -> ApiResult {
+pub async fn start(app: ScanOperations, scan: Scan) -> ApiResult {
     let permit = SLOT
         .try_acquire()
         .map_err(|_| ApiError(ScanFailure::Busy.into()))?;
@@ -279,6 +279,27 @@ pub async fn start(State(app): State<App>, Json(scan): Json<Scan>) -> ApiResult 
         .map_err(|e| ApiError(e.into()))?;
     drop(owner);
     Ok(Json(json!({"id":result.map_err(ApiError)?})))
+}
+
+#[derive(Clone)]
+pub(crate) struct ScanOperations {
+    database: std::path::PathBuf,
+    writer: crate::writer::Writer,
+    shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+impl ScanOperations {
+    pub(crate) fn new(
+        database: std::path::PathBuf,
+        writer: crate::writer::Writer,
+        shutdown: tokio::sync::watch::Sender<bool>,
+    ) -> Self {
+        Self {
+            database,
+            writer,
+            shutdown,
+        }
+    }
 }
 
 #[cfg(test)]
