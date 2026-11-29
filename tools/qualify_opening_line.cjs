@@ -118,6 +118,28 @@ async function journey(base) {
         await playable();
         continue;
       }
+      if (index === 2 && !phone) {
+        let committed;
+        await page.route(path, async route => {
+          const result = await route.fetch();
+          const corrupted = await result.json();
+          committed = route.request().postDataJSON();
+          assert.equal(corrupted.view.opening.feedback.rating, "Again");
+          delete corrupted.view.opening.feedback.repeat;
+          await route.fulfill({ response: result, json: corrupted });
+        }, { times: 1 });
+        await move(page, "b5c4");
+        await retry.waitFor();
+        assert.equal(assessed(), 2);
+        const exact = waitForAction("play");
+        await press(retry);
+        assert.deepEqual((await exact).request().postDataJSON(), committed);
+        await button(page, "Continue").waitFor();
+        await press(button(page, "Continue"));
+        await onMove(5);
+        await playable();
+        continue;
+      }
       const response = waitForAction("play");
       await move(page, move_);
       const accepted = (await (await response).json()).view.opening;
@@ -151,10 +173,10 @@ async function journey(base) {
     await press(button(page, "Continue"));
     await onMove(2);
     await press(button(page, "Leave line"));
-    await button(page, "Check deck").waitFor();
+    await button(page, phone ? "Check deck" : "Reveal answer").waitFor();
     assert.equal(assessed(), 3);
     assert.deepEqual(errors, []);
-    console.log(`${mode}: continuous board, ${phone ? "undelivered" : "accepted"} answer replay, advance-only retry, 3 grades, ungraded replay and correction reload`);
+    console.log(`${mode}: continuous board, ${phone ? "undelivered" : "accepted"} answer replay, advance-only retry, 3 grades, ungraded replay and correction reload${phone ? "" : ", malformed Good/Again recovery and marked move review"}`);
   } finally {
     await browser.close();
   }
