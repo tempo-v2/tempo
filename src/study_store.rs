@@ -7,13 +7,18 @@ pub(crate) const EXTERNAL_OPENING_MISS_V1_RESULT: &str =
     r#"{"surface":"external_opening_miss_v1"}"#;
 
 pub fn current(db: &Connection) -> Result<Option<Review>> {
+    if let Some(opening) = crate::opening_line::current(db)? {
+        return Ok(Some(opening));
+    }
     let row = db
         .query_row(
-            "SELECT a.id,c.kind,c.title,c.color,c.fen,a.result,a.submission,c.context,c.played_move,
+            "SELECT a.id,c.kind,c.title,c.color,c.fen,a.result,a.submission,
+                CASE WHEN setup.attempt IS NULL THEN c.context ELSE setup.route END,c.played_move,
                 CASE WHEN c.kind='opening' AND a.result IS NULL
                     AND NOT EXISTS (SELECT 1 FROM learning WHERE card_id=a.card_id)
                     THEN coalesce(a.issued_answers,c.answers) END
-        FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id",
+        FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id
+         LEFT JOIN study_opening_setup setup ON setup.attempt=a.id",
             [],
             |r| {
                 Ok((
@@ -99,6 +104,13 @@ pub(crate) fn state(db: &Connection) -> Result<(Option<i64>, Option<String>)> {
 }
 
 pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
+    if let Some(card) = crate::opening_line::unanswered_card(db)? {
+        return Ok(Some(card));
+    }
+    ordinary_unanswered_card(db)
+}
+
+pub fn ordinary_unanswered_card(db: &Connection) -> Result<Option<String>> {
     Ok(db
         .query_row(
             "SELECT a.card_id FROM study s JOIN attempts a ON a.id=s.active WHERE a.result IS NULL",
@@ -129,11 +141,20 @@ pub fn begin_next(db: &Connection, input: &Next) -> Result<NextState> {
     Ok(NextState::Select { previous_kind })
 }
 
+#[cfg(test)]
 pub fn issue(db: &Connection, card: Option<(&str, &str)>) -> Result<()> {
+    issue_at(db, card, chrono::Utc::now().timestamp())
+}
+
+pub fn issue_at(db: &Connection, card: Option<(&str, &str)>, now: i64) -> Result<()> {
     if let Some((id, kind)) = card {
         db.execute("INSERT INTO attempts(card_id) VALUES (?1)", [id])?;
         let attempt = db.last_insert_rowid();
         crate::full_line_store::issue_review(db, id, attempt)?;
+        if kind == "opening" {
+            let day = crate::daily_store::day_at(now)?;
+            crate::opening_review_store::setup(db, attempt, id, &day, now)?;
+        }
         db.execute(
             "UPDATE study SET active=?1,last_kind=?2",
             params![attempt, kind],
@@ -173,6 +194,14 @@ pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerSta
         Conflict::FullSolution
     );
     reject_external_assessment(db, input.attempt)?;
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM opening_line_assessment WHERE attempt=?1)",
+            [input.attempt],
+            |r| r.get::<_, bool>(0),
+        )?,
+        Conflict::Attempt
+    );
     type IssuedRow = (
         String,
         Option<String>,
@@ -275,8 +304,10 @@ type ContextRow = (
 pub fn context_source(db: &Connection, attempt: i64) -> Result<ContextSource> {
     reject_external_assessment(db, attempt)?;
     let row: ContextRow = db.query_row(
-        "SELECT c.position_id,c.repertoire_id,c.answer_version,c.context,c.source_game_id,c.source_ply
+        "SELECT c.position_id,c.repertoire_id,c.answer_version,
+            CASE WHEN setup.attempt IS NULL THEN c.context ELSE setup.route END,c.source_game_id,c.source_ply
             FROM attempts a JOIN cards c ON c.id=a.card_id
+            LEFT JOIN study_opening_setup setup ON setup.attempt=a.id
             WHERE a.id=?1 AND a.result IS NOT NULL",
         [attempt],
         |r| {
@@ -319,8 +350,11 @@ pub(crate) fn completed_opening(db: &Connection, attempt: i64) -> Result<Option<
     let row = db
         .query_row(
             "SELECT c.id,c.repertoire_id,c.position_id,c.answer_version,c.color,c.fen,a.result
-         FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id
-         WHERE a.id=?1 AND a.result IS NOT NULL AND c.kind='opening'",
+         FROM attempts a JOIN cards c ON c.id=a.card_id
+         WHERE a.id=?1 AND a.result IS NOT NULL AND c.kind='opening'
+           AND (a.id=(SELECT active FROM study)
+             OR a.id=(SELECT r.assessment FROM opening_line_current x
+                      JOIN opening_line_run r ON r.id=x.run WHERE r.practice=0))",
             [attempt],
             |r| {
                 Ok((

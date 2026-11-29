@@ -104,22 +104,22 @@ pub fn compile_openings(
                 && line.route.moves.len() <= chess::MAX_PLIES,
             "Invalid saved opening route scope"
         );
-        let mut board = chess::position(&line.route.fen)?;
+        let start = chess::position(&line.route.fen)?;
         let mut route = include_forecast.then(|| ForecastRoute {
             repertoire: line.repertoire.clone(),
             color: line.color.clone(),
-            fen: chess::fen(&board),
+            fen: chess::fen(&start),
             moves: Vec::with_capacity(line.route.moves.len()),
             decisions: Vec::new(),
         });
         let mut parents = BTreeSet::<&str>::new();
         let mut recorded = HashSet::new();
         let mut complete = true;
-        for (ply, input) in line.route.moves.iter().enumerate() {
-            let movement = chess::parse_move(&board, input)?;
+        chess::visit_route(&line.route, |ply, board, movement| {
+            ensure!(!stop(), "Opening projection expired");
             let canonical = chess::uci(movement);
             if chess::color_name(board.turn()) == line.color {
-                let position = chess::position_id(&board);
+                let position = chess::position_id(board);
                 let reply = current.get(&(line.repertoire.as_str(), position.as_str()));
                 if let Some(reply) = reply.filter(|reply| reply.answer == canonical) {
                     if let Some(route) = &mut route {
@@ -150,11 +150,11 @@ pub fn compile_openings(
                     complete = false;
                 }
             }
-            board.play_unchecked(movement);
             if let Some(route) = &mut route {
                 route.moves.push(canonical);
             }
-        }
+            Ok(())
+        })?;
         if let Some(route) = route {
             routes.push(route);
         }

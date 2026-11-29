@@ -8,6 +8,7 @@ use crate::{
     daily_openings::{self, ForecastReply, Projection, Reply, SavedLine},
     daily_plan::{self, Candidate, Group, Prerequisites, Selection},
     db::{self, Database},
+    opening_review_store,
     writer::Writer,
 };
 use anyhow::{Context, Result, ensure};
@@ -35,7 +36,7 @@ impl std::fmt::Display for Preparing {
 }
 impl std::error::Error for Preparing {}
 
-fn day_at(now: i64) -> Result<String> {
+pub(crate) fn day_at(now: i64) -> Result<String> {
     Ok(DateTime::from_timestamp(now, 0)
         .context("Invalid Study clock")?
         .with_timezone(&Local)
@@ -190,10 +191,61 @@ fn taking_new(db: &Connection) -> Result<bool> {
     )
 }
 
-struct FreshChoice {
-    card: String,
-    kind: String,
+pub(crate) struct FreshChoice {
+    pub card: String,
+    pub kind: String,
+    pub group: Group,
+    pub generation: Option<i64>,
+    day: String,
+    previous_balance: i64,
     balance: i64,
+}
+
+struct ReadyWork {
+    openings: bool,
+    tactics: bool,
+    openings_pending: bool,
+    tactics_pending: bool,
+    opening_reviews_ready: bool,
+    reviews: i64,
+    introductions: i64,
+}
+
+fn ready_work(db: &Connection, day: &Day) -> Result<ReadyWork> {
+    let clock = clock(db)?;
+    let openings_enabled = day.opening_limit != 0 && taking_new(db)?;
+    let opening_ready = day.openings_ready(&clock)
+        && (!openings_enabled || pending_unlock(db, day.opening_head)?.is_none());
+    let tactic_ready = day.tactics == Some(clock.tactics);
+    let openings = openings_enabled && opening_ready;
+    let tactics = day.tactic_limit != 0 && tactic_ready;
+    let reviews: i64 = db
+        .prepare_cached("SELECT remaining FROM daily_due_size WHERE day=?1 AND generation=?2")?
+        .query_row((&day.key, day.due_head), |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+    let carryover = carried_reviews(db, day)?;
+    let size = |kind| lane_size(db, day, kind).map(|(_, ready)| ready);
+    Ok(ReadyWork {
+        openings,
+        tactics,
+        openings_pending: !opening_ready
+            && (openings_enabled || has_unseen_opening_commitment(db)?),
+        tactics_pending: day.tactic_limit != 0 && !tactic_ready,
+        opening_reviews_ready: grouped_head_current(db, day, &clock)?,
+        reviews: reviews + carryover,
+        introductions: if openings { size("opening")? } else { 0 }
+            + if tactics { size("tactic")? } else { 0 },
+    })
+}
+
+fn carried_reviews(db: &Connection, day: &Day) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM opening_review_claim g CROSS JOIN prepared_queue p ON p.card_id=g.card
+         WHERE g.day<>?1 AND p.active=1 AND p.schedule_version=g.schedule AND NOT EXISTS(
+            SELECT 1 FROM daily_due WHERE day=?1 AND generation=?2 AND card_id=g.card)",
+        (&day.key, day.due_head), |r| r.get(0),
+    )?)
 }
 
 fn select(db: &Connection, day: &Day, previous: Option<&str>) -> Result<Option<FreshChoice>> {
@@ -202,34 +254,25 @@ fn select(db: &Connection, day: &Day, previous: Option<&str>) -> Result<Option<F
     } else {
         ["opening", "tactic"]
     };
-    let clock = clock(db)?;
-    let openings_enabled = day.opening_limit != 0 && taking_new(db)?;
-    let opening_ready = day.openings_ready(&clock)
-        && (!openings_enabled || pending_unlock(db, day.opening_head)?.is_none());
-    let tactic_ready = day.tactics == Some(clock.tactics);
-    let new_openings = openings_enabled && opening_ready;
-    let new_tactics = day.tactic_limit != 0 && tactic_ready;
-
-    let reviews = db
-        .prepare_cached("SELECT remaining FROM daily_due_size WHERE day=?1 AND generation=?2")?
-        .query_row((&day.key, day.due_head), |r| r.get(0))
-        .optional()?
-        .unwrap_or(0);
-    let size = |kind| lane_size(db, day, kind).map(|(_, ready)| ready);
-    let openings = if new_openings { size("opening")? } else { 0 };
-    let tactics = if new_tactics { size("tactic")? } else { 0 };
-    let (preferred, balance) =
-        daily_plan::mix(&day.key, day.mix_balance, reviews, openings + tactics);
+    let ready = ready_work(db, day)?;
+    let (preferred, balance) = daily_plan::mix(
+        &day.key,
+        day.mix_balance,
+        ready.reviews,
+        ready.introductions,
+    );
     for group in [preferred, preferred.other()] {
         for kind in kinds {
             let card = match group {
-                Group::Review if day.due_head.is_some() => db.prepare_cached(
+                Group::Review if day.due_head.is_some() && (kind != "opening" || ready.opening_reviews_ready) => db.prepare_cached(
                     "SELECT d.card_id FROM daily_due d CROSS JOIN prepared_queue p ON p.card_id=d.card_id
                      WHERE d.day=?1 AND d.generation=?2 AND d.kind=?3 AND p.active=1 AND p.reserved=0
-                       AND p.schedule_version=d.schedule_version ORDER BY d.ordinal LIMIT 1",
+                       AND p.schedule_version=d.schedule_version
+                       AND NOT EXISTS(SELECT 1 FROM opening_review_claim WHERE card=d.card_id)
+                     ORDER BY d.ordinal LIMIT 1",
                 )?.query_row((&day.key, day.due_head, kind), |r| r.get(0)).optional()?,
-                Group::Introduction if (kind == "opening" && new_openings)
-                    || (kind == "tactic" && new_tactics) => db.prepare_cached(
+                Group::Introduction if (kind == "opening" && ready.openings)
+                    || (kind == "tactic" && ready.tactics) => db.prepare_cached(
                     "SELECT n.card_id FROM daily_new n CROSS JOIN prepared_queue p ON p.card_id=n.card_id
                      WHERE n.day=?1 AND n.kind=?2 AND n.generation=?3 AND n.committed=0 AND n.waiting=0 AND p.active=1
                        AND p.reserved=0 AND p.due_at IS NULL AND p.availability_version=n.availability_version
@@ -241,39 +284,97 @@ fn select(db: &Connection, day: &Day, previous: Option<&str>) -> Result<Option<F
                 return Ok(Some(FreshChoice {
                     card,
                     kind: kind.to_owned(),
+                    group,
+                    generation: day.due_head,
+                    day: day.key.clone(),
+                    previous_balance: day.mix_balance,
                     balance: if group == preferred { balance } else { 0 },
                 }));
             }
         }
     }
-    let openings_pending =
-        !opening_ready && (openings_enabled || has_unseen_opening_commitment(db)?);
     ensure!(
-        day.due_head.is_some() && !openings_pending && (day.tactic_limit == 0 || tactic_ready),
+        day.due_head.is_some()
+            && !ready.openings_pending
+            && !ready.tactics_pending
+            && (ready.opening_reviews_ready || !has_opening_reviews(db, day)?),
         Preparing
     );
     Ok(None)
 }
 
-/// Issue or reserve the next fresh entry inside the caller's transaction.
-/// Existing committed entries use commit_slot without advancing the mix.
+pub(crate) fn fresh_choice(
+    db: &Connection,
+    previous: Option<&str>,
+    now: i64,
+) -> Result<Option<FreshChoice>> {
+    let day = day(db, &day_at(now)?)?.ok_or(Preparing)?;
+    select(db, &day, previous)
+}
+
+pub(crate) fn commit_fresh(db: &Connection, choice: &FreshChoice, now: i64) -> Result<()> {
+    commit_slot(db, &choice.card, now)?;
+    if choice.balance != choice.previous_balance {
+        db.execute(
+            "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
+            (&choice.day, choice.balance),
+        )?;
+    }
+    Ok(())
+}
+
+/// Reserve one real deck item. Line reservations are owned by the active run.
 pub fn take_fresh(
     db: &Connection,
     previous: Option<&str>,
     now: i64,
 ) -> Result<Option<(String, String)>> {
-    let day = day(db, &day_at(now)?)?.ok_or(Preparing)?;
-    let Some(choice) = select(db, &day, previous)? else {
+    let Some(choice) = fresh_choice(db, previous, now)? else {
         return Ok(None);
     };
-    commit_slot(db, &choice.card, now)?;
-    if choice.balance != day.mix_balance {
-        db.execute(
-            "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
-            (&day.key, choice.balance),
-        )?;
+    commit_fresh(db, &choice, now)?;
+    if choice.kind == "opening" && choice.group == Group::Review {
+        db.execute("INSERT INTO opening_due_deck VALUES(?1)", [&choice.card])?;
     }
     Ok(Some((choice.card, choice.kind)))
+}
+
+/// Charge an accepted original before Learning and its repeat filler run.
+/// Claims remain in the due count until this transition.
+pub(crate) fn settle_grouped_review(
+    db: &Connection,
+    run: i64,
+    card: &str,
+    schedule: i64,
+    now: i64,
+) -> Result<()> {
+    let key = day_at(now)?;
+    if let Some(current) = day(db, &key)? {
+        let ready = ready_work(db, &current)?;
+        let balance = daily_plan::grouped_review_balance(
+            current.mix_balance,
+            ready.reviews,
+            ready.introductions,
+        );
+        if balance != current.mix_balance {
+            db.execute(
+                "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
+                (&key, balance),
+            )?;
+        }
+    }
+    let original: String = db.query_row(
+        "DELETE FROM opening_review_claim WHERE run=?1 AND card=?2 AND schedule=?3 RETURNING day",
+        (run, card, schedule),
+        |r| r.get(0),
+    )?;
+    db.execute(
+        "DELETE FROM daily_due WHERE card_id=?1 AND schedule_version=?2 AND day IN (?3,?4)
+         AND (generation=(SELECT due_generation FROM daily_clock)
+           OR generation=(SELECT due_head FROM daily_day WHERE day=daily_due.day))",
+        (card, schedule, original, key),
+    )?;
+    Ok(())
 }
 
 pub fn commit_slot(db: &Connection, card: &str, now: i64) -> Result<()> {
@@ -425,6 +526,7 @@ fn all_lanes_ready(db: &Connection, day: &Day, clock: &Clock) -> Result<bool> {
     let openings_needed =
         day.opening_limit != 0 && taking_new(db)? || has_unseen_opening_commitment(db)?;
     Ok(day.due_head.is_some()
+        && (grouped_head_current(db, day, clock)? || !has_opening_reviews(db, day)?)
         && (!openings_needed
             || day.openings_ready(clock) && pending_unlock(db, day.opening_head)?.is_none())
         && (day.tactic_limit == 0 || day.tactics == Some(clock.tactics)))
@@ -450,6 +552,7 @@ pub fn counts(db: &Connection, now: i64, unanswered: Option<&str>) -> Result<Opt
         (&day.key, day.due_head),
         |r| r.get(0),
     )?;
+    reviews += carried_reviews(db, &day)? as u32;
     let mut committed = db.prepare_cached(
         "WITH committed(card_id) AS (
         SELECT card_id FROM deck UNION SELECT ?1 WHERE ?1 IS NOT NULL UNION
@@ -579,8 +682,96 @@ fn activate_due(db: &Connection, day: &str, generation: i64, coverage: i64) -> R
     Ok(())
 }
 
+fn has_opening_reviews(db: &Connection, day: &Day) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daily_due WHERE day=?1 AND generation=?2 AND kind='opening')",
+        (&day.key, day.due_head),
+        |row| row.get(0),
+    )?)
+}
+
+fn grouped_head_current(db: &Connection, day: &Day, clock: &Clock) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_review_head WHERE day=?1 AND generation=?2 AND authoring=?3 AND algorithm=?4)",
+        (&day.key, day.due_head, clock.authoring, opening_review_store::ALGORITHM), |row| row.get(0),
+    )?)
+}
+
+fn publish_due(
+    db: &mut Connection,
+    day: &str,
+    generation: i64,
+    coverage: i64,
+    authoring: i64,
+) -> Result<()> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let current = clock(&tx)?;
+    if current.authoring == authoring
+        && current.coverage == coverage
+        && current.current_day.as_deref() == Some(day)
+    {
+        activate_due(&tx, day, generation, coverage)?;
+        tx.execute("INSERT INTO opening_review_head VALUES(?1,?2,?3,?4)
+            ON CONFLICT(day) DO UPDATE SET generation=excluded.generation,authoring=excluded.authoring,algorithm=excluded.algorithm",
+            (day, generation, authoring, opening_review_store::ALGORITHM))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn capture_groups(
+    db: &Connection,
+    day: &Day,
+    rows: &[Due],
+    deadline: Instant,
+) -> Result<opening_review_store::Draft> {
+    let openings = rows
+        .iter()
+        .filter(|due| due.kind == "opening")
+        .map(|due| due.card.as_str())
+        .collect::<Vec<_>>();
+    let bytes = rows
+        .iter()
+        .map(|row| {
+            row.card.len()
+                + row.kind.len()
+                + row.group.as_ref().map_or(0, String::len)
+                + std::mem::size_of::<Due>()
+        })
+        .sum();
+    match opening_review_store::capture(db, &day.key, &openings, bytes, deadline) {
+        Err(error)
+            if Instant::now() >= deadline
+                && error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error_code)
+                    == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+        {
+            Ok(opening_review_store::Draft::default())
+        }
+        result => result,
+    }
+}
+
 fn reserve_due_generation(db: &mut Connection, day: &str) -> Result<Option<i64>> {
     let tx = db.transaction_with_behavior(Immediate)?;
+    let removed = tx.execute(
+        "DELETE FROM opening_review_plan WHERE rowid IN (
+           SELECT rowid FROM opening_review_plan WHERE day=?1
+             AND generation=(SELECT due_generation FROM daily_clock)
+             AND generation IS NOT (SELECT due_head FROM daily_day WHERE day=?1) LIMIT 32)",
+        [day],
+    )? + tx.execute(
+        "DELETE FROM opening_review_setup WHERE rowid IN (
+           SELECT rowid FROM opening_review_setup WHERE day=?1
+             AND generation=(SELECT due_generation FROM daily_clock)
+             AND generation IS NOT (SELECT due_head FROM daily_day WHERE day=?1) LIMIT 32)",
+        [day],
+    )?;
+    if removed != 0 {
+        tx.commit()?;
+        return Ok(None);
+    }
     let deleted = tx.execute(
         "DELETE FROM daily_due WHERE rowid IN (
         SELECT rowid FROM daily_due WHERE day=?1
@@ -1511,7 +1702,9 @@ fn turn(
     if clock.current_day.as_ref() != Some(&key) {
         return Ok(false);
     }
-    if matches!(lane, Lane::Due) && day.due_coverage != Some(clock.coverage) {
+    if matches!(lane, Lane::Due)
+        && (day.due_coverage != Some(clock.coverage) || !grouped_head_current(&tx, &day, &clock)?)
+    {
         let reserve_day = key.clone();
         let Some(generation) = writer
             .background_until(deadline, move |db| reserve_due_generation(db, &reserve_day))?
@@ -1519,6 +1712,7 @@ fn turn(
             return Ok(true);
         };
         let rows = due_rows(&tx, &day)?;
+        let groups = capture_groups(&tx, &day, &rows, read_deadline)?;
         tx.commit()?;
         for (batch, rows) in rows.chunks(BATCH).enumerate() {
             let draft = day.clone();
@@ -1527,9 +1721,16 @@ fn turn(
                 stage_due(db, &draft, generation, batch * BATCH, &rows)
             })?;
         }
+        for batch in groups.batches()? {
+            let day = key.clone();
+            writer.background_until(deadline, move |db| {
+                opening_review_store::stage(db, &day, generation, &batch)
+            })?;
+        }
         let coverage = clock.coverage;
+        let authoring = clock.authoring;
         writer.background_until(deadline, move |db| {
-            activate_due(db, &key, generation, coverage)
+            publish_due(db, &key, generation, coverage, authoring)
         })?;
         return Ok(true);
     }
@@ -1623,6 +1824,11 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
                 let stage_day = day.clone();
                 let _ = writer.background_until(deadline, move |db| prune(db, &day));
                 let deadline = Instant::now() + Duration::from_secs(2);
+                let opening_day = stage_day.clone();
+                let _ = writer.background_until(deadline, move |db| {
+                    opening_review_store::prune(db, &opening_day)
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
                 let _ = writer
                     .background_until(deadline, move |db| prune_new_stages(db, &stage_day, now));
             }
@@ -1649,7 +1855,10 @@ pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
     for (batch, rows) in rows.chunks(BATCH).enumerate() {
         stage_due(db, &day, generation, batch * BATCH, rows)?;
     }
-    activate_due(db, &key, generation, clock.coverage)?;
+    for batch in capture_groups(db, &day, &rows, Instant::now() + READ_BUDGET)?.batches()? {
+        opening_review_store::stage(db, &key, generation, &batch)?;
+    }
+    publish_due(db, &key, generation, clock.coverage, clock.authoring)?;
     let tactics = tactic_draft(db, &day, clock.tactics)?;
     activate_new(db, &day, &tactics)?;
     let input = openings(db, &day, &clock)?;

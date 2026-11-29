@@ -1,0 +1,138 @@
+// Run through opening_line::tests::mounted_desktop_and_private_opening_lines.
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const { once } = require("node:events");
+const { createServer, request } = require("node:http");
+const { chromium, webkit } = require("playwright-core");
+
+const [upstream, database, mode] = process.argv.slice(2);
+const phone = mode === "private";
+const button = (page, name) => page.getByRole("button", { name, exact: true });
+const path = "**/api/study/opening-line";
+const assessed = () => Number(execFileSync("sqlite3", [
+  "-readonly", database, "SELECT count(*) FROM opening_line_assessment",
+], { encoding: "utf8" }));
+
+async function proxy() {
+  const host = "lean.example.ts.net:10000";
+  const server = createServer((req, res) => {
+    const headers = { ...req.headers, host, "x-forwarded-host": host,
+      "x-forwarded-proto": "https", "tailscale-user-login": "owner@example.com" };
+    if (req.headers.origin === "http://" + req.headers.host) headers.origin = "https://" + host;
+    const relay = request(upstream + req.url, { method: req.method, headers }, reply => {
+      res.writeHead(reply.statusCode, reply.headers);
+      reply.pipe(res);
+    });
+    relay.on("error", error => res.destroy(error));
+    req.pipe(relay);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return { server, url: "http://127.0.0.1:" + server.address().port };
+}
+
+async function move(page, uci) {
+  const board = page.locator("cg-board");
+  await board.scrollIntoViewIfNeeded();
+  const box = await board.boundingBox();
+  for (const square of [uci.slice(0, 2), uci.slice(2, 4)]) {
+    const x = box.x + (square.charCodeAt(0) - 97 + .5) * box.width / 8;
+    const y = box.y + (8.5 - Number(square[1])) * box.height / 8;
+    if (phone) await page.touchscreen.tap(x, y);
+    else await page.mouse.click(x, y);
+  }
+}
+
+async function journey(base) {
+  const browser = await (phone ? webkit : chromium).launch(phone ? {} : {
+    executablePath: process.env.TEMPO_QUALIFY_CHROME,
+  });
+  try {
+    const page = await browser.newPage({ viewport: phone ? {width:390,height:844} : {width:1200,height:900},
+      hasTouch: phone, isMobile: phone });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const onMove = index => page.getByText(new RegExp("Move " + index + " of 6")).waitFor();
+    const playable = () => page.waitForFunction(() => Array.from(document.querySelectorAll("button"))
+      .some(button => button.textContent === "Reveal move" && !button.disabled));
+    const action = request => request.postDataJSON().action.kind;
+    const waitForAction = kind => page.waitForResponse(response =>
+      response.url().endsWith("/api/study/opening-line") && action(response.request()) === kind);
+    const press = locator => phone ? locator.tap() : locator.click();
+    const retry = button(page, "Retry");
+    await page.goto(base);
+    try { await onMove(1); }
+    catch (error) { console.error(mode, await page.locator("body").innerText(), errors); throw error; }
+    await playable();
+    assert.equal(await button(page, "Review after answer").count(), 0);
+    const originalBoard = await page.locator("cg-board").elementHandle();
+    let dropped;
+    let lostAdvance;
+    await page.route(path, async route => {
+      if (action(route.request()) === "play" && !dropped) {
+        dropped = route.request().postDataJSON();
+        if (!phone) assert.equal((await route.fetch()).status(), 200);
+        return route.abort();
+      }
+      if (action(route.request()) === "advance" && !lostAdvance) {
+        lostAdvance = route.request().postDataJSON();
+        return route.abort();
+      }
+      await route.continue();
+    });
+    await move(page, "e2e4");
+    await retry.waitFor();
+    const delivery = waitForAction("play");
+    await press(retry);
+    assert.deepEqual((await delivery).request().postDataJSON(), dropped);
+    await retry.waitFor();
+    await page.getByText(/Move accepted · Loading next move/).waitFor();
+    const progression = waitForAction("advance");
+    await press(retry);
+    assert.deepEqual((await progression).request().postDataJSON(), lostAdvance);
+    await onMove(2);
+    await playable();
+
+    for (const [index, move_] of ["g1f3", "f1b5", "b5a4", "e1g1", "f1e1"].entries()) {
+      const response = waitForAction("play");
+      await move(page, move_);
+      const accepted = (await (await response).json()).opening;
+      assert.equal(accepted.feedback.rating, index % 2 === 0 ? "Good" : null);
+      if (index < 4) {
+        await onMove(index + 3);
+        await playable();
+      }
+    }
+    await page.getByText("Line complete", { exact: true }).waitFor();
+    assert.equal(assessed(), 3);
+    assert.ok(await page.evaluate(board => board === document.querySelector("cg-board"), originalBoard));
+    if (phone) {
+      const box = await page.locator("cg-board").boundingBox();
+      assert.ok(box.x + box.width <= 390);
+      assert.equal(await button(page, "Review move").count(), 0);
+    }
+    await press(button(page, "Repeat this line"));
+    await page.getByText("Practice · ungraded", { exact: true }).waitFor();
+    let response = waitForAction("play");
+    await move(page, "d2d4");
+    assert.equal((await (await response).json()).opening.phase, "correction");
+    await button(page, "Continue").waitFor();
+    await page.reload();
+    await button(page, "Continue").waitFor();
+    await press(button(page, "Continue"));
+    await onMove(2);
+    await press(button(page, "Leave line"));
+    await button(page, "Check deck").waitFor();
+    assert.equal(assessed(), 3);
+    assert.deepEqual(errors, []);
+    console.log(`${mode}: continuous board, ${phone ? "undelivered" : "accepted"} answer replay, advance-only retry, 3 grades, ungraded replay and correction reload`);
+  } finally {
+    await browser.close();
+  }
+}
+
+(async () => {
+  const relay = phone ? await proxy() : null;
+  try { await journey(relay?.url ?? upstream); }
+  finally { relay?.server.close(); }
+})().catch(error => { console.error(error); process.exitCode = 1; });

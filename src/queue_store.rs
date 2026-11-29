@@ -239,7 +239,7 @@ fn fill_repeat(
     while queued.len() < usize::from(draw) {
         // An existing day has at most two exact due deletions and size triggers,
         // one commitment, day counters/mix and two deck reservation writes.
-        check_repeat_budget(db, write_budget, 12)?;
+        check_repeat_budget(db, write_budget, 13)?;
         let Some((id, kind)) = daily_store::take_fresh(db, previous.as_deref(), now)? else {
             break;
         };

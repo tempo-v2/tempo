@@ -76,6 +76,21 @@ pub fn color_name(color: Color) -> &'static str {
     }
 }
 
+/// Walk the legal source move order using the board before each ply.
+pub fn visit_route(
+    route: &Route,
+    mut visit: impl FnMut(usize, &Chess, Move) -> Result<()>,
+) -> Result<()> {
+    ensure!(route.moves.len() <= MAX_PLIES, "invalid route length");
+    let mut board = position(&route.fen)?;
+    for (ply, input) in route.moves.iter().enumerate() {
+        let movement = parse_move(&board, input)?;
+        visit(ply, &board, movement)?;
+        board.play_unchecked(movement);
+    }
+    Ok(())
+}
+
 pub fn board_at(route: &Route, ply: usize) -> Result<Chess> {
     ensure!(
         ply <= route.moves.len() && route.moves.len() <= MAX_PLIES,

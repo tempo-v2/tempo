@@ -94,3 +94,32 @@ export async function importPredecessorAnswer() {
     };
   });
 }
+
+// Keep the predecessor stores and schema readable by tabs from either release.
+const openingPrefix = "opening-line-v1";
+
+function openingKey(intent) {
+  const { dataset, run, revision, action } = intent;
+  if (typeof dataset !== "string" || !dataset || !Number.isSafeInteger(run) || run < 1 ||
+      !Number.isSafeInteger(revision) || revision < 0 ||
+      !["play", "reveal", "advance", "leave", "repeat"].includes(action?.kind) ||
+      (action.kind === "play" && !isMove(action.movement))) {
+    throw new Error("The saved opening move is invalid.");
+  }
+  return [openingPrefix, dataset, run, revision, action.kind, action.movement ?? ""];
+}
+
+export function saveOpeningAction(intent) {
+  return journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").put(intent, openingKey(intent)));
+}
+
+export function resolveOpeningAction(intent) {
+  return journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").delete(openingKey(intent)));
+}
+
+export function nextOpeningAction(after) {
+  const lower = after ? openingKey(after) : [openingPrefix];
+  return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getAll(
+    IDBKeyRange.bound(lower, [openingPrefix, []], Boolean(after), true), 1
+  )).then(([intent]) => intent);
+}
