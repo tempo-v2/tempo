@@ -2,7 +2,8 @@ import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, use
 import { Chess } from "chess.js";
 import { api } from "./api.js";
 import {
-  acknowledgeOpeningLeave, isMove, nextOpeningAction, resolveOpeningAction, saveOpeningAction, validRepeat,
+  acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningAction, isMove, nextOpeningAction, resolveOpeningAction,
+  resolveOpeningLeave, saveOpeningAction, validRepeat,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
@@ -13,9 +14,12 @@ const phases = ["prompt", "accepted", "correction", "complete", "changed"];
 const roles = ["scheduled", "recall", "rehearsal", "teach", "replay"];
 const terminal = ["stale_attempt", "stale_dataset", "answer_conflict", "illegal_move"];
 
-// Keep known receipts across Study remounts until IndexedDB takes over. A hard
-// reload before that commit can only recover the immutable pending command.
+// Keep known receipts through guarded Next, including when recovery already
+// read a pending Leave before its acknowledgement committed. A hard reload
+// before that commit can only recover the immutable pending command.
 const acceptedOpeningLeaves = new Map();
+const openingLeaveDeliveries = new Map();
+export const settledOpeningLeave = Symbol("settled opening Leave");
 
 const leaveIdentity = ({ dataset, run, revision }) => JSON.stringify([dataset, run, revision]);
 const knownOpeningLeave = intent => intent.action?.kind === "leave" && acceptedOpeningLeaves.has(leaveIdentity(intent));
@@ -24,16 +28,25 @@ function settleOpeningLeave(intent) {
   const key = leaveIdentity(intent);
   let accepted = acceptedOpeningLeaves.get(key);
   if (!accepted) {
-    accepted = { intent, commit: null };
+    accepted = { intent, acknowledged: false, commit: null };
     acceptedOpeningLeaves.set(key, accepted);
   }
-  accepted.commit ??= acknowledgeOpeningLeave(accepted.intent).then(() => {
-    if (acceptedOpeningLeaves.get(key) === accepted) acceptedOpeningLeaves.delete(key);
-  }, error => {
-    accepted.commit = null;
-    throw error;
-  });
+  if (!accepted.commit) {
+    const settle = accepted.acknowledged ? hasOpeningLeave : acknowledgeOpeningLeave;
+    accepted.commit = settle(accepted.intent).then(hasHandoff => {
+      accepted.acknowledged = hasHandoff;
+      if (!hasHandoff && acceptedOpeningLeaves.get(key) === accepted) acceptedOpeningLeaves.delete(key);
+      return hasHandoff;
+    }).finally(() => { accepted.commit = null; });
+  }
   return accepted.commit;
+}
+
+export async function finishOpeningHandoff(leave) {
+  const key = leaveIdentity(leave);
+  const accepted = acceptedOpeningLeaves.get(key);
+  await resolveOpeningLeave(leave);
+  if (acceptedOpeningLeaves.get(key) === accepted) acceptedOpeningLeaves.delete(key);
 }
 
 export function decodeOpeningLine(body, dataset) {
@@ -182,44 +195,70 @@ function openingReceipt(body, { intent, issued }) {
   return view;
 }
 
-async function deliverOpeningAction(entry) {
+async function postOpeningAction(entry) {
   const { intent } = entry;
-  if (knownOpeningLeave(intent)) {
-    await settleOpeningLeave(intent);
-    return null;
-  }
   let view;
   try {
     const body = await api("study/opening-line", intent, undefined, { requireJson: true });
     view = openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;
-    view = undefined;
   }
-  // An accepted Leave is replaced by the guarded Next handoff in the journal.
-  if (view === null) await settleOpeningLeave(intent);
-  else void resolveOpeningAction(intent).catch(() => {});
+  if (view === null) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
+  void resolveOpeningAction(intent).catch(() => {});
   return view;
 }
 
+async function deliverOpeningLeave(entry) {
+  const { intent } = entry;
+  if (knownOpeningLeave(intent)) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
+  // A journal cursor can outlive the entry it read during another mount.
+  if (!await hasPendingOpeningAction(intent)) return settledOpeningLeave;
+  return postOpeningAction(entry);
+}
+
+function deliverOpeningAction(entry) {
+  if (entry.intent.action?.kind !== "leave") return postOpeningAction(entry);
+  const key = leaveIdentity(entry.intent);
+  let delivery = openingLeaveDeliveries.get(key);
+  if (!delivery) {
+    delivery = deliverOpeningLeave(entry).finally(() => {
+      if (openingLeaveDeliveries.get(key) === delivery) openingLeaveDeliveries.delete(key);
+    });
+    openingLeaveDeliveries.set(key, delivery);
+  }
+  return delivery;
+}
+
 export async function recoverOpeningLeaveAcknowledgements() {
+  const hadAcceptedLeave = acceptedOpeningLeaves.size > 0;
   for (const { intent } of acceptedOpeningLeaves.values()) await settleOpeningLeave(intent);
+  return hadAcceptedLeave;
 }
 
 export async function recoverOpeningActions() {
+  let handledLeave = false;
   let entry;
   while ((entry = await nextOpeningAction(entry))) {
-    await deliverOpeningAction(entry);
+    const result = await deliverOpeningAction(entry);
+    if (result === null || result === settledOpeningLeave) handledLeave = true;
   }
+  return handledLeave;
 }
 
-export async function submitOpeningAction(intent, card) {
+export function openingActionDelivery(intent, card) {
   const { index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted } = card.opening;
   const entry = { intent, issued: {
     index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted, fen: card.fen,
   } };
-  if (!knownOpeningLeave(intent)) await saveOpeningAction(entry);
-  return deliverOpeningAction(entry);
+  let saved = false;
+  return async () => {
+    if (!saved) {
+      await saveOpeningAction(entry);
+      saved = true;
+    }
+    return deliverOpeningAction(entry);
+  };
 }
 
 function arraysEqual(a, b) {

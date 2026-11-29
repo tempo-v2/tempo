@@ -1,6 +1,6 @@
 import {
-  decodeOpeningLine, OpeningLineBoard, recoverOpeningActions, recoverOpeningLeaveAcknowledgements,
-  submitOpeningAction,
+  decodeOpeningLine, finishOpeningHandoff, openingActionDelivery, OpeningLineBoard, recoverOpeningActions,
+  recoverOpeningLeaveAcknowledgements, settledOpeningLeave,
 } from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
@@ -10,7 +10,7 @@ import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
   answerIntent, answerPayload, importPredecessorAnswer, isMove, nextSavedAnswer, resolveAnswer,
-  resolveOpeningLeave, saveAnswer, savedOpeningLeave,
+  saveAnswer, savedOpeningLeave,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -293,7 +293,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     }
     // Once Next is resolved, a journal error only retries cleanup.
     async function finishNext() {
-      await resolveOpeningLeave(leave);
+      await finishOpeningHandoff(leave);
       if (!mounted.current) return;
       if (staleDataset) {
         retry.current = resumeStudy;
@@ -329,18 +329,22 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     else setQueuedNext({ after: null });
   }
   async function resumeStudy() {
-    await recoverOpeningLeaveAcknowledgements();
+    const knownLeave = await recoverOpeningLeaveAcknowledgements();
     await importPredecessorAnswer();
     let intent;
     while ((intent = await nextSavedAnswer(intent))) {
       await deliverAnswer(intent);
     }
     await recoverPuzzleActions("study");
-    await recoverOpeningActions();
+    const recoveredLeave = await recoverOpeningActions();
     const leave = await savedOpeningLeave();
     if (!mounted.current) return;
     if (leave) {
       setQueuedNext({ leave });
+      return;
+    }
+    if (knownLeave || recoveredLeave) {
+      showCard(null);
       return;
     }
     retry.current = resumeCurrent;
@@ -451,8 +455,9 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     canEdit={allowOpeningEdits} saveEdit={openingEdit}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
+      const deliver = openingActionDelivery(intent, card);
       return run(async () => {
-        const view = await submitOpeningAction(intent, card);
+        const view = await deliver();
         if (!mounted.current) return;
         if (view === null) {
           setCard(null);
@@ -467,7 +472,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
           retry.current = refresh;
           await refresh();
         } else {
-          showCard(view);
+          showCard(view === settledOpeningLeave ? null : view);
         }
       });
     }}>

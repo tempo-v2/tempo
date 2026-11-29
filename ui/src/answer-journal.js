@@ -125,28 +125,46 @@ export function nextOpeningAction(after) {
   )).then(([intent]) => intent);
 }
 
-export function acknowledgeOpeningLeave(intent) {
+export function hasPendingOpeningAction(intent) {
+  return journal(["metadata"], "readonly", tx =>
+    tx.objectStore("metadata").getKey(openingKey(intent))
+  ).then(key => key !== undefined);
+}
+
+export async function acknowledgeOpeningLeave(intent) {
   const pending = openingKey(intent);
   const { dataset, run, revision } = intent;
   const key = [openingNextPrefix, dataset];
-  return journal(["metadata"], "readwrite", tx => {
+  let hasHandoff;
+  await journal(["metadata"], "readwrite", tx => {
     const store = tx.objectStore("metadata");
+    const envelope = store.getKey(pending);
     const previous = store.get(key);
     previous.onsuccess = () => {
       const saved = previous.result;
+      hasHandoff = saved?.run === run && saved.revision === revision;
+      // A delayed receipt cannot reopen a handoff after its envelope is gone.
+      if (envelope.result === undefined) return;
       // Commit the accepted handoff and remove the Leave envelope together.
       if (!saved || saved.run < run || (saved.run === run && saved.revision < revision)) {
         store.put({ dataset, run, revision }, key);
+        hasHandoff = true;
       }
       store.delete(pending);
     };
   });
+  return hasHandoff;
 }
 
 export function savedOpeningLeave() {
   return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getAll(
     IDBKeyRange.bound([openingNextPrefix], [openingNextPrefix, []], false, true), 1
   )).then(([leave]) => leave);
+}
+
+export function hasOpeningLeave({ dataset, run, revision }) {
+  return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").get([openingNextPrefix, dataset]))
+    .then(saved => saved?.run === run && saved.revision === revision);
 }
 
 export function resolveOpeningLeave({ dataset, run, revision }) {

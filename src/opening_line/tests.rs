@@ -533,6 +533,8 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (false, "recovery-ack-retry", ""),
         (false, "recovery-ack-navigation", ""),
         (false, "leave-navigation", ""),
+        (false, "leave-in-flight-remount", ""),
+        (false, "leave-other-tab", ""),
         (true, "teach", ""),
     ] {
         let mut fixture = Fixture::new(match scenario {
@@ -560,6 +562,8 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
                 | "recovery-ack-retry"
                 | "recovery-ack-navigation"
                 | "leave-navigation"
+                | "leave-in-flight-remount"
+                | "leave-other-tab"
         ) {
             let prompt = fixture.next()?;
             let prefix = fixture.play(&prompt, "e2e4")?;

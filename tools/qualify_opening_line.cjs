@@ -207,7 +207,7 @@ async function leaveTeach(page) {
   assert.equal(attempts(), 1);
 }
 
-function leaveJournalMatches({ pending, dataset }) {
+function leaveJournalMatches({ pending, dataset, handoff = true }) {
   return new Promise((resolve, reject) => {
     const database = indexedDB.open("tempo-study-answer-journal", 1);
     database.onerror = () => reject(database.error);
@@ -220,7 +220,7 @@ function leaveJournalMatches({ pending, dataset }) {
         db.close();
         const hasPending = keys.result.some(key => key[0] === "opening-line-v1" && key[4] === "leave");
         const hasHandoff = keys.result.some(key => key[0] === "opening-line-next-v1" && key[1] === dataset);
-        resolve(hasPending === pending && (dataset === undefined || hasHandoff));
+        resolve(hasPending === pending && (dataset === undefined || hasHandoff === handoff));
       };
     };
   });
@@ -324,7 +324,7 @@ async function recoverLeave(page, base, scenario) {
   assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
 }
 
-async function leaveAfterNavigation(page, base) {
+async function leaveAfterNavigation(page, base, remountInFlight) {
   const leaves = [];
   const nexts = [];
   let currentReads = 0;
@@ -351,13 +351,20 @@ async function leaveAfterNavigation(page, base) {
   await button(page, "Tactics").click();
   await page.getByRole("heading", { name: "Study", exact: true }).waitFor({ state: "detached" });
   assert.equal(await page.evaluate(leaveJournalMatches, { pending: true }), true);
+  await setBackgrounded(page, true);
+  if (remountInFlight) {
+    await button(page, "Study").click();
+    await page.getByText("Loading your deck…", { exact: true }).waitFor();
+    await page.waitForTimeout(900);
+    assert.equal(leaves.length, 1);
+    assert.equal(currentReads, 0);
+  }
   const accepted = waitForAction(page, "leave");
   sendLeave();
   assert.equal((await (await accepted).json()).view, null);
   await page.waitForFunction(leaveJournalMatches, { pending: false, dataset });
   assert.equal(nexts.length, 0);
-  await setBackgrounded(page, true);
-  await button(page, "Study").click();
+  if (!remountInFlight) await button(page, "Study").click();
   await page.getByText("Loading your deck…", { exact: true }).waitFor();
   await page.waitForTimeout(900);
   assert.equal(leaves.length, 1);
@@ -370,6 +377,59 @@ async function leaveAfterNavigation(page, base) {
   assert.equal(currentReads, 0);
   assert.equal(assessed(), 2);
   assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
+}
+
+async function lateLeaveAfterOtherTab(page, base) {
+  const leaves = [];
+  const nexts = [];
+  let currentReads = 0;
+  let sendLeave;
+  const deliverLeave = new Promise(resolve => { sendLeave = resolve; });
+  await page.route(path, async route => {
+    leaves.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    await deliverLeave;
+    await route.fulfill({ response });
+  });
+  const recordNext = async route => {
+    nexts.push(route.request().postDataJSON());
+    await route.continue();
+  };
+  await page.route(nextPath, recordNext);
+  const inFlight = page.waitForRequest(request =>
+    request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
+  await page.goto(base);
+  const { dataset } = (await inFlight).postDataJSON();
+  const countCurrent = request => { if (request.url().endsWith("/api/study")) currentReads += 1; };
+  page.on("request", countCurrent);
+  const other = await page.context().newPage();
+  try {
+    other.on("request", countCurrent);
+    await other.route(nextPath, recordNext);
+    await other.route(path, async route => {
+      leaves.push(route.request().postDataJSON());
+      await route.continue();
+    });
+    await other.bringToFront();
+    await other.goto(base);
+    await button(other, "Check deck").waitFor();
+    const closed = { pending: false, dataset, handoff: false };
+    assert.equal(await other.evaluate(leaveJournalMatches, closed), true);
+    await page.bringToFront();
+    const accepted = waitForAction(page, "leave");
+    sendLeave();
+    assert.equal((await (await accepted).json()).view, null);
+    await button(page, "Check deck").waitFor();
+    assert.equal(await page.evaluate(leaveJournalMatches, closed), true);
+    assert.deepEqual(leaves, [leaves[0], leaves[0]]);
+    assert.deepEqual(nexts, [{ after: null, dataset }]);
+    assert.equal(currentReads, 0);
+    assert.equal(assessed(), 2);
+    assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
+  } finally {
+    await other.close();
+  }
 }
 
 async function journey(base) {
@@ -385,7 +445,9 @@ async function journey(base) {
       if (scenario === "correction") await finalCorrection(page, base);
       else if (["recovered", "recovery-retry", "recovery-ack-retry", "recovery-ack-navigation"].includes(scenario)) {
         await recoverLeave(page, base, scenario);
-      } else if (scenario === "leave-navigation") await leaveAfterNavigation(page, base);
+      } else if (["leave-navigation", "leave-in-flight-remount"].includes(scenario)) {
+        await leaveAfterNavigation(page, base, scenario === "leave-in-flight-remount");
+      } else if (scenario === "leave-other-tab") await lateLeaveAfterOtherTab(page, base);
       else {
         await page.goto(base);
         if (scenario === "practice") await retainedPractice(page);
