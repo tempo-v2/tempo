@@ -117,7 +117,12 @@ impl Run {
         if let Some(root) = &self.rooted {
             rooted_opening::mark_seen(db, &root.fact, day)
         } else {
-            opening_review_store::mark_seen(db, day, &self.step().card)
+            opening_review_store::mark_seen_version(
+                db,
+                day,
+                &self.step().card,
+                Some(self.step().availability),
+            )
         }
     }
 }
@@ -325,11 +330,6 @@ pub fn start(db: &Connection, choice: &daily_store::FreshChoice, now: i64) -> Re
     let Some(prepared) = rooted_opening::select(db, &scope, &choice.card, introduction)? else {
         return Ok(false);
     };
-    // This exercise is already at its saved root and contains one position.
-    // The ordinary issued card presents the same blind or guided decision.
-    if prepared.work.prompts == 1 && !prepared.has_arrival {
-        return Ok(false);
-    }
     let mut run = insert_run(db, &scope.day, prepared.segment, false)?;
     run.rooted = Some(rooted_opening::insert(
         db,
@@ -494,6 +494,7 @@ fn issue_rooted(db: &Connection, run: &mut Run, now: i64) -> Result<bool> {
                 if rooted_opening::seen(db, &root.fact, &key)? {
                     Role::Replay
                 } else if let Some(learned) = memory(db, &step.card)?
+                    && !opening_review_store::predecessor_exposure(db, &key, &step.card)?
                     && !learned.committed
                     && learned.due > now
                 {
@@ -641,6 +642,17 @@ fn answer(
         run.phase == Phase::Prompt && run.role != Some(Role::Replay),
         Conflict::Attempt
     );
+    if let Some(root) = &run.rooted
+        && matches!(run.role, Some(Role::Recall | Role::Rehearsal))
+    {
+        let key = daily_store::day_at(now)?;
+        if key != run.day && !rooted_opening::show_is_safe(db, &key, &root.fact, now)? {
+            run.phase = Phase::Changed;
+            run.role = None;
+            release(db, run, now)?;
+            return Ok(());
+        }
+    }
     let step = run.step();
     let canonical = action
         .canonical(&step.fen)

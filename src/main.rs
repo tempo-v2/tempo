@@ -1390,7 +1390,16 @@ mod preview_tests {
                         .await?,
                 )
             };
-            let enriched = read().await?;
+            let enriched = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let view = read().await?;
+                    if view["game_id"] == "fixture" {
+                        return Ok::<_, anyhow::Error>(view);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await??;
             assert_eq!(enriched["lead_in"]["moves"], json!(["e2e4"]));
             assert_eq!(enriched["game_id"], "fixture");
             assert_eq!(enriched["played"], "c7c5");
@@ -1417,8 +1426,26 @@ mod preview_tests {
             .error_for_status()?
             .json()
             .await?;
-            assert_ne!(next["attempt"], first["attempt"]);
-            assert!(next["attempt"].is_number());
+            assert_eq!(next["activity_mode"], "opening_line");
+            assert_eq!(next["opening"]["role"], "replay");
+            let send = |view: &Value, action: &str| {
+                post(
+                    "opening-line",
+                    json!({"dataset":view["dataset"],"run":view["opening"]["run"],
+                    "revision":view["opening"]["revision"],"action":{"kind":action}}),
+                )
+            };
+            let played: Value = send(&next, "replay")
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let child: Value = send(&played["view"], "advance")
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(child["view"]["opening"]["guide"], "b8c6");
             let replay: Value = post("answer", command)
                 .await?
                 .error_for_status()?
@@ -1929,17 +1956,29 @@ mod preview_tests {
             .error_for_status()?
             .json()
             .await?;
-        let result: Value = post(
-            "study/answer",
-            json!({
-                "attempt":attempt["attempt"], "dataset":attempt["dataset"], "played":null,
-            }),
-        )
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-        assert_eq!(result["rating"], "Again");
+        let (endpoint, intent) = if attempt["activity_mode"] == "opening_line" {
+            (
+                "study/opening-line",
+                json!({"run":attempt["attempt"],"dataset":attempt["dataset"],
+                "revision":attempt["opening"]["revision"],"action":{"kind":"reveal"}}),
+            )
+        } else {
+            (
+                "study/answer",
+                json!({"attempt":attempt["attempt"],"dataset":attempt["dataset"],"played":null}),
+            )
+        };
+        let result: Value = post(endpoint, intent)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let rating = if endpoint == "study/opening-line" {
+            &result["view"]["opening"]["feedback"]["rating"]
+        } else {
+            &result["rating"]
+        };
+        assert_eq!(rating, "Again");
         drop(content_slots);
 
         release.send(()).unwrap();

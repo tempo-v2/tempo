@@ -54,11 +54,6 @@ CREATE TABLE opening_root_seen (
   PRIMARY KEY(day,identity,availability)
 ) STRICT;
 
--- Preserve exposure already delivered by the predecessor during this day.
-INSERT INTO opening_root_seen
-SELECT s.day,s.card,p.availability_version
-FROM opening_recall_seen s JOIN prepared_queue p ON p.card_id=s.card;
-
 -- The FSRS interval remains in Learning. This independent dated obligation
 -- supplies an earlier availability date when a same-day retry moves FSRS.
 CREATE TABLE opening_next_study_day (

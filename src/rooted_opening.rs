@@ -9,7 +9,6 @@ use rusqlite::{Connection, OptionalExtension};
 
 pub struct Prepared {
     pub route: i64,
-    pub has_arrival: bool,
     pub segment: Segment,
     pub work: Work,
 }
@@ -30,7 +29,7 @@ pub fn select(
     introduction: bool,
 ) -> Result<Option<Prepared>> {
     let mut candidates = db.prepare_cached(
-        "SELECT r.route,r.repertoire,r.line,r.color,r.arrival IS NOT NULL
+        "SELECT r.route,r.repertoire,r.line,r.color
          FROM opening_root_anchor a CROSS JOIN opening_root_route r
           ON (r.day,r.generation,r.route)=(a.day,a.generation,a.route)
          WHERE a.day=?1 AND a.generation=?2 AND a.card=?3
@@ -106,7 +105,6 @@ pub fn select(
         {
             best = Some(Prepared {
                 route,
-                has_arrival: row.get(4)?,
                 segment: Segment {
                     repertoire: row.get(1)?,
                     line: row.get(2)?,

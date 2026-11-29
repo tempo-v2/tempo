@@ -18,6 +18,16 @@ const SETUP_PLIES: usize = 24;
 pub const ALGORITHM: i64 = 2;
 pub const DIRECT_WHILE_PREPARING: i64 = 0;
 
+#[derive(Debug)]
+pub struct ProjectionCapacity;
+
+impl std::fmt::Display for ProjectionCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opening route preparation exceeds its 32 MiB limit")
+    }
+}
+impl std::error::Error for ProjectionCapacity {}
+
 pub fn capture(
     db: &Connection,
     due_bytes: usize,
@@ -38,9 +48,7 @@ pub fn capture(
         let key: String = row.get(1)?;
         bytes += encoded.len() + repertoire.len() + key.len() + std::mem::size_of::<Route>();
         anyhow::ensure!(!expired(), plan::Expired);
-        if bytes > CAPTURE_BYTES {
-            return Ok(Preparation::default());
-        }
+        anyhow::ensure!(bytes <= CAPTURE_BYTES, ProjectionCapacity);
         let Ok(route) = serde_json::from_str(&encoded) else {
             continue;
         };
@@ -77,9 +85,7 @@ pub fn capture(
             + prefix.as_ref().map_or(0, String::len)
             + std::mem::size_of::<Reply>();
         anyhow::ensure!(!expired(), plan::Expired);
-        if bytes > CAPTURE_BYTES {
-            return Ok(Preparation::default());
-        }
+        anyhow::ensure!(bytes <= CAPTURE_BYTES, ProjectionCapacity);
         if let Some(prefix) = prefix {
             prefixes.push((
                 card.clone(),
@@ -148,10 +154,7 @@ impl Preparation {
                         + 24
                 })
                 .sum::<usize>();
-            if self.projection_bytes > CAPTURE_BYTES {
-                self.routes.clear();
-                break;
-            }
+            anyhow::ensure!(self.projection_bytes <= CAPTURE_BYTES, ProjectionCapacity);
             self.projections.push(projection);
         }
         while !self.prefixes.is_empty() {
@@ -345,8 +348,23 @@ pub fn original_owed(db: &Connection, day: &str, card: &str, now: i64) -> Result
     )?)
 }
 
+pub fn predecessor_exposure(db: &Connection, day: &str, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_recall_seen WHERE day=?1 AND card=?2)",
+        (day, card),
+        |row| row.get(0),
+    )?)
+}
+
 pub fn mark_seen(db: &Connection, day: &str, card: &str) -> Result<()> {
-    mark_seen_version(db, day, card, None)
+    let availability = db
+        .query_row(
+            "SELECT availability_version FROM prepared_queue WHERE card_id=?1",
+            [card],
+            |row| row.get(0),
+        )
+        .optional()?;
+    mark_seen_version(db, day, card, availability)
 }
 
 pub fn mark_seen_version(
@@ -359,11 +377,12 @@ pub fn mark_seen_version(
         "INSERT OR IGNORE INTO opening_recall_seen VALUES (?1,?2)",
         (day, card),
     )?;
-    db.execute(
-        "INSERT OR IGNORE INTO opening_root_seen
-         SELECT ?1,card_id,coalesce(?3,availability_version) FROM prepared_queue WHERE card_id=?2",
-        (day, card, availability),
-    )?;
+    if let Some(availability) = availability {
+        db.execute(
+            "INSERT OR IGNORE INTO opening_root_seen VALUES (?1,?2,?3)",
+            (day, card, availability),
+        )?;
+    }
     Ok(())
 }
 

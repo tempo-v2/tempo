@@ -42,5 +42,6 @@ game provider, rating model or engine.
 
 Schema 33 preserves schema-32 active runs, their serialized receipts, pending
 Answer envelopes, existing Learning and committed deck work. The predecessor
-run remains resumable in its issued form. Its observed exposure is carried
-into the versioned daily projection.
+run remains resumable in its issued form. Its exact versioned exposure carries forward
+when the issued version is available. Ambiguous predecessor exposure stays
+interactive and ungraded for that day.

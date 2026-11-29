@@ -207,7 +207,6 @@ struct ReadyWork {
     openings_pending: bool,
     tactics_pending: bool,
     opening_reviews_ready: bool,
-    direct_openings_ready: bool,
     reviews: i64,
     introductions: i64,
 }
@@ -234,12 +233,6 @@ fn ready_work(db: &Connection, day: &Day) -> Result<ReadyWork> {
             && (openings_enabled || has_unseen_opening_commitment(db)?),
         tactics_pending: day.tactic_limit != 0 && !tactic_ready,
         opening_reviews_ready: grouped_head_current(db, day, &clock)?,
-        direct_openings_ready: review_head(
-            db,
-            day,
-            &clock,
-            opening_review_store::DIRECT_WHILE_PREPARING,
-        )?,
         reviews: reviews + carryover,
         introductions: if openings { size("opening")? } else { 0 }
             + if tactics { size("tactic")? } else { 0 },
@@ -280,14 +273,14 @@ fn select(db: &Connection, day: &Day, previous: Option<&str>) -> Result<Option<F
     for group in [preferred, preferred.other()] {
         for kind in kinds {
             let card = match group {
-                Group::Review if day.due_head.is_some() && (kind != "opening" || ready.opening_reviews_ready || ready.direct_openings_ready) => db.prepare_cached(
+                Group::Review if day.due_head.is_some() && (kind != "opening" || ready.opening_reviews_ready) => db.prepare_cached(
                     "SELECT d.card_id FROM daily_due d CROSS JOIN prepared_queue p ON p.card_id=d.card_id
                      WHERE d.day=?1 AND d.generation=?2 AND d.kind=?3 AND p.active=1 AND p.reserved=0
                        AND p.schedule_version=d.schedule_version
                        AND NOT EXISTS(SELECT 1 FROM opening_review_claim WHERE card=d.card_id)
                      ORDER BY d.ordinal LIMIT 1",
                 )?.query_row((&day.key, day.due_head, kind), |r| r.get(0)).optional()?,
-                Group::Introduction if (kind == "opening" && ready.openings)
+                Group::Introduction if (kind == "opening" && ready.openings && ready.opening_reviews_ready)
                     || (kind == "tactic" && ready.tactics) => db.prepare_cached(
                     "SELECT n.card_id FROM daily_new n CROSS JOIN prepared_queue p ON p.card_id=n.card_id
                      WHERE n.day=?1 AND n.kind=?2 AND n.generation=?3 AND n.committed=0 AND n.waiting=0 AND p.active=1
@@ -314,8 +307,8 @@ fn select(db: &Connection, day: &Day, previous: Option<&str>) -> Result<Option<F
             && !ready.openings_pending
             && !ready.tactics_pending
             && (ready.opening_reviews_ready
-                || ready.direct_openings_ready
-                || !has_opening_reviews(db, day)?),
+                || (!has_opening_reviews(db, day)?
+                    && (!ready.openings || lane_size(db, day, "opening")?.1 == 0))),
         Preparing
     );
     Ok(None)
@@ -615,7 +608,9 @@ fn all_lanes_ready(db: &Connection, day: &Day, clock: &Clock) -> Result<bool> {
     let openings_needed =
         day.opening_limit != 0 && taking_new(db)? || has_unseen_opening_commitment(db)?;
     Ok(day.due_head.is_some()
-        && (grouped_head_current(db, day, clock)? || !has_opening_reviews(db, day)?)
+        && (grouped_head_current(db, day, clock)?
+            || !has_opening_reviews(db, day)?
+                && (!openings_needed || lane_size(db, day, "opening")?.1 == 0))
         && (!openings_needed
             || day.openings_ready(clock) && pending_unlock(db, day.opening_head)?.is_none())
         && (day.tactic_limit == 0 || day.tactics == Some(clock.tactics)))
@@ -835,6 +830,10 @@ fn capture_groups(
         })
         .sum();
     match opening_review_store::capture(db, bytes, &expired) {
+        Err(error) if error.is::<opening_review_store::ProjectionCapacity>() => {
+            eprintln!("{error:#}");
+            Ok(None)
+        }
         Err(error)
             if error.is::<crate::opening_review_plan::Expired>()
                 || (expired()
@@ -1881,9 +1880,16 @@ fn turn_controlled(
         };
         tx.commit()?;
         let groups = match &mut builder {
-            Some(builder) => {
-                builder.advance(|| Instant::now() >= read_deadline || due_control.cancelled())?
-            }
+            Some(active) => match active
+                .advance(|| Instant::now() >= read_deadline || due_control.cancelled())
+            {
+                Err(error) if error.is::<opening_review_store::ProjectionCapacity>() => {
+                    eprintln!("{error:#}");
+                    builder = None;
+                    None
+                }
+                result => result?,
+            },
             None => None,
         };
         if due_control.cancelled() {
@@ -2234,40 +2240,37 @@ mod tests {
                     .json()
                     .await?;
                 ensure!(card["attempt"].is_number(), "{card}");
-                let title = card["title"]
-                    .as_str()
-                    .context("Missing Study title")?
-                    .to_owned();
-                let move_ = if title == "authored during hold" {
-                    "d2d4"
+                let title = card["title"].as_str().context("Missing Study title")?.to_owned();
+                let rooted = card["activity_mode"] == "opening_line";
+                let (path, answer) = if rooted {
+                    let guide = card["opening"]["guide"].as_str().context("Missing introduction guide")?;
+                    ("opening-line", json!({"run":card["attempt"],"dataset":card["dataset"],
+                      "revision":card["opening"]["revision"],"action":{"kind":"play","movement":guide}}))
                 } else {
-                    "e2e4"
+                    ("answer", json!({"attempt":card["attempt"],"dataset":card["dataset"],"played":"e2e4"}))
                 };
-                let answer =
-                    json!({"attempt":card["attempt"],"dataset":card["dataset"],"played":move_});
                 let deliver = || async {
-                    let reply: Value = client
-                        .post(format!("{base}/answer"))
-                        .json(&answer)
-                        .send()
-                        .await?
-                        .error_for_status()?
-                        .json()
-                        .await?;
+                    let reply: Value = client.post(format!("{base}/{path}")).json(&answer)
+                        .send().await?.error_for_status()?.json().await?;
                     Ok::<_, anyhow::Error>(reply)
                 };
                 let accepted = deliver().await?;
-                ensure!(accepted["rating"] == "Good", "{title} {accepted}");
-                ensure!(
-                    deliver().await? == accepted,
-                    "Answer replay changed the result"
-                );
+                let rating = if rooted { &accepted["view"]["opening"]["feedback"]["rating"] } else { &accepted["rating"] };
+                ensure!(rating == "Good", "{title} {accepted}");
+                ensure!(deliver().await? == accepted, "Answer replay changed the result");
+                if rooted {
+                    let view = &accepted["view"];
+                    client.post(format!("{base}/opening-line"))
+                        .json(&json!({"run":view["attempt"],"dataset":view["dataset"],
+                            "revision":view["opening"]["revision"],"action":{"kind":"leave"}}))
+                        .send().await?.error_for_status()?;
+                }
                 seen.insert(if card["kind"] == "opening" {
                     "opening".to_owned()
                 } else {
                     title
                 });
-                next = json!({"after":card["attempt"],"dataset":card["dataset"]});
+                next = json!({"after":if rooted { Value::Null } else { card["attempt"].clone() },"dataset":card["dataset"]});
             }
             ensure!(
                 seen == ["opening", "review", "introduction"]
@@ -2360,6 +2363,28 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await?
+    }
+
+    #[test]
+    fn provisional_root_preparation_keeps_unrelated_ready_tactics_issuable() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut connection = Database::init(&files.path().join("provisional.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        save_test_opening(&connection, "Due reply", "e2e4")?;
+        connection.execute(
+            "INSERT INTO learning SELECT id,3,5,?1,?2 FROM active_cards WHERE kind='opening'",
+            (now - 86_400, now - 100),
+        )?;
+        tactic(&connection, "due-tactic", Some(now - 1))?;
+        while !queue_store::seed_batch(&mut connection)? {}
+        prepare_test_day(&mut connection, now)?;
+        connection.execute("UPDATE opening_review_head SET algorithm=0", [])?;
+        connection.execute("UPDATE study SET last_kind='tactic'", [])?;
+        let tactic_view = open_study(&mut connection)?.unwrap();
+        assert_eq!(tactic_view.kind, "tactic");
+        let outcome = answer_and_next(&mut connection, tactic_view, "e2e4");
+        assert!(matches!(outcome, Err(error) if error.is::<Preparing>()));
+        Ok(())
     }
 
     #[test]
@@ -2789,7 +2814,7 @@ mod tests {
                     issued = answer_and_next(db, current, movement)?;
                 }
                 assert_eq!(
-                    serde_json::to_value(issued.unwrap())?["introduction_move"],
+                    introduction(&serde_json::to_value(issued.unwrap())?),
                     "a2a3"
                 );
                 opening(db, "unrelated authoring before housekeeping", &["h2h3"])?;

@@ -114,6 +114,12 @@ function openingReceipt(body, { intent, issued }) {
   const refilled = issued.rooted && action.kind === "advance" && issued.reviews_remaining === 0 &&
     line.phase === "prompt" && line.role === "scheduled";
   if (!refilled && line.reviews_remaining > issued.reviews_remaining - settled) throw invalid();
+  if (answering && line.phase === "changed" && issued.rooted &&
+      ["recall", "rehearsal"].includes(issued.role)) {
+    if (line.index !== issued.index || line.prompts !== issued.prompts || feedback ||
+        view.fen !== issued.fen) throw invalid();
+    return view;
+  }
   if (answering) {
     if (line.index !== issued.index || !feedback ||
         new Chess(feedback.before).fen() !== new Chess(issued.fen).fen() ||
