@@ -457,15 +457,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
       return run(async () => {
         const view = await submitOpeningAction(intent, card);
-        if (!mounted.current) return;
-        if (view === undefined) {
-          const refresh = async () => {
-            const current = await loadCurrent();
-            if (mounted.current) showCard(current);
-          };
-          retry.current = refresh;
-          await refresh();
-        } else if (view === null) {
+        if (view === null) {
           const continueAfterLeave = async () => {
             await settleOpeningLeave(intent);
             if (!mounted.current) return;
@@ -476,6 +468,16 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
           };
           retry.current = continueAfterLeave;
           await continueAfterLeave();
+          return;
+        }
+        if (!mounted.current) return;
+        if (view === undefined) {
+          const refresh = async () => {
+            const current = await loadCurrent();
+            if (mounted.current) showCard(current);
+          };
+          retry.current = refresh;
+          await refresh();
         } else {
           showCard(view);
         }
