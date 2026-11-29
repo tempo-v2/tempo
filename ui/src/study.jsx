@@ -2,7 +2,7 @@ import { decodeOpeningLine, OpeningLineBoard, recoverOpeningActions, submitOpeni
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { decodePuzzle, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
@@ -217,6 +217,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [epoch, setEpoch] = useState(0);
   const [advanceAfter, setAdvanceAfter] = useState(null);
+  const [openingNext, setOpeningNext] = useState(null);
   const mounted = useRef(true);
   const [openingProgress, setOpeningProgress] = useState(null);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
@@ -278,6 +279,19 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     const payload = { after, dataset: card?.dataset };
     return run(() => loadNext(payload));
   }
+  const resumeOpeningNext = useEffectEvent(payload => {
+    if (document.hidden || overlayOpen || waiting.current) return;
+    setOpeningNext(null);
+    void run(() => loadNext(payload));
+  });
+  useLayoutEffect(() => {
+    if (!openingNext || overlayOpen || pending) return;
+    const resume = () => resumeOpeningNext(openingNext);
+    document.addEventListener("visibilitychange", resume);
+    resume();
+    return () => document.removeEventListener("visibilitychange", resume);
+  }, [openingNext, overlayOpen, pending]);
+
   useEffect(() => {
     mounted.current = true;
     run(async () => {
@@ -417,10 +431,10 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
           retry.current = refresh;
           await refresh();
         } else if (view === null) {
-          showCard(null);
-          const load = () => loadNext({ after: null, dataset: intent.dataset });
-          retry.current = load;
-          await load();
+          setCard(null);
+          setLoaded(false);
+          invalidateCounts.current?.();
+          setOpeningNext({ after: null, dataset: intent.dataset });
         } else {
           showCard(view);
         }

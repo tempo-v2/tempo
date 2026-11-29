@@ -31,6 +31,11 @@ const noCompletionControls = async page => {
   assert.equal(await button(page, "Repeat this line").count(), 0);
   assert.equal(await button(page, "Next card").count(), 0);
 };
+const setBackgrounded = (page, hidden) => page.evaluate(hidden => {
+  if (hidden) Object.defineProperty(document, "hidden", { configurable: true, value: true });
+  else delete document.hidden;
+  document.dispatchEvent(new Event("visibilitychange"));
+}, hidden);
 
 async function proxy() {
   const host = "lean.example.ts.net:10000";
@@ -463,22 +468,40 @@ async function journey(base) {
       await page.waitForTimeout(900);
       assert.equal(leaveCount, 0);
       assert.ok(await page.evaluate(board => board === document.querySelector("cg-board"), originalBoard));
-      await page.evaluate(() => {
-        Object.defineProperty(document, "hidden", { configurable: true, value: true });
-        document.dispatchEvent(new Event("visibilitychange"));
-      });
+      await setBackgrounded(page, true);
       await press(button(page, "Close"));
       await page.waitForTimeout(900);
       assert.equal(leaveCount, 0);
       await press(button(page, "Tactics"));
-      await page.evaluate(() => {
-        delete document.hidden;
-        document.dispatchEvent(new Event("visibilitychange"));
-      });
+      await setBackgrounded(page, false);
       await page.waitForTimeout(900);
       assert.equal(leaveCount, 0);
       assert.equal(nextCount, 0);
+      let releaseLeave;
+      const resumeLeave = new Promise(resolve => { releaseLeave = resolve; });
+      await page.route(path, async route => {
+        if (action(route.request()) !== "leave") return route.fallback();
+        const response = await route.fetch();
+        await resumeLeave;
+        await route.fulfill({ response });
+      });
+      const leaving = page.waitForRequest(request =>
+        request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
+      const acceptedLeave = waitFor("leave");
       await press(button(page, "Study"));
+      await leaving;
+      await press(button(page, "Capture"));
+      await page.getByRole("dialog").waitFor();
+      releaseLeave();
+      assert.equal((await (await acceptedLeave).json()).view, null);
+      await page.getByText("Loading your deck…", { exact: true }).waitFor({ state: "attached" });
+      await page.waitForTimeout(900);
+      assert.equal(nextCount, 0);
+      await setBackgrounded(page, true);
+      await press(button(page, "Close"));
+      await page.waitForTimeout(900);
+      assert.equal(nextCount, 0);
+      await setBackgrounded(page, false);
       await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
       assert.equal(leaveCount, 1);
       assert.equal(nextCount, 1);
