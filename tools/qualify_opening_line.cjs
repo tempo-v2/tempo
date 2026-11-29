@@ -228,7 +228,8 @@ function leaveJournalMatches({ pending, dataset }) {
 
 async function recoverLeave(page, base, scenario) {
   const failDrain = scenario === "recovery-retry";
-  const failAcknowledgement = scenario === "recovery-ack-retry";
+  const remount = scenario === "recovery-ack-navigation";
+  const failAcknowledgement = scenario === "recovery-ack-retry" || remount;
   const leaves = [];
   const nexts = [];
   let currentReads = 0;
@@ -296,9 +297,14 @@ async function recoverLeave(page, base, scenario) {
       .filter({ hasText: "Study could not access its saved Answers. Retry." }).waitFor({ state: "attached" });
     assert.equal(await page.evaluate(leaveJournalMatches, { pending: failAcknowledgement }), true);
     await button(page, "Close").click();
+    if (remount) {
+      await button(page, "Tactics").click();
+      await page.getByRole("heading", { name: "Study", exact: true }).waitFor({ state: "detached" });
+    }
     await setBackgrounded(page, true);
-    await button(page, "Retry").click();
+    await button(page, remount ? "Study" : "Retry").click();
     await page.getByText("Loading your deck…", { exact: true }).waitFor();
+    await page.waitForFunction(leaveJournalMatches, { pending: false, dataset: leaves[0].dataset });
   } else {
     await page.waitForFunction(leaveJournalMatches, { pending: false });
     assert.equal(nexts.length, 0);
@@ -377,7 +383,7 @@ async function journey(base) {
     page.on("pageerror", error => errors.push(error.message));
     if (scenario !== "line") {
       if (scenario === "correction") await finalCorrection(page, base);
-      else if (["recovered", "recovery-retry", "recovery-ack-retry"].includes(scenario)) {
+      else if (["recovered", "recovery-retry", "recovery-ack-retry", "recovery-ack-navigation"].includes(scenario)) {
         await recoverLeave(page, base, scenario);
       } else if (scenario === "leave-navigation") await leaveAfterNavigation(page, base);
       else {

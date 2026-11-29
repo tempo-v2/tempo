@@ -531,6 +531,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (false, "recovered", ""),
         (false, "recovery-retry", ""),
         (false, "recovery-ack-retry", ""),
+        (false, "recovery-ack-navigation", ""),
         (false, "leave-navigation", ""),
         (true, "teach", ""),
     ] {
@@ -557,6 +558,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
                 | "recovered"
                 | "recovery-retry"
                 | "recovery-ack-retry"
+                | "recovery-ack-navigation"
                 | "leave-navigation"
         ) {
             let prompt = fixture.next()?;

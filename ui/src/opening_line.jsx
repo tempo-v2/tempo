@@ -1,7 +1,9 @@
 import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
-import { isMove, nextOpeningAction, resolveOpeningAction, saveOpeningAction, validRepeat } from "./answer-journal.js";
+import {
+  acknowledgeOpeningLeave, isMove, nextOpeningAction, resolveOpeningAction, saveOpeningAction, validRepeat,
+} from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
@@ -10,6 +12,29 @@ import { StudyMoveReview } from "./study_move_review.jsx";
 const phases = ["prompt", "accepted", "correction", "complete", "changed"];
 const roles = ["scheduled", "recall", "rehearsal", "teach", "replay"];
 const terminal = ["stale_attempt", "stale_dataset", "answer_conflict", "illegal_move"];
+
+// Keep known receipts across Study remounts until IndexedDB takes over. A hard
+// reload before that commit can only recover the immutable pending command.
+const acceptedOpeningLeaves = new Map();
+
+const leaveIdentity = ({ dataset, run, revision }) => JSON.stringify([dataset, run, revision]);
+const knownOpeningLeave = intent => intent.action?.kind === "leave" && acceptedOpeningLeaves.has(leaveIdentity(intent));
+
+function settleOpeningLeave(intent) {
+  const key = leaveIdentity(intent);
+  let accepted = acceptedOpeningLeaves.get(key);
+  if (!accepted) {
+    accepted = { intent, commit: null };
+    acceptedOpeningLeaves.set(key, accepted);
+  }
+  accepted.commit ??= acknowledgeOpeningLeave(accepted.intent).then(() => {
+    if (acceptedOpeningLeaves.get(key) === accepted) acceptedOpeningLeaves.delete(key);
+  }, error => {
+    accepted.commit = null;
+    throw error;
+  });
+  return accepted.commit;
+}
 
 export function decodeOpeningLine(body, dataset) {
   const invalid = () => new Error("The opening exercise reply was incomplete. Retry.");
@@ -159,6 +184,10 @@ function openingReceipt(body, { intent, issued }) {
 
 async function deliverOpeningAction(entry) {
   const { intent } = entry;
+  if (knownOpeningLeave(intent)) {
+    await settleOpeningLeave(intent);
+    return null;
+  }
   let view;
   try {
     const body = await api("study/opening-line", intent, undefined, { requireJson: true });
@@ -168,14 +197,19 @@ async function deliverOpeningAction(entry) {
     view = undefined;
   }
   // An accepted Leave is replaced by the guarded Next handoff in the journal.
-  if (view !== null) void resolveOpeningAction(intent).catch(() => {});
+  if (view === null) await settleOpeningLeave(intent);
+  else void resolveOpeningAction(intent).catch(() => {});
   return view;
 }
 
-export async function recoverOpeningActions(onLeave) {
+export async function recoverOpeningLeaveAcknowledgements() {
+  for (const { intent } of acceptedOpeningLeaves.values()) await settleOpeningLeave(intent);
+}
+
+export async function recoverOpeningActions() {
   let entry;
   while ((entry = await nextOpeningAction(entry))) {
-    if (await deliverOpeningAction(entry) === null) await onLeave(entry.intent);
+    await deliverOpeningAction(entry);
   }
 }
 
@@ -184,7 +218,7 @@ export async function submitOpeningAction(intent, card) {
   const entry = { intent, issued: {
     index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted, fen: card.fen,
   } };
-  await saveOpeningAction(entry);
+  if (!knownOpeningLeave(intent)) await saveOpeningAction(entry);
   return deliverOpeningAction(entry);
 }
 

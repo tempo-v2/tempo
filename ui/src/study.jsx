@@ -1,4 +1,7 @@
-import { decodeOpeningLine, OpeningLineBoard, recoverOpeningActions, submitOpeningAction } from "./opening_line.jsx";
+import {
+  decodeOpeningLine, OpeningLineBoard, recoverOpeningActions, recoverOpeningLeaveAcknowledgements,
+  submitOpeningAction,
+} from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { decodePuzzle, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
@@ -6,8 +9,8 @@ import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
-  acknowledgeOpeningLeave, answerIntent, answerPayload, importPredecessorAnswer, isMove,
-  nextSavedAnswer, resolveAnswer, resolveOpeningLeave, saveAnswer, savedOpeningLeave,
+  answerIntent, answerPayload, importPredecessorAnswer, isMove, nextSavedAnswer, resolveAnswer,
+  resolveOpeningLeave, saveAnswer, savedOpeningLeave,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -219,7 +222,6 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const [epoch, setEpoch] = useState(0);
   const [advanceAfter, setAdvanceAfter] = useState(null);
   const [queuedNext, setQueuedNext] = useState(null);
-  const acceptedOpeningLeave = useRef(null);
   const mounted = useRef(true);
   const [openingProgress, setOpeningProgress] = useState(null);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
@@ -320,12 +322,6 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     return () => document.removeEventListener("visibilitychange", resume);
   }, [queuedNext, overlayOpen, pending]);
 
-  async function settleOpeningLeave(intent) {
-    // A failed journal commit keeps this accepted receipt available to Retry.
-    acceptedOpeningLeave.current = intent;
-    await acknowledgeOpeningLeave(intent);
-    acceptedOpeningLeave.current = null;
-  }
   async function resumeCurrent() {
     const active = await loadCurrent();
     if (!mounted.current) return;
@@ -333,14 +329,14 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     else setQueuedNext({ after: null });
   }
   async function resumeStudy() {
-    if (acceptedOpeningLeave.current) await settleOpeningLeave(acceptedOpeningLeave.current);
+    await recoverOpeningLeaveAcknowledgements();
     await importPredecessorAnswer();
     let intent;
     while ((intent = await nextSavedAnswer(intent))) {
       await deliverAnswer(intent);
     }
     await recoverPuzzleActions("study");
-    await recoverOpeningActions(settleOpeningLeave);
+    await recoverOpeningActions();
     const leave = await savedOpeningLeave();
     if (!mounted.current) return;
     if (leave) {
@@ -457,21 +453,13 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
       return run(async () => {
         const view = await submitOpeningAction(intent, card);
-        if (view === null) {
-          const continueAfterLeave = async () => {
-            await settleOpeningLeave(intent);
-            if (!mounted.current) return;
-            setCard(null);
-            setLoaded(false);
-            invalidateCounts.current?.();
-            setQueuedNext({ leave: intent });
-          };
-          retry.current = continueAfterLeave;
-          await continueAfterLeave();
-          return;
-        }
         if (!mounted.current) return;
-        if (view === undefined) {
+        if (view === null) {
+          setCard(null);
+          setLoaded(false);
+          invalidateCounts.current?.();
+          setQueuedNext({ leave: intent });
+        } else if (view === undefined) {
           const refresh = async () => {
             const current = await loadCurrent();
             if (mounted.current) showCard(current);
