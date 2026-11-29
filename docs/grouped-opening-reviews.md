@@ -50,7 +50,9 @@ membership, command sequence, grading or Learning.
 If a planning slice expires after capturing the frozen due rows, it can
 publish those rows as safe direct-position reviews while the authored
 grouping remains preparing. This provisional head never contains partial
-group or setup data. The worker coalesces another attempt after 30 seconds
-for the same day, authoring and Coverage basis, and recognizes a new basis
-without that delay. Record-count and route limits select deterministic
-singleton fallbacks independent of the elapsed clock.
+group or setup data. The worker resumes captured routes, anchor decisions
+and setup proofs on its next bounded turn for the same basis. If the
+coherent SQL capture itself expires, the worker coalesces another read
+after 30 seconds for the same day, authoring and Coverage basis. A new
+basis starts without that delay. Deterministic data and route limits
+select singleton fallbacks independent of the elapsed clock.

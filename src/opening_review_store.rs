@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 #[derive(Default)]
 pub struct Draft {
@@ -21,10 +21,10 @@ pub const DIRECT_WHILE_PREPARING: i64 = 0;
 pub fn capture(
     db: &Connection,
     day: &str,
-    opening_due: &[&str],
+    opening_due: Vec<String>,
     due_bytes: usize,
     expired: impl Fn() -> bool,
-) -> Result<Draft> {
+) -> Result<Preparation> {
     let mut bytes = due_bytes;
     let mut routes = Vec::new();
     let mut stmt = db.prepare(
@@ -40,7 +40,7 @@ pub fn capture(
         bytes += encoded.len() + repertoire.len() + key.len() + std::mem::size_of::<Route>();
         anyhow::ensure!(!expired(), plan::Expired);
         if bytes > CAPTURE_BYTES {
-            return Ok(Draft::default());
+            return Ok(Preparation::default());
         }
         let Ok(route) = serde_json::from_str(&encoded) else {
             continue;
@@ -79,7 +79,7 @@ pub fn capture(
             + std::mem::size_of::<Reply>();
         anyhow::ensure!(!expired(), plan::Expired);
         if bytes > CAPTURE_BYTES {
-            return Ok(Draft::default());
+            return Ok(Preparation::default());
         }
         if let Some(prefix) = prefix {
             prefixes.push((
@@ -119,38 +119,100 @@ pub fn capture(
         bytes += card.len() + std::mem::size_of::<String>();
         anyhow::ensure!(!expired(), plan::Expired);
         if bytes > CAPTURE_BYTES {
-            return Ok(Draft::default());
+            return Ok(Preparation::default());
         }
         singleton.insert(card);
     }
-    let routes = plan::compile(&routes, &replies, &expired)?;
-    let segments = plan::group(&routes, opening_due, &singleton, &expired)?;
-    let setups = prefixes
-        .into_iter()
-        .take_while(|_| !expired())
-        .filter_map(|(card, repertoire, color, availability, prefix)| {
-            let prefix = serde_json::from_str::<chess::Route>(&prefix).ok()?;
-            if prefix.moves.len() > SETUP_PLIES {
-                return None;
+    Ok(Preparation {
+        routes: routes.into(),
+        replies,
+        prefixes: prefixes.into(),
+        grouping: plan::Grouping::new(opening_due, singleton),
+        ..Preparation::default()
+    })
+}
+
+type Prefix = (String, String, String, i64, String);
+
+#[derive(Default)]
+pub struct Preparation {
+    routes: VecDeque<Route>,
+    replies: plan::Replies,
+    prefixes: VecDeque<Prefix>,
+    grouping: plan::Grouping,
+    projection_bytes: usize,
+    setups: Vec<(String, i64, Vec<String>)>,
+}
+
+impl Preparation {
+    /// A slice stops between complete authored routes, anchor choices or setup
+    /// proofs. All cursors stay on the original coherent captured input.
+    pub fn advance(&mut self, expired: impl Fn() -> bool) -> Result<Option<Draft>> {
+        while !self.routes.is_empty() {
+            if expired() {
+                return Ok(None);
             }
-            let mut seen = Vec::new();
-            chess::visit_route(&prefix, |_, board, movement| {
-                use pgn_reader::shakmaty::Position;
-                if chess::color_name(board.turn()) == color
-                    && let Some(reply) =
-                        replies.get(&(repertoire.clone(), chess::position_id(board)))
-                    && reply.answers.contains(&chess::uci(movement))
-                {
-                    seen.push(reply.card.clone());
+            let route = self.routes.pop_front().unwrap();
+            let segments = plan::compile(&[route], &self.replies, || false)?;
+            for segment in segments {
+                self.projection_bytes += segment
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        std::mem::size_of::<plan::Step>()
+                            + step.fen.len()
+                            + step.card.len()
+                            + step.answers.iter().map(String::len).sum::<usize>()
+                            + 24
+                    })
+                    .sum::<usize>();
+                if self.projection_bytes > CAPTURE_BYTES {
+                    self.routes.clear();
+                    break;
                 }
-                Ok(())
-            })
-            .ok()?;
-            Some((card, availability, seen))
-        })
-        .collect();
-    anyhow::ensure!(!expired(), plan::Expired);
-    Ok(Draft { segments, setups })
+                self.grouping.add(segment);
+            }
+        }
+        if !self.grouping.advance(&expired) {
+            return Ok(None);
+        }
+        while !self.prefixes.is_empty() {
+            if expired() {
+                return Ok(None);
+            }
+            let prefix = self.prefixes.pop_front().unwrap();
+            if let Some(setup) = setup_proof(prefix, &self.replies) {
+                self.setups.push(setup);
+            }
+        }
+        Ok(Some(Draft {
+            segments: std::mem::take(&mut self.grouping).finish(),
+            setups: std::mem::take(&mut self.setups),
+        }))
+    }
+}
+
+fn setup_proof(
+    (card, repertoire, color, availability, prefix): Prefix,
+    replies: &plan::Replies,
+) -> Option<(String, i64, Vec<String>)> {
+    use pgn_reader::shakmaty::Position;
+    let prefix = serde_json::from_str::<chess::Route>(&prefix).ok()?;
+    if prefix.moves.len() > SETUP_PLIES {
+        return None;
+    }
+    let mut seen = Vec::new();
+    chess::visit_route(&prefix, |_, board, movement| {
+        if chess::color_name(board.turn()) == color
+            && let Some(reply) = replies.get(&(repertoire.clone(), chess::position_id(board)))
+            && reply.answers.contains(&chess::uci(movement))
+        {
+            seen.push(reply.card.clone());
+        }
+        Ok(())
+    })
+    .ok()?;
+    Some((card, availability, seen))
 }
 
 impl Draft {
@@ -181,6 +243,7 @@ impl Draft {
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub enum StageRow {
     Segment(String, String),
     Setup(String, i64, String),

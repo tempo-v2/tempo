@@ -82,7 +82,7 @@ pub type Replies = HashMap<(String, String), Reply>;
 pub fn compile(
     routes: &[Route],
     replies: &Replies,
-    mut expired: impl FnMut() -> bool,
+    expired: impl Fn() -> bool,
 ) -> Result<Vec<Segment>> {
     let mut segments = Vec::new();
     let mut bytes = 0;
@@ -162,85 +162,132 @@ fn add_segment(segments: &mut Vec<Segment>, route: &Route, steps: &mut Vec<Step>
     }
 }
 
-/// The caller supplies the frozen, existing opening order. Every input is
-/// represented by its due row. A descriptor replaces only the anchor's
-/// singleton presentation and assigns the selected members exactly once.
-pub fn group(
+/// Cursor over one frozen due order and its candidate index. The caller
+/// supplies routes in canonical order and may pause between complete units.
+#[derive(Default)]
+pub struct Grouping {
+    routes: Vec<Segment>,
+    index: HashMap<String, Vec<(usize, usize)>>,
+    due: Vec<String>,
+    pending: HashSet<String>,
+    singleton: HashSet<String>,
+    assigned: HashSet<String>,
+    exposure: HashSet<String>,
+    cursor: usize,
+    segments: Vec<(String, Segment)>,
+}
+
+impl Grouping {
+    pub fn new(due: Vec<String>, singleton: HashSet<String>) -> Self {
+        let pending = due.iter().cloned().collect();
+        Self {
+            due,
+            singleton,
+            pending,
+            ..Self::default()
+        }
+    }
+
+    pub fn add(&mut self, route: Segment) {
+        for (at, step) in route.steps.iter().enumerate() {
+            if self.pending.contains(&step.card) {
+                let candidates = self.index.entry(step.card.clone()).or_default();
+                if candidates.len() < ROUTES {
+                    candidates.push((self.routes.len(), at));
+                }
+            }
+        }
+        self.routes.push(route);
+    }
+
+    pub fn advance(&mut self, expired: &impl Fn() -> bool) -> bool {
+        while let Some(anchor) = self.due.get(self.cursor) {
+            if expired() {
+                return false;
+            }
+            self.cursor += 1;
+            if self.assigned.contains(anchor) {
+                continue;
+            }
+            let candidates = self.index.get(anchor).into_iter().flatten();
+            let best = candidates
+                .filter_map(|&(route, at)| {
+                    (!self.singleton.contains(anchor))
+                        .then(|| {
+                            candidate(
+                                &self.routes[route],
+                                at,
+                                &self.pending,
+                                &self.assigned,
+                                &self.singleton,
+                            )
+                        })
+                        .flatten()
+                })
+                .min_by(|(a, n), (b, m)| {
+                    let score = |s: &Segment, targets: usize| {
+                        (
+                            std::cmp::Reverse(targets),
+                            s.steps.len() - targets,
+                            s.steps.last().unwrap().ply - s.steps[0].ply,
+                        )
+                    };
+                    score(a, *n).cmp(&score(b, *m)).then_with(|| {
+                        (&a.repertoire, &a.line, a.steps[0].ply).cmp(&(
+                            &b.repertoire,
+                            &b.line,
+                            b.steps[0].ply,
+                        ))
+                    })
+                });
+            if let Some((mut segment, _)) = best {
+                for step in &mut segment.steps {
+                    if step.role == Role::Scheduled {
+                        self.assigned.insert(step.card.clone());
+                    } else if self.exposure.contains(&step.card) {
+                        step.role = Role::Rehearsal;
+                    }
+                    self.exposure.insert(step.card.clone());
+                }
+                self.segments.push((anchor.clone(), segment));
+            } else {
+                self.assigned.insert(anchor.clone());
+                self.exposure.insert(anchor.clone());
+            }
+        }
+        true
+    }
+
+    pub fn finish(self) -> Vec<(String, Segment)> {
+        self.segments
+    }
+}
+
+#[cfg(test)]
+fn group(
     routes: &[Segment],
     due: &[&str],
     singleton: &HashSet<String>,
-    mut expired: impl FnMut() -> bool,
+    expired: impl Fn() -> bool,
 ) -> Result<Vec<(String, Segment)>> {
     let mut ordered: Vec<_> = routes.iter().collect();
     ordered.sort_unstable_by_key(|r| (&r.repertoire, &r.line, r.steps[0].ply));
-    let mut index = HashMap::<&str, Vec<(&Segment, usize)>>::new();
-    let pending: HashSet<_> = due.iter().copied().collect();
+    let mut build = Grouping::new(
+        due.iter().map(|id| (*id).to_owned()).collect(),
+        singleton.clone(),
+    );
     for route in ordered {
         anyhow::ensure!(!expired(), Expired);
-        for (at, step) in route.steps.iter().enumerate() {
-            if pending.contains(step.card.as_str()) {
-                let candidates = index.entry(&step.card).or_default();
-                if candidates.len() < ROUTES {
-                    candidates.push((route, at));
-                }
-            }
-        }
+        build.add(route.clone());
     }
-    let mut assigned = HashSet::<String>::new();
-    let mut exposure = HashSet::new();
-    let mut result = Vec::new();
-    for &anchor in due {
-        anyhow::ensure!(!expired(), Expired);
-        if assigned.contains(anchor) {
-            continue;
-        }
-        let candidates = index.get(anchor).into_iter().flatten();
-        let best = candidates
-            .filter_map(|&(route, at)| {
-                (!singleton.contains(anchor))
-                    .then(|| candidate(route, at, &pending, &assigned, singleton))
-                    .flatten()
-            })
-            .min_by(|(a, n), (b, m)| {
-                let score = |s: &Segment, targets: usize| {
-                    (
-                        std::cmp::Reverse(targets),
-                        s.steps.len() - targets,
-                        s.steps.last().unwrap().ply - s.steps[0].ply,
-                    )
-                };
-                score(a, *n).cmp(&score(b, *m)).then_with(|| {
-                    (&a.repertoire, &a.line, a.steps[0].ply).cmp(&(
-                        &b.repertoire,
-                        &b.line,
-                        b.steps[0].ply,
-                    ))
-                })
-            });
-        if let Some((mut segment, _)) = best {
-            for step in &mut segment.steps {
-                if step.role == Role::Scheduled {
-                    assigned.insert(step.card.clone());
-                } else if exposure.contains(&step.card) {
-                    step.role = Role::Rehearsal;
-                }
-                exposure.insert(step.card.clone());
-            }
-            // Retain owned identities in the result, not references into it.
-            result.push((anchor.to_owned(), segment));
-        } else {
-            assigned.insert(anchor.to_owned());
-            exposure.insert(anchor.to_owned());
-        }
-    }
-    anyhow::ensure!(!expired(), Expired);
-    Ok(result)
+    anyhow::ensure!(build.advance(&expired), Expired);
+    Ok(build.finish())
 }
 
 fn candidate(
     route: &Segment,
     anchor: usize,
-    pending: &HashSet<&str>,
+    pending: &HashSet<String>,
     assigned: &HashSet<String>,
     singleton: &HashSet<String>,
 ) -> Option<(Segment, usize)> {
@@ -259,7 +306,7 @@ fn candidate(
         .get(start..=anchor)?
         .iter()
         .map(|step| step.card.as_str())
-        .filter(|card| pending.contains(card) && !assigned.contains(*card))
+        .filter(|card| pending.contains(*card) && !assigned.contains(*card))
         .collect::<HashSet<_>>()
         .len()
         > TARGETS
@@ -478,10 +525,10 @@ mod tests {
             .iter()
             .map(|step| step.card.as_str())
             .collect::<Vec<_>>();
-        let mut checks = 0;
+        let checks = std::cell::Cell::new(0);
         let expired = || {
-            checks += 1;
-            checks > 2
+            checks.set(checks.get() + 1);
+            checks.get() > 2
         };
         assert!(
             group(&full, &due, &HashSet::new(), expired)

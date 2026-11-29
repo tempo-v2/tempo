@@ -23,6 +23,8 @@ export function decodeOpeningLine(body, dataset) {
       !Number.isInteger(line.index) || line.index < 0 || !Number.isInteger(line.prompts) ||
       line.prompts <= line.index || line.prompts > 12 || typeof line.practice !== "boolean" ||
       !Number.isInteger(line.reviews_remaining) || line.reviews_remaining < 0 || line.reviews_remaining > 6 ||
+      (["complete", "changed"].includes(line.phase) && line.reviews_remaining !== 0) ||
+      (prompt && line.role === "scheduled" && line.reviews_remaining === 0) ||
       (line.practice && (line.reviews_remaining !== 0 || (prompt && line.role !== "rehearsal"))) ||
       (prompt ? !roles.includes(line.role) : line.role !== null) ||
       !(line.assessment === null || Number.isSafeInteger(line.assessment) && line.assessment > 0) ||
@@ -44,14 +46,16 @@ export function decodeOpeningLine(body, dataset) {
             feedback.moves.length > 2 || !feedback.moves.every(isMove) ||
             !(feedback.rating === null || ["Good", "Again"].includes(feedback.rating)) ||
             (line.practice && feedback.rating !== null) ||
-            (feedback.rating === "Good" && !feedback.correct) ||
+            (feedback.rating === "Good" && (!feedback.correct || feedback.repeat !== "None")) ||
             (feedback.rating === "Again" && feedback.correct) ||
             (feedback.correct && feedback.moves.length === 0) ||
             ((feedback.rating === null) !== (line.assessment === null)) ||
             (feedback.rating === null ? feedback.repeat !== null : !validRepeat(feedback.repeat)) ||
-            !(feedback.review_move === null || (line.assessment !== null && isMove(feedback.review_move))) ||
+            !(feedback.review_move === null || (line.assessment !== null && isMove(feedback.review_move) &&
+              feedback.review_move === (feedback.correct ? feedback.moves[0] : feedback.shown))) ||
             (feedback.correct ? feedback.shown !== null : !isMove(feedback.shown)) ||
-            (line.phase === "correction" && (feedback.correct || feedback.moves.length))) throw invalid();
+            (line.phase === "correction" && (feedback.correct || feedback.moves.length)) ||
+            (line.phase === "complete" && !feedback.moves.length)) throw invalid();
         if (feedback.shown) play(new Chess(feedback.before), feedback.shown);
         if (feedback.review_move) play(new Chess(feedback.before), feedback.review_move);
         for (const movement of feedback.moves) play(prior, movement);

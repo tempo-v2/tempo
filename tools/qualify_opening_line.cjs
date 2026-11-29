@@ -127,7 +127,20 @@ async function journey(base) {
         await move(page, move_);
         await retry.waitFor();
         assert.equal(assessed(), 1);
-        const exact = waitForAction("play");
+        await page.route(path, async route => {
+          const result = await route.fetch();
+          const corrupted = await result.json();
+          const line = corrupted.view.opening;
+          line.phase = "complete";
+          line.prompts = line.index + 1;
+          line.feedback.review_move = "a2a3";
+          await route.fulfill({ response: result, json: corrupted });
+        }, { times: 1 });
+        let exact = waitForAction("play");
+        await press(retry);
+        assert.deepEqual((await exact).request().postDataJSON(), committed);
+        await retry.waitFor();
+        exact = waitForAction("play");
         await press(retry);
         assert.deepEqual((await exact).request().postDataJSON(), committed);
         assert.equal(assessed(), 1);

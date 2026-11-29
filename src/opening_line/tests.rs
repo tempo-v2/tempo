@@ -720,3 +720,36 @@ fn committed_setup_omits_pending_original_moves_and_alternate_releases_suffix() 
     assert_eq!(review::counts(&mut f.db)?.unwrap()["reviews"], 2);
     Ok(())
 }
+
+#[test]
+fn captured_group_preparation_resumes_the_same_authoritative_plan_across_slices() -> Result<()> {
+    use std::cell::Cell;
+    let f = Fixture::new(&[0, 2, 4])?;
+    let key = daily_store::day_at(f.now)?;
+    let due = [0, 2, 4]
+        .into_iter()
+        .map(|index| f.cards[index].clone())
+        .collect::<Vec<_>>();
+    let capture = || opening_review_store::capture(&f.db, &key, due.clone(), 0, || false);
+    let mut paused = capture()?;
+    let mut slices = 0;
+    let completed = loop {
+        let checks = Cell::new(0);
+        slices += 1;
+        assert!(
+            slices <= 12,
+            "each slice must make durable-in-worker progress"
+        );
+        if let Some(draft) = paused.advance(|| {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        })? {
+            break draft;
+        }
+        assert_eq!(checks.get(), 2);
+    };
+    assert!(slices > 1);
+    let uninterrupted = capture()?.advance(|| false)?.unwrap();
+    assert_eq!(completed.batches()?, uninterrupted.batches()?);
+    Ok(())
+}
