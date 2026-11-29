@@ -398,10 +398,30 @@ pub fn presented(
 ) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM opening_root_seen
-          WHERE (day,identity,availability,movement)=(?1,?2,?3,?4))",
+          WHERE (day,identity,availability,movement)=(?1,?2,?3,?4)) OR EXISTS(
+              SELECT 1 FROM opening_direct_seen s CROSS JOIN json_each(s.answers) a
+              WHERE (s.day,s.card,s.availability)=(?1,?2,?3) AND a.value=?4)",
         (day, identity, availability, movement),
         |row| row.get(0),
     )?)
+}
+
+pub fn mark_direct_result(
+    db: &Connection,
+    day: &str,
+    card: &str,
+    availability: Option<i64>,
+    answers: &[String],
+) -> Result<()> {
+    if let Some(availability) = availability {
+        db.execute(
+            "INSERT OR IGNORE INTO opening_direct_seen VALUES (?1,?2,?3,?4)",
+            (day, card, availability, serde_json::to_string(answers)?),
+        )?;
+        Ok(())
+    } else {
+        mark_seen(db, day, card)
+    }
 }
 
 pub fn mark_presented(
@@ -503,6 +523,7 @@ pub fn prune(db: &Connection, day: &str) -> Result<()> {
         "opening_review_head",
         "opening_recall_seen",
         "opening_root_seen",
+        "opening_direct_seen",
     ] {
         db.execute(
             &format!(

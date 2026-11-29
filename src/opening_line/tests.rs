@@ -1147,3 +1147,69 @@ fn retained_exact_reply_does_not_hide_another_reply_on_the_same_card() -> Result
     )?);
     Ok(())
 }
+
+#[test]
+fn direct_answer_discloses_all_issued_replies_to_later_rooted_study() -> Result<()> {
+    let mut f = Fixture::new(&[1])?;
+    f.db.execute(
+        "UPDATE cards SET answers='[\"e2e4\",\"d2d4\"]' WHERE id=?1",
+        [&f.cards[0]],
+    )?;
+    f.prepare()?;
+    study_store::issue_at(&f.db, Some((&f.cards[0], "opening")), f.now)?;
+    let first = study_store::current(&f.db)?.unwrap();
+    let direct = review::answer(
+        &mut f.db,
+        study::AnswerIntentV1 {
+            dataset: f.dataset.clone(),
+            attempt: first.attempt,
+            action: AnswerAction::Play("d2d4".into()),
+        },
+    )?;
+    assert_eq!(
+        serde_json::to_value(direct)?["answers"],
+        json!(["e2e4", "d2d4"])
+    );
+    let rooted = serde_json::to_value(review::next(
+        &mut f.db,
+        study::Next {
+            after: Some(first.attempt),
+            dataset: Some(f.dataset.clone()),
+        },
+    )?)?;
+    assert_eq!(rooted["opening"]["role"], "replay");
+    let replayed = f.send(&rooted, json!({"kind":"replay"}))?;
+    assert_eq!(
+        replayed["opening"]["feedback"]["moves"],
+        json!(["e2e4", "e7e5"])
+    );
+    assert!(replayed["opening"]["feedback"]["rating"].is_null());
+    Ok(())
+}
+
+#[test]
+fn guided_reply_and_accepted_alternate_are_both_presented() -> Result<()> {
+    let mut f = Fixture::new(&[])?;
+    f.db.execute("DELETE FROM learning WHERE card_id=?1", [&f.cards[0]])?;
+    f.db.execute(
+        "UPDATE cards SET answers='[\"e2e4\",\"d2d4\"]' WHERE id=?1",
+        [&f.cards[0]],
+    )?;
+    f.prepare()?;
+    let teach = f.next()?;
+    assert_eq!(teach["opening"]["role"], "teach");
+    assert_eq!(teach["opening"]["guide"], "e2e4");
+    let day = daily_store::day_at(f.now)?;
+    let visible = |db: &Connection| -> Result<Vec<String>> {
+        let mut q = db.prepare(
+            "SELECT movement FROM opening_root_seen WHERE day=?1 AND identity=?2 ORDER BY movement",
+        )?;
+        Ok(q.query_map((&day, &f.cards[0]), |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    assert_eq!(visible(&f.db)?, ["e2e4"]);
+    let complete = f.play(&teach, "d2d4")?;
+    assert_eq!(complete["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(visible(&f.db)?, ["d2d4", "e2e4"]);
+    Ok(())
+}

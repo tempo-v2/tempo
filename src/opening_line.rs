@@ -490,6 +490,13 @@ fn issue_rooted(db: &Connection, run: &mut Run, now: i64) -> Result<bool> {
                     "UPDATE opening_root_run SET teach_attempt=?2 WHERE run=?1",
                     (run.id, attempt),
                 )?;
+                opening_review_store::mark_presented(
+                    db,
+                    &key,
+                    &root.fact.identity,
+                    step.availability,
+                    &step.movement,
+                )?;
                 Role::Teach
             }
             None => {
@@ -674,6 +681,15 @@ fn answer(
         _ => None,
     };
     let key = daily_store::day_at(now)?;
+    if role == Role::Teach {
+        opening_review_store::mark_presented(
+            db,
+            &key,
+            &step.card,
+            step.availability,
+            &step.movement,
+        )?;
+    }
     let movement = correct.then(|| canonical.played().unwrap());
     let alternate = movement.is_some_and(|played| played != step.movement);
     let mut feedback = Feedback {

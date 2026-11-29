@@ -344,7 +344,7 @@ export function OpeningLineBoard({
     {!editing && <div className="controls">
       {line.phase === "prompt" && !replay && <>
         <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal move</button>
-        {canEdit && line.role === "scheduled" && <button disabled={locked} aria-pressed={marked === line.index}
+        {canEdit && ["scheduled", "teach"].includes(line.role) && <button disabled={locked} aria-pressed={marked === line.index}
           onClick={() => setMarked(marked === line.index ? null : line.index)}>Review after line</button>}
       </>}
       {line.phase === "correction" && <>

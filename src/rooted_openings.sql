@@ -55,6 +55,15 @@ CREATE TABLE opening_root_seen (
   PRIMARY KEY(day,identity,availability,movement)
 ) STRICT;
 
+-- A direct Study result presents its full issued answer set together.
+CREATE TABLE opening_direct_seen (
+  day TEXT NOT NULL,
+  card TEXT NOT NULL REFERENCES cards(id),
+  availability INTEGER NOT NULL,
+  answers TEXT NOT NULL CHECK(json_valid(answers)),
+  PRIMARY KEY(day,card,availability)
+) STRICT;
+
 -- The FSRS interval remains in Learning. This independent dated obligation
 -- supplies an earlier availability date when a same-day retry moves FSRS.
 CREATE TABLE opening_next_study_day (
