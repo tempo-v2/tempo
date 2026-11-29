@@ -792,18 +792,19 @@ mod tests {
         assert_eq!(lichess.advance(2), 2);
         Ok(())
     }
-}
-#[test]
-fn sync_window_rolls_to_the_next_study_day_before_midnight() {
-    let day = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
-    let tomorrow = day.succ_opt().unwrap();
-    assert_eq!(daily_sync_day(day.and_hms_opt(23, 44, 59).unwrap()), day);
-    assert_eq!(
-        daily_sync_day(day.and_hms_opt(23, 45, 0).unwrap()),
-        tomorrow
-    );
-    assert_eq!(
-        daily_sync_day(tomorrow.and_hms_opt(8, 0, 0).unwrap()),
-        tomorrow
-    );
+
+    #[test]
+    fn sync_window_rolls_to_the_next_study_day_before_midnight() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let tomorrow = day.succ_opt().unwrap();
+        assert_eq!(daily_sync_day(day.and_hms_opt(23, 44, 59).unwrap()), day);
+        assert_eq!(
+            daily_sync_day(day.and_hms_opt(23, 45, 0).unwrap()),
+            tomorrow
+        );
+        assert_eq!(
+            daily_sync_day(tomorrow.and_hms_opt(8, 0, 0).unwrap()),
+            tomorrow
+        );
+    }
 }

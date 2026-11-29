@@ -789,88 +789,89 @@ mod tests {
         assert_eq!(jobs.iter().filter(|job| job.status == "failed").count(), 12);
         Ok(())
     }
-}
-#[test]
-fn daily_sync_uses_the_existing_import_slot_and_survives_restart() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let path = root.path().join("sync.sqlite3");
-    let mut db = Database::init(&path)?;
-    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
-    let tomorrow = day.succ_opt().unwrap();
-    save_settings(
-        &mut db,
-        [("lichess".to_owned(), "player".to_owned())].into(),
-    )?;
-    admit_daily_sync(&mut db, day)?;
-    assert!(views(&db)?.is_empty());
-    let manual = start(
-        &mut db,
-        NewJob::Command(crate::jobs::StartJob {
-            provider: "lichess".to_owned(),
-            operation: "new".to_owned(),
-        }),
-    )?;
-    save_game_sync_settings(&db, GameSyncSettings { enabled: true })?;
-    admit_daily_sync(&mut db, day)?;
-    drop(db);
 
-    let mut db = Database::open(&path)?;
-    admit_daily_sync(&mut db, day)?;
-    admit_daily_sync(&mut db, tomorrow)?;
-    assert_eq!(
-        views(&db)?.iter().map(|job| job.id).collect::<Vec<_>>(),
-        [manual]
-    );
+    #[test]
+    fn daily_sync_uses_the_existing_import_slot_and_survives_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sync.sqlite3");
+        let mut db = Database::init(&path)?;
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let tomorrow = day.succ_opt().unwrap();
+        save_settings(
+            &mut db,
+            [("lichess".to_owned(), "player".to_owned())].into(),
+        )?;
+        admit_daily_sync(&mut db, day)?;
+        assert!(views(&db)?.is_empty());
+        let manual = start(
+            &mut db,
+            NewJob::Command(crate::jobs::StartJob {
+                provider: "lichess".to_owned(),
+                operation: "new".to_owned(),
+            }),
+        )?;
+        save_game_sync_settings(&db, GameSyncSettings { enabled: true })?;
+        admit_daily_sync(&mut db, day)?;
+        drop(db);
 
-    db.execute("UPDATE jobs SET status='failed' WHERE id=?1", [manual])?;
-    admit_daily_sync(&mut db, day)?;
-    assert_eq!(views(&db)?.len(), 1);
-    admit_daily_sync(&mut db, tomorrow)?;
-    let jobs = views(&db)?;
-    assert_eq!(jobs.len(), 2);
-    assert_eq!(
-        (&*jobs[0].provider, &*jobs[0].operation),
-        ("lichess", "new")
-    );
-    assert_eq!((&*jobs[1].status, jobs[1].id), ("failed", manual));
-    Ok(())
-}
+        let mut db = Database::open(&path)?;
+        admit_daily_sync(&mut db, day)?;
+        admit_daily_sync(&mut db, tomorrow)?;
+        assert_eq!(
+            views(&db)?.iter().map(|job| job.id).collect::<Vec<_>>(),
+            [manual]
+        );
 
-#[test]
-fn daily_sync_waits_for_an_incremental_import_with_a_frozen_window() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let mut db = Database::init(&root.path().join("sync.sqlite3"))?;
-    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
-    save_settings(
-        &mut db,
-        [("lichess".to_owned(), "player".to_owned())].into(),
-    )?;
-    save_game_sync_settings(&db, GameSyncSettings { enabled: true })?;
-    let manual = start(
-        &mut db,
-        NewJob::Command(crate::jobs::StartJob {
-            provider: "lichess".to_owned(),
-            operation: "new".to_owned(),
-        }),
-    )?;
-    db.execute("UPDATE jobs SET status='running' WHERE id=?1", [manual])?;
-    admit_daily_sync(&mut db, day)?;
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM daily_game_sync", [], |r| r
-            .get::<_, i64>(0))?,
-        0
-    );
-    db.execute(
-        "UPDATE jobs SET status='queued',cursor='{}' WHERE id=?1",
-        [manual],
-    )?;
-    admit_daily_sync(&mut db, day)?;
-    assert_eq!(views(&db)?.len(), 1);
+        db.execute("UPDATE jobs SET status='failed' WHERE id=?1", [manual])?;
+        admit_daily_sync(&mut db, day)?;
+        assert_eq!(views(&db)?.len(), 1);
+        admit_daily_sync(&mut db, tomorrow)?;
+        let jobs = views(&db)?;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(
+            (&*jobs[0].provider, &*jobs[0].operation),
+            ("lichess", "new")
+        );
+        assert_eq!((&*jobs[1].status, jobs[1].id), ("failed", manual));
+        Ok(())
+    }
 
-    db.execute("UPDATE jobs SET status='done' WHERE id=?1", [manual])?;
-    admit_daily_sync(&mut db, day)?;
-    let jobs = views(&db)?;
-    assert_eq!(jobs.len(), 2);
-    assert_eq!((&*jobs[0].operation, &*jobs[0].status), ("new", "queued"));
-    Ok(())
+    #[test]
+    fn daily_sync_waits_for_an_incremental_import_with_a_frozen_window() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("sync.sqlite3"))?;
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        save_settings(
+            &mut db,
+            [("lichess".to_owned(), "player".to_owned())].into(),
+        )?;
+        save_game_sync_settings(&db, GameSyncSettings { enabled: true })?;
+        let manual = start(
+            &mut db,
+            NewJob::Command(crate::jobs::StartJob {
+                provider: "lichess".to_owned(),
+                operation: "new".to_owned(),
+            }),
+        )?;
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1", [manual])?;
+        admit_daily_sync(&mut db, day)?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM daily_game_sync", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        db.execute(
+            "UPDATE jobs SET status='queued',cursor='{}' WHERE id=?1",
+            [manual],
+        )?;
+        admit_daily_sync(&mut db, day)?;
+        assert_eq!(views(&db)?.len(), 1);
+
+        db.execute("UPDATE jobs SET status='done' WHERE id=?1", [manual])?;
+        admit_daily_sync(&mut db, day)?;
+        let jobs = views(&db)?;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!((&*jobs[0].operation, &*jobs[0].status), ("new", "queued"));
+        Ok(())
+    }
 }
