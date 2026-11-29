@@ -207,6 +207,47 @@ async function leaveTeach(page) {
   assert.equal(attempts(), 1);
 }
 
+async function recoverLeave(page, base) {
+  const leaves = [];
+  const nexts = [];
+  let releaseReplay;
+  const resumeReplay = new Promise(resolve => { releaseReplay = resolve; });
+  await page.route(path, async route => {
+    leaves.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    if (leaves.length === 1) return route.abort();
+    await resumeReplay;
+    await route.fulfill({ response });
+  });
+  await page.route(nextPath, async route => {
+    nexts.push(route.request().postDataJSON());
+    await route.continue();
+  });
+  await page.goto(base);
+  await button(page, "Retry").waitFor();
+  assert.equal(leaves.length, 1);
+  assert.equal(nexts.length, 0);
+
+  const replay = page.waitForRequest(request =>
+    request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
+  const accepted = waitForAction(page, "leave");
+  await page.reload();
+  await replay;
+  await button(page, "Capture").click();
+  await page.getByRole("dialog").waitFor();
+  releaseReplay();
+  assert.equal((await (await accepted).json()).view, null);
+  assert.deepEqual(leaves, [leaves[0], leaves[0]]);
+  await page.waitForTimeout(900);
+  assert.equal(nexts.length, 0);
+  await button(page, "Close").click();
+  await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
+  assert.deepEqual(nexts, [{ after: null, dataset: leaves[0].dataset }]);
+  assert.equal(assessed(), 2);
+  assert.equal(sql("SELECT count(*) FROM opening_line_current"), 0);
+}
+
 async function journey(base) {
   const browser = await (phone ? webkit : chromium).launch(phone ? {} : {
     executablePath: process.env.TEMPO_QUALIFY_CHROME,
@@ -218,6 +259,7 @@ async function journey(base) {
     page.on("pageerror", error => errors.push(error.message));
     if (scenario !== "line") {
       if (scenario === "correction") await finalCorrection(page, base);
+      else if (scenario === "recovered") await recoverLeave(page, base);
       else {
         await page.goto(base);
         if (scenario === "practice") await retainedPractice(page);

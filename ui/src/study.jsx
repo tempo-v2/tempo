@@ -217,7 +217,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [epoch, setEpoch] = useState(0);
   const [advanceAfter, setAdvanceAfter] = useState(null);
-  const [openingNext, setOpeningNext] = useState(null);
+  const [queuedNext, setQueuedNext] = useState(null);
   const mounted = useRef(true);
   const [openingProgress, setOpeningProgress] = useState(null);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
@@ -279,18 +279,18 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     const payload = { after, dataset: card?.dataset };
     return run(() => loadNext(payload));
   }
-  const resumeOpeningNext = useEffectEvent(payload => {
+  const resumeQueuedNext = useEffectEvent(payload => {
     if (document.hidden || overlayOpen || waiting.current) return;
-    setOpeningNext(null);
+    setQueuedNext(null);
     void run(() => loadNext(payload));
   });
   useLayoutEffect(() => {
-    if (!openingNext || overlayOpen || pending) return;
-    const resume = () => resumeOpeningNext(openingNext);
+    if (!queuedNext || overlayOpen || pending) return;
+    const resume = () => resumeQueuedNext(queuedNext);
     document.addEventListener("visibilitychange", resume);
     resume();
     return () => document.removeEventListener("visibilitychange", resume);
-  }, [openingNext, overlayOpen, pending]);
+  }, [queuedNext, overlayOpen, pending]);
 
   useEffect(() => {
     mounted.current = true;
@@ -301,7 +301,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
         await deliverAnswer(intent);
       }
       await recoverPuzzleActions("study");
-      await recoverOpeningActions();
+      const leftDataset = await recoverOpeningActions();
       if (!mounted.current) return;
       async function resumeCurrent() {
         const active = await loadCurrent();
@@ -310,10 +310,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
           showCard(active);
           return;
         }
-        const payload = { after: null };
-        const initialNext = () => loadNext(payload);
-        retry.current = initialNext;
-        await initialNext();
+        setQueuedNext({ after: null, dataset: leftDataset });
       }
       retry.current = resumeCurrent;
       await resumeCurrent();
@@ -434,7 +431,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
           setCard(null);
           setLoaded(false);
           invalidateCounts.current?.();
-          setOpeningNext({ after: null, dataset: intent.dataset });
+          setQueuedNext({ after: null, dataset: intent.dataset });
         } else {
           showCard(view);
         }

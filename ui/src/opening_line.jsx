@@ -173,7 +173,11 @@ async function deliverOpeningAction(entry) {
 
 export async function recoverOpeningActions() {
   let entry;
-  while ((entry = await nextOpeningAction(entry))) await deliverOpeningAction(entry);
+  let leftDataset;
+  while ((entry = await nextOpeningAction(entry))) {
+    if (await deliverOpeningAction(entry) === null) leftDataset = entry.intent.dataset;
+  }
+  return leftDataset;
 }
 
 export async function submitOpeningAction(intent, card) {

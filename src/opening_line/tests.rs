@@ -528,6 +528,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (false, "correction", ""),
         (false, "practice", ""),
         (false, "unavailable", ""),
+        (false, "recovered", ""),
         (true, "teach", ""),
     ] {
         let mut fixture = Fixture::new(match scenario {
@@ -546,7 +547,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
                 .execute("DELETE FROM learning WHERE card_id=?1", [&fixture.cards[0]])?;
         };
         fixture.prepare()?;
-        if matches!(scenario, "correction" | "practice") {
+        if matches!(scenario, "correction" | "practice" | "recovered") {
             let prompt = fixture.next()?;
             let prefix = fixture.play(&prompt, "e2e4")?;
             let final_prompt = fixture.advance(&prefix)?;
@@ -568,13 +569,15 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
                 fixture
                     .db
                     .execute("INSERT INTO deck(slot,card_id) VALUES (1,?1)", [&next])?;
-            } else {
+            } else if scenario == "practice" {
                 let complete = fixture.play(&final_prompt, "g1f3")?;
                 let practice = fixture.send(&complete, json!({"kind":"repeat"}))?;
                 fixture.send(&practice, json!({"kind":"reveal"}))?;
                 fixture
                     .db
                     .execute("UPDATE prepared_queue_state SET ready=0", [])?;
+            } else {
+                fixture.play(&final_prompt, "g1f3")?;
             }
         }
         let database = fixture._files.path().join("opening.sqlite3");
