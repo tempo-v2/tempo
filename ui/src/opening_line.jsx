@@ -1,7 +1,7 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
-import { isMove, nextOpeningAction, resolveOpeningAction, saveOpeningAction } from "./answer-journal.js";
+import { isMove, nextOpeningAction, resolveOpeningAction, saveOpeningAction, validRepeat } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
@@ -16,7 +16,7 @@ export function decodeOpeningLine(body, dataset) {
   const line = body?.opening;
   const prompt = line?.phase === "prompt";
   if (body?.activity_mode !== "opening_line" || body.kind !== "opening" || body.result !== null ||
-      body.lead_in !== undefined || typeof body.dataset !== "string" || !body.dataset ||
+      body.lead_in !== undefined || typeof body.fen !== "string" || !body.fen || typeof body.dataset !== "string" || !body.dataset ||
       (dataset && body.dataset !== dataset) || !["white", "black"].includes(body.color) ||
       !Number.isSafeInteger(line?.run) || line.run < 1 || body.attempt !== line.run ||
       !Number.isSafeInteger(line.revision) || line.revision < 0 || !phases.includes(line.phase) ||
@@ -38,6 +38,7 @@ export function decodeOpeningLine(body, dataset) {
     } else {
       if (body.legal.length || (line.phase !== "changed" && !feedback)) throw invalid();
       if (feedback) {
+        if (typeof feedback.before !== "string" || !feedback.before) throw invalid();
         const prior = new Chess(feedback.before);
         if (typeof feedback.correct !== "boolean" || !Array.isArray(feedback.moves) ||
             feedback.moves.length > 2 || !feedback.moves.every(isMove) ||
@@ -47,9 +48,12 @@ export function decodeOpeningLine(body, dataset) {
             (feedback.rating === "Again" && feedback.correct) ||
             (feedback.correct && feedback.moves.length === 0) ||
             ((feedback.rating === null) !== (line.assessment === null)) ||
+            (feedback.rating === null ? feedback.repeat !== null : !validRepeat(feedback.repeat)) ||
+            !(feedback.review_move === null || (line.assessment !== null && isMove(feedback.review_move))) ||
             (feedback.correct ? feedback.shown !== null : !isMove(feedback.shown)) ||
             (line.phase === "correction" && (feedback.correct || feedback.moves.length))) throw invalid();
         if (feedback.shown) play(new Chess(feedback.before), feedback.shown);
+        if (feedback.review_move) play(new Chess(feedback.before), feedback.review_move);
         for (const movement of feedback.moves) play(prior, movement);
         if (prior.fen() !== board.fen()) throw invalid();
       }
@@ -145,15 +149,17 @@ export function OpeningLineBoard({
   const [animation, setAnimation] = useState(null);
   const [visible, setVisible] = useState(!document.hidden);
   const [marked, setMarked] = useState(null);
-  const [editing, setEditing] = useState(false);
+  const [reviewMark, setReviewMark] = useState(null);
+  const [editing, setEditing] = useState(null);
   const [editPosition, setEditPosition] = useState(null);
   const previous = useRef(line);
   const auto = useRef(null);
+  const submittedRevision = useRef(null);
   const lastMove = useRef(null);
   const feedback = line.feedback;
   const displayedAnimation = animation?.revision === line.revision ? animation : null;
   const submitted = staged?.revision === line.revision ? staged : null;
-  const held = !visible || overlay || editing;
+  const held = !visible || overlay || Boolean(editing);
   const locked = held || blocked || line.phase !== "prompt" || Boolean(submitted);
 
   useEffect(() => {
@@ -189,23 +195,33 @@ export function OpeningLineBoard({
     return () => clearTimeout(timer);
   }, [displayedAnimation, held, sounds]);
 
+  const assessment = useMemo(() => feedback?.review_move && canEdit ? {
+    dataset: card.dataset,
+    color: card.color,
+    attempt: line.assessment,
+    fen: feedback.before,
+    legal: new Chess(feedback.before).moves({ verbose: true }).map(move => move.lan),
+    result: { answers: [feedback.review_move] },
+  } : null, [feedback, card.dataset, card.color, line.assessment, canEdit]);
+
   useEffect(() => {
     if (marked !== line.index || line.phase === "prompt") return;
     setMarked(null);
-    if (line.assessment && canEdit) setEditing(true);
-  }, [marked, line.index, line.assessment, canEdit]);
+    if (assessment) setReviewMark(assessment);
+  }, [marked, line.index, line.phase, assessment]);
 
   useEffect(() => {
     if (line.phase !== "accepted" || blocked || held || displayedAnimation ||
-        (marked === line.index && line.assessment && canEdit) || auto.current === line.revision) return;
+        auto.current === line.revision) return;
     auto.current = line.revision;
     send({ kind: "advance" });
-  }, [line, marked, canEdit, held, blocked, displayedAnimation, send]);
+  }, [line, held, blocked, displayedAnimation, send]);
 
   const game = new Chess(displayedAnimation?.fen ?? card.fen);
   if (submitted) play(game, submitted.movement);
   const acceptMove = movement => {
-    if (locked) return;
+    if (locked || submittedRevision.current === line.revision) return;
+    submittedRevision.current = line.revision;
     const after = new Chess(card.fen);
     sounds.play(moveCue(play(after, movement), after));
     setStaged({ revision: line.revision, movement });
@@ -215,8 +231,8 @@ export function OpeningLineBoard({
   const shapes = line.phase === "correction" && shown
     ? [{ orig: shown.slice(0, 2), dest: shown.slice(2, 4), brush: "green" }] : [];
   const board = editing
-    ? <ChessBoard game={new Chess(editPosition?.fen ?? feedback.before)} orientation={card.color}
-        identity={`opening-review/${line.assessment}`} shapes={editPosition?.move
+    ? <ChessBoard game={new Chess(editPosition?.fen ?? editing.fen)} orientation={card.color}
+        identity={`opening-review/${editing.attempt}`} shapes={editPosition?.move
           ? [{ orig: editPosition.move.slice(0, 2), dest: editPosition.move.slice(2, 4), brush: "green" }] : []} />
     : <ChessBoard game={game} legal={card.legal} orientation={card.color}
         identity={`opening/${card.dataset}/${line.run}`} locked={locked}
@@ -224,7 +240,7 @@ export function OpeningLineBoard({
         promotionTarget={promotionTarget} shapes={shapes}
         onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
   const finished = ["complete", "changed"].includes(line.phase);
-  const editCard = line.assessment && { ...card, attempt: line.assessment, fen: feedback.before };
+  const editCard = line.phase === "complete" && (reviewMark ?? assessment);
   return <ExerciseLayout label="Study" board={board}>
     {heading}
     <h2>{line.practice ? "Practice this line" : "Opening line"}</h2>
@@ -233,13 +249,13 @@ export function OpeningLineBoard({
     {line.role && <p>{roleLabels[line.role]}</p>}
     <div ref={setPromotionTarget} />
     {children}
-    {editing && editCard && <StudyMoveReview key={line.assessment} card={editCard}
-      boardPosition={setEditPosition} save={saveEdit} onClose={() => { setEditing(false); setEditPosition(null); }} />}
+    {editing && <StudyMoveReview key={editing.attempt} card={editing}
+      boardPosition={setEditPosition} save={saveEdit} onClose={() => { setEditing(null); setEditPosition(null); }} />}
     {!editing && <div className="controls">
       {line.phase === "prompt" && <>
         <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal move</button>
         {canEdit && line.role === "scheduled" && <button disabled={locked} aria-pressed={marked === line.index}
-          onClick={() => setMarked(marked === line.index ? null : line.index)}>Review after answer</button>}
+          onClick={() => setMarked(marked === line.index ? null : line.index)}>Review after line</button>}
       </>}
       {line.phase === "correction" && <>
         <strong role="status">{feedback.rating ?? "Try this move"}</strong>
@@ -255,8 +271,9 @@ export function OpeningLineBoard({
         <button disabled={blocked || held} onClick={() => send({ kind: "repeat" })}>Repeat this line</button>
       </>}
       {line.phase === "changed" && <span role="status">Opening work changed. Return to Study to continue.</span>}
-      {editCard && canEdit && line.phase !== "accepted" &&
-        <button disabled={blocked || held} onClick={() => setEditing(true)}>Review move</button>}
+      {editCard && <button disabled={blocked || held} onClick={() => setEditing(editCard)}>
+        {reviewMark ? "Review marked move" : "Review move"}
+      </button>}
       <button ref={finished ? nextButton : undefined} aria-keyshortcuts={finished ? "Space" : undefined}
         disabled={blocked || held || Boolean(displayedAnimation)}
         onClick={() => send({ kind: "leave" })}>{finished ? "Next card" : "Leave line"}</button>

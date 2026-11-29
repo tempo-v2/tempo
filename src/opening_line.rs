@@ -52,6 +52,7 @@ pub struct Feedback {
     pub shown: Option<String>,
     pub rating: Option<Rating>,
     pub repeat: Option<study::RepeatDisposition>,
+    pub review_move: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -431,6 +432,10 @@ fn advance(db: &Connection, run: &mut Run, now: i64) -> Result<()> {
         matches!(run.phase, Phase::Accepted | Phase::Correction),
         Conflict::Attempt
     );
+    // A resumed correction or displayed transition records exposure on the
+    // day this command actually continues it. Current remains a passive read.
+    let key = daily_store::day_at(now)?;
+    opening_review_store::mark_seen(db, &key, &run.step().card)?;
     if run.phase == Phase::Correction {
         let step = run.step();
         let moves = std::iter::once(step.movement.clone())
@@ -495,6 +500,7 @@ fn answer(
         shown: (!correct).then(|| step.movement.clone()),
         rating,
         repeat: None,
+        review_move: None,
     };
     if correct && !alternate {
         feedback.moves.extend(step.opponent.clone());
@@ -523,12 +529,15 @@ fn answer(
             (attempt, serde_json::to_string(&receipt)?),
         )?;
         db.execute(
-            "INSERT INTO opening_line_assessment VALUES(?1,?2,?3)",
-            (attempt, run.id, run.revision),
+            "INSERT INTO opening_line_assessment VALUES(?1,?2,?3,?4)",
+            (attempt, run.id, run.revision, &step.fen),
         )?;
         db.execute("INSERT INTO study_opening_setup VALUES(?1,NULL)", [attempt])?;
         assessment = Some(attempt);
         feedback.repeat = Some(repeat);
+        if let [movement] = step.answers.as_slice() {
+            feedback.review_move = Some(movement.clone());
+        }
     }
     opening_review_store::mark_seen(db, &key, &step.card)?;
     run.assessment = assessment;
@@ -627,6 +636,9 @@ fn command(db: &mut Connection, input: Command, now: i64) -> Result<Value> {
         )?,
         Action::Advance => advance(&tx, &mut run, now)?,
         Action::Leave => {
+            if run.feedback.is_some() {
+                opening_review_store::mark_seen(&tx, &daily_store::day_at(now)?, &run.step().card)?;
+            }
             release(&tx, &run, now)?;
             run.phase = Phase::Closed;
             run.role = None;

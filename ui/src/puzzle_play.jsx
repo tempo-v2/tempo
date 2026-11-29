@@ -3,7 +3,7 @@ import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { api } from "./api.js";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
-import { isMove } from "./answer-journal.js";
+import { isMove, validRepeat } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
 import { importPuzzleCommand, nextPuzzleCommand, resolvePuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 
@@ -80,11 +80,6 @@ function matchesMoveReply(value, { step, played }, afterFen, issuedFen) {
   const { solution } = value;
   return (value.step === step + 1 || value.step === step + 2) && solution.moves[step] === played &&
     position(solution, step).fen() === beforeFen;
-}
-
-function validRepeat(repeat) {
-  return repeat === "None" || repeat === "Deferred" ||
-    (Number.isInteger(repeat?.Placed) && repeat.Placed >= 0 && repeat.Placed <= 20);
 }
 
 async function deliver(scope, command) {

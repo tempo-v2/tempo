@@ -96,5 +96,6 @@ CREATE TABLE opening_line_assessment (
   attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
   run INTEGER NOT NULL REFERENCES opening_line_run(id),
   revision INTEGER NOT NULL,
+  fen TEXT NOT NULL,
   UNIQUE(run,revision)
 ) STRICT;

@@ -109,9 +109,16 @@ pub fn capture(
          JOIN prepared_queue p ON p.card_id=s.card AND p.schedule_version=s.schedule
          WHERE s.day=?1",
     )?;
-    let singleton = stmt
-        .query_map([day], |row| row.get(0))?
-        .collect::<rusqlite::Result<HashSet<String>>>()?;
+    let mut singleton = HashSet::new();
+    let mut rows = stmt.query([day])?;
+    while let Some(row) = rows.next()? {
+        let card: String = row.get(0)?;
+        bytes += card.len() + std::mem::size_of::<String>();
+        if bytes > CAPTURE_BYTES || Instant::now() >= deadline {
+            return Ok(Draft::default());
+        }
+        singleton.insert(card);
+    }
     let expired = || Instant::now() >= deadline;
     let routes = plan::compile(&routes, &replies, expired)?;
     let segments = plan::group(&routes, opening_due, &singleton, expired);

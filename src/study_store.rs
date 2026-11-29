@@ -349,12 +349,13 @@ pub(crate) struct CompletedOpening {
 pub(crate) fn completed_opening(db: &Connection, attempt: i64) -> Result<Option<CompletedOpening>> {
     let row = db
         .query_row(
-            "SELECT c.id,c.repertoire_id,c.position_id,c.answer_version,c.color,c.fen,a.result
+            "SELECT c.id,c.repertoire_id,c.position_id,c.answer_version,c.color,coalesce(g.fen,c.fen),a.result
          FROM attempts a JOIN cards c ON c.id=a.card_id
+         LEFT JOIN opening_line_assessment g ON g.attempt=a.id
          WHERE a.id=?1 AND a.result IS NOT NULL AND c.kind='opening'
            AND (a.id=(SELECT active FROM study)
-             OR a.id=(SELECT r.assessment FROM opening_line_current x
-                      JOIN opening_line_run r ON r.id=x.run WHERE r.practice=0))",
+             OR g.run=(SELECT r.id FROM opening_line_current x
+                       JOIN opening_line_run r ON r.id=x.run WHERE r.practice=0 AND r.phase='complete'))",
             [attempt],
             |r| {
                 Ok((

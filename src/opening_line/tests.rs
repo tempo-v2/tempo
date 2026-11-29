@@ -571,3 +571,30 @@ fn completed_line_practice_keeps_a_distinct_again_across_midnight() -> Result<()
     assert!(f.db.query_row(queued(), [&f.cards[0]], |row| row.get::<_, bool>(0))?);
     Ok(())
 }
+
+#[test]
+fn continuing_a_rehearsal_correction_records_the_actual_study_day() -> Result<()> {
+    let mut f = Fixture::new(&[0, 1])?;
+    f.prepare()?;
+    let first = f.next()?;
+    let first = f.play(&first, "e2e4")?;
+    let next = f.advance(&first)?;
+    let finished = f.play(&next, "g1f3")?;
+    let practice = f.send(&finished, json!({"kind":"repeat"}))?;
+    let failed = f.send(&practice, json!({"kind":"reveal"}))?;
+    let tomorrow = f.now + 86_400;
+    let intent = f.input(&failed, json!({"kind":"advance"}));
+    let schedules = f.schedules()?;
+    f.command_at(intent.clone(), tomorrow)?;
+    let next_key = daily_store::day_at(tomorrow)?;
+    assert!(f.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_recall_seen WHERE day=?1 AND card=?2)",
+        (&next_key, &f.cards[0]),
+        |r| r.get::<_, bool>(0)
+    )?);
+    let writes = f.db.total_changes();
+    f.command_at(intent, tomorrow + 1)?;
+    assert_eq!(writes, f.db.total_changes());
+    assert_eq!(schedules, f.schedules()?);
+    Ok(())
+}

@@ -64,7 +64,7 @@ async function journey(base) {
     try { await onMove(1); }
     catch (error) { console.error(mode, await page.locator("body").innerText(), errors); throw error; }
     await playable();
-    assert.equal(await button(page, "Review after answer").count(), 0);
+    assert.equal(await button(page, "Review after line").count(), 0);
     const originalBoard = await page.locator("cg-board").elementHandle();
     let dropped;
     let lostAdvance;
@@ -95,6 +95,7 @@ async function journey(base) {
 
     for (const [index, move_] of ["g1f3", "f1b5", "b5a4", "e1g1", "f1e1"].entries()) {
       if (index === 0 && !phone) {
+        await press(button(page, "Review after line"));
         let committed;
         await page.route(path, async route => {
           const result = await route.fetch();
@@ -103,6 +104,7 @@ async function journey(base) {
           corrupted.view.opening.assessment = null;
           corrupted.view.opening.feedback.rating = null;
           corrupted.view.opening.feedback.repeat = null;
+          corrupted.view.opening.feedback.review_move = null;
           await route.fulfill({ response: result, json: corrupted });
         }, { times: 1 });
         await move(page, move_);
@@ -128,6 +130,11 @@ async function journey(base) {
     await page.getByText("Line complete", { exact: true }).waitFor();
     assert.equal(assessed(), 3);
     assert.ok(await page.evaluate(board => board === document.querySelector("cg-board"), originalBoard));
+    if (!phone) {
+      await press(button(page, "Review marked move"));
+      await page.getByText("Saved reply Nf3", { exact: true }).waitFor();
+      await press(button(page, "Close review"));
+    }
     if (phone) {
       const box = await page.locator("cg-board").boundingBox();
       assert.ok(box.x + box.width <= 390);

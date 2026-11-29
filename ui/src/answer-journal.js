@@ -123,3 +123,8 @@ export function nextOpeningAction(after) {
     IDBKeyRange.bound(lower, [openingPrefix, []], Boolean(after), true), 1
   )).then(([intent]) => intent);
 }
+
+export function validRepeat(repeat) {
+  return repeat === "None" || repeat === "Deferred" ||
+    (Number.isInteger(repeat?.Placed) && repeat.Placed >= 0 && repeat.Placed <= 20);
+}
