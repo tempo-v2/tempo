@@ -28,13 +28,6 @@ enum ExerciseOrigin {
 impl PublishedExercise {
     /// The publishing adapter supplies its stable namespace and its source-local key.
     /// Neither is a display label. Study consumes the qualified key as an opaque value.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "source-neutral intake exercised through Study by a second publisher fixture"
-        )
-    )]
     pub fn from_source(
         namespace: &str,
         local_key: &str,

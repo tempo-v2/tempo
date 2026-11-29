@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 29;
+const SCHEMA: i32 = 30;
 const STUDY_DAY_INTAKE: &str = include_str!("study_day_intake.sql");
 const TACTIC_SOURCE_UPGRADE: &str = "ALTER TABLE tactics ADD COLUMN source_url TEXT;";
 const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind TEXT
@@ -179,7 +179,10 @@ impl Database {
             if version < 28 {
                 upgrade_assessment_kind(&tx)?;
             }
-            tx.execute_batch(STUDY_DAY_INTAKE)?;
+            if version < 29 {
+                tx.execute_batch(STUDY_DAY_INTAKE)?;
+            }
+            crate::tactic_capture::upgrade_study_solutions(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
