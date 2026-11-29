@@ -519,9 +519,52 @@ fn addressed_commands_do_not_scale_with_unrelated_openings() -> Result<()> {
 async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
     use std::{future::IntoFuture, path::Path, sync::Arc};
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
-    for private in [false, true] {
-        let mut fixture = Fixture::new(&[1, 3, 5])?;
+    for (private, scenario, title) in [
+        (false, "line", ""),
+        (true, "line", ""),
+        (true, "correction", ""),
+        (true, "correction", "Original title"),
+        (true, "correction", "Changed title"),
+        (false, "correction", ""),
+        (false, "practice", ""),
+    ] {
+        let mut fixture = if scenario == "line" {
+            Fixture::new(&[1, 3, 5])?
+        } else {
+            Fixture::new(&[0, 1])?
+        };
         fixture.prepare()?;
+        if scenario != "line" {
+            let prompt = fixture.next()?;
+            let prefix = fixture.play(&prompt, "e2e4")?;
+            let final_prompt = fixture.advance(&prefix)?;
+            assert_eq!(final_prompt["opening"]["role"], "scheduled");
+            if scenario == "correction" {
+                let route = chess::Route {
+                    fen: String::new(),
+                    moves: vec!["d2d4".into()],
+                };
+                let next = catalog::apply_tactic(
+                    &fixture.db,
+                    &catalog::prepare_tactic(catalog::TacticInput {
+                        name: "Next tactic",
+                        route: &route,
+                        answers: &route.moves,
+                        source: None,
+                    })?,
+                )?;
+                fixture
+                    .db
+                    .execute("INSERT INTO deck(slot,card_id) VALUES (1,?1)", [&next])?;
+            } else {
+                let complete = fixture.play(&final_prompt, "g1f3")?;
+                let practice = fixture.send(&complete, json!({"kind":"repeat"}))?;
+                fixture.send(&practice, json!({"kind":"reveal"}))?;
+                fixture
+                    .db
+                    .execute("UPDATE prepared_queue_state SET ready=0", [])?;
+            }
+        }
         let database = fixture._files.path().join("opening.sqlite3");
         let app = Arc::new(crate::Runtime::new(
             database.clone(),
@@ -545,12 +588,14 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
             .arg(format!("http://{address}"))
             .arg(&database)
             .arg(if private { "private" } else { "desktop" })
+            .arg(scenario)
+            .arg(title)
             .status()
             .await?;
         server.abort();
         assert!(
             result.success(),
-            "Mounted Study failed for private={private}"
+            "Mounted Study failed for private={private}, scenario={scenario}, title={title:?}"
         );
     }
     Ok(())

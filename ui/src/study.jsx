@@ -402,7 +402,8 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
-    overlay={overlayOpen} nextButton={nextButton} canEdit={allowOpeningEdits} saveEdit={openingEdit}
+    overlay={overlayOpen} nextButton={nextButton} completionPauseMs={successPauseMs}
+    canEdit={allowOpeningEdits} saveEdit={openingEdit}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
       return run(async () => {

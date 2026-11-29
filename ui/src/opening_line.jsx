@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
 import { isMove, nextOpeningAction, resolveOpeningAction, saveOpeningAction, validRepeat } from "./answer-journal.js";
@@ -197,7 +197,7 @@ const roleLabels = {
 };
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, canEdit, saveEdit, children,
+  card, heading, sounds, send, blocked, overlay, nextButton, completionPauseMs, canEdit, saveEdit, children,
 }) {
   const line = card.opening;
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -211,6 +211,7 @@ export function OpeningLineBoard({
   const [editPosition, setEditPosition] = useState(null);
   const previous = useRef(line);
   const auto = useRef(null);
+  const openedReview = useRef(null);
   const submittedRevision = useRef(null);
   const pendingAnimation = useRef(null);
   const lastMove = useRef(null);
@@ -292,11 +293,12 @@ export function OpeningLineBoard({
     result: { answers: [feedback.review_move] },
   } : null, [feedback, card.dataset, card.color, line.assessment, canEdit]);
 
+  const markedAssessment = marked === line.index && assessment;
   useEffect(() => {
     if (marked !== line.index || line.phase === "prompt") return;
     setMarked(null);
-    if (assessment) setReviewMark(assessment);
-  }, [marked, line.index, line.phase, assessment]);
+    if (markedAssessment) setReviewMark(markedAssessment);
+  }, [marked, line.index, line.phase, markedAssessment]);
 
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || blocked || held || arrival || displayedAnimation ||
@@ -304,6 +306,27 @@ export function OpeningLineBoard({
     auto.current = line.revision;
     send({ kind: replay ? "replay" : "advance" });
   }, [line, replay, arrival, held, blocked, displayedAnimation, send]);
+
+  const complete = line.phase === "complete";
+  const finalReview = canEdit && (markedAssessment || reviewMark);
+  const completionReady = complete && !blocked && !held && !displayedAnimation;
+  const leaveCompleted = useEffectEvent(revision => {
+    if (!completionReady || document.hidden || line.revision !== revision ||
+        pendingAnimation.current === revision || auto.current === revision) return;
+    auto.current = revision;
+    send({ kind: "leave" });
+  });
+  useLayoutEffect(() => {
+    const { revision } = line;
+    if (!completionReady || pendingAnimation.current === revision || auto.current === revision) return;
+    if (finalReview && openedReview.current !== revision) {
+      openedReview.current = revision;
+      setEditing(finalReview);
+      return;
+    }
+    const timer = setTimeout(() => leaveCompleted(revision), completionPauseMs);
+    return () => clearTimeout(timer);
+  }, [completionReady, completionPauseMs, line.revision, finalReview]);
 
   const game = new Chess(arrival?.fen ?? displayedAnimation?.fen ?? card.fen);
   if (submitted) play(game, submitted.movement);
@@ -327,13 +350,10 @@ export function OpeningLineBoard({
         lastMove={submitted ? [submitted.movement.slice(0, 2), submitted.movement.slice(2, 4)] : lastMove.current}
         promotionTarget={promotionTarget} shapes={shapes}
         onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
-  const finished = ["complete", "changed"].includes(line.phase);
-  const editCard = line.phase === "complete" && (reviewMark ?? assessment);
+  const changed = line.phase === "changed";
   return <ExerciseLayout label="Study" board={board}>
     {heading}
     <h2>{line.practice ? "Practice this line" : "Opening line"}</h2>
-    <p>Move {line.index + 1} of {line.prompts}{!line.practice && !line.rooted &&
-      ` · ${line.reviews_remaining} ${line.reviews_remaining === 1 ? "review" : "reviews"} remaining in this line`}</p>
     {line.role === "teach" && !arrival
       ? <p>Play {play(new Chess(card.fen), shown).san}</p>
       : line.role && roleLabels[line.role] && <p>{roleLabels[line.role]}</p>}
@@ -341,7 +361,7 @@ export function OpeningLineBoard({
     {children}
     {editing && <StudyMoveReview key={editing.attempt} card={editing}
       boardPosition={setEditPosition} save={saveEdit} onClose={() => { setEditing(null); setEditPosition(null); }} />}
-    {!editing && <div className="controls">
+    {!complete && <div className="controls">
       {line.phase === "prompt" && !replay && <>
         <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal move</button>
         {canEdit && ["scheduled", "teach"].includes(line.role) && <button disabled={locked} aria-pressed={marked === line.index}
@@ -358,17 +378,10 @@ export function OpeningLineBoard({
       {line.phase === "accepted" && <span role="status">
         {feedback.rating ?? "Move accepted"} · Loading next move…
       </span>}
-      {line.phase === "complete" && <>
-        <strong role="status">{line.practice ? "Practice complete" : "Line complete"}</strong>
-        <button disabled={blocked || held} onClick={() => send({ kind: "repeat" })}>Repeat this line</button>
-      </>}
-      {line.phase === "changed" && <span role="status">Opening work changed. Return to Study to continue.</span>}
-      {editCard && <button disabled={blocked || held} onClick={() => setEditing(editCard)}>
-        {reviewMark ? "Review marked move" : "Review move"}
-      </button>}
-      <button ref={finished ? nextButton : undefined} aria-keyshortcuts={finished ? "Space" : undefined}
+      {changed && <span role="status">Opening work changed. Return to Study to continue.</span>}
+      <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
         disabled={blocked || held || Boolean(displayedAnimation)}
-        onClick={() => send({ kind: "leave" })}>{finished ? "Next card" : "Leave line"}</button>
+        onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>
     </div>}
   </ExerciseLayout>;
 }
