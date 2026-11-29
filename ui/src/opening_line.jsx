@@ -171,13 +171,11 @@ async function deliverOpeningAction(entry) {
   return view;
 }
 
-export async function recoverOpeningActions() {
+export async function recoverOpeningActions(onLeave) {
   let entry;
-  let leftDataset;
   while ((entry = await nextOpeningAction(entry))) {
-    if (await deliverOpeningAction(entry) === null) leftDataset = entry.intent.dataset;
+    if (await deliverOpeningAction(entry) === null) onLeave(entry.intent.dataset);
   }
-  return leftDataset;
 }
 
 export async function submitOpeningAction(intent, card) {

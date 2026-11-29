@@ -294,6 +294,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
 
   useEffect(() => {
     mounted.current = true;
+    let leftDataset;
     run(async () => {
       await importPredecessorAnswer();
       let intent;
@@ -301,7 +302,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
         await deliverAnswer(intent);
       }
       await recoverPuzzleActions("study");
-      const leftDataset = await recoverOpeningActions();
+      await recoverOpeningActions(dataset => { leftDataset = dataset; });
       if (!mounted.current) return;
       async function resumeCurrent() {
         const active = await loadCurrent();

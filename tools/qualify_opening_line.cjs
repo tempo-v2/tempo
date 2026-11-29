@@ -229,6 +229,17 @@ async function recoverLeave(page, base) {
   assert.equal(leaves.length, 1);
   assert.equal(nexts.length, 0);
 
+  await page.addInitScript(() => {
+    const getAll = IDBObjectStore.prototype.getAll;
+    let failed = false;
+    IDBObjectStore.prototype.getAll = function (query, count) {
+      if (!failed && this.name === "metadata" && query?.lower?.[0] === "opening-line-v1" && query.lowerOpen) {
+        failed = true;
+        throw new DOMException("Injected opening journal read failure", "UnknownError");
+      }
+      return getAll.call(this, query, count);
+    };
+  });
   const replay = page.waitForRequest(request =>
     request.url().endsWith("/api/study/opening-line") && action(request) === "leave");
   const accepted = waitForAction(page, "leave");
@@ -239,8 +250,29 @@ async function recoverLeave(page, base) {
   releaseReplay();
   assert.equal((await (await accepted).json()).view, null);
   assert.deepEqual(leaves, [leaves[0], leaves[0]]);
+  await page.getByRole("alert", { includeHidden: true })
+    .filter({ hasText: "Study could not access its saved Answers. Retry." }).waitFor({ state: "attached" });
+  assert.equal(nexts.length, 0);
+  await button(page, "Close").click();
+
+  let releaseCurrent;
+  const resumeCurrent = new Promise(resolve => { releaseCurrent = resolve; });
+  await page.route("**/api/study", async route => {
+    const response = await route.fetch();
+    await resumeCurrent;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const current = page.waitForRequest(request => request.url().endsWith("/api/study"));
+  const loaded = page.waitForResponse(response => response.url().endsWith("/api/study") && response.ok());
+  await button(page, "Retry").click();
+  await current;
+  await button(page, "Capture").click();
+  await page.getByRole("dialog").waitFor();
+  releaseCurrent();
+  assert.equal(await (await loaded).json(), null);
   await page.waitForTimeout(900);
   assert.equal(nexts.length, 0);
+  assert.equal(leaves.length, 2);
   await button(page, "Close").click();
   await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
   assert.deepEqual(nexts, [{ after: null, dataset: leaves[0].dataset }]);
