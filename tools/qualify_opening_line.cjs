@@ -696,7 +696,8 @@ async function journey(base) {
     page.on("pageerror", error => errors.push(error.message));
     if (scenario !== "line") {
       if (scenario === "playback" || scenario === "playback-fallback") {
-        await openingPlayback(page, base, phone ? await browser.newPage() : page);
+        const desktop = phone && scenario === "playback" ? await browser.newPage() : page;
+        await openingPlayback(page, base, desktop);
       } else if (scenario === "correction") await finalCorrection(page, base);
       else if (["recovered", "recovery-retry", "recovery-ack-retry", "recovery-ack-navigation"].includes(scenario)) {
         await recoverLeave(page, base, scenario);

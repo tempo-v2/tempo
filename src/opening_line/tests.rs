@@ -620,6 +620,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (false, "playback", ""),
         (true, "playback", ""),
         (false, "playback-fallback", ""),
+        (true, "playback-fallback", ""),
         (false, "line", ""),
         (true, "line", ""),
         (true, "correction", ""),
