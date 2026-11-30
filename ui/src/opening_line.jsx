@@ -7,6 +7,7 @@ import {
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
+import { openingPlaybackDelay } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
 import { StudyMoveReview } from "./study_move_review.jsx";
 
@@ -278,7 +279,7 @@ const roleLabels = {
 };
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, preparing, overlay, nextButton, completionPauseMs, canEdit, saveEdit, children,
+  card, heading, sounds, send, blocked, preparing, overlay, nextButton, playbackSpeed, completionPauseMs, canEdit, saveEdit, children,
 }) {
   const line = card.opening;
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -306,6 +307,7 @@ export function OpeningLineBoard({
   const replay = line.role === "replay";
   const interactive = line.phase === "prompt" && !replay || correction;
   const locked = held || blocked || Boolean(arrival) || !interactive || Boolean(submitted);
+  const playbackDelay = openingPlaybackDelay(playbackSpeed, 100);
 
   useEffect(() => {
     const update = () => setVisible(!document.hidden);
@@ -316,17 +318,18 @@ export function OpeningLineBoard({
     if (held) sounds.cancel();
   }, [held, sounds]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!arrival || held || blocked) return;
     const timer = setTimeout(() => {
+      if (document.hidden) return;
       const board = new Chess(arrival.fen);
       const movement = play(board, arrival.movement);
       lastMove.current = [movement.from, movement.to];
       sounds.play(moveCue(movement, board, "move-opponent"));
       setArrived(true);
-    }, 100);
+    }, playbackDelay);
     return () => clearTimeout(timer);
-  }, [arrival, held, blocked, sounds]);
+  }, [arrival, held, blocked, playbackDelay, sounds]);
 
   useLayoutEffect(() => {
     const prior = previous.current;
@@ -349,9 +352,10 @@ export function OpeningLineBoard({
       setAnimation({ revision: line.revision, fen: board.fen(), opponent: feedback.moves[1] });
     }
   }, [line, feedback, held, sounds]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!displayedAnimation || held) return;
     const timer = setTimeout(() => {
+      if (document.hidden) return;
       const board = new Chess(displayedAnimation.fen);
       const move = play(board, displayedAnimation.own ?? displayedAnimation.opponent);
       lastMove.current = [move.from, move.to];
@@ -362,9 +366,9 @@ export function OpeningLineBoard({
         pendingAnimation.current = null;
         setAnimation(null);
       }
-    }, 100);
+    }, playbackDelay);
     return () => clearTimeout(timer);
-  }, [displayedAnimation, held, line.revision, sounds]);
+  }, [displayedAnimation, held, line.revision, playbackDelay, sounds]);
 
   const assessment = useMemo(() => feedback?.review_move && canEdit ? {
     dataset: card.dataset,

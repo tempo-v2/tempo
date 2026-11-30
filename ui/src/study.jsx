@@ -13,6 +13,7 @@ import {
   saveAnswer, savedOpeningLeave,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
+import { openingPlaybackDelay } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
 import { OpeningEditStatus, StudyMoveReview, useOpeningEdit } from "./study_move_review.jsx";
 
@@ -215,7 +216,7 @@ async function deliverAnswer(intent, fen) {
   return result;
 }
 
-export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits = true }) {
+export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, allowOpeningEdits = true }) {
   const [card, setCard] = useState(null);
   const [counts, invalidateCounts] = useStudyCounts(card?.dataset);
   const confirmedCounts = counts?.ready;
@@ -278,17 +279,29 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const frames = useMemo(() => openingFrames(card?.lead_in, card?.fen, learner), [card?.lead_in, card?.fen, learner]);
   const openingPly = openingProgress?.key === attemptKey ? openingProgress.ply : 0;
   const lastPly = frames ? frames.length - 1 : 0;
-  const openingPlaying = Boolean(frames && !card?.result && openingPly < lastPly);
+  const openingPlaying = Boolean(card?.kind === "opening" && frames && !card.result && openingPly < lastPly);
+  const openingDelay = openingPlaybackDelay(playbackSpeed, openingPlyMs);
 
-  useEffect(() => {
-    if (!openingPlaying) return;
-    const timer = setTimeout(() => {
-      sounds.play(frames[openingPly + 1].cue);
-      setOpeningProgress((current) => current?.key === attemptKey && current.ply > openingPly
-        ? current : { key: attemptKey, ply: openingPly + 1 });
-    }, openingPlyMs);
-    return () => clearTimeout(timer);
-  }, [attemptKey, frames, openingPlaying, openingPly, sounds]);
+  useLayoutEffect(() => {
+    if (!openingPlaying || overlayOpen) return;
+    let timer;
+    function schedule() {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      timer = setTimeout(() => {
+        if (document.hidden) return;
+        sounds.play(frames[openingPly + 1].cue);
+        setOpeningProgress((current) => current?.key === attemptKey && current.ply > openingPly
+          ? current : { key: attemptKey, ply: openingPly + 1 });
+      }, openingDelay);
+    }
+    schedule();
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", schedule);
+    };
+  }, [attemptKey, frames, openingPlaying, openingPly, openingDelay, overlayOpen, sounds]);
   async function run(op) {
     if (!op || waiting.current) return;
     waiting.current = true;
@@ -535,7 +548,8 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
-    preparing={Boolean(preparingAdvance)} overlay={overlayOpen} nextButton={nextButton} completionPauseMs={successPauseMs}
+    preparing={Boolean(preparingAdvance)} overlay={overlayOpen} nextButton={nextButton}
+    playbackSpeed={playbackSpeed} completionPauseMs={successPauseMs}
     canEdit={allowOpeningEdits} saveEdit={openingEdit}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };

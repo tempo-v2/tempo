@@ -637,6 +637,9 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (true, "teach", ""),
         (false, "teach-preparing", ""),
         (true, "teach-preparing", ""),
+        (false, "playback", ""),
+        (true, "playback", ""),
+        (false, "playback-fallback", ""),
     ] {
         let mut fixture = Fixture::new(match scenario {
             "line" => &[1, 3, 5],
@@ -713,6 +716,17 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
+        let (settings_origin, settings_server) = if private && scenario == "playback" {
+            let desktop = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let local = desktop.local_addr()?;
+            let router = crate::router(&assets, local.port(), app.clone());
+            (
+                format!("http://{local}"),
+                Some(tokio::spawn(axum::serve(desktop, router).into_future())),
+            )
+        } else {
+            (format!("http://{address}"), None)
+        };
         let router = if private {
             let access = crate::private_web::Access::new(
                 "https://lean.example.ts.net:10000",
@@ -730,9 +744,13 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
             .arg(if private { "private" } else { "desktop" })
             .arg(scenario)
             .arg(title)
+            .arg(settings_origin)
             .status()
             .await?;
         server.abort();
+        if let Some(server) = settings_server {
+            server.abort();
+        }
         assert!(
             result.success(),
             "Mounted Study failed for private={private}, scenario={scenario}, title={title:?}"

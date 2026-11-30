@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { api, readView, visibleRead } from "./api.js";
+import { openingPlaybackSpeeds } from "./opening_playback.js";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
-export function Settings({ sounds }) {
+export function Settings({ sounds, openingPlayback }) {
   const [names, setNames] = useState({ chesscom: "", lichess: "" });
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -26,6 +27,7 @@ export function Settings({ sounds }) {
       <input type="checkbox" defaultChecked={sounds.enabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
       Board sounds
     </label>
+    <OpeningPlaybackSettings preference={openingPlayback} />
     <DailyQueueSettings />
     <BookMissSettings />
     <section aria-labelledby="game-account-settings">
@@ -47,6 +49,49 @@ export function Settings({ sounds }) {
       {error && <p className="error" role="alert">{error}</p>}
       <GameSyncSettings />
     </section>
+  </section>;
+}
+
+function OpeningPlaybackSettings({ preference }) {
+  const { speed, readError, reload, save, saving } = preference;
+  const [draft, setDraft] = useState(null);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const selected = draft ?? speed;
+
+  async function submit(event) {
+    event.preventDefault();
+    if (selected === null || selected === speed || saving) return;
+    setMessage("");
+    setError("");
+    try {
+      await save(selected);
+      setDraft(null);
+      setMessage("Opening playback speed saved.");
+    } catch (failure) {
+      setError(failure.message);
+    }
+  }
+
+  return <section>
+    <form onSubmit={submit}>
+      <label>Opening playback speed
+        <select value={selected ?? ""} disabled={speed === null || saving} onChange={(event) => {
+          setDraft(event.target.value);
+          setMessage("");
+          setError("");
+        }}>
+          {speed === null && <option value="">Loading…</option>}
+          {Object.entries(openingPlaybackSpeeds).map(([value, { label }]) =>
+            <option key={value} value={value}>{label}</option>)}
+        </select>
+      </label>
+      <button className="primary" disabled={speed === null || saving || selected === speed}>Save playback speed</button>
+    </form>
+    {message && <p role="status">{message}</p>}
+    {readError && <p className="error" role="alert">{readError}{" "}
+      <button onClick={reload}>Reload playback speed</button></p>}
+    {error && <p className="error" role="alert">{error}</p>}
   </section>;
 }
 

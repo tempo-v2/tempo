@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
-    job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, optional_read,
-    queue, queue_store, review, study, study_store, tactic_capture, tactic_import,
+    job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
+    optional_read, queue, queue_store, review, study, study_store, tactic_capture, tactic_import,
     tactic_worker_socket, uploads, writer,
 };
 use anyhow::Result;
@@ -797,6 +797,29 @@ impl SaveGameSyncSettings {
             job_store::save_game_sync_settings(c, settings)
         })
         .await
+    }
+}
+
+operation_state!(OpeningPlaybackSettings { database: PathBuf });
+
+impl OpeningPlaybackSettings {
+    pub(super) async fn read(&self) -> ViewResult {
+        read_view(
+            self.database.clone(),
+            optional_read::Reader::OpeningPlaybackSettings,
+            |db| opening_playback::read(db),
+        )
+        .await
+    }
+}
+
+operation_state!(SaveOpeningPlaybackSettings {
+    writer: writer::Writer
+});
+
+impl SaveOpeningPlaybackSettings {
+    pub(super) async fn save(&self, settings: opening_playback::Settings) -> ApiResult {
+        accept(&self.writer, move |db| opening_playback::save(db, settings)).await
     }
 }
 
