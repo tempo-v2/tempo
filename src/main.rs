@@ -1616,7 +1616,7 @@ mod preview_tests {
             .json()
             .await?;
             assert_eq!(next["activity_mode"], "opening_line");
-            assert_eq!(next["opening"]["role"], "rehearsal");
+            assert_eq!(next["opening"]["role"], "replay");
             let send = |view: &Value, action: Value| {
                 post(
                     "opening-line",
@@ -1624,7 +1624,7 @@ mod preview_tests {
                     "revision":view["opening"]["revision"],"action":action}),
                 )
             };
-            let played: Value = send(&next, json!({"kind":"play","movement":"e7e5"}))
+            let played: Value = send(&next, json!({"kind":"replay"}))
                 .await?
                 .error_for_status()?
                 .json()

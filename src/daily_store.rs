@@ -2884,7 +2884,12 @@ mod tests {
     ) -> Result<Option<crate::study::Review>> {
         if matches!(issued.activity, crate::study::Activity::OpeningLine { .. }) {
             let view = serde_json::to_value(&issued)?;
-            let accepted = opening_action(db, &view, json!({"kind":"play","movement":movement}))?;
+            let action = if view["opening"]["role"] == "replay" {
+                json!({"kind":"replay"})
+            } else {
+                json!({"kind":"play","movement":movement})
+            };
+            let accepted = opening_action(db, &view, action)?;
             match accepted["opening"]["phase"].as_str() {
                 Some("accepted") => {
                     opening_action(db, &accepted, json!({"kind":"advance"}))?;
@@ -3272,7 +3277,7 @@ mod tests {
         let mut card = writer
             .submit(false, move |db| {
                 let view = answer_and_next(db, after_parent, "d2d4")?.unwrap();
-                assert_eq!(serde_json::to_value(&view)?["opening"]["role"], "rehearsal");
+                assert_eq!(serde_json::to_value(&view)?["opening"]["role"], "replay");
                 let view = answer_and_next(db, view, "e2e4")?.unwrap();
                 assert_eq!(crate::study_store::unanswered_card(db)?, Some(target));
                 Ok(view)
