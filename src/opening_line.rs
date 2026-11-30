@@ -55,6 +55,8 @@ pub struct Feedback {
     pub rating: Option<Rating>,
     pub repeat: Option<study::RepeatDisposition>,
     pub review_move: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_to_route: bool,
 }
 
 #[derive(Serialize)]
@@ -75,6 +77,8 @@ pub struct View {
     arrival: Option<Arrival>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     rooted: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    full_route: bool,
 }
 
 struct Run {
@@ -194,9 +198,11 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
     let mut board = chess::position(&step.fen)?;
     if let Some(feedback) = &run.feedback {
         board = chess::position(&feedback.before)?;
-        for movement in &feedback.moves {
-            let parsed = chess::parse_move(&board, movement)?;
-            board.play_unchecked(parsed);
+        if !feedback.return_to_route {
+            for movement in &feedback.moves {
+                let parsed = chess::parse_move(&board, movement)?;
+                board.play_unchecked(parsed);
+            }
         }
     }
     let rooted = run.rooted.is_some();
@@ -252,6 +258,7 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
                 guide,
                 arrival,
                 rooted,
+                full_route: run.rooted.as_ref().is_some_and(|root| root.full_route),
             },
         },
     })
@@ -331,16 +338,11 @@ pub fn start(db: &Connection, choice: &daily_store::FreshChoice, now: i64) -> Re
     let Some(prepared) = rooted_opening::select(db, &scope, &choice.card, introduction)? else {
         return Ok(false);
     };
-    let mut run = insert_run(db, &scope.day, prepared.segment, false)?;
-    run.rooted = Some(rooted_opening::insert(
-        db,
-        run.id,
-        &scope.day,
-        scope.generation,
-        prepared.route,
-        &prepared.work,
-    )?);
-    rooted_opening::reserve(db, run.id, &scope.day, 0)?;
+    let mut run = insert_run(db, &scope.day, prepared.segment.clone(), false)?;
+    let root = rooted_opening::insert(db, run.id, &scope, &prepared)?;
+    run.cursor = root.cursor;
+    run.rooted = Some(root);
+    rooted_opening::reserve(db, run.id, &scope.day, run.cursor)?;
     ensure!(issue_role(db, &mut run, now)?, daily_store::Preparing);
     db.execute("UPDATE study SET active=NULL,last_kind='opening'", [])?;
     persist(db, &run)?;
@@ -504,7 +506,11 @@ fn issue_rooted(db: &Connection, run: &mut Run, now: i64) -> Result<bool> {
                     return Ok(false);
                 }
                 if rooted_opening::seen(db, &root.fact, &key)? {
-                    Role::Replay
+                    if root.full_route {
+                        Role::Rehearsal
+                    } else {
+                        Role::Replay
+                    }
                 } else if let Some(learned) = memory(db, &step.card)?
                     && !opening_review_store::predecessor_exposure(db, &key, &step.card)?
                     && !learned.committed
@@ -563,13 +569,32 @@ fn advance(db: &Connection, run: &mut Run, now: i64) -> Result<()> {
     )?;
     if run.phase == Phase::Correction {
         let step = run.step();
+        let returning = run
+            .feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.return_to_route);
+        if returning {
+            let root = run.rooted.as_ref().expect("Returning to an authored route");
+            opening_review_store::mark_presented(
+                db,
+                &key,
+                &root.fact.identity,
+                step.availability,
+                &step.movement,
+            )?;
+        }
         let moves = std::iter::once(step.movement.clone())
             .chain(step.opponent.clone())
-            .collect();
-        run.feedback
-            .as_mut()
-            .expect("correction has feedback")
-            .moves = moves;
+            .collect::<Vec<_>>();
+        let feedback = run.feedback.as_mut().expect("correction has feedback");
+        if returning {
+            feedback.return_to_route = false;
+            feedback.rating = None;
+            feedback.repeat = None;
+            feedback.review_move = None;
+            run.assessment = None;
+        }
+        feedback.moves = moves;
         run.phase = if run.cursor + 1 == run.prompts() {
             Phase::Complete
         } else {
@@ -626,6 +651,7 @@ fn replay_step(db: &Connection, run: &mut Run, now: i64) -> Result<()> {
         rating: None,
         repeat: None,
         review_move: None,
+        return_to_route: false,
     });
     run.phase = if run.cursor + 1 == run.prompts() {
         Phase::Complete
@@ -700,6 +726,9 @@ fn answer(
         rating,
         repeat: None,
         review_move: None,
+        return_to_route: alternate
+            && !run.practice
+            && run.rooted.as_ref().is_some_and(|root| root.full_route),
     };
     if correct && !alternate {
         feedback.moves.extend(step.opponent.clone());
@@ -754,7 +783,9 @@ fn answer(
     }
     run.mark_seen(db, &key, &feedback)?;
     run.assessment = assessment;
-    if alternate {
+    if feedback.return_to_route {
+        run.phase = Phase::Correction;
+    } else if alternate {
         release(db, run, now)?;
         if let Some(root) = &mut run.rooted {
             rooted_opening::finish_with_alternate(db, run.id, root, canonical.played().unwrap())?;
@@ -847,6 +878,7 @@ fn command(db: &mut Connection, input: Command, now: i64) -> Result<Value> {
     let mut run = load(&tx)?
         .filter(|run| run.id == input.run && run.revision == input.revision)
         .ok_or(Conflict::Attempt)?;
+    let was_complete = run.phase == Phase::Complete;
     run.revision += 1;
     let mut next = None;
     match input.action {
@@ -897,6 +929,14 @@ fn command(db: &mut Connection, input: Command, now: i64) -> Result<Value> {
                 run.role = None;
             }
         }
+    }
+    if !was_complete
+        && run.phase == Phase::Complete
+        && !run.practice
+        && run.rooted.as_ref().is_some_and(|root| root.full_route)
+        && route_current(&tx, &run)?
+    {
+        rooted_opening::record_completion(&tx, run.id, &daily_store::day_at(now)?)?;
     }
     persist(&tx, &run)?;
     if run.phase == Phase::Closed || next.is_some() {

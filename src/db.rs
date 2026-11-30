@@ -2,8 +2,9 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 34;
+const SCHEMA: i32 = 35;
 const OPENING_PLAYBACK: &str = include_str!("opening_playback.sql");
+const OPENING_ROUTE_COMPLETION: &str = include_str!("opening_route_completion.sql");
 const ROOTED_OPENINGS: &str = include_str!("rooted_openings.sql");
 const OPENING_REVIEWS: &str = include_str!("opening_reviews.sql");
 const STUDY_DAY_INTAKE: &str = include_str!("study_day_intake.sql");
@@ -13,6 +14,20 @@ const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind T
     NOT NULL DEFAULT 'review' CHECK(assessment_kind IN ('review','external_opening_miss'));";
 
 pub struct Database;
+
+#[cfg(test)]
+pub(crate) fn schema_34_fixture(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "DROP TABLE opening_route_completion;
+         ALTER TABLE opening_root_route DROP COLUMN root_fen;
+         ALTER TABLE opening_root_route DROP COLUMN moves;
+         ALTER TABLE opening_root_route DROP COLUMN prompts;
+         ALTER TABLE opening_root_run DROP COLUMN branch_arrival;
+         ALTER TABLE opening_root_run DROP COLUMN full_route;
+         PRAGMA user_version=34;",
+    )?;
+    Ok(())
+}
 
 impl Database {
     pub fn open(path: &Path) -> Result<Connection> {
@@ -88,6 +103,7 @@ impl Database {
         db.execute_batch(OPENING_REVIEWS)?;
         db.execute_batch(ROOTED_OPENINGS)?;
         db.execute_batch(OPENING_PLAYBACK)?;
+        db.execute_batch(OPENING_ROUTE_COMPLETION)?;
         db.execute(
             "INSERT INTO metadata VALUES (?1)",
             [format!("{:032x}", rand::random::<u128>())],
@@ -202,7 +218,10 @@ impl Database {
             if version < 33 {
                 tx.execute_batch(ROOTED_OPENINGS)?;
             }
-            tx.execute_batch(OPENING_PLAYBACK)?;
+            if version < 34 {
+                tx.execute_batch(OPENING_PLAYBACK)?;
+            }
+            tx.execute_batch(OPENING_ROUTE_COMPLETION)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -259,6 +278,7 @@ impl Database {
         tx.execute_batch(OPENING_REVIEWS)?;
         tx.execute_batch(ROOTED_OPENINGS)?;
         tx.execute_batch(OPENING_PLAYBACK)?;
+        tx.execute_batch(OPENING_ROUTE_COMPLETION)?;
         let valid: bool = tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
             [],

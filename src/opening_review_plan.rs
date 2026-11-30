@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const ROUTES: usize = 32;
 pub const CLAIMS: usize = 6;
+pub const MOVE_BYTES: usize = 5;
 
 #[derive(Debug)]
 pub struct Expired;
@@ -95,13 +96,19 @@ pub struct Projection {
     pub color: String,
     pub arrival: Option<Arrival>,
     pub positions: Vec<Occurrence>,
+    pub root_fen: String,
+    pub moves: Vec<u8>,
 }
 
 pub fn compile(route: Route, replies: &Replies) -> Result<Projection> {
     let mut arrival = None;
     let mut positions: Vec<Occurrence> = Vec::new();
+    let root_fen = chess::fen(&chess::position(&route.route.fen)?);
+    let mut moves = Vec::with_capacity(route.route.moves.len() * MOVE_BYTES);
     chess::visit_route(&route.route, |ply, board, movement| {
         let movement = chess::uci(movement);
+        moves.extend(movement.as_bytes());
+        moves.resize((ply + 1) * MOVE_BYTES, 0);
         if chess::color_name(board.turn()) != route.color {
             if let Some(previous) = positions.last_mut() {
                 previous.fact.step.opponent = Some(movement);
@@ -151,6 +158,8 @@ pub fn compile(route: Route, replies: &Replies) -> Result<Projection> {
         color: route.color,
         arrival,
         positions,
+        root_fen,
+        moves,
     })
 }
 
@@ -165,8 +174,17 @@ pub struct WorkAt {
 }
 
 pub struct Work {
-    pub prompts: usize,
     pub targets: BTreeMap<usize, Role>,
+}
+
+impl Work {
+    pub fn through_last_target(&self) -> usize {
+        self.targets
+            .last_key_value()
+            .expect("Work includes its anchor")
+            .0
+            + 1
+    }
 }
 
 pub fn choose(
@@ -182,7 +200,7 @@ pub fn choose(
             continue;
         }
         if step.blocks {
-            break;
+            return None;
         }
         let role = if step.due {
             Role::Scheduled
@@ -198,8 +216,5 @@ pub fn choose(
         accepted.insert(step.card);
         targets.insert(step.ordinal, role);
     }
-    found.then(|| Work {
-        prompts: targets.last_key_value().unwrap().0 + 1,
-        targets,
-    })
+    found.then_some(Work { targets })
 }

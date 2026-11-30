@@ -1,16 +1,21 @@
 //! Addressed access to the authored route prepared by the daily worker.
 use crate::{
+    chess,
     daily_store::RootScope,
     opening_review_plan::{self as plan, Arrival, Fact, Role, Segment, Step, Work, WorkAt},
     opening_review_store,
 };
 use anyhow::Result;
+use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
 
 pub struct Prepared {
     pub route: i64,
     pub segment: Segment,
     pub work: Work,
+    prompts: usize,
+    cursor: usize,
+    branch_arrival: Option<Arrival>,
 }
 
 pub struct Rooted {
@@ -20,6 +25,7 @@ pub struct Rooted {
     pub fact: Fact,
     pub arrival: Option<Arrival>,
     pub final_step: Option<Step>,
+    pub full_route: bool,
 }
 
 pub fn select(
@@ -29,7 +35,7 @@ pub fn select(
     introduction: bool,
 ) -> Result<Option<Prepared>> {
     let mut candidates = db.prepare_cached(
-        "SELECT r.route,r.repertoire,r.line,r.color
+        "SELECT r.route,r.repertoire,r.line,r.color,r.prompts
          FROM opening_root_anchor a CROSS JOIN opening_root_route r
           ON (r.day,r.generation,r.route)=(a.day,a.generation,a.route)
          WHERE a.day=?1 AND a.generation=?2 AND a.card=?3
@@ -96,7 +102,7 @@ pub fn select(
         let rank = |work: &Work| {
             (
                 work.targets.len(),
-                std::cmp::Reverse(work.prompts - work.targets.len()),
+                std::cmp::Reverse(work.through_last_target() - work.targets.len()),
             )
         };
         if best
@@ -113,30 +119,111 @@ pub fn select(
                     steps: Vec::new(),
                 },
                 work,
+                prompts: row.get(4)?,
+                cursor: 0,
+                branch_arrival: None,
             });
         }
+    }
+    if let Some(prepared) = &mut best {
+        prepare_branch(db, scope, prepared)?;
     }
     Ok(best)
 }
 
-pub fn insert(
-    db: &Connection,
-    run: i64,
-    day: &str,
-    generation: i64,
-    route: i64,
-    work: &Work,
-) -> Result<Rooted> {
+fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -> Result<()> {
+    let (root_fen, moves, starts_with_opponent): (String, Vec<u8>, bool) = db.query_row(
+        "SELECT root_fen,moves,arrival IS NOT NULL FROM opening_root_route
+         WHERE (day,generation,route)=(?1,?2,?3)",
+        (&scope.day, scope.generation, prepared.route),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    // In byte order, the longest prefix match is at one of the two neighbors.
+    let mut shared = 0;
+    for sql in [
+        "SELECT moves FROM opening_route_completion
+         WHERE (day,repertoire,color,root_fen)=(?1,?2,?3,?4) AND moves<=?5
+         ORDER BY moves DESC LIMIT 1",
+        "SELECT moves FROM opening_route_completion
+         WHERE (day,repertoire,color,root_fen)=(?1,?2,?3,?4) AND moves>?5
+         ORDER BY moves LIMIT 1",
+    ] {
+        let neighbor: Option<Vec<u8>> = db
+            .query_row(
+                sql,
+                (
+                    &scope.day,
+                    &prepared.segment.repertoire,
+                    &prepared.segment.color,
+                    &root_fen,
+                    &moves,
+                ),
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(neighbor) = neighbor {
+            let common = moves
+                .chunks_exact(plan::MOVE_BYTES)
+                .zip(neighbor.chunks_exact(plan::MOVE_BYTES))
+                .take_while(|(a, b)| a == b)
+                .count();
+            shared = shared.max(common);
+        }
+    }
+    let offset = usize::from(starts_with_opponent);
+    let branch = (shared + 1 - offset) / 2;
+    let first_work = *prepared
+        .work
+        .targets
+        .first_key_value()
+        .expect("Work includes its anchor")
+        .0;
+    prepared.cursor = branch.min(first_work);
+    // At an opponent branch, animate just the divergent reply. The preceding
+    // learner move is already covered and is outside this run's input.
+    if prepared.cursor > 0 && shared + 1 == 2 * prepared.cursor + offset {
+        let encoded: String = db.query_row(
+            "SELECT fact FROM opening_root_step WHERE (day,generation,route,ordinal)=(?1,?2,?3,?4)",
+            (
+                &scope.day,
+                scope.generation,
+                prepared.route,
+                prepared.cursor - 1,
+            ),
+            |r| r.get(0),
+        )?;
+        let previous: Fact = serde_json::from_str(&encoded)?;
+        let mut board = chess::position(&previous.step.fen)?;
+        let played = chess::parse_move(&board, &previous.step.movement)?;
+        board.play_unchecked(played);
+        prepared.branch_arrival = Some(Arrival {
+            fen: chess::fen(&board),
+            movement: previous
+                .step
+                .opponent
+                .expect("Branch has an opponent reply"),
+        });
+    }
+    Ok(())
+}
+
+pub fn insert(db: &Connection, run: i64, scope: &RootScope, prepared: &Prepared) -> Result<Rooted> {
     db.execute(
-        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work)
-         VALUES (?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work,cursor,branch_arrival,full_route)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1)",
         (
             run,
-            day,
-            generation,
-            route,
-            work.prompts,
-            serde_json::to_string(&work.targets)?,
+            &scope.day,
+            scope.generation,
+            prepared.route,
+            prepared.prompts,
+            serde_json::to_string(&prepared.work.targets)?,
+            prepared.cursor,
+            prepared
+                .branch_arrival
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
         ),
     )?;
     Ok(load(db, run)?.expect("Inserted opening route"))
@@ -145,36 +232,53 @@ pub fn insert(
 pub fn load(db: &Connection, run: i64) -> Result<Option<Rooted>> {
     let raw = db.query_row(
         "SELECT r.cursor,r.prompts,r.role,s.fact,
-            CASE WHEN r.cursor=0 THEN a.arrival END,
-            CASE WHEN r.cursor+1=r.prompts THEN r.final_step END
+            CASE WHEN r.cursor=0 THEN a.arrival ELSE r.branch_arrival END,
+            CASE WHEN r.cursor+1=r.prompts THEN r.final_step END,
+            r.full_route
          FROM opening_root_run r CROSS JOIN opening_root_step s
           ON (s.day,s.generation,s.route,s.ordinal)=(r.day,r.generation,r.route,r.cursor)
          CROSS JOIN opening_root_route a ON (a.day,a.generation,a.route)=(r.day,r.generation,r.route)
          WHERE r.run=?1",
         [run], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?,
-            r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)),
+            r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
+            r.get::<_, bool>(6)?)),
     ).optional()?;
-    raw.map(|(cursor, prompts, role, fact, arrival, final_step)| {
-        let mut fact: Fact = serde_json::from_str(&fact)?;
-        if cursor + 1 == prompts {
-            fact.step.opponent = None;
-        }
-        let final_step = final_step
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?;
-        Ok(Rooted {
-            cursor,
-            prompts,
-            role: role
-                .map(|name| serde_json::from_value(serde_json::Value::String(name)))
-                .transpose()?,
-            fact,
-            arrival: arrival.as_deref().map(serde_json::from_str).transpose()?,
-            final_step,
-        })
-    })
+    raw.map(
+        |(cursor, prompts, role, fact, arrival, final_step, full_route)| {
+            let mut fact: Fact = serde_json::from_str(&fact)?;
+            if cursor + 1 == prompts && !full_route {
+                fact.step.opponent = None;
+            }
+            let final_step = final_step
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            Ok(Rooted {
+                cursor,
+                prompts,
+                role: role
+                    .map(|name| serde_json::from_value(serde_json::Value::String(name)))
+                    .transpose()?,
+                fact,
+                arrival: arrival.as_deref().map(serde_json::from_str).transpose()?,
+                final_step,
+                full_route,
+            })
+        },
+    )
     .transpose()
+}
+
+pub fn record_completion(db: &Connection, run: i64, day: &str) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO opening_route_completion(day,repertoire,color,root_fen,moves)
+         SELECT r.day,a.repertoire,a.color,a.root_fen,a.moves
+         FROM opening_root_run r CROSS JOIN opening_root_route a
+          ON (a.day,a.generation,a.route)=(r.day,r.generation,r.route)
+         WHERE r.run=?1 AND r.day=?2 AND r.cursor+1=a.prompts AND r.full_route=1",
+        (run, day),
+    )?;
+    Ok(())
 }
 
 pub fn role_name(role: Role) -> &'static str {
@@ -242,8 +346,8 @@ pub fn finish_with_alternate(
 
 pub fn practice(db: &Connection, source: i64, run: i64) -> Result<Rooted> {
     db.execute(
-        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work,final_step)
-         SELECT ?2,day,generation,route,prompts,'{}',final_step FROM opening_root_run WHERE run=?1",
+        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work,final_step,full_route)
+         SELECT ?2,day,generation,route,prompts,'{}',final_step,full_route FROM opening_root_run WHERE run=?1",
         (source, run),
     )?;
     Ok(load(db, run)?.expect("Inserted opening practice"))

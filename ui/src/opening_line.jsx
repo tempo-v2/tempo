@@ -55,6 +55,7 @@ export function decodeOpeningLine(body, dataset) {
   const line = body?.opening;
   const prompt = line?.phase === "prompt";
   const rooted = line?.rooted === true;
+  const fullRoute = line?.full_route === true;
   const replay = line?.role === "replay";
   const correction = rooted && line?.phase === "correction";
   const guided = correction || line?.role === "teach";
@@ -66,6 +67,7 @@ export function decodeOpeningLine(body, dataset) {
       !Number.isInteger(line.index) || line.index < 0 || !Number.isInteger(line.prompts) ||
       line.prompts <= line.index || line.prompts > (rooted ? 512 : 12) || typeof line.practice !== "boolean" ||
       (!rooted && (line.rooted !== undefined || replay || guided || line.arrival !== undefined)) ||
+      (line.full_route !== undefined && (!fullRoute || !rooted || replay)) ||
       (guided ? !isMove(line.guide) : line.guide !== undefined) ||
       (line.phase === "complete" && line.index + 1 !== line.prompts) ||
       (line.phase === "accepted" && line.index + 1 >= line.prompts) ||
@@ -80,7 +82,7 @@ export function decodeOpeningLine(body, dataset) {
     const board = new Chess(body.fen);
     const feedback = line.feedback;
     if (line.arrival !== undefined) {
-      if (!prompt || line.index !== 0 || line.revision !== 0 || !isMove(line.arrival.movement)) throw invalid();
+      if (!prompt || (!fullRoute && line.index !== 0) || line.revision !== 0 || !isMove(line.arrival.movement)) throw invalid();
       const arrival = new Chess(line.arrival.fen);
       if (arrival.turn() === body.color[0]) throw invalid();
       play(arrival, line.arrival.movement);
@@ -98,6 +100,7 @@ export function decodeOpeningLine(body, dataset) {
       if (feedback) {
         if (typeof feedback.before !== "string" || !feedback.before) throw invalid();
         const prior = new Chess(feedback.before);
+        const returning = feedback.return_to_route === true;
         if (typeof feedback.correct !== "boolean" || !Array.isArray(feedback.moves) ||
             feedback.moves.length > 2 || !feedback.moves.every(isMove) ||
             !(feedback.rating === null || ["Good", "Again"].includes(feedback.rating)) ||
@@ -110,15 +113,18 @@ export function decodeOpeningLine(body, dataset) {
             !(feedback.review_move === null || (line.assessment !== null && isMove(feedback.review_move) &&
               feedback.review_move === (feedback.correct ? feedback.moves[0] : feedback.shown))) ||
             (feedback.correct ? feedback.shown !== null : !isMove(feedback.shown)) ||
-            (line.phase === "correction" && (feedback.correct || feedback.moves.length ||
+            (feedback.return_to_route !== undefined && (!returning || !fullRoute || line.practice ||
+              !correction || !feedback.correct || feedback.moves.length !== 1 || feedback.moves[0] === line.guide)) ||
+            (line.phase === "correction" && !returning && (feedback.correct || feedback.moves.length ||
               (rooted && line.guide !== feedback.shown))) ||
             (line.phase !== "correction" && !feedback.moves.length) ||
             (line.phase === "accepted" && feedback.moves.length !== 2) ||
-            (line.phase === "complete" && feedback.moves.length !== 1) ||
+            (line.phase === "complete" && !fullRoute && feedback.moves.length !== 1) ||
             (!feedback.correct && feedback.moves.length && feedback.moves[0] !== feedback.shown)) throw invalid();
         if (feedback.shown) play(new Chess(feedback.before), feedback.shown);
         if (feedback.review_move) play(new Chess(feedback.before), feedback.review_move);
-        for (const movement of feedback.moves) play(prior, movement);
+        if (returning) play(new Chess(feedback.before), feedback.moves[0]);
+        else for (const movement of feedback.moves) play(prior, movement);
         if (prior.fen() !== board.fen()) throw invalid();
       }
     }
@@ -142,11 +148,11 @@ function openingReceipt(body, { intent, issued }) {
   const feedback = line.feedback;
   if (action.kind === "repeat" && line.run !== run) {
     if (line.phase !== "prompt" || !line.practice || line.revision !== 0 || line.index !== 0 ||
-        line.prompts !== issued.prompts || Boolean(line.rooted) !== Boolean(issued.rooted)) throw invalid();
+        line.prompts !== issued.prompts || line.rooted !== issued.rooted || line.full_route !== issued.full_route) throw invalid();
     return view;
   }
   if (line.run !== run || line.revision !== revision + 1 || line.practice !== issued.practice ||
-      Boolean(line.rooted) !== Boolean(issued.rooted)) throw invalid();
+      line.rooted !== issued.rooted || line.full_route !== issued.full_route) throw invalid();
   const correcting = issued.phase === "correction" && action.kind === "play";
   const answering = !correcting && (action.kind === "play" || action.kind === "reveal");
   const settled = answering && issued.role === "scheduled" ? 1 : 0;
@@ -167,8 +173,10 @@ function openingReceipt(body, { intent, issued }) {
     const expected = ["scheduled", "teach"].includes(issued.role) ? (feedback.correct ? "Good" : "Again")
       : issued.role === "recall" && !feedback.correct ? "Again" : null;
     if (feedback.rating !== expected ||
-        (feedback.correct ? !["accepted", "complete"].includes(line.phase) : line.phase !== "correction") ||
-        (line.phase === "complete" ? line.prompts !== line.index + 1 : line.prompts !== issued.prompts)) throw invalid();
+        (feedback.correct && !feedback.return_to_route
+          ? !["accepted", "complete"].includes(line.phase) : line.phase !== "correction") ||
+        (line.prompts !== issued.prompts &&
+          (line.phase !== "complete" || (line.full_route && !line.practice)))) throw invalid();
   }
   if (action.kind === "advance" || correcting) {
     const advanced = issued.phase === "accepted"
@@ -179,6 +187,10 @@ function openingReceipt(body, { intent, issued }) {
     const sameBoard = (a, b) => new Chess(a).fen() === new Chess(b).fen();
     if (issued.phase === "accepted") {
       if (!sameBoard(view.fen, issued.fen)) throw invalid();
+    } else if (correcting && issued.feedback.return_to_route) {
+      if (!feedback?.correct || feedback.return_to_route || !sameBoard(feedback.before, issued.fen) ||
+          action.movement !== issued.guide || feedback.moves[0] !== issued.guide ||
+          feedback.rating !== null || line.assessment !== null) throw invalid();
     } else if (!feedback || !sameBoard(feedback.before, issued.fen) || feedback.correct ||
         (correcting && action.movement !== issued.feedback.shown) ||
         feedback.moves[0] !== issued.feedback.shown || feedback.rating !== issued.feedback.rating ||
@@ -251,9 +263,9 @@ export async function recoverOpeningActions() {
 }
 
 export function openingActionDelivery(intent, card) {
-  const { index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted } = card.opening;
+  const { index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted, full_route, guide } = card.opening;
   const entry = { intent, issued: {
-    index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted, fen: card.fen,
+    index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted, full_route, guide, fen: card.fen,
   } };
   let saved = false;
   return async () => {
@@ -334,6 +346,10 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     const prior = previous.current;
     previous.current = line;
+    if (feedback?.return_to_route) {
+      lastMove.current = null;
+      return;
+    }
     if (!feedback?.moves.length || arraysEqual(prior.feedback?.moves ?? [], feedback.moves)) return;
     if (prior.role === "replay") {
       pendingAnimation.current = line.revision;
@@ -474,7 +490,8 @@ export function OpeningLineBoard({
           onClick={() => setMarked(marked === line.index ? null : line.index)}>Review after line</button>}
       </>}
       {line.phase === "correction" && <>
-        <strong role="status">{feedback.rating ?? "Try this move"}</strong>
+        <strong role="status">{feedback.return_to_route ? "Accepted reply. Play the saved move to continue." :
+          feedback.rating ?? "Try this move"}</strong>
         <button ref={nextButton} aria-keyshortcuts="Space" disabled={correction ? locked : blocked || held}
           onClick={() => correction ? acceptMove(shown) : send({ kind: "advance" })}>
           {correction ? "Play shown move" : "Continue"}
