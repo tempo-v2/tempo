@@ -1,8 +1,7 @@
 use super::{Command, Writer};
 use crate::{
-    OpeningDestination, apply_opening, apply_puzzle, book_miss, catalog, db, full_line,
-    game_feedback, job_store, jobs, lichess_play, opening_miss, opening_playback, queue,
-    queue_store, review, tactic_capture, tactic_import, uploads,
+    book_miss, catalog, db, full_line, game_feedback, job_store, jobs, lichess_play, opening_miss,
+    opening_playback, queue, queue_store, review, tactic_capture, tactic_import, uploads,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -85,12 +84,12 @@ command!(
 
 pub(crate) struct OpeningSave {
     pub(crate) plan: catalog::OpeningPlan,
-    pub(crate) destination: Option<OpeningDestination>,
+    pub(crate) destination: Option<catalog::OpeningDestination>,
     pub(crate) source: Option<String>,
 }
 
 command!(save_opening, OpeningSave, Value, |db, input| {
-    let id = apply_opening(
+    let id = catalog::apply_opening_in_destination(
         db,
         &input.plan,
         input.destination.as_ref(),
@@ -125,7 +124,7 @@ command!(
     tactic_import::Prepared,
     Value,
     |db, prepared| {
-        let puzzle = apply_puzzle(db, &prepared)?;
+        let puzzle = tactic_import::apply_authored(db, &prepared)?;
         Ok(json!({"id":puzzle.id,"puzzle":puzzle}))
     }
 );
