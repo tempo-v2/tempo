@@ -535,10 +535,11 @@ pub async fn replace(
     )
     .await?;
     match prepared {
-        Ok((edit, replacement)) => {
-            crate::application::accept(&writer, move |c| commit_replacement(c, edit, replacement))
-                .await
-        }
+        Ok((edit, replacement)) => writer
+            .foreground(move |c| commit_replacement(c, edit, replacement))
+            .await
+            .map(Json)
+            .map_err(ApiError),
         Err(prior) => Ok(Json(prior)),
     }
 }
@@ -683,7 +684,11 @@ pub async fn save(
     }
     let edit = prepare_edit(&database, &content_preparation, input.draft).await?;
     if !edit.batched {
-        return crate::application::accept(&writer, move |c| commit(c, edit, true)).await;
+        return writer
+            .foreground(move |c| commit(c, edit, true))
+            .await
+            .map(Json)
+            .map_err(ApiError);
     }
     static BATCH_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = BATCH_SLOT

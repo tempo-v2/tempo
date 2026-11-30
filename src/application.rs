@@ -12,10 +12,8 @@ use crate::{
 use anyhow::Result;
 use axum::{Json, extract::FromRef, response::IntoResponse};
 use db::interactive::{Command, Query, commands, queries, study as study_storage};
-use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::Value;
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use tokio::sync::Semaphore;
@@ -105,15 +103,6 @@ impl Runtime {
     pub(super) fn test_upload_slots(&self) -> Arc<Semaphore> {
         self.games_upload_staging.clone()
     }
-}
-
-pub(super) async fn accept<T: Serialize + Send + 'static>(
-    writer: &writer::Writer,
-    apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-) -> ApiResult {
-    let reply = writer.submit(false, apply).map_err(ApiError)?;
-    let value = reply.wait().await.map_err(ApiError)?;
-    command_json(value)
 }
 
 fn command_json(value: impl Serialize) -> ApiResult {
@@ -250,7 +239,7 @@ impl PreviewOpeningMiss {
 
 pub(super) struct AcceptOpeningMiss {
     save: Command<Box<opening_miss::Apply>, Value>,
-    database: PathBuf,
+    preparation: commands::OpeningMissPreparation,
     content_preparation: Arc<Semaphore>,
 }
 
@@ -258,7 +247,7 @@ impl FromRef<App> for AcceptOpeningMiss {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::apply_opening_miss(app.writer.clone()),
-            database: app.database.clone(),
+            preparation: commands::OpeningMissPreparation::new(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
         }
     }
@@ -266,11 +255,11 @@ impl FromRef<App> for AcceptOpeningMiss {
 
 impl AcceptOpeningMiss {
     pub(super) async fn accept_opening_miss(&self, command: opening_miss::Command) -> ApiResult {
-        let database = self.database.clone();
+        let preparation = self.preparation.clone();
         let prepared = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
-            move || commands::prepare_opening_miss(&database, command),
+            move || preparation.execute(command),
         )
         .await?;
         match prepared {
@@ -398,7 +387,7 @@ impl CaptureContext {
 
 pub(super) struct SavePgnCapture {
     save: Command<commands::Capture, Value>,
-    database: PathBuf,
+    receipts: commands::CaptureReceipts,
     content_preparation: Arc<Semaphore>,
 }
 
@@ -406,7 +395,7 @@ impl FromRef<App> for SavePgnCapture {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::capture(app.writer.clone()),
-            database: app.database.clone(),
+            receipts: commands::CaptureReceipts::new(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
         }
     }
@@ -417,13 +406,13 @@ impl SavePgnCapture {
         &self,
         command: tactic_capture::Command<tactic_import::Input>,
     ) -> ApiResult {
-        let database = self.database.clone();
+        let receipts = self.receipts.clone();
         let prepared = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
             move || {
                 let key = command.key("capture-pgn-v1")?;
-                if let Some(reply) = key.delivered(&database)? {
+                if let Some(reply) = receipts.delivered(&key)? {
                     return Ok(Err(reply));
                 }
                 let puzzle = tactic_import::prepare(command.input)
@@ -448,7 +437,7 @@ impl SavePgnCapture {
 
 pub(super) struct SaveLichessCapture {
     save: Command<commands::Capture, Value>,
-    database: PathBuf,
+    receipts: commands::CaptureReceipts,
     content_preparation: Arc<Semaphore>,
 }
 
@@ -456,7 +445,7 @@ impl FromRef<App> for SaveLichessCapture {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::capture(app.writer.clone()),
-            database: app.database.clone(),
+            receipts: commands::CaptureReceipts::new(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
         }
     }
@@ -472,12 +461,12 @@ impl SaveLichessCapture {
             .map_err(|_| ApiError(writer::Unavailable.into()))?;
         let deadline = Instant::now() + tactic_capture::LOOKUP_DEADLINE;
         let key = command.key("capture-lichess-id-v1").map_err(ApiError)?;
-        let database = self.database.clone();
+        let receipts = self.receipts.clone();
         let (key, reply) = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
             move || {
-                let reply = key.delivered(&database)?;
+                let reply = receipts.delivered(&key)?;
                 Ok((key, reply))
             },
         )
@@ -670,10 +659,22 @@ impl FeedbackView {
     }
 }
 
-operation_state!(RequestFeedback {
-    writer: writer::Writer,
-    game_jobs: jobs::Admission
-});
+pub(super) struct RequestFeedback {
+    command: Command<
+        (game_feedback::Pair, game_feedback::Request, jobs::Admission),
+        game_feedback::Status,
+    >,
+    game_jobs: jobs::Admission,
+}
+
+impl FromRef<App> for RequestFeedback {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: commands::request_feedback(app.writer.clone()),
+            game_jobs: app.game_jobs.clone(),
+        }
+    }
+}
 
 impl RequestFeedback {
     pub(super) async fn request_feedback(
@@ -682,16 +683,16 @@ impl RequestFeedback {
         repertoire: String,
         input: game_feedback::Request,
     ) -> ApiResult {
-        let game_jobs = self.game_jobs.clone();
-        accept(&self.writer, move |c| {
-            game_feedback::request(
-                c,
-                game_feedback::Pair { game, repertoire },
-                input,
-                &game_jobs,
-            )
-        })
-        .await
+        command_json(
+            self.command
+                .execute((
+                    game_feedback::Pair { game, repertoire },
+                    input,
+                    self.game_jobs.clone(),
+                ))
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 
@@ -703,22 +704,48 @@ impl JobViews {
     }
 }
 
-operation_state!(StartJob {
-    writer: writer::Writer,
-    game_jobs: jobs::Admission
-});
+pub(super) struct StartJob {
+    command: Command<(jobs::StartJob, jobs::Admission), Value>,
+    game_jobs: jobs::Admission,
+}
 
-impl StartJob {
-    pub(super) async fn start_job(&self, input: jobs::StartJob) -> ApiResult {
-        let game_jobs = self.game_jobs.clone();
-        accept(&self.writer, move |c| {
-            Ok(json!({"id":job_store::start(c, jobs::NewJob::Command(input), &game_jobs)?}))
-        })
-        .await
+impl FromRef<App> for StartJob {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: commands::start_job(app.writer.clone()),
+            game_jobs: app.game_jobs.clone(),
+        }
     }
 }
 
-operation_state!(UploadGames { writer: writer::Writer, staging: Option<uploads::Staging>, game_jobs: jobs::Admission, games_upload_staging: Arc<Semaphore> });
+impl StartJob {
+    pub(super) async fn start_job(&self, input: jobs::StartJob) -> ApiResult {
+        command_json(
+            self.command
+                .execute((input, self.game_jobs.clone()))
+                .await
+                .map_err(ApiError)?,
+        )
+    }
+}
+
+pub(super) struct UploadGames {
+    command: Command<(String, uploads::Staged, jobs::Admission), Value>,
+    game_jobs: jobs::Admission,
+    staging: Option<uploads::Staging>,
+    games_upload_staging: Arc<Semaphore>,
+}
+
+impl FromRef<App> for UploadGames {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: commands::upload_games(app.writer.clone()),
+            game_jobs: app.game_jobs.clone(),
+            staging: app.staging.clone(),
+            games_upload_staging: app.games_upload_staging.clone(),
+        }
+    }
+}
 
 impl UploadGames {
     pub(super) async fn upload_games(&self, input: GamesUpload) -> ApiResult {
@@ -738,30 +765,37 @@ impl UploadGames {
             move || staging.manual(&input.pgn),
         )
         .await?;
-        let game_jobs = self.game_jobs.clone();
-        accept(&self.writer, move |c| {
-            let file = staged.id().to_owned();
-            let id = job_store::start(c, jobs::NewJob::Upload { username, file }, &game_jobs)?;
-            Ok(json!({"id":id}))
-        })
-        .await
+        command_json(
+            self.command
+                .execute((username, staged, self.game_jobs.clone()))
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 
-operation_state!(RetryJob {
-    writer: writer::Writer,
-    game_jobs: jobs::Admission
-});
+pub(super) struct RetryJob {
+    command: Command<(i64, jobs::Admission), Value>,
+    game_jobs: jobs::Admission,
+}
+
+impl FromRef<App> for RetryJob {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: commands::retry_job(app.writer.clone()),
+            game_jobs: app.game_jobs.clone(),
+        }
+    }
+}
 
 impl RetryJob {
     pub(super) async fn retry_job(&self, id: i64) -> ApiResult {
-        let game_jobs = self.game_jobs.clone();
-        accept(&self.writer, move |c| {
-            game_jobs.check()?;
-            job_store::retry(c, id)?;
-            Ok(json!({"id":id}))
-        })
-        .await
+        command_json(
+            self.command
+                .execute((id, self.game_jobs.clone()))
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 

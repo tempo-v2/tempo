@@ -255,10 +255,12 @@ pub async fn submit(
         Ok(prepared) => prepared,
         Err(reply) => return Ok(Json(reply)),
     };
-    crate::application::accept(&writer, move |db| {
-        accept_prepared(db, &address, &payload, &edit, &replacement)
-    })
-    .await
+    let reply = writer
+        .submit(false, move |db| {
+            accept_prepared(db, &address, &payload, &edit, &replacement)
+        })
+        .map_err(ApiError)?;
+    Ok(Json(reply.wait().await.map_err(ApiError)?))
 }
 
 fn accept_prepared(

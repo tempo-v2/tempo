@@ -337,10 +337,11 @@ pub async fn apply(
     )
     .await?;
     match prepared {
-        Ok((edit, replacement)) => {
-            crate::application::accept(&writer, move |db| commit(db, &edit, &command, &replacement))
-                .await
-        }
+        Ok((edit, replacement)) => writer
+            .foreground(move |db| commit(db, &edit, &command, &replacement))
+            .await
+            .map(Json)
+            .map_err(ApiError),
         Err(prior) => Ok(Json(prior)),
     }
 }

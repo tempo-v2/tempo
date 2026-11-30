@@ -1,12 +1,12 @@
 use super::{Command, Writer};
 use crate::{
-    OpeningDestination, apply_opening, apply_puzzle, book_miss, catalog, db, full_line, job_store,
-    lichess_play, opening_miss, opening_playback, queue, queue_store, review, tactic_capture,
-    tactic_import,
+    OpeningDestination, apply_opening, apply_puzzle, book_miss, catalog, db, full_line,
+    game_feedback, job_store, jobs, lichess_play, opening_miss, opening_playback, queue,
+    queue_store, review, tactic_capture, tactic_import, uploads,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::PathBuf};
 use tokio::sync::SemaphorePermit;
 
 macro_rules! command {
@@ -100,11 +100,17 @@ command!(save_opening, OpeningSave, Value, |db, input| {
     Ok(json!({"id":id}))
 });
 
-pub(crate) fn prepare_opening_miss(
-    database: &Path,
-    input: opening_miss::Command,
-) -> Result<opening_miss::Prepared> {
-    input.prepare(&mut db::Database::read(database)?)
+#[derive(Clone)]
+pub(crate) struct OpeningMissPreparation(PathBuf);
+
+impl OpeningMissPreparation {
+    pub(crate) fn new(database: PathBuf) -> Self {
+        Self(database)
+    }
+
+    pub(crate) fn execute(&self, input: opening_miss::Command) -> Result<opening_miss::Prepared> {
+        input.prepare(&mut db::Database::read(&self.0)?)
+    }
 }
 
 command!(
@@ -137,4 +143,54 @@ command!(capture, Capture, Value, |db, capture| {
         permit: _permit,
     } = capture;
     key.apply(db, &puzzle)
+});
+
+#[derive(Clone)]
+pub(crate) struct CaptureReceipts(PathBuf);
+
+impl CaptureReceipts {
+    pub(crate) fn new(database: PathBuf) -> Self {
+        Self(database)
+    }
+
+    pub(crate) fn delivered(&self, key: &tactic_capture::Key) -> Result<Option<Value>> {
+        key.delivered(&self.0)
+    }
+}
+
+command!(
+    request_feedback,
+    (game_feedback::Pair, game_feedback::Request, jobs::Admission),
+    game_feedback::Status,
+    |db, (pair, input, admission)| game_feedback::request(db, pair, input, &admission)
+);
+
+command!(start_job, (jobs::StartJob, jobs::Admission), Value, |db,
+                                                               (
+    input,
+    admission,
+)| {
+    let id = job_store::start(db, jobs::NewJob::Command(input), &admission)?;
+    Ok(json!({"id":id}))
+});
+
+command!(
+    upload_games,
+    (String, uploads::Staged, jobs::Admission),
+    Value,
+    |db, (username, staged, admission)| {
+        let file = staged.id().to_owned();
+        let id = job_store::start(db, jobs::NewJob::Upload { username, file }, &admission)?;
+        Ok(json!({"id":id}))
+    }
+);
+
+command!(retry_job, (i64, jobs::Admission), Value, |db,
+                                                    (
+    id,
+    admission,
+)| {
+    admission.check()?;
+    job_store::retry(db, id)?;
+    Ok(json!({"id":id}))
 });

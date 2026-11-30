@@ -30,9 +30,6 @@ pub(crate) struct Command<Input, Output> {
 impl<Input: Send + 'static, Output: Send + 'static> Command<Input, Output> {
     pub(crate) async fn execute(&self, input: Input) -> Result<Output> {
         let apply = self.apply;
-        self.writer
-            .submit(false, move |db| apply(db, input))?
-            .wait()
-            .await
+        self.writer.foreground(move |db| apply(db, input)).await
     }
 }
