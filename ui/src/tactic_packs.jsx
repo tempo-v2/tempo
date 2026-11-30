@@ -54,7 +54,7 @@ function nextUnfinished(members, exclude = null) {
 
 export function TacticPacks({ sounds, overlayOpen = false }) {
   const [index, setIndex] = useState(null);
-  const [indexIssue, setIndexIssue] = useState("");
+  const [indexIssue, setIndexIssue] = useState(null);
   const [restoringIndex, setRestoringIndex] = useState(false);
   const [theme, setTheme] = useState("hangingPiece");
   const [packs, setPacks] = useState(null);
@@ -118,6 +118,44 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     catch (error) { if (mounted.current) setIssue(error.message); }
     finally { running.current = false; if (mounted.current) setBusy(false); }
   }
+  async function restoreCatalog(saved, resumed, signal, retryOnce = false) {
+    const selectedFirstPlay = resumed?.mode === "first" && saved?.dataset === resumed.dataset &&
+      Number.isSafeInteger(saved.band);
+    if (resumed) setRestoringIndex(true);
+    let basis;
+    try {
+      basis = await readView(packsUrl, signal);
+    } catch (error) {
+      if (!mounted.current) return;
+      if (selectedFirstPlay && retryOnce) {
+        await restoreCatalog(saved, resumed, signal);
+      } else {
+        setIndexIssue({
+          message: error.message,
+          selectedFirstPlay,
+          retry: () => restoreCatalog(saved, currentView.current, signal),
+        });
+      }
+      return;
+    } finally {
+      if (mounted.current) setRestoringIndex(false);
+    }
+    if (!mounted.current) return;
+    const sameDataset = saved && saved.dataset === basis.dataset;
+    const selectedTheme = sameDataset && saved.revision === basis.revision &&
+      basis.themes.some(({ key }) => key === saved.theme);
+    const band = selectedTheme && Number.isSafeInteger(saved.band) ? saved.band : null;
+    const play = resumed?.dataset === basis.dataset ? resumed.play : null;
+    if (resumed && play === null) setView(null);
+    setIndex(basis);
+    setIndexIssue(null);
+    if (selectedTheme) setTheme(saved.theme);
+    setSelected(band);
+    savePackSession((band !== null || play !== null) ? {
+      dataset: basis.dataset, revision: basis.revision, theme: selectedTheme ? saved.theme : theme,
+      band, play,
+    } : null);
+  }
   useEffect(() => {
     mounted.current = true;
     const request = new AbortController();
@@ -141,37 +179,13 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         // The play response is fenced by its own dataset and play address.
         // Catalog availability affects the pack continuation, not this board.
         setView(resumed);
-        setRestoringIndex(true);
         savePackSession({
           dataset: resumed.dataset, revision: saved?.revision ?? null, theme: saved?.theme ?? theme,
           band: saved?.band ?? null, play: resumed.play,
         });
       }
 
-      let basis;
-      try {
-        basis = await readView(packsUrl, request.signal);
-      } catch (error) {
-        if (mounted.current) setIndexIssue(error.message);
-        return;
-      } finally {
-        if (mounted.current) setRestoringIndex(false);
-      }
-      if (!mounted.current) return;
-      const sameDataset = saved && saved.dataset === basis.dataset;
-      const selectedTheme = sameDataset && saved.revision === basis.revision &&
-        basis.themes.some(({ key }) => key === saved.theme);
-      const band = selectedTheme && Number.isSafeInteger(saved.band) ? saved.band : null;
-      const play = resumed?.dataset === basis.dataset ? resumed.play : null;
-      if (resumed && play === null) setView(null);
-      setIndex(basis);
-      setIndexIssue("");
-      if (selectedTheme) setTheme(saved.theme);
-      setSelected(band);
-      savePackSession((band !== null || play !== null) ? {
-        dataset: basis.dataset, revision: basis.revision, theme: selectedTheme ? saved.theme : theme,
-        band, play,
-      } : null);
+      await restoreCatalog(saved, resumed, request.signal, true);
     }
     void run(async () => {
       await recoverPuzzleActions("tactics", (reply, command) => {
@@ -313,13 +327,17 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     if (view.mode === "first" && following) tryPuzzle(following);
     else returnToPacks();
   }
+  const awaitingSelectedPack = view?.mode === "first" &&
+    (indexIssue?.selectedFirstPlay || (selected !== null && !members));
+  const indexRecovery = indexIssue && <p role="alert">{indexIssue.message} <button disabled={busy}
+    onClick={() => run(indexIssue.retry)}>Retry</button></p>;
   const nextPackButton = nextPack && <button disabled={busy} onClick={openNextPack}>Open next pack {band(nextPack)}</button>;
   if (view) return <PuzzleBoard key={view.play} view={view} scope="tactics" sounds={sounds} onView={showView}
     onRefresh={async () => {
       const next = await resume(view.play, view.dataset);
       if (mounted.current && currentView.current === view) showView(next);
     }}
-    onSolved={!busy && !issue && (selected === null || members || membersIssue) ? continueSolved : undefined}
+    onSolved={!busy && !issue && !awaitingSelectedPack ? continueSolved : undefined}
     holdContinuation={overlayOpen}
     continuationPending={busy && !restoringIndex}
     heading={<>
@@ -329,19 +347,15 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     continuation={view.result?.rating === "Again" && view.mode === "first" && members && (following
       ? <button disabled={busy} onClick={() => tryPuzzle(following)}>Next puzzle</button>
       : nextPackButton)}>
+    {indexRecovery}
+    {awaitingSelectedPack && membersIssue && <p role="alert">{membersIssue} <button disabled={busy}
+      onClick={() => setRetryMembers((value) => value + 1)}>Retry</button></p>}
     {issue && <p role="alert">{issue} <button disabled={busy} onClick={() => run(retry.current)}>Retry</button></p>}
   </PuzzleBoard>;
   return <ExerciseLayout label="Puzzle packs"
     board={<ChessBoard game={startingPosition} orientation="white" identity="tactics-pack-browser" />}>
     {issue && <p role="alert">{issue} <button disabled={busy} onClick={() => run(retry.current)}>Retry</button></p>}
-    {indexIssue && <p role="alert">{indexIssue} <button disabled={busy} onClick={() => run(async () => {
-      try {
-        await readIndex();
-        if (mounted.current) setIndexIssue("");
-      } catch (error) {
-        if (mounted.current) setIndexIssue(error.message);
-      }
-    })}>Retry</button></p>}
+    {indexRecovery}
     {!index && !issue && !indexIssue && <p role="status">Loading puzzle packs…</p>}
     {index?.revision === null && <p>Puzzle packs have not been imported.</p>}
     {index?.revision && <>

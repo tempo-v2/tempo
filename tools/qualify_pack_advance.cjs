@@ -122,11 +122,13 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       };
     });
     const starts = [];
+    const moves = [];
     const packPages = [];
     const memberReads = [];
     page.on("request", request => {
       const url = new URL(request.url());
       if (request.method() === "POST" && url.pathname === "/api/tactics/plays") starts.push(request.postDataJSON());
+      if (request.method() === "POST" && url.pathname === "/api/tactics/plays/move") moves.push(request.postDataJSON());
       if (url.pathname === `/api/tactics/packs/mix/${band}`) memberReads.push(url.pathname);
       if (url.pathname === "/api/tactics/packs/mix" && url.searchParams.has("after")) {
         packPages.push(Number(url.searchParams.get("after")));
@@ -143,6 +145,15 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     await button(page, "Play next puzzle").click();
     const firstPlay = await (await first).json();
     assert.equal(firstPlay.puzzle, keys[0]);
+    if (refreshedPack) {
+      await page.route(indexPath, route =>
+        route.fulfill({ status: 503, json: { error: "First pack index unavailable" } }), { times: 2 });
+      const restored = page.waitForResponse(`**/api/tactics/plays/${firstPlay.play}`);
+      await page.reload();
+      await button(page, "Tactics").click();
+      assert.deepEqual(await (await restored).json(), firstPlay);
+      await page.getByRole("alert").filter({ hasText: "First pack index unavailable" }).waitFor();
+    }
     await solve(page, firstPlay);
 
     await button(page, "Show solution").click();
@@ -163,7 +174,19 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       await route.abort();
     }, { times: 1 });
     await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+    if (refreshedPack) {
+      assert.equal(moves.length, 2);
+      await page.route(`**/api/tactics/packs/mix/${band}`, route =>
+        route.fulfill({ status: 503, json: { error: "Pack members unavailable" } }), { times: 1 });
+      await button(page, "Retry").click();
+      await page.getByRole("alert").filter({ hasText: "Pack members unavailable" }).waitFor();
+      await page.getByRole("status").filter({ hasText: "Solved" }).waitFor();
+      assert.equal(starts.length, 1);
+      assert.equal(moves.length, 2);
+      await button(page, "Retry").click();
+    }
     const second = await accepted.promise;
+    assert.equal(moves.length, 2);
     try {
       assert.equal(await button(page, "Show solution").isDisabled(), true);
     } finally {
