@@ -204,11 +204,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     return () => request.abort();
   }, [selected, theme, index, refresh, retryMembers, playing]);
   useEffect(() => {
-    if (!playing && returnFocus.current) {
-      returnFocus.current = false;
-      (expandedHeader.current ?? themePicker.current)?.focus();
-    }
-  }, [playing, selected]);
+    if (playing || !returnFocus.current || (selected !== null && !expandedHeader.current && !packsIssue)) return;
+    returnFocus.current = false;
+    (expandedHeader.current ?? themePicker.current)?.focus();
+  }, [playing, selected, packs, restoredPack, packsIssue]);
   function remember(play, selectedBand = selected, request = null) {
     savePackSession(index?.revision ? {
       dataset: index.dataset, revision: index.revision, theme, band: selectedBand, play, request,

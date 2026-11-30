@@ -170,6 +170,7 @@ async function exercise(browserType, options, db, pack, band) {
 
     await packHeader.filter({ hasText: "20/20" }).waitFor();
     assert.equal(await packHeader.getAttribute("aria-expanded"), "true");
+    await page.waitForFunction(band => document.activeElement?.textContent.startsWith(`${band}–`), band);
     assert.equal(starts.length, 3);
     assert.equal(sql(db, "SELECT count(*) FROM lichess_starts", "-readonly"), "20");
     assert.equal(sql(db, "SELECT count(*) FROM lichess_plays WHERE mode='first' AND result IS NOT NULL", "-readonly"), "20");
