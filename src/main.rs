@@ -261,6 +261,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<jobs::WorkerUnavailable>() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"code":"games_worker_unavailable","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<uploads::Unavailable>() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -911,31 +918,46 @@ fn lock_database(db: &Path) -> Result<std::fs::File> {
     Ok(lock)
 }
 
+struct RunningGames {
+    ready: tokio::sync::watch::Receiver<bool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
 fn start_game_workers(
     db: &Path,
     writer: &writer::Writer,
-    staging: &uploads::Staging,
+    staging: Option<&uploads::Staging>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     #[cfg(test)] configure_recovery_reader: Option<book_miss::ReaderSetup>,
-) -> std::io::Result<(
-    std::thread::JoinHandle<()>,
-    Option<std::thread::JoinHandle<()>>,
-)> {
-    let worker_db = db.to_owned();
-    let worker_writer = writer.clone();
-    let worker_staging = staging.clone();
-    let game_shutdown = shutdown.clone();
-    let runtime = tokio::runtime::Handle::current();
-    let games = std::thread::Builder::new()
-        .name("games-worker".into())
-        .spawn(move || {
-            let _runtime = runtime.enter();
-            if let Err(error) =
-                jobs::worker(&worker_db, worker_writer, worker_staging, game_shutdown)
-            {
-                eprintln!("Games worker stopped: {error:#}");
+) -> (Option<RunningGames>, Option<std::thread::JoinHandle<()>>) {
+    let games = staging.and_then(|staging| {
+        let worker_db = db.to_owned();
+        let worker_writer = writer.clone();
+        let worker_staging = staging.clone();
+        let game_shutdown = shutdown.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let (mark_ready, ready) = tokio::sync::watch::channel(false);
+        match std::thread::Builder::new()
+            .name("games-worker".into())
+            .spawn(move || {
+                let _runtime = runtime.enter();
+                if let Err(error) = jobs::worker(
+                    &worker_db,
+                    worker_writer,
+                    worker_staging,
+                    game_shutdown,
+                    mark_ready,
+                ) {
+                    eprintln!("Games worker stopped: {error:#}");
+                }
+            }) {
+            Ok(thread) => Some(RunningGames { ready, thread }),
+            Err(error) => {
+                eprintln!("Could not start Games worker: {error:#}");
+                None
             }
-        })?;
+        }
+    });
     let recovery = match book_miss::start(
         db.to_owned(),
         writer.clone(),
@@ -949,7 +971,7 @@ fn start_game_workers(
             None
         }
     };
-    Ok((games, recovery))
+    (games, recovery)
 }
 
 async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
@@ -1014,26 +1036,37 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             false
         }
     };
-    let staging = uploads::Staging::start(&db)?;
+    let staging = match uploads::Staging::start(&db) {
+        Ok(staging) => Some(staging),
+        Err(error) => {
+            eprintln!("Could not start Games staging: {error:#}");
+            None
+        }
+    };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let recovery = if without_worker {
-        None
+    let (games, recovery) = if without_worker {
+        (None, None)
     } else {
         start_game_workers(
             &db,
             &writer,
-            &staging,
+            staging.as_ref(),
             shutdown.subscribe(),
             #[cfg(test)]
             None,
-        )?
-        .1
+        )
     };
-    let runtime = Arc::new(
-        Runtime::new(db, writer, staging)
-            .with_workers(shutdown.clone())
-            .with_approved_edits(approved_edits_available),
-    );
+    let staging = staging.filter(|_| without_worker || games.is_some());
+    let runtime = Runtime::new(db, writer, staging)
+        .with_workers(shutdown.clone())
+        .with_approved_edits(approved_edits_available);
+    let runtime = Arc::new(match games {
+        Some(RunningGames {
+            ready,
+            thread: _thread,
+        }) => runtime.with_games_worker(ready),
+        None => runtime,
+    });
     let desktop_stop = shutdown.subscribe();
     let private_stop = shutdown.subscribe();
     let desktop = axum::serve(listener, router(&path, port, runtime.clone()))
@@ -1388,6 +1421,83 @@ mod preview_tests {
     use tokio::sync::oneshot;
 
     #[tokio::test]
+    async fn games_worker_readiness_gates_only_new_games_work() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("games-startup.sqlite3");
+        let database_connection = Database::init(&database)?;
+        let writer = writer::Writer::start(database_connection, None)?;
+        let (ready, worker) = tokio::sync::watch::channel(false);
+        let app = Arc::new(
+            Runtime::new(
+                database.clone(),
+                writer,
+                Some(uploads::Staging::start(&database)?),
+            )
+            .with_games_worker(worker),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let http = reqwest::Client::new();
+            let origin = format!("http://127.0.0.1:{port}/api/");
+            let get = |route: &str| http.get(format!("{origin}{route}")).send();
+            let post = |route: &str, body| http.post(format!("{origin}{route}")).json(&body).send();
+            let sync = || json!({"provider":"lichess","operation":"new"});
+            let unavailable = async |response: reqwest::Response| -> Result<()> {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    response.json::<Value>().await?["code"],
+                    "games_worker_unavailable"
+                );
+                Ok(())
+            };
+            for route in ["health", "study", "games", "games/jobs"] {
+                get(route).await?.error_for_status()?;
+            }
+            post("settings", json!({"lichess":"Learner"}))
+                .await?
+                .error_for_status()?;
+            unavailable(post("games/jobs", sync()).await?).await?;
+            unavailable(post("games/jobs/42/retry", json!({})).await?).await?;
+            unavailable(
+                post(
+                    "games/uploads",
+                    json!({"username":"Learner","pgn":"1. e4 *"}),
+                )
+                .await?,
+            )
+            .await?;
+            unavailable(
+                post(
+                    "games/archive/game/feedback/repertoire",
+                    json!({"revision":0}),
+                )
+                .await?,
+            )
+            .await?;
+            let read = Database::read_with_busy_timeout(&database, std::time::Duration::ZERO)?;
+            let jobs =
+                || read.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0));
+            assert_eq!(jobs()?, 0);
+            ready.send_replace(true);
+            post("games/jobs", sync()).await?.error_for_status()?;
+            assert_eq!(jobs()?, 1);
+            drop(ready);
+            unavailable(post("games/jobs", sync()).await?).await?;
+            for route in ["health", "study", "games", "games/jobs"] {
+                get(route).await?.error_for_status()?;
+            }
+            assert_eq!(jobs()?, 1);
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
     async fn study_context_survives_busy_and_failed_games_enrichment() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
@@ -1426,7 +1536,7 @@ mod preview_tests {
         let application = Arc::new(Runtime::new(
             database.clone(),
             writer::Writer::start(db, None)?,
-            uploads::Staging::start(&database)?,
+            Some(uploads::Staging::start(&database)?),
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -1551,7 +1661,7 @@ mod preview_tests {
         let app = Arc::new(Runtime::new(
             database.clone(),
             writer::Writer::start(Database::init(&database)?, None)?,
-            uploads::Staging::start(&database)?,
+            Some(uploads::Staging::start(&database)?),
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -1617,7 +1727,7 @@ mod preview_tests {
         let app = Arc::new(Runtime::new(
             database.clone(),
             writer::Writer::start(db, None)?,
-            uploads::Staging::start(&database)?,
+            Some(uploads::Staging::start(&database)?),
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -1852,7 +1962,7 @@ mod preview_tests {
         let app = Arc::new(Runtime::new(
             database.clone(),
             writer::Writer::start(db, None)?,
-            uploads::Staging::start(&database)?,
+            Some(uploads::Staging::start(&database)?),
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -1956,7 +2066,7 @@ mod preview_tests {
         let app = Arc::new(Runtime::new(
             database.clone(),
             writer::Writer::start(db, None)?,
-            uploads::Staging::start(&database)?,
+            Some(uploads::Staging::start(&database)?),
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();

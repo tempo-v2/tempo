@@ -78,11 +78,41 @@ pub fn valid_user(user: &str) -> Result<&str> {
     Ok(user)
 }
 
+#[derive(Clone)]
+pub(super) enum Admission {
+    Unavailable,
+    Enabled,
+    Worker(tokio::sync::watch::Receiver<bool>),
+}
+
+impl Admission {
+    pub(super) fn check(&self) -> std::result::Result<(), WorkerUnavailable> {
+        let available = match self {
+            Self::Unavailable => false,
+            Self::Enabled => true,
+            Self::Worker(ready) => ready.has_changed().is_ok() && *ready.borrow(),
+        };
+        available.then_some(()).ok_or(WorkerUnavailable)
+    }
+}
+
+#[derive(Debug)]
+pub struct WorkerUnavailable;
+
+impl std::fmt::Display for WorkerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Games processing is unavailable. Retry when the service is ready.")
+    }
+}
+
+impl std::error::Error for WorkerUnavailable {}
+
 pub fn worker(
     path: &Path,
     writer: Writer,
     staging: Staging,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    ready: tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
     let db = JobReads::open(path)?;
     while !*shutdown.borrow() {
@@ -96,6 +126,7 @@ pub fn worker(
         }
     }
     let client = Provider::client()?;
+    ready.send_replace(true);
     let mut failed: Option<FailedTurn> = None;
     let mut next_sync_check = Instant::now();
     while !*shutdown.borrow() {

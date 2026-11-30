@@ -105,7 +105,7 @@ mod tests {
         let app = Arc::new(Runtime::new(
             database.clone(),
             writer::Writer::start(Database::init(&database)?, None)?,
-            uploads::Staging::start(&database)?,
+            Some(uploads::Staging::start(&database)?),
         ));
         let desktop = TcpListener::bind("127.0.0.1:0").await?;
         let phone = TcpListener::bind("127.0.0.1:0").await?;
