@@ -378,9 +378,10 @@ fn run_one(
         return Ok(None);
     }
 
-    let tx = db.transaction()?;
-    let prepared = validate(&tx, &input, true, &|| check_deadline(preparation_deadline));
-    drop(tx);
+    let prepared = (|| {
+        let tx = db.transaction()?;
+        validate(&tx, &input, true, &|| check_deadline(preparation_deadline))
+    })();
     let replacement = match prepared {
         Ok(replacement) => replacement,
         Err(error) => {
@@ -388,18 +389,30 @@ fn run_one(
             return Ok(Some(address));
         }
     };
-    writer.recovery_until((Instant::now() + WAIT).min(deadline), shutdown, move |db| {
-        let result = metered_write(db, deadline, |db| {
-            publish(db, &input, &replacement, &|| check_deadline(deadline))
-        });
-        match result {
-            Ok(()) => Ok(None),
-            Err(error) => {
-                eprintln!("Approved opening edit failed: {error:#}");
-                Ok(Some(address.clone()))
-            }
-        }
+    publication_turn(writer, shutdown, address, deadline, move |db| {
+        publish(db, &input, &replacement, &|| check_deadline(deadline))
     })
+}
+
+fn publication_turn(
+    writer: &writer::Writer,
+    shutdown: &watch::Receiver<bool>,
+    address: Status,
+    deadline: Instant,
+    mut apply: impl FnMut(&mut Connection) -> Result<()> + Send + 'static,
+) -> Result<Option<Status>> {
+    let result =
+        writer.recovery_until((Instant::now() + WAIT).min(deadline), shutdown, move |db| {
+            metered_write(db, deadline, &mut apply)
+        });
+    match result {
+        Ok(()) => Ok(None),
+        Err(error) if error.is::<writer::Unavailable>() && *shutdown.borrow() => Err(error),
+        Err(error) => {
+            eprintln!("Approved opening edit failed: {error:#}");
+            Ok(Some(address))
+        }
+    }
 }
 
 fn settle_failure(
@@ -814,6 +827,38 @@ mod tests {
                 .get::<_, i64>(0))?,
             0
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expired_apply_admission_settles_without_running_publication() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("study.sqlite3");
+        let db = Database::init(&path)?;
+        let address = Status {
+            dataset: crate::db::dataset(&db)?,
+            command: "00000000-0000-0000-0000-000000000002".into(),
+        };
+        db.execute(
+            "INSERT INTO approved_opening_edit VALUES (?1,?2,'{}','applying',NULL)",
+            params![address.dataset, address.command],
+        )?;
+        let writer = writer::Writer::start(Database::open(&path)?, None)?;
+        let (stop, shutdown) = watch::channel(false);
+        let expired = Instant::now();
+        let expected = address.clone();
+        let expected_command = expected.command.clone();
+        tokio::task::spawn_blocking(move || {
+            let failure = publication_turn(&writer, &shutdown, address, expired, |_| {
+                panic!("Expired publication entered the writer")
+            })?
+            .expect("The expired apply must settle");
+            assert_eq!(failure.command, expected_command);
+            settle_failure(&writer, &shutdown, &failure)
+        })
+        .await??;
+        drop(stop);
+        assert_eq!(state(&db, &expected)?["state"], "failed");
         Ok(())
     }
 }
