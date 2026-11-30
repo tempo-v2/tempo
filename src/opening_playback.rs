@@ -61,7 +61,6 @@ mod tests {
         let predecessor = Database::init(&path)?;
         let dataset = db::dataset(&predecessor)?;
         db::schema_34_fixture(&predecessor)?;
-        db::schema_34_fixture(&predecessor)?;
         predecessor.execute_batch(
             "DROP TABLE opening_playback;
              PRAGMA user_version=33;

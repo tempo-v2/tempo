@@ -265,6 +265,7 @@ async function predecessorAnswer(browser, accepted) {
       await button(page, "Retry").waitFor();
       assert.equal(grade(db), before + Number(accepted));
     });
+    execFileSync(candidate, ["migrate-games", db]);
     await server(candidate, db, p, async () => {
       const replay = page.waitForRequest(req => req.url().endsWith("/api/study/answer"));
       await page.reload();
@@ -272,7 +273,10 @@ async function predecessorAnswer(browser, accepted) {
       await button(page, "Review move").waitFor();
       assert.equal(grade(db), before + 1);
     });
-  } finally { await page.context().close(); }
+  } finally {
+    await page.context().close();
+    for (const file of [db, db + "-wal", db + "-shm"]) fs.rmSync(file, { force: true });
+  }
 }
 
 async function fullLineContinuation(browser) {
