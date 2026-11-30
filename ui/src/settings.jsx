@@ -1,10 +1,21 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { api, readView, visibleRead } from "./api.js";
 import { openingPlaybackSpeeds } from "./opening_playback.js";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
-export function Settings({ sounds, openingPlayback }) {
+export function Settings({ sounds, openingPlayback, privateAccess }) {
+  const soundEnabled = useSyncExternalStore(sounds.subscribe, sounds.getEnabled);
+  return <section className="settings-page"><h1>Settings</h1>
+    <label className="settings-toggle">
+      <input type="checkbox" checked={soundEnabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
+      Board sounds
+    </label>
+    {!privateAccess && <InstallationSettings openingPlayback={openingPlayback} />}
+  </section>;
+}
+
+function InstallationSettings({ openingPlayback }) {
   const [names, setNames] = useState({ chesscom: "", lichess: "" });
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -22,11 +33,7 @@ export function Settings({ sounds, openingPlayback }) {
     }
   }), [readAttempt]);
   const [readError, setReadError] = useState("");
-  return <section className="settings-page"><h1>Settings</h1>
-    <label className="settings-toggle">
-      <input type="checkbox" defaultChecked={sounds.enabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
-      Board sounds
-    </label>
+  return <>
     <OpeningPlaybackSettings preference={openingPlayback} />
     <DailyQueueSettings />
     <BookMissSettings />
@@ -49,7 +56,7 @@ export function Settings({ sounds, openingPlayback }) {
       {error && <p className="error" role="alert">{error}</p>}
       <GameSyncSettings />
     </section>
-  </section>;
+  </>;
 }
 
 function OpeningPlaybackSettings({ preference }) {
