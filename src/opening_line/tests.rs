@@ -647,6 +647,10 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (true, "branch", ""),
         (false, "italian-branches", ""),
         (true, "italian-branches", ""),
+        (false, "italian-branches-reversed", ""),
+        (true, "italian-branches-reversed", ""),
+        (false, "legacy-stop", ""),
+        (true, "legacy-stop", ""),
         (true, "black-branch", ""),
         (true, "correction", ""),
         (true, "correction", "Original title"),
@@ -672,10 +676,10 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         }
         let mut fixture = match scenario {
             "branch" => branching_lines()?,
-            "italian-branches" => italian_branches()?,
+            "italian-branches" | "italian-branches-reversed" => italian_branches()?,
             "black-branch" => black_branching_lines()?,
             "line" => Fixture::new(&[1, 3, 5])?,
-            "alternate-tail" => Fixture::with_route(&[0], &OPENING[..6])?,
+            "alternate-tail" | "legacy-stop" => Fixture::with_route(&[0], &OPENING[..6])?,
             "teach" | "teach-preparing" => Fixture::with_route(&[], &OPENING[..3])?,
             _ => Fixture::with_route(&[0, 1], &OPENING[..3])?,
         };
@@ -700,8 +704,10 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
             )?;
         }
         fixture.prepare()?;
-        if scenario == "italian-branches" {
-            order_italian_branches(&fixture)?;
+        if matches!(scenario, "italian-branches" | "italian-branches-reversed") {
+            order_italian_branches(&fixture, scenario == "italian-branches-reversed")?;
+        } else if scenario == "legacy-stop" {
+            fixture.legacy_full_route()?;
         }
         if scenario == "branch" {
             finish_first_branch(&mut fixture)?;
@@ -1614,14 +1620,14 @@ fn italian_branches() -> Result<Fixture> {
     Ok(f)
 }
 
-fn order_italian_branches(f: &Fixture) -> Result<()> {
+fn order_italian_branches(f: &Fixture, two_knights_first: bool) -> Result<()> {
     f.db.execute(
         "UPDATE daily_due SET ordinal=ordinal+100 WHERE kind='opening'",
         [],
     )?;
     f.db.execute(
         "UPDATE daily_due SET ordinal=CASE card_id WHEN ?1 THEN 0 ELSE 1 END WHERE kind='opening'",
-        [&f.cards[3]],
+        [&f.cards[if two_knights_first { 4 } else { 3 }]],
     )?;
     Ok(())
 }
@@ -1630,7 +1636,7 @@ fn order_italian_branches(f: &Fixture) -> Result<()> {
 fn italian_branches_recall_the_prefix_once_and_stop_at_each_fourth_move() -> Result<()> {
     let mut f = italian_branches()?;
     f.prepare()?;
-    order_italian_branches(&f)?;
+    order_italian_branches(&f, false)?;
     let initial = f.schedules()?;
     assert_eq!(initial.len(), 5);
     let mut view = f.next()?;
@@ -1703,7 +1709,7 @@ fn italian_branches_recall_the_prefix_once_and_stop_at_each_fourth_move() -> Res
 fn leaving_before_a_target_keeps_recalled_prefixes_for_later_branches_after_reopen() -> Result<()> {
     let mut f = italian_branches()?;
     f.prepare()?;
-    order_italian_branches(&f)?;
+    order_italian_branches(&f, false)?;
     let mut view = f.next()?;
     for movement in ["e2e4", "g1f3", "f1c4"] {
         let accepted = f.play(&view, movement)?;

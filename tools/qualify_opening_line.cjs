@@ -113,6 +113,62 @@ async function alternateStopsAtTarget(page, base) {
   assert.equal(assessed(), 1);
 }
 
+async function retainedFullRouteStops(page, base) {
+  const commands = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/api/study/opening-line")) commands.push(request.postDataJSON());
+  });
+  const start = page.waitForResponse(response => response.url().endsWith("/api/study") && response.ok());
+  await page.goto(base);
+  const issued = await (await start).json();
+  assert.equal(issued.opening.full_route, true);
+  assert.equal(issued.opening.prompts, 3);
+  await button(page, "Reveal move").waitFor();
+
+  let lost;
+  await page.route(path, async route => {
+    if (action(route.request()) !== "advance") return route.continue();
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    lost = await response.json();
+    await route.abort();
+  });
+  const play = waitForAction(page, "play");
+  await move(page, "e2e4");
+  const accepted = (await (await play).json()).view;
+  assert.equal(accepted.opening.phase, "accepted");
+  assert.equal(accepted.opening.feedback.rating, "Good");
+  assert.deepEqual(accepted.opening.feedback.moves, ["e2e4", "e7e5"]);
+  const retry = button(page, "Retry");
+  await retry.waitFor();
+  assert.equal(lost.view.opening.phase, "changed");
+  assert.equal(lost.view.opening.full_route, true);
+  assert.equal(lost.view.opening.prompts, issued.opening.prompts);
+  assert.equal(lost.view.opening.index, issued.opening.index);
+  assert.equal(lost.view.fen, accepted.fen);
+  assert.equal(assessed(), 1);
+  assert.equal(sql("SELECT count(*) FROM opening_review_claim"), 0);
+  assert.equal(sql("SELECT count(*) FROM opening_line_receipt"), 2);
+
+  await page.unroute(path);
+  const recovery = waitForAction(page, "advance");
+  await (phone ? retry.tap() : retry.click());
+  assert.deepEqual(await (await recovery).json(), lost);
+  assert.deepEqual(commands.map(command => command.action.kind), ["play", "advance", "advance"]);
+  assert.deepEqual(commands[2], commands[1]);
+  await page.getByText("Opening work changed. Return to Study to continue.", { exact: true }).waitFor();
+  await pieceAt(page, "e4", "white pawn");
+  await pieceAt(page, "e5", "black pawn");
+  assert.equal(await button(page, "Reveal move").count(), 0);
+  assert.equal(sql("SELECT count(*) FROM opening_line_receipt"), 2);
+  const next = button(page, "Next card");
+  await (phone ? next.tap() : next.click());
+  await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
+  assert.deepEqual(commands.map(command => command.action.kind), ["play", "advance", "advance", "leave"]);
+  assert.equal(assessed(), 1);
+  assert.equal(sql("SELECT count(*) FROM opening_route_completion"), 0);
+}
+
 async function branchPlaythrough(page, base) {
   const commands = [];
   page.on("request", request => {
@@ -152,7 +208,10 @@ async function branchPlaythrough(page, base) {
   assert.equal(sql("SELECT count(*) FROM opening_route_completion"), 0);
 }
 
-async function italianBranches(page, base) {
+async function italianBranches(page, base, twoKnightsFirst) {
+  const piano = { square: "c5", piece: "black bishop", answer: "c2c3" };
+  const knights = { square: "f6", piece: "black knight", answer: "d2d3" };
+  const [firstBranch, secondBranch] = twoKnightsFirst ? [knights, piano] : [piano, knights];
   const commands = [];
   page.on("request", request => {
     if (request.url().endsWith("/api/study/opening-line")) commands.push(request.postDataJSON().action);
@@ -176,37 +235,37 @@ async function italianBranches(page, base) {
     assert.equal(result.phase, "accepted");
     assert.equal((await (await advanced).json()).view.opening.index, index + 1);
   }
-  await pieceAt(page, "c5", "black bishop");
+  await pieceAt(page, firstBranch.square, firstBranch.piece);
   await page.getByText("Scheduled review", { exact: true }).waitFor();
   assert.equal(assessed(), 0);
   const second = page.waitForResponse(response => response.url().endsWith("/api/study/next"));
-  const piano = waitForAction(page, "play");
-  await move(page, "c2c3");
-  const completed = (await (await piano).json()).view.opening;
+  const firstTarget = waitForAction(page, "play");
+  await move(page, firstBranch.answer);
+  const completed = (await (await firstTarget).json()).view.opening;
   assert.equal(completed.phase, "complete");
   assert.equal(completed.feedback.rating, "Good");
-  assert.deepEqual(completed.feedback.moves, ["c2c3"]);
+  assert.deepEqual(completed.feedback.moves, [firstBranch.answer]);
 
   const next = await (await second).json();
   assert.equal(next.opening.index, 0);
   assert.equal(next.opening.prompts, 4);
   assert.equal(next.opening.role, "replay");
   assert.equal(next.opening.full_route, undefined);
-  await pieceAt(page, "f6", "black knight");
+  await pieceAt(page, secondBranch.square, secondBranch.piece);
   await page.getByText("Scheduled review", { exact: true }).waitFor();
   assert.equal(commands.filter(command => command.kind === "play").length, 4);
   assert.equal(commands.filter(command => command.kind === "replay").length, 3);
   assert.equal(assessed(), 1);
 
-  const knights = waitForAction(page, "play");
-  await move(page, "d2d3");
-  const finished = (await (await knights).json()).view.opening;
+  const secondTarget = waitForAction(page, "play");
+  await move(page, secondBranch.answer);
+  const finished = (await (await secondTarget).json()).view.opening;
   assert.equal(finished.phase, "complete");
   assert.equal(finished.feedback.rating, "Good");
-  assert.deepEqual(finished.feedback.moves, ["d2d3"]);
+  assert.deepEqual(finished.feedback.moves, [secondBranch.answer]);
   await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
   assert.deepEqual(commands.filter(command => command.kind === "play").map(command => command.movement),
-    ["e2e4", "g1f3", "f1c4", "c2c3", "d2d3"]);
+    ["e2e4", "g1f3", "f1c4", firstBranch.answer, secondBranch.answer]);
   assert.equal(assessed(), 2);
   assert.equal(sql("SELECT count(*) FROM learning"), 5);
   assert.equal(sql("SELECT opening_charged FROM daily_day"), 0);
@@ -877,7 +936,10 @@ async function journey(base) {
       } else if (scenario === "correction") await finalCorrection(page, base);
       else if (scenario === "alternate-tail") await alternateStopsAtTarget(page, base);
       else if (scenario === "branch") await branchPlaythrough(page, base);
-      else if (scenario === "italian-branches") await italianBranches(page, base);
+      else if (scenario === "italian-branches" || scenario === "italian-branches-reversed") {
+        await italianBranches(page, base, scenario === "italian-branches-reversed");
+      }
+      else if (scenario === "legacy-stop") await retainedFullRouteStops(page, base);
       else if (scenario === "black-branch") await blackBranch(page, base);
       else if (["recovered", "recovery-retry", "recovery-ack-retry", "recovery-ack-navigation"].includes(scenario)) {
         await recoverLeave(page, base, scenario);
