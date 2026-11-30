@@ -39,6 +39,14 @@ function savePackSession(session) {
   }
 }
 
+function rememberAcceptedStart(reply, { intent }) {
+  const session = savedPackSession();
+  if (session?.request === intent.request && session.dataset === intent.dataset &&
+      session.revision === intent.revision) {
+    savePackSession({ ...session, play: reply.play, request: null });
+  }
+}
+
 function nextUnfinished(members, exclude = null) {
   const available = member => member.puzzle !== exclude && !member.done;
   return members?.find(member => available(member) && member.resume) ?? members?.find(available);
@@ -140,7 +148,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     }
     void run(async () => {
       await recoverPuzzleActions("tactics", (reply, command) => {
-        if (command?.kind === "start" && command.intent.request === saved?.request) recoveredStart = reply;
+        if (command.kind === "start" && command.intent.request === saved?.request) {
+          rememberAcceptedStart(reply, command);
+          recoveredStart = reply;
+        }
         multiple ||= Boolean(recovered && (recovered.play !== reply.play || recovered.dataset !== reply.dataset));
         recovered = reply;
       });
@@ -219,7 +230,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       dataset: index.dataset, revision: index.revision };
     void run(async () => {
       remember(view?.play ?? null, selected, intent.request);
-      const reply = await startPuzzle(intent);
+      const reply = await startPuzzle(intent, rememberAcceptedStart);
       if (!mounted.current) return;
       if (reply) showView(reply);
       else {
@@ -262,6 +273,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     }}
     onSolved={!busy && !issue && (selected === null || members) ? continueSolved : undefined}
     holdContinuation={overlayOpen}
+    continuationPending={busy}
     heading={<>
       <button disabled={busy} onClick={returnToPacks}>{selected !== null ? "Back to pack" : "Back to packs"}</button>
       <h2>Lichess puzzle</h2>

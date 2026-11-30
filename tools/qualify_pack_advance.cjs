@@ -54,6 +54,7 @@ async function clickSquare(page, color, square) {
 }
 
 async function solve(page, play) {
+  await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
   const intermediate = page.waitForResponse(movePath);
   await clickSquare(page, play.color, "d6");
   await clickSquare(page, play.color, "b8");
@@ -95,6 +96,16 @@ async function exercise(browserType, options, db, pack) {
 
     browser = await browserType.launch();
     const page = await browser.newPage(options);
+    await page.addInitScript(() => {
+      const original = IDBObjectStore.prototype.delete;
+      IDBObjectStore.prototype.delete = function(key) {
+        if (key?.[0] === "tactics" && key[2] === "start") {
+          const session = JSON.parse(sessionStorage.getItem("tempo.tactic-pack-session"));
+          window.packPlayBeforeCleanup = session?.play;
+        }
+        return original.call(this, key);
+      };
+    });
     const starts = [];
     page.on("request", request => {
       if (request.method() === "POST" && request.url().endsWith("/api/tactics/plays")) starts.push(request.postDataJSON());
@@ -117,16 +128,23 @@ async function exercise(browserType, options, db, pack) {
     await page.locator(".header-actions").getByRole("button", { name: "Capture" }).click();
     await pause(1000);
     assert.equal(starts.length, 1);
-    await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
-
     // Commit the automatic Start but lose the response, then reload.
-    let second;
+    const accepted = Promise.withResolvers();
+    const loseResponse = Promise.withResolvers();
     await page.route(startPath, async route => {
       const reply = await route.fetch();
       assert.equal(reply.status(), 200);
-      second = await reply.json();
+      accepted.resolve(await reply.json());
+      await loseResponse.promise;
       await route.abort();
     }, { times: 1 });
+    await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+    const second = await accepted.promise;
+    try {
+      assert.equal(await button(page, "Show solution").isDisabled(), true);
+    } finally {
+      loseResponse.resolve();
+    }
     await button(page, "Retry").waitFor();
     assert.equal(second.puzzle, keys[1]);
     assert.equal(starts.length, 2);
@@ -135,6 +153,7 @@ async function exercise(browserType, options, db, pack) {
     await button(page, "Tactics").click();
     assert.deepEqual(await (await retried).json(), second);
     assert.deepEqual(starts[1], starts[2]);
+    await page.waitForFunction(play => window.packPlayBeforeCleanup === play, second.play);
     await solve(page, second);
 
     await packHeader.filter({ hasText: "20/20" }).waitFor();

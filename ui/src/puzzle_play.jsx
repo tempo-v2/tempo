@@ -83,7 +83,7 @@ function matchesMoveReply(value, { step, played }, afterFen, issuedFen) {
     position(solution, step).fen() === beforeFen;
 }
 
-async function deliver(scope, command) {
+async function deliver(scope, command, onAccepted) {
   let reply = null;
   try {
     const url = command.kind === "start" ? "tactics/plays" : endpoint[scope];
@@ -92,30 +92,30 @@ async function deliver(scope, command) {
   } catch (error) {
     if (!terminalErrors.includes(error.code)) throw error;
   }
+  if (reply) onAccepted?.(reply, command);
   // A cleanup failure can cause another exact replay. It cannot undo settlement.
   await resolvePuzzleCommand(scope, command).catch(() => {});
   return reply;
 }
 
-async function sendPuzzleAction(scope, command) {
+async function sendPuzzleAction(scope, command, onAccepted) {
   await savePuzzleCommand(scope, command);
-  return deliver(scope, command);
+  return deliver(scope, command, onAccepted);
 }
 
 export async function recoverPuzzleActions(scope, onAccepted) {
   await importPuzzleCommand(scope);
   let entry;
   while ((entry = await nextPuzzleCommand(scope, entry?.key))) {
-    const reply = await deliver(scope, entry.command);
-    if (reply) onAccepted?.(reply, entry.command);
+    await deliver(scope, entry.command, onAccepted);
   }
 }
 
-export function startPuzzle(intent) {
-  return sendPuzzleAction("tactics", { kind: "start", intent });
+export function startPuzzle(intent, onAccepted) {
+  return sendPuzzleAction("tactics", { kind: "start", intent }, onAccepted);
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, holdContinuation }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, holdContinuation, continuationPending, onSolutionVisibilityChange }) {
   const [pending, setPending] = useState(false);
   const [issue, setIssue] = useState("");
   const [replay, setReplay] = useState(null);
@@ -200,8 +200,9 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
         {view.result.due_day && <span>First Study review {view.result.due_day}</span>}
         {view.result.repeat === "Deferred" && <span>Repeat saved for Study</span>}
         {view.result.repeat?.Placed !== undefined && <span>Repeat after {view.result.repeat.Placed} cards</span>}
-        <button onClick={() => {
+        <button disabled={continuationPending} onClick={() => {
           sounds.cancel();
+          onSolutionVisibilityChange?.(replay === null);
           setReplay(replay === null ? view.step : null);
         }}>{replay === null ? "Show solution" : "Back to result"}</button>
         {continuation}

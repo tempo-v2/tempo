@@ -314,6 +314,11 @@ async function fullLineContinuation(browser) {
       assert.equal(requests.length, 1);
       const failedNext = page.waitForEvent("requestfailed", req => req.url().endsWith("/api/study/next"));
       await play(page, "g1f3");
+      await page.getByText("Preparing fixture queue").waitFor();
+      await button(page, "Show solution").click();
+      await page.waitForTimeout(950);
+      assert.equal(requests.filter(([kind]) => kind === "/api/study/next").length, 1);
+      await button(page, "Back to result").click();
       await failedNext;
       await button(page, "Retry next card").waitFor();
       const retry = page.waitForRequest(req => req.url().endsWith("/api/study/next"));

@@ -226,6 +226,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
   const [reviewMarked, setReviewMarked] = useState(null);
   const [reviewOpen, setReviewOpen] = useState(null);
   const [reviewPosition, setReviewPosition] = useState(null);
+  const [solutionReview, setSolutionReview] = useState(null);
   const reviewButton = useRef(null);
   const [sourceRead, setSource] = useState(null);
   const [opponent, setOpponent] = useState(null);
@@ -258,6 +259,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
   useLayoutEffect(() => { covered.current = overlayOpen; }, [overlayOpen]);
   const reviewing = Boolean(card?.result && reviewOpen === attemptKey);
+  const reviewingSolution = solutionReview !== null && solutionReview === attemptKey;
   const canReview = allowOpeningEdits && card?.kind === "opening" && card.activity_mode === "single_answer";
 
   function openReview() {
@@ -317,7 +319,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
     JSON.stringify([preparingAdvance.dataset, preparingAdvance.run, preparingAdvance.revision]);
   const preparationIdentity = preparingIdentity || (preparingNext && JSON.stringify(error.studyNext));
   useEffect(() => {
-    if (!preparationIdentity || pending || overlayOpen) return;
+    if (!preparationIdentity || pending || overlayOpen || reviewing || reviewingSolution) return;
     if (preparationRetries.current.identity !== preparationIdentity) {
       preparationRetries.current = { identity: preparationIdentity, count: 0 };
     }
@@ -338,7 +340,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [error, preparationIdentity, pending, overlayOpen]);
+  }, [error, preparationIdentity, pending, overlayOpen, reviewing, reviewingSolution]);
   function showCard(view) {
     setCard(view);
     setLoaded(true);
@@ -589,6 +591,8 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
     heading={heading}
     onSolved={() => next(card.attempt)}
     holdContinuation={pending || overlayOpen || Boolean(error)}
+    continuationPending={pending}
+    onSolutionVisibilityChange={visible => setSolutionReview(visible ? attemptKey : null)}
     continuation={card.puzzle.result?.rating === "Again" &&
       <button ref={nextButton} disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next</button>}>
     {allowOpeningEdits && <OpeningEditStatus save={openingEdit} card={card} />}
