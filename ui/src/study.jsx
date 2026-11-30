@@ -16,10 +16,10 @@ import { ChessBoard, play } from "./board.jsx";
 import { openingPlaybackDelay } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
 import { OpeningEditStatus, StudyMoveReview, useOpeningEdit } from "./study_move_review.jsx";
+import { successPauseMs, useSuccessContinuation } from "./success_continuation.js";
 
-const successPauseMs = 800;
 const openingPlyMs = 260;
-const openingRetryDelays = [300, 900, 1800];
+const preparationRetryDelays = [300, 900, 1800];
 
 function openingFrames(route, targetFen, learner) {
   if (!route?.moves?.length) return null;
@@ -226,6 +226,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
   const [reviewMarked, setReviewMarked] = useState(null);
   const [reviewOpen, setReviewOpen] = useState(null);
   const [reviewPosition, setReviewPosition] = useState(null);
+  const [solutionReview, setSolutionReview] = useState(null);
   const reviewButton = useRef(null);
   const [sourceRead, setSource] = useState(null);
   const [opponent, setOpponent] = useState(null);
@@ -235,7 +236,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
   const [submitted, setSubmitted] = useState(null);
   const waiting = useRef(false);
   const retry = useRef(null);
-  const openingRetries = useRef({ identity: null, count: 0 });
+  const preparationRetries = useRef({ identity: null, count: 0 });
   const nextButton = useRef(null);
   const currentRead = useRef(null);
   async function loadCurrent() {
@@ -250,7 +251,6 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
   }
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [epoch, setEpoch] = useState(0);
-  const [advanceAfter, setAdvanceAfter] = useState(null);
   const [queuedNext, setQueuedNext] = useState(null);
   const mounted = useRef(true);
   const covered = useRef(overlayOpen);
@@ -259,10 +259,10 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
   useLayoutEffect(() => { covered.current = overlayOpen; }, [overlayOpen]);
   const reviewing = Boolean(card?.result && reviewOpen === attemptKey);
+  const reviewingSolution = solutionReview !== null && solutionReview === attemptKey;
   const canReview = allowOpeningEdits && card?.kind === "opening" && card.activity_mode === "single_answer";
 
   function openReview() {
-    setAdvanceAfter(null);
     setReviewPosition(null);
     setReviewOpen(attemptKey);
   }
@@ -306,30 +306,32 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
     if (!op || waiting.current) return;
     waiting.current = true;
     retry.current = op;
-    setError(previous => previous?.openingAdvance ? previous : null);
+    setError(previous => (previous?.openingAdvance || previous?.studyNext) ? previous : null);
     setPending(true);
     try { await op(); retry.current = null; setError(null); }
     catch (error) { setError(error); setEpoch((n) => n + 1); }
     finally { waiting.current = false; setPending(false); }
   }
-  const retryOpeningAdvance = useEffectEvent(() => { void run(retry.current); });
+  const retryPreparation = useEffectEvent(() => { void run(retry.current); });
   const preparingAdvance = error?.openingAdvance;
+  const preparingNext = error?.studyNext && error.code === "study_preparing";
   const preparingIdentity = preparingAdvance &&
     JSON.stringify([preparingAdvance.dataset, preparingAdvance.run, preparingAdvance.revision]);
+  const preparationIdentity = preparingIdentity || (preparingNext && JSON.stringify(error.studyNext));
   useEffect(() => {
-    if (!preparingIdentity || pending || overlayOpen) return;
-    if (openingRetries.current.identity !== preparingIdentity) {
-      openingRetries.current = { identity: preparingIdentity, count: 0 };
+    if (!preparationIdentity || pending || overlayOpen || reviewing || reviewingSolution) return;
+    if (preparationRetries.current.identity !== preparationIdentity) {
+      preparationRetries.current = { identity: preparationIdentity, count: 0 };
     }
     let timer;
     function schedule() {
       clearTimeout(timer);
-      const delay = openingRetryDelays[openingRetries.current.count];
+      const delay = preparationRetryDelays[preparationRetries.current.count];
       if (document.hidden || delay === undefined) return;
       timer = setTimeout(() => {
         if (document.hidden || covered.current || waiting.current) return;
-        openingRetries.current.count += 1;
-        retryOpeningAdvance();
+        preparationRetries.current.count += 1;
+        retryPreparation();
       }, delay);
     }
     schedule();
@@ -338,15 +340,20 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [error, preparingIdentity, pending, overlayOpen]);
+  }, [error, preparationIdentity, pending, overlayOpen, reviewing, reviewingSolution]);
   function showCard(view) {
     setCard(view);
     setLoaded(true);
     invalidateCounts.current?.();
   }
   async function requestNext(payload) {
-    const body = await api("study/next", payload, undefined, { requireJson: true });
-    return decodeStudyReply(body, payload.dataset);
+    try {
+      const body = await api("study/next", payload, undefined, { requireJson: true });
+      return decodeStudyReply(body, payload.dataset);
+    } catch (error) {
+      error.studyNext = payload;
+      throw error;
+    }
   }
   async function loadNext(payload) {
     const view = await requestNext(payload);
@@ -365,6 +372,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
       requeue();
       return;
     }
+    retry.current = () => loadOpeningNext(leave);
     let view;
     let staleDataset;
     try {
@@ -387,7 +395,6 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
     await finishNext();
   }
   function next(after = null) {
-    setAdvanceAfter(null);
     const payload = { after, dataset: card?.dataset };
     return run(() => loadNext(payload));
   }
@@ -476,11 +483,9 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
     return () => request.abort();
   }, [attemptKey, Boolean(card?.result)]);
 
-  useEffect(() => {
-    if (advanceAfter === null || overlayOpen) return;
-    const timer = setTimeout(() => next(advanceAfter), successPauseMs);
-    return () => clearTimeout(timer);
-  }, [advanceAfter, overlayOpen]);
+  const correctSingle = card?.result?.rating === "Good";
+  useSuccessContinuation(correctSingle ? attemptKey : null, pending || reviewing || overlayOpen || Boolean(error),
+    () => next(card.attempt));
 
   useEffect(() => {
     function advanceOnSpace(event) {
@@ -530,7 +535,6 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
         sounds.play(moveCue(move, board));
       }
       if (canReview && reviewMarked === attemptKey) openReview();
-      else if (result.rating === "Good") setAdvanceAfter(card.attempt);
     });
   }
 
@@ -544,7 +548,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
     <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset} ready={Boolean(freshCounts)}
       refreshCounts={invalidateCounts} />
   </>;
-  const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>Retry</button>;
+  const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
@@ -585,9 +589,14 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
       if (mounted.current) showCard(current);
     }}
     heading={heading}
-    continuation={<button ref={nextButton} disabled={pending} onClick={() => next(card.attempt)}>Next</button>}>
+    onSolved={() => next(card.attempt)}
+    holdContinuation={pending || overlayOpen || Boolean(error)}
+    continuationPending={pending}
+    onSolutionVisibilityChange={visible => setSolutionReview(visible ? attemptKey : null)}
+    continuation={card.puzzle.result?.rating === "Again" &&
+      <button ref={nextButton} disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next</button>}>
     {allowOpeningEdits && <OpeningEditStatus save={openingEdit} card={card} />}
-    {error && <div role="alert">{error.message} <button disabled={pending} onClick={() => run(retry.current)}>Retry</button></div>}
+    {error && <div role={preparingNext ? "status" : "alert"}>{error.message} {retryControl}</div>}
   </PuzzleBoard>;
 
   const frame = openingPlaying ? frames[openingPly] : frames?.at(-1);
@@ -642,7 +651,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
           <strong role="status">{card.result.rating}</strong>
           {canReview && <button ref={reviewButton} aria-expanded={reviewing} disabled={pending || reviewing}
             onClick={openReview}>Review move</button>}
-          <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)" disabled={pending} onClick={() => next(card.attempt)}>Next card</button>
+          {!correctSingle && <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)" disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next card</button>}
         </> : openingPlaying
           ? <button onClick={() => {
             sounds.cancel();

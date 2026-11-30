@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { api } from "./api.js";
+import { api, readView } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { decodePuzzle, PuzzleBoard, recoverPuzzleActions, startPuzzle } from "./puzzle_play.jsx";
@@ -20,10 +20,45 @@ const packsUrl = "tactics/packs";
 const playsUrl = "tactics/plays";
 const startingPosition = position({ moves: [] });
 
-export function TacticPacks({ sounds }) {
+const packSessionKey = "tempo.tactic-pack-session";
+
+function savedPackSession() {
+  try {
+    return JSON.parse(sessionStorage.getItem(packSessionKey));
+  } catch {
+    return null;
+  }
+}
+
+function savePackSession(session) {
+  try {
+    if (session) sessionStorage.setItem(packSessionKey, JSON.stringify(session));
+    else sessionStorage.removeItem(packSessionKey);
+  } catch {
+    // The pack position aids navigation. Puzzle commands have their own journal.
+  }
+}
+
+function rememberAcceptedStart(reply, { intent }) {
+  const session = savedPackSession();
+  if (session?.request === intent.request && session.dataset === intent.dataset &&
+      session.revision === intent.revision) {
+    savePackSession({ ...session, play: reply.play, request: null });
+  }
+}
+
+function nextUnfinished(members, exclude = null) {
+  const available = member => member.puzzle !== exclude && !member.done;
+  return members?.find(member => available(member) && member.resume) ?? members?.find(available);
+}
+
+export function TacticPacks({ sounds, overlayOpen = false }) {
   const [index, setIndex] = useState(null);
+  const [indexIssue, setIndexIssue] = useState(null);
+  const [restoringIndex, setRestoringIndex] = useState(false);
   const [theme, setTheme] = useState("hangingPiece");
   const [packs, setPacks] = useState(null);
+  const [restoredPack, setRestoredPack] = useState(null);
   const [morePacks, setMorePacks] = useState(false);
   const [selected, setSelected] = useState(null);
   const [members, setMembers] = useState(null);
@@ -48,15 +83,26 @@ export function TacticPacks({ sounds }) {
   const playing = Boolean(view);
 
   async function readIndex(signal) {
-    const next = await api(packsUrl, undefined, signal);
-    if (index && index.revision !== next.revision) {
-      setSelected(null); setPacks(null); setMorePacks(false); setMembers(null);
+    const next = await readView(packsUrl, signal);
+    if (index && (index.dataset !== next.dataset || index.revision !== next.revision)) {
+      const session = savedPackSession();
+      savePackSession(session?.dataset === next.dataset && (session.play || session.request)
+        ? { ...session, band: null } : null);
+      if (currentView.current && currentView.current.dataset !== next.dataset) setView(null);
+      setSelected(null); setPacks(null); setRestoredPack(null); setMorePacks(false); setMembers(null);
     }
     setIndex(next);
+    return next;
   }
-  async function resume(id, dataset) {
-    const reply = await api(`${playsUrl}/${id}`);
-    return decodePuzzle(reply, "tactics", dataset === undefined ? undefined : { dataset, play: id });
+  async function resume(id, dataset, signal) {
+    const reply = await api(`${playsUrl}/${id}`, undefined, signal);
+    const resumed = decodePuzzle(reply, "tactics", { dataset: reply?.dataset, play: id });
+    if (dataset !== undefined && resumed.dataset !== dataset) {
+      const error = new Error("This puzzle belongs to a different Tempo dataset.");
+      error.code = "stale_dataset";
+      throw error;
+    }
+    return resumed;
   }
   async function readPending(after = 0, signal) {
     const page = await api(`${playsUrl}?after=${after}`, undefined, signal);
@@ -72,20 +118,82 @@ export function TacticPacks({ sounds }) {
     catch (error) { if (mounted.current) setIssue(error.message); }
     finally { running.current = false; if (mounted.current) setBusy(false); }
   }
+  async function restoreCatalog(saved, resumed, signal, retryOnce = false) {
+    const selectedFirstPlay = resumed?.mode === "first" && saved?.dataset === resumed.dataset &&
+      Number.isSafeInteger(saved.band);
+    if (resumed) setRestoringIndex(true);
+    let basis;
+    try {
+      basis = await readView(packsUrl, signal);
+    } catch (error) {
+      if (!mounted.current) return;
+      if (selectedFirstPlay && retryOnce) {
+        await restoreCatalog(saved, resumed, signal);
+      } else {
+        setIndexIssue({
+          message: error.message,
+          selectedFirstPlay,
+          retry: () => restoreCatalog(saved, currentView.current, signal),
+        });
+      }
+      return;
+    } finally {
+      if (mounted.current) setRestoringIndex(false);
+    }
+    if (!mounted.current) return;
+    const sameDataset = saved && saved.dataset === basis.dataset;
+    const selectedTheme = sameDataset && saved.revision === basis.revision &&
+      basis.themes.some(({ key }) => key === saved.theme);
+    const band = selectedTheme && Number.isSafeInteger(saved.band) ? saved.band : null;
+    const play = resumed?.dataset === basis.dataset ? resumed.play : null;
+    if (resumed && play === null) setView(null);
+    setIndex(basis);
+    setIndexIssue(null);
+    if (selectedTheme) setTheme(saved.theme);
+    setSelected(band);
+    savePackSession((band !== null || play !== null) ? {
+      dataset: basis.dataset, revision: basis.revision, theme: selectedTheme ? saved.theme : theme,
+      band, play,
+    } : null);
+  }
   useEffect(() => {
     mounted.current = true;
+    const request = new AbortController();
     let recovered = null;
     let multiple = false;
+    let recoveredStart = null;
+    const saved = savedPackSession();
     async function readAfterRecovery() {
-      if (recovered && !multiple) {
-        const view = await resume(recovered.play, recovered.dataset);
-        if (!mounted.current) return;
-        setView(view);
+      const savedPlay = saved?.dataset && Number.isSafeInteger(saved.play) && saved.play > 0 ? saved : null;
+      const address = recoveredStart ?? savedPlay ?? (!saved && !multiple ? recovered : null);
+      let resumed = null;
+      if (address) {
+        try {
+          resumed = await resume(address.play, address.dataset, request.signal);
+        } catch (error) {
+          if (!["stale_attempt", "stale_dataset"].includes(error.code)) throw error;
+        }
       }
-      await readIndex();
+      if (!mounted.current) return;
+      if (resumed) {
+        // The play response is fenced by its own dataset and play address.
+        // Catalog availability affects the pack continuation, not this board.
+        setView(resumed);
+        savePackSession({
+          dataset: resumed.dataset, revision: saved?.revision ?? null, theme: saved?.theme ?? theme,
+          band: saved?.band ?? null, play: resumed.play,
+        });
+      }
+
+      await restoreCatalog(saved, resumed, request.signal, true);
     }
     void run(async () => {
-      await recoverPuzzleActions("tactics", (reply) => {
+      await recoverPuzzleActions("tactics", (reply, command) => {
+        if (command.kind === "start" && command.intent.request === saved?.request &&
+            command.intent.dataset === saved.dataset && command.intent.revision === saved.revision) {
+          rememberAcceptedStart(reply, command);
+          recoveredStart = reply;
+        }
         multiple ||= Boolean(recovered && (recovered.play !== reply.play || recovered.dataset !== reply.dataset));
         recovered = reply;
       });
@@ -93,7 +201,10 @@ export function TacticPacks({ sounds }) {
       retry.current = readAfterRecovery;
       await readAfterRecovery();
     });
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      request.abort();
+    };
   }, []);
   useEffect(() => {
     if (!index?.revision || playing) return;
@@ -102,8 +213,18 @@ export function TacticPacks({ sounds }) {
     async function load() {
       const next = await api(`${packsUrl}/${encodeURIComponent(theme)}`, undefined, request.signal);
       if (next.revision !== index.revision) { await readIndex(request.signal); return; }
-      setPacks((old) => [...next.packs, ...(old ?? []).filter((pack) => pack.band > next.packs.at(-1)?.band)]);
+      const last = next.packs.at(-1)?.band;
+      setPacks((old) => [...next.packs, ...(old ?? []).filter((pack) => pack.band > last)]);
       if (!packs || packs.length <= 50) setMorePacks(next.packs.length === 50);
+      // A restored selection can sit outside the contiguous pages. Keep the
+      // addressed row separate so More packs still visits every intervening band.
+      if (selected !== null && next.packs.length === 50 && selected > last &&
+          !packs?.some(pack => pack.band === selected)) {
+        const addressed = await api(`${packsUrl}/${encodeURIComponent(theme)}?after=${selected - 1}`,
+          undefined, request.signal);
+        if (addressed.revision !== index.revision) { await readIndex(request.signal); return; }
+        setRestoredPack(addressed.packs.find(pack => pack.band === selected) ?? null);
+      }
       await readPending(0, request.signal);
     }
     load().catch((error) => {
@@ -112,12 +233,18 @@ export function TacticPacks({ sounds }) {
     return () => request.abort();
   }, [index, theme, refresh, retryPacks, playing]);
   useEffect(() => {
-    if (selected === null || playing || !index?.revision) return;
+    if (selected === null || (playing && members) || !index?.revision) return;
     const request = new AbortController();
     setMembersIssue("");
     async function load() {
-      const reply = await api(`${packsUrl}/${encodeURIComponent(theme)}/${selected}`, undefined, request.signal);
+      const reply = await readView(`${packsUrl}/${encodeURIComponent(theme)}/${selected}`, request.signal);
       if (reply.revision !== index.revision) { await readIndex(request.signal); return; }
+      const current = currentView.current;
+      if (current && !reply.puzzles.some(member => member.puzzle === current.puzzle)) {
+        setSelected(null);
+        remember(current.play, null);
+        return;
+      }
       setMembers(reply.puzzles);
     }
     load().catch((error) => {
@@ -126,24 +253,30 @@ export function TacticPacks({ sounds }) {
     return () => request.abort();
   }, [selected, theme, index, refresh, retryMembers, playing]);
   useEffect(() => {
-    if (!playing && returnFocus.current) {
-      returnFocus.current = false;
-      (expandedHeader.current ?? themePicker.current)?.focus();
-    }
-  }, [playing, selected]);
+    if (playing || !returnFocus.current || (selected !== null && !expandedHeader.current && !packsIssue)) return;
+    returnFocus.current = false;
+    (expandedHeader.current ?? themePicker.current)?.focus();
+  }, [playing, selected, packs, restoredPack, packsIssue]);
+  function remember(play, selectedBand = selected, request = null) {
+    savePackSession(index?.revision ? {
+      dataset: index.dataset, revision: index.revision, theme, band: selectedBand, play, request,
+    } : null);
+  }
   function choose(band) {
+    remember(null, band);
     setSelected(band);
     setMembers(null);
     setMembersIssue("");
     setIssue("");
   }
   function showView(next) {
+    if (currentView.current?.play !== next.play) remember(next.play);
     setView(next);
     if (next.mode !== "first" || !next.result) return;
     if (members?.some((item) => item.puzzle === next.puzzle && !item.done)) {
       setPacks((old) => old?.map((pack) => pack.band === selected ? { ...pack, done: pack.done + 1 } : pack));
     }
-    setMembers((old) => old?.map((item) => item.puzzle === next.puzzle ? { ...item, done: true, resume: false } : item));
+    setMembers((old) => old && old.map((item) => item.puzzle === next.puzzle ? { ...item, done: true, resume: false } : item));
     setPendingPlays((old) => old.filter((item) => item.play !== next.play));
   }
   async function loadMorePacks() {
@@ -156,10 +289,12 @@ export function TacticPacks({ sounds }) {
     const intent = { puzzle: member.puzzle, practice: member.done, request: crypto.randomUUID(),
       dataset: index.dataset, revision: index.revision };
     void run(async () => {
-      const reply = await startPuzzle(intent);
+      remember(view?.play ?? null, selected, intent.request);
+      const reply = await startPuzzle(intent, rememberAcceptedStart);
       if (!mounted.current) return;
       if (reply) showView(reply);
       else {
+        remember(null);
         setView(null);
         async function refreshPacks() {
           await readIndex();
@@ -170,40 +305,58 @@ export function TacticPacks({ sounds }) {
       }
     });
   }
-  const nextMember = members?.find((item) => item.resume && !item.done) ?? members?.find((item) => !item.done);
-  const following = members?.find((item) => item.puzzle !== view?.puzzle && item.resume && !item.done)
-    ?? members?.find((item) => item.puzzle !== view?.puzzle && !item.done);
+  const nextMember = nextUnfinished(members);
+  const following = nextUnfinished(members, view?.puzzle);
+  const visiblePacks = restoredPack && packs && !packs.some(pack => pack.band === restoredPack.band)
+    ? [...packs, restoredPack] : packs;
   const recommended = packs?.find((pack) => pack.done < 20);
-  const selectedPack = packs?.find((pack) => pack.band === selected);
-  const nextPack = selectedPack && packs.find((pack) => pack.band > selected && pack.done < 20);
+  const selectedPack = visiblePacks?.find((pack) => pack.band === selected);
+  const nextPack = selectedPack && packs?.find((pack) => pack.band > selected && pack.done < 20);
   function returnToPacks() {
+    remember(null);
     returnFocus.current = true;
     setView(null);
     setRefresh((value) => value + 1);
   }
   function openNextPack() {
-    choose(nextPack.band);
     returnToPacks();
+    choose(nextPack.band);
   }
+  function continueSolved() {
+    if (running.current || currentView.current !== view) return;
+    if (view.mode === "first" && following) tryPuzzle(following);
+    else returnToPacks();
+  }
+  const awaitingSelectedPack = view?.mode === "first" &&
+    (indexIssue?.selectedFirstPlay || (selected !== null && !members));
+  const indexRecovery = indexIssue && <p role="alert">{indexIssue.message} <button disabled={busy}
+    onClick={() => run(indexIssue.retry)}>Retry</button></p>;
   const nextPackButton = nextPack && <button disabled={busy} onClick={openNextPack}>Open next pack {band(nextPack)}</button>;
   if (view) return <PuzzleBoard key={view.play} view={view} scope="tactics" sounds={sounds} onView={showView}
     onRefresh={async () => {
       const next = await resume(view.play, view.dataset);
       if (mounted.current && currentView.current === view) showView(next);
     }}
+    onSolved={!busy && !issue && !awaitingSelectedPack ? continueSolved : undefined}
+    holdContinuation={overlayOpen}
+    continuationPending={busy && !restoringIndex}
     heading={<>
-      <button disabled={busy} onClick={returnToPacks}>{selectedPack ? "Back to pack" : "Back to packs"}</button>
+      <button disabled={busy} onClick={returnToPacks}>{selected !== null ? "Back to pack" : "Back to packs"}</button>
       <h2>Lichess puzzle</h2>
     </>}
-    continuation={view.result && view.mode === "first" && members && (following
+    continuation={view.result?.rating === "Again" && view.mode === "first" && members && (following
       ? <button disabled={busy} onClick={() => tryPuzzle(following)}>Next puzzle</button>
       : nextPackButton)}>
+    {indexRecovery}
+    {awaitingSelectedPack && membersIssue && <p role="alert">{membersIssue} <button disabled={busy}
+      onClick={() => setRetryMembers((value) => value + 1)}>Retry</button></p>}
     {issue && <p role="alert">{issue} <button disabled={busy} onClick={() => run(retry.current)}>Retry</button></p>}
   </PuzzleBoard>;
   return <ExerciseLayout label="Puzzle packs"
     board={<ChessBoard game={startingPosition} orientation="white" identity="tactics-pack-browser" />}>
     {issue && <p role="alert">{issue} <button disabled={busy} onClick={() => run(retry.current)}>Retry</button></p>}
-    {!index && !issue && <p role="status">Loading puzzle packs…</p>}
+    {indexRecovery}
+    {!index && !issue && !indexIssue && <p role="status">Loading puzzle packs…</p>}
     {index?.revision === null && <p>Puzzle packs have not been imported.</p>}
     {index?.revision && <>
       <div className="pack-theme">
@@ -211,7 +364,9 @@ export function TacticPacks({ sounds }) {
         <select id={`${panelPrefix}-theme`} ref={themePicker} value={theme} disabled={busy} onChange={(event) => {
           setTheme(event.target.value);
           choose(null);
+          savePackSession(null);
           setPacks(null);
+          setRestoredPack(null);
           setMorePacks(false);
           setPacksIssue("");
         }}>
@@ -221,13 +376,23 @@ export function TacticPacks({ sounds }) {
       {pendingPlays.length > 0 && <details className="pack-progress">
         <summary>In progress</summary>
         <ul className="items">{pendingPlays.map((item) => <li key={item.play}>
-          <button disabled={busy} onClick={() => run(async () => showView(await resume(item.play)))}>Resume {item.puzzle}</button>
+          <button disabled={busy} onClick={() => run(async () => {
+            const resumed = await resume(item.play, index.dataset);
+            if (!mounted.current) return;
+            if (members && !members.some(member => member.puzzle === resumed.puzzle)) {
+              choose(null);
+              remember(resumed.play, null);
+              setView(resumed);
+            } else {
+              showView(resumed);
+            }
+          })}>Resume {item.puzzle}</button>
         </li>)}</ul>
         {pendingPlays.length % 50 === 0 && <button disabled={busy} onClick={() => run(() => readPending(pendingPlays.at(-1).play))}>More in-progress puzzles</button>}
       </details>}
       {packsIssue && <p role="alert">{packsIssue} <button disabled={busy} onClick={() => setRetryPacks((value) => value + 1)}>Retry</button></p>}
       {!packs && !packsIssue && <p role="status">Loading rating bands…</p>}
-      <div className="pack-accordion">{packs?.map((pack) => {
+      <div className="pack-accordion">{visiblePacks?.map((pack) => {
         const expanded = pack.band === selected;
         const panelId = `${panelPrefix}-${pack.band}`;
         return <div key={pack.band} className="pack-band">
