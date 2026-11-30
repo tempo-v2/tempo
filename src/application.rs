@@ -30,7 +30,8 @@ pub(super) struct Runtime {
     opening_engine: Option<opening_engine::Endpoint>,
     shutdown: tokio::sync::watch::Sender<bool>,
     writer: writer::Writer,
-    staging: uploads::Staging,
+    staging: Option<uploads::Staging>,
+    game_jobs: jobs::Admission,
     content_preparation: Arc<Semaphore>,
     approved_edits_available: bool,
     games_upload_staging: Arc<Semaphore>,
@@ -42,13 +43,18 @@ impl Runtime {
     pub(super) fn new(
         database: PathBuf,
         writer: writer::Writer,
-        staging: uploads::Staging,
+        staging: Option<uploads::Staging>,
     ) -> Self {
         Self {
             database,
             opening_engine: None,
             shutdown: tokio::sync::watch::channel(false).0,
             writer,
+            game_jobs: if staging.is_some() {
+                jobs::Admission::Enabled
+            } else {
+                jobs::Admission::Unavailable
+            },
             staging,
             content_preparation: Arc::new(Semaphore::new(2)),
             approved_edits_available: false,
@@ -56,6 +62,11 @@ impl Runtime {
             games_pgn_receive: Arc::new(Semaphore::new(1)),
             tactics_pgn_receive: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    pub(super) fn with_games_worker(mut self, ready: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.game_jobs = jobs::Admission::Worker(ready);
+        self
     }
 
     pub(super) fn with_approved_edits(mut self, available: bool) -> Self {
@@ -668,7 +679,8 @@ impl FeedbackView {
 }
 
 operation_state!(RequestFeedback {
-    writer: writer::Writer
+    writer: writer::Writer,
+    game_jobs: jobs::Admission
 });
 
 impl RequestFeedback {
@@ -678,8 +690,14 @@ impl RequestFeedback {
         repertoire: String,
         input: game_feedback::Request,
     ) -> ApiResult {
+        let game_jobs = self.game_jobs.clone();
         accept(&self.writer, move |c| {
-            game_feedback::request(c, game_feedback::Pair { game, repertoire }, input)
+            game_feedback::request(
+                c,
+                game_feedback::Pair { game, repertoire },
+                input,
+                &game_jobs,
+            )
         })
         .await
     }
@@ -699,35 +717,44 @@ impl JobViews {
 }
 
 operation_state!(StartJob {
-    writer: writer::Writer
+    writer: writer::Writer,
+    game_jobs: jobs::Admission
 });
 
 impl StartJob {
     pub(super) async fn start_job(&self, input: jobs::StartJob) -> ApiResult {
+        let game_jobs = self.game_jobs.clone();
         accept(&self.writer, move |c| {
-            Ok(json!({"id":job_store::start(c, jobs::NewJob::Command(input))?}))
+            Ok(json!({"id":job_store::start(c, jobs::NewJob::Command(input), &game_jobs)?}))
         })
         .await
     }
 }
 
-operation_state!(UploadGames { writer: writer::Writer, staging: uploads::Staging, games_upload_staging: Arc<Semaphore> });
+operation_state!(UploadGames { writer: writer::Writer, staging: Option<uploads::Staging>, game_jobs: jobs::Admission, games_upload_staging: Arc<Semaphore> });
 
 impl UploadGames {
     pub(super) async fn upload_games(&self, input: GamesUpload) -> ApiResult {
+        self.game_jobs
+            .check()
+            .map_err(|error| ApiError(error.into()))?;
         let username = jobs::valid_user(&input.username)
             .map_err(ApiError)?
             .to_owned();
-        let staging = self.staging.clone();
+        let staging = self
+            .staging
+            .clone()
+            .ok_or_else(|| ApiError(jobs::WorkerUnavailable.into()))?;
         let staged = prepare(
             &self.games_upload_staging,
             || ApiError(uploads::Unavailable.into()),
             move || staging.manual(&input.pgn),
         )
         .await?;
+        let game_jobs = self.game_jobs.clone();
         accept(&self.writer, move |c| {
             let file = staged.id().to_owned();
-            let id = job_store::start(c, jobs::NewJob::Upload { username, file })?;
+            let id = job_store::start(c, jobs::NewJob::Upload { username, file }, &game_jobs)?;
             Ok(json!({"id":id}))
         })
         .await
@@ -735,12 +762,15 @@ impl UploadGames {
 }
 
 operation_state!(RetryJob {
-    writer: writer::Writer
+    writer: writer::Writer,
+    game_jobs: jobs::Admission
 });
 
 impl RetryJob {
     pub(super) async fn retry_job(&self, id: i64) -> ApiResult {
+        let game_jobs = self.game_jobs.clone();
         accept(&self.writer, move |c| {
+            game_jobs.check()?;
             job_store::retry(c, id)?;
             Ok(json!({"id":id}))
         })

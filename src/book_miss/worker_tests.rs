@@ -36,7 +36,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     let app = Arc::new(Runtime::new(
         database.clone(),
         writer.clone(),
-        staging.clone(),
+        Some(staging.clone()),
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -109,7 +109,8 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     });
     let (shutdown, stop) = tokio::sync::watch::channel(false);
     let (games, recovery) =
-        start_game_workers(&database, &writer, &staging, stop, Some(configure))?;
+        start_game_workers(&database, &writer, Some(&staging), stop, Some(configure));
+    let games = games.context("Games worker did not start")?.thread;
     let recovery = recovery.context("Book recovery did not start")?;
     let archive_and_compare = async |opponent: &str| -> Result<()> {
         let upload_deadline = Instant::now() + Duration::from_secs(3);

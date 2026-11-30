@@ -2199,7 +2199,7 @@ mod tests {
         let app = std::sync::Arc::new(crate::Runtime::new(
             database.clone(),
             writer.clone(),
-            crate::uploads::Staging::start(&database)?,
+            Some(crate::uploads::Staging::start(&database)?),
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
