@@ -15,11 +15,8 @@ use axum::{Json, extract::FromRef, response::IntoResponse};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::json;
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, sync::Arc, time::Instant};
+use study_store::interactive as study_storage;
 use tokio::sync::Semaphore;
 
 static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
@@ -115,6 +112,10 @@ pub(super) async fn accept<T: Serialize + Send + 'static>(
 ) -> ApiResult {
     let reply = writer.submit(false, apply).map_err(ApiError)?;
     let value = reply.wait().await.map_err(ApiError)?;
+    command_json(value)
+}
+
+fn command_json(value: impl Serialize) -> ApiResult {
     Ok(Json(
         serde_json::to_value(value).map_err(|error| ApiError(error.into()))?,
     ))
@@ -860,180 +861,114 @@ impl SaveOpeningPlaybackSettings {
     }
 }
 
-operation_state!(Current { database: PathBuf });
+macro_rules! study_capability {
+    ($route:ident, $storage:ty, $factory:ident, $resource:ident) => {
+        pub(super) struct $route($storage);
+
+        impl FromRef<App> for $route {
+            fn from_ref(app: &App) -> Self {
+                Self(study_storage::$factory(app.$resource.clone()))
+            }
+        }
+    };
+}
+
+study_capability!(Current, study_storage::Query<(), Option<study::Review>>, current, database);
 
 impl Current {
     pub(super) async fn current(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::CurrentStudy,
-            move |c| {
-                let snapshot = c.transaction()?;
-                study_store::current(&snapshot)
-            },
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(StudyCounts { database: PathBuf });
+study_capability!(StudyCounts, study_storage::Query<(), Option<serde_json::Value>>, counts, database);
 
 impl StudyCounts {
     pub(super) async fn study_counts(&self) -> axum::response::Response {
-        let response = read_view(
-            self.database.clone(),
-            optional_read::Reader::Counts,
-            review::counts,
-        )
-        .await
-        .into_response();
+        let response = self
+            .0
+            .execute(())
+            .await
+            .map(json_view)
+            .map_err(ApiError)
+            .into_response();
         ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
     }
 }
 
-operation_state!(AddStudyNew {
-    writer: writer::Writer
-});
+study_capability!(AddStudyNew, study_storage::Command<daily_store::add_new::Command, daily_store::add_new::Reply>, add_new, writer);
 
 impl AddStudyNew {
     pub(super) async fn add_study_new(&self, command: daily_store::add_new::Command) -> ApiResult {
-        accept(&self.writer, move |db| {
-            daily_store::add_new::submit(db, command, chrono::Utc::now().timestamp())
-        })
-        .await
+        command_json(self.0.execute(command).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(StudyAddNewStatus { database: PathBuf });
+study_capability!(StudyAddNewStatus, study_storage::Query<String, daily_store::add_new::Reply>, addition_status, database);
 
 impl StudyAddNewStatus {
     pub(super) async fn study_add_new_status(&self, request: String) -> axum::response::Response {
-        let response = read_view(
-            self.database.clone(),
-            optional_read::Reader::StudyAddition,
-            move |db| daily_store::add_new::status(db, &request),
-        )
-        .await
-        .into_response();
+        let response = self
+            .0
+            .execute(request)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
+            .into_response();
         ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
     }
 }
 
-operation_state!(NextReview {
-    writer: writer::Writer
-});
+study_capability!(NextReview, study_storage::Command<study::Next, Option<study::Review>>, next, writer);
 
 impl NextReview {
     pub(super) async fn next_review(&self, input: study::Next) -> ApiResult {
-        accept(&self.writer, move |c| review::next(c, input)).await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(Answer {
-    writer: writer::Writer
-});
+study_capability!(Answer, study_storage::Command<study::AnswerIntentV1, study::AcceptedView>, answer, writer);
 
 impl Answer {
     pub(super) async fn answer(&self, input: study::AnswerWire) -> ApiResult {
-        accept(&self.writer, move |c| review::answer(c, input.into())).await
+        command_json(self.0.execute(input.into()).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(OpeningLineCommand {
-    writer: writer::Writer
-});
+study_capability!(
+    OpeningLineCommand,
+    study_storage::Command<crate::opening_line::Command, serde_json::Value>,
+    opening_line,
+    writer
+);
 
 impl OpeningLineCommand {
     pub(super) async fn opening_line(&self, input: crate::opening_line::Command) -> ApiResult {
-        accept(&self.writer, move |c| {
-            crate::opening_line::accept(c, input, chrono::Utc::now().timestamp())
-        })
-        .await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(StudyPuzzleMove {
-    writer: writer::Writer
-});
+study_capability!(StudyPuzzleMove, study_storage::Command<full_line::Move, full_line::MoveReply>, puzzle_move, writer);
 
 impl StudyPuzzleMove {
     pub(super) async fn study_puzzle_move(&self, input: full_line::Move) -> ApiResult {
-        accept(&self.writer, move |c| {
-            review::move_full_line(c, input, review::FullLineSurface::Study)
-        })
-        .await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(Context { database: PathBuf });
+study_capability!(Context, study_storage::Context, context, database);
 
 impl Context {
     pub(super) async fn context(&self, id: i64) -> ViewResult {
-        use optional_read::{Reader, encode, project_before};
-        const GAMES_SQL_STEPS: u32 = 50_000;
-        let deadline = Instant::now() + optional_read::DEADLINE;
-        let database = &self.database;
-        let (source, base) = project_before(
-            Reader::StudyContext,
-            database.clone(),
-            deadline,
-            optional_read::VM_BUDGET - GAMES_SQL_STEPS,
-            move |db, _| study_store::context_source(db, id),
-            |source, deadline, cancelled| {
-                let base = encode(&source.context, deadline, cancelled)?;
-                Ok((source, base))
-            },
-        )
-        .await
-        .map_err(ApiError)?;
-        let body = if let (Some(repertoire), Some(version)) =
-            (source.repertoire_id, source.answer_version)
-        {
-            // Base context is already available. Only the remaining request time
-            // and at most 50 ms are available for the independent Games read.
-            let enrichment_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
-            project_before(
-                Reader::StudyGameContext,
-                database.clone(),
-                enrichment_deadline,
-                GAMES_SQL_STEPS,
-                move |db, _| {
-                    let mut context = source.context;
-                    if let Some((game, ply, played)) =
-                        games::mismatch_context(db, &source.position_id, &repertoire, &version)?
-                    {
-                        context.game_id = Some(game);
-                        context.ply = Some(ply);
-                        context.played = Some(played);
-                    }
-                    Ok(context)
-                },
-                encode,
-            )
-            .await
-            .unwrap_or(base)
-        } else {
-            base
-        };
-        Ok(json_view(body))
+        self.0.execute(id).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(OpponentMove { database: PathBuf });
+study_capability!(OpponentMove, study_storage::Query<i64, Option<String>>, opponent_move, database);
 
 impl OpponentMove {
     pub(super) async fn opponent_move(&self, id: i64) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::StudyOpponentMove,
-            move |c| {
-                let Some(anchor) = study_store::game_anchor(c, id)? else {
-                    return Ok(None);
-                };
-                games::preceding_move(c, &anchor.game_id, anchor.ply, &anchor.fen)
-            },
-        )
-        .await
+        self.0.execute(id).await.map(json_view).map_err(ApiError)
     }
 }
 
