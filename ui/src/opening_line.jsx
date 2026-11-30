@@ -134,7 +134,7 @@ export function decodeOpeningLine(body, dataset) {
   return body;
 }
 
-function openingReceipt(body, { intent, issued }) {
+function openingReceipt(body, { intent, issued }, recovering) {
   const invalid = () => new Error("The opening exercise receipt was incomplete. Retry.");
   const { dataset, run, revision, action } = intent;
   if (body?.dataset !== dataset || body.run !== run || body.revision !== revision ||
@@ -146,13 +146,16 @@ function openingReceipt(body, { intent, issued }) {
   const view = decodeOpeningLine(body.view, dataset);
   const { opening: line } = view;
   const feedback = line.feedback;
+  // A predecessor tab can journal a command against a newly issued full route.
+  const modeMatches = recovering && issued.full_route === undefined ||
+    (line.full_route === true) === issued.full_route;
   if (action.kind === "repeat" && line.run !== run) {
     if (line.phase !== "prompt" || !line.practice || line.revision !== 0 || line.index !== 0 ||
-        line.prompts !== issued.prompts || line.rooted !== issued.rooted || line.full_route !== issued.full_route) throw invalid();
+        line.prompts !== issued.prompts || line.rooted !== issued.rooted || !modeMatches) throw invalid();
     return view;
   }
   if (line.run !== run || line.revision !== revision + 1 || line.practice !== issued.practice ||
-      line.rooted !== issued.rooted || line.full_route !== issued.full_route) throw invalid();
+      line.rooted !== issued.rooted || !modeMatches) throw invalid();
   const correcting = issued.phase === "correction" && action.kind === "play";
   const answering = !correcting && (action.kind === "play" || action.kind === "reveal");
   const settled = answering && issued.role === "scheduled" ? 1 : 0;
@@ -208,12 +211,12 @@ function openingReceipt(body, { intent, issued }) {
   return view;
 }
 
-async function postOpeningAction(entry) {
+async function postOpeningAction(entry, recovering = false) {
   const { intent } = entry;
   let view;
   try {
     const body = await api("study/opening-line", intent, undefined, { requireJson: true });
-    view = openingReceipt(body, entry);
+    view = openingReceipt(body, entry, recovering);
   } catch (error) {
     if (intent.action.kind === "advance" && error.code === "study_preparing") {
       error.openingAdvance = intent;
@@ -233,8 +236,8 @@ async function deliverOpeningLeave(entry) {
   return postOpeningAction(entry);
 }
 
-function deliverOpeningAction(entry) {
-  if (entry.intent.action?.kind !== "leave") return postOpeningAction(entry);
+function deliverOpeningAction(entry, recovering = false) {
+  if (entry.intent.action?.kind !== "leave") return postOpeningAction(entry, recovering);
   const key = leaveIdentity(entry.intent);
   let delivery = openingLeaveDeliveries.get(key);
   if (!delivery) {
@@ -256,7 +259,7 @@ export async function recoverOpeningActions() {
   let handledLeave = false;
   let entry;
   while ((entry = await nextOpeningAction(entry))) {
-    const result = await deliverOpeningAction(entry);
+    const result = await deliverOpeningAction(entry, true);
     if (result === null || result === settledOpeningLeave) handledLeave = true;
   }
   return handledLeave;
@@ -265,7 +268,7 @@ export async function recoverOpeningActions() {
 export function openingActionDelivery(intent, card) {
   const { index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted, full_route, guide } = card.opening;
   const entry = { intent, issued: {
-    index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted, full_route, guide, fen: card.fen,
+    index, phase, prompts, practice, role, feedback, assessment, reviews_remaining, rooted, full_route: full_route === true, guide, fen: card.fen,
   } };
   let saved = false;
   return async () => {
