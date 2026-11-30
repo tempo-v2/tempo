@@ -62,11 +62,12 @@ pub enum Reader {
     GameSyncSettings,
     StudyGameContext,
     StudyOpponentMove,
+    OpeningPlaybackSettings,
 }
 
 impl Reader {
     pub(super) fn slot(self) -> &'static Semaphore {
-        const LANES: usize = Reader::StudyOpponentMove as usize + 1;
+        const LANES: usize = Reader::OpeningPlaybackSettings as usize + 1;
         static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
         &SLOTS[self as usize]
     }
@@ -77,6 +78,7 @@ impl Reader {
             Self::Counts
                 | Self::StudyContext
                 | Self::StudyOpponentMove
+                | Self::OpeningPlaybackSettings
                 | Self::GamesStatus
                 | Self::Repertoires
         )

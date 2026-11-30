@@ -8,7 +8,7 @@ const { createServer, request } = require("node:http");
 const { chromium, webkit } = require("playwright-core");
 const { Chess } = require("../ui/node_modules/chess.js");
 
-const [upstream, database, mode, scenario, title] = process.argv.slice(2);
+const [upstream, database, mode, scenario, title, settingsOrigin] = process.argv.slice(2);
 const phone = mode === "private";
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 const path = "**/api/study/opening-line";
@@ -65,6 +65,90 @@ async function move(page, uci) {
     if (phone) await page.touchscreen.tap(x, y);
     else await page.mouse.click(x, y);
   }
+}
+
+async function openingPlayback(page, base, desktop) {
+  const preference = "**/api/settings/opening-playback";
+  const fallback = scenario === "playback-fallback";
+  const speed = phone ? "very_slow" : "slow";
+  const delay = fallback ? 100 : phone ? 750 : 500;
+  if (fallback) {
+    await page.route(preference, route => route.fulfill({ status: 503, json: { error: "Unavailable" } }));
+  } else {
+    await desktop.goto(settingsOrigin);
+    await button(desktop, "Settings").click();
+    const select = desktop.getByLabel("Opening playback speed");
+    await desktop.waitForFunction(() => {
+      const element = document.querySelector("select:has(option[value=very_slow])");
+      return element?.value === "normal" && !element.disabled;
+    });
+    await select.selectOption(speed);
+    await button(desktop, "Save playback speed").click();
+    await desktop.getByText("Opening playback speed saved.", { exact: true }).waitFor();
+    assert.equal(await select.inputValue(), speed);
+    if (desktop !== page) await desktop.close();
+  }
+
+  await page.addInitScript(() => {
+    const originalFetch = window.fetch.bind(window);
+    const trace = window.openingPlaybackTrace = {};
+    const opponentVisible = () => [...document.querySelectorAll("cg-board piece")]
+      .some(piece => piece.cgKey === "e5" && piece.cgPiece === "black pawn");
+    function recordOpponent() {
+      if (opponentVisible()) trace.opponent = performance.now() - trace.accepted;
+      else requestAnimationFrame(recordOpponent);
+    }
+    window.fetch = async (url, options) => {
+      const command = String(url).endsWith("/api/study/opening-line") ? JSON.parse(options.body) : null;
+      if (command?.action.kind === "advance") trace.advance = performance.now() - trace.accepted;
+      const response = await originalFetch(url, options);
+      if (command?.action.movement === "e2e4") {
+        trace.accepted = performance.now();
+        requestAnimationFrame(recordOpponent);
+      }
+      return response;
+    };
+  });
+  const settingsRead = page.waitForResponse(reply => reply.url().endsWith("/api/settings/opening-playback"));
+  await page.bringToFront();
+  await page.goto(base);
+  const reply = await settingsRead;
+  if (fallback) assert.equal(reply.status(), 503);
+  else assert.deepEqual(await reply.json(), { speed });
+
+  await button(page, "Reveal move").waitFor();
+  const issued = await page.evaluate(() => fetch("/api/study").then(reply => reply.json()));
+  const { dataset, opening: { run, revision } } = issued;
+  const commands = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/api/study/opening-line") || request.url().endsWith("/api/study/next")) {
+      commands.push(request.postDataJSON());
+    }
+  });
+  const first = waitForAction(page, "play");
+  const advance = waitForAction(page, "advance");
+  await move(page, "e2e4");
+  const accepted = (await (await first).json()).view.opening;
+  assert.equal(accepted.feedback.rating, "Good");
+  assert.deepEqual(accepted.feedback.moves, ["e2e4", "e7e5"]);
+  await advance;
+  await page.waitForFunction(() => Number.isFinite(window.openingPlaybackTrace.opponent));
+  const trace = await page.evaluate(() => window.openingPlaybackTrace);
+  assert.ok(trace.advance >= delay - 25 && trace.opponent >= delay - 25, JSON.stringify({ delay, trace }));
+  if (fallback) assert.ok(trace.advance < 450, JSON.stringify(trace));
+  const final = waitForAction(page, "play");
+  await move(page, "g1f3");
+  assert.equal((await (await final).json()).view.opening.feedback.rating, "Good");
+  await page.getByText("No cards are ready in today’s queue.", { exact: true }).waitFor();
+  assert.deepEqual(commands, [
+    { dataset, run, revision, action: { kind: "play", movement: "e2e4" } },
+    { dataset, run, revision: revision + 1, action: { kind: "advance" } },
+    { dataset, run, revision: revision + 2, action: { kind: "play", movement: "g1f3" } },
+    { dataset, run, revision: revision + 3, action: { kind: "leave" } },
+    { after: null, dataset },
+  ]);
+  assert.equal(assessed(), 2);
+  assert.equal(sql("SELECT count(*) FROM opening_line_receipt"), 4);
 }
 
 async function finalCorrection(page, base) {
@@ -611,7 +695,10 @@ async function journey(base) {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     if (scenario !== "line") {
-      if (scenario === "correction") await finalCorrection(page, base);
+      if (scenario === "playback" || scenario === "playback-fallback") {
+        const desktop = phone && scenario === "playback" ? await browser.newPage() : page;
+        await openingPlayback(page, base, desktop);
+      } else if (scenario === "correction") await finalCorrection(page, base);
       else if (["recovered", "recovery-retry", "recovery-ack-retry", "recovery-ack-navigation"].includes(scenario)) {
         await recoverLeave(page, base, scenario);
       } else if (["leave-navigation", "leave-in-flight-remount"].includes(scenario)) {

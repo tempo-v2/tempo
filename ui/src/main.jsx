@@ -8,6 +8,7 @@ import { Games } from "./games.jsx";
 import { Settings } from "./settings.jsx";
 import { TacticCapture } from "./tactic_capture.jsx";
 import { createBoardSounds } from "./sounds.js";
+import { useOpeningPlayback } from "./opening_playback.js";
 
 import { Gaps } from "./gaps.jsx";
 
@@ -16,6 +17,7 @@ const tabs = ["Study", "Openings", "Tactics", "Games", "Settings"];
 function App({ privateAccess }) {
   const [sounds] = useState(createBoardSounds);
   const [page, setPage] = useState("Study");
+  const openingPlayback = useOpeningPlayback(page);
   const [openingTab,setOpeningTab] = useState("Library");
   const [captureOpener, setCaptureOpener] = useState(null);
   const [captured, setCaptured] = useState(null);
@@ -38,13 +40,14 @@ function App({ privateAccess }) {
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
-      {page === "Study" && <Study openGame={privateAccess ? undefined : openGame} allowOpeningEdits={!privateAccess} sounds={sounds} overlayOpen={Boolean(captureOpener)} />}
+      {page === "Study" && <Study openGame={privateAccess ? undefined : openGame} allowOpeningEdits={!privateAccess}
+        sounds={sounds} playbackSpeed={openingPlayback.speed} overlayOpen={Boolean(captureOpener)} />}
       {page === "Openings" && <nav aria-label="Openings">{["Library","Gaps"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} fromGame={draft} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} openGame={privateAccess ? undefined : openGame} openCapture={openCapture} captured={captured} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening} settings={() => setPage("Settings")} />}
-      {page === "Settings" && <Settings sounds={sounds} />}
+      {page === "Settings" && <Settings sounds={sounds} openingPlayback={openingPlayback} />}
     </main>
     {captureOpener && <TacticCapture onSaved={setCaptured} onClose={closeCapture} />}
   </div>;

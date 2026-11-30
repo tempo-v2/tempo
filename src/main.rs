@@ -28,6 +28,7 @@ mod opening_book;
 mod opening_engine;
 mod opening_line;
 mod opening_miss;
+mod opening_playback;
 mod opening_priority;
 mod opening_rank;
 mod opening_replacement;
@@ -668,6 +669,24 @@ async fn save_new_opening_settings(
     api.save_new_opening_settings(input).await
 }
 
+async fn opening_playback_settings(
+    State(api): State<application::OpeningPlaybackSettings>,
+) -> ViewResult {
+    let mut response = api.read().await?;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+async fn save_opening_playback_settings(
+    State(api): State<application::SaveOpeningPlaybackSettings>,
+    Json(settings): Json<opening_playback::Settings>,
+) -> ApiResult {
+    api.save(settings).await
+}
+
 async fn current(State(api): State<application::Current>) -> ViewResult {
     api.current().await
 }
@@ -1145,6 +1164,10 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             "/api/settings/new-openings",
             get(new_opening_settings).post(save_new_opening_settings),
         )
+        .route(
+            "/api/settings/opening-playback",
+            post(save_opening_playback_settings).layer(DefaultBodyLimit::max(1024)),
+        )
         .route_service("/", ServeFile::new(path.join("index.html")))
         .nest_service("/assets", ServeDir::new(path.join("assets")))
         .layer(middleware::from_fn_with_state(port, loopback))
@@ -1163,6 +1186,10 @@ fn private_router(path: &Path, access: private_web::Access, app: App) -> Router 
 
 fn common_routes(app: &App) -> Router<App> {
     Router::new()
+        .route(
+            "/api/settings/opening-playback",
+            get(opening_playback_settings),
+        )
         .route(
             "/api/health",
             get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),

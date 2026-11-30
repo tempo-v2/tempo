@@ -51,7 +51,7 @@ async function qualify() {
     await page.addInitScript(() => {
       const bytes = new WeakMap();
       const clips = new WeakMap();
-      const observations = window.boardAudio = { decoded: [], started: [], stopped: [] };
+      const observations = window.boardAudio = { decoded: [], started: [], stopped: [], startTimes: [] };
       window.addEventListener("pointerup", () => { observations.lastInput = performance.now(); }, true);
       const fetchResource = window.fetch;
       window.fetch = async (...args) => {
@@ -82,6 +82,7 @@ async function qualify() {
         start.apply(this, args);
         observations.started.push(clips.get(this.buffer));
         observations.lastStart = performance.now();
+        observations.startTimes.push(observations.lastStart);
       };
       const stop = AudioBufferSourceNode.prototype.stop;
       AudioBufferSourceNode.prototype.stop = function (...args) {
@@ -90,11 +91,13 @@ async function qualify() {
       };
     });
     let card = opening;
+    let playbackSpeed = "normal";
     let cardHeld;
     let answers = 0;
     let responseHeld = Promise.withResolvers();
     await page.route("http://tempo.test/**", async route => {
       const { pathname } = new URL(route.request().url());
+      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { speed: playbackSpeed } });
       if (pathname === "/api/study") {
         await cardHeld?.promise;
         return route.fulfill({ json: card });
@@ -186,11 +189,14 @@ async function qualify() {
     await page.getByRole("checkbox", { name: "Board sounds" }).check();
     card = { ...opening, attempt: 2, fen: afterReply.fen, legal: afterReply.legal,
       lead_in: { fen, moves: ["e2e4", "e7e5"] } };
+    playbackSpeed = "slow";
     cardHeld = Promise.withResolvers();
     await page.reload();
     await prime();
     cardHeld.resolve();
     await heard(page, ["move-self", "move-opponent"]);
+    const [firstFrame, secondFrame] = await page.evaluate(() => window.boardAudio.startTimes);
+    assert.ok(secondFrame - firstFrame >= 475, JSON.stringify({ firstFrame, secondFrame }));
     await page.getByRole("heading", { name: "White to move" }).waitFor();
     await page.evaluate(() => {
       window.boardAudio.hold = true;
