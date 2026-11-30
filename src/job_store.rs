@@ -138,6 +138,10 @@ pub fn start(
     admission: &crate::jobs::Admission,
 ) -> Result<i64> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let ready = admission.check();
+    if ready.is_ok() {
+        check_user_job_capacity(&tx)?;
+    }
     let (provider, operation, username, upload) = match input {
         NewJob::Command(input) => {
             let username = match (input.provider.as_str(), input.operation.as_str()) {
@@ -159,8 +163,8 @@ pub fn start(
         }
         NewJob::Upload { username, file } => ("pgn".into(), "upload".into(), username, Some(file)),
     };
+    ready?;
     admission.check()?;
-    check_user_job_capacity(&tx)?;
     let id = enqueue_import(&tx, &provider, &username, &operation, upload.as_deref())?;
     tx.commit()?;
     Ok(id)
