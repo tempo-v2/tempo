@@ -1425,6 +1425,20 @@ mod preview_tests {
         let root = tempfile::tempdir()?;
         let database = root.path().join("games-startup.sqlite3");
         let database_connection = Database::init(&database)?;
+        let repertoire = catalog::save_opening(
+            &database_connection,
+            &serde_json::from_value(json!({
+                "name":"Fixture",
+                "color":"white",
+                "route":{"fen":"", "moves":["e2e4", "e7e5", "g1f3"]}
+            }))?,
+            None,
+        )?;
+        database_connection.execute_batch(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+               VALUES('fixture','Learner','Other','white',zeroblob(8),'{}','*');",
+        )?;
+        let revision = catalog::authored_reply_revision(&database_connection, &repertoire)?;
         let writer = writer::Writer::start(database_connection, None)?;
         let (ready, worker) = tokio::sync::watch::channel(false);
         let app = Arc::new(
@@ -1445,6 +1459,8 @@ mod preview_tests {
             let get = |route: &str| http.get(format!("{origin}{route}")).send();
             let post = |route: &str, body| http.post(format!("{origin}{route}")).json(&body).send();
             let sync = || json!({"provider":"lichess","operation":"new"});
+            let feedback_route = format!("games/archive/fixture/feedback/{repertoire}");
+            let feedback = || json!({"revision":revision});
             let unavailable = async |response: reqwest::Response| -> Result<()> {
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(
@@ -1460,6 +1476,7 @@ mod preview_tests {
                 .await?
                 .error_for_status()?;
             unavailable(post("games/jobs", sync()).await?).await?;
+            unavailable(post(&feedback_route, feedback()).await?).await?;
             unavailable(post("games/jobs/42/retry", json!({})).await?).await?;
             unavailable(
                 post(
@@ -1469,27 +1486,48 @@ mod preview_tests {
                 .await?,
             )
             .await?;
-            unavailable(
-                post(
-                    "games/archive/game/feedback/repertoire",
-                    json!({"revision":0}),
-                )
-                .await?,
-            )
-            .await?;
+
             let read = Database::read_with_busy_timeout(&database, std::time::Duration::ZERO)?;
             let jobs =
                 || read.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0));
             assert_eq!(jobs()?, 0);
             ready.send_replace(true);
-            post("games/jobs", sync()).await?.error_for_status()?;
-            assert_eq!(jobs()?, 1);
+            let accepted = post("games/jobs", sync())
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            let comparison = post(&feedback_route, feedback())
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(jobs()?, 2);
             drop(ready);
-            unavailable(post("games/jobs", sync()).await?).await?;
+            let comparison_replay = post(&feedback_route, feedback())
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(comparison_replay, comparison);
+            let replay = post("games/jobs", sync())
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(replay, accepted);
+            unavailable(
+                post(
+                    "games/jobs",
+                    json!({"provider":"archive","operation":"scan"}),
+                )
+                .await?,
+            )
+            .await?;
             for route in ["health", "study", "games", "games/jobs"] {
                 get(route).await?.error_for_status()?;
             }
-            assert_eq!(jobs()?, 1);
+            assert_eq!(jobs()?, 2);
             Ok(())
         }
         .await;

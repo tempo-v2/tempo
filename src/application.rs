@@ -692,8 +692,12 @@ impl RequestFeedback {
     ) -> ApiResult {
         let game_jobs = self.game_jobs.clone();
         accept(&self.writer, move |c| {
-            game_jobs.check()?;
-            game_feedback::request(c, game_feedback::Pair { game, repertoire }, input)
+            game_feedback::request(
+                c,
+                game_feedback::Pair { game, repertoire },
+                input,
+                &game_jobs,
+            )
         })
         .await
     }
@@ -721,8 +725,7 @@ impl StartJob {
     pub(super) async fn start_job(&self, input: jobs::StartJob) -> ApiResult {
         let game_jobs = self.game_jobs.clone();
         accept(&self.writer, move |c| {
-            game_jobs.check()?;
-            Ok(json!({"id":job_store::start(c, jobs::NewJob::Command(input))?}))
+            Ok(json!({"id":job_store::start(c, jobs::NewJob::Command(input), &game_jobs)?}))
         })
         .await
     }
@@ -750,9 +753,8 @@ impl UploadGames {
         .await?;
         let game_jobs = self.game_jobs.clone();
         accept(&self.writer, move |c| {
-            game_jobs.check()?;
             let file = staged.id().to_owned();
-            let id = job_store::start(c, jobs::NewJob::Upload { username, file })?;
+            let id = job_store::start(c, jobs::NewJob::Upload { username, file }, &game_jobs)?;
             Ok(json!({"id":id}))
         })
         .await
