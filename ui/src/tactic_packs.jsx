@@ -379,7 +379,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           <button disabled={busy} onClick={() => run(async () => {
             const resumed = await resume(item.play, index.dataset);
             if (!mounted.current) return;
-            if (!members?.some(member => member.puzzle === resumed.puzzle)) {
+            if (members && !members.some(member => member.puzzle === resumed.puzzle)) {
               choose(null);
               remember(resumed.play, null);
               setView(resumed);

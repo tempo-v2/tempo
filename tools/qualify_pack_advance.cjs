@@ -146,6 +146,27 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     const firstPlay = await (await first).json();
     assert.equal(firstPlay.puzzle, keys[0]);
     if (refreshedPack) {
+      // Resume a retained play from the explicit list while the selected pack
+      // is still loading. The board must keep that candidate pack attached.
+      const secondary = await page.context().newPage();
+      const releaseMembers = Promise.withResolvers();
+      try {
+        await secondary.goto(origin);
+        await button(secondary, "Tactics").click();
+        await secondary.getByLabel("Theme").selectOption("mix");
+        await secondary.route(`**/api/tactics/packs/mix/${band}`, async route => {
+          await releaseMembers.promise;
+          await route.continue().catch(() => {});
+        }, { times: 1 });
+        await secondary.getByRole("button", { name: new RegExp(`^${band}–${band + 100}`) }).click();
+        await secondary.getByText("In progress", { exact: true }).click();
+        await button(secondary, `Resume ${firstPlay.puzzle}`).click();
+        await button(secondary, "Back to pack").waitFor();
+        await button(secondary, "Reveal solution").waitFor();
+      } finally {
+        releaseMembers.resolve();
+        await secondary.close();
+      }
       await page.route(indexPath, route =>
         route.fulfill({ status: 503, json: { error: "First pack index unavailable" } }), { times: 2 });
       const restored = page.waitForResponse(`**/api/tactics/plays/${firstPlay.play}`);
