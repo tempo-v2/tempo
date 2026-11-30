@@ -1,31 +1,15 @@
 //! Store capabilities for the interactive Study surface.
 //! Bind each route to one addressed operation before passing it to the handler.
-pub(crate) use super::Query;
+pub(crate) use super::{Command, Query};
 use crate::study::{AcceptedView, AnswerIntentV1, Next, Review};
 use crate::study_store;
 use crate::{daily_store, full_line, games, opening_line, optional_read, review, writer::Writer};
 use anyhow::Result;
-use rusqlite::Connection;
 use serde_json::Value;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-
-pub(crate) struct Command<Input, Output> {
-    writer: Writer,
-    apply: fn(&mut Connection, Input) -> Result<Output>,
-}
-
-impl<Input: Send + 'static, Output: Send + 'static> Command<Input, Output> {
-    pub(crate) async fn execute(&self, input: Input) -> Result<Output> {
-        let apply = self.apply;
-        self.writer
-            .submit(false, move |db| apply(db, input))?
-            .wait()
-            .await
-    }
-}
 
 pub(crate) fn next(writer: Writer) -> Command<Next, Option<Review>> {
     Command {

@@ -2,17 +2,16 @@
 //! handles stay in application composition and the persistence owners.
 use super::{
     ApiError, ApiResult, GamesUpload, PackCursor, Page, RepertoirePage, SaveOpening, ViewResult,
-    apply_opening, apply_puzzle, prepare,
+    prepare,
 };
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
     job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
-    queue, queue_store, review, study, tactic_capture, tactic_import, tactic_worker_socket,
-    uploads, writer,
+    queue, study, tactic_capture, tactic_import, tactic_worker_socket, uploads, writer,
 };
 use anyhow::Result;
 use axum::{Json, extract::FromRef, response::IntoResponse};
-use db::interactive::{Query, queries, study as study_storage};
+use db::interactive::{Command, Query, commands, queries, study as study_storage};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::Value;
@@ -199,7 +198,19 @@ impl Repertoire {
     }
 }
 
-operation_state!(SaveOpeningOperation { writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct SaveOpeningOperation {
+    save: Command<commands::OpeningSave, Value>,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for SaveOpeningOperation {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::save_opening(app.writer.clone()),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl SaveOpeningOperation {
     pub(super) async fn save_opening(&self, input: SaveOpening) -> ApiResult {
@@ -209,17 +220,12 @@ impl SaveOpeningOperation {
             move || catalog::prepare_opening(&input.opening),
         )
         .await?;
-        accept(&self.writer, move |c| {
-            let id = apply_opening(
-                c,
-                &plan,
-                input.destination.as_ref(),
-                input.source_opening.as_deref(),
-                true,
-            )?;
-            Ok(json!({"id":id}))
-        })
-        .await
+        let request = commands::OpeningSave {
+            plan,
+            destination: input.destination,
+            source: input.source_opening,
+        };
+        command_json(self.save.execute(request).await.map_err(ApiError)?)
     }
 }
 
@@ -231,7 +237,21 @@ impl PreviewOpeningMiss {
     }
 }
 
-operation_state!(AcceptOpeningMiss { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct AcceptOpeningMiss {
+    save: Command<Box<opening_miss::Apply>, Value>,
+    database: PathBuf,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for AcceptOpeningMiss {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::apply_opening_miss(app.writer.clone()),
+            database: app.database.clone(),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl AcceptOpeningMiss {
     pub(super) async fn accept_opening_miss(&self, command: opening_miss::Command) -> ApiResult {
@@ -239,13 +259,13 @@ impl AcceptOpeningMiss {
         let prepared = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
-            move || command.prepare(&mut db::Database::read(&database)?),
+            move || commands::prepare_opening_miss(&database, command),
         )
         .await?;
         match prepared {
             opening_miss::Prepared::Replay(value) => Ok(Json(value)),
             opening_miss::Prepared::Apply(apply) => {
-                accept(&self.writer, move |db| apply.accept(db)).await
+                command_json(self.save.execute(apply).await.map_err(ApiError)?)
             }
         }
     }
@@ -283,9 +303,7 @@ impl OpeningPriorityStatus {
     }
 }
 
-operation_state!(CancelOpeningPriority {
-    writer: writer::Writer
-});
+store_capability!(CancelOpeningPriority, Command<(String, i64), Value>, commands::cancel_opening_priority, writer);
 
 impl CancelOpeningPriority {
     pub(super) async fn cancel_opening_priority(
@@ -293,10 +311,12 @@ impl CancelOpeningPriority {
         goal: i64,
         query: opening_miss::DatasetQuery,
     ) -> ApiResult {
-        accept(&self.writer, move |db| {
-            opening_miss::cancel(db, &query.dataset, goal)
-        })
-        .await
+        command_json(
+            self.0
+                .execute((query.dataset, goal))
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 
@@ -308,19 +328,14 @@ impl NewOpeningSettings {
     }
 }
 
-operation_state!(SaveNewOpeningSettings {
-    writer: writer::Writer
-});
+store_capability!(SaveNewOpeningSettings, Command<queue::UpdateNewOpeningSettings, queue::NewOpeningSettings>, commands::save_new_opening_settings, writer);
 
 impl SaveNewOpeningSettings {
     pub(super) async fn save_new_opening_settings(
         &self,
         input: queue::UpdateNewOpeningSettings,
     ) -> ApiResult {
-        accept(&self.writer, |c| {
-            queue_store::save_new_opening_settings(c, input)
-        })
-        .await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
@@ -336,7 +351,19 @@ impl Tactics {
     }
 }
 
-operation_state!(SaveTactic { writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct SaveTactic {
+    save: Command<tactic_import::Prepared, Value>,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for SaveTactic {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::save_tactic(app.writer.clone()),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl SaveTactic {
     pub(super) async fn save_tactic(&self, input: tactic_import::Input) -> ApiResult {
@@ -346,11 +373,7 @@ impl SaveTactic {
             move || tactic_import::prepare_authored(input),
         )
         .await?;
-        accept(&self.writer, move |c| {
-            let puzzle = apply_puzzle(c, &prepared)?;
-            Ok(json!({"id":puzzle.id,"puzzle":puzzle}))
-        })
-        .await
+        command_json(self.save.execute(prepared).await.map_err(ApiError)?)
     }
 }
 
@@ -362,7 +385,21 @@ impl CaptureContext {
     }
 }
 
-operation_state!(SavePgnCapture { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct SavePgnCapture {
+    save: Command<commands::Capture, Value>,
+    database: PathBuf,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for SavePgnCapture {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::capture(app.writer.clone()),
+            database: app.database.clone(),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl SavePgnCapture {
     pub(super) async fn save_pgn_capture(
@@ -385,13 +422,34 @@ impl SavePgnCapture {
         )
         .await?;
         match prepared {
-            Ok((key, puzzle)) => accept(&self.writer, move |db| key.apply(db, &puzzle)).await,
+            Ok((key, puzzle)) => {
+                let capture = commands::Capture {
+                    key,
+                    puzzle,
+                    permit: None,
+                };
+                command_json(self.save.execute(capture).await.map_err(ApiError)?)
+            }
             Err(reply) => Ok(Json(reply)),
         }
     }
 }
 
-operation_state!(SaveLichessCapture { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct SaveLichessCapture {
+    save: Command<commands::Capture, Value>,
+    database: PathBuf,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for SaveLichessCapture {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::capture(app.writer.clone()),
+            database: app.database.clone(),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl SaveLichessCapture {
     pub(super) async fn save_lichess_capture(
@@ -428,11 +486,12 @@ impl SaveLichessCapture {
             )
         })?
         .map_err(ApiError)?;
-        accept(&self.writer, move |db| {
-            let _permit = permit;
-            key.apply(db, &puzzle)
-        })
-        .await
+        let capture = commands::Capture {
+            key,
+            puzzle,
+            permit: Some(permit),
+        };
+        command_json(self.save.execute(capture).await.map_err(ApiError)?)
     }
 }
 
@@ -488,52 +547,35 @@ impl PackResume {
     }
 }
 
-operation_state!(PackStart {
-    writer: writer::Writer
-});
+store_capability!(PackStart, Command<lichess_play::Start, full_line::View>, commands::pack_start, writer);
 
 impl PackStart {
     pub(super) async fn pack_start(&self, input: lichess_play::Start) -> ApiResult {
-        accept(&self.writer, move |c| lichess_play::start(c, input)).await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(PackMove {
-    writer: writer::Writer
-});
+store_capability!(PackMove, Command<full_line::Move, full_line::MoveReply>, commands::pack_move, writer);
 
 impl PackMove {
     pub(super) async fn pack_move(&self, input: full_line::Move) -> ApiResult {
-        accept(&self.writer, move |c| {
-            review::move_full_line(
-                c,
-                input,
-                review::FullLineSurface::Tactics {
-                    first_card: lichess_play::first_card,
-                },
-            )
-        })
-        .await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(PrepareBookMisses {
-    writer: writer::Writer
-});
+store_capability!(PrepareBookMisses, Command<book_miss::RunCommand, Value>, commands::prepare_book_misses, writer);
 
 impl PrepareBookMisses {
     pub(super) async fn prepare_book_misses(&self, input: book_miss::RunCommand) -> ApiResult {
-        accept(&self.writer, move |db| book_miss::prepare(db, input)).await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(ApplyBookMisses {
-    writer: writer::Writer
-});
+store_capability!(ApplyBookMisses, Command<book_miss::RunCommand, Value>, commands::apply_book_misses, writer);
 
 impl ApplyBookMisses {
     pub(super) async fn apply_book_misses(&self, input: book_miss::RunCommand) -> ApiResult {
-        accept(&self.writer, move |db| book_miss::apply(db, input)).await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
@@ -553,16 +595,14 @@ impl BookMissSettings {
     }
 }
 
-operation_state!(SaveBookMissSettings {
-    writer: writer::Writer
-});
+store_capability!(SaveBookMissSettings, Command<book_miss::SettingsCommand, Value>, commands::save_book_miss_settings, writer);
 
 impl SaveBookMissSettings {
     pub(super) async fn save_book_miss_settings(
         &self,
         input: book_miss::SettingsCommand,
     ) -> ApiResult {
-        accept(&self.writer, move |db| book_miss::save_settings(db, input)).await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
@@ -703,20 +743,19 @@ impl Settings {
     }
 }
 
-operation_state!(SaveSettings {
-    writer: writer::Writer
-});
+store_capability!(
+    SaveSettings,
+    Command<BTreeMap<String, String>, BTreeMap<String, String>>,
+    commands::save_settings,
+    writer
+);
 
 impl SaveSettings {
     pub(super) async fn save_settings(
         &self,
         names: std::collections::BTreeMap<String, String>,
     ) -> ApiResult {
-        accept(&self.writer, move |c| {
-            job_store::save_settings(c, names)?;
-            job_store::settings(c)
-        })
-        .await
+        command_json(self.0.execute(names).await.map_err(ApiError)?)
     }
 }
 
@@ -728,19 +767,14 @@ impl GameSyncSettings {
     }
 }
 
-operation_state!(SaveGameSyncSettings {
-    writer: writer::Writer
-});
+store_capability!(SaveGameSyncSettings, Command<job_store::GameSyncSettings, job_store::GameSyncSettings>, commands::save_game_sync_settings, writer);
 
 impl SaveGameSyncSettings {
     pub(super) async fn save_game_sync_settings(
         &self,
         settings: job_store::GameSyncSettings,
     ) -> ApiResult {
-        accept(&self.writer, move |c| {
-            job_store::save_game_sync_settings(c, settings)
-        })
-        .await
+        command_json(self.0.execute(settings).await.map_err(ApiError)?)
     }
 }
 
@@ -752,13 +786,11 @@ impl OpeningPlaybackSettings {
     }
 }
 
-operation_state!(SaveOpeningPlaybackSettings {
-    writer: writer::Writer
-});
+store_capability!(SaveOpeningPlaybackSettings, Command<opening_playback::Settings, opening_playback::Settings>, commands::save_opening_playback_settings, writer);
 
 impl SaveOpeningPlaybackSettings {
     pub(super) async fn save(&self, settings: opening_playback::Settings) -> ApiResult {
-        accept(&self.writer, move |db| opening_playback::save(db, settings)).await
+        command_json(self.0.execute(settings).await.map_err(ApiError)?)
     }
 }
 
