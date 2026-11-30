@@ -2869,22 +2869,6 @@ mod tests {
         Ok(crate::opening_line::accept(db, command, Utc::now().timestamp())?["view"].clone())
     }
 
-    fn skip_root_replays(
-        db: &mut Connection,
-        mut review: Option<crate::study::Review>,
-    ) -> Result<Option<crate::study::Review>> {
-        while let Some(card) = &review {
-            let view = serde_json::to_value(card)?;
-            if view["opening"]["role"] != "replay" {
-                break;
-            }
-            let played = opening_action(db, &view, json!({"kind":"replay"}))?;
-            opening_action(db, &played, json!({"kind":"advance"}))?;
-            review = open_study(db)?;
-        }
-        Ok(review)
-    }
-
     fn introduction(view: &Value) -> &Value {
         if view["activity_mode"] == "opening_line" {
             &view["opening"]["guide"]
@@ -2910,8 +2894,7 @@ mod tests {
                 }
                 _ => anyhow::bail!("Unexpected opening continuation {accepted}"),
             }
-            let next = open_study(db)?;
-            return skip_root_replays(db, next);
+            return open_study(db);
         }
         review::answer(
             db,
@@ -2921,14 +2904,13 @@ mod tests {
                 action: AnswerAction::Play(movement.to_owned()),
             },
         )?;
-        let next = review::next(
+        review::next(
             db,
             Next {
                 after: Some(issued.attempt),
                 dataset: Some(issued.dataset),
             },
-        )?;
-        skip_root_replays(db, next)
+        )
     }
 
     #[tokio::test]
@@ -3290,6 +3272,8 @@ mod tests {
         let mut card = writer
             .submit(false, move |db| {
                 let view = answer_and_next(db, after_parent, "d2d4")?.unwrap();
+                assert_eq!(serde_json::to_value(&view)?["opening"]["role"], "rehearsal");
+                let view = answer_and_next(db, view, "e2e4")?.unwrap();
                 assert_eq!(crate::study_store::unanswered_card(db)?, Some(target));
                 Ok(view)
             })?

@@ -1454,20 +1454,20 @@ mod preview_tests {
             .json()
             .await?;
             assert_eq!(next["activity_mode"], "opening_line");
-            assert_eq!(next["opening"]["role"], "replay");
-            let send = |view: &Value, action: &str| {
+            assert_eq!(next["opening"]["role"], "rehearsal");
+            let send = |view: &Value, action: Value| {
                 post(
                     "opening-line",
                     json!({"dataset":view["dataset"],"run":view["opening"]["run"],
-                    "revision":view["opening"]["revision"],"action":{"kind":action}}),
+                    "revision":view["opening"]["revision"],"action":action}),
                 )
             };
-            let played: Value = send(&next, "replay")
+            let played: Value = send(&next, json!({"kind":"play","movement":"e7e5"}))
                 .await?
                 .error_for_status()?
                 .json()
                 .await?;
-            let child: Value = send(&played["view"], "advance")
+            let child: Value = send(&played["view"], json!({"kind":"advance"}))
                 .await?
                 .error_for_status()?
                 .json()
