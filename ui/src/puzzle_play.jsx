@@ -1,3 +1,4 @@
+import { useSuccessContinuation } from "./success_continuation.js";
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
@@ -106,7 +107,7 @@ export async function recoverPuzzleActions(scope, onAccepted) {
   let entry;
   while ((entry = await nextPuzzleCommand(scope, entry?.key))) {
     const reply = await deliver(scope, entry.command);
-    if (reply) onAccepted?.(reply);
+    if (reply) onAccepted?.(reply, entry.command);
   }
 }
 
@@ -114,7 +115,7 @@ export function startPuzzle(intent) {
   return sendPuzzleAction("tactics", { kind: "start", intent });
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, holdContinuation }) {
   const [pending, setPending] = useState(false);
   const [issue, setIssue] = useState("");
   const [replay, setReplay] = useState(null);
@@ -178,6 +179,9 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     });
   }
   const finished = view.result !== null;
+  const solved = onSolved && view.result?.rating === "Good";
+  useSuccessContinuation(solved ? JSON.stringify([view.dataset, view.play, view.step]) : null,
+    pending || Boolean(issue) || replay !== null || holdContinuation, onSolved);
   const lastMove = view.last_move ? [view.last_move.slice(0, 2), view.last_move.slice(2, 4)] : undefined;
   const board = replay === null
     ? <ChessBoard game={new Chess(view.fen)} orientation={view.color}

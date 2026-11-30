@@ -45,7 +45,7 @@ function App({ privateAccess }) {
       {page === "Openings" && <nav aria-label="Openings">{["Library","Gaps"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} fromGame={draft} onSaved={() => setDraft(null)} />}
-      {page === "Tactics" && <Tactics sounds={sounds} openGame={privateAccess ? undefined : openGame} openCapture={openCapture} captured={captured} />}
+      {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)} openGame={privateAccess ? undefined : openGame} openCapture={openCapture} captured={captured} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening} settings={() => setPage("Settings")} />}
       {page === "Settings" && <Settings sounds={sounds} openingPlayback={openingPlayback} />}
     </main>

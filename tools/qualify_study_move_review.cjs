@@ -157,8 +157,8 @@ async function studyJourney(browser, { baseline, label, action, phone, native, r
         await page.getByText("Saved reply e4", { exact: true }).waitFor();
         await button(page, "Close review").click();
         await page.route("**/api/study/next", route => route.abort(), { times: 1 });
-        await button(page, "Next card").click();
-        await button(page, "Retry").click();
+        if (action !== "good") await button(page, "Next card").click();
+        await button(page, "Retry next card").click();
         assert.deepEqual(commands.filter(([kind]) => ["study/answer", "study/next"].includes(kind)), [
           ["study/answer", { ...address, played: action === "reveal" ? null : action === "good" ? "e2e4" : "d2d4" }],
           ["study/next", { dataset: address.dataset, after: address.attempt }],
@@ -274,6 +274,65 @@ async function predecessorAnswer(browser, accepted) {
   } finally { await page.context().close(); }
 }
 
+async function fullLineContinuation(browser) {
+  const db = path.join(root, "full-line.db");
+  const page = await browser.newPage();
+  try {
+    await server(candidate, db, await port(), async (origin, api) => {
+      const { dataset } = await api("tactics/capture-context");
+      const capture = await api("tactics/capture", {
+        dataset, request: crypto.randomUUID(),
+        input: { pgn: "1. e4 e5 2. Nf3 *", format: "generic_pgn", first_move_is_setup: false },
+      });
+      const nextPuzzle = await api("tactics/capture", {
+        dataset, request: crypto.randomUUID(),
+        input: { pgn: "1. d4 *", format: "generic_pgn", first_move_is_setup: false },
+      });
+      sql(db, `INSERT INTO deck(slot,card_id) VALUES (1,${literal(capture.id)}),(2,${literal(nextPuzzle.id)});`, false);
+      const first = await api("study/next", { dataset, after: null });
+      assert.equal(first.activity_mode, "full_line");
+      await page.goto(origin);
+      const requests = [];
+      page.on("request", req => {
+        const command = new URL(req.url()).pathname;
+        if (["/api/study/puzzle-move", "/api/study/next"].includes(command))
+          requests.push([command, req.postDataJSON()]);
+      });
+      await page.route("**/api/study/next", route => route.fulfill({
+        status: 503, json: { code: "study_preparing", error: "Preparing fixture queue" },
+      }), { times: 1 });
+      await page.route("**/api/study/next", async route => {
+        // Keep the first preparing reply above, then interrupt the committed Next.
+        if (requests.filter(([kind]) => kind === "/api/study/next").length === 1) return route.fallback();
+        assert.equal((await route.fetch()).status(), 200);
+        await route.abort();
+      });
+      await button(page, "Reveal solution").waitFor();
+      const reply = page.waitForResponse(res => res.url().endsWith("/api/study/puzzle-move"));
+      await play(page, "e2e4");
+      assert.equal((await (await reply).json()).result, null);
+      assert.equal(requests.length, 1);
+      const failedNext = page.waitForEvent("requestfailed", req => req.url().endsWith("/api/study/next"));
+      await play(page, "g1f3");
+      await failedNext;
+      await button(page, "Retry next card").waitFor();
+      const retry = page.waitForRequest(req => req.url().endsWith("/api/study/next"));
+      await page.unroute("**/api/study/next");
+      await button(page, "Retry next card").click();
+      await retry;
+      await button(page, "Reveal solution").waitFor();
+      const expectedNext = { dataset, after: first.attempt };
+      assert.deepEqual(requests, [
+        ["/api/study/puzzle-move", { dataset, play: first.puzzle.play, step: 0, played: "e2e4" }],
+        ["/api/study/puzzle-move", { dataset, play: first.puzzle.play, step: 2, played: "g1f3" }],
+        ...Array.from({ length: 3 }, () => ["/api/study/next", expectedNext]),
+      ]);
+      assert.equal(grade(db), 1);
+      assert.equal(sql(db, "SELECT count(*) FROM attempts"), "2");
+    });
+  } finally { await page.context().close(); }
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
   try {
@@ -289,6 +348,7 @@ async function predecessorAnswer(browser, accepted) {
     await studyJourney(browser, { baseline, label: "Wrong answer", action: "wrong", phone: true });
     await studyJourney(browser, { baseline, label: "Manual removal", action: "reveal", remove: true });
     await unmarkedAndNoRoute(browser, baseline);
+    await fullLineContinuation(browser);
     if (predecessor && retained) {
       for (const accepted of [true, false]) await predecessorAnswer(browser, accepted);
     }

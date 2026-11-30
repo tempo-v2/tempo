@@ -1,0 +1,177 @@
+// Usage: node tools/qualify_pack_advance.cjs TEMPO LICHESS_CATALOG
+const { chromium, devices, webkit } = require("playwright-core");
+const assert = require("node:assert/strict");
+const { execFileSync, spawn } = require("node:child_process");
+const { once } = require("node:events");
+const { mkdtempSync, rmSync } = require("node:fs");
+const { createServer } = require("node:net");
+const { tmpdir } = require("node:os");
+const { join, resolve } = require("node:path");
+
+const [binary, catalog] = process.argv.slice(2).map(input => resolve(input));
+const pause = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const sql = (db, statement, ...options) => execFileSync("sqlite3", [...options, db, statement], { encoding: "utf8" }).trim();
+const quote = (value) => "'" + value.replaceAll("'", "''") + "'";
+const startPath = "**/api/tactics/plays";
+const movePath = "**/api/tactics/plays/move";
+const keys = Array.from({ length: 20 }, (_, i) => "q" + i.toString().padStart(4, "0"));
+const button = (page, name) => page.getByRole("button", { name, exact: true });
+
+async function unusedPort() {
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+function fixture(path) {
+  const [puzzle] = JSON.parse(sql(catalog,
+    "SELECT source_fen,source_moves,solver_fen FROM puzzles WHERE puzzle_id='03N75'", "-readonly", "-json"));
+  const values = [puzzle.source_fen, puzzle.source_moves, puzzle.solver_fen].map(quote).join(",");
+  sql(path, `
+    CREATE TABLE metadata(key,value);
+    CREATE TABLE packs(theme,rating_min,rating_end);
+    CREATE TABLE pack_puzzles(theme,rating_min,position,puzzle_id);
+    CREATE TABLE puzzles(puzzle_id,rating,source_fen,source_moves,solver_fen,tags);
+    INSERT INTO metadata VALUES ('format','1'),('source_sha256','${"0".repeat(64)}');
+    INSERT INTO packs VALUES ('mix',1000,1100);
+    ${keys.map((key, i) => `
+      INSERT INTO puzzles VALUES ('${key}',1000,${values},'');
+      INSERT INTO pack_puzzles VALUES ('mix',1000,${i + 1},'${key}');
+    `).join("\n")}
+  `);
+}
+
+async function clickSquare(page, color, square) {
+  const board = await page.locator("cg-board").boundingBox();
+  const file = square.charCodeAt(0) - 97;
+  const rank = Number(square[1]) - 1;
+  await page.mouse.click(
+    board.x + (0.5 + (color === "white" ? file : 7 - file)) * board.width / 8,
+    board.y + (0.5 + (color === "white" ? 7 - rank : rank)) * board.height / 8,
+  );
+}
+
+async function solve(page, play) {
+  const intermediate = page.waitForResponse(movePath);
+  await clickSquare(page, play.color, "d6");
+  await clickSquare(page, play.color, "b8");
+  assert.equal((await (await intermediate).json()).result, null);
+  await page.waitForFunction(() =>
+    [...document.querySelectorAll("button")].some(button => button.textContent === "Reveal solution" && !button.disabled));
+  const terminal = page.waitForResponse(movePath);
+  await clickSquare(page, play.color, "a7");
+  await clickSquare(page, play.color, "b8");
+  await button(page, "Queen").click();
+  assert.equal((await (await terminal).json()).result.rating, "Good");
+}
+
+async function exercise(browserType, options, db, pack) {
+  execFileSync(binary, ["import-lichess-packs", db, pack]);
+  const port = await unusedPort();
+  const origin = "http://127.0.0.1:" + port;
+  const server = spawn(binary, ["serve", db, String(port), "--no-worker"], { stdio: "ignore" });
+  let browser;
+  try {
+    const api = async (endpoint, body) => {
+      const response = await fetch(origin + "/api/" + endpoint, body === undefined ? {} : {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      return response.json();
+    };
+    for (let tries = 0; ; tries++) {
+      if (await api("health").then(() => true).catch(() => false)) break;
+      if (tries === 200) throw new Error("Fixture server did not start");
+      await pause(20);
+    }
+
+    const { dataset, revision } = await api("tactics/packs");
+    for (const puzzle of keys.slice(2)) {
+      const play = await api("tactics/plays", { dataset, revision, puzzle, request: crypto.randomUUID(), practice: false });
+      await api("tactics/plays/move", { dataset, play: play.play, step: play.step, played: null });
+    }
+
+    browser = await browserType.launch();
+    const page = await browser.newPage(options);
+    const starts = [];
+    page.on("request", request => {
+      if (request.method() === "POST" && request.url().endsWith("/api/tactics/plays")) starts.push(request.postDataJSON());
+    });
+    await page.goto(origin);
+    await button(page, "Tactics").click();
+    await page.getByLabel("Theme").selectOption("mix");
+    const packHeader = page.getByRole("button", { name: /^1000–1100/ });
+    await packHeader.click();
+    const first = page.waitForResponse(startPath);
+    await button(page, "Play next puzzle").click();
+    const firstPlay = await (await first).json();
+    assert.equal(firstPlay.puzzle, keys[0]);
+    await solve(page, firstPlay);
+
+    await button(page, "Show solution").click();
+    await pause(1000);
+    assert.equal(starts.length, 1);
+    await button(page, "Back to result").click();
+    await page.locator(".header-actions").getByRole("button", { name: "Capture" }).click();
+    await pause(1000);
+    assert.equal(starts.length, 1);
+    await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+
+    // Commit the automatic Start but lose the response, then reload.
+    let second;
+    await page.route(startPath, async route => {
+      const reply = await route.fetch();
+      assert.equal(reply.status(), 200);
+      second = await reply.json();
+      await route.abort();
+    }, { times: 1 });
+    await button(page, "Retry").waitFor();
+    assert.equal(second.puzzle, keys[1]);
+    assert.equal(starts.length, 2);
+    const retried = page.waitForResponse(startPath);
+    await page.reload();
+    await button(page, "Tactics").click();
+    assert.deepEqual(await (await retried).json(), second);
+    assert.deepEqual(starts[1], starts[2]);
+    await solve(page, second);
+
+    await packHeader.filter({ hasText: "20/20" }).waitFor();
+    assert.equal(await packHeader.getAttribute("aria-expanded"), "true");
+    assert.equal(starts.length, 3);
+    assert.equal(sql(db, "SELECT count(*) FROM lichess_starts", "-readonly"), "20");
+    assert.equal(sql(db, "SELECT count(*) FROM lichess_plays WHERE mode='first' AND result IS NOT NULL", "-readonly"), "20");
+
+    const practice = page.waitForResponse(startPath);
+    await page.getByRole("button", { name: /^Puzzle 1 .*Practice$/ }).click();
+    const practicePlay = await (await practice).json();
+    assert.equal(practicePlay.mode, "practice");
+    await solve(page, practicePlay);
+    await packHeader.filter({ hasText: "20/20" }).waitFor();
+    assert.equal(await packHeader.getAttribute("aria-expanded"), "true");
+    assert.equal(starts.length, 4);
+  } finally {
+    await browser?.close();
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill();
+      await once(server, "exit");
+    }
+  }
+}
+
+(async () => {
+  const root = mkdtempSync(join(tmpdir(), "tempo-pack-advance-"));
+  try {
+    const pack = join(root, "pack.db");
+    fixture(pack);
+    await exercise(chromium, {}, join(root, "chromium.db"), pack);
+    await exercise(webkit, devices["iPhone 13"], join(root, "webkit.db"), pack);
+    console.log("Chromium and mobile WebKit passed pack continuation, review and Capture holds, exact Start recovery, pack completion and practice return.");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

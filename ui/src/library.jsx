@@ -297,7 +297,7 @@ export function Openings({ fromGame, onSaved, sounds }) {
   </section>;
 }
 
-export function Tactics({ openGame, sounds, openCapture, captured }) {
+export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen }) {
   const [page, setPage] = useState("packs");
   return <section aria-label="Tactics">
     <h1>Tactics</h1>
@@ -306,7 +306,7 @@ export function Tactics({ openGame, sounds, openCapture, captured }) {
       <button aria-pressed={page === "library"} onClick={() => setPage("library")}>Puzzle library</button>
       <button className="primary" onClick={openCapture}>Capture</button>
     </div>
-    {page === "packs" ? <TacticPacks sounds={sounds} /> : <TacticLibrary openGame={openGame} sounds={sounds} captured={captured} />}
+    {page === "packs" ? <TacticPacks sounds={sounds} overlayOpen={overlayOpen} /> : <TacticLibrary openGame={openGame} sounds={sounds} captured={captured} />}
   </section>;
 }
 
