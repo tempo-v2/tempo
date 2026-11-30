@@ -1434,10 +1434,13 @@ mod preview_tests {
             }))?,
             None,
         )?;
-        database_connection.execute_batch(
-            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-               VALUES('fixture','Learner','Other','white',zeroblob(8),'{}','*');",
-        )?;
+        let pgn =
+            "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n\n1. e4 e5 1/2-1/2";
+        let archived = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&database_connection, &archived)?
+        else {
+            anyhow::bail!("fixture game was not archived");
+        };
         let revision = catalog::authored_reply_revision(&database_connection, &repertoire)?;
         let writer = writer::Writer::start(database_connection, None)?;
         let (ready, worker) = tokio::sync::watch::channel(false);
@@ -1459,7 +1462,7 @@ mod preview_tests {
             let get = |route: &str| http.get(format!("{origin}{route}")).send();
             let post = |route: &str, body| http.post(format!("{origin}{route}")).json(&body).send();
             let sync = || json!({"provider":"lichess","operation":"new"});
-            let feedback_route = format!("games/archive/fixture/feedback/{repertoire}");
+            let feedback_route = format!("games/archive/{game}/feedback/{repertoire}");
             let feedback = || json!({"revision":revision});
             let unavailable = async |response: reqwest::Response| -> Result<()> {
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
