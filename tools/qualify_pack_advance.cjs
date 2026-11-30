@@ -148,7 +148,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     if (refreshedPack) {
       // Resume a retained play from the explicit list while the selected pack
       // is still loading. The board must keep that candidate pack attached.
-      const secondary = await page.context().newPage();
+      const secondary = await browser.newPage(options);
       const releaseMembers = Promise.withResolvers();
       try {
         await secondary.goto(origin);
