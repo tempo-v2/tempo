@@ -56,6 +56,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const [index, setIndex] = useState(null);
   const [theme, setTheme] = useState("hangingPiece");
   const [packs, setPacks] = useState(null);
+  const [restoredPack, setRestoredPack] = useState(null);
   const [morePacks, setMorePacks] = useState(false);
   const [selected, setSelected] = useState(null);
   const [members, setMembers] = useState(null);
@@ -83,7 +84,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     const next = await api(packsUrl, undefined, signal);
     if (index && (index.dataset !== next.dataset || index.revision !== next.revision)) {
       savePackSession(null);
-      setSelected(null); setPacks(null); setMorePacks(false); setMembers(null);
+      setSelected(null); setPacks(null); setRestoredPack(null); setMorePacks(false); setMembers(null);
     }
     setIndex(next);
     return next;
@@ -113,7 +114,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     let recoveredStart = null;
     const saved = savedPackSession();
     async function readAfterRecovery() {
-      const basis = await readIndex();
+      const basis = await api(packsUrl);
       if (!mounted.current) return;
       const current = saved && saved.dataset === basis.dataset && saved.revision === basis.revision;
       const selectedTheme = current && basis.themes.some(({ key }) => key === saved.theme);
@@ -137,6 +138,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       }
       if (!mounted.current) return;
       if (resumed && pack && !pack.some(item => item.puzzle === resumed.puzzle)) pack = null;
+      setIndex(basis);
       if (selectedTheme) setTheme(saved.theme);
       setSelected(pack ? band : null);
       setMembers(pack);
@@ -168,8 +170,18 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     async function load() {
       const next = await api(`${packsUrl}/${encodeURIComponent(theme)}`, undefined, request.signal);
       if (next.revision !== index.revision) { await readIndex(request.signal); return; }
-      setPacks((old) => [...next.packs, ...(old ?? []).filter((pack) => pack.band > next.packs.at(-1)?.band)]);
+      const last = next.packs.at(-1)?.band;
+      setPacks((old) => [...next.packs, ...(old ?? []).filter((pack) => pack.band > last)]);
       if (!packs || packs.length <= 50) setMorePacks(next.packs.length === 50);
+      // A restored selection can sit outside the contiguous pages. Keep the
+      // addressed row separate so More packs still visits every intervening band.
+      if (selected !== null && next.packs.length === 50 && selected > last &&
+          !packs?.some(pack => pack.band === selected)) {
+        const addressed = await api(`${packsUrl}/${encodeURIComponent(theme)}?after=${selected - 1}`,
+          undefined, request.signal);
+        if (addressed.revision !== index.revision) { await readIndex(request.signal); return; }
+        setRestoredPack(addressed.packs.find(pack => pack.band === selected) ?? null);
+      }
       await readPending(0, request.signal);
     }
     load().catch((error) => {
@@ -247,9 +259,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   }
   const nextMember = nextUnfinished(members);
   const following = nextUnfinished(members, view?.puzzle);
+  const visiblePacks = restoredPack && packs && !packs.some(pack => pack.band === restoredPack.band)
+    ? [...packs, restoredPack] : packs;
   const recommended = packs?.find((pack) => pack.done < 20);
-  const selectedPack = packs?.find((pack) => pack.band === selected);
-  const nextPack = selectedPack && packs.find((pack) => pack.band > selected && pack.done < 20);
+  const selectedPack = visiblePacks?.find((pack) => pack.band === selected);
+  const nextPack = selectedPack && packs?.find((pack) => pack.band > selected && pack.done < 20);
   function returnToPacks() {
     remember(null);
     returnFocus.current = true;
@@ -296,6 +310,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           choose(null);
           savePackSession(null);
           setPacks(null);
+          setRestoredPack(null);
           setMorePacks(false);
           setPacksIssue("");
         }}>
@@ -321,7 +336,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       </details>}
       {packsIssue && <p role="alert">{packsIssue} <button disabled={busy} onClick={() => setRetryPacks((value) => value + 1)}>Retry</button></p>}
       {!packs && !packsIssue && <p role="status">Loading rating bands…</p>}
-      <div className="pack-accordion">{packs?.map((pack) => {
+      <div className="pack-accordion">{visiblePacks?.map((pack) => {
         const expanded = pack.band === selected;
         const panelId = `${panelPrefix}-${pack.band}`;
         return <div key={pack.band} className="pack-band">

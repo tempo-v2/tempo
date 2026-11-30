@@ -14,7 +14,9 @@ const sql = (db, statement, ...options) => execFileSync("sqlite3", [...options, 
 const quote = (value) => "'" + value.replaceAll("'", "''") + "'";
 const startPath = "**/api/tactics/plays";
 const movePath = "**/api/tactics/plays/move";
-const keys = Array.from({ length: 20 }, (_, i) => "q" + i.toString().padStart(4, "0"));
+const bands = Array.from({ length: 52 }, (_, index) => 1000 + index * 100);
+const keysAt = (band) => Array.from({ length: 20 }, (_, index) =>
+  "q" + ((band - 1000) / 100 * 20 + index).toString().padStart(4, "0"));
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 
 async function unusedPort() {
@@ -35,10 +37,12 @@ function fixture(path) {
     CREATE TABLE pack_puzzles(theme,rating_min,position,puzzle_id);
     CREATE TABLE puzzles(puzzle_id,rating,source_fen,source_moves,solver_fen,tags);
     INSERT INTO metadata VALUES ('format','1'),('source_sha256','${"0".repeat(64)}');
-    INSERT INTO packs VALUES ('mix',1000,1100);
-    ${keys.map((key, i) => `
-      INSERT INTO puzzles VALUES ('${key}',1000,${values},'');
-      INSERT INTO pack_puzzles VALUES ('mix',1000,${i + 1},'${key}');
+    ${bands.map(band => `
+      INSERT INTO packs VALUES ('mix',${band},${band + 100});
+      ${keysAt(band).map((key, i) => `
+        INSERT INTO puzzles VALUES ('${key}',${band},${values},'');
+        INSERT INTO pack_puzzles VALUES ('mix',${band},${i + 1},'${key}');
+      `).join("\n")}
     `).join("\n")}
   `);
 }
@@ -68,7 +72,8 @@ async function solve(page, play) {
   assert.equal((await (await terminal).json()).result.rating, "Good");
 }
 
-async function exercise(browserType, options, db, pack) {
+async function exercise(browserType, options, db, pack, band) {
+  const keys = keysAt(band);
   execFileSync(binary, ["import-lichess-packs", db, pack]);
   const port = await unusedPort();
   const origin = "http://127.0.0.1:" + port;
@@ -107,13 +112,20 @@ async function exercise(browserType, options, db, pack) {
       };
     });
     const starts = [];
+    const packPages = [];
     page.on("request", request => {
-      if (request.method() === "POST" && request.url().endsWith("/api/tactics/plays")) starts.push(request.postDataJSON());
+      const url = new URL(request.url());
+      if (request.method() === "POST" && url.pathname === "/api/tactics/plays") starts.push(request.postDataJSON());
+      if (url.pathname === "/api/tactics/packs/mix" && url.searchParams.has("after")) {
+        packPages.push(Number(url.searchParams.get("after")));
+      }
     });
     await page.goto(origin);
     await button(page, "Tactics").click();
     await page.getByLabel("Theme").selectOption("mix");
-    const packHeader = page.getByRole("button", { name: /^1000–1100/ });
+    const deepBand = band === bands.at(-1);
+    if (deepBand) await button(page, "More packs").click();
+    const packHeader = page.getByRole("button", { name: new RegExp(`^${band}–${band + 100}`) });
     await packHeader.click();
     const first = page.waitForResponse(startPath);
     await button(page, "Play next puzzle").click();
@@ -170,6 +182,17 @@ async function exercise(browserType, options, db, pack) {
     await packHeader.filter({ hasText: "20/20" }).waitFor();
     assert.equal(await packHeader.getAttribute("aria-expanded"), "true");
     assert.equal(starts.length, 4);
+    if (deepBand) {
+      const intervening = page.getByRole("button", { name: /^6000–6100/ });
+      assert.equal(await intervening.count(), 0);
+      assert.deepEqual(packPages, [5900, band - 1, band - 1]);
+      await button(page, "More packs").click();
+      await intervening.waitFor();
+      assert.equal(await packHeader.count(), 1);
+      assert.deepEqual(packPages, [5900, band - 1, band - 1, 5900]);
+    } else {
+      assert.deepEqual(packPages, []);
+    }
   } finally {
     await browser?.close();
     if (server.exitCode === null && server.signalCode === null) {
@@ -184,9 +207,9 @@ async function exercise(browserType, options, db, pack) {
   try {
     const pack = join(root, "pack.db");
     fixture(pack);
-    await exercise(chromium, {}, join(root, "chromium.db"), pack);
-    await exercise(webkit, devices["iPhone 13"], join(root, "webkit.db"), pack);
-    console.log("Chromium and mobile WebKit passed pack continuation, review and Capture holds, exact Start recovery, pack completion and practice return.");
+    await exercise(chromium, {}, join(root, "chromium.db"), pack, bands[0]);
+    await exercise(webkit, devices["iPhone 13"], join(root, "webkit.db"), pack, bands.at(-1));
+    console.log("Chromium and mobile WebKit passed pack continuation, review and Capture holds, exact Start recovery, pack completion, practice return and deep-band pagination.");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

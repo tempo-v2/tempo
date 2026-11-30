@@ -298,33 +298,37 @@ async function fullLineContinuation(browser) {
         if (["/api/study/puzzle-move", "/api/study/next"].includes(command))
           requests.push([command, req.postDataJSON()]);
       });
-      await page.route("**/api/study/next", route => route.fulfill({
-        status: 503, json: { code: "study_preparing", error: "Preparing fixture queue" },
-      }), { times: 1 });
+      let nextDeliveries = 0;
       await page.route("**/api/study/next", async route => {
-        // Keep the first preparing reply above, then interrupt the committed Next.
-        if (requests.filter(([kind]) => kind === "/api/study/next").length === 1) return route.fallback();
+        nextDeliveries += 1;
+        if (nextDeliveries === 1) return route.fulfill({
+          status: 503, json: { code: "study_preparing", error: "Preparing fixture queue" },
+        });
+        if (nextDeliveries > 2) return route.continue();
         assert.equal((await route.fetch()).status(), 200);
         await route.abort();
       });
-      await button(page, "Reveal solution").waitFor();
+      await button(page, "Reveal solution").and(page.locator(":enabled")).waitFor();
       const reply = page.waitForResponse(res => res.url().endsWith("/api/study/puzzle-move"));
       await play(page, "e2e4");
       assert.equal((await (await reply).json()).result, null);
       assert.equal(requests.length, 1);
+      await button(page, "Reveal solution").and(page.locator(":enabled")).waitFor();
       const failedNext = page.waitForEvent("requestfailed", req => req.url().endsWith("/api/study/next"));
       await play(page, "g1f3");
-      await page.getByText("Preparing fixture queue").waitFor();
-      await button(page, "Show solution").click();
+      await page.waitForFunction(() => {
+        if (!document.body.textContent.includes("Preparing fixture queue")) return false;
+        const review = Array.from(document.querySelectorAll("button")).find(button =>
+          button.textContent === "Show solution" && !button.disabled);
+        if (!review) return false;
+        review.click();
+        return true;
+      });
       await page.waitForTimeout(950);
-      assert.equal(requests.filter(([kind]) => kind === "/api/study/next").length, 1);
+      assert.equal(nextDeliveries, 1);
       await button(page, "Back to result").click();
       await failedNext;
-      await button(page, "Retry next card").waitFor();
-      const retry = page.waitForRequest(req => req.url().endsWith("/api/study/next"));
-      await page.unroute("**/api/study/next");
       await button(page, "Retry next card").click();
-      await retry;
       await button(page, "Reveal solution").waitFor();
       const expectedNext = { dataset, after: first.attempt };
       assert.deepEqual(requests, [
@@ -357,7 +361,7 @@ async function fullLineContinuation(browser) {
     if (predecessor && retained) {
       for (const accepted of [true, false]) await predecessorAnswer(browser, accepted);
     }
-    console.log("Packaged Study review, evidence, exact edit replay, Next-only retry and title invariance passed.");
+    console.log("Packaged Study review, full-line auto-advance, preparation holds, Next-only retry and title invariance passed.");
   } finally {
     await browser.close();
     fs.rmSync(root, { recursive: true, force: true });
