@@ -202,6 +202,9 @@ async function postOpeningAction(entry) {
     const body = await api("study/opening-line", intent, undefined, { requireJson: true });
     view = openingReceipt(body, entry);
   } catch (error) {
+    if (intent.action.kind === "advance" && error.code === "study_preparing") {
+      error.openingAdvance = intent;
+    }
     if (!terminal.includes(error.code)) throw error;
   }
   if (view === null) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
@@ -275,7 +278,7 @@ const roleLabels = {
 };
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, completionPauseMs, canEdit, saveEdit, children,
+  card, heading, sounds, send, blocked, preparing, overlay, nextButton, completionPauseMs, canEdit, saveEdit, children,
 }) {
   const line = card.opening;
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -287,6 +290,7 @@ export function OpeningLineBoard({
   const [reviewMark, setReviewMark] = useState(null);
   const [editing, setEditing] = useState(null);
   const [editPosition, setEditPosition] = useState(null);
+  const [lastInstruction, setLastInstruction] = useState(null);
   const previous = useRef(line);
   const auto = useRef(null);
   const openedReview = useRef(null);
@@ -418,6 +422,12 @@ export function OpeningLineBoard({
     send({ kind: "play", movement });
   };
   const shown = line.guide ?? feedback?.shown;
+  const instruction = (line.role === "teach" || line.phase === "correction")
+    ? `Play ${play(new Chess(card.fen), shown).san}`
+    : roleLabels[line.role];
+  useLayoutEffect(() => {
+    if (instruction) setLastInstruction(instruction);
+  }, [instruction]);
   const shapes = shown && !arrival && (line.phase === "correction" || line.role === "teach")
     ? [{ orig: shown.slice(0, 2), dest: shown.slice(2, 4), brush: line.role === "teach" ? "yellow" : "green" }] : [];
   const editCard = editing?.assessment;
@@ -438,9 +448,11 @@ export function OpeningLineBoard({
   return <ExerciseLayout label="Study" board={board}>
     {heading}
     <h2>{line.practice ? "Practice this line" : "Opening line"}</h2>
-    {line.role === "teach" && !arrival
-      ? <p>Play {play(new Chess(card.fen), shown).san}</p>
-      : line.role && roleLabels[line.role] && <p>{roleLabels[line.role]}</p>}
+    {!changed && <p className="opening-instruction">
+      {preparing ? <span role="status">Preparing the next opening move…</span>
+        : arrival ? null
+        : instruction ?? (line.phase === "accepted" || complete ? lastInstruction : null)}
+    </p>}
     <div ref={setPromotionTarget} />
     {children}
     {editCard && <StudyMoveReview key={editCard.attempt} card={editCard}
@@ -457,15 +469,11 @@ export function OpeningLineBoard({
       </>}
       {line.phase === "correction" && <>
         <strong role="status">{feedback.rating ?? "Try this move"}</strong>
-        <span>Play {play(new Chess(feedback.before), shown).san}</span>
         <button ref={nextButton} aria-keyshortcuts="Space" disabled={correction ? locked : blocked || held}
           onClick={() => correction ? acceptMove(shown) : send({ kind: "advance" })}>
           {correction ? "Play shown move" : "Continue"}
         </button>
       </>}
-      {line.phase === "accepted" && <span role="status">
-        {feedback.rating ?? "Move accepted"} · Loading next move…
-      </span>}
       {changed && <span role="status">Opening work changed. Return to Study to continue.</span>}
       <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
         disabled={blocked || held || Boolean(displayedAnimation)}

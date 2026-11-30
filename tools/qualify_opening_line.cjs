@@ -207,6 +207,89 @@ async function leaveTeach(page) {
   assert.equal(attempts(), 1);
 }
 
+async function teachWhilePreparing(page, base) {
+  const advanceCommands = [];
+  const playCommands = [];
+  const advanceStatuses = [];
+  let blockCounts = false;
+  let loseReceipt = true;
+  await page.route("**/api/study/counts", route => blockCounts
+    ? route.fulfill({ status: 503 })
+    : route.continue());
+  await page.route(path, async route => {
+    const command = route.request().postDataJSON();
+    if (command.action.kind === "play") playCommands.push(command);
+    if (command.action.kind !== "advance") return route.continue();
+    advanceCommands.push(command);
+    const response = await route.fetch();
+    advanceStatuses.push(response.status());
+    if (response.ok() && loseReceipt) {
+      loseReceipt = false;
+      return route.abort();
+    }
+    await route.fulfill({ response });
+  });
+  const query = statement => execFileSync("sqlite3", [
+    "-cmd", ".timeout 1000", database, statement,
+  ], { encoding: "utf8" });
+  await page.goto(base);
+  await page.getByText("Play e4", { exact: true }).waitFor();
+  const totals = page.getByText("2 new · 0 reviews", { exact: true });
+  await totals.waitFor();
+  const openingHeading = page.getByRole("heading", { name: "Opening line", exact: true });
+  const top = (await openingHeading.boundingBox()).y;
+  blockCounts = true;
+  query("UPDATE daily_day SET openings_version=NULL");
+  const acceptedMove = waitForAction(page, "play");
+  await move(page, "e2e4");
+  const accepted = (await (await acceptedMove).json()).view;
+  assert.equal(accepted.opening.phase, "accepted");
+  const preparing = page.getByText("Preparing the next opening move…", { exact: true });
+  await preparing.waitFor();
+  assert.equal(await totals.textContent(), "2 new · 0 reviews");
+  assert.equal((await openingHeading.boundingBox()).y, top);
+  assert.equal(await page.getByText("Loading next move…", { exact: false }).count(), 0);
+  assert.equal(await button(page, "Next card").count(), 0);
+  assert.equal(assessed(), 1);
+  assert.equal(sql("SELECT opening_charged FROM daily_day"), 1);
+
+  if (phone) {
+    await page.reload();
+    await preparing.waitFor();
+    assert.equal(await page.locator("cg-board").count(), 1);
+  } else {
+    await setBackgrounded(page, true);
+    const attemptsWhileHidden = advanceCommands.length;
+    await new Promise(resolve => setTimeout(resolve, 450));
+    assert.equal(advanceCommands.length, attemptsWhileHidden);
+    await setBackgrounded(page, false);
+  }
+  blockCounts = false;
+  query("UPDATE daily_day SET openings_version=(SELECT openings FROM daily_clock)");
+  await page.getByRole("alert").filter({ has: button(page, "Retry") }).waitFor();
+  assert.equal(sql("SELECT opening_charged FROM daily_day"), 2);
+  const retry = button(page, "Retry");
+  await (phone ? retry.tap() : retry.click());
+  await page.getByText("Play Nf3", { exact: true }).waitFor();
+  const completedMove = waitForAction(page, "play");
+  await move(page, "g1f3");
+  const completed = (await (await completedMove).json()).view;
+  assert.equal(completed.opening.phase, "complete");
+  assert.equal(completed.opening.run, accepted.opening.run);
+  assert.equal(assessed(), 2);
+  assert.equal(sql("SELECT opening_charged FROM daily_day"), 2);
+  assert.deepEqual(playCommands.map(command => command.action.movement), ["e2e4", "g1f3"]);
+  assert.ok(advanceStatuses.includes(503));
+  assert.deepEqual(advanceStatuses.slice(-2), [200, 200]);
+  assert.ok(advanceCommands.length >= 3);
+  for (const command of advanceCommands) assert.deepEqual(command, {
+    dataset: accepted.dataset,
+    run: accepted.opening.run,
+    revision: accepted.opening.revision,
+    action: { kind: "advance" },
+  });
+}
+
 function leaveJournalMatches({ pending, dataset, handoff = true, settled }) {
   return new Promise((resolve, reject) => {
     const database = indexedDB.open("tempo-study-answer-journal", 1);
@@ -509,6 +592,8 @@ async function journey(base) {
         await leaveAfterNavigation(page, base, scenario === "leave-in-flight-remount");
       } else if (["leave-other-tab", "queued-next-other-tab", "stale-complete-other-tab"].includes(scenario)) {
         await leaveAcrossTabs(page, base, scenario);
+      } else if (scenario === "teach-preparing") {
+        await teachWhilePreparing(page, base);
       } else {
         await page.goto(base);
         if (scenario === "practice") await retainedPractice(page);

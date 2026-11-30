@@ -18,6 +18,7 @@ import { OpeningEditStatus, StudyMoveReview, useOpeningEdit } from "./study_move
 
 const successPauseMs = 800;
 const openingPlyMs = 260;
+const openingRetryDelays = [300, 900, 1800];
 
 function openingFrames(route, targetFen, learner) {
   if (!route?.moves?.length) return null;
@@ -58,8 +59,8 @@ const dailyOpeningOrder = {
   standard: "New openings use Standard order.",
 };
 
-function useStudyCounts() {
-  const [counts, setCounts] = useState(null);
+function useStudyCounts(dataset) {
+  const [snapshot, setSnapshot] = useState(null);
   const invalidate = useRef(null);
   useEffect(() => {
     let active = true;
@@ -75,20 +76,34 @@ function useStudyCounts() {
         const response = await fetch("/api/study/counts", { signal: request.signal });
         const totals = response.ok ? await response.json() : null;
         const valid = [totals?.new, totals?.reviews].every(validStudyCount) &&
+          typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&
           /^\d{4}-\d{2}-\d{2}$/.test(totals.day) &&
           Object.hasOwn(dailyOpeningOrder, totals.opening_order);
-        if (active && !dirty) setCounts(valid ? totals : null);
+        if (active && !dirty && valid) {
+          setSnapshot(previous => ({
+            latest: totals,
+            ready: !totals.preparing ? totals
+              : previous?.ready?.day === totals.day && previous.ready.dataset === totals.dataset
+                ? previous.ready : null,
+            fresh: true,
+          }));
+        } else if (active && !dirty) {
+          markUnconfirmed();
+        }
       } catch {
-        if (active && !dirty) setCounts(null);
+        if (active && !dirty) markUnconfirmed();
       } finally {
         clearTimeout(timeout);
         pending = null;
         if (dirty) refresh();
       }
     }
+    function markUnconfirmed() {
+      setSnapshot(previous => previous?.fresh ? { ...previous, fresh: false } : previous);
+    }
     invalidate.current = () => {
-      setCounts(null);
+      markUnconfirmed();
       dirty = true;
       refresh();
     };
@@ -105,7 +120,8 @@ function useStudyCounts() {
       document.removeEventListener("visibilitychange", refresh);
     };
   }, []);
-  return [counts, invalidate];
+  const matching = !dataset || snapshot?.latest.dataset === dataset ? snapshot : null;
+  return [matching, invalidate];
 }
 
 function playableMoves(fen, incompleteReply) {
@@ -191,7 +207,9 @@ async function deliverAnswer(intent, fen) {
 
 export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits = true }) {
   const [card, setCard] = useState(null);
-  const [counts, invalidateCounts] = useStudyCounts();
+  const [counts, invalidateCounts] = useStudyCounts(card?.dataset);
+  const confirmedCounts = counts?.ready;
+  const freshCounts = counts?.fresh ? counts.latest : null;
   const onOpeningSaved = useCallback(() => invalidateCounts.current?.(), [invalidateCounts]);
   const openingEdit = useOpeningEdit(onOpeningSaved, allowOpeningEdits);
   const [reviewMarked, setReviewMarked] = useState(null);
@@ -206,6 +224,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   const [submitted, setSubmitted] = useState(null);
   const waiting = useRef(false);
   const retry = useRef(null);
+  const openingRetries = useRef({ identity: null, count: 0 });
   const nextButton = useRef(null);
   const currentRead = useRef(null);
   async function loadCurrent() {
@@ -261,15 +280,42 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     return () => clearTimeout(timer);
   }, [attemptKey, frames, openingPlaying, openingPly, sounds]);
   async function run(op) {
-    if (waiting.current) return;
+    if (!op || waiting.current) return;
     waiting.current = true;
     retry.current = op;
-    setError(null);
+    setError(previous => previous?.openingAdvance ? previous : null);
     setPending(true);
-    try { await op(); retry.current = null; }
+    try { await op(); retry.current = null; setError(null); }
     catch (error) { setError(error); setEpoch((n) => n + 1); }
     finally { waiting.current = false; setPending(false); }
   }
+  const retryOpeningAdvance = useEffectEvent(() => { void run(retry.current); });
+  const preparingAdvance = error?.openingAdvance;
+  const preparingIdentity = preparingAdvance &&
+    JSON.stringify([preparingAdvance.dataset, preparingAdvance.run, preparingAdvance.revision]);
+  useEffect(() => {
+    if (!preparingIdentity || pending || overlayOpen) return;
+    if (openingRetries.current.identity !== preparingIdentity) {
+      openingRetries.current = { identity: preparingIdentity, count: 0 };
+    }
+    let timer;
+    function schedule() {
+      clearTimeout(timer);
+      const delay = openingRetryDelays[openingRetries.current.count];
+      if (document.hidden || delay === undefined) return;
+      timer = setTimeout(() => {
+        if (document.hidden || covered.current || waiting.current) return;
+        openingRetries.current.count += 1;
+        retryOpeningAdvance();
+      }, delay);
+    }
+    schedule();
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", schedule);
+    };
+  }, [error, preparingIdentity, pending, overlayOpen]);
   function showCard(view) {
     setCard(view);
     setLoaded(true);
@@ -349,7 +395,19 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
       await deliverAnswer(intent);
     }
     await recoverPuzzleActions("study");
-    const recoveredLeave = await recoverOpeningActions();
+    let recoveredLeave;
+    try {
+      recoveredLeave = await recoverOpeningActions();
+    } catch (error) {
+      const intent = error.openingAdvance;
+      if (intent && mounted.current) {
+        const current = await loadCurrent().catch(() => null);
+        if (mounted.current && current?.dataset === intent.dataset &&
+            current.opening?.run === intent.run && current.opening.revision === intent.revision &&
+            current.opening.phase === "accepted") showCard(current);
+      }
+      throw error;
+    }
     const leave = await savedOpeningLeave();
     if (!mounted.current) return;
     if (leave) {
@@ -455,16 +513,19 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
 
   const heading = <>
     <h1>Study</h1>
-    {counts && <>
-      <p>{formatStudyCount(counts.new)} new · {formatStudyCount(counts.reviews)} {counts.reviews === 1 ? "review" : "reviews"}</p>
-      <small>{counts.preparing ? "Preparing today’s queue…" : dailyOpeningOrder[counts.opening_order]}</small>
-    </>}
-    <StudyAddNew day={counts?.day} dataset={counts?.dataset} refreshCounts={invalidateCounts} />
+    <div className="study-queue-summary">
+      <p>{confirmedCounts && `${formatStudyCount(confirmedCounts.new)} new · ${formatStudyCount(confirmedCounts.reviews)} ${confirmedCounts.reviews === 1 ? "review" : "reviews"}`}</p>
+      <small>{counts?.latest.preparing ? "Preparing today’s queue…"
+        : confirmedCounts && dailyOpeningOrder[confirmedCounts.opening_order]}</small>
+    </div>
+    <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset} ready={Boolean(freshCounts)}
+      refreshCounts={invalidateCounts} />
   </>;
+  const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>Retry</button>;
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
-    overlay={overlayOpen} nextButton={nextButton} completionPauseMs={successPauseMs}
+    preparing={Boolean(preparingAdvance)} overlay={overlayOpen} nextButton={nextButton} completionPauseMs={successPauseMs}
     canEdit={allowOpeningEdits} saveEdit={openingEdit}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
@@ -491,7 +552,7 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
     }}>
     {allowOpeningEdits && <OpeningEditStatus save={openingEdit}
       card={card.opening.assessment ? { ...card, attempt: card.opening.assessment } : null} />}
-    {error && <div role="alert">{error.message} <button disabled={pending} onClick={() => run(retry.current)}>Retry</button></div>}
+    {preparingAdvance ? retryControl : error && <div role="alert">{error.message} {retryControl}</div>}
   </OpeningLineBoard>;
   if (card?.activity_mode === "full_line") return <PuzzleBoard key={card.puzzle.play} view={card.puzzle} scope="study" sounds={sounds}
     onView={(puzzle) => showCard({ ...card, puzzle })}
@@ -543,10 +604,10 @@ export function Study({ openGame, sounds, overlayOpen = false, allowOpeningEdits
   return <ExerciseLayout label="Study" board={reviewBoard || board}>
     {heading}
     {allowOpeningEdits && <OpeningEditStatus save={openingEdit} card={card} />}
-    {error && <div className="error" role={error.code === "study_preparing" ? "status" : "alert"}>{error.message} <button onClick={() => run(retry.current)}>Retry</button></div>}
+    {error && <div className="error" role={error.code === "study_preparing" ? "status" : "alert"}>{error.message} {retryControl}</div>}
     {!loaded && !error && <p>Loading your deck…</p>}
     {loaded && !card && !error && <>
-      {counts && !counts.preparing && counts.new === 0 && counts.reviews === 0 &&
+      {freshCounts && !freshCounts.preparing && freshCounts.new === 0 && freshCounts.reviews === 0 &&
         <p>No cards are ready in today’s queue.</p>}
       <button onClick={() => next()} disabled={pending}>Check deck</button></>}
     {card && <>

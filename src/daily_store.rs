@@ -350,12 +350,14 @@ pub(crate) fn issue_rooted_teach(
     now: i64,
 ) -> Result<bool> {
     let key = day_at(now)?;
-    let Some(day) = day(db, &key)? else {
-        return Ok(false);
-    };
-    if !day.openings_ready(&clock(db)?) || day.opening_limit == 0 || !taking_new(db)? {
+    let day = day(db, &key)?.ok_or(Preparing)?;
+    if day.opening_limit == 0 || day.opening_paused {
         return Ok(false);
     }
+    // Only a published, current lane can establish whether this selected
+    // introduction is still eligible. A pending publication keeps Advance
+    // unresolved so the existing transaction rolls back and can be retried.
+    ensure!(day.openings_ready(&clock(db)?), Preparing);
     let eligible = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM daily_new n CROSS JOIN prepared_queue p ON p.card_id=n.card_id
          WHERE (n.day,n.generation,n.card_id)=(?1,?2,?3)
