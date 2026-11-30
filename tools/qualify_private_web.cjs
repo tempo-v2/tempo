@@ -73,7 +73,27 @@ async function journey(db, desktop, web, phone) {
     await page.bringToFront();
     await page.goto(web);
     assert.equal((await (await study).json()).attempt, initial.attempt);
-    assert.deepEqual(await page.locator("header nav button").allTextContents(), ["Study", "Tactics"]);
+    assert.deepEqual(await page.locator("header nav button").allTextContents(), ["Study", "Tactics", "Settings"]);
+    const settingsCalls = [];
+    const recordSettingsCall = request => {
+      if (new URL(request.url()).pathname.startsWith("/api/settings")) settingsCalls.push(request.url());
+    };
+    page.on("request", recordSettingsCall);
+    await press(button(page, "Settings"));
+    const sounds = page.getByRole("checkbox", { name: "Board sounds" });
+    assert.equal(await sounds.isChecked(), true);
+    await press(sounds);
+    assert.equal(await sounds.isChecked(), false);
+    assert.equal(await page.getByLabel("Opening playback speed").count(), 0);
+    assert.deepEqual(settingsCalls, []);
+    page.off("request", recordSettingsCall);
+    await page.reload();
+    await press(button(page, "Settings"));
+    assert.equal(await sounds.isChecked(), false);
+    await press(button(local, "Settings"));
+    assert.equal(await local.getByRole("checkbox", { name: "Board sounds" }).isChecked(), true);
+    await press(button(page, "Study"));
+    assert.equal(grades(), first);
     assert.equal(await button(page, "Review after answer").count(), 0);
     await button(page, "Reveal answer").waitFor();
     const answer = await settle(page, "study/answer", () => press(button(page, "Reveal answer")), phone);

@@ -17,7 +17,7 @@ const tabs = ["Study", "Openings", "Tactics", "Games", "Settings"];
 function App({ privateAccess }) {
   const [sounds] = useState(createBoardSounds);
   const [page, setPage] = useState("Study");
-  const openingPlayback = useOpeningPlayback(page);
+  const openingPlayback = useOpeningPlayback(page, privateAccess);
   const [openingTab,setOpeningTab] = useState("Library");
   const [captureOpener, setCaptureOpener] = useState(null);
   const [captured, setCaptured] = useState(null);
@@ -36,7 +36,7 @@ function App({ privateAccess }) {
     <header><div className="header-actions"><strong>Tempo</strong>
       <button className="primary" onClick={openCapture}>Capture</button>
     </div><nav aria-label="Main navigation">
-      {(privateAccess ? ["Study", "Tactics"] : tabs).map((tab) => <button key={tab} onClick={() => setPage(tab)}
+      {(privateAccess ? ["Study", "Tactics", "Settings"] : tabs).map((tab) => <button key={tab} onClick={() => setPage(tab)}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
@@ -47,7 +47,7 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} fromGame={draft} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)} openGame={privateAccess ? undefined : openGame} openCapture={openCapture} captured={captured} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening} settings={() => setPage("Settings")} />}
-      {page === "Settings" && <Settings sounds={sounds} openingPlayback={openingPlayback} />}
+      {page === "Settings" && <Settings sounds={sounds} openingPlayback={openingPlayback} privateAccess={privateAccess} />}
     </main>
     {captureOpener && <TacticCapture onSaved={setCaptured} onClose={closeCapture} />}
   </div>;
