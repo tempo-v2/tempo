@@ -34,7 +34,7 @@ pub struct Draft {
 
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const SETUP_PLIES: usize = 24;
-pub const ALGORITHM: i64 = 2;
+pub const ALGORITHM: i64 = 3;
 pub const DIRECT_WHILE_PREPARING: i64 = 0;
 
 #[derive(Debug)]
@@ -160,6 +160,10 @@ impl Preparation {
             let Ok(projection) = plan::compile(route, &self.replies) else {
                 continue;
             };
+            if projection.positions.is_empty() {
+                continue;
+            }
+            self.projection_bytes += projection.root_position.len() + projection.moves.len();
             self.projection_bytes += projection
                 .positions
                 .iter()
@@ -224,18 +228,21 @@ impl Draft {
         let mut rows = Vec::new();
         let mut memberships = HashMap::new();
         for (key, route) in self.projections.into_iter().enumerate() {
-            rows.push(StageRow::Route(
+            rows.push(StageRow::Route {
                 key,
-                route.repertoire,
-                route.line,
-                route.color,
-                route.revision,
-                route
+                repertoire: route.repertoire,
+                line: route.line,
+                color: route.color,
+                revision: route.revision,
+                arrival: route
                     .arrival
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?,
-            ));
+                root_position: route.root_position,
+                moves: route.moves,
+                prompts: route.positions.len(),
+            });
             for (ordinal, occurrence) in route.positions.into_iter().enumerate() {
                 let step = &occurrence.fact.step;
                 if occurrence.matches {
@@ -283,7 +290,17 @@ impl Draft {
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub enum StageRow {
-    Route(usize, String, String, String, i64, Option<String>),
+    Route {
+        key: usize,
+        repertoire: String,
+        line: String,
+        color: String,
+        revision: i64,
+        arrival: Option<String>,
+        root_position: String,
+        moves: Vec<u8>,
+        prompts: usize,
+    },
     Position(usize, usize, Option<String>, i64, i64, bool, bool, String),
     Anchor(String, usize),
     Setup(String, i64, String),
@@ -293,11 +310,24 @@ pub fn stage(db: &mut Connection, day: &str, generation: i64, rows: &[StageRow])
     let tx = db.transaction_with_behavior(Immediate)?;
     for row in rows {
         match row {
-            StageRow::Route(key, repertoire, line, color, revision, arrival) => {
+            StageRow::Route {
+                key,
+                repertoire,
+                line,
+                color,
+                revision,
+                arrival,
+                root_position,
+                moves,
+                prompts,
+            } => {
                 tx.execute(
-                    "INSERT INTO opening_root_route VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    "INSERT INTO opening_root_route
+                     (day,generation,route,repertoire,line,color,revision,arrival,root_position,moves,prompts)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                     (
                         day, generation, key, repertoire, line, color, revision, arrival,
+                        root_position, moves, prompts,
                     ),
                 )?;
             }
@@ -533,5 +563,11 @@ pub fn prune(db: &Connection, day: &str) -> Result<()> {
             [day],
         )?;
     }
+    db.execute(
+        "DELETE FROM opening_route_completion WHERE (day,repertoire,color,root_position,moves) IN (
+            SELECT day,repertoire,color,root_position,moves FROM opening_route_completion
+            WHERE day<date(?1,'-1 day') ORDER BY day,repertoire,color,root_position,moves LIMIT 16)",
+        [day],
+    )?;
     Ok(())
 }

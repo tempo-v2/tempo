@@ -55,16 +55,132 @@ async function proxy() {
   return { server, url: "http://127.0.0.1:" + server.address().port };
 }
 
-async function move(page, uci) {
+async function move(page, uci, color = "white") {
   const board = page.locator("cg-board");
   await board.scrollIntoViewIfNeeded();
   const box = await board.boundingBox();
   for (const square of [uci.slice(0, 2), uci.slice(2, 4)]) {
-    const x = box.x + (square.charCodeAt(0) - 97 + .5) * box.width / 8;
-    const y = box.y + (8.5 - Number(square[1])) * box.height / 8;
+    const file = square.charCodeAt(0) - 97;
+    const rank = Number(square[1]);
+    const x = box.x + (color === "black" ? 7.5 - file : file + .5) * box.width / 8;
+    const y = box.y + (color === "black" ? rank - .5 : 8.5 - rank) * box.height / 8;
     if (phone) await page.touchscreen.tap(x, y);
     else await page.mouse.click(x, y);
   }
+}
+
+function pieceAt(page, square, piece) {
+  return page.waitForFunction(([square, piece]) =>
+    [...document.querySelectorAll("cg-board piece")]
+      .some(element => element.cgKey === square && element.cgPiece === piece), [square, piece]);
+}
+
+async function alternateAndTail(page, base) {
+  await page.goto(base);
+  await button(page, "Reveal move").waitFor();
+  let original;
+  await page.route(path, async route => {
+    original = route.request().postDataJSON();
+    assert.equal((await route.fetch()).status(), 200);
+    await route.abort();
+  }, { times: 1 });
+  await move(page, "d2d4");
+  await button(page, "Retry").waitFor();
+  assert.equal(assessed(), 1);
+  const recovered = waitForAction(page, "play");
+  const retry = button(page, "Retry");
+  await (phone ? retry.tap() : retry.click());
+  const replay = await recovered;
+  assert.deepEqual(replay.request().postDataJSON(), original);
+  assert.equal((await replay.json()).view.opening.feedback.return_to_route, true);
+  await page.getByText("Accepted reply. Play the saved move to continue.", { exact: true }).waitFor();
+  await page.reload();
+  await page.getByText("Play e4", { exact: true }).waitFor();
+  await pieceAt(page, "d2", "white pawn");
+  const originalBoard = await page.locator("cg-board").elementHandle();
+
+  const returned = waitForAction(page, "play");
+  const advanced = waitForAction(page, "advance");
+  await move(page, "e2e4");
+  assert.equal((await (await returned).json()).view.opening.feedback.rating, null);
+  assert.equal((await (await advanced).json()).view.opening.role, "recall");
+  await page.getByText("Recall · a miss schedules a review", { exact: true }).waitFor();
+  const tail = waitForAction(page, "advance");
+  await move(page, "g1f3");
+  assert.equal((await (await tail).json()).view.opening.index, 2);
+  await page.getByText("Recall · a miss schedules a review", { exact: true }).waitFor();
+  const missed = waitForAction(page, "play");
+  await move(page, "f1c4");
+  assert.equal((await (await missed).json()).view.opening.feedback.rating, "Again");
+  await page.getByText("Play Bb5", { exact: true }).waitFor();
+  const finish = waitForAction(page, "play");
+  await move(page, "f1b5");
+  const complete = (await (await finish).json()).view.opening;
+  assert.equal(complete.phase, "complete");
+  assert.deepEqual(complete.feedback.moves, ["f1b5", "a7a6"]);
+  await pieceAt(page, "a6", "black pawn");
+  assert.ok(await page.evaluate(board => board === document.querySelector("cg-board"), originalBoard));
+  assert.equal(assessed(), 2);
+  assert.equal(nextDay(), 1);
+  assert.equal(sql("SELECT count(*) FROM opening_route_completion"), 1);
+  await originalBoard.dispose();
+}
+
+async function branchPlaythrough(page, base) {
+  const commands = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/api/study/opening-line")) commands.push(request.postDataJSON().action);
+  });
+  const next = page.waitForResponse(response => response.url().endsWith("/api/study/next"));
+  await page.goto(base);
+  const response = await next.catch(async error => {
+    console.error(mode, scenario, await page.locator("body").innerText());
+    throw error;
+  });
+  assert.equal(response.status(), 200, await response.text());
+  const issued = await response.json();
+  assert.equal(issued.opening.index, 1);
+  assert.equal(issued.opening.arrival.movement, "g8f6");
+  await pieceAt(page, "f6", "black knight");
+  await page.getByText("Recall · a miss schedules a review", { exact: true }).waitFor();
+  assert.deepEqual(commands, []);
+  const transposition = waitForAction(page, "advance");
+  await move(page, "g1f3");
+  assert.equal((await (await transposition).json()).view.opening.role, "rehearsal");
+  await page.getByText("Practice · ungraded", { exact: true }).waitFor();
+  const review = waitForAction(page, "advance");
+  await move(page, "c2c4");
+  assert.equal((await (await review).json()).view.opening.role, "scheduled");
+  await page.getByText("Scheduled review", { exact: true }).waitFor();
+  const finish = waitForAction(page, "play");
+  await move(page, "b1c3");
+  assert.equal((await (await finish).json()).view.opening.phase, "complete");
+  assert.deepEqual(commands.filter(command => command.kind === "play").map(command => command.movement),
+    ["g1f3", "c2c4", "b1c3"]);
+  assert.equal(assessed(), 4);
+  assert.equal(sql("SELECT count(*) FROM opening_route_completion"), 2);
+}
+
+async function blackBranch(page, base) {
+  const next = page.waitForResponse(response => response.url().endsWith("/api/study/next"));
+  await page.goto(base);
+  const response = await next;
+  assert.equal(response.status(), 200, await response.text());
+  const issued = await response.json();
+  assert.equal(issued.color, "black");
+  assert.equal(issued.opening.index, 0);
+  assert.equal(issued.opening.arrival, undefined);
+  await pieceAt(page, "e4", "white pawn");
+  await page.getByText("Practice · ungraded", { exact: true }).waitFor();
+  const nextPrompt = waitForAction(page, "advance");
+  await move(page, "c7c5", "black");
+  assert.equal((await (await nextPrompt).json()).view.opening.role, "scheduled");
+  await page.getByText("Scheduled review", { exact: true }).waitFor();
+  const finish = waitForAction(page, "play");
+  await move(page, "d7d6", "black");
+  assert.equal((await (await finish).json()).view.opening.phase, "complete");
+  assert.equal(assessed(), 2);
+  assert.equal(sql("SELECT count(*) FROM opening_route_completion"), 2);
 }
 
 async function openingPlayback(page, base, desktop) {
@@ -261,9 +377,15 @@ async function unavailableReview(page) {
   const finished = waitForAction(page, "play");
   await move(page, "b1c3");
   const { opening } = (await (await finished).json()).view;
-  assert.equal(opening.phase, "complete");
+  assert.equal(opening.phase, "correction");
   assert.equal(opening.feedback.rating, "Good");
   assert.equal(opening.feedback.review_move, null);
+  await page.getByText("Play Nf3", { exact: true }).waitFor();
+  const returned = waitForAction(page, "play");
+  await move(page, "g1f3");
+  const completed = (await (await returned).json()).view.opening;
+  assert.equal(completed.phase, "complete");
+  assert.equal(completed.feedback.rating, null);
   await page.getByText("Review is unavailable for the marked move.", { exact: true }).waitFor();
   await noCompletionControls(page);
   await page.waitForTimeout(900);
@@ -699,6 +821,9 @@ async function journey(base) {
         const desktop = phone && scenario === "playback" ? await browser.newPage() : page;
         await openingPlayback(page, base, desktop);
       } else if (scenario === "correction") await finalCorrection(page, base);
+      else if (scenario === "alternate-tail") await alternateAndTail(page, base);
+      else if (scenario === "branch") await branchPlaythrough(page, base);
+      else if (scenario === "black-branch") await blackBranch(page, base);
       else if (["recovered", "recovery-retry", "recovery-ack-retry", "recovery-ack-navigation"].includes(scenario)) {
         await recoverLeave(page, base, scenario);
       } else if (["leave-navigation", "leave-in-flight-remount"].includes(scenario)) {
