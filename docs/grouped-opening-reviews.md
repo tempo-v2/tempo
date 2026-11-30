@@ -23,6 +23,21 @@ new slot and its mix transition. Repeat fillers use normal Queue accounting.
 Fresh filler placement can wait behind a route's next window or prospective
 introductions while the repeat, spacing draw and grade are already durable.
 
+An issued rooted Teach pins its exact reply version in the opening planner,
+just like an issued direct introduction. A replan can retain selected
+descendants with that pending prerequisite. Issuing a descendant still
+requires the parent's accepted Learning record and charges only its own slot.
+A rooted Advance into a guided introduction checks the same Study day and
+the addressed authored reply, then uses the published opening lane and that
+slot's selected parents. A missing or stale lane returns `study_preparing`
+with the existing HTTP 503. The Advance transaction rolls back, retaining
+the accepted previous move and its receipt, current line cursor and original
+command identity. The existing daily worker owns publication. Once current,
+the lane can authorize that slot or confirm it is no longer eligible.
+The browser serializes up to three visible retries and keeps the journaled
+Advance available for manual retry and recovery on reload. It renders
+optional Study counts independently of progression.
+
 Blind exposure is scoped to dataset, local day and the exact issued card reply
 version. Ungraded setup without a card uses the saved repertoire, canonical
 position and authored move. A transposition can share the same assessed reply

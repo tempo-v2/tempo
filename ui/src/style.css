@@ -28,6 +28,9 @@ a { color: #305c40; }
 .split { display: grid; align-items: start; grid-template-columns: minmax(0, 1.4fr) minmax(16rem, 1fr); gap: 2rem; }
 .study { display: grid; align-items: start; grid-template-columns: minmax(0, 570px) minmax(16rem, 1fr); gap: 2rem; }
 .study-panel { min-width: 0; overflow-wrap: anywhere; }
+.study-queue-summary > p, .study-queue-summary > small { min-block-size: 1.45em; }
+.study-queue-summary > small { display: block; }
+.opening-instruction { min-block-size: 1.45em; }
 html:has(.study) { scrollbar-gutter: stable; }
 .board-shell { width: min(100%, 570px); }
 .pack-theme { display: grid; gap: .25rem; }

@@ -118,6 +118,103 @@ impl Fixture {
 }
 
 #[test]
+fn republishing_openings_retains_dependents_of_a_pending_rooted_teach() -> Result<()> {
+    let mut f = Fixture::new(&[])?;
+    f.db.execute(
+        "DELETE FROM learning WHERE card_id IN (?1,?2)",
+        (&f.cards[0], &f.cards[1]),
+    )?;
+    f.prepare()?;
+    let first = f.next()?;
+    assert_eq!(first["opening"]["guide"], "e2e4");
+    assert_eq!(first["opening"]["prompts"], 2);
+    f.db.execute("UPDATE daily_day SET openings_version=NULL", [])?;
+    f.prepare()?;
+    assert_eq!(
+        f.db.query_row(
+            "SELECT n.waiting,n.committed
+             FROM daily_day d JOIN daily_new n ON (n.day,n.generation)=(d.day,d.opening_new_head)
+             WHERE n.card_id=?1",
+            [&f.cards[1]],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+        )?,
+        (1, false)
+    );
+    let accepted = f.play(&first, "e2e4")?;
+    assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+    let next = f.advance(&accepted)?;
+    assert_eq!(next["opening"]["run"], first["opening"]["run"]);
+    assert_eq!(next["opening"]["guide"], "g1f3");
+    let completed = f.play(&next, "g1f3")?;
+    assert_eq!(completed["opening"]["phase"], "complete");
+    assert_eq!(completed["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(
+        f.db.query_row("SELECT opening_charged FROM daily_day", [], |r| r
+            .get::<_, u32>(0))?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn rooted_teach_advance_waits_for_a_current_opening_lane() -> Result<()> {
+    for retained in [true, false] {
+        let mut f = Fixture::new(&[])?;
+        f.db.execute(
+            "DELETE FROM learning WHERE card_id IN (?1,?2)",
+            (&f.cards[0], &f.cards[1]),
+        )?;
+        f.prepare()?;
+        let first = f.next()?;
+        assert_eq!(first["opening"]["guide"], "e2e4");
+        f.db.execute("UPDATE daily_day SET openings_version=NULL", [])?;
+        let accepted = f.play(&first, "e2e4")?;
+        assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+        let advance = f.input(&accepted, json!({"kind":"advance"}));
+        let schedule = f.schedules()?;
+        let error = f.command_at(advance.clone(), f.now).unwrap_err();
+        assert!(error.is::<daily_store::Preparing>());
+        assert_eq!(serde_json::to_value(current(&f.db)?.unwrap())?, accepted);
+        assert_eq!(f.schedules()?, schedule);
+        assert_eq!(
+            f.db.query_row("SELECT opening_charged FROM daily_day", [], |r| r
+                .get::<_, u32>(0))?,
+            1
+        );
+        assert_eq!(
+            f.db.query_row("SELECT count(*) FROM opening_line_receipt", [], |r| r
+                .get::<_, u32>(0))?,
+            1
+        );
+
+        f.prepare()?;
+        // An unrelated lane can be stale while the opening lane is current.
+        f.db.execute("UPDATE daily_day SET tactics_version=NULL", [])?;
+        if !retained {
+            f.db.execute("DELETE FROM daily_new WHERE card_id=?1", [&f.cards[1]])?;
+        }
+        let resumed = f.command_at(advance.clone(), f.now)?;
+        assert_eq!(f.command_at(advance, f.now)?, resumed);
+        assert_eq!(resumed["opening"]["run"], first["opening"]["run"]);
+        assert_eq!(f.schedules()?, schedule);
+        if retained {
+            assert_eq!(resumed["opening"]["guide"], "g1f3");
+            let completed = f.play(&resumed, "g1f3")?;
+            assert_eq!(completed["opening"]["phase"], "complete");
+            assert_eq!(completed["opening"]["feedback"]["rating"], "Good");
+        } else {
+            assert_eq!(resumed["opening"]["phase"], "changed");
+        }
+        assert_eq!(
+            f.db.query_row("SELECT opening_charged FROM daily_day", [], |r| r
+                .get::<_, u32>(0))?,
+            if retained { 2 } else { 1 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn continuous_due_reviews_each_grade_and_only_those_move_learning() -> Result<()> {
     let mut f = Fixture::new(&[1, 3, 5])?;
     f.prepare()?;
@@ -538,10 +635,12 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (false, "queued-next-other-tab", ""),
         (false, "stale-complete-other-tab", ""),
         (true, "teach", ""),
+        (false, "teach-preparing", ""),
+        (true, "teach-preparing", ""),
     ] {
         let mut fixture = Fixture::new(match scenario {
             "line" => &[1, 3, 5],
-            "teach" => &[],
+            "teach" | "teach-preparing" => &[],
             _ => &[0, 1],
         })?;
         if scenario == "unavailable" {
@@ -553,7 +652,12 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
             fixture
                 .db
                 .execute("DELETE FROM learning WHERE card_id=?1", [&fixture.cards[0]])?;
-        };
+        } else if scenario == "teach-preparing" {
+            fixture.db.execute(
+                "DELETE FROM learning WHERE card_id IN (?1,?2)",
+                (&fixture.cards[0], &fixture.cards[1]),
+            )?;
+        }
         fixture.prepare()?;
         if matches!(
             scenario,

@@ -14,7 +14,7 @@ function readPending() {
   }
 }
 
-export function StudyAddNew({ day, dataset, refreshCounts }) {
+export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
   const [open, setOpen] = useState(false);
   const [kind, setKind] = useState("opening");
   const [quantity, setQuantity] = useState("5");
@@ -103,7 +103,7 @@ export function StudyAddNew({ day, dataset, refreshCounts }) {
 
   function submit(event) {
     event.preventDefault();
-    if (current.current || !day || !dataset) return;
+    if (current.current || !day || !dataset || !ready) return;
     const amount = Number(quantity);
     if (!Number.isInteger(amount) || amount < 1 || amount > 4294967295) return;
     const request = crypto.randomUUID().replaceAll("-", "");
@@ -131,7 +131,7 @@ export function StudyAddNew({ day, dataset, refreshCounts }) {
       </select></label>
       <label>Extra cards today <input type="number" required min="1" max="4294967295" step="1"
         value={quantity} onChange={event => setQuantity(event.target.value)} /></label>
-      <button type="submit">Add cards</button>
+      <button type="submit" disabled={!ready}>Add cards</button>
     </form>}
     {(command || status) && <span role="status">{status || "Preparing additional cards…"}</span>}
     {command && failed && <button type="button" onClick={() => {
