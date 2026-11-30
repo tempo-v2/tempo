@@ -219,7 +219,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     return () => request.abort();
   }, [index, theme, refresh, retryPacks, playing]);
   useEffect(() => {
-    if (selected === null || (playing && members !== null) || !index?.revision) return;
+    if (selected === null || (playing && members) || !index?.revision) return;
     const request = new AbortController();
     setMembersIssue("");
     async function load() {
@@ -262,7 +262,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     if (members?.some((item) => item.puzzle === next.puzzle && !item.done)) {
       setPacks((old) => old?.map((pack) => pack.band === selected ? { ...pack, done: pack.done + 1 } : pack));
     }
-    setMembers((old) => old?.map((item) => item.puzzle === next.puzzle ? { ...item, done: true, resume: false } : item));
+    setMembers((old) => old && old.map((item) => item.puzzle === next.puzzle ? { ...item, done: true, resume: false } : item));
     setPendingPlays((old) => old.filter((item) => item.play !== next.play));
   }
   async function loadMorePacks() {
