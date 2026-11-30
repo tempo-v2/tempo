@@ -69,9 +69,9 @@ insertion untouched.
 Study shows the submitted move after Good and the solution after Again.
 After a brief pause, a newly accepted Good loads the next card. If that
 load fails, Retry sends only Next. Returning to a saved answer shows its
-result without advancing. Board sounds are browser-local and can be
-changed in Settings. Game, opening, and puzzle PGN uploads accept up
-to 64 MiB. Games parses archives one game at a time.
+result without advancing. Board sounds can be changed in Settings on
+desktop and private web. Each browser origin saves its own sound preference.
+Game, opening, and puzzle PGN uploads accept up to 64 MiB. Games parses archives one game at a time.
 
 Use **Capture** in the header or beside **Puzzle library** to paste a
 Chess.com puzzle PGN, a Lichess puzzle PGN, or a Lichess puzzle ID. A
