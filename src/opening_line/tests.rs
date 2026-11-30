@@ -958,11 +958,12 @@ fn committed_setup_omits_pending_original_moves_and_alternate_returns_to_the_rou
     assert_eq!(review::counts(&mut f.db)?.unwrap()["reviews"], 2);
     assert_eq!(
         f.db.query_row(
-            "SELECT movement FROM opening_root_seen WHERE identity=?1",
+            "SELECT group_concat(movement) FROM
+               (SELECT movement FROM opening_root_seen WHERE identity=?1 ORDER BY movement)",
             [&f.cards[0]],
             |r| r.get::<_, String>(0),
         )?,
-        "d2d4"
+        "d2d4,e2e4"
     );
     let schedules = f.schedules()?;
     let writes = f.db.total_changes();
@@ -977,6 +978,80 @@ fn committed_setup_omits_pending_original_moves_and_alternate_returns_to_the_rou
     );
     assert_eq!(f.schedules()?, schedules);
     assert_eq!(f.advance(&corrected)?["opening"]["index"], 1);
+    Ok(())
+}
+
+#[test]
+fn leaving_an_alternate_correction_keeps_its_shown_reply_out_of_blind_recall() -> Result<()> {
+    let mut f = Fixture::with_route(&[0, 1], &OPENING[..5])?;
+    let repertoire: String = f.db.query_row(
+        "SELECT repertoire_id FROM active_cards WHERE id=?1",
+        [&f.cards[0]],
+        |r| r.get(0),
+    )?;
+    catalog::apply_opening(
+        &f.db,
+        &catalog::prepare_opening(&catalog::OpeningInput {
+            name: "A later branch".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::Route {
+                fen: String::new(),
+                moves: ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            },
+        })?,
+        Some(&repertoire),
+        false,
+    )?;
+    f.db.execute(
+        "INSERT INTO learning
+         SELECT c.id,3.0,5.0,?1,CASE c.answers WHEN json_array('d2d4') THEN ?2 ELSE ?3 END
+         FROM active_cards c WHERE NOT EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id)",
+        (f.now - 172_800, f.now - 10, f.now + 86_400),
+    )?;
+    f.db.execute(
+        r#"UPDATE cards SET answers='["e2e4","d2d4"]' WHERE id=?1"#,
+        [&f.cards[0]],
+    )?;
+    f.prepare()?;
+    let prompt = f.next()?;
+    let accepted = f.play(&prompt, "d2d4")?;
+    assert_eq!(accepted["opening"]["guide"], "e2e4");
+    f.send(&accepted, json!({"kind":"leave"}))?;
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_route_completion", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        0
+    );
+
+    let original = f.next()?;
+    assert_eq!(original["activity_mode"], "single_answer");
+    let attempt = original["attempt"].as_i64().unwrap();
+    review::answer(
+        &mut f.db,
+        study::AnswerIntentV1 {
+            dataset: f.dataset.clone(),
+            attempt,
+            action: AnswerAction::Play("g1f3".into()),
+        },
+    )?;
+    let branch = serde_json::to_value(review::next(
+        &mut f.db,
+        study::Next {
+            after: Some(attempt),
+            dataset: Some(f.dataset.clone()),
+        },
+    )?)?;
+    assert_eq!(branch["opening"]["index"], 0);
+    assert_eq!(branch["opening"]["role"], "rehearsal");
+    let schedules = f.schedules()?;
+    let miss = f.play(&branch, "c2c4")?;
+    assert!(miss["opening"]["feedback"]["rating"].is_null());
+    assert_eq!(f.schedules()?, schedules);
     Ok(())
 }
 

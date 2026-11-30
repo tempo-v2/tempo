@@ -128,6 +128,15 @@ impl Run {
             .rooted
             .as_ref()
             .map_or(step.card.as_str(), |root| &root.fact.identity);
+        if feedback.return_to_route {
+            opening_review_store::mark_presented(
+                db,
+                day,
+                identity,
+                step.availability,
+                &step.movement,
+            )?;
+        }
         opening_review_store::mark_presented(db, day, identity, step.availability, movement)
     }
 }
@@ -569,25 +578,11 @@ fn advance(db: &Connection, run: &mut Run, now: i64) -> Result<()> {
     )?;
     if run.phase == Phase::Correction {
         let step = run.step();
-        let returning = run
-            .feedback
-            .as_ref()
-            .is_some_and(|feedback| feedback.return_to_route);
-        if returning {
-            let root = run.rooted.as_ref().expect("Returning to an authored route");
-            opening_review_store::mark_presented(
-                db,
-                &key,
-                &root.fact.identity,
-                step.availability,
-                &step.movement,
-            )?;
-        }
         let moves = std::iter::once(step.movement.clone())
             .chain(step.opponent.clone())
             .collect::<Vec<_>>();
         let feedback = run.feedback.as_mut().expect("correction has feedback");
-        if returning {
+        if feedback.return_to_route {
             feedback.return_to_route = false;
             feedback.rating = None;
             feedback.repeat = None;

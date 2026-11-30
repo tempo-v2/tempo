@@ -163,8 +163,10 @@ fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -
             .optional()?;
         if let Some(neighbor) = neighbor {
             let common = moves
-                .chunks_exact(plan::MOVE_BYTES)
-                .zip(neighbor.chunks_exact(plan::MOVE_BYTES))
+                .as_chunks::<{ plan::MOVE_BYTES }>()
+                .0
+                .iter()
+                .zip(neighbor.as_chunks::<{ plan::MOVE_BYTES }>().0)
                 .take_while(|(a, b)| a == b)
                 .count();
             shared = shared.max(common);

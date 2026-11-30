@@ -377,9 +377,15 @@ async function unavailableReview(page) {
   const finished = waitForAction(page, "play");
   await move(page, "b1c3");
   const { opening } = (await (await finished).json()).view;
-  assert.equal(opening.phase, "complete");
+  assert.equal(opening.phase, "correction");
   assert.equal(opening.feedback.rating, "Good");
   assert.equal(opening.feedback.review_move, null);
+  await page.getByText("Play Nf3", { exact: true }).waitFor();
+  const returned = waitForAction(page, "play");
+  await move(page, "g1f3");
+  const completed = (await (await returned).json()).view.opening;
+  assert.equal(completed.phase, "complete");
+  assert.equal(completed.feedback.rating, null);
   await page.getByText("Review is unavailable for the marked move.", { exact: true }).waitFor();
   await noCompletionControls(page);
   await page.waitForTimeout(900);
