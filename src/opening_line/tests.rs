@@ -738,7 +738,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         let app = Arc::new(crate::Runtime::new(
             database.clone(),
             crate::writer::Writer::start(fixture.db, None)?,
-            crate::uploads::Staging::start(&database)?,
+            Some(crate::uploads::Staging::start(&database)?),
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

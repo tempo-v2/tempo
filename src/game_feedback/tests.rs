@@ -1,4 +1,9 @@
 use super::*;
+
+fn request(db: &mut Connection, pair: Pair, input: Request) -> Result<Status> {
+    super::request(db, pair, input, &crate::jobs::Admission::Enabled)
+}
+
 use crate::{
     catalog::{OpeningInput, save_opening},
     db::Database,
@@ -603,6 +608,7 @@ fn coalesces_before_admission_and_keeps_import_capacity_separate() -> Result<()>
             provider: "archive".into(),
             operation: "scan".into(),
         }),
+        &crate::jobs::Admission::Enabled,
     )?;
     Ok(())
 }

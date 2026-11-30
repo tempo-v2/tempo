@@ -132,9 +132,16 @@ fn active_user_job(
         .optional()?)
 }
 
-pub fn start(db: &mut Connection, input: NewJob) -> Result<i64> {
+pub fn start(
+    db: &mut Connection,
+    input: NewJob,
+    admission: &crate::jobs::Admission,
+) -> Result<i64> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    check_user_job_capacity(&tx)?;
+    let ready = admission.check();
+    if ready.is_ok() {
+        check_user_job_capacity(&tx)?;
+    }
     let (provider, operation, username, upload) = match input {
         NewJob::Command(input) => {
             let username = match (input.provider.as_str(), input.operation.as_str()) {
@@ -156,6 +163,8 @@ pub fn start(db: &mut Connection, input: NewJob) -> Result<i64> {
         }
         NewJob::Upload { username, file } => ("pgn".into(), "upload".into(), username, Some(file)),
     };
+    ready?;
+    admission.check()?;
     let id = enqueue_import(&tx, &provider, &username, &operation, upload.as_deref())?;
     tx.commit()?;
     Ok(id)
@@ -583,6 +592,10 @@ impl JobReads {
 }
 #[cfg(test)]
 mod tests {
+    fn start(db: &mut Connection, input: NewJob) -> Result<i64> {
+        super::start(db, input, &crate::jobs::Admission::Enabled)
+    }
+
     use super::*;
 
     #[test]
