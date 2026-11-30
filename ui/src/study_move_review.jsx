@@ -411,7 +411,7 @@ function LargeEditApproval({ preview, disabled, deliver }) {
     }
   }
 
-  if (!preview.large_available) return <p>This edit exceeds the background save limit. Preview a smaller edit.</p>;
+  if (!preview.large_available) return <p>This edit is estimated to exceed the background save limit. Preview a smaller edit.</p>;
   if (!reviewing) return <>
     <p>This edit exceeds the regular save limit.</p>
     <button disabled={disabled} onClick={() => setReviewing(true)}>Review each change</button>
