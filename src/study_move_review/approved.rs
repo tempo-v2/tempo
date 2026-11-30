@@ -25,6 +25,15 @@ impl std::fmt::Display for Deadline {
 impl std::error::Error for Deadline {}
 
 #[derive(Debug)]
+pub struct WorkerUnavailable;
+impl std::fmt::Display for WorkerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Background opening edits are unavailable. This edit was not queued.")
+    }
+}
+impl std::error::Error for WorkerUnavailable {}
+
+#[derive(Debug)]
 pub struct RequiresPreview;
 impl std::fmt::Display for RequiresPreview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -50,11 +59,20 @@ pub struct Approval {
     approved: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
     dataset: String,
     command: String,
+}
+
+impl Approval {
+    fn address(&self) -> Status {
+        Status {
+            dataset: self.edit.basis.address.dataset.clone(),
+            command: self.command.clone(),
+        }
+    }
 }
 
 fn identity(edit: &Edit, replacement: &Replacement) -> Result<String> {
@@ -121,10 +139,7 @@ pub(super) async fn prepare_review<T: Send + 'static>(
         move || {
             let check = || check_deadline(deadline);
             check()?;
-            let mut db = Database::read_with_busy_timeout(
-                &database,
-                WAIT.min(deadline.saturating_duration_since(Instant::now())),
-            )?;
+            let mut db = Database::read_with_busy_timeout(&database, Duration::ZERO)?;
             db.progress_handler(1000, Some(move || Instant::now() >= deadline));
             let result = work(&mut db, &check);
             check()?;
@@ -223,40 +238,56 @@ pub async fn submit(
         )));
     }
     input.approved.sort_unstable();
-    let address = Status {
-        dataset: input.edit.basis.address.dataset.clone(),
-        command: input.command.clone(),
-    };
+    let address = input.address();
     let prepared = prepare_review(&slots, database, move |db, check| {
         let payload = serde_json::to_string(&input)?;
         let tx = db.transaction()?;
         if let Some(reply) = prior(&tx, &address, &payload)? {
             return Ok(Err(reply));
         }
-        ensure!(approved_edits_available, writer::Unavailable);
+        ensure!(approved_edits_available, WorkerUnavailable);
         let replacement = validate(&tx, &input, false, check)?;
         ensure!(replacement.over_budget, RequiresPreview);
-        Ok(Ok((address, payload, input.edit)))
+        Ok(Ok((address, payload, input.edit, replacement)))
     })
     .await?;
-    let (address, payload, edit) = match prepared {
+    let (address, payload, edit, replacement) = match prepared {
         Ok(prepared) => prepared,
         Err(reply) => return Ok(Json(reply)),
     };
     crate::application::accept(&writer, move |db| {
-        if let Some(reply) = prior(db, &address, &payload)? {
-            return Ok(reply);
-        }
-        matching(db, &edit.basis)?;
-        let inserted = db.execute(
-            "INSERT INTO approved_opening_edit(dataset,command,payload,state)
-             VALUES(?1,?2,?3,'queued') ON CONFLICT DO NOTHING",
-            params![address.dataset, address.command, payload],
-        )?;
-        ensure!(inserted == 1, writer::Unavailable);
-        state(db, &address)
+        accept_prepared(db, &address, &payload, &edit, &replacement)
     })
     .await
+}
+
+fn accept_prepared(
+    db: &Connection,
+    address: &Status,
+    payload: &str,
+    edit: &Edit,
+    replacement: &Replacement,
+) -> Result<Value> {
+    if let Some(reply) = prior(db, address, payload)? {
+        return Ok(reply);
+    }
+    matching(db, &edit.basis)?;
+    // The single writer owns the repeat-obligation facts used by both limits.
+    ensure!(
+        !replacement.fits(db, catalog::ONLINE_WRITE_LIMIT)?,
+        RequiresPreview
+    );
+    ensure!(
+        replacement.fits(db, LIMIT)?,
+        opening_replacement::OverBudget
+    );
+    let inserted = db.execute(
+        "INSERT INTO approved_opening_edit(dataset,command,payload,state)
+         VALUES(?1,?2,?3,'queued') ON CONFLICT DO NOTHING",
+        params![address.dataset, address.command, payload],
+    )?;
+    ensure!(inserted == 1, writer::Unavailable);
+    state(db, address)
 }
 
 fn publish(
@@ -277,7 +308,7 @@ fn publish(
         check,
     )?;
     ensure!(
-        finish(&tx, input, "saved", None)? == 1,
+        finish(&tx, &input.address(), "saved", None)? == 1,
         "Approved edit is no longer queued."
     );
     ensure!(
@@ -289,29 +320,38 @@ fn publish(
     Ok(())
 }
 
-fn finish(db: &Connection, input: &Approval, state: &str, error: Option<&str>) -> Result<usize> {
-    if crate::db::dataset(db)? != input.edit.basis.address.dataset {
+fn finish(db: &Connection, address: &Status, state: &str, error: Option<&str>) -> Result<usize> {
+    if crate::db::dataset(db)? != address.dataset {
         return Ok(0);
     }
     Ok(db.execute(
         "UPDATE approved_opening_edit SET state=?3,error=?4
          WHERE dataset=?1 AND command=?2 AND state IN ('queued','applying')",
-        params![
-            input.edit.basis.address.dataset,
-            input.command,
-            state,
-            error
-        ],
+        params![address.dataset, address.command, state, error],
     )?)
+}
+
+fn metered_write<T>(
+    db: &mut Connection,
+    deadline: Instant,
+    work: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    check_deadline(deadline)?;
+    db.busy_timeout(Duration::ZERO)?;
+    db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+    let result = work(db);
+    db.progress_handler(0, None::<fn() -> bool>);
+    db.busy_timeout(WAIT)?;
+    result
 }
 
 fn run_one(
     database: &std::path::Path,
     writer: &writer::Writer,
     shutdown: &watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<Option<Status>> {
     let deadline = Instant::now() + ATTEMPT;
-    let mut db = Database::read_with_busy_timeout(database, WAIT)?;
+    let mut db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
     let preparation_deadline = deadline - WAIT;
     db.progress_handler(1000, Some(move || Instant::now() >= preparation_deadline));
     let tx = db.transaction()?;
@@ -321,44 +361,64 @@ fn run_one(
         [dataset], |r| r.get(0),
     ).optional()?;
     let Some(payload) = pending else {
-        return Ok(());
+        return Ok(None);
     };
     let input: Approval =
         serde_json::from_str(&payload).context("Invalid retained opening approval")?;
     drop(tx);
-    let claimed = input.clone();
+    let address = input.address();
+    let claimed = address.clone();
     let started =
         writer.recovery_until((Instant::now() + WAIT).min(deadline), shutdown, move |db| {
-            Ok(finish(db, &claimed, "applying", None)? == 1)
+            metered_write(db, deadline, |db| {
+                Ok(finish(db, &claimed, "applying", None)? == 1)
+            })
         })?;
     if !started {
-        return Ok(());
+        return Ok(None);
     }
+
     let tx = db.transaction()?;
     let prepared = validate(&tx, &input, true, &|| check_deadline(preparation_deadline));
     drop(tx);
+    let replacement = match prepared {
+        Ok(replacement) => replacement,
+        Err(error) => {
+            eprintln!("Approved opening edit preparation failed: {error:#}");
+            return Ok(Some(address));
+        }
+    };
     writer.recovery_until((Instant::now() + WAIT).min(deadline), shutdown, move |db| {
-        db.busy_timeout(Duration::ZERO)?;
-        db.progress_handler(1000, Some(move || Instant::now() >= deadline));
-        let result = match &prepared {
-            _ if Instant::now() >= deadline => {
-                Err(anyhow::anyhow!("Approved edit exceeded its deadline."))
+        let result = metered_write(db, deadline, |db| {
+            publish(db, &input, &replacement, &|| check_deadline(deadline))
+        });
+        match result {
+            Ok(()) => Ok(None),
+            Err(error) => {
+                eprintln!("Approved opening edit failed: {error:#}");
+                Ok(Some(address.clone()))
             }
-            Ok(replacement) => publish(db, &input, replacement, &|| check_deadline(deadline)),
-            Err(error) => Err(anyhow::anyhow!("{error:#}")),
-        };
-        db.progress_handler(0, None::<fn() -> bool>);
-        db.busy_timeout(WAIT)?;
-        if let Err(error) = result {
-            eprintln!("Approved opening edit failed: {error:#}");
+        }
+    })
+}
+
+fn settle_failure(
+    writer: &writer::Writer,
+    shutdown: &watch::Receiver<bool>,
+    address: &Status,
+) -> Result<()> {
+    let deadline = Instant::now() + WAIT;
+    let address = address.clone();
+    writer.recovery_until(deadline, shutdown, move |db| {
+        metered_write(db, deadline, |db| {
             finish(
                 db,
-                &input,
+                &address,
                 "failed",
                 Some("The approved edit was not applied. Preview it again."),
             )?;
-        }
-        Ok(())
+            Ok(())
+        })
     })
 }
 
@@ -372,11 +432,16 @@ pub fn start(
         .name("tempo-approved-opening-edit".into())
         .spawn(move || {
             let _runtime = runtime.enter();
+            let mut failure = None;
             while !*shutdown.borrow() {
-                if let Err(error) = run_one(&database, &writer, &shutdown)
-                    && !error.is::<writer::Unavailable>()
-                {
-                    eprintln!("Approved opening edit recovery failed: {error:#}");
+                let turn = match &failure {
+                    Some(address) => settle_failure(&writer, &shutdown, address).map(|()| None),
+                    None => run_one(&database, &writer, &shutdown),
+                };
+                match turn {
+                    Ok(next) => failure = next,
+                    Err(error) if error.is::<writer::Unavailable>() => {}
+                    Err(error) => eprintln!("Approved opening edit recovery failed: {error:#}"),
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -446,7 +511,7 @@ mod tests {
             .err()
             .unwrap()
             .0
-            .is::<writer::Unavailable>()
+            .is::<WorkerUnavailable>()
         );
         assert_eq!(state(&db, &status_address)?["state"], "missing");
         assert!(
@@ -527,8 +592,11 @@ mod tests {
         let (stop, shutdown) = watch::channel(false);
         let worker_path = path.clone();
         let worker_writer = writer.clone();
-        tokio::task::spawn_blocking(move || run_one(&worker_path, &worker_writer, &shutdown))
-            .await??;
+        assert!(
+            tokio::task::spawn_blocking(move || run_one(&worker_path, &worker_writer, &shutdown))
+                .await??
+                .is_none()
+        );
         drop(stop);
         let db = Database::read(&path)?;
         assert_eq!(state(&db, &status_address)?["state"], "saved");
@@ -630,16 +698,21 @@ mod tests {
                     line.route.moves.push(reply);
                     catalog::save_opening(&db, &line, Some(&repertoire))?;
                 }
-                if positions.len() == 315 {
+                if positions.len() == 260 {
                     break 'branches;
                 }
             }
         }
-        assert_eq!(positions.len(), 315);
+        assert_eq!(positions.len(), 260);
         let root_position = position(&root, 0)?;
         let old = catalog::current_opening_reply(&db, &repertoire, &root_position)?.unwrap();
         let address = issue(&db, &old.id)?;
         answer(&mut db, &address)?;
+        db.execute_batch(
+            "INSERT INTO attempts(card_id) SELECT id FROM cards WHERE id NOT IN (SELECT card_id FROM attempts)
+                 ORDER BY id LIMIT 160;
+             INSERT INTO repeat_obligation SELECT id,card_id,NULL,0,5 FROM attempts WHERE result IS NULL;",
+        )?;
         let edit = Edit {
             basis: current(&db, &address)?.0,
             action: Action::Remove,
@@ -711,10 +784,24 @@ mod tests {
             approved: preview.impact.iter().map(|line| line.id.clone()).collect(),
             edit,
         };
+        let prepared = validate(&db, &approval, false, &|| Ok(()))?;
         db.execute("DELETE FROM repeat_obligation", [])?;
         let regular = plan(&db, &approval.edit)?;
         assert!(!regular.over_budget);
         assert_eq!(identity(&approval.edit, &regular)?, approval.preview);
+        let address = Status {
+            dataset: address.dataset,
+            command: approval.command.clone(),
+        };
+        let error = accept_prepared(
+            &db,
+            &address,
+            &serde_json::to_string(&approval)?,
+            &approval.edit,
+            &prepared,
+        )
+        .unwrap_err();
+        assert!(error.is::<RequiresPreview>());
         let writer = writer::Writer::start(Database::open(&path)?, None)?;
         let error = submit(path, writer, Arc::new(Semaphore::new(1)), true, approval)
             .await

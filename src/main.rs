@@ -151,6 +151,16 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self
+            .0
+            .is::<study_move_review::approved::WorkerUnavailable>()
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"code":"approved_edit_worker_unavailable","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<study_move_review::approved::Deadline>() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,

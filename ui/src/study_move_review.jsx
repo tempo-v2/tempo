@@ -19,7 +19,8 @@ function storedEdit() {
 }
 
 const terminal = new Set(["stale_study_move", "replacement_over_budget",
-  "replacement_preview_unavailable", "opening_reply_conflict", "approved_edit_failed", "approved_edit_preview_required"]);
+  "replacement_preview_unavailable", "opening_reply_conflict", "approved_edit_failed", "approved_edit_preview_required",
+  "approved_edit_worker_unavailable"]);
 
 // The saved envelope is separate from Answer recovery and from the review panel.
 export function useOpeningEdit(onSaved, enabled) {
