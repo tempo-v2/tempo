@@ -23,6 +23,7 @@ function App({ privateAccess }) {
   const [captured, setCaptured] = useState(null);
   const [game, setGame] = useState(null);
   const [draft, setDraft] = useState(null);
+  useEffect(() => sounds.watchSavedPreference(), [sounds]);
   useEffect(() => { sounds.preload(); }, [sounds]);
   useLayoutEffect(() => sounds.cancel, [sounds, page, openingTab]);
   function openGame(id, ply) { setGame({ id, ply }); setPage("Games"); }

@@ -82,8 +82,16 @@ async function journey(db, desktop, web, phone) {
     await press(button(page, "Settings"));
     const sounds = page.getByRole("checkbox", { name: "Board sounds" });
     assert.equal(await sounds.isChecked(), true);
+    const peer = await page.context().newPage();
+    await peer.goto(web);
+    await press(button(peer, "Settings"));
+    const peerSounds = checked => peer.getByRole("checkbox", { name: "Board sounds", checked });
+    await peerSounds(true).waitFor();
+    await page.bringToFront();
     await press(sounds);
     assert.equal(await sounds.isChecked(), false);
+    await peerSounds(false).waitFor();
+    await peer.close();
     assert.equal(await page.getByLabel("Opening playback speed").count(), 0);
     assert.deepEqual(settingsCalls, []);
     page.off("request", recordSettingsCall);

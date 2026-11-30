@@ -11,11 +11,14 @@ export function moveCue(move, board, ordinary = "move-self") {
   return ordinary;
 }
 
-export function createBoardSounds() {
-  let enabled = true;
-  try { enabled = localStorage.getItem(preferenceKey) !== "false"; }
-  catch { /* Keep sound usable when browser storage is unavailable. */ }
+function savedPreference() {
+  try { return localStorage.getItem(preferenceKey) !== "false"; }
+  catch { return undefined; }
+}
 
+export function createBoardSounds() {
+  let enabled = savedPreference() ?? true;
+  const listeners = new Set();
   let context;
   let resuming;
   let generation = 0;
@@ -99,14 +102,33 @@ export function createBoardSounds() {
     }).catch(() => {});
   }
 
+  function updateEnabled(value) {
+    if (value === enabled) return;
+    enabled = value;
+    if (!enabled) cancel();
+    for (const listener of listeners) listener();
+  }
+
   return {
-    get enabled() { return enabled; },
+    getEnabled: () => enabled,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    watchSavedPreference() {
+      function onStorage(event) {
+        if (event.key !== preferenceKey && event.key !== null) return;
+        const saved = savedPreference();
+        if (saved !== undefined) updateEnabled(saved);
+      }
+      window.addEventListener("storage", onStorage);
+      return () => window.removeEventListener("storage", onStorage);
+    },
     setEnabled(value) {
-      enabled = value;
       try { localStorage.setItem(preferenceKey, String(value)); }
       catch { /* Apply the preference in this tab. */ }
+      updateEnabled(value);
       if (enabled) unlock();
-      else cancel();
     },
     preload,
     unlock,

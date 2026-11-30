@@ -1,13 +1,14 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { api, readView, visibleRead } from "./api.js";
 import { openingPlaybackSpeeds } from "./opening_playback.js";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
 export function Settings({ sounds, openingPlayback, privateAccess }) {
+  const soundEnabled = useSyncExternalStore(sounds.subscribe, sounds.getEnabled);
   return <section className="settings-page"><h1>Settings</h1>
     <label className="settings-toggle">
-      <input type="checkbox" defaultChecked={sounds.enabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
+      <input type="checkbox" checked={soundEnabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
       Board sounds
     </label>
     {!privateAccess && <InstallationSettings openingPlayback={openingPlayback} />}
