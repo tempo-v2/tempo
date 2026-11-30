@@ -3,7 +3,7 @@ const { chromium, devices, webkit } = require("playwright-core");
 const assert = require("node:assert/strict");
 const { execFileSync, spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { mkdtempSync, rmSync } = require("node:fs");
+const { copyFileSync, mkdtempSync, rmSync } = require("node:fs");
 const { createServer } = require("node:net");
 const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
@@ -72,27 +72,36 @@ async function solve(page, play) {
   assert.equal((await (await terminal).json()).result.rating, "Good");
 }
 
-async function exercise(browserType, options, db, pack, band) {
+async function exercise(browserType, options, db, pack, band, refreshedPack) {
   const keys = keysAt(band);
   execFileSync(binary, ["import-lichess-packs", db, pack]);
   const port = await unusedPort();
   const origin = "http://127.0.0.1:" + port;
-  const server = spawn(binary, ["serve", db, String(port), "--no-worker"], { stdio: "ignore" });
+  let server;
   let browser;
-  try {
-    const api = async (endpoint, body) => {
-      const response = await fetch(origin + "/api/" + endpoint, body === undefined ? {} : {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-      });
-      if (!response.ok) throw new Error(await response.text());
-      return response.json();
-    };
+  async function api(endpoint, body) {
+    const response = await fetch(origin + "/api/" + endpoint, body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(await response.text());
+    return response.json();
+  }
+  async function startServer() {
+    server = spawn(binary, ["serve", db, String(port), "--no-worker"], { stdio: "ignore" });
     for (let tries = 0; ; tries++) {
-      if (await api("health").then(() => true).catch(() => false)) break;
+      if (await api("health").then(() => true).catch(() => false)) return;
       if (tries === 200) throw new Error("Fixture server did not start");
       await pause(20);
     }
-
+  }
+  async function stopServer() {
+    if (server?.exitCode === null && server.signalCode === null) {
+      server.kill();
+      await once(server, "exit");
+    }
+  }
+  try {
+    await startServer();
     const { dataset, revision } = await api("tactics/packs");
     for (const puzzle of keys.slice(2)) {
       const play = await api("tactics/plays", { dataset, revision, puzzle, request: crypto.randomUUID(), practice: false });
@@ -113,9 +122,11 @@ async function exercise(browserType, options, db, pack, band) {
     });
     const starts = [];
     const packPages = [];
+    const memberReads = [];
     page.on("request", request => {
       const url = new URL(request.url());
       if (request.method() === "POST" && url.pathname === "/api/tactics/plays") starts.push(request.postDataJSON());
+      if (url.pathname === `/api/tactics/packs/mix/${band}`) memberReads.push(url.pathname);
       if (url.pathname === "/api/tactics/packs/mix" && url.searchParams.has("after")) {
         packPages.push(Number(url.searchParams.get("after")));
       }
@@ -160,12 +171,22 @@ async function exercise(browserType, options, db, pack, band) {
     await button(page, "Retry").waitFor();
     assert.equal(second.puzzle, keys[1]);
     assert.equal(starts.length, 2);
+    const allowMembers = Promise.withResolvers();
+    await page.route(`**/api/tactics/packs/mix/${band}`, async route => {
+      await allowMembers.promise;
+      await route.continue();
+    }, { times: 1 });
     const retried = page.waitForResponse(startPath);
     await page.reload();
     await button(page, "Tactics").click();
     assert.deepEqual(await (await retried).json(), second);
     assert.deepEqual(starts[1], starts[2]);
     await page.waitForFunction(play => window.packPlayBeforeCleanup === play, second.play);
+    try {
+      await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+    } finally {
+      allowMembers.resolve();
+    }
     await solve(page, second);
 
     await packHeader.filter({ hasText: "20/20" }).waitFor();
@@ -194,12 +215,49 @@ async function exercise(browserType, options, db, pack, band) {
     } else {
       assert.deepEqual(packPages, []);
     }
+
+    if (refreshedPack) {
+      // The catalog can change while a practice Start already pinned a play.
+      const pinned = Promise.withResolvers();
+      await page.route(startPath, async route => {
+        const reply = await route.fetch();
+        assert.equal(reply.status(), 200);
+        pinned.resolve(await reply.json());
+        await route.abort();
+      }, { times: 1 });
+      await page.getByRole("button", { name: /^Puzzle 1 .*Practice$/ }).click();
+      const pinnedPlay = await pinned.promise;
+      await button(page, "Retry").waitFor();
+      const exactStart = starts.at(-1);
+      await stopServer();
+      execFileSync(binary, ["import-lichess-packs", db, refreshedPack]);
+      await startServer();
+      const updated = await api("tactics/packs");
+      assert.equal(updated.dataset, dataset);
+      assert.notEqual(updated.revision, revision);
+
+      const selectedReads = memberReads.length;
+      const restoredStart = page.waitForResponse(startPath);
+      await page.reload();
+      await button(page, "Tactics").click();
+      assert.deepEqual(await (await restoredStart).json(), pinnedPlay);
+      assert.deepEqual(starts.at(-1), exactStart);
+      await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+      await button(page, "Back to packs").waitFor();
+      assert.equal(memberReads.length, selectedReads);
+
+      const countAfterReplay = starts.length;
+      const restoredPlay = page.waitForResponse(`**/api/tactics/plays/${pinnedPlay.play}`);
+      await page.reload();
+      await button(page, "Tactics").click();
+      assert.deepEqual(await (await restoredPlay).json(), pinnedPlay);
+      await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+      assert.equal(starts.length, countAfterReplay);
+      assert.equal(memberReads.length, selectedReads);
+    }
   } finally {
     await browser?.close();
-    if (server.exitCode === null && server.signalCode === null) {
-      server.kill();
-      await once(server, "exit");
-    }
+    await stopServer();
   }
 }
 
@@ -208,9 +266,12 @@ async function exercise(browserType, options, db, pack, band) {
   try {
     const pack = join(root, "pack.db");
     fixture(pack);
-    await exercise(chromium, {}, join(root, "chromium.db"), pack, bands[0]);
+    const updated = join(root, "updated-pack.db");
+    copyFileSync(pack, updated);
+    sql(updated, `UPDATE metadata SET value='${"1".repeat(64)}' WHERE key='source_sha256'`);
+    await exercise(chromium, {}, join(root, "chromium.db"), pack, bands[0], updated);
     await exercise(webkit, devices["iPhone 13"], join(root, "webkit.db"), pack, bands.at(-1));
-    console.log("Chromium and mobile WebKit passed pack continuation, review and Capture holds, exact Start recovery, pack completion, practice return and deep-band pagination.");
+    console.log("Chromium and mobile WebKit passed pack continuation, review and Capture holds, exact Start recovery across a catalog update, independent member reads, pack completion, practice return and deep-band pagination.");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
