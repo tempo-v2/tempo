@@ -163,7 +163,7 @@ impl Preparation {
             if projection.positions.is_empty() {
                 continue;
             }
-            self.projection_bytes += projection.root_fen.len() + projection.moves.len();
+            self.projection_bytes += projection.root_position.len() + projection.moves.len();
             self.projection_bytes += projection
                 .positions
                 .iter()
@@ -239,7 +239,7 @@ impl Draft {
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?,
-                root_fen: route.root_fen,
+                root_position: route.root_position,
                 moves: route.moves,
                 prompts: route.positions.len(),
             });
@@ -297,7 +297,7 @@ pub enum StageRow {
         color: String,
         revision: i64,
         arrival: Option<String>,
-        root_fen: String,
+        root_position: String,
         moves: Vec<u8>,
         prompts: usize,
     },
@@ -317,17 +317,17 @@ pub fn stage(db: &mut Connection, day: &str, generation: i64, rows: &[StageRow])
                 color,
                 revision,
                 arrival,
-                root_fen,
+                root_position,
                 moves,
                 prompts,
             } => {
                 tx.execute(
                     "INSERT INTO opening_root_route
-                     (day,generation,route,repertoire,line,color,revision,arrival,root_fen,moves,prompts)
+                     (day,generation,route,repertoire,line,color,revision,arrival,root_position,moves,prompts)
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                     (
                         day, generation, key, repertoire, line, color, revision, arrival,
-                        root_fen, moves, prompts,
+                        root_position, moves, prompts,
                     ),
                 )?;
             }
@@ -564,9 +564,9 @@ pub fn prune(db: &Connection, day: &str) -> Result<()> {
         )?;
     }
     db.execute(
-        "DELETE FROM opening_route_completion WHERE (day,repertoire,color,root_fen,moves) IN (
-            SELECT day,repertoire,color,root_fen,moves FROM opening_route_completion
-            WHERE day<date(?1,'-1 day') ORDER BY day,repertoire,color,root_fen,moves LIMIT 16)",
+        "DELETE FROM opening_route_completion WHERE (day,repertoire,color,root_position,moves) IN (
+            SELECT day,repertoire,color,root_position,moves FROM opening_route_completion
+            WHERE day<date(?1,'-1 day') ORDER BY day,repertoire,color,root_position,moves LIMIT 16)",
         [day],
     )?;
     Ok(())

@@ -15,7 +15,7 @@ pub struct Prepared {
     pub work: Work,
     prompts: usize,
     cursor: usize,
-    branch_arrival: Option<Arrival>,
+    start_arrival: Option<Arrival>,
 }
 
 pub struct Rooted {
@@ -121,7 +121,7 @@ pub fn select(
                 work,
                 prompts: row.get(4)?,
                 cursor: 0,
-                branch_arrival: None,
+                start_arrival: None,
             });
         }
     }
@@ -132,8 +132,8 @@ pub fn select(
 }
 
 fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -> Result<()> {
-    let (root_fen, moves, starts_with_opponent): (String, Vec<u8>, bool) = db.query_row(
-        "SELECT root_fen,moves,arrival IS NOT NULL FROM opening_root_route
+    let (root_position, moves, arrival): (String, Vec<u8>, Option<String>) = db.query_row(
+        "SELECT root_position,moves,arrival FROM opening_root_route
          WHERE (day,generation,route)=(?1,?2,?3)",
         (&scope.day, scope.generation, prepared.route),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -142,10 +142,10 @@ fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -
     let mut shared = 0;
     for sql in [
         "SELECT moves FROM opening_route_completion
-         WHERE (day,repertoire,color,root_fen)=(?1,?2,?3,?4) AND moves<=?5
+         WHERE (day,repertoire,color,root_position)=(?1,?2,?3,?4) AND moves<=?5
          ORDER BY moves DESC LIMIT 1",
         "SELECT moves FROM opening_route_completion
-         WHERE (day,repertoire,color,root_fen)=(?1,?2,?3,?4) AND moves>?5
+         WHERE (day,repertoire,color,root_position)=(?1,?2,?3,?4) AND moves>?5
          ORDER BY moves LIMIT 1",
     ] {
         let neighbor: Option<Vec<u8>> = db
@@ -155,7 +155,7 @@ fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -
                     &scope.day,
                     &prepared.segment.repertoire,
                     &prepared.segment.color,
-                    &root_fen,
+                    &root_position,
                     &moves,
                 ),
                 |r| r.get(0),
@@ -170,7 +170,7 @@ fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -
             shared = shared.max(common);
         }
     }
-    let offset = usize::from(starts_with_opponent);
+    let offset = usize::from(arrival.is_some());
     let branch = (shared + 1 - offset) / 2;
     let first_work = *prepared
         .work
@@ -181,7 +181,9 @@ fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -
     prepared.cursor = branch.min(first_work);
     // At an opponent branch, animate just the divergent reply. The preceding
     // learner move is already covered and is outside this run's input.
-    if prepared.cursor > 0 && shared + 1 == 2 * prepared.cursor + offset {
+    if shared == 0 {
+        prepared.start_arrival = arrival.as_deref().map(serde_json::from_str).transpose()?;
+    } else if prepared.cursor > 0 && shared + 1 == 2 * prepared.cursor + offset {
         let encoded: String = db.query_row(
             "SELECT fact FROM opening_root_step WHERE (day,generation,route,ordinal)=(?1,?2,?3,?4)",
             (
@@ -196,7 +198,7 @@ fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -
         let mut board = chess::position(&previous.step.fen)?;
         let played = chess::parse_move(&board, &previous.step.movement)?;
         board.play_unchecked(played);
-        prepared.branch_arrival = Some(Arrival {
+        prepared.start_arrival = Some(Arrival {
             fen: chess::fen(&board),
             movement: previous
                 .step
@@ -209,7 +211,7 @@ fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -
 
 pub fn insert(db: &Connection, run: i64, scope: &RootScope, prepared: &Prepared) -> Result<Rooted> {
     db.execute(
-        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work,cursor,branch_arrival,full_route)
+        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work,cursor,start_arrival,full_route)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1)",
         (
             run,
@@ -220,7 +222,7 @@ pub fn insert(db: &Connection, run: i64, scope: &RootScope, prepared: &Prepared)
             serde_json::to_string(&prepared.work.targets)?,
             prepared.cursor,
             prepared
-                .branch_arrival
+                .start_arrival
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?,
@@ -232,7 +234,7 @@ pub fn insert(db: &Connection, run: i64, scope: &RootScope, prepared: &Prepared)
 pub fn load(db: &Connection, run: i64) -> Result<Option<Rooted>> {
     let raw = db.query_row(
         "SELECT r.cursor,r.prompts,r.role,s.fact,
-            CASE WHEN r.cursor=0 THEN a.arrival ELSE r.branch_arrival END,
+            CASE WHEN r.full_route=1 THEN r.start_arrival WHEN r.cursor=0 THEN a.arrival END,
             CASE WHEN r.cursor+1=r.prompts THEN r.final_step END,
             r.full_route
          FROM opening_root_run r CROSS JOIN opening_root_step s
@@ -271,8 +273,8 @@ pub fn load(db: &Connection, run: i64) -> Result<Option<Rooted>> {
 
 pub fn record_completion(db: &Connection, run: i64, day: &str) -> Result<()> {
     db.execute(
-        "INSERT OR IGNORE INTO opening_route_completion(day,repertoire,color,root_fen,moves)
-         SELECT r.day,a.repertoire,a.color,a.root_fen,a.moves
+        "INSERT OR IGNORE INTO opening_route_completion(day,repertoire,color,root_position,moves)
+         SELECT r.day,a.repertoire,a.color,a.root_position,a.moves
          FROM opening_root_run r CROSS JOIN opening_root_route a
           ON (a.day,a.generation,a.route)=(r.day,r.generation,r.route)
          WHERE r.run=?1 AND r.day=?2 AND r.cursor+1=a.prompts AND r.full_route=1",
@@ -346,8 +348,11 @@ pub fn finish_with_alternate(
 
 pub fn practice(db: &Connection, source: i64, run: i64) -> Result<Rooted> {
     db.execute(
-        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work,final_step,full_route)
-         SELECT ?2,day,generation,route,prompts,'{}',final_step,full_route FROM opening_root_run WHERE run=?1",
+        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work,final_step,full_route,start_arrival)
+         SELECT ?2,r.day,r.generation,r.route,r.prompts,'{}',r.final_step,r.full_route,a.arrival
+         FROM opening_root_run r CROSS JOIN opening_root_route a
+          ON (a.day,a.generation,a.route)=(r.day,r.generation,r.route)
+         WHERE r.run=?1",
         (source, run),
     )?;
     Ok(load(db, run)?.expect("Inserted opening practice"))

@@ -631,6 +631,7 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (true, "alternate-tail", ""),
         (false, "branch", ""),
         (true, "branch", ""),
+        (true, "black-branch", ""),
         (true, "correction", ""),
         (true, "correction", "Original title"),
         (true, "correction", "Changed title"),
@@ -650,8 +651,12 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (false, "teach-preparing", ""),
         (true, "teach-preparing", ""),
     ] {
+        if std::env::var("TEMPO_OPENING_SCENARIO").is_ok_and(|selected| selected != scenario) {
+            continue;
+        }
         let mut fixture = match scenario {
             "branch" => branching_lines()?,
+            "black-branch" => black_branching_lines()?,
             "line" => Fixture::new(&[1, 3, 5])?,
             "alternate-tail" => Fixture::with_route(&[0], &OPENING[..6])?,
             "teach" | "teach-preparing" => Fixture::with_route(&[], &OPENING[..3])?,
@@ -680,6 +685,8 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         fixture.prepare()?;
         if scenario == "branch" {
             finish_first_branch(&mut fixture)?;
+        } else if scenario == "black-branch" {
+            finish_first_black_branch(&mut fixture)?;
         }
         if matches!(
             scenario,
@@ -1340,7 +1347,7 @@ fn a_long_authored_route_keeps_one_run_through_multiple_due_windows() -> Result<
 
 fn branching_lines() -> Result<Fixture> {
     let files = tempfile::tempdir()?;
-    let db = db::Database::init(&files.path().join("branch.sqlite3"))?;
+    let db = db::Database::init(&files.path().join("opening.sqlite3"))?;
     let now = Utc::now().timestamp();
     let first = ["d2d4", "d7d5", "g1f3", "g8f6", "c2c4", "e7e6", "b1c3"];
     let second = ["d2d4", "g8f6", "g1f3", "d7d5", "c2c4", "c7c6", "b1c3"];
@@ -1463,13 +1470,85 @@ fn a_previous_day_completion_cannot_skip_the_first_assigned_line() -> Result<()>
     Ok(())
 }
 
+fn black_branching_lines() -> Result<Fixture> {
+    let files = tempfile::tempdir()?;
+    let db = db::Database::init(&files.path().join("opening.sqlite3"))?;
+    let now = Utc::now().timestamp();
+    let save = |moves: [&str; 4], fen: String, destination: Option<&str>| {
+        catalog::apply_opening(
+            &db,
+            &catalog::prepare_opening(&catalog::OpeningInput {
+                name: "Black variants".into(),
+                color: "black".into(),
+                start_at: 3,
+                route: chess::Route {
+                    fen,
+                    moves: moves.map(str::to_owned).to_vec(),
+                },
+            })?,
+            destination,
+            false,
+        )
+    };
+    let repertoire = save(["e2e4", "e7e5", "g1f3", "b8c6"], String::new(), None)?;
+    let different_counters = chess::fen(&chess::position("")?).replace("0 1", "2 3");
+    save(
+        ["e2e4", "c7c5", "g1f3", "d7d6"],
+        different_counters,
+        Some(&repertoire),
+    )?;
+    db.execute(
+        "INSERT INTO learning SELECT id,3.0,5.0,?1,
+           CASE answers WHEN '[\"b8c6\"]' THEN ?2 ELSE ?3 END FROM active_cards",
+        (now - 172_800, now - 60, now - 1),
+    )?;
+    let dataset = db::dataset(&db)?;
+    Ok(Fixture {
+        _files: files,
+        db,
+        cards: vec![],
+        now,
+        dataset,
+    })
+}
+
+fn finish_first_black_branch(f: &mut Fixture) -> Result<String> {
+    let first = f.next()?;
+    assert_eq!(first["opening"]["arrival"]["movement"], "e2e4");
+    let accepted = f.play(&first, "e7e5")?;
+    let due = f.advance(&accepted)?;
+    let completed = f.play(&due, "b8c6")?;
+    assert_eq!(completed["opening"]["phase"], "complete");
+    f.send(&completed, json!({"kind":"leave"}))?;
+    Ok(first["fen"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn black_starts_after_a_shared_first_white_move() -> Result<()> {
+    let mut f = black_branching_lines()?;
+    f.prepare()?;
+    let first_fen = finish_first_black_branch(&mut f)?;
+    let later = f.next()?;
+    assert_eq!(later["opening"]["index"], 0);
+    assert_eq!(later["opening"]["role"], "rehearsal");
+    assert_eq!(
+        chess::position_id(&chess::position(later["fen"].as_str().unwrap())?),
+        chess::position_id(&chess::position(&first_fen)?),
+    );
+    assert!(later["opening"].get("arrival").is_none());
+    let accepted = f.play(&later, "c7c5")?;
+    let due = f.advance(&accepted)?;
+    assert_eq!(f.play(&due, "d7d6")?["opening"]["phase"], "complete");
+    Ok(())
+}
+
 #[test]
 fn a_completed_prefix_cannot_skip_an_earlier_due_step() -> Result<()> {
     let mut f = Fixture::with_route(&[0], &OPENING[..6])?;
     f.prepare()?;
     f.db.execute(
         "INSERT INTO opening_route_completion
-         SELECT day,repertoire,color,root_fen,moves FROM opening_root_route",
+         SELECT day,repertoire,color,root_position,moves FROM opening_root_route",
         [],
     )?;
     let view = f.next()?;

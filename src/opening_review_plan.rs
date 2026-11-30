@@ -96,14 +96,14 @@ pub struct Projection {
     pub color: String,
     pub arrival: Option<Arrival>,
     pub positions: Vec<Occurrence>,
-    pub root_fen: String,
+    pub root_position: String,
     pub moves: Vec<u8>,
 }
 
 pub fn compile(route: Route, replies: &Replies) -> Result<Projection> {
     let mut arrival = None;
     let mut positions: Vec<Occurrence> = Vec::new();
-    let root_fen = chess::fen(&chess::position(&route.route.fen)?);
+    let root_position = chess::position_id(&chess::position(&route.route.fen)?);
     let mut moves = Vec::with_capacity(route.route.moves.len() * MOVE_BYTES);
     chess::visit_route(&route.route, |ply, board, movement| {
         let movement = chess::uci(movement);
@@ -158,7 +158,7 @@ pub fn compile(route: Route, replies: &Replies) -> Result<Projection> {
         color: route.color,
         arrival,
         positions,
-        root_fen,
+        root_position,
         moves,
     })
 }
