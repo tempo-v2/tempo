@@ -66,6 +66,7 @@ use axum::{
 };
 use db::Database;
 use fs2::FileExt;
+#[cfg(test)]
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
