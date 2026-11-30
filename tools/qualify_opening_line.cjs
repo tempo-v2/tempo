@@ -700,7 +700,7 @@ async function journey(base) {
     await press(retry);
     assert.deepEqual((await delivery).request().postDataJSON(), dropped);
     await retry.waitFor();
-    await page.getByText(/Move accepted · Loading next move/).waitFor();
+    await page.getByText("Recall · a miss schedules a review", { exact: true }).waitFor();
     const progression = waitFor("advance");
     await press(retry);
     assert.deepEqual((await progression).request().postDataJSON(), lostAdvance);
