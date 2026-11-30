@@ -116,12 +116,16 @@ export function createBoardSounds() {
       return () => listeners.delete(listener);
     },
     watchSavedPreference() {
-      function onStorage(event) {
-        if (event.key !== preferenceKey && event.key !== null) return;
+      function refresh() {
         const saved = savedPreference();
         if (saved !== undefined) updateEnabled(saved);
       }
+      function onStorage(event) {
+        if (event.storageArea !== localStorage) return;
+        if (event.key === preferenceKey || event.key === null) refresh();
+      }
       window.addEventListener("storage", onStorage);
+      refresh();
       return () => window.removeEventListener("storage", onStorage);
     },
     setEnabled(value) {
