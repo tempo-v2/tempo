@@ -7,16 +7,18 @@ use super::{
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
     job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
-    optional_read, queue, queue_store, review, study, study_store, tactic_capture, tactic_import,
-    tactic_worker_socket, uploads, writer,
+    queue, queue_store, review, study, tactic_capture, tactic_import, tactic_worker_socket,
+    uploads, writer,
 };
 use anyhow::Result;
 use axum::{Json, extract::FromRef, response::IntoResponse};
+use db::interactive::{Query, queries, study as study_storage};
 use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::Value;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::{path::PathBuf, sync::Arc, time::Instant};
-use study_store::interactive as study_storage;
 use tokio::sync::Semaphore;
 
 static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
@@ -110,18 +112,7 @@ fn command_json(value: impl Serialize) -> ApiResult {
     ))
 }
 
-pub(super) async fn read_view<T: Serialize + 'static>(
-    database: PathBuf,
-    reader: optional_read::Reader,
-    work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-) -> ViewResult {
-    let bytes = optional_read::read(reader, database, work)
-        .await
-        .map_err(ApiError)?;
-    Ok(json_view(bytes))
-}
-
-fn json_view(bytes: Vec<u8>) -> axum::response::Response {
+pub(super) fn json_view(bytes: Vec<u8>) -> axum::response::Response {
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         bytes,
@@ -160,42 +151,51 @@ macro_rules! owned_operation {
     };
 }
 
-operation_state!(Openings { database: PathBuf });
+macro_rules! store_capability {
+    ($route:ident, $storage:ty, $factory:path, $resource:ident) => {
+        pub(super) struct $route($storage);
+
+        impl FromRef<App> for $route {
+            fn from_ref(app: &App) -> Self {
+                Self($factory(app.$resource.clone()))
+            }
+        }
+    };
+}
+
+store_capability!(Openings, Query<String, Vec<catalog::Opening>>, queries::openings, database);
 
 impl Openings {
     pub(super) async fn openings(&self, q: Page) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::Openings,
-            move |c| catalog::openings(c, &q.after),
-        )
-        .await
+        self.0
+            .execute(q.after)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(Repertoires { database: PathBuf });
+store_capability!(Repertoires, Query<(String, String), Vec<catalog::Repertoire>>, queries::repertoires, database);
 
 impl Repertoires {
     pub(super) async fn repertoires(&self, page: RepertoirePage) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::Repertoires,
-            move |c| catalog::repertoires(c, &page.after, &page.color),
-        )
-        .await
+        self.0
+            .execute((page.after, page.color))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(Repertoire { database: PathBuf });
+store_capability!(Repertoire, Query<(String, String), Option<catalog::Repertoire>>, queries::repertoire, database);
 
 impl Repertoire {
     pub(super) async fn repertoire(&self, id: String, color: String) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::RepertoireChoice,
-            move |c| catalog::repertoire(c, &id, &color),
-        )
-        .await
+        self.0
+            .execute((id, color))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
@@ -223,16 +223,11 @@ impl SaveOpeningOperation {
     }
 }
 
-operation_state!(PreviewOpeningMiss { database: PathBuf });
+store_capability!(PreviewOpeningMiss, Query<opening_miss::Preview, Value>, queries::preview_opening_miss, database);
 
 impl PreviewOpeningMiss {
     pub(super) async fn preview_opening_miss(&self, input: opening_miss::Preview) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningMissPreview,
-            |db| opening_miss::preview(db, input),
-        )
-        .await
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -256,7 +251,7 @@ impl AcceptOpeningMiss {
     }
 }
 
-operation_state!(OpeningMissReceipt { database: PathBuf });
+store_capability!(OpeningMissReceipt, Query<(String, String), Value>, queries::opening_miss_receipt, database);
 
 impl OpeningMissReceipt {
     pub(super) async fn opening_miss_receipt(
@@ -264,16 +259,15 @@ impl OpeningMissReceipt {
         request: String,
         query: opening_miss::DatasetQuery,
     ) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningMissReceipt,
-            move |db| opening_miss::receipt(db, &query.dataset, &request),
-        )
-        .await
+        self.0
+            .execute((query.dataset, request))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(OpeningPriorityStatus { database: PathBuf });
+store_capability!(OpeningPriorityStatus, Query<(String, i64), Value>, queries::opening_priority_status, database);
 
 impl OpeningPriorityStatus {
     pub(super) async fn opening_priority_status(
@@ -281,12 +275,11 @@ impl OpeningPriorityStatus {
         goal: i64,
         query: opening_miss::DatasetQuery,
     ) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningPriorityStatus,
-            move |db| opening_miss::status(db, &query.dataset, goal),
-        )
-        .await
+        self.0
+            .execute((query.dataset, goal))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
@@ -307,16 +300,11 @@ impl CancelOpeningPriority {
     }
 }
 
-operation_state!(NewOpeningSettings { database: PathBuf });
+store_capability!(NewOpeningSettings, Query<(), queue::NewOpeningSettings>, queries::new_opening_settings, database);
 
 impl NewOpeningSettings {
     pub(super) async fn new_opening_settings(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningSettings,
-            |c| queue_store::new_opening_settings(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -336,16 +324,15 @@ impl SaveNewOpeningSettings {
     }
 }
 
-operation_state!(Tactics { database: PathBuf });
+store_capability!(Tactics, Query<String, Vec<catalog::Tactic>>, queries::tactics, database);
 
 impl Tactics {
     pub(super) async fn tactics(&self, q: Page) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::Tactics,
-            move |c| catalog::tactics(c, &q.after),
-        )
-        .await
+        self.0
+            .execute(q.after)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
@@ -367,16 +354,11 @@ impl SaveTactic {
     }
 }
 
-operation_state!(CaptureContext { database: PathBuf });
+store_capability!(CaptureContext, Query<(), Value>, queries::capture_context, database);
 
 impl CaptureContext {
     pub(super) async fn capture_context(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::CaptureContext,
-            |db| Ok(json!({"dataset":db::dataset(db)?})),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -454,68 +436,55 @@ impl SaveLichessCapture {
     }
 }
 
-operation_state!(PackIndex { database: PathBuf });
+store_capability!(PackIndex, Query<(), lichess_catalog::Index>, queries::pack_index, database);
 
 impl PackIndex {
     pub(super) async fn pack_index(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessPacks,
-            |c| lichess_catalog::index(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(PackTheme { database: PathBuf });
+store_capability!(PackTheme, Query<(String, i64), lichess_catalog::ThemePacks>, queries::pack_theme, database);
 
 impl PackTheme {
     pub(super) async fn pack_theme(&self, theme: String, page: PackCursor) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessPacks,
-            move |c| lichess_catalog::theme(c, &theme, page.after),
-        )
-        .await
+        self.0
+            .execute((theme, page.after))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(PackMembers { database: PathBuf });
+store_capability!(PackMembers, Query<(String, i64), lichess_catalog::Members>, queries::pack_members, database);
 
 impl PackMembers {
     pub(super) async fn pack_members(&self, theme: String, band: i64) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessMembers,
-            move |c| lichess_catalog::members(c, &theme, band),
-        )
-        .await
+        self.0
+            .execute((theme, band))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(PackPending { database: PathBuf });
+store_capability!(PackPending, Query<i64, Vec<full_line_store::Pending>>, queries::pack_pending, database);
 
 impl PackPending {
     pub(super) async fn pack_pending(&self, page: PackCursor) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessPlays,
-            move |c| full_line_store::pending(c, page.after),
-        )
-        .await
+        self.0
+            .execute(page.after)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(PackResume { database: PathBuf });
+store_capability!(PackResume, Query<i64, full_line::View>, queries::pack_resume, database);
 
 impl PackResume {
     pub(super) async fn pack_resume(&self, play: i64) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessPlays,
-            move |c| full_line_store::resume_tactics(c, play),
-        )
-        .await
+        self.0.execute(play).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -568,29 +537,19 @@ impl ApplyBookMisses {
     }
 }
 
-operation_state!(BookMissStatus { database: PathBuf });
+store_capability!(BookMissStatus, Query<book_miss::StatusQuery, Value>, queries::book_miss_status, database);
 
 impl BookMissStatus {
     pub(super) async fn book_miss_status(&self, input: book_miss::StatusQuery) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::BookMissStatus,
-            move |db| book_miss::status(db, input),
-        )
-        .await
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(BookMissSettings { database: PathBuf });
+store_capability!(BookMissSettings, Query<(), Value>, queries::book_miss_settings, database);
 
 impl BookMissSettings {
     pub(super) async fn book_miss_settings(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::BookMissSettings,
-            |db| book_miss::settings(db),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -607,33 +566,27 @@ impl SaveBookMissSettings {
     }
 }
 
-operation_state!(Archives { database: PathBuf });
+store_capability!(Archives, Query<String, Vec<games::Replay>>, queries::archives, database);
 
 impl Archives {
     pub(super) async fn archives(&self, q: Page) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GamesArchive,
-            move |c| games::archive(c, &q.after, 50),
-        )
-        .await
+        self.0
+            .execute(q.after)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(ReadGame { database: PathBuf });
+store_capability!(ReadGame, Query<String, games::Replay>, queries::read_game, database);
 
 impl ReadGame {
     pub(super) async fn read_game(&self, id: String) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GameReplay,
-            move |c| games::replay(c, &id),
-        )
-        .await
+        self.0.execute(id).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(FeedbackRepertoires { database: PathBuf });
+store_capability!(FeedbackRepertoires, Query<(String, game_feedback::ChoicesQuery), game_feedback::Choices>, queries::feedback_repertoires, database);
 
 impl FeedbackRepertoires {
     pub(super) async fn feedback_repertoires(
@@ -641,16 +594,15 @@ impl FeedbackRepertoires {
         game: String,
         query: game_feedback::ChoicesQuery,
     ) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::FeedbackRepertoires,
-            move |c| game_feedback::choices(c, game, query),
-        )
-        .await
+        self.0
+            .execute((game, query))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(FeedbackView { database: PathBuf });
+store_capability!(FeedbackView, Query<(game_feedback::Pair, game_feedback::ReadQuery), game_feedback::View>, queries::feedback_view, database);
 
 impl FeedbackView {
     pub(super) async fn feedback_view(
@@ -659,12 +611,11 @@ impl FeedbackView {
         repertoire: String,
         query: game_feedback::ReadQuery,
     ) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GameFeedback,
-            move |c| game_feedback::read(c, game_feedback::Pair { game, repertoire }, query),
-        )
-        .await
+        self.0
+            .execute((game_feedback::Pair { game, repertoire }, query))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
@@ -686,16 +637,11 @@ impl RequestFeedback {
     }
 }
 
-operation_state!(JobViews { database: PathBuf });
+store_capability!(JobViews, Query<(), Vec<jobs::JobView>>, queries::job_views, database);
 
 impl JobViews {
     pub(super) async fn job_views(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GamesStatus,
-            |c| job_store::views(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -749,16 +695,11 @@ impl RetryJob {
     }
 }
 
-operation_state!(Settings { database: PathBuf });
+store_capability!(Settings, Query<(), BTreeMap<String, String>>, queries::settings, database);
 
 impl Settings {
     pub(super) async fn settings(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::ProviderSettings,
-            move |c| job_store::settings(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -779,16 +720,11 @@ impl SaveSettings {
     }
 }
 
-operation_state!(GameSyncSettings { database: PathBuf });
+store_capability!(GameSyncSettings, Query<(), job_store::GameSyncSettings>, queries::game_sync_settings, database);
 
 impl GameSyncSettings {
     pub(super) async fn game_sync_settings(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GameSyncSettings,
-            |c| job_store::game_sync_settings(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -808,16 +744,11 @@ impl SaveGameSyncSettings {
     }
 }
 
-operation_state!(OpeningPlaybackSettings { database: PathBuf });
+store_capability!(OpeningPlaybackSettings, Query<(), opening_playback::Settings>, queries::opening_playback_settings, database);
 
 impl OpeningPlaybackSettings {
     pub(super) async fn read(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningPlaybackSettings,
-            |db| opening_playback::read(db),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -831,19 +762,7 @@ impl SaveOpeningPlaybackSettings {
     }
 }
 
-macro_rules! study_capability {
-    ($route:ident, $storage:ty, $factory:ident, $resource:ident) => {
-        pub(super) struct $route($storage);
-
-        impl FromRef<App> for $route {
-            fn from_ref(app: &App) -> Self {
-                Self(study_storage::$factory(app.$resource.clone()))
-            }
-        }
-    };
-}
-
-study_capability!(Current, study_storage::Query<(), Option<study::Review>>, current, database);
+store_capability!(Current, study_storage::Query<(), Option<study::Review>>, study_storage::current, database);
 
 impl Current {
     pub(super) async fn current(&self) -> ViewResult {
@@ -851,7 +770,7 @@ impl Current {
     }
 }
 
-study_capability!(StudyCounts, study_storage::Query<(), Option<serde_json::Value>>, counts, database);
+store_capability!(StudyCounts, study_storage::Query<(), Option<serde_json::Value>>, study_storage::counts, database);
 
 impl StudyCounts {
     pub(super) async fn study_counts(&self) -> axum::response::Response {
@@ -866,7 +785,7 @@ impl StudyCounts {
     }
 }
 
-study_capability!(AddStudyNew, study_storage::Command<daily_store::add_new::Command, daily_store::add_new::Reply>, add_new, writer);
+store_capability!(AddStudyNew, study_storage::Command<daily_store::add_new::Command, daily_store::add_new::Reply>, study_storage::add_new, writer);
 
 impl AddStudyNew {
     pub(super) async fn add_study_new(&self, command: daily_store::add_new::Command) -> ApiResult {
@@ -874,7 +793,7 @@ impl AddStudyNew {
     }
 }
 
-study_capability!(StudyAddNewStatus, study_storage::Query<String, daily_store::add_new::Reply>, addition_status, database);
+store_capability!(StudyAddNewStatus, study_storage::Query<String, daily_store::add_new::Reply>, study_storage::addition_status, database);
 
 impl StudyAddNewStatus {
     pub(super) async fn study_add_new_status(&self, request: String) -> axum::response::Response {
@@ -889,7 +808,7 @@ impl StudyAddNewStatus {
     }
 }
 
-study_capability!(NextReview, study_storage::Command<study::Next, Option<study::Review>>, next, writer);
+store_capability!(NextReview, study_storage::Command<study::Next, Option<study::Review>>, study_storage::next, writer);
 
 impl NextReview {
     pub(super) async fn next_review(&self, input: study::Next) -> ApiResult {
@@ -897,7 +816,7 @@ impl NextReview {
     }
 }
 
-study_capability!(Answer, study_storage::Command<study::AnswerIntentV1, study::AcceptedView>, answer, writer);
+store_capability!(Answer, study_storage::Command<study::AnswerIntentV1, study::AcceptedView>, study_storage::answer, writer);
 
 impl Answer {
     pub(super) async fn answer(&self, input: study::AnswerWire) -> ApiResult {
@@ -905,10 +824,10 @@ impl Answer {
     }
 }
 
-study_capability!(
+store_capability!(
     OpeningLineCommand,
     study_storage::Command<crate::opening_line::Command, serde_json::Value>,
-    opening_line,
+    study_storage::opening_line,
     writer
 );
 
@@ -918,7 +837,7 @@ impl OpeningLineCommand {
     }
 }
 
-study_capability!(StudyPuzzleMove, study_storage::Command<full_line::Move, full_line::MoveReply>, puzzle_move, writer);
+store_capability!(StudyPuzzleMove, study_storage::Command<full_line::Move, full_line::MoveReply>, study_storage::puzzle_move, writer);
 
 impl StudyPuzzleMove {
     pub(super) async fn study_puzzle_move(&self, input: full_line::Move) -> ApiResult {
@@ -926,7 +845,12 @@ impl StudyPuzzleMove {
     }
 }
 
-study_capability!(Context, study_storage::Context, context, database);
+store_capability!(
+    Context,
+    study_storage::Context,
+    study_storage::context,
+    database
+);
 
 impl Context {
     pub(super) async fn context(&self, id: i64) -> ViewResult {
@@ -934,7 +858,7 @@ impl Context {
     }
 }
 
-study_capability!(OpponentMove, study_storage::Query<i64, Option<String>>, opponent_move, database);
+store_capability!(OpponentMove, study_storage::Query<i64, Option<String>>, study_storage::opponent_move, database);
 
 impl OpponentMove {
     pub(super) async fn opponent_move(&self, id: i64) -> ViewResult {

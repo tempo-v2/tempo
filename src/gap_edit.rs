@@ -924,19 +924,17 @@ fn batch_turn(
 }
 
 pub async fn progress(database: std::path::PathBuf, command: String) -> crate::ViewResult {
-    crate::application::read_view(
-        database.clone(),
-        crate::optional_read::Reader::Coverage,
-        move |c| {
-            Ok(c.query_row(
-                "SELECT line,total FROM gap_batch WHERE command=?1",
-                [&command],
-                |row| Ok(json!({"finished":row.get::<_,usize>(0)?,"total":row.get::<_,usize>(1)?})),
-            )
-            .optional()?)
-        },
-    )
+    crate::optional_read::read(crate::optional_read::Reader::Coverage, database, move |c| {
+        Ok(c.query_row(
+            "SELECT line,total FROM gap_batch WHERE command=?1",
+            [&command],
+            |row| Ok(json!({"finished":row.get::<_,usize>(0)?,"total":row.get::<_,usize>(1)?})),
+        )
+        .optional()?)
+    })
     .await
+    .map(crate::application::json_view)
+    .map_err(crate::ApiError)
 }
 
 #[cfg(test)]

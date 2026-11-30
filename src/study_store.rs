@@ -1,5 +1,3 @@
-pub(crate) mod interactive;
-
 use crate::{chess, learning::Rating, study::*};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};

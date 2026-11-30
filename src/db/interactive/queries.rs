@@ -1,0 +1,166 @@
+use super::Query;
+use crate::{
+    book_miss, catalog, db, full_line, full_line_store, game_feedback, games, job_store, jobs,
+    lichess_catalog, opening_miss, opening_playback, optional_read::Reader, queue, queue_store,
+};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::PathBuf};
+
+macro_rules! query {
+    ($name:ident, $input:ty, $output:ty, $lane:ident, $read:expr) => {
+        pub(crate) fn $name(database: PathBuf) -> Query<$input, $output> {
+            Query {
+                database,
+                slot: Reader::$lane,
+                read: $read,
+            }
+        }
+    };
+}
+
+query!(
+    openings,
+    String,
+    Vec<catalog::Opening>,
+    Openings,
+    |db, after| catalog::openings(db, &after)
+);
+query!(
+    repertoires,
+    (String, String),
+    Vec<catalog::Repertoire>,
+    Repertoires,
+    |db, (after, color)| catalog::repertoires(db, &after, &color)
+);
+query!(
+    repertoire,
+    (String, String),
+    Option<catalog::Repertoire>,
+    RepertoireChoice,
+    |db, (id, color)| catalog::repertoire(db, &id, &color)
+);
+query!(
+    preview_opening_miss,
+    opening_miss::Preview,
+    Value,
+    OpeningMissPreview,
+    opening_miss::preview
+);
+query!(
+    opening_miss_receipt,
+    (String, String),
+    Value,
+    OpeningMissReceipt,
+    |db, (dataset, request)| opening_miss::receipt(db, &dataset, &request)
+);
+query!(
+    opening_priority_status,
+    (String, i64),
+    Value,
+    OpeningPriorityStatus,
+    |db, (dataset, goal)| opening_miss::status(db, &dataset, goal)
+);
+query!(
+    new_opening_settings,
+    (),
+    queue::NewOpeningSettings,
+    OpeningSettings,
+    |db, ()| queue_store::new_opening_settings(db)
+);
+query!(
+    tactics,
+    String,
+    Vec<catalog::Tactic>,
+    Tactics,
+    |db, after| catalog::tactics(db, &after)
+);
+query!(capture_context, (), Value, CaptureContext, |db, ()| Ok(
+    json!({"dataset":db::dataset(db)?})
+));
+query!(
+    pack_index,
+    (),
+    lichess_catalog::Index,
+    LichessPacks,
+    |db, ()| lichess_catalog::index(db)
+);
+query!(
+    pack_theme,
+    (String, i64),
+    lichess_catalog::ThemePacks,
+    LichessPacks,
+    |db, (theme, after)| lichess_catalog::theme(db, &theme, after)
+);
+query!(
+    pack_members,
+    (String, i64),
+    lichess_catalog::Members,
+    LichessMembers,
+    |db, (theme, band)| lichess_catalog::members(db, &theme, band)
+);
+query!(
+    pack_pending,
+    i64,
+    Vec<full_line_store::Pending>,
+    LichessPlays,
+    |db, after| full_line_store::pending(db, after)
+);
+query!(
+    pack_resume,
+    i64,
+    full_line::View,
+    LichessPlays,
+    |db, play| full_line_store::resume_tactics(db, play)
+);
+query!(
+    book_miss_status,
+    book_miss::StatusQuery,
+    Value,
+    BookMissStatus,
+    |db, input| book_miss::status(db, input)
+);
+query!(book_miss_settings, (), Value, BookMissSettings, |db, ()| {
+    book_miss::settings(db)
+});
+query!(
+    archives,
+    String,
+    Vec<games::Replay>,
+    GamesArchive,
+    |db, after| games::archive(db, &after, 50)
+);
+query!(read_game, String, games::Replay, GameReplay, |db, id| {
+    games::replay(db, &id)
+});
+query!(
+    feedback_repertoires,
+    (String, game_feedback::ChoicesQuery),
+    game_feedback::Choices,
+    FeedbackRepertoires,
+    |db, (game, query)| game_feedback::choices(db, game, query)
+);
+query!(
+    feedback_view,
+    (game_feedback::Pair, game_feedback::ReadQuery),
+    game_feedback::View,
+    GameFeedback,
+    |db, (pair, query)| game_feedback::read(db, pair, query)
+);
+query!(job_views, (), Vec<jobs::JobView>, GamesStatus, |db, ()| {
+    job_store::views(db)
+});
+query!(settings, (), BTreeMap<String, String>, ProviderSettings, |db, ()| job_store::settings(db));
+query!(
+    game_sync_settings,
+    (),
+    job_store::GameSyncSettings,
+    GameSyncSettings,
+    |db, ()| job_store::game_sync_settings(db)
+);
+query!(
+    opening_playback_settings,
+    (),
+    opening_playback::Settings,
+    OpeningPlaybackSettings,
+    |db, ()| opening_playback::read(db)
+);

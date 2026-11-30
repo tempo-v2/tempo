@@ -1,8 +1,11 @@
 //! Store capabilities for the interactive Study surface.
 //! Bind each route to one addressed operation before passing it to the handler.
-use super::*;
+pub(crate) use super::Query;
+use crate::study::{AcceptedView, AnswerIntentV1, Next, Review};
+use crate::study_store;
 use crate::{daily_store, full_line, games, opening_line, optional_read, review, writer::Writer};
-use serde::Serialize;
+use anyhow::Result;
+use rusqlite::Connection;
 use serde_json::Value;
 use std::{
     path::PathBuf,
@@ -61,26 +64,13 @@ pub(crate) fn add_new(
     }
 }
 
-pub(crate) struct Query<Input, Output> {
-    database: PathBuf,
-    slot: optional_read::Reader,
-    read: fn(&mut Connection, Input) -> Result<Output>,
-}
-
-impl<Input: Send + 'static, Output: Serialize + 'static> Query<Input, Output> {
-    pub(crate) async fn execute(&self, input: Input) -> Result<Vec<u8>> {
-        let read = self.read;
-        optional_read::read(self.slot, self.database.clone(), move |db| read(db, input)).await
-    }
-}
-
 pub(crate) fn current(database: PathBuf) -> Query<(), Option<Review>> {
     Query {
         database,
         slot: optional_read::Reader::CurrentStudy,
         read: |db, ()| {
             let tx = db.transaction()?;
-            super::current(&tx)
+            study_store::current(&tx)
         },
     }
 }
@@ -120,7 +110,7 @@ impl Context {
             database.clone(),
             deadline,
             optional_read::VM_BUDGET - GAMES_SQL_STEPS,
-            move |db, _| super::context_source(db, id),
+            move |db, _| study_store::context_source(db, id),
             |source, deadline, cancelled| {
                 let base = encode(&source.context, deadline, cancelled)?;
                 Ok((source, base))
@@ -165,7 +155,7 @@ pub(crate) fn opponent_move(database: PathBuf) -> Query<i64, Option<String>> {
         database,
         slot: optional_read::Reader::StudyOpponentMove,
         read: |db, id| {
-            let Some(anchor) = super::game_anchor(db, id)? else {
+            let Some(anchor) = study_store::game_anchor(db, id)? else {
                 return Ok(None);
             };
             games::preceding_move(db, &anchor.game_id, anchor.ply, &anchor.fen)

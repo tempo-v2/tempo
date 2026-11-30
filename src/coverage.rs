@@ -272,41 +272,35 @@ fn studied_coverage(db: &Connection, id: &str) -> Result<f64> {
 }
 
 pub async fn read(database: std::path::PathBuf, id: String, page: Page) -> ViewResult {
-    crate::application::read_view(
-        database.clone(),
-        optional_read::Reader::Coverage,
-        move |c| {
-            let tx = c.transaction()?;
-            let mut view = page_view(&tx, &id, page.offset)?;
-            view["studied"] = json!(studied_coverage(&tx, &id)?);
-            Ok(view)
-        },
-    )
+    crate::optional_read::read(optional_read::Reader::Coverage, database, move |c| {
+        let tx = c.transaction()?;
+        let mut view = page_view(&tx, &id, page.offset)?;
+        view["studied"] = json!(studied_coverage(&tx, &id)?);
+        Ok(view)
+    })
     .await
+    .map(crate::application::json_view)
+    .map_err(crate::ApiError)
 }
 
 pub async fn gaps(database: std::path::PathBuf, id: String, page: Page) -> ViewResult {
-    crate::application::read_view(
-        database.clone(),
-        optional_read::Reader::CoverageGaps,
-        move |c| {
-            let tx = c.transaction()?;
-            page_view(&tx, &id, page.offset)
-        },
-    )
+    crate::optional_read::read(optional_read::Reader::CoverageGaps, database, move |c| {
+        let tx = c.transaction()?;
+        page_view(&tx, &id, page.offset)
+    })
     .await
+    .map(crate::application::json_view)
+    .map_err(crate::ApiError)
 }
 
 pub async fn studied(database: std::path::PathBuf, id: String) -> ViewResult {
-    crate::application::read_view(
-        database.clone(),
-        optional_read::Reader::CoverageStudied,
-        move |c| {
-            let tx = c.transaction()?;
-            Ok(json!({"id":id,"studied":studied_coverage(&tx, &id)?}))
-        },
-    )
+    crate::optional_read::read(optional_read::Reader::CoverageStudied, database, move |c| {
+        let tx = c.transaction()?;
+        Ok(json!({"id":id,"studied":studied_coverage(&tx, &id)?}))
+    })
     .await
+    .map(crate::application::json_view)
+    .map_err(crate::ApiError)
 }
 
 pub fn selected(c: &Connection, id: &str, index: usize) -> Result<(Scan, i64, Gap)> {
