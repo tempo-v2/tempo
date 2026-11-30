@@ -144,6 +144,19 @@ impl IntoResponse for ApiError {
             return (status, Json(json!({"code":error,"error":message}))).into_response();
         }
 
+        if self.0.is::<study_move_review::approved::RequiresPreview>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"approved_edit_preview_required","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
+        if self.0.is::<study_move_review::approved::Deadline>() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"code":"approved_edit_preparation_unavailable","error":"Opening edit preparation is busy. Try again."})),
+            ).into_response();
+        }
         if self.0.is::<study_move_review::Stale>() {
             return (
                 StatusCode::CONFLICT,
@@ -980,11 +993,17 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             daily_store::run(&plan_db, plan_writer, plan_shutdown);
         })?;
     daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe());
-    if let Err(error) =
-        study_move_review::approved::start(db.clone(), writer.clone(), shutdown.subscribe())
-    {
-        eprintln!("Approved opening edit worker unavailable: {error:#}");
-    }
+    let approved_edits_available = match study_move_review::approved::start(
+        db.clone(),
+        writer.clone(),
+        shutdown.subscribe(),
+    ) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("Approved opening edit worker unavailable: {error:#}");
+            false
+        }
+    };
     let staging = uploads::Staging::start(&db)?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let recovery = if without_worker {
@@ -1000,7 +1019,11 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         )?
         .1
     };
-    let runtime = Arc::new(Runtime::new(db, writer, staging).with_workers(shutdown.clone()));
+    let runtime = Arc::new(
+        Runtime::new(db, writer, staging)
+            .with_workers(shutdown.clone())
+            .with_approved_edits(approved_edits_available),
+    );
     let desktop_stop = shutdown.subscribe();
     let private_stop = shutdown.subscribe();
     let desktop = axum::serve(listener, router(&path, port, runtime.clone()))

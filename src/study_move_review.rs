@@ -233,13 +233,14 @@ impl Edit {
 
 fn plan(db: &Connection, edit: &Edit) -> Result<Replacement> {
     let issued = matching(db, &edit.basis)?;
-    plan_issued(db, edit, &issued)
+    plan_issued(db, edit, &issued, &|| Ok(()))
 }
 
 fn plan_issued(
     db: &Connection,
     edit: &Edit,
     issued: &study_store::CompletedOpening,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<Replacement> {
     let movement = match &edit.action {
         Action::Replace { movement } => {
@@ -260,6 +261,7 @@ fn plan_issued(
         &issued.position,
         &issued.movement,
         movement,
+        check,
     )
 }
 
@@ -270,26 +272,22 @@ pub async fn preview(
 ) -> ApiResult {
     let path = database.clone();
     let basis = edit.basis.clone();
-    let result = prepare(
-        &content_preparation,
-        || ApiError(writer::Unavailable.into()),
-        move || {
-            let mut db = Database::read(&path)?;
-            let tx = db.transaction()?;
-            let replacement = plan(&tx, &edit)?;
-            let affected = replacement.impact.len();
-            let mut reply = if replacement.over_budget {
-                approved::first_page(&tx, &edit, &replacement)?
-            } else {
-                json!({"impact":replacement.impact})
-            };
-            reply["command"] = json!(edit.command()?);
-            reply["edit"] = json!(edit);
-            reply["affected"] = json!(affected);
-            reply["over_budget"] = json!(replacement.over_budget);
-            Ok(reply)
-        },
-    )
+    let result = approved::prepare_review(&content_preparation, path, move |db, check| {
+        let tx = db.transaction()?;
+        let issued = matching(&tx, &edit.basis)?;
+        let replacement = plan_issued(&tx, &edit, &issued, check)?;
+        let affected = replacement.impact.len();
+        let mut reply = if replacement.over_budget {
+            approved::first_page(&tx, &edit, &replacement)?
+        } else {
+            json!({"impact":replacement.impact})
+        };
+        reply["command"] = json!(edit.command()?);
+        reply["edit"] = json!(edit);
+        reply["affected"] = json!(affected);
+        reply["over_budget"] = json!(replacement.over_budget);
+        Ok(reply)
+    })
     .await?;
     optional_read::read_value(Reader::StudyMovePreview, database.clone(), move |db, _| {
         let tx = db.transaction()?;
