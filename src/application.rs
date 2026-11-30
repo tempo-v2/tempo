@@ -15,11 +15,7 @@ use axum::{Json, extract::FromRef, response::IntoResponse};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::json;
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 use study_store::interactive as study_storage;
 use tokio::sync::Semaphore;
 
