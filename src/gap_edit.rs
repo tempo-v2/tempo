@@ -1174,7 +1174,7 @@ mod tests {
         let app = std::sync::Arc::new(crate::Runtime::new(
             database.clone(),
             writer::Writer::start(c, None)?,
-            crate::uploads::Staging::start(&database)?,
+            Some(crate::uploads::Staging::start(&database)?),
         ));
         let request = |value: Value| serde_json::from_value::<Replace>(value).unwrap();
         let old = crate::http_analysis::replace_gap(

@@ -223,7 +223,12 @@ pub struct Request {
     pub generation: Option<i64>,
 }
 
-pub fn request(db: &mut Connection, pair: Pair, request: Request) -> Result<Status> {
+pub fn request(
+    db: &mut Connection,
+    pair: Pair,
+    request: Request,
+    admission: &crate::jobs::Admission,
+) -> Result<Status> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let (color, revision) = scope(&tx, &pair)?;
     let mut saved = work(&tx, &pair)?;
@@ -233,6 +238,7 @@ pub fn request(db: &mut Connection, pair: Pair, request: Request) -> Result<Stat
             .as_ref()
             .is_some_and(|work| work.active() || work.current(revision))
     {
+        admission.check()?;
         enqueue(&tx, &pair, saved.as_ref())?.context(QueueFull)?;
         saved = work(&tx, &pair)?;
     }

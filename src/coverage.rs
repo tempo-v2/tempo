@@ -540,7 +540,7 @@ mod tests {
         let app = std::sync::Arc::new(crate::Runtime::new(
             database.clone(),
             crate::writer::Writer::start(c, None)?,
-            crate::uploads::Staging::start(&database)?,
+            Some(crate::uploads::Staging::start(&database)?),
         ));
         let order = |id: &str, command: &str| {
             crate::http_analysis::apply_coverage(
