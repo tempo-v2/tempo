@@ -19,13 +19,14 @@ pub struct Database;
 #[cfg(test)]
 pub(crate) fn schema_34_fixture(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "DROP TABLE opening_route_completion;
+        "DROP TABLE approved_opening_edit;
+         DROP TABLE opening_route_completion;
          ALTER TABLE opening_root_route DROP COLUMN root_position;
          ALTER TABLE opening_root_route DROP COLUMN moves;
          ALTER TABLE opening_root_route DROP COLUMN prompts;
          ALTER TABLE opening_root_run DROP COLUMN start_arrival;
          ALTER TABLE opening_root_run DROP COLUMN full_route;
-         PRAGMA user_version=35;",
+         PRAGMA user_version=34;",
     )?;
     Ok(())
 }
