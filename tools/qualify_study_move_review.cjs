@@ -67,6 +67,7 @@ async function server(binary, db, port, run, native = false) {
 
 function focus(db, card) {
   sql(db, `BEGIN;
+    DELETE FROM opening_line_current;
     INSERT INTO attempts(card_id) VALUES(${literal(card)});
     UPDATE study SET active=last_insert_rowid(),last_kind='opening';
     COMMIT;`, false);
@@ -216,9 +217,9 @@ async function unmarkedAndNoRoute(browser, baseline) {
       const first = await api("study");
       await page.goto(origin);
       await button(page, "Review after answer").waitFor();
-      const automatic = page.waitForRequest(req => req.url().endsWith("/api/study/next"));
+      const automatic = page.waitForResponse(reply => reply.url().endsWith("/api/study/next"));
       await play(page, "e2e4");
-      assert.deepEqual((await automatic).postDataJSON(), { dataset: first.dataset, after: first.attempt });
+      assert.deepEqual((await automatic).request().postDataJSON(), { dataset: first.dataset, after: first.attempt });
       assert.equal(await page.getByRole("heading", { name: "Review repertoire move" }).count(), 0);
       assert.equal(grade(db), 1);
       const rootCard = sql(db, "SELECT card_id FROM attempts WHERE result IS NOT NULL");
@@ -382,7 +383,7 @@ async function approvedLargeReplacement(browser) {
       for (const check of await checks.all()) await check.check();
       await button(page, "Next changes").click();
       await page.getByRole("status").filter({ hasText: "25 of 27 continuations approved" }).waitFor();
-      await checks.nth(1).waitFor();
+      await checks.nth(2).waitFor({ state: "detached" });
       assert.equal(await checks.count(), 2);
       await checks.nth(0).check();
       assert.equal(await apply.isEnabled(), false);
@@ -417,6 +418,7 @@ async function approvedLargeReplacement(browser) {
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
   try {
+    await approvedLargeReplacement(browser);
     const baseline = path.join(root, "baseline.db");
     await server(candidate, baseline, await port(), (_, api) => seed(baseline, api));
     await studyJourney(browser, { baseline, label: "Saved line", action: "good", native: true });
@@ -430,11 +432,10 @@ async function approvedLargeReplacement(browser) {
     await studyJourney(browser, { baseline, label: "Manual removal", action: "reveal", remove: true });
     await unmarkedAndNoRoute(browser, baseline);
     await fullLineContinuation(browser);
-    await approvedLargeReplacement(browser);
     if (predecessor && retained) {
       for (const accepted of [true, false]) await predecessorAnswer(browser, accepted);
     }
-    console.log("Packaged Study review, full-line auto-advance, preparation holds, Next-only retry and title invariance passed.");
+    console.log("Packaged Study review, per-continuation approval and recovery, full-line auto-advance, preparation holds, Next-only retry and title invariance passed.");
   } finally {
     await browser.close();
     fs.rmSync(root, { recursive: true, force: true });

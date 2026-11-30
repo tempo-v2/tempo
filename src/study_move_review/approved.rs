@@ -38,10 +38,15 @@ pub struct Status {
 }
 
 fn identity(edit: &Edit, replacement: &Replacement) -> Result<String> {
+    let facts = replacement
+        .impact
+        .iter()
+        .map(opening_replacement::ChangedLine::approval_facts)
+        .collect::<Vec<_>>();
     Ok(chess::id(&[
         "approved-study-edit-v1",
         &edit.command()?,
-        &serde_json::to_string(&replacement.impact)?,
+        &serde_json::to_string(&facts)?,
     ]))
 }
 
@@ -66,7 +71,8 @@ pub async fn page(database: PathBuf, slots: Arc<Semaphore>, request: Page) -> Ap
                 Stale
             );
             ensure!(
-                request.offset < replacement.impact.len() && request.offset % PAGE_SIZE == 0,
+                request.offset < replacement.impact.len()
+                    && request.offset.is_multiple_of(PAGE_SIZE),
                 "Choose a valid impact page."
             );
             let impact = replacement
@@ -384,6 +390,35 @@ mod tests {
                 .id,
             old.id
         );
+
+        // Simulate extra projection writes that were absent from the planner estimate.
+        db.execute_batch(
+            "CREATE TEMP TABLE extra_projection(n INTEGER);
+             CREATE TEMP TRIGGER excess_projection AFTER UPDATE ON approved_opening_edit
+             WHEN NEW.state='saved' BEGIN
+               INSERT INTO extra_projection
+               SELECT n FROM (WITH RECURSIVE work(n) AS (
+                 VALUES(1) UNION ALL SELECT n+1 FROM work WHERE n<4096
+               ) SELECT n FROM work);
+             END;",
+        )?;
+        assert!(
+            publish(&mut db, &input, &replacement)
+                .unwrap_err()
+                .is::<opening_replacement::OverBudget>()
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM extra_projection", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            catalog::current_opening_reply(&db, &repertoire, &root)?
+                .unwrap()
+                .id,
+            old.id
+        );
+        db.execute_batch("DROP TRIGGER excess_projection; DROP TABLE extra_projection;")?;
 
         // Force a failure late in publication and verify that all content writes roll back.
         db.execute_batch(

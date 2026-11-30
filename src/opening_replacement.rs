@@ -17,6 +17,12 @@ pub struct ChangedLine {
     stopped_at: Option<String>,
 }
 
+impl ChangedLine {
+    pub fn approval_facts(&self) -> (&str, &str, Option<&str>) {
+        (&self.id, &self.before, self.after.as_deref())
+    }
+}
+
 pub struct Replacement {
     pub line_revision: i64,
     pub impact: Vec<ChangedLine>,

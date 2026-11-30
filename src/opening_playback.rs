@@ -61,7 +61,8 @@ mod tests {
         let predecessor = Database::init(&path)?;
         let dataset = db::dataset(&predecessor)?;
         predecessor.execute_batch(
-            "DROP TABLE opening_playback;
+            "DROP TABLE approved_opening_edit;
+             DROP TABLE opening_playback;
              PRAGMA user_version=33;
              INSERT INTO settings VALUES ('lichess','saved-player');
              INSERT INTO opening_root_route VALUES ('2026-11-01',1,1,'repertoire','line','white',2,NULL);",

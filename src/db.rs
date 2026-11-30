@@ -204,7 +204,9 @@ impl Database {
             if version < 33 {
                 tx.execute_batch(ROOTED_OPENINGS)?;
             }
-            tx.execute_batch(OPENING_PLAYBACK)?;
+            if version < 34 {
+                tx.execute_batch(OPENING_PLAYBACK)?;
+            }
             tx.execute_batch(APPROVED_OPENING_EDITS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -400,6 +402,37 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approved_opening_edit_migrates_schema_34_and_keeps_playback() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("schema-34.sqlite3");
+        let db = Database::init(&path)?;
+        db.execute_batch(
+            "DROP TABLE approved_opening_edit;
+             UPDATE opening_playback SET speed='slow';
+             PRAGMA user_version=34;",
+        )?;
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, 35);
+        assert_eq!(
+            db.query_row("SELECT speed FROM opening_playback", [], |row| row
+                .get::<_, String>(0))?,
+            "slow"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM approved_opening_edit", [], |row| row
+                .get::<_, i64>(
+                0
+            ))?,
+            0
+        );
+        Ok(())
+    }
     use rusqlite::config::DbConfig;
     use std::sync::{
         Arc,
