@@ -19,7 +19,7 @@ function decodeSpeed(reply) {
   return reply.speed;
 }
 
-export function useOpeningPlayback(page) {
+export function useOpeningPlayback(page, privateAccess) {
   const [speed, setSpeed] = useState(null);
   const [readError, setReadError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -29,7 +29,7 @@ export function useOpeningPlayback(page) {
   const reload = () => setAttempt(n => n + 1);
 
   useEffect(() => {
-    if (page !== "Study" && page !== "Settings") return;
+    if (page !== "Study" && (page !== "Settings" || privateAccess)) return;
     let active = true;
     async function refresh() {
       if (!active || document.hidden || read.current || saveInFlight.current) return;
@@ -61,7 +61,7 @@ export function useOpeningPlayback(page) {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [page, attempt]);
+  }, [page, privateAccess, attempt]);
 
   async function save(next) {
     if (saveInFlight.current) throw new Error("A playback speed save is already in progress.");
