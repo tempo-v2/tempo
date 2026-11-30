@@ -919,10 +919,10 @@ async function leaveAcrossTabs(page, base, scenario) {
   }
 }
 
+const launchDesktop = () => chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
+
 async function journey(base) {
-  const browser = await (phone ? webkit : chromium).launch(phone ? {} : {
-    executablePath: process.env.TEMPO_QUALIFY_CHROME,
-  });
+  const browser = await (phone ? webkit.launch() : launchDesktop());
   try {
     const context = await browser.newContext({ viewport: phone ? {width:390,height:844} : {width:1200,height:900},
       hasTouch: phone, isMobile: phone });
@@ -931,8 +931,16 @@ async function journey(base) {
     page.on("pageerror", error => errors.push(error.message));
     if (scenario !== "line") {
       if (scenario === "playback" || scenario === "playback-fallback") {
-        const desktop = phone && scenario === "playback" ? await browser.newPage() : page;
-        await openingPlayback(page, base, desktop);
+        if (phone && scenario === "playback") {
+          const desktopBrowser = await launchDesktop();
+          try {
+            await openingPlayback(page, base, await desktopBrowser.newPage());
+          } finally {
+            await desktopBrowser.close();
+          }
+        } else {
+          await openingPlayback(page, base, page);
+        }
       } else if (scenario === "correction") await finalCorrection(page, base);
       else if (scenario === "alternate-tail") await alternateStopsAtTarget(page, base);
       else if (scenario === "branch") await branchPlaythrough(page, base);

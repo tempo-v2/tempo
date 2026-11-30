@@ -1438,6 +1438,53 @@ fn retained_full_routes_stop_after_the_last_target_and_keep_exact_receipts() -> 
 }
 
 #[test]
+fn retained_suffix_prompt_replays_the_predecessor_advance_before_leave() -> Result<()> {
+    let mut f = Fixture::with_route(&[0], &OPENING[..6])?;
+    f.prepare()?;
+    let first = f.legacy_full_route()?;
+    let accepted = f.play(&first, "e2e4")?;
+    let schedules = f.schedules()?;
+    let advance = f.input(&accepted, json!({"kind":"advance"}));
+
+    // Reach the predecessor's continuation branch through real command
+    // acceptance. The marker bypasses the new stop without changing the
+    // intervening suffix prompt or the command's serialized receipt.
+    let work: String =
+        f.db.query_row("SELECT work FROM opening_root_run", [], |r| r.get(0))?;
+    f.db.execute(
+        r#"UPDATE opening_root_run SET work=json_set(work,'$."2"','scheduled')"#,
+        [],
+    )?;
+    let receipt = command(&mut f.db, serde_json::from_value(advance.clone())?, f.now)?;
+    f.db.execute("UPDATE opening_root_run SET work=?1", [&work])?;
+    f.db = db::Database::open(&f._files.path().join("opening.sqlite3"))?;
+
+    let suffix = &receipt["view"];
+    assert_eq!(suffix["opening"]["phase"], "prompt");
+    assert_eq!(suffix["opening"]["full_route"], true);
+    assert_eq!(suffix["opening"]["index"], 1);
+    assert_eq!(suffix["opening"]["prompts"], 3);
+    assert_eq!(suffix["opening"]["role"], "recall");
+    assert_eq!(suffix["fen"], accepted["fen"]);
+    assert_eq!(&serde_json::to_value(current(&f.db)?.unwrap())?, suffix);
+    let writes = f.db.total_changes();
+    assert_eq!(
+        command(&mut f.db, serde_json::from_value(advance)?, f.now)?,
+        receipt
+    );
+    assert_eq!(f.db.total_changes(), writes);
+    f.send(suffix, json!({"kind":"leave"}))?;
+    assert!(current(&f.db)?.is_none());
+    assert_eq!(f.schedules()?, schedules);
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn schema_34_opening_run_replays_and_accepts_pending_commands_after_upgrade() -> Result<()> {
     let mut f = Fixture::with_route(&[0, 1], &OPENING[..6])?;
     f.prepare()?;
@@ -1621,13 +1668,18 @@ fn italian_branches() -> Result<Fixture> {
 }
 
 fn order_italian_branches(f: &Fixture, two_knights_first: bool) -> Result<()> {
+    let first_target = if two_knights_first {
+        f.cards.last().expect("Two Knights target")
+    } else {
+        &f.cards[3]
+    };
     f.db.execute(
         "UPDATE daily_due SET ordinal=ordinal+100 WHERE kind='opening'",
         [],
     )?;
     f.db.execute(
         "UPDATE daily_due SET ordinal=CASE card_id WHEN ?1 THEN 0 ELSE 1 END WHERE kind='opening'",
-        [&f.cards[if two_knights_first { 4 } else { 3 }]],
+        [first_target],
     )?;
     Ok(())
 }
