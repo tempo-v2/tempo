@@ -930,75 +930,19 @@ impl StudyPuzzleMove {
     }
 }
 
-operation_state!(Context { database: PathBuf });
+study_capability!(Context, study_storage::Context, context, database);
 
 impl Context {
     pub(super) async fn context(&self, id: i64) -> ViewResult {
-        use optional_read::{Reader, encode, project_before};
-        const GAMES_SQL_STEPS: u32 = 50_000;
-        let deadline = Instant::now() + optional_read::DEADLINE;
-        let database = &self.database;
-        let (source, base) = project_before(
-            Reader::StudyContext,
-            database.clone(),
-            deadline,
-            optional_read::VM_BUDGET - GAMES_SQL_STEPS,
-            move |db, _| study_store::context_source(db, id),
-            |source, deadline, cancelled| {
-                let base = encode(&source.context, deadline, cancelled)?;
-                Ok((source, base))
-            },
-        )
-        .await
-        .map_err(ApiError)?;
-        let body = if let (Some(repertoire), Some(version)) =
-            (source.repertoire_id, source.answer_version)
-        {
-            // Base context is already available. Only the remaining request time
-            // and at most 50 ms are available for the independent Games read.
-            let enrichment_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
-            project_before(
-                Reader::StudyGameContext,
-                database.clone(),
-                enrichment_deadline,
-                GAMES_SQL_STEPS,
-                move |db, _| {
-                    let mut context = source.context;
-                    if let Some((game, ply, played)) =
-                        games::mismatch_context(db, &source.position_id, &repertoire, &version)?
-                    {
-                        context.game_id = Some(game);
-                        context.ply = Some(ply);
-                        context.played = Some(played);
-                    }
-                    Ok(context)
-                },
-                encode,
-            )
-            .await
-            .unwrap_or(base)
-        } else {
-            base
-        };
-        Ok(json_view(body))
+        self.0.execute(id).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(OpponentMove { database: PathBuf });
+study_capability!(OpponentMove, study_storage::Query<i64, Option<String>>, opponent_move, database);
 
 impl OpponentMove {
     pub(super) async fn opponent_move(&self, id: i64) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::StudyOpponentMove,
-            move |c| {
-                let Some(anchor) = study_store::game_anchor(c, id)? else {
-                    return Ok(None);
-                };
-                games::preceding_move(c, &anchor.game_id, anchor.ply, &anchor.fen)
-            },
-        )
-        .await
+        self.0.execute(id).await.map(json_view).map_err(ApiError)
     }
 }
 
