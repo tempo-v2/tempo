@@ -980,7 +980,9 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             daily_store::run(&plan_db, plan_writer, plan_shutdown);
         })?;
     daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe());
-    if let Err(error) = study_move_review::approved::start(db.clone(), writer.clone(), shutdown.subscribe()) {
+    if let Err(error) =
+        study_move_review::approved::start(db.clone(), writer.clone(), shutdown.subscribe())
+    {
         eprintln!("Approved opening edit worker unavailable: {error:#}");
     }
     let staging = uploads::Staging::start(&db)?;
