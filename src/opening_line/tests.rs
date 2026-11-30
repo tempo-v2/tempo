@@ -617,6 +617,9 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
     use std::{future::IntoFuture, path::Path, sync::Arc};
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
     for (private, scenario, title) in [
+        (false, "playback", ""),
+        (true, "playback", ""),
+        (false, "playback-fallback", ""),
         (false, "line", ""),
         (true, "line", ""),
         (true, "correction", ""),
@@ -637,9 +640,6 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (true, "teach", ""),
         (false, "teach-preparing", ""),
         (true, "teach-preparing", ""),
-        (false, "playback", ""),
-        (true, "playback", ""),
-        (false, "playback-fallback", ""),
     ] {
         let mut fixture = Fixture::new(match scenario {
             "line" => &[1, 3, 5],

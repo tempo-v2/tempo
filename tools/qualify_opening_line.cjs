@@ -91,19 +91,21 @@ async function openingPlayback(page, base, desktop) {
 
   await page.addInitScript(() => {
     const originalFetch = window.fetch.bind(window);
-    let accepted;
-    window.openingPlaybackTrace = [];
+    const trace = window.openingPlaybackTrace = {};
+    const opponentVisible = () => [...document.querySelectorAll("cg-board piece")]
+      .some(piece => piece.cgKey === "e5" && piece.cgPiece === "black pawn");
+    function recordOpponent() {
+      if (opponentVisible()) trace.opponent = performance.now() - trace.accepted;
+      else requestAnimationFrame(recordOpponent);
+    }
     window.fetch = async (url, options) => {
-      const command = String(url).endsWith("/api/study/opening-line") && JSON.parse(options.body);
-      if (command?.action.kind === "advance") {
-        window.openingPlaybackTrace.push({
-          elapsed: performance.now() - accepted,
-          opponentVisible: [...document.querySelectorAll("cg-board piece")]
-            .some(piece => piece.cgKey === "e5" && piece.cgPiece === "black pawn"),
-        });
-      }
+      const command = String(url).endsWith("/api/study/opening-line") ? JSON.parse(options.body) : null;
+      if (command?.action.kind === "advance") trace.advance = performance.now() - trace.accepted;
       const response = await originalFetch(url, options);
-      if (command?.action.kind === "play") accepted = performance.now();
+      if (command?.action.movement === "e2e4") {
+        trace.accepted = performance.now();
+        requestAnimationFrame(recordOpponent);
+      }
       return response;
     };
   });
@@ -130,10 +132,10 @@ async function openingPlayback(page, base, desktop) {
   assert.equal(accepted.feedback.rating, "Good");
   assert.deepEqual(accepted.feedback.moves, ["e2e4", "e7e5"]);
   await advance;
-  const [trace] = await page.evaluate(() => window.openingPlaybackTrace);
-  assert.ok(trace.elapsed >= delay - 25, JSON.stringify({ delay, trace }));
-  assert.equal(trace.opponentVisible, true);
-  if (fallback) assert.ok(trace.elapsed < 450, JSON.stringify(trace));
+  await page.waitForFunction(() => Number.isFinite(window.openingPlaybackTrace.opponent));
+  const trace = await page.evaluate(() => window.openingPlaybackTrace);
+  assert.ok(trace.advance >= delay - 25 && trace.opponent >= delay - 25, JSON.stringify({ delay, trace }));
+  if (fallback) assert.ok(trace.advance < 450, JSON.stringify(trace));
   const final = waitForAction(page, "play");
   await move(page, "g1f3");
   assert.equal((await (await final).json()).view.opening.feedback.rating, "Good");
