@@ -1,21 +1,16 @@
 //! Addressed access to the authored route prepared by the daily worker.
 use crate::{
-    chess,
     daily_store::RootScope,
     opening_review_plan::{self as plan, Arrival, Fact, Role, Segment, Step, Work, WorkAt},
     opening_review_store,
 };
 use anyhow::Result;
-use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
 
 pub struct Prepared {
     pub route: i64,
     pub segment: Segment,
     pub work: Work,
-    prompts: usize,
-    cursor: usize,
-    start_arrival: Option<Arrival>,
 }
 
 pub struct Rooted {
@@ -33,27 +28,42 @@ pub fn select(
     scope: &RootScope,
     anchor: &str,
     introduction: bool,
+    now: i64,
 ) -> Result<Option<Prepared>> {
     let mut candidates = db.prepare_cached(
-        "SELECT r.route,r.repertoire,r.line,r.color,r.prompts
+        "SELECT r.route,r.repertoire,r.line,r.color
          FROM opening_root_anchor a CROSS JOIN opening_root_route r
           ON (r.day,r.generation,r.route)=(a.day,a.generation,a.route)
          WHERE a.day=?1 AND a.generation=?2 AND a.card=?3
          ORDER BY a.route LIMIT 32",
     )?;
     let mut work = db.prepare_cached(
-        "SELECT s.ordinal,s.card,
+        "SELECT s.ordinal,coalesce(s.card,''),
             q.card_id IS NOT NULL AND s.matches=1 AND p.active=1 AND p.reserved=0
               AND p.schedule_version=q.schedule_version AND p.schedule_version=s.schedule
               AND p.availability_version=s.availability AND g.card IS NULL AND lone.card IS NULL AS eligible,
-            q.card_id IS NOT NULL OR g.card IS NOT NULL OR d.card IS NOT NULL AS owed,
+            s.matches=0 OR coalesce(p.active=0 OR p.availability_version<>s.availability,1)
+              OR q.card_id IS NOT NULL OR g.card IS NOT NULL OR d.card IS NOT NULL AS blocked,
             CASE WHEN s.teaches=1 AND p.active=1 AND p.reserved=0 AND p.due_at IS NULL
                AND p.availability_version=s.availability
             THEN CASE WHEN n.waiting=0 THEN '[]'
                  WHEN n.waiting>0 THEN (SELECT json_group_array(j.value) FROM json_each(n.parents) j
-                     WHERE NOT EXISTS(SELECT 1 FROM learning l WHERE l.card_id=j.value)) END END
+                     WHERE NOT EXISTS(SELECT 1 FROM learning l WHERE l.card_id=j.value)) END END,
+            coalesce(s.matches=1 AND p.active=1 AND p.availability_version=s.availability
+              AND l.card_id IS NOT NULL AND (
+                EXISTS(SELECT 1 FROM opening_root_seen seen
+                  WHERE (seen.day,seen.identity,seen.availability,seen.movement)
+                    =(?1,s.card,s.availability,json_extract(s.fact,'$.step.movement')))
+                OR EXISTS(SELECT 1 FROM opening_direct_seen seen CROSS JOIN json_each(seen.answers) a
+                  WHERE (seen.day,seen.card,seen.availability)=(?1,s.card,s.availability)
+                    AND a.value=json_extract(s.fact,'$.step.movement'))
+                OR (p.reserved=0 AND l.due_at>?5
+                  AND NOT EXISTS(SELECT 1 FROM repeat_obligation o WHERE o.card_id=s.card)
+                  AND NOT EXISTS(SELECT 1 FROM opening_recall_seen seen
+                    WHERE seen.day=?1 AND seen.card=s.card))),0)
          FROM opening_root_step s
            LEFT JOIN prepared_queue p ON p.card_id=s.card
+           LEFT JOIN learning l ON l.card_id=s.card
            LEFT JOIN daily_due q ON (q.day,q.generation,q.card_id)=(?1,?2,s.card)
            LEFT JOIN opening_review_claim g ON g.card=s.card AND g.schedule=p.schedule_version
            LEFT JOIN opening_review_singleton lone
@@ -61,7 +71,7 @@ pub fn select(
            LEFT JOIN opening_due_deck d ON d.card=s.card
            LEFT JOIN daily_new n ON (n.day,n.generation,n.card_id)=(?1,?4,s.card)
              AND n.committed=0 AND n.availability_version=s.availability
-         WHERE (s.day,s.generation,s.route)=(?1,?2,?3) AND s.card IS NOT NULL
+         WHERE (s.day,s.generation,s.route)=(?1,?2,?3)
          ORDER BY s.ordinal",
     )?;
     let mut best: Option<Prepared> = None;
@@ -70,22 +80,29 @@ pub fn select(
         let route: i64 = row.get(0)?;
         let facts = work
             .query_map(
-                (&scope.day, scope.generation, route, scope.introductions),
+                (
+                    &scope.day,
+                    scope.generation,
+                    route,
+                    scope.introductions,
+                    now,
+                ),
                 |r| {
-                    let eligible = r.get(2)?;
-                    let owed: bool = r.get(3)?;
+                    let eligible = r.get::<_, Option<bool>>(2)?.unwrap_or(false);
+                    let blocked = r.get::<_, Option<bool>>(3)?.unwrap_or(false);
                     let parents: Option<String> = r.get(4)?;
-                    Ok((r.get(0)?, r.get(1)?, eligible, owed, parents))
+                    Ok((r.get(0)?, r.get(1)?, eligible, blocked, parents, r.get(5)?))
                 },
             )?
             .map(|row| {
-                let (ordinal, card, due, owed, parents) = row?;
+                let (ordinal, card, due, blocked, parents, contextual) = row?;
                 Ok(WorkAt {
                     ordinal,
                     card,
                     due,
-                    blocks: owed && !due,
+                    blocks: blocked && !due,
                     parents: parents.as_deref().map(serde_json::from_str).transpose()?,
+                    contextual,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -119,115 +136,23 @@ pub fn select(
                     steps: Vec::new(),
                 },
                 work,
-                prompts: row.get(4)?,
-                cursor: 0,
-                start_arrival: None,
             });
         }
-    }
-    if let Some(prepared) = &mut best {
-        prepare_branch(db, scope, prepared)?;
     }
     Ok(best)
 }
 
-fn prepare_branch(db: &Connection, scope: &RootScope, prepared: &mut Prepared) -> Result<()> {
-    let (root_position, moves, arrival): (String, Vec<u8>, Option<String>) = db.query_row(
-        "SELECT root_position,moves,arrival FROM opening_root_route
-         WHERE (day,generation,route)=(?1,?2,?3)",
-        (&scope.day, scope.generation, prepared.route),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    // In byte order, the longest prefix match is at one of the two neighbors.
-    let mut shared = 0;
-    for sql in [
-        "SELECT moves FROM opening_route_completion
-         WHERE (day,repertoire,color,root_position)=(?1,?2,?3,?4) AND moves<=?5
-         ORDER BY moves DESC LIMIT 1",
-        "SELECT moves FROM opening_route_completion
-         WHERE (day,repertoire,color,root_position)=(?1,?2,?3,?4) AND moves>?5
-         ORDER BY moves LIMIT 1",
-    ] {
-        let neighbor: Option<Vec<u8>> = db
-            .query_row(
-                sql,
-                (
-                    &scope.day,
-                    &prepared.segment.repertoire,
-                    &prepared.segment.color,
-                    &root_position,
-                    &moves,
-                ),
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(neighbor) = neighbor {
-            let common = moves
-                .as_chunks::<{ plan::MOVE_BYTES }>()
-                .0
-                .iter()
-                .zip(neighbor.as_chunks::<{ plan::MOVE_BYTES }>().0)
-                .take_while(|(a, b)| a == b)
-                .count();
-            shared = shared.max(common);
-        }
-    }
-    let offset = usize::from(arrival.is_some());
-    let branch = (shared + 1 - offset) / 2;
-    let first_work = *prepared
-        .work
-        .targets
-        .first_key_value()
-        .expect("Work includes its anchor")
-        .0;
-    prepared.cursor = branch.min(first_work);
-    // At an opponent branch, animate just the divergent reply. The preceding
-    // learner move is already covered and is outside this run's input.
-    if shared == 0 {
-        prepared.start_arrival = arrival.as_deref().map(serde_json::from_str).transpose()?;
-    } else if prepared.cursor > 0 && shared + 1 == 2 * prepared.cursor + offset {
-        let encoded: String = db.query_row(
-            "SELECT fact FROM opening_root_step WHERE (day,generation,route,ordinal)=(?1,?2,?3,?4)",
-            (
-                &scope.day,
-                scope.generation,
-                prepared.route,
-                prepared.cursor - 1,
-            ),
-            |r| r.get(0),
-        )?;
-        let previous: Fact = serde_json::from_str(&encoded)?;
-        let mut board = chess::position(&previous.step.fen)?;
-        let played = chess::parse_move(&board, &previous.step.movement)?;
-        board.play_unchecked(played);
-        prepared.start_arrival = Some(Arrival {
-            fen: chess::fen(&board),
-            movement: previous
-                .step
-                .opponent
-                .expect("Branch has an opponent reply"),
-        });
-    }
-    Ok(())
-}
-
 pub fn insert(db: &Connection, run: i64, scope: &RootScope, prepared: &Prepared) -> Result<Rooted> {
     db.execute(
-        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work,cursor,start_arrival,full_route)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1)",
+        "INSERT INTO opening_root_run(run,day,generation,route,prompts,work)
+         VALUES (?1,?2,?3,?4,?5,?6)",
         (
             run,
             &scope.day,
             scope.generation,
             prepared.route,
-            prepared.prompts,
+            prepared.work.through_last_target(),
             serde_json::to_string(&prepared.work.targets)?,
-            prepared.cursor,
-            prepared
-                .start_arrival
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?,
         ),
     )?;
     Ok(load(db, run)?.expect("Inserted opening route"))
@@ -372,6 +297,15 @@ pub fn target(db: &Connection, run: i64, cursor: usize) -> Result<Option<Role>> 
     )?;
     name.map(|name| Ok(serde_json::from_value(serde_json::Value::String(name))?))
         .transpose()
+}
+
+pub fn has_future_work(db: &Connection, run: i64, cursor: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_root_run r CROSS JOIN json_each(r.work) j
+         WHERE r.run=?1 AND CAST(j.key AS INTEGER)>?2 AND CAST(j.key AS INTEGER)<r.prompts)",
+        (run, cursor),
+        |r| r.get(0),
+    )?)
 }
 
 pub fn reserve(db: &Connection, run: i64, day: &str, cursor: usize) -> Result<()> {

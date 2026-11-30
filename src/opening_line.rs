@@ -343,7 +343,8 @@ fn insert_run(db: &Connection, key: &str, segment: Segment, practice: bool) -> R
 pub fn start(db: &Connection, choice: &daily_store::FreshChoice, now: i64) -> Result<bool> {
     let scope = daily_store::rooted_scope(db, choice)?;
     let introduction = choice.group == crate::daily_plan::Group::Introduction;
-    let Some(prepared) = rooted_opening::select(db, &scope, &choice.card, introduction)? else {
+    let Some(prepared) = rooted_opening::select(db, &scope, &choice.card, introduction, now)?
+    else {
         return Ok(false);
     };
     let mut run = insert_run(db, &scope.day, prepared.segment.clone(), false)?;
@@ -513,20 +514,29 @@ fn issue_rooted(db: &Connection, run: &mut Run, now: i64) -> Result<bool> {
                 if !rooted_opening::show_is_safe(db, &key, &root.fact, now)? {
                     return Ok(false);
                 }
+                let learned = memory(db, &step.card)?;
+                if !root.full_route && learned.is_none() {
+                    // Contextual recall may use only an introduced reply.
+                    // Selection checks this before issuing the route; a later
+                    // change closes its continuation without teaching a card.
+                    return Ok(false);
+                }
                 if rooted_opening::seen(db, &root.fact, &key)? {
                     if root.full_route {
                         Role::Rehearsal
                     } else {
                         Role::Replay
                     }
-                } else if let Some(learned) = memory(db, &step.card)?
+                } else if let Some(learned) = learned
                     && !opening_review_store::predecessor_exposure(db, &key, &step.card)?
                     && !learned.committed
                     && learned.due > now
                 {
                     Role::Recall
-                } else {
+                } else if root.full_route {
                     Role::Rehearsal
+                } else {
+                    return Ok(false);
                 }
             }
             Some(_) => unreachable!("Prepared work is a scheduled review or introduction"),
@@ -599,6 +609,18 @@ fn advance(db: &Connection, run: &mut Run, now: i64) -> Result<()> {
     if run.cursor + 1 == run.prompts() {
         run.phase = Phase::Complete;
         run.role = None;
+        return Ok(());
+    }
+    if !run.practice
+        && run.rooted.as_ref().is_some_and(|root| root.full_route)
+        && !rooted_opening::has_future_work(db, run.id, run.cursor)?
+    {
+        // Retained full-route commands keep their issued shape and receipts.
+        // Once their selected work is accepted, use the existing continuation
+        // fence instead of issuing another prompt from the unwanted tail.
+        run.phase = Phase::Changed;
+        run.role = None;
+        release(db, run, now)?;
         return Ok(());
     }
     let previous = run.cursor;

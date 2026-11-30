@@ -85,6 +85,20 @@ impl Fixture {
         )?)?)
     }
 
+    fn legacy_full_route(&mut self) -> Result<Value> {
+        self.next()?;
+        // Recreate the persisted schema-35 shape of an already issued run.
+        // New runs must never acquire this mode from current selection.
+        self.db.execute(
+            "UPDATE opening_root_run SET full_route=1,prompts=(
+                 SELECT count(*) FROM opening_root_step s
+                 WHERE (s.day,s.generation,s.route)=(opening_root_run.day,opening_root_run.generation,opening_root_run.route))
+             WHERE run=(SELECT run FROM opening_line_current)",
+            [],
+        )?;
+        Ok(serde_json::to_value(current(&self.db)?.unwrap())?)
+    }
+
     fn input(&self, view: &Value, action: Value) -> Value {
         json!({"dataset":self.dataset,"run":view["opening"]["run"],
                "revision":view["opening"]["revision"], "action":action})
@@ -631,6 +645,12 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         (true, "alternate-tail", ""),
         (false, "branch", ""),
         (true, "branch", ""),
+        (false, "italian-branches", ""),
+        (true, "italian-branches", ""),
+        (false, "italian-branches-reversed", ""),
+        (true, "italian-branches-reversed", ""),
+        (false, "legacy-stop", ""),
+        (true, "legacy-stop", ""),
         (true, "black-branch", ""),
         (true, "correction", ""),
         (true, "correction", "Original title"),
@@ -656,9 +676,10 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
         }
         let mut fixture = match scenario {
             "branch" => branching_lines()?,
+            "italian-branches" | "italian-branches-reversed" => italian_branches()?,
             "black-branch" => black_branching_lines()?,
             "line" => Fixture::new(&[1, 3, 5])?,
-            "alternate-tail" => Fixture::with_route(&[0], &OPENING[..6])?,
+            "alternate-tail" | "legacy-stop" => Fixture::with_route(&[0], &OPENING[..6])?,
             "teach" | "teach-preparing" => Fixture::with_route(&[], &OPENING[..3])?,
             _ => Fixture::with_route(&[0, 1], &OPENING[..3])?,
         };
@@ -683,6 +704,11 @@ async fn mounted_desktop_and_private_opening_lines() -> Result<()> {
             )?;
         }
         fixture.prepare()?;
+        if matches!(scenario, "italian-branches" | "italian-branches-reversed") {
+            order_italian_branches(&fixture, scenario == "italian-branches-reversed")?;
+        } else if scenario == "legacy-stop" {
+            fixture.legacy_full_route()?;
+        }
         if scenario == "branch" {
             finish_first_branch(&mut fixture)?;
         } else if scenario == "black-branch" {
@@ -931,7 +957,8 @@ fn receipt_failure_rolls_back_and_racing_delivery_has_one_outcome() -> Result<()
 }
 
 #[test]
-fn committed_setup_omits_pending_original_moves_and_alternate_returns_to_the_route() -> Result<()> {
+fn committed_setup_omits_pending_original_moves_and_alternate_releases_untouched_work() -> Result<()>
+{
     let mut f = Fixture::new(&[0, 2, 4])?;
     f.prepare()?;
     f.db.execute("INSERT INTO deck VALUES(1,?1)", [&f.cards[3]])?;
@@ -950,11 +977,15 @@ fn committed_setup_omits_pending_original_moves_and_alternate_returns_to_the_rou
     let accepted = f.command_at(intent.clone(), f.now)?;
     assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
     assert_eq!(accepted["opening"]["feedback"]["moves"], json!(["d2d4"]));
-    assert_eq!(accepted["opening"]["phase"], "correction");
-    assert_eq!(accepted["opening"]["feedback"]["return_to_route"], true);
-    assert_eq!(accepted["opening"]["guide"], "e2e4");
-    assert_eq!(accepted["opening"]["prompts"], 6);
-    assert_eq!(accepted["fen"], prompt["fen"]);
+    assert_eq!(accepted["opening"]["phase"], "complete");
+    assert!(
+        accepted["opening"]["feedback"]
+            .get("return_to_route")
+            .is_none()
+    );
+    assert!(accepted["opening"].get("guide").is_none());
+    assert_eq!(accepted["opening"]["prompts"], 1);
+    assert_ne!(accepted["fen"], prompt["fen"]);
     assert_eq!(review::counts(&mut f.db)?.unwrap()["reviews"], 2);
     assert_eq!(
         f.db.query_row(
@@ -963,21 +994,20 @@ fn committed_setup_omits_pending_original_moves_and_alternate_returns_to_the_rou
             [&f.cards[0]],
             |r| r.get::<_, String>(0),
         )?,
-        "d2d4,e2e4"
+        "d2d4"
     );
     let schedules = f.schedules()?;
     let writes = f.db.total_changes();
     assert_eq!(f.command_at(intent, f.now)?, accepted);
     assert_eq!(f.db.total_changes(), writes);
-    let corrected = f.play(&accepted, "e2e4")?;
-    assert_eq!(corrected["opening"]["phase"], "accepted");
-    assert!(corrected["opening"]["feedback"]["rating"].is_null());
-    assert_eq!(
-        corrected["opening"]["feedback"]["moves"],
-        json!(["e2e4", "e7e5"])
-    );
+    f.send(&accepted, json!({"kind":"leave"}))?;
     assert_eq!(f.schedules()?, schedules);
-    assert_eq!(f.advance(&corrected)?["opening"]["index"], 1);
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_review_claim", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(f.next()?["activity_mode"], "single_answer");
     Ok(())
 }
 
@@ -993,7 +1023,7 @@ fn resuming_an_alternate_records_only_the_saved_reply_on_the_new_day() -> Result
             [&f.cards[0]],
         )?;
         f.prepare()?;
-        let prompt = f.next()?;
+        let prompt = f.legacy_full_route()?;
         let accepted = f.play(&prompt, "d2d4")?;
         assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
         let tomorrow = crate::learning::next_study_day(f.now)?.0;
@@ -1060,7 +1090,7 @@ fn leaving_an_alternate_correction_keeps_its_shown_reply_out_of_blind_recall() -
         [&f.cards[0]],
     )?;
     f.prepare()?;
-    let prompt = f.next()?;
+    let prompt = f.legacy_full_route()?;
     let accepted = f.play(&prompt, "d2d4")?;
     assert_eq!(accepted["opening"]["guide"], "e2e4");
     f.send(&accepted, json!({"kind":"leave"}))?;
@@ -1091,10 +1121,10 @@ fn leaving_an_alternate_correction_keeps_its_shown_reply_out_of_blind_recall() -
         },
     )?)?;
     assert_eq!(branch["opening"]["index"], 0);
-    assert_eq!(branch["opening"]["role"], "rehearsal");
+    assert_eq!(branch["opening"]["role"], "replay");
     let schedules = f.schedules()?;
-    let miss = f.play(&branch, "c2c4")?;
-    assert!(miss["opening"]["feedback"]["rating"].is_null());
+    let replayed = f.send(&branch, json!({"kind":"replay"}))?;
+    assert!(replayed["opening"]["feedback"]["rating"].is_null());
     assert_eq!(f.schedules()?, schedules);
     Ok(())
 }
@@ -1226,10 +1256,14 @@ fn blind_setup_again_and_successful_same_day_retry_still_require_tomorrow() -> R
     let mut f = Fixture::with_route(&[2], &OPENING[..5])?;
     f.prepare()?;
     let first = f.next()?;
-    let missed = f.play(&first, "d2d4")?;
+    let miss = f.input(&first, json!({"kind":"play","movement":"d2d4"}));
+    let missed = f.command_at(miss.clone(), f.now)?;
     assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
     assert_eq!(missed["opening"]["guide"], "e2e4");
     let state = f.schedules()?;
+    let writes = f.db.total_changes();
+    assert_eq!(f.command_at(miss, f.now)?, missed);
+    assert_eq!(f.db.total_changes(), writes);
     let corrected = f.play(&missed, "e2e4")?;
     assert_eq!(corrected["opening"]["index"], first["opening"]["index"]);
     assert_eq!(corrected["opening"]["feedback"]["rating"], "Again");
@@ -1265,72 +1299,186 @@ fn blind_setup_again_and_successful_same_day_retry_still_require_tomorrow() -> R
 }
 
 #[test]
-fn early_review_continues_to_tail_recall_and_the_final_opponent_move() -> Result<()> {
+fn early_review_stops_at_the_tested_move_without_a_tail_or_opponent_reply() -> Result<()> {
     let mut f = Fixture::with_route(&[0], &OPENING[..6])?;
     f.prepare()?;
+    let before = f.schedules()?;
     let first = f.next()?;
-    assert_eq!(first["opening"]["prompts"], 3);
+    assert_eq!(first["opening"]["prompts"], 1);
+    assert!(first["opening"].get("full_route").is_none());
     let accepted = f.play(&first, "e2e4")?;
-    assert_eq!(accepted["opening"]["phase"], "accepted");
+    assert_eq!(accepted["opening"]["phase"], "complete");
     assert_eq!(accepted["opening"]["reviews_remaining"], 0);
-    let schedules = f.schedules()?;
-    let middle = f.advance(&accepted)?;
-    assert_eq!(middle["opening"]["role"], "recall");
-    let accepted = f.play(&middle, "g1f3")?;
-    assert_eq!(f.schedules()?, schedules);
-    let last = f.advance(&accepted)?;
-    assert_eq!(last["opening"]["role"], "recall");
-    let missed = f.play(&last, "f1c4")?;
-    assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
-    let completed_routes = |db: &Connection| -> Result<i64> {
-        Ok(
-            db.query_row("SELECT count(*) FROM opening_route_completion", [], |r| {
-                r.get(0)
-            })?,
-        )
-    };
-    assert_eq!(completed_routes(&f.db)?, 0);
-    let finish = f.input(&missed, json!({"kind":"play","movement":"f1b5"}));
-    let completed = f.command_at(finish.clone(), f.now)?;
-    assert_eq!(completed["opening"]["phase"], "complete");
+    assert_eq!(accepted["opening"]["feedback"]["moves"], json!(["e2e4"]));
     assert_eq!(
-        completed["opening"]["feedback"]["moves"],
-        json!(["f1b5", "a7a6"])
+        f.schedules()?
+            .iter()
+            .zip(before)
+            .filter(|(a, b)| *a != b)
+            .count(),
+        1
     );
-    assert_eq!(completed_routes(&f.db)?, 1);
-    let writes = f.db.total_changes();
-    assert_eq!(f.command_at(finish, f.now)?, completed);
-    assert_eq!(f.db.total_changes(), writes);
     assert_eq!(
         f.db.query_row(
-            "SELECT count(*) FROM opening_next_study_day WHERE card=?1",
-            [&f.cards[2]],
+            "SELECT count(*) FROM opening_root_seen WHERE identity IN (?1,?2)",
+            (&f.cards[1], &f.cards[2]),
             |r| r.get::<_, i64>(0),
         )?,
-        1
+        0
     );
     Ok(())
 }
 
 #[test]
-fn leaving_during_the_tail_does_not_complete_the_route() -> Result<()> {
-    let mut f = Fixture::with_route(&[0], &OPENING[..6])?;
+fn unintroduced_suffixes_are_neither_prompted_nor_charged() -> Result<()> {
+    let mut f = Fixture::with_route(&[1], &OPENING[..9])?;
+    for card in &f.cards[2..] {
+        f.db.execute("DELETE FROM learning WHERE card_id=?1", [card])?;
+    }
+    f.db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
     f.prepare()?;
     let first = f.next()?;
+    assert_eq!(first["opening"]["prompts"], 2);
+    assert_eq!(first["opening"]["role"], "recall");
     let accepted = f.play(&first, "e2e4")?;
-    let tail = f.advance(&accepted)?;
-    assert_eq!(tail["opening"]["role"], "recall");
-    f.send(&tail, json!({"kind":"leave"}))?;
+    let target = f.advance(&accepted)?;
+    assert_eq!(target["opening"]["role"], "scheduled");
+    let complete = f.play(&target, "g1f3")?;
+    assert_eq!(complete["opening"]["phase"], "complete");
+    assert_eq!(complete["opening"]["feedback"]["moves"], json!(["g1f3"]));
     assert_eq!(
-        f.db.query_row("SELECT count(*) FROM opening_route_completion", [], |r| r
-            .get::<_, i64>(
-            0
-        ),)?,
+        f.db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        f.db.query_row("SELECT opening_charged FROM daily_day", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unintroduced_prefix_uses_the_existing_direct_review_without_blind_setup() -> Result<()> {
+    let mut f = Fixture::with_route(&[2], &OPENING[..5])?;
+    f.db.execute("DELETE FROM learning WHERE card_id=?1", [&f.cards[0]])?;
+    f.db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+    f.prepare()?;
+    let before = f.schedules()?;
+    let selected = f.next()?;
+    assert_eq!(selected["activity_mode"], "single_answer");
+    assert_eq!(
+        f.db.query_row(
+            "SELECT card_id FROM attempts WHERE id=?1",
+            [selected["attempt"].as_i64()],
+            |r| r.get::<_, String>(0),
+        )?,
+        f.cards[2]
+    );
+    assert_eq!(f.schedules()?, before);
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_root_run", [], |r| r
+            .get::<_, i64>(0))?,
         0
     );
     assert_eq!(
+        f.db.query_row("SELECT opening_charged FROM daily_day", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn retained_full_routes_stop_after_the_last_target_and_keep_exact_receipts() -> Result<()> {
+    for movement in ["e2e4", "d2d4"] {
+        let mut f = Fixture::with_route(&[0], &OPENING[..6])?;
+        f.prepare()?;
+        let first = f.legacy_full_route()?;
+        assert_eq!(first["opening"]["full_route"], true);
+        assert_eq!(first["opening"]["prompts"], 3);
+        let intent = f.input(&first, json!({"kind":"play","movement":movement}));
+        let result = f.command_at(intent.clone(), f.now)?;
+        f.db = db::Database::open(&f._files.path().join("opening.sqlite3"))?;
+        assert_eq!(serde_json::to_value(current(&f.db)?.unwrap())?, result);
+        let writes = f.db.total_changes();
+        assert_eq!(f.command_at(intent, f.now)?, result);
+        assert_eq!(f.db.total_changes(), writes);
+        let accepted = if movement == "d2d4" {
+            assert_eq!(result["opening"]["feedback"]["rating"], "Again");
+            f.play(&result, "e2e4")?
+        } else {
+            result
+        };
+        assert_eq!(accepted["opening"]["phase"], "accepted");
+        let schedules = f.schedules()?;
+        let advance = f.input(&accepted, json!({"kind":"advance"}));
+        let stopped = f.command_at(advance.clone(), f.now)?;
+        assert_eq!(stopped["opening"]["phase"], "changed");
+        assert_eq!(stopped["opening"]["full_route"], true);
+        assert_eq!(stopped["opening"]["prompts"], 3);
+        assert_eq!(stopped["opening"]["index"], 0);
+        assert_eq!(stopped["fen"], accepted["fen"]);
+        assert_eq!(f.schedules()?, schedules);
+        let writes = f.db.total_changes();
+        assert_eq!(f.command_at(advance, f.now)?, stopped);
+        assert_eq!(f.db.total_changes(), writes);
+        assert_eq!(
+            f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            f.db.query_row("SELECT count(*) FROM opening_review_claim", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_suffix_prompt_replays_the_predecessor_advance_before_leave() -> Result<()> {
+    let mut f = Fixture::with_route(&[0], &OPENING[..6])?;
+    f.prepare()?;
+    let first = f.legacy_full_route()?;
+    let accepted = f.play(&first, "e2e4")?;
+    let schedules = f.schedules()?;
+    let advance = f.input(&accepted, json!({"kind":"advance"}));
+
+    // Reach the predecessor's continuation branch through real command
+    // acceptance. The marker bypasses the new stop without changing the
+    // intervening suffix prompt or the command's serialized receipt.
+    let work: String =
+        f.db.query_row("SELECT work FROM opening_root_run", [], |r| r.get(0))?;
+    f.db.execute(
+        r#"UPDATE opening_root_run SET work=json_set(work,'$."2"','scheduled')"#,
+        [],
+    )?;
+    let receipt = command(&mut f.db, serde_json::from_value(advance.clone())?, f.now)?;
+    f.db.execute("UPDATE opening_root_run SET work=?1", [&work])?;
+    f.db = db::Database::open(&f._files.path().join("opening.sqlite3"))?;
+
+    let suffix = &receipt["view"];
+    assert_eq!(suffix["opening"]["phase"], "prompt");
+    assert_eq!(suffix["opening"]["full_route"], true);
+    assert_eq!(suffix["opening"]["index"], 1);
+    assert_eq!(suffix["opening"]["prompts"], 3);
+    assert_eq!(suffix["opening"]["role"], "recall");
+    assert_eq!(suffix["fen"], accepted["fen"]);
+    assert_eq!(&serde_json::to_value(current(&f.db)?.unwrap())?, suffix);
+    let writes = f.db.total_changes();
+    assert_eq!(
+        command(&mut f.db, serde_json::from_value(advance)?, f.now)?,
+        receipt
+    );
+    assert_eq!(f.db.total_changes(), writes);
+    f.send(suffix, json!({"kind":"leave"}))?;
+    assert!(current(&f.db)?.is_none());
+    assert_eq!(f.schedules()?, schedules);
+    assert_eq!(
         f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| r
-            .get::<_, i64>(0),)?,
+            .get::<_, i64>(0))?,
         1
     );
     Ok(())
@@ -1379,7 +1527,7 @@ fn schema_34_opening_run_replays_and_accepts_pending_commands_after_upgrade() ->
 }
 
 #[test]
-fn a_blocked_suffix_preserves_the_original_direct_review() -> Result<()> {
+fn a_blocked_later_target_keeps_the_earlier_review_bounded_and_its_own_work_due() -> Result<()> {
     let mut f = Fixture::with_route(&[0, 2], &OPENING[..5])?;
     f.db.execute(
         "UPDATE cards SET answers='[\"f1c4\"]' WHERE id=?1",
@@ -1387,16 +1535,22 @@ fn a_blocked_suffix_preserves_the_original_direct_review() -> Result<()> {
     )?;
     f.prepare()?;
     let first = f.next()?;
-    assert_eq!(first["activity_mode"], "single_answer");
+    assert_eq!(first["activity_mode"], "opening_line");
+    assert_eq!(first["opening"]["prompts"], 1);
+    let accepted = f.play(&first, "e2e4")?;
+    assert_eq!(accepted["opening"]["phase"], "complete");
+    f.send(&accepted, json!({"kind":"leave"}))?;
+    let remaining = f.next()?;
+    assert_eq!(remaining["activity_mode"], "single_answer");
     assert_eq!(
         f.db.query_row(
             "SELECT card_id FROM attempts WHERE id=?1",
-            [first["attempt"].as_i64()],
+            [remaining["attempt"].as_i64()],
             |r| r.get::<_, String>(0)
         )?,
-        f.cards[0],
+        f.cards[2],
     );
-    assert_eq!(review::counts(&mut f.db)?.unwrap()["reviews"], 2);
+    assert_eq!(review::counts(&mut f.db)?.unwrap()["reviews"], 1);
     Ok(())
 }
 
@@ -1464,6 +1618,202 @@ fn a_long_authored_route_keeps_one_run_through_multiple_due_windows() -> Result<
     Ok(())
 }
 
+fn italian_branches() -> Result<Fixture> {
+    let piano = [
+        "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "d2d4", "e5d4", "c3d4",
+    ];
+    let knights = [
+        "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5", "e1g1", "d7d6", "b1c3",
+    ];
+    let mut f = Fixture::with_route(&[3], &piano)?;
+    for card in &f.cards[4..] {
+        f.db.execute("DELETE FROM learning WHERE card_id=?1", [card])?;
+    }
+    let repertoire: String = f.db.query_row(
+        "SELECT repertoire_id FROM cards WHERE id=?1",
+        [&f.cards[0]],
+        |r| r.get(0),
+    )?;
+    let route = chess::Route {
+        fen: String::new(),
+        moves: knights.map(str::to_owned).to_vec(),
+    };
+    catalog::apply_opening(
+        &f.db,
+        &catalog::prepare_opening(&catalog::OpeningInput {
+            name: "Two Knights".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: route.clone(),
+        })?,
+        Some(&repertoire),
+        false,
+    )?;
+    let target: String = f.db.query_row(
+        "SELECT id FROM active_cards WHERE repertoire_id=?1 AND position_id=?2",
+        (
+            &repertoire,
+            chess::position_id(&chess::board_at(&route, 6)?),
+        ),
+        |r| r.get(0),
+    )?;
+    f.db.execute(
+        "INSERT INTO learning VALUES(?1,3,5,?2,?3)",
+        (&target, f.now - 172_800, f.now - 1),
+    )?;
+    f.cards.push(target);
+    // Saved continuations are deliberately unlearned and unselected today.
+    f.db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+    Ok(f)
+}
+
+fn order_italian_branches(f: &Fixture, two_knights_first: bool) -> Result<()> {
+    let first_target = if two_knights_first {
+        f.cards.last().expect("Two Knights target")
+    } else {
+        &f.cards[3]
+    };
+    f.db.execute(
+        "UPDATE daily_due SET ordinal=ordinal+100 WHERE kind='opening'",
+        [],
+    )?;
+    f.db.execute(
+        "UPDATE daily_due SET ordinal=CASE card_id WHEN ?1 THEN 0 ELSE 1 END WHERE kind='opening'",
+        [first_target],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn italian_branches_recall_the_prefix_once_and_stop_at_each_fourth_move() -> Result<()> {
+    let mut f = italian_branches()?;
+    f.prepare()?;
+    order_italian_branches(&f, false)?;
+    let initial = f.schedules()?;
+    assert_eq!(initial.len(), 5);
+    let mut view = f.next()?;
+    let first_run = view["opening"]["run"].clone();
+    for (index, movement) in ["e2e4", "g1f3", "f1c4", "c2c3"].into_iter().enumerate() {
+        assert_eq!(view["opening"]["prompts"], 4);
+        assert_eq!(view["opening"]["index"], index);
+        assert_eq!(
+            view["opening"]["role"],
+            if index < 3 { "recall" } else { "scheduled" }
+        );
+        let accepted = f.play(&view, movement)?;
+        if index < 3 {
+            assert_eq!(f.schedules()?, initial);
+            view = f.advance(&accepted)?;
+        } else {
+            assert_eq!(accepted["opening"]["phase"], "complete");
+            assert_eq!(accepted["opening"]["feedback"]["moves"], json!(["c2c3"]));
+            f.send(&accepted, json!({"kind":"leave"}))?;
+        }
+    }
+    let after_first = f.schedules()?;
+    view = f.next()?;
+    assert_ne!(view["opening"]["run"], first_run);
+    for (index, moves) in [["e2e4", "e7e5"], ["g1f3", "b8c6"], ["f1c4", "g8f6"]]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(view["opening"]["index"], index);
+        assert_eq!(view["opening"]["role"], "replay");
+        let replayed = f.send(&view, json!({"kind":"replay"}))?;
+        assert_eq!(replayed["opening"]["feedback"]["moves"], json!(moves));
+        assert_eq!(f.schedules()?, after_first);
+        view = f.advance(&replayed)?;
+    }
+    assert_eq!(view["opening"]["index"], 3);
+    assert_eq!(view["opening"]["role"], "scheduled");
+    let completed = f.play(&view, "d2d3")?;
+    assert_eq!(completed["opening"]["phase"], "complete");
+    assert_eq!(completed["opening"]["feedback"]["moves"], json!(["d2d3"]));
+    assert_eq!(
+        f.schedules()?
+            .iter()
+            .zip(initial)
+            .filter(|(a, b)| *a != b)
+            .count(),
+        2
+    );
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| r
+            .get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        f.db.query_row("SELECT opening_charged FROM daily_day", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_route_completion", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn leaving_before_a_target_keeps_recalled_prefixes_for_later_branches_after_reopen() -> Result<()> {
+    let mut f = italian_branches()?;
+    f.prepare()?;
+    order_italian_branches(&f, false)?;
+    let mut view = f.next()?;
+    for movement in ["e2e4", "g1f3", "f1c4"] {
+        let accepted = f.play(&view, movement)?;
+        if movement == "f1c4" {
+            f.send(&accepted, json!({"kind":"leave"}))?;
+        } else {
+            view = f.advance(&accepted)?;
+        }
+    }
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_route_completion", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        0
+    );
+    assert_eq!(
+        f.db.query_row("SELECT count(*) FROM opening_line_assessment", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    f.db = db::Database::open(&f._files.path().join("opening.sqlite3"))?;
+    // The untouched first obligation returns through its existing singleton path.
+    let original = f.next()?;
+    assert_eq!(original["activity_mode"], "single_answer");
+    let attempt = original["attempt"].as_i64().unwrap();
+    review::answer(
+        &mut f.db,
+        study::AnswerIntentV1 {
+            attempt,
+            dataset: f.dataset.clone(),
+            action: AnswerAction::Play("c2c3".into()),
+        },
+    )?;
+    view = serde_json::to_value(review::next(
+        &mut f.db,
+        study::Next {
+            after: Some(attempt),
+            dataset: Some(f.dataset.clone()),
+        },
+    )?)?;
+    for index in 0..3 {
+        assert_eq!(view["opening"]["index"], index);
+        assert_eq!(view["opening"]["role"], "replay");
+        let replayed = f.send(&view, json!({"kind":"replay"}))?;
+        view = f.advance(&replayed)?;
+    }
+    assert_eq!(view["opening"]["role"], "scheduled");
+    assert_eq!(f.play(&view, "d2d3")?["opening"]["phase"], "complete");
+    Ok(())
+}
+
 fn branching_lines() -> Result<Fixture> {
     let files = tempfile::tempdir()?;
     let db = db::Database::init(&files.path().join("opening.sqlite3"))?;
@@ -1474,7 +1824,7 @@ fn branching_lines() -> Result<Fixture> {
         catalog::prepare_opening(&catalog::OpeningInput {
             name: "Same display name".into(),
             color: "white".into(),
-            start_at: 2,
+            start_at: 0,
             route: chess::Route {
                 fen: String::new(),
                 moves: moves.map(str::to_owned).to_vec(),
@@ -1486,7 +1836,7 @@ fn branching_lines() -> Result<Fixture> {
     assert_eq!(
         db.query_row("SELECT count(*) FROM active_cards", [], |r| r
             .get::<_, usize>(0))?,
-        5
+        6
     );
     let alternate = chess::Route {
         fen: String::new(),
@@ -1494,10 +1844,11 @@ fn branching_lines() -> Result<Fixture> {
     };
     let known = chess::position_id(&chess::board_at(&alternate, 2)?);
     let shared = chess::position_id(&chess::board_at(&alternate, 4)?);
+    let root = chess::position_id(&chess::position("")?);
     db.execute(
-        "INSERT INTO learning SELECT id,3.0,5.0,?1,CASE position_id WHEN ?2 THEN ?3 WHEN ?4 THEN ?5 ELSE ?6 END
+        "INSERT INTO learning SELECT id,3.0,5.0,?1,CASE position_id WHEN ?2 THEN ?3 WHEN ?4 THEN ?5 WHEN ?7 THEN ?3 ELSE ?6 END
          FROM active_cards",
-        (now - 172_800, &known, now + 86_400, &shared, now - 60, now - 1),
+        (now - 172_800, &known, now + 86_400, &shared, now - 60, now - 1, &root),
     )?;
     let dataset = db::dataset(&db)?;
     Ok(Fixture {
@@ -1512,12 +1863,9 @@ fn branching_lines() -> Result<Fixture> {
 fn finish_first_branch(f: &mut Fixture) -> Result<Value> {
     let mut view = f.next()?;
     let run = view["opening"]["run"].clone();
-    assert_eq!(view["opening"]["role"], "rehearsal");
+    assert_eq!(view["opening"]["role"], "recall");
     let state = f.schedules()?;
-    let missed = f.play(&view, "e2e4")?;
-    assert_eq!(missed["opening"]["guide"], "d2d4");
-    assert!(missed["opening"]["feedback"]["rating"].is_null());
-    let corrected = f.play(&missed, "d2d4")?;
+    let corrected = f.play(&view, "d2d4")?;
     assert_eq!(f.schedules()?, state);
     assert_eq!(
         corrected["opening"]["feedback"]["moves"],
@@ -1537,20 +1885,26 @@ fn finish_first_branch(f: &mut Fixture) -> Result<Value> {
 }
 
 #[test]
-fn later_branch_starts_after_the_shared_prefix_and_plays_the_transposition() -> Result<()> {
+fn later_branch_replays_the_shared_prefix_and_transposition_without_new_grades() -> Result<()> {
     let mut f = branching_lines()?;
     f.prepare()?;
     let run = finish_first_branch(&mut f)?;
     let mut view = f.next()?;
     assert_ne!(view["opening"]["run"], run);
-    assert_eq!(view["opening"]["index"], 1);
-    assert_eq!(view["opening"]["arrival"]["movement"], "g8f6");
+    assert_eq!(view["opening"]["index"], 0);
+    assert_eq!(view["opening"]["role"], "replay");
+    let replayed = f.send(&view, json!({"kind":"replay"}))?;
+    assert_eq!(
+        replayed["opening"]["feedback"]["moves"],
+        json!(["d2d4", "g8f6"])
+    );
+    view = f.advance(&replayed)?;
     assert_eq!(view["opening"]["role"], "recall");
     let correct = f.play(&view, "g1f3")?;
     view = f.advance(&correct)?;
-    assert_eq!(view["opening"]["role"], "rehearsal");
+    assert_eq!(view["opening"]["role"], "replay");
     let shared = chess::position_id(&chess::position(view["fen"].as_str().unwrap())?);
-    let transposed = f.play(&view, "c2c4")?;
+    let transposed = f.send(&view, json!({"kind":"replay"}))?;
     assert!(transposed["opening"]["feedback"]["rating"].is_null());
     view = f.advance(&transposed)?;
     assert_eq!(view["opening"]["role"], "scheduled");
@@ -1565,22 +1919,19 @@ fn later_branch_starts_after_the_shared_prefix_and_plays_the_transposition() -> 
         )?,
         1
     );
-    assert_eq!(f.schedules()?.len(), 5);
+    assert_eq!(f.schedules()?.len(), 6);
     Ok(())
 }
 
 #[test]
-fn a_previous_day_completion_cannot_skip_the_first_assigned_line() -> Result<()> {
+fn previous_day_exposure_cannot_skip_the_first_context_move() -> Result<()> {
     let mut f = branching_lines()?;
     f.prepare()?;
     finish_first_branch(&mut f)?;
-    f.db.execute(
-        "UPDATE opening_route_completion SET day=date(day,'-1 day')",
-        [],
-    )?;
+    f.db.execute("UPDATE opening_root_seen SET day=date(day,'-1 day')", [])?;
     let later = f.next()?;
     assert_eq!(later["opening"]["index"], 0);
-    assert_eq!(later["opening"]["role"], "rehearsal");
+    assert_eq!(later["opening"]["role"], "recall");
     let played = f.play(&later, "d2d4")?;
     assert_eq!(
         played["opening"]["feedback"]["moves"],
@@ -1599,7 +1950,7 @@ fn black_branching_lines() -> Result<Fixture> {
             &catalog::prepare_opening(&catalog::OpeningInput {
                 name: "Black variants".into(),
                 color: "black".into(),
-                start_at: 3,
+                start_at: 1,
                 route: chess::Route {
                     fen,
                     moves: moves.map(str::to_owned).to_vec(),
@@ -1612,14 +1963,14 @@ fn black_branching_lines() -> Result<Fixture> {
     let repertoire = save(["e2e4", "e7e5", "g1f3", "b8c6"], String::new(), None)?;
     let different_counters = chess::fen(&chess::position("")?).replace("0 1", "2 3");
     save(
-        ["e2e4", "c7c5", "g1f3", "d7d6"],
+        ["e2e4", "e7e5", "f1c4", "g8f6"],
         different_counters,
         Some(&repertoire),
     )?;
     db.execute(
         "INSERT INTO learning SELECT id,3.0,5.0,?1,
-           CASE answers WHEN '[\"b8c6\"]' THEN ?2 ELSE ?3 END FROM active_cards",
-        (now - 172_800, now - 60, now - 1),
+            CASE answers WHEN '[\"e7e5\"]' THEN ?4 WHEN '[\"b8c6\"]' THEN ?2 ELSE ?3 END FROM active_cards",
+        (now - 172_800, now - 60, now - 1, now + 86_400),
     )?;
     let dataset = db::dataset(&db)?;
     Ok(Fixture {
@@ -1643,32 +1994,38 @@ fn finish_first_black_branch(f: &mut Fixture) -> Result<String> {
 }
 
 #[test]
-fn black_starts_after_a_shared_first_white_move() -> Result<()> {
+fn black_replays_the_known_reply_before_the_new_opponent_branch() -> Result<()> {
     let mut f = black_branching_lines()?;
     f.prepare()?;
     let first_fen = finish_first_black_branch(&mut f)?;
     let later = f.next()?;
     assert_eq!(later["opening"]["index"], 0);
-    assert_eq!(later["opening"]["role"], "rehearsal");
+    assert_eq!(later["opening"]["role"], "replay");
     assert_eq!(
         chess::position_id(&chess::position(later["fen"].as_str().unwrap())?),
         chess::position_id(&chess::position(&first_fen)?),
     );
-    assert!(later["opening"].get("arrival").is_none());
-    let accepted = f.play(&later, "c7c5")?;
+    assert_eq!(later["opening"]["arrival"]["movement"], "e2e4");
+    let accepted = f.send(&later, json!({"kind":"replay"}))?;
+    assert_eq!(
+        accepted["opening"]["feedback"]["moves"],
+        json!(["e7e5", "f1c4"])
+    );
     let due = f.advance(&accepted)?;
-    assert_eq!(f.play(&due, "d7d6")?["opening"]["phase"], "complete");
+    assert_eq!(due["opening"]["role"], "scheduled");
+    assert_eq!(f.play(&due, "g8f6")?["opening"]["phase"], "complete");
     Ok(())
 }
 
 #[test]
-fn a_completed_prefix_cannot_skip_an_earlier_due_step() -> Result<()> {
+fn same_day_exposure_cannot_skip_a_scheduled_target() -> Result<()> {
     let mut f = Fixture::with_route(&[0], &OPENING[..6])?;
     f.prepare()?;
     f.db.execute(
-        "INSERT INTO opening_route_completion
-         SELECT day,repertoire,color,root_position,moves FROM opening_root_route",
-        [],
+        "INSERT INTO opening_root_seen
+         SELECT d.day,p.card_id,p.availability_version,'e2e4'
+         FROM daily_day d CROSS JOIN prepared_queue p WHERE p.card_id=?1",
+        [&f.cards[0]],
     )?;
     let view = f.next()?;
     assert_eq!(view["opening"]["index"], 0);
@@ -1767,7 +2124,7 @@ fn retained_exact_reply_does_not_hide_another_reply_on_the_same_card() -> Result
 }
 
 #[test]
-fn direct_answer_informs_recall_without_skipping_the_first_line() -> Result<()> {
+fn direct_answer_replays_the_exact_exposed_reply_in_later_context() -> Result<()> {
     let mut f = Fixture::new(&[1])?;
     f.db.execute(
         "UPDATE cards SET answers='[\"e2e4\",\"d2d4\"]' WHERE id=?1",
@@ -1795,9 +2152,9 @@ fn direct_answer_informs_recall_without_skipping_the_first_line() -> Result<()> 
             dataset: Some(f.dataset.clone()),
         },
     )?)?;
-    assert_eq!(rooted["opening"]["role"], "rehearsal");
+    assert_eq!(rooted["opening"]["role"], "replay");
     assert_eq!(rooted["opening"]["index"], 0);
-    let played = f.play(&rooted, "e2e4")?;
+    let played = f.send(&rooted, json!({"kind":"replay"}))?;
     assert_eq!(
         played["opening"]["feedback"]["moves"],
         json!(["e2e4", "e7e5"])

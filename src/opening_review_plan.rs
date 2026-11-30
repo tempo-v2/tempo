@@ -171,6 +171,7 @@ pub struct WorkAt {
     pub due: bool,
     pub blocks: bool,
     pub parents: Option<Vec<String>>,
+    pub contextual: bool,
 }
 
 pub struct Work {
@@ -196,11 +197,11 @@ pub fn choose(
     let mut found = false;
     let mut targets = BTreeMap::new();
     for step in opening {
+        if step.blocks {
+            break;
+        }
         if accepted.contains(&step.card) {
             continue;
-        }
-        if step.blocks {
-            return None;
         }
         let role = if step.due {
             Role::Scheduled
@@ -210,7 +211,13 @@ pub fn choose(
         {
             Role::Teach
         } else {
-            continue;
+            if step.contextual {
+                continue;
+            }
+            // An unintroduced or otherwise unsafe connecting move is not
+            // permission to ask for blind practice. Keep only work reached
+            // before that boundary; an unreached anchor uses its direct view.
+            break;
         };
         found |= step.card == anchor && role == expected;
         accepted.insert(step.card);
