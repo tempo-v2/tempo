@@ -10,10 +10,28 @@ pub type Choices = BTreeMap<String, String>;
 
 #[derive(Serialize)]
 pub struct ChangedLine {
+    pub id: String,
     name: String,
     before: String,
     after: Option<String>,
     stopped_at: Option<String>,
+    #[serde(skip)]
+    original_route: String,
+    #[serde(skip)]
+    rewritten_route: Option<String>,
+    #[serde(skip)]
+    start_at: usize,
+}
+
+impl ChangedLine {
+    pub fn approval_facts(&self) -> (&str, &str, Option<&str>, usize) {
+        (
+            &self.id,
+            &self.original_route,
+            self.rewritten_route.as_deref(),
+            self.start_at,
+        )
+    }
 }
 
 pub struct Replacement {
@@ -67,7 +85,12 @@ struct SavedLine {
     input: catalog::OpeningInput,
 }
 
-fn saved_lines(db: &Connection, repertoire: &str, color: &str) -> Result<Vec<SavedLine>> {
+fn saved_lines(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<SavedLine>> {
     let mut query = db.prepare(
         "SELECT id,name,route,start_at FROM authored_openings
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT 2001",
@@ -77,6 +100,7 @@ fn saved_lines(db: &Connection, repertoire: &str, color: &str) -> Result<Vec<Sav
     let mut moves = 0;
     let mut expanded_work = 0;
     while let Some(row) = rows.next()? {
+        check()?;
         let route: chess::Route = serde_json::from_str(&row.get::<_, String>(2)?)?;
         moves += route.moves.len();
         expanded_work += route.moves.len().pow(2);
@@ -134,12 +158,14 @@ fn replay(
     input: &catalog::OpeningInput,
     selected: &Choices,
     removal: Option<(&str, &str)>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<Rewritten> {
     let mut result = Rewritten::default();
     let mut board = chess::position(&input.route.fen)?;
     let mut original_board = board.clone();
     let mut changed = false;
     for (ply, original) in input.route.moves.iter().enumerate() {
+        check()?;
         let position = chess::position_id(&board);
         let original_move = chess::parse_move(&board, original).ok();
         let owned = ply >= input.start_at && chess::color_name(board.turn()) == input.color;
@@ -217,9 +243,11 @@ fn stop_at_known_conflict(
 fn stop_at_reachable_conflicts(
     continuations: &mut [Rewritten],
     is_new: impl Fn(&ContinuationReply) -> bool,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let mut visits_left = 8_000_000usize;
     loop {
+        check()?;
         let decisions: usize = continuations.iter().map(|line| line.decisions.len()).sum();
         visits_left = visits_left
             .checked_sub(3 * decisions)
@@ -316,7 +344,16 @@ pub fn plan(
             .all(|(position, movement)| proposed.get(position) == Some(movement)),
         "The selected replacement is no longer in the PGN."
     );
-    plan_changes(db, repertoire, color, selected, incoming, &proposed, None)
+    plan_changes(
+        db,
+        repertoire,
+        color,
+        selected,
+        incoming,
+        &proposed,
+        None,
+        &|| Ok(()),
+    )
 }
 
 pub fn plan_study_reply(
@@ -326,6 +363,7 @@ pub fn plan_study_reply(
     position: &str,
     current: &str,
     replacement: Option<&str>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<Replacement> {
     let selected = replacement
         .map(|movement| Choices::from([(position.into(), movement.into())]))
@@ -339,9 +377,11 @@ pub fn plan_study_reply(
         &[],
         &Choices::new(),
         removal,
+        check,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_changes(
     db: &Connection,
     repertoire: &str,
@@ -350,11 +390,12 @@ fn plan_changes(
     incoming: &[catalog::OpeningPlan],
     proposed: &Choices,
     removal: Option<(&str, &str)>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<Replacement> {
-    let lines = saved_lines(db, repertoire, color)?;
+    let lines = saved_lines(db, repertoire, color, check)?;
     let mut continuations = lines
         .iter()
-        .map(|line| replay(&line.input, selected, removal))
+        .map(|line| replay(&line.input, selected, removal, check))
         .collect::<Result<Vec<_>>>()?;
 
     let addressed = continuations
@@ -364,6 +405,7 @@ fn plan_changes(
         .collect::<BTreeSet<_>>();
     let mut current = BTreeMap::new();
     for position in addressed {
+        check()?;
         if let Some(reply) = catalog::current_opening_reply(db, repertoire, position)? {
             let version = if reply.quarantined {
                 SavedVersion::Quarantined
@@ -375,17 +417,21 @@ fn plan_changes(
     }
 
     for line in &mut continuations {
+        check()?;
         stop_at_known_conflict(line, selected, proposed, &current);
     }
-    stop_at_reachable_conflicts(&mut continuations, |reply| {
-        !proposed.contains_key(&reply.position) && !current.contains_key(&reply.position)
-    })?;
+    stop_at_reachable_conflicts(
+        &mut continuations,
+        |reply| !proposed.contains_key(&reply.position) && !current.contains_key(&reply.position),
+        check,
+    )?;
     let mut impact = Vec::new();
     let mut archived = Vec::new();
     let mut rewritten = Vec::new();
     let mut removed = BTreeSet::new();
     let mut supported = BTreeSet::new();
     for (line, change) in lines.into_iter().zip(continuations) {
+        check()?;
         let previous = catalog::prepare_opening(&line.input)?;
         if change.moves == line.input.route.moves {
             supported.extend(
@@ -397,17 +443,19 @@ fn plan_changes(
             continue;
         }
         let before = format_route(&line.input.route)?;
+        let original_route = previous.canonical_route().to_owned();
         removed.extend(
             previous
                 .cards
                 .into_iter()
                 .map(|card| (card.position, card.version)),
         );
-        archived.push(line.id);
+        archived.push(line.id.clone());
         let mut input = line.input;
         input.route.moves = change.moves;
         let next = authored(&input)?;
         impact.push(ChangedLine {
+            id: line.id,
             name: input.name.clone(),
             before,
             after: next
@@ -415,6 +463,9 @@ fn plan_changes(
                 .map(|_| format_route(&input.route))
                 .transpose()?,
             stopped_at: change.stopped_at,
+            original_route,
+            rewritten_route: next.as_ref().map(|line| line.canonical_route().to_owned()),
+            start_at: input.start_at,
         });
         if let Some(next) = next {
             rewritten.push(next);
@@ -437,6 +488,7 @@ fn plan_changes(
             .filter(|reply| !reply.quarantined))
     };
     for (position, version) in removed.difference(&supported) {
+        check()?;
         if let Some(current) = active(position)?
             && &current.version == version
         {
@@ -444,6 +496,7 @@ fn plan_changes(
         }
     }
     for (position, movement) in selected {
+        check()?;
         let id = active(position)?
             .context("The saved reply is no longer available.")?
             .id;
@@ -467,6 +520,7 @@ fn plan_changes(
         + catalog::OPENING_LINE_WRITES * (archived.len() + rewritten.len() + incoming.len())
         + RETIRE_WRITES * retired.len();
     for (position, version) in installed {
+        check()?;
         if !active(&position)?.is_some_and(|current| current.version == version) {
             writes += catalog::OPENING_REPLY_WRITES;
         }
@@ -475,7 +529,7 @@ fn plan_changes(
     Ok(Replacement {
         line_revision: revision(db, repertoire)?,
         impact,
-        over_budget: !fits_budget(db, writes, &retired)?,
+        over_budget: !fits_budget(db, writes, &retired, catalog::ONLINE_WRITE_LIMIT)?,
         base_writes: writes,
         archived,
         rewritten,
@@ -483,17 +537,24 @@ fn plan_changes(
     })
 }
 
-fn fits_budget(db: &Connection, mut writes: usize, retired: &[String]) -> Result<bool> {
+fn fits_budget(
+    db: &Connection,
+    mut writes: usize,
+    retired: &[String],
+    limit: usize,
+) -> Result<bool> {
     let mut repeats = db.prepare_cached(
-        "SELECT count(*) FROM (SELECT 1 FROM repeat_obligation WHERE card_id=?1 LIMIT 43)",
+        "SELECT count(*) FROM (SELECT 1 FROM repeat_obligation WHERE card_id=?1 LIMIT ?2)",
     )?;
     for card in retired {
-        if writes > catalog::ONLINE_WRITE_LIMIT {
+        if writes > limit {
             return Ok(false);
         }
-        writes += 3 * repeats.query_row([card], |row| row.get::<_, usize>(0))?;
+        writes += 3 * repeats.query_row(rusqlite::params![card, limit / 3 + 1], |row| {
+            row.get::<_, usize>(0)
+        })?;
     }
-    Ok(writes <= catalog::ONLINE_WRITE_LIMIT)
+    Ok(writes <= limit)
 }
 
 #[derive(Debug)]
@@ -507,18 +568,39 @@ impl std::fmt::Display for OverBudget {
 impl std::error::Error for OverBudget {}
 
 pub fn apply(db: &Connection, repertoire: &str, replacement: &Replacement) -> Result<Vec<String>> {
-    ensure!(
-        fits_budget(db, replacement.base_writes, &replacement.retired)?,
-        OverBudget
-    );
+    apply_with_limit(
+        db,
+        repertoire,
+        replacement,
+        catalog::ONLINE_WRITE_LIMIT,
+        &|| Ok(()),
+    )
+}
+
+impl Replacement {
+    pub fn fits(&self, db: &Connection, limit: usize) -> Result<bool> {
+        fits_budget(db, self.base_writes, &self.retired, limit)
+    }
+}
+
+pub fn apply_with_limit(
+    db: &Connection,
+    repertoire: &str,
+    replacement: &Replacement,
+    limit: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<String>> {
+    ensure!(replacement.fits(db, limit)?, OverBudget);
     ensure!(
         revision(db, repertoire)? == replacement.line_revision,
         crate::gap_edit::Stale
     );
     for id in &replacement.archived {
+        check()?;
         db.execute("UPDATE openings SET archived=1 WHERE id=?1", [id])?;
     }
     for id in &replacement.retired {
+        check()?;
         db.execute("UPDATE cards SET opening_retired=1 WHERE id=?1", [id])?;
         db.execute("DELETE FROM deck WHERE card_id=?1", [id])?;
         db.execute("DELETE FROM repeat_obligation WHERE card_id=?1", [id])?;
@@ -526,7 +608,11 @@ pub fn apply(db: &Connection, repertoire: &str, replacement: &Replacement) -> Re
     replacement
         .rewritten
         .iter()
-        .map(|line| catalog::apply_opening(db, line, Some(repertoire), true))
+        .map(|line| {
+            check()?;
+            // The replacement owns the aggregate guard for all its lines.
+            catalog::apply_opening(db, line, Some(repertoire), false)
+        })
         .collect()
 }
 
@@ -579,7 +665,7 @@ mod tests {
             line(&[("first", "a2a4")]),
             line(&[("later", "d2d4")]),
         ];
-        stop_at_reachable_conflicts(&mut branches, |_| true)?;
+        stop_at_reachable_conflicts(&mut branches, |_| true, &|| Ok(()))?;
         assert!(branches[0].moves.is_empty());
         assert!(branches[1].moves.is_empty());
         assert_eq!(branches[2].moves, ["d2d4"]);
@@ -589,7 +675,7 @@ mod tests {
             line(&[("later", "d2d4"), ("first", "a2a4")]),
         ];
         use axum::response::IntoResponse;
-        let error = stop_at_reachable_conflicts(&mut cyclic, |_| true).unwrap_err();
+        let error = stop_at_reachable_conflicts(&mut cyclic, |_| true, &|| Ok(())).unwrap_err();
         assert_eq!(
             error.downcast_ref::<PreviewUnavailable>(),
             Some(&PreviewUnavailable::CyclicReplies)
@@ -626,6 +712,7 @@ mod tests {
             },
             &selected,
             None,
+            &|| Ok(()),
         )?;
         stop_at_known_conflict(&mut rewrite, &selected, &proposed, &BTreeMap::new());
         assert!(rewrite.stopped_at.is_none());

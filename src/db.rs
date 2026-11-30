@@ -2,7 +2,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 35;
+const SCHEMA: i32 = 36;
+const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const OPENING_PLAYBACK: &str = include_str!("opening_playback.sql");
 const OPENING_ROUTE_COMPLETION: &str = include_str!("opening_route_completion.sql");
 const ROOTED_OPENINGS: &str = include_str!("rooted_openings.sql");
@@ -18,7 +19,8 @@ pub struct Database;
 #[cfg(test)]
 pub(crate) fn schema_34_fixture(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "DROP TABLE opening_route_completion;
+        "DROP TABLE approved_opening_edit;
+         DROP TABLE opening_route_completion;
          ALTER TABLE opening_root_route DROP COLUMN root_position;
          ALTER TABLE opening_root_route DROP COLUMN moves;
          ALTER TABLE opening_root_route DROP COLUMN prompts;
@@ -109,6 +111,7 @@ impl Database {
             [format!("{:032x}", rand::random::<u128>())],
         )?;
         db.execute_batch("PRAGMA application_id=1414352946;")?;
+        db.execute_batch(APPROVED_OPENING_EDITS)?;
         db.pragma_update(None, "user_version", SCHEMA)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -221,7 +224,10 @@ impl Database {
             if version < 34 {
                 tx.execute_batch(OPENING_PLAYBACK)?;
             }
-            tx.execute_batch(OPENING_ROUTE_COMPLETION)?;
+            if version < 35 {
+                tx.execute_batch(OPENING_ROUTE_COMPLETION)?;
+            }
+            tx.execute_batch(APPROVED_OPENING_EDITS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -288,6 +294,7 @@ impl Database {
             valid,
             "foreign-key check failed after converting the archive"
         );
+        tx.execute_batch(APPROVED_OPENING_EDITS)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -416,6 +423,37 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approved_opening_edit_migrates_schema_35_and_keeps_playback() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("schema-35.sqlite3");
+        let db = Database::init(&path)?;
+        db.execute_batch(
+            "DROP TABLE approved_opening_edit;
+             UPDATE opening_playback SET speed='slow';
+             PRAGMA user_version=35;",
+        )?;
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, 36);
+        assert_eq!(
+            db.query_row("SELECT speed FROM opening_playback", [], |row| row
+                .get::<_, String>(0))?,
+            "slow"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM approved_opening_edit", [], |row| row
+                .get::<_, i64>(
+                0
+            ))?,
+            0
+        );
+        Ok(())
+    }
     use rusqlite::config::DbConfig;
     use std::sync::{
         Arc,

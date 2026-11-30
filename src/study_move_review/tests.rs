@@ -5,7 +5,7 @@ use crate::{
     study::{AnswerAction, AnswerIntentV1},
 };
 
-fn opening(name: &str, moves: &str, start_at: usize) -> catalog::OpeningInput {
+pub(super) fn opening(name: &str, moves: &str, start_at: usize) -> catalog::OpeningInput {
     catalog::OpeningInput {
         name: name.into(),
         color: "white".into(),
@@ -17,11 +17,11 @@ fn opening(name: &str, moves: &str, start_at: usize) -> catalog::OpeningInput {
     }
 }
 
-fn position(line: &catalog::OpeningInput, ply: usize) -> Result<String> {
+pub(super) fn position(line: &catalog::OpeningInput, ply: usize) -> Result<String> {
     Ok(chess::position_id(&chess::board_at(&line.route, ply)?))
 }
 
-fn issue(db: &Connection, card: &str) -> Result<Address> {
+pub(super) fn issue(db: &Connection, card: &str) -> Result<Address> {
     study_store::issue(db, Some((card, "opening")))?;
     Ok(Address {
         dataset: crate::db::dataset(db)?,
@@ -29,7 +29,7 @@ fn issue(db: &Connection, card: &str) -> Result<Address> {
     })
 }
 
-fn answer(db: &mut Connection, address: &Address) -> Result<()> {
+pub(super) fn answer(db: &mut Connection, address: &Address) -> Result<()> {
     review::answer(
         db,
         AnswerIntentV1 {

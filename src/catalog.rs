@@ -407,6 +407,12 @@ pub struct OpeningPlan {
     pub(crate) cards: Vec<OpeningCard>,
 }
 
+impl OpeningPlan {
+    pub(crate) fn canonical_route(&self) -> &str {
+        &self.route
+    }
+}
+
 pub(crate) struct OpeningCard {
     ply: std::num::NonZeroU32,
     pub(crate) position: String,
