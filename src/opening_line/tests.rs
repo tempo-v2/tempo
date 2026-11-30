@@ -982,6 +982,50 @@ fn committed_setup_omits_pending_original_moves_and_alternate_returns_to_the_rou
 }
 
 #[test]
+fn resuming_an_alternate_records_only_the_saved_reply_on_the_new_day() -> Result<()> {
+    for action in [
+        json!({"kind":"play","movement":"e2e4"}),
+        json!({"kind":"leave"}),
+    ] {
+        let mut f = Fixture::with_route(&[0], &OPENING[..4])?;
+        f.db.execute(
+            r#"UPDATE cards SET answers='["e2e4","d2d4"]' WHERE id=?1"#,
+            [&f.cards[0]],
+        )?;
+        f.prepare()?;
+        let prompt = f.next()?;
+        let accepted = f.play(&prompt, "d2d4")?;
+        assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+        let tomorrow = crate::learning::next_study_day(f.now)?.0;
+        let intent = f.input(&accepted, action);
+        let schedules = f.schedules()?;
+        let view = f.command_at(intent.clone(), tomorrow)?;
+        let writes = f.db.total_changes();
+        assert_eq!(f.command_at(intent, tomorrow)?, view);
+        assert_eq!(f.db.total_changes(), writes);
+        assert_eq!(f.schedules()?, schedules);
+        let seen = |at| -> Result<Vec<String>> {
+            let mut query = f
+                .db
+                .prepare("SELECT movement FROM opening_root_seen WHERE day=?1 ORDER BY movement")?;
+            Ok(query
+                .query_map([daily_store::day_at(at)?], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        assert_eq!(seen(f.now)?, ["d2d4", "e2e4"]);
+        assert_eq!(seen(tomorrow)?, ["e2e4"]);
+        assert_eq!(
+            f.db.query_row("SELECT count(*) FROM opening_route_completion", [], |r| r
+                .get::<_, i64>(
+                0
+            ))?,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn leaving_an_alternate_correction_keeps_its_shown_reply_out_of_blind_recall() -> Result<()> {
     let mut f = Fixture::with_route(&[0, 1], &OPENING[..5])?;
     let repertoire: String = f.db.query_row(

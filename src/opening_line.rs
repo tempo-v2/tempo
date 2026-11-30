@@ -118,25 +118,24 @@ impl Run {
     }
 
     fn mark_seen(&self, db: &Connection, day: &str, feedback: &Feedback) -> Result<()> {
-        let movement = feedback
-            .shown
-            .as_ref()
-            .or_else(|| feedback.moves.first())
-            .expect("Accepted feedback contains the presented move");
+        let movement = if feedback.return_to_route {
+            &self.step().movement
+        } else {
+            feedback
+                .shown
+                .as_ref()
+                .or_else(|| feedback.moves.first())
+                .expect("Accepted feedback contains the presented move")
+        };
+        self.mark_move_seen(db, day, movement)
+    }
+
+    fn mark_move_seen(&self, db: &Connection, day: &str, movement: &str) -> Result<()> {
         let step = self.step();
         let identity = self
             .rooted
             .as_ref()
             .map_or(step.card.as_str(), |root| &root.fact.identity);
-        if feedback.return_to_route {
-            opening_review_store::mark_presented(
-                db,
-                day,
-                identity,
-                step.availability,
-                &step.movement,
-            )?;
-        }
         opening_review_store::mark_presented(db, day, identity, step.availability, movement)
     }
 }
@@ -777,6 +776,9 @@ fn answer(
         }
     }
     run.mark_seen(db, &key, &feedback)?;
+    if feedback.return_to_route {
+        run.mark_move_seen(db, &key, &feedback.moves[0])?;
+    }
     run.assessment = assessment;
     if feedback.return_to_route {
         run.phase = Phase::Correction;
