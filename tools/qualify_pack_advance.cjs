@@ -12,6 +12,7 @@ const [binary, catalog] = process.argv.slice(2).map(input => resolve(input));
 const pause = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const sql = (db, statement, ...options) => execFileSync("sqlite3", [...options, db, statement], { encoding: "utf8" }).trim();
 const quote = (value) => "'" + value.replaceAll("'", "''") + "'";
+const indexPath = "**/api/tactics/packs";
 const startPath = "**/api/tactics/plays";
 const movePath = "**/api/tactics/plays/move";
 const bands = Array.from({ length: 52 }, (_, index) => 1000 + index * 100);
@@ -171,6 +172,11 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     await button(page, "Retry").waitFor();
     assert.equal(second.puzzle, keys[1]);
     assert.equal(starts.length, 2);
+    const allowIndex = Promise.withResolvers();
+    await page.route(indexPath, async route => {
+      await allowIndex.promise;
+      await route.continue();
+    }, { times: 1 });
     const allowMembers = Promise.withResolvers();
     await page.route(`**/api/tactics/packs/mix/${band}`, async route => {
       await allowMembers.promise;
@@ -183,11 +189,13 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     assert.deepEqual(starts[1], starts[2]);
     await page.waitForFunction(play => window.packPlayBeforeCleanup === play, second.play);
     try {
-      await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+      await solve(page, second);
+      await page.getByRole("status").filter({ hasText: "Solved" }).waitFor();
+      assert.equal(starts.length, 3);
     } finally {
+      allowIndex.resolve();
       allowMembers.resolve();
     }
-    await solve(page, second);
 
     await packHeader.filter({ hasText: "20/20" }).waitFor();
     assert.equal(await packHeader.getAttribute("aria-expanded"), "true");
@@ -247,13 +255,41 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       assert.equal(memberReads.length, selectedReads);
 
       const countAfterReplay = starts.length;
+      const failIndex = Promise.withResolvers();
+      await page.route(indexPath, async route => {
+        await failIndex.promise;
+        await route.fulfill({ status: 503, json: { error: "Pack index unavailable" } });
+      }, { times: 1 });
       const restoredPlay = page.waitForResponse(`**/api/tactics/plays/${pinnedPlay.play}`);
       await page.reload();
       await button(page, "Tactics").click();
       assert.deepEqual(await (await restoredPlay).json(), pinnedPlay);
-      await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+      try {
+        await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+      } finally {
+        failIndex.resolve();
+      }
+      await solve(page, pinnedPlay);
+      await page.getByRole("alert").filter({ hasText: "Pack index unavailable" }).waitFor();
       assert.equal(starts.length, countAfterReplay);
       assert.equal(memberReads.length, selectedReads);
+      await button(page, "Retry").click();
+      await page.getByLabel("Theme").waitFor();
+      assert.equal(starts.length, countAfterReplay);
+      assert.equal(memberReads.length, selectedReads);
+
+      // A valid reply for the same numeric ID in another dataset is stale.
+      await page.evaluate(play => sessionStorage.setItem("tempo.tactic-pack-session", JSON.stringify({
+        dataset: play.dataset, play: play.play,
+      })), pinnedPlay);
+      await page.route(`**/api/tactics/plays/${pinnedPlay.play}`, route =>
+        route.fulfill({ json: { ...pinnedPlay, dataset: "different-dataset" } }), { times: 1 });
+      await page.reload();
+      await button(page, "Tactics").click();
+      await page.getByLabel("Theme").waitFor();
+      assert.equal(await button(page, "Reveal solution").count(), 0);
+      assert.equal(await page.evaluate(() => sessionStorage.getItem("tempo.tactic-pack-session")), null);
+      assert.equal(starts.length, countAfterReplay);
     }
   } finally {
     await browser?.close();
@@ -271,7 +307,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     sql(updated, `UPDATE metadata SET value='${"1".repeat(64)}' WHERE key='source_sha256'`);
     await exercise(chromium, {}, join(root, "chromium.db"), pack, bands[0], updated);
     await exercise(webkit, devices["iPhone 13"], join(root, "webkit.db"), pack, bands.at(-1));
-    console.log("Chromium and mobile WebKit passed pack continuation, review and Capture holds, exact Start recovery across a catalog update, independent member reads, pack completion, practice return and deep-band pagination.");
+    console.log("Chromium and mobile WebKit passed pack continuation, review and Capture holds, exact Start recovery across a catalog update, independent catalog reads, pack completion, practice return and deep-band pagination.");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
