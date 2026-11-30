@@ -1,3 +1,5 @@
+pub(crate) mod interactive;
+
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};

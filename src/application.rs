@@ -2,21 +2,20 @@
 //! handles stay in application composition and the persistence owners.
 use super::{
     ApiError, ApiResult, GamesUpload, PackCursor, Page, RepertoirePage, SaveOpening, ViewResult,
-    apply_opening, apply_puzzle, prepare,
+    prepare,
 };
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
     job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
-    optional_read, queue, queue_store, review, study, study_store, tactic_capture, tactic_import,
-    tactic_worker_socket, uploads, writer,
+    queue, study, tactic_capture, tactic_import, tactic_worker_socket, uploads, writer,
 };
 use anyhow::Result;
 use axum::{Json, extract::FromRef, response::IntoResponse};
-use rusqlite::Connection;
+use db::interactive::{Command, Query, commands, queries, study as study_storage};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::{path::PathBuf, sync::Arc, time::Instant};
-use study_store::interactive as study_storage;
 use tokio::sync::Semaphore;
 
 static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
@@ -106,33 +105,13 @@ impl Runtime {
     }
 }
 
-pub(super) async fn accept<T: Serialize + Send + 'static>(
-    writer: &writer::Writer,
-    apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-) -> ApiResult {
-    let reply = writer.submit(false, apply).map_err(ApiError)?;
-    let value = reply.wait().await.map_err(ApiError)?;
-    command_json(value)
-}
-
 fn command_json(value: impl Serialize) -> ApiResult {
     Ok(Json(
         serde_json::to_value(value).map_err(|error| ApiError(error.into()))?,
     ))
 }
 
-pub(super) async fn read_view<T: Serialize + 'static>(
-    database: PathBuf,
-    reader: optional_read::Reader,
-    work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-) -> ViewResult {
-    let bytes = optional_read::read(reader, database, work)
-        .await
-        .map_err(ApiError)?;
-    Ok(json_view(bytes))
-}
-
-fn json_view(bytes: Vec<u8>) -> axum::response::Response {
+pub(super) fn json_view(bytes: Vec<u8>) -> axum::response::Response {
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         bytes,
@@ -171,46 +150,67 @@ macro_rules! owned_operation {
     };
 }
 
-operation_state!(Openings { database: PathBuf });
+macro_rules! store_capability {
+    ($route:ident, $storage:ty, $factory:path, $resource:ident) => {
+        pub(super) struct $route($storage);
+
+        impl FromRef<App> for $route {
+            fn from_ref(app: &App) -> Self {
+                Self($factory(app.$resource.clone()))
+            }
+        }
+    };
+}
+
+store_capability!(Openings, Query<String, Vec<catalog::Opening>>, queries::openings, database);
 
 impl Openings {
     pub(super) async fn openings(&self, q: Page) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::Openings,
-            move |c| catalog::openings(c, &q.after),
-        )
-        .await
+        self.0
+            .execute(q.after)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(Repertoires { database: PathBuf });
+store_capability!(Repertoires, Query<(String, String), Vec<catalog::Repertoire>>, queries::repertoires, database);
 
 impl Repertoires {
     pub(super) async fn repertoires(&self, page: RepertoirePage) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::Repertoires,
-            move |c| catalog::repertoires(c, &page.after, &page.color),
-        )
-        .await
+        self.0
+            .execute((page.after, page.color))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(Repertoire { database: PathBuf });
+store_capability!(Repertoire, Query<(String, String), Option<catalog::Repertoire>>, queries::repertoire, database);
 
 impl Repertoire {
     pub(super) async fn repertoire(&self, id: String, color: String) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::RepertoireChoice,
-            move |c| catalog::repertoire(c, &id, &color),
-        )
-        .await
+        self.0
+            .execute((id, color))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(SaveOpeningOperation { writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct SaveOpeningOperation {
+    save: Command<commands::OpeningSave, Value>,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for SaveOpeningOperation {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::save_opening(app.writer.clone()),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl SaveOpeningOperation {
     pub(super) async fn save_opening(&self, input: SaveOpening) -> ApiResult {
@@ -220,54 +220,58 @@ impl SaveOpeningOperation {
             move || catalog::prepare_opening(&input.opening),
         )
         .await?;
-        accept(&self.writer, move |c| {
-            let id = apply_opening(
-                c,
-                &plan,
-                input.destination.as_ref(),
-                input.source_opening.as_deref(),
-                true,
-            )?;
-            Ok(json!({"id":id}))
-        })
-        .await
+        let request = commands::OpeningSave {
+            plan,
+            destination: input.destination,
+            source: input.source_opening,
+        };
+        command_json(self.save.execute(request).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(PreviewOpeningMiss { database: PathBuf });
+store_capability!(PreviewOpeningMiss, Query<opening_miss::Preview, Value>, queries::preview_opening_miss, database);
 
 impl PreviewOpeningMiss {
     pub(super) async fn preview_opening_miss(&self, input: opening_miss::Preview) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningMissPreview,
-            |db| opening_miss::preview(db, input),
-        )
-        .await
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(AcceptOpeningMiss { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct AcceptOpeningMiss {
+    save: Command<Box<opening_miss::Apply>, Value>,
+    preparation: commands::OpeningMissPreparation,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for AcceptOpeningMiss {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::apply_opening_miss(app.writer.clone()),
+            preparation: commands::OpeningMissPreparation::new(app.database.clone()),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl AcceptOpeningMiss {
     pub(super) async fn accept_opening_miss(&self, command: opening_miss::Command) -> ApiResult {
-        let database = self.database.clone();
+        let preparation = self.preparation.clone();
         let prepared = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
-            move || command.prepare(&mut db::Database::read(&database)?),
+            move || preparation.execute(command),
         )
         .await?;
         match prepared {
             opening_miss::Prepared::Replay(value) => Ok(Json(value)),
             opening_miss::Prepared::Apply(apply) => {
-                accept(&self.writer, move |db| apply.accept(db)).await
+                command_json(self.save.execute(apply).await.map_err(ApiError)?)
             }
         }
     }
 }
 
-operation_state!(OpeningMissReceipt { database: PathBuf });
+store_capability!(OpeningMissReceipt, Query<(String, String), Value>, queries::opening_miss_receipt, database);
 
 impl OpeningMissReceipt {
     pub(super) async fn opening_miss_receipt(
@@ -275,16 +279,15 @@ impl OpeningMissReceipt {
         request: String,
         query: opening_miss::DatasetQuery,
     ) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningMissReceipt,
-            move |db| opening_miss::receipt(db, &query.dataset, &request),
-        )
-        .await
+        self.0
+            .execute((query.dataset, request))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(OpeningPriorityStatus { database: PathBuf });
+store_capability!(OpeningPriorityStatus, Query<(String, i64), Value>, queries::opening_priority_status, database);
 
 impl OpeningPriorityStatus {
     pub(super) async fn opening_priority_status(
@@ -292,18 +295,15 @@ impl OpeningPriorityStatus {
         goal: i64,
         query: opening_miss::DatasetQuery,
     ) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningPriorityStatus,
-            move |db| opening_miss::status(db, &query.dataset, goal),
-        )
-        .await
+        self.0
+            .execute((query.dataset, goal))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(CancelOpeningPriority {
-    writer: writer::Writer
-});
+store_capability!(CancelOpeningPriority, Command<(String, i64), Value>, commands::cancel_opening_priority, writer);
 
 impl CancelOpeningPriority {
     pub(super) async fn cancel_opening_priority(
@@ -311,56 +311,59 @@ impl CancelOpeningPriority {
         goal: i64,
         query: opening_miss::DatasetQuery,
     ) -> ApiResult {
-        accept(&self.writer, move |db| {
-            opening_miss::cancel(db, &query.dataset, goal)
-        })
-        .await
+        command_json(
+            self.0
+                .execute((query.dataset, goal))
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 
-operation_state!(NewOpeningSettings { database: PathBuf });
+store_capability!(NewOpeningSettings, Query<(), queue::NewOpeningSettings>, queries::new_opening_settings, database);
 
 impl NewOpeningSettings {
     pub(super) async fn new_opening_settings(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningSettings,
-            |c| queue_store::new_opening_settings(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(SaveNewOpeningSettings {
-    writer: writer::Writer
-});
+store_capability!(SaveNewOpeningSettings, Command<queue::UpdateNewOpeningSettings, queue::NewOpeningSettings>, commands::save_new_opening_settings, writer);
 
 impl SaveNewOpeningSettings {
     pub(super) async fn save_new_opening_settings(
         &self,
         input: queue::UpdateNewOpeningSettings,
     ) -> ApiResult {
-        accept(&self.writer, |c| {
-            queue_store::save_new_opening_settings(c, input)
-        })
-        .await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(Tactics { database: PathBuf });
+store_capability!(Tactics, Query<String, Vec<catalog::Tactic>>, queries::tactics, database);
 
 impl Tactics {
     pub(super) async fn tactics(&self, q: Page) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::Tactics,
-            move |c| catalog::tactics(c, &q.after),
-        )
-        .await
+        self.0
+            .execute(q.after)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(SaveTactic { writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct SaveTactic {
+    save: Command<tactic_import::Prepared, Value>,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for SaveTactic {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::save_tactic(app.writer.clone()),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl SaveTactic {
     pub(super) async fn save_tactic(&self, input: tactic_import::Input) -> ApiResult {
@@ -370,41 +373,46 @@ impl SaveTactic {
             move || tactic_import::prepare_authored(input),
         )
         .await?;
-        accept(&self.writer, move |c| {
-            let puzzle = apply_puzzle(c, &prepared)?;
-            Ok(json!({"id":puzzle.id,"puzzle":puzzle}))
-        })
-        .await
+        command_json(self.save.execute(prepared).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(CaptureContext { database: PathBuf });
+store_capability!(CaptureContext, Query<(), Value>, queries::capture_context, database);
 
 impl CaptureContext {
     pub(super) async fn capture_context(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::CaptureContext,
-            |db| Ok(json!({"dataset":db::dataset(db)?})),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(SavePgnCapture { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct SavePgnCapture {
+    save: Command<commands::Capture, Value>,
+    receipts: commands::CaptureReceipts,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for SavePgnCapture {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::capture(app.writer.clone()),
+            receipts: commands::CaptureReceipts::new(app.database.clone()),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl SavePgnCapture {
     pub(super) async fn save_pgn_capture(
         &self,
         command: tactic_capture::Command<tactic_import::Input>,
     ) -> ApiResult {
-        let database = self.database.clone();
+        let receipts = self.receipts.clone();
         let prepared = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
             move || {
                 let key = command.key("capture-pgn-v1")?;
-                if let Some(reply) = key.delivered(&database)? {
+                if let Some(reply) = receipts.delivered(&key)? {
                     return Ok(Err(reply));
                 }
                 let puzzle = tactic_import::prepare(command.input)
@@ -414,13 +422,34 @@ impl SavePgnCapture {
         )
         .await?;
         match prepared {
-            Ok((key, puzzle)) => accept(&self.writer, move |db| key.apply(db, &puzzle)).await,
+            Ok((key, puzzle)) => {
+                let capture = commands::Capture {
+                    key,
+                    puzzle,
+                    permit: None,
+                };
+                command_json(self.save.execute(capture).await.map_err(ApiError)?)
+            }
             Err(reply) => Ok(Json(reply)),
         }
     }
 }
 
-operation_state!(SaveLichessCapture { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+pub(super) struct SaveLichessCapture {
+    save: Command<commands::Capture, Value>,
+    receipts: commands::CaptureReceipts,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for SaveLichessCapture {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::capture(app.writer.clone()),
+            receipts: commands::CaptureReceipts::new(app.database.clone()),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
 
 impl SaveLichessCapture {
     pub(super) async fn save_lichess_capture(
@@ -432,12 +461,12 @@ impl SaveLichessCapture {
             .map_err(|_| ApiError(writer::Unavailable.into()))?;
         let deadline = Instant::now() + tactic_capture::LOOKUP_DEADLINE;
         let key = command.key("capture-lichess-id-v1").map_err(ApiError)?;
-        let database = self.database.clone();
+        let receipts = self.receipts.clone();
         let (key, reply) = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
             move || {
-                let reply = key.delivered(&database)?;
+                let reply = receipts.delivered(&key)?;
                 Ok((key, reply))
             },
         )
@@ -457,194 +486,147 @@ impl SaveLichessCapture {
             )
         })?
         .map_err(ApiError)?;
-        accept(&self.writer, move |db| {
-            let _permit = permit;
-            key.apply(db, &puzzle)
-        })
-        .await
+        let capture = commands::Capture {
+            key,
+            puzzle,
+            permit: Some(permit),
+        };
+        command_json(self.save.execute(capture).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(PackIndex { database: PathBuf });
+store_capability!(PackIndex, Query<(), lichess_catalog::Index>, queries::pack_index, database);
 
 impl PackIndex {
     pub(super) async fn pack_index(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessPacks,
-            |c| lichess_catalog::index(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(PackTheme { database: PathBuf });
+store_capability!(PackTheme, Query<(String, i64), lichess_catalog::ThemePacks>, queries::pack_theme, database);
 
 impl PackTheme {
     pub(super) async fn pack_theme(&self, theme: String, page: PackCursor) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessPacks,
-            move |c| lichess_catalog::theme(c, &theme, page.after),
-        )
-        .await
+        self.0
+            .execute((theme, page.after))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(PackMembers { database: PathBuf });
+store_capability!(PackMembers, Query<(String, i64), lichess_catalog::Members>, queries::pack_members, database);
 
 impl PackMembers {
     pub(super) async fn pack_members(&self, theme: String, band: i64) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessMembers,
-            move |c| lichess_catalog::members(c, &theme, band),
-        )
-        .await
+        self.0
+            .execute((theme, band))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(PackPending { database: PathBuf });
+store_capability!(PackPending, Query<i64, Vec<full_line_store::Pending>>, queries::pack_pending, database);
 
 impl PackPending {
     pub(super) async fn pack_pending(&self, page: PackCursor) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessPlays,
-            move |c| full_line_store::pending(c, page.after),
-        )
-        .await
+        self.0
+            .execute(page.after)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(PackResume { database: PathBuf });
+store_capability!(PackResume, Query<i64, full_line::View>, queries::pack_resume, database);
 
 impl PackResume {
     pub(super) async fn pack_resume(&self, play: i64) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::LichessPlays,
-            move |c| full_line_store::resume_tactics(c, play),
-        )
-        .await
+        self.0.execute(play).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(PackStart {
-    writer: writer::Writer
-});
+store_capability!(PackStart, Command<lichess_play::Start, full_line::View>, commands::pack_start, writer);
 
 impl PackStart {
     pub(super) async fn pack_start(&self, input: lichess_play::Start) -> ApiResult {
-        accept(&self.writer, move |c| lichess_play::start(c, input)).await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(PackMove {
-    writer: writer::Writer
-});
+store_capability!(PackMove, Command<full_line::Move, full_line::MoveReply>, commands::pack_move, writer);
 
 impl PackMove {
     pub(super) async fn pack_move(&self, input: full_line::Move) -> ApiResult {
-        accept(&self.writer, move |c| {
-            review::move_full_line(
-                c,
-                input,
-                review::FullLineSurface::Tactics {
-                    first_card: lichess_play::first_card,
-                },
-            )
-        })
-        .await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(PrepareBookMisses {
-    writer: writer::Writer
-});
+store_capability!(PrepareBookMisses, Command<book_miss::RunCommand, Value>, commands::prepare_book_misses, writer);
 
 impl PrepareBookMisses {
     pub(super) async fn prepare_book_misses(&self, input: book_miss::RunCommand) -> ApiResult {
-        accept(&self.writer, move |db| book_miss::prepare(db, input)).await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(ApplyBookMisses {
-    writer: writer::Writer
-});
+store_capability!(ApplyBookMisses, Command<book_miss::RunCommand, Value>, commands::apply_book_misses, writer);
 
 impl ApplyBookMisses {
     pub(super) async fn apply_book_misses(&self, input: book_miss::RunCommand) -> ApiResult {
-        accept(&self.writer, move |db| book_miss::apply(db, input)).await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(BookMissStatus { database: PathBuf });
+store_capability!(BookMissStatus, Query<book_miss::StatusQuery, Value>, queries::book_miss_status, database);
 
 impl BookMissStatus {
     pub(super) async fn book_miss_status(&self, input: book_miss::StatusQuery) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::BookMissStatus,
-            move |db| book_miss::status(db, input),
-        )
-        .await
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(BookMissSettings { database: PathBuf });
+store_capability!(BookMissSettings, Query<(), Value>, queries::book_miss_settings, database);
 
 impl BookMissSettings {
     pub(super) async fn book_miss_settings(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::BookMissSettings,
-            |db| book_miss::settings(db),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(SaveBookMissSettings {
-    writer: writer::Writer
-});
+store_capability!(SaveBookMissSettings, Command<book_miss::SettingsCommand, Value>, commands::save_book_miss_settings, writer);
 
 impl SaveBookMissSettings {
     pub(super) async fn save_book_miss_settings(
         &self,
         input: book_miss::SettingsCommand,
     ) -> ApiResult {
-        accept(&self.writer, move |db| book_miss::save_settings(db, input)).await
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(Archives { database: PathBuf });
+store_capability!(Archives, Query<String, Vec<games::Replay>>, queries::archives, database);
 
 impl Archives {
     pub(super) async fn archives(&self, q: Page) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GamesArchive,
-            move |c| games::archive(c, &q.after, 50),
-        )
-        .await
+        self.0
+            .execute(q.after)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(ReadGame { database: PathBuf });
+store_capability!(ReadGame, Query<String, games::Replay>, queries::read_game, database);
 
 impl ReadGame {
     pub(super) async fn read_game(&self, id: String) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GameReplay,
-            move |c| games::replay(c, &id),
-        )
-        .await
+        self.0.execute(id).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(FeedbackRepertoires { database: PathBuf });
+store_capability!(FeedbackRepertoires, Query<(String, game_feedback::ChoicesQuery), game_feedback::Choices>, queries::feedback_repertoires, database);
 
 impl FeedbackRepertoires {
     pub(super) async fn feedback_repertoires(
@@ -652,16 +634,15 @@ impl FeedbackRepertoires {
         game: String,
         query: game_feedback::ChoicesQuery,
     ) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::FeedbackRepertoires,
-            move |c| game_feedback::choices(c, game, query),
-        )
-        .await
+        self.0
+            .execute((game, query))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(FeedbackView { database: PathBuf });
+store_capability!(FeedbackView, Query<(game_feedback::Pair, game_feedback::ReadQuery), game_feedback::View>, queries::feedback_view, database);
 
 impl FeedbackView {
     pub(super) async fn feedback_view(
@@ -670,19 +651,30 @@ impl FeedbackView {
         repertoire: String,
         query: game_feedback::ReadQuery,
     ) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GameFeedback,
-            move |c| game_feedback::read(c, game_feedback::Pair { game, repertoire }, query),
-        )
-        .await
+        self.0
+            .execute((game_feedback::Pair { game, repertoire }, query))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
-operation_state!(RequestFeedback {
-    writer: writer::Writer,
-    game_jobs: jobs::Admission
-});
+pub(super) struct RequestFeedback {
+    command: Command<
+        (game_feedback::Pair, game_feedback::Request, jobs::Admission),
+        game_feedback::Status,
+    >,
+    game_jobs: jobs::Admission,
+}
+
+impl FromRef<App> for RequestFeedback {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: commands::request_feedback(app.writer.clone()),
+            game_jobs: app.game_jobs.clone(),
+        }
+    }
+}
 
 impl RequestFeedback {
     pub(super) async fn request_feedback(
@@ -691,48 +683,69 @@ impl RequestFeedback {
         repertoire: String,
         input: game_feedback::Request,
     ) -> ApiResult {
-        let game_jobs = self.game_jobs.clone();
-        accept(&self.writer, move |c| {
-            game_feedback::request(
-                c,
-                game_feedback::Pair { game, repertoire },
-                input,
-                &game_jobs,
-            )
-        })
-        .await
+        command_json(
+            self.command
+                .execute((
+                    game_feedback::Pair { game, repertoire },
+                    input,
+                    self.game_jobs.clone(),
+                ))
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 
-operation_state!(JobViews { database: PathBuf });
+store_capability!(JobViews, Query<(), Vec<jobs::JobView>>, queries::job_views, database);
 
 impl JobViews {
     pub(super) async fn job_views(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GamesStatus,
-            |c| job_store::views(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(StartJob {
-    writer: writer::Writer,
-    game_jobs: jobs::Admission
-});
+pub(super) struct StartJob {
+    command: Command<(jobs::StartJob, jobs::Admission), Value>,
+    game_jobs: jobs::Admission,
+}
+
+impl FromRef<App> for StartJob {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: commands::start_job(app.writer.clone()),
+            game_jobs: app.game_jobs.clone(),
+        }
+    }
+}
 
 impl StartJob {
     pub(super) async fn start_job(&self, input: jobs::StartJob) -> ApiResult {
-        let game_jobs = self.game_jobs.clone();
-        accept(&self.writer, move |c| {
-            Ok(json!({"id":job_store::start(c, jobs::NewJob::Command(input), &game_jobs)?}))
-        })
-        .await
+        command_json(
+            self.command
+                .execute((input, self.game_jobs.clone()))
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 
-operation_state!(UploadGames { writer: writer::Writer, staging: Option<uploads::Staging>, game_jobs: jobs::Admission, games_upload_staging: Arc<Semaphore> });
+pub(super) struct UploadGames {
+    command: Command<(String, uploads::Staged, jobs::Admission), Value>,
+    game_jobs: jobs::Admission,
+    staging: Option<uploads::Staging>,
+    games_upload_staging: Arc<Semaphore>,
+}
+
+impl FromRef<App> for UploadGames {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: commands::upload_games(app.writer.clone()),
+            game_jobs: app.game_jobs.clone(),
+            staging: app.staging.clone(),
+            games_upload_staging: app.games_upload_staging.clone(),
+        }
+    }
+}
 
 impl UploadGames {
     pub(super) async fn upload_games(&self, input: GamesUpload) -> ApiResult {
@@ -752,128 +765,100 @@ impl UploadGames {
             move || staging.manual(&input.pgn),
         )
         .await?;
-        let game_jobs = self.game_jobs.clone();
-        accept(&self.writer, move |c| {
-            let file = staged.id().to_owned();
-            let id = job_store::start(c, jobs::NewJob::Upload { username, file }, &game_jobs)?;
-            Ok(json!({"id":id}))
-        })
-        .await
+        command_json(
+            self.command
+                .execute((username, staged, self.game_jobs.clone()))
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 
-operation_state!(RetryJob {
-    writer: writer::Writer,
-    game_jobs: jobs::Admission
-});
+pub(super) struct RetryJob {
+    command: Command<(i64, jobs::Admission), Value>,
+    game_jobs: jobs::Admission,
+}
+
+impl FromRef<App> for RetryJob {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: commands::retry_job(app.writer.clone()),
+            game_jobs: app.game_jobs.clone(),
+        }
+    }
+}
 
 impl RetryJob {
     pub(super) async fn retry_job(&self, id: i64) -> ApiResult {
-        let game_jobs = self.game_jobs.clone();
-        accept(&self.writer, move |c| {
-            game_jobs.check()?;
-            job_store::retry(c, id)?;
-            Ok(json!({"id":id}))
-        })
-        .await
+        command_json(
+            self.command
+                .execute((id, self.game_jobs.clone()))
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 
-operation_state!(Settings { database: PathBuf });
+store_capability!(Settings, Query<(), BTreeMap<String, String>>, queries::settings, database);
 
 impl Settings {
     pub(super) async fn settings(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::ProviderSettings,
-            move |c| job_store::settings(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(SaveSettings {
-    writer: writer::Writer
-});
+store_capability!(
+    SaveSettings,
+    Command<BTreeMap<String, String>, BTreeMap<String, String>>,
+    commands::save_settings,
+    writer
+);
 
 impl SaveSettings {
     pub(super) async fn save_settings(
         &self,
         names: std::collections::BTreeMap<String, String>,
     ) -> ApiResult {
-        accept(&self.writer, move |c| {
-            job_store::save_settings(c, names)?;
-            job_store::settings(c)
-        })
-        .await
+        command_json(self.0.execute(names).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(GameSyncSettings { database: PathBuf });
+store_capability!(GameSyncSettings, Query<(), job_store::GameSyncSettings>, queries::game_sync_settings, database);
 
 impl GameSyncSettings {
     pub(super) async fn game_sync_settings(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::GameSyncSettings,
-            |c| job_store::game_sync_settings(c),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(SaveGameSyncSettings {
-    writer: writer::Writer
-});
+store_capability!(SaveGameSyncSettings, Command<job_store::GameSyncSettings, job_store::GameSyncSettings>, commands::save_game_sync_settings, writer);
 
 impl SaveGameSyncSettings {
     pub(super) async fn save_game_sync_settings(
         &self,
         settings: job_store::GameSyncSettings,
     ) -> ApiResult {
-        accept(&self.writer, move |c| {
-            job_store::save_game_sync_settings(c, settings)
-        })
-        .await
+        command_json(self.0.execute(settings).await.map_err(ApiError)?)
     }
 }
 
-operation_state!(OpeningPlaybackSettings { database: PathBuf });
+store_capability!(OpeningPlaybackSettings, Query<(), opening_playback::Settings>, queries::opening_playback_settings, database);
 
 impl OpeningPlaybackSettings {
     pub(super) async fn read(&self) -> ViewResult {
-        read_view(
-            self.database.clone(),
-            optional_read::Reader::OpeningPlaybackSettings,
-            |db| opening_playback::read(db),
-        )
-        .await
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(SaveOpeningPlaybackSettings {
-    writer: writer::Writer
-});
+store_capability!(SaveOpeningPlaybackSettings, Command<opening_playback::Settings, opening_playback::Settings>, commands::save_opening_playback_settings, writer);
 
 impl SaveOpeningPlaybackSettings {
     pub(super) async fn save(&self, settings: opening_playback::Settings) -> ApiResult {
-        accept(&self.writer, move |db| opening_playback::save(db, settings)).await
+        command_json(self.0.execute(settings).await.map_err(ApiError)?)
     }
 }
 
-macro_rules! study_capability {
-    ($route:ident, $storage:ty, $factory:ident, $resource:ident) => {
-        pub(super) struct $route($storage);
-
-        impl FromRef<App> for $route {
-            fn from_ref(app: &App) -> Self {
-                Self(study_storage::$factory(app.$resource.clone()))
-            }
-        }
-    };
-}
-
-study_capability!(Current, study_storage::Query<(), Option<study::Review>>, current, database);
+store_capability!(Current, study_storage::Query<(), Option<study::Review>>, study_storage::current, database);
 
 impl Current {
     pub(super) async fn current(&self) -> ViewResult {
@@ -881,7 +866,7 @@ impl Current {
     }
 }
 
-study_capability!(StudyCounts, study_storage::Query<(), Option<serde_json::Value>>, counts, database);
+store_capability!(StudyCounts, study_storage::Query<(), Option<serde_json::Value>>, study_storage::counts, database);
 
 impl StudyCounts {
     pub(super) async fn study_counts(&self) -> axum::response::Response {
@@ -896,7 +881,7 @@ impl StudyCounts {
     }
 }
 
-study_capability!(AddStudyNew, study_storage::Command<daily_store::add_new::Command, daily_store::add_new::Reply>, add_new, writer);
+store_capability!(AddStudyNew, study_storage::Command<daily_store::add_new::Command, daily_store::add_new::Reply>, study_storage::add_new, writer);
 
 impl AddStudyNew {
     pub(super) async fn add_study_new(&self, command: daily_store::add_new::Command) -> ApiResult {
@@ -904,7 +889,7 @@ impl AddStudyNew {
     }
 }
 
-study_capability!(StudyAddNewStatus, study_storage::Query<String, daily_store::add_new::Reply>, addition_status, database);
+store_capability!(StudyAddNewStatus, study_storage::Query<String, daily_store::add_new::Reply>, study_storage::addition_status, database);
 
 impl StudyAddNewStatus {
     pub(super) async fn study_add_new_status(&self, request: String) -> axum::response::Response {
@@ -919,7 +904,7 @@ impl StudyAddNewStatus {
     }
 }
 
-study_capability!(NextReview, study_storage::Command<study::Next, Option<study::Review>>, next, writer);
+store_capability!(NextReview, study_storage::Command<study::Next, Option<study::Review>>, study_storage::next, writer);
 
 impl NextReview {
     pub(super) async fn next_review(&self, input: study::Next) -> ApiResult {
@@ -927,7 +912,7 @@ impl NextReview {
     }
 }
 
-study_capability!(Answer, study_storage::Command<study::AnswerIntentV1, study::AcceptedView>, answer, writer);
+store_capability!(Answer, study_storage::Command<study::AnswerIntentV1, study::AcceptedView>, study_storage::answer, writer);
 
 impl Answer {
     pub(super) async fn answer(&self, input: study::AnswerWire) -> ApiResult {
@@ -935,10 +920,10 @@ impl Answer {
     }
 }
 
-study_capability!(
+store_capability!(
     OpeningLineCommand,
     study_storage::Command<crate::opening_line::Command, serde_json::Value>,
-    opening_line,
+    study_storage::opening_line,
     writer
 );
 
@@ -948,7 +933,7 @@ impl OpeningLineCommand {
     }
 }
 
-study_capability!(StudyPuzzleMove, study_storage::Command<full_line::Move, full_line::MoveReply>, puzzle_move, writer);
+store_capability!(StudyPuzzleMove, study_storage::Command<full_line::Move, full_line::MoveReply>, study_storage::puzzle_move, writer);
 
 impl StudyPuzzleMove {
     pub(super) async fn study_puzzle_move(&self, input: full_line::Move) -> ApiResult {
@@ -956,7 +941,12 @@ impl StudyPuzzleMove {
     }
 }
 
-study_capability!(Context, study_storage::Context, context, database);
+store_capability!(
+    Context,
+    study_storage::Context,
+    study_storage::context,
+    database
+);
 
 impl Context {
     pub(super) async fn context(&self, id: i64) -> ViewResult {
@@ -964,7 +954,7 @@ impl Context {
     }
 }
 
-study_capability!(OpponentMove, study_storage::Query<i64, Option<String>>, opponent_move, database);
+store_capability!(OpponentMove, study_storage::Query<i64, Option<String>>, study_storage::opponent_move, database);
 
 impl OpponentMove {
     pub(super) async fn opponent_move(&self, id: i64) -> ViewResult {

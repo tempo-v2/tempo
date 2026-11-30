@@ -45,6 +45,17 @@ pub struct Prepared {
     pub source_url: Option<String>,
 }
 
+pub(crate) fn apply_authored(
+    db: &mut rusqlite::Connection,
+    prepared: &Prepared,
+) -> Result<catalog::Tactic> {
+    let tx = db.transaction()?;
+    let puzzle =
+        catalog::apply_authored_tactic(&tx, &prepared.plan, prepared.source_url.as_deref())?;
+    tx.commit()?;
+    Ok(puzzle)
+}
+
 pub fn lichess_id(text: &str) -> bool {
     text.len() == 5 && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }

@@ -710,6 +710,35 @@ fn apply_opening_cards(
     Ok(id)
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum OpeningDestination {
+    New,
+    Existing { repertoire_id: String },
+}
+
+pub(crate) fn apply_opening_in_destination(
+    db: &mut Connection,
+    plan: &OpeningPlan,
+    destination: Option<&OpeningDestination>,
+    source: Option<&str>,
+    online: bool,
+) -> Result<String> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let repertoire = match (destination, source) {
+        (Some(OpeningDestination::Existing { repertoire_id }), None) => {
+            existing_repertoire(&tx, repertoire_id, &plan.color)?;
+            Some(repertoire_id.clone())
+        }
+        (Some(OpeningDestination::New) | None, None) => None,
+        (None, Some(source)) => Some(branch_repertoire(&tx, source, &plan.color)?),
+        (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
+    };
+    let id = apply_opening(&tx, plan, repertoire.as_deref(), online)?;
+    tx.commit()?;
+    Ok(id)
+}
+
 pub fn save_opening(
     db: &Connection,
     input: &OpeningInput,

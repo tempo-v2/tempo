@@ -66,6 +66,7 @@ use axum::{
 };
 use db::Database;
 use fs2::FileExt;
+#[cfg(test)]
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -335,14 +336,7 @@ struct SaveOpening {
     #[serde(flatten)]
     opening: catalog::OpeningInput,
     source_opening: Option<String>,
-    destination: Option<OpeningDestination>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum OpeningDestination {
-    New,
-    Existing { repertoire_id: String },
+    destination: Option<catalog::OpeningDestination>,
 }
 
 #[derive(Default, Deserialize)]
@@ -365,28 +359,6 @@ async fn repertoire(
     UrlPath((id, color)): UrlPath<(String, String)>,
 ) -> ViewResult {
     api.repertoire(id, color).await
-}
-
-fn apply_opening(
-    db: &mut Connection,
-    plan: &catalog::OpeningPlan,
-    destination: Option<&OpeningDestination>,
-    source: Option<&str>,
-    online: bool,
-) -> Result<String> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let repertoire = match (destination, source) {
-        (Some(OpeningDestination::Existing { repertoire_id }), None) => {
-            catalog::existing_repertoire(&tx, repertoire_id, &plan.color)?;
-            Some(repertoire_id.clone())
-        }
-        (Some(OpeningDestination::New) | None, None) => None,
-        (None, Some(source)) => Some(catalog::branch_repertoire(&tx, source, &plan.color)?),
-        (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
-    };
-    let id = catalog::apply_opening(&tx, plan, repertoire.as_deref(), online)?;
-    tx.commit()?;
-    Ok(id)
 }
 
 async fn save_opening(
@@ -500,17 +472,6 @@ async fn puzzle_import_options(
     })
     .await;
     reply.unwrap_or_else(|error| ApiError(error).into_response())
-}
-
-fn apply_puzzle(
-    db: &mut Connection,
-    prepared: &tactic_import::Prepared,
-) -> Result<catalog::Tactic> {
-    let tx = db.transaction()?;
-    let puzzle =
-        catalog::apply_authored_tactic(&tx, &prepared.plan, prepared.source_url.as_deref())?;
-    tx.commit()?;
-    Ok(puzzle)
 }
 
 async fn save_tactic(
@@ -1364,7 +1325,7 @@ async fn main() -> Result<()> {
                 "opening" => {
                     let request: SaveOpening = serde_json::from_reader(input)?;
                     let plan = catalog::prepare_opening(&request.opening)?;
-                    apply_opening(
+                    catalog::apply_opening_in_destination(
                         &mut database,
                         &plan,
                         request.destination.as_ref(),
@@ -1380,7 +1341,7 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
                 "tactic" => {
-                    apply_puzzle(
+                    tactic_import::apply_authored(
                         &mut database,
                         &tactic_import::prepare_authored(serde_json::from_reader(input)?)?,
                     )?

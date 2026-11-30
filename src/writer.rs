@@ -154,6 +154,13 @@ impl Writer {
         self.submit_before(background, Instant::now() + WAIT_LIMIT, None, apply)
     }
 
+    pub async fn foreground<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.submit(false, apply)?.wait().await
+    }
+
     fn submit_before<T: Send + 'static>(
         &self,
         background: bool,
