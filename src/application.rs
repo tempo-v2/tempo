@@ -1038,3 +1038,7 @@ owned_operation!(PreviewStudyMoveEdit { database: PathBuf, content_preparation: 
 owned_operation!(ApplyStudyMoveEdit { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::study_move_review::apply, (input: crate::study_move_review::Confirm) -> ApiResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
 owned_operation!(BrowseSimilarMoves { database: PathBuf }, crate::repertoire_similarity::browse, (request: crate::repertoire_similarity::BrowseRequest) -> crate::ViewResult);
+
+owned_operation!(ApprovedEditPage { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::study_move_review::approved::page, (request: crate::study_move_review::approved::Page) -> ApiResult);
+owned_operation!(SubmitApprovedEdit { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::study_move_review::approved::submit, (request: crate::study_move_review::approved::Approval) -> ApiResult);
+owned_operation!(ApprovedEditStatus { database: PathBuf }, crate::study_move_review::approved::status, (request: crate::study_move_review::approved::Status) -> ApiResult);

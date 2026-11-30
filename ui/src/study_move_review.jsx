@@ -19,13 +19,14 @@ function storedEdit() {
 }
 
 const terminal = new Set(["stale_study_move", "replacement_over_budget",
-  "replacement_preview_unavailable", "opening_reply_conflict"]);
+  "replacement_preview_unavailable", "opening_reply_conflict", "approved_edit_failed"]);
 
 // The saved envelope is separate from Answer recovery and from the review panel.
 export function useOpeningEdit(onSaved, enabled) {
   const [entry, setEntry] = useState(() => enabled ? storedEdit() : null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [jobState, setJobState] = useState(null);
   const inFlight = useRef(false);
   useEffect(() => {
     if (!enabled) return;
@@ -62,9 +63,30 @@ export function useOpeningEdit(onSaved, enabled) {
       }
       let receipt;
       try {
-        receipt = await api(endpoint + "/apply", payload, undefined, { requireJson: true });
-        if (receipt?.saved !== true || receipt.command !== payload.command || !sameEdit(receipt.edit, payload.edit)) {
-          throw new Error("The repertoire save reply was incomplete.");
+        if (payload.approved) {
+          const address = { dataset: payload.edit.basis.address.dataset, command: payload.command };
+          const readStatus = () => api(endpoint + "/approval-status", address, AbortSignal.timeout(4_000),
+            { requireJson: true });
+          receipt = await readStatus();
+          if (receipt?.state === "missing") {
+            receipt = await api(endpoint + "/approve", payload, AbortSignal.timeout(14_000), { requireJson: true });
+          }
+          if (receipt?.command !== payload.command) throw new Error("The approval reply was incomplete.");
+          if (receipt.state === "queued" || receipt.state === "applying") {
+            setJobState(receipt.state);
+            return;
+          }
+          if (receipt.state === "failed") {
+            const failure = new Error(receipt.error ?? "The approved edit failed. Preview it again.");
+            failure.code = "approved_edit_failed";
+            throw failure;
+          }
+          if (receipt.state !== "saved") throw new Error("The approval reply was incomplete.");
+        } else {
+          receipt = await api(endpoint + "/apply", payload, undefined, { requireJson: true });
+          if (receipt?.saved !== true || receipt.command !== payload.command || !sameEdit(receipt.edit, payload.edit)) {
+            throw new Error("The repertoire save reply was incomplete.");
+          }
         }
         accepted = true;
       } catch (failure) {
@@ -88,7 +110,7 @@ export function useOpeningEdit(onSaved, enabled) {
         }
       });
     } catch (failure) {
-      if (!accepted) setError({ basis: payload.edit.basis, command: payload.command, failure });
+      if (!accepted) setError({ basis: payload.edit.basis, command: payload.command, approvedEdit: !!payload.approved, failure });
     } finally {
       if (accepted) onSaved();
       inFlight.current = false;
@@ -96,7 +118,24 @@ export function useOpeningEdit(onSaved, enabled) {
     }
   }
 
-  return { entry, busy, error, deliver };
+  useEffect(() => {
+    if (!enabled || entry?.state !== "pending" || !entry.payload.approved || busy || error) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) void deliver(entry.payload);
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [enabled, entry, busy, error]);
+
+  async function dismiss() {
+    await navigator.locks.request(journalKey, () => {
+      const current = storedEdit();
+      if (current?.state !== "accepted" || current.payload.command !== entry?.payload.command) return;
+      localStorage.removeItem(journalKey);
+      setEntry(null);
+    });
+  }
+
+  return { entry, busy, error, deliver, jobState, dismiss };
 }
 
 function editFailure({ entry, error }, address) {
@@ -105,23 +144,28 @@ function editFailure({ entry, error }, address) {
     return entry.payload.command === error.command ? error : null;
   }
   if (entry?.state === "accepted" && entry.payload.command === error.command) return null;
-  return address && addressKey(error.basis.address) === addressKey(address) ? error : null;
+  return error.approvedEdit || (address && addressKey(error.basis.address) === addressKey(address)) ? error : null;
 }
 
 export function OpeningEditStatus({ save, card }) {
-  const { entry, busy, deliver } = save;
+  const { entry, busy, deliver, jobState } = save;
   const error = editFailure(save, card);
   const pending = entry?.state === "pending";
-  const accepted = entry?.state === "accepted" && card &&
-    addressKey(entry.payload.edit.basis.address) === addressKey(card);
+  const accepted = entry?.state === "accepted" && (entry.payload.approved || (card &&
+    addressKey(entry.payload.edit.basis.address) === addressKey(card)));
   return <>
     {pending && <div className="controls">
-      <span role="status">{busy ? "Saving repertoire change…" : "Repertoire save pending."}</span>
-      {!busy && <button onClick={() => deliver(entry.payload)}>Retry same repertoire save</button>}
+      <span role="status">{entry.payload.approved
+        ? (jobState === "applying" ? "Applying approved changes…" : jobState === "queued" ? "Approved edit queued." : "Approved edit pending.")
+        : busy ? "Saving repertoire change…" : "Repertoire save pending."}</span>
+      {!busy && (!entry.payload.approved || error) && <button onClick={() => deliver(entry.payload)}>Retry same repertoire save</button>}
     </div>}
     {error && <p className="error" role="alert">{error.failure.message}</p>}
-    {accepted && <p role="status">{entry.payload.edit.action.kind === "remove"
-      ? "Move removed from the repertoire." : "Replacement saved to the repertoire."}</p>}
+    {accepted && <div className="controls">
+      <span role="status">{entry.payload.edit.action.kind === "remove"
+        ? "Move removed from the repertoire." : "Replacement saved to the repertoire."}</span>
+      {entry.payload.approved && <button onClick={() => void save.dismiss()}>Dismiss</button>}
+    </div>}
   </>;
 }
 
@@ -321,13 +365,81 @@ export function StudyMoveReview({ card, boardPosition, save, onClose }) {
           ? `Remove ${legal.get(view.issued_move)}`
           : `Replace ${legal.get(view.issued_move)} with ${legal.get(impact.edit.action.movement)}`}</h3>
         <p>{view.repertoire} · {impact.affected} affected {impact.affected === 1 ? "line" : "lines"}</p>
-        <ReplacementImpact impact={impact.impact} />
-        {impact.over_budget ? <p>This change exceeds the atomic save limit.</p> :
+        {impact.over_budget ? <LargeEditApproval key={impact.large_command}
+          preview={impact} disabled={blocked || preparing} deliver={save.deliver} /> : <>
+          <ReplacementImpact impact={impact.impact} />
           <button className="primary" disabled={blocked || preparing}
             onClick={() => save.deliver({ edit: impact.edit, command: impact.command })}>
             {impact.edit.action.kind === "remove" ? "Confirm removal" : "Confirm replacement"}
-          </button>}
+          </button>
+        </>}
       </section>}
     </>}
   </section>;
+}
+
+function LargeEditApproval({ preview, disabled, deliver }) {
+  const [reviewing, setReviewing] = useState(false);
+  const [page, setPage] = useState({ offset: 0, impact: preview.impact });
+  const [approved, setApproved] = useState(() => new Set());
+  const [failure, setFailure] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const pending = useRef(null);
+  useEffect(() => () => pending.current?.abort(), []);
+
+  async function load(offset) {
+    if (pending.current) return;
+    const request = new AbortController();
+    pending.current = request;
+    setLoading(true);
+    setFailure(null);
+    try {
+      const response = await api(endpoint + "/impact", {
+        edit: preview.edit, command: preview.large_command, offset,
+      }, AbortSignal.any([request.signal, AbortSignal.timeout(12_000)]), { requireJson: true });
+      if (response?.command !== preview.large_command || response.offset !== offset ||
+          !Array.isArray(response.impact) || response.impact.length !== Math.min(25, preview.affected - offset)) {
+        throw new Error("The continuation page was incomplete.");
+      }
+      if (!request.signal.aborted) setPage(response);
+    } catch (error) {
+      if (!request.signal.aborted) setFailure(error.message);
+    } finally {
+      pending.current = null;
+      if (!request.signal.aborted) setLoading(false);
+    }
+  }
+
+  if (!preview.large_available) return <p>This edit exceeds the background save limit. Preview a smaller edit.</p>;
+  if (!reviewing) return <>
+    <p>This edit exceeds the regular save limit.</p>
+    <button disabled={disabled} onClick={() => setReviewing(true)}>Review each change</button>
+  </>;
+
+  return <>
+    <p role="status">{approved.size} of {preview.affected} continuations approved</p>
+    <ReplacementImpact impact={page.impact} review={line => <label>
+      <input type="checkbox" checked={approved.has(line.id)} disabled={disabled || loading}
+        onChange={event => {
+          const checked = event.target.checked;
+          setApproved(previous => {
+            const next = new Set(previous);
+            if (checked) next.add(line.id);
+            else next.delete(line.id);
+            return next;
+          });
+        }} /> Approve this change
+    </label>} />
+    {failure && <p className="error" role="alert">{failure}</p>}
+    <div className="controls">
+      <button disabled={disabled || loading || page.offset === 0}
+        onClick={() => load(page.offset - 25)}>Previous changes</button>
+      <button disabled={disabled || loading || page.offset + 25 >= preview.affected}
+        onClick={() => load(page.offset + 25)}>Next changes</button>
+      <button className="primary" disabled={disabled || loading || approved.size !== preview.affected}
+        onClick={() => deliver({ edit: preview.edit, command: crypto.randomUUID(), preview: preview.large_command, approved: [...approved] })}>
+        Apply approved edit
+      </button>
+    </div>
+  </>;
 }

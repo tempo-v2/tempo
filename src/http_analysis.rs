@@ -127,3 +127,24 @@ pub(super) async fn browse_similar_moves(
 ) -> crate::ViewResult {
     app.call(request).await
 }
+
+pub(super) async fn approved_edit_page(
+    State(app): State<application::ApprovedEditPage>,
+    Json(input): Json<crate::study_move_review::approved::Page>,
+) -> ApiResult {
+    app.call(input).await
+}
+
+pub(super) async fn submit_approved_edit(
+    State(app): State<application::SubmitApprovedEdit>,
+    Json(input): Json<crate::study_move_review::approved::Approval>,
+) -> ApiResult {
+    app.call(input).await
+}
+
+pub(super) async fn approved_edit_status(
+    State(app): State<application::ApprovedEditStatus>,
+    Json(input): Json<crate::study_move_review::approved::Status>,
+) -> ApiResult {
+    app.call(input).await
+}

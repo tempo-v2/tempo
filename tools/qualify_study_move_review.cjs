@@ -342,6 +342,78 @@ async function fullLineContinuation(browser) {
   } finally { await page.context().close(); }
 }
 
+async function approvedLargeReplacement(browser) {
+  const { Chess } = await import("../ui/node_modules/chess.js/dist/esm/chess.js");
+  const db = path.join(root, "approved-large.db");
+  const context = await browser.newContext();
+  try {
+    await server(candidate, db, await port(), async (origin, api) => {
+      const moves = ["e2e4", "e7e5", "d2d4", "e5d4", "d1d4", "g8f6"];
+      const { id } = await api("openings", { name: "Center Game", color: "black",
+        route: { fen: "", moves } });
+      const uci = move => move.from + move.to + (move.promotion ?? "");
+      const board = new Chess();
+      moves.forEach(move => board.move(move));
+      const branches = board.moves({ verbose: true }).slice(0, 26);
+      assert.equal(branches.length, 26);
+      for (const white of branches) {
+        board.move(uci(white));
+        const black = board.moves({ verbose: true })[0];
+        await api("openings", { name: "Continuation", color: "black",
+          destination: { kind: "existing", repertoire_id: id },
+          route: { fen: "", moves: [...moves, uci(white), uci(black)] } });
+        board.undo();
+      }
+      const card = sql(db, `SELECT id FROM cards WHERE repertoire_id=${literal(id)}
+        AND answers='["g8f6"]' AND opening_retired=0 LIMIT 1`);
+      assert.ok(card);
+      focus(db, card);
+      const page = await context.newPage();
+      await page.goto(origin);
+      await button(page, "Review after answer").click();
+      await button(page, "Reveal answer").click();
+      await page.getByText("Saved reply Nf6", { exact: true }).waitFor();
+      await page.getByLabel("Compare a legal move").selectOption("b8c6");
+      await button(page, "Preview replacement").click();
+      await button(page, "Review each change").click();
+      const apply = button(page, "Apply approved edit");
+      const checks = page.getByRole("checkbox", { name: "Approve this change" });
+      assert.equal(await checks.count(), 25);
+      for (const check of await checks.all()) await check.check();
+      await button(page, "Next changes").click();
+      await page.getByRole("status").filter({ hasText: "25 of 27 continuations approved" }).waitFor();
+      await checks.nth(1).waitFor();
+      assert.equal(await checks.count(), 2);
+      await checks.nth(0).check();
+      assert.equal(await apply.isEnabled(), false);
+      await checks.nth(1).check();
+      await button(page, "Previous changes").click();
+      await checks.nth(24).waitFor();
+      assert.equal(await checks.nth(0).isChecked(), true);
+      await checks.nth(0).uncheck();
+      assert.equal(await apply.isEnabled(), false);
+      await checks.nth(0).check();
+      // Lose the submission response after server acceptance, then recover by status after reload.
+      await page.route("**/api/" + editPath + "/approve", async route => {
+        const response = await route.fetch();
+        assert.equal(response.status(), 200);
+        await route.abort();
+      }, { times: 1 });
+      await apply.click();
+      await button(page, "Retry same repertoire save").waitFor();
+      await page.reload();
+      await study(page, "Replacement saved");
+      assert.equal(grade(db), 1);
+      assert.ok(Number(sql(db, `SELECT count(*) FROM cards WHERE repertoire_id=${literal(id)}
+        AND answers='["b8c6"]' AND opening_retired=0`)) >= 1);
+      assert.equal(sql(db, `SELECT opening_retired FROM cards WHERE id=${literal(card)}`), "1");
+      assert.equal(sql(db, "SELECT state FROM approved_opening_edit"), "saved");
+    });
+  } finally {
+    await context.close();
+  }
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
   try {
@@ -358,6 +430,7 @@ async function fullLineContinuation(browser) {
     await studyJourney(browser, { baseline, label: "Manual removal", action: "reveal", remove: true });
     await unmarkedAndNoRoute(browser, baseline);
     await fullLineContinuation(browser);
+    await approvedLargeReplacement(browser);
     if (predecessor && retained) {
       for (const accepted of [true, false]) await predecessorAnswer(browser, accepted);
     }

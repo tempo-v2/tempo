@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub mod approved;
+
 #[derive(Debug)]
 pub struct Stale;
 impl std::fmt::Display for Stale {
@@ -42,8 +44,21 @@ struct Basis {
 }
 
 fn current(db: &Connection, address: &Address) -> Result<(Basis, study_store::CompletedOpening)> {
+    opening_basis(db, address, false)
+}
+
+fn opening_basis(
+    db: &Connection,
+    address: &Address,
+    retained: bool,
+) -> Result<(Basis, study_store::CompletedOpening)> {
     ensure!(crate::db::dataset(db)? == address.dataset, Stale);
-    let issued = study_store::completed_opening(db, address.attempt)?.ok_or(Stale)?;
+    let issued = if retained {
+        study_store::retained_completed_opening(db, address.attempt)?
+    } else {
+        study_store::completed_opening(db, address.attempt)?
+    }
+    .ok_or(Stale)?;
     let current = catalog::current_opening_reply(db, &issued.repertoire, &issued.position)?
         .filter(|reply| !reply.quarantined)
         .ok_or(Stale)?;
@@ -218,6 +233,14 @@ impl Edit {
 
 fn plan(db: &Connection, edit: &Edit) -> Result<Replacement> {
     let issued = matching(db, &edit.basis)?;
+    plan_issued(db, edit, &issued)
+}
+
+fn plan_issued(
+    db: &Connection,
+    edit: &Edit,
+    issued: &study_store::CompletedOpening,
+) -> Result<Replacement> {
     let movement = match &edit.action {
         Action::Replace { movement } => {
             let board = chess::position(&issued.fen)?;
@@ -253,16 +276,18 @@ pub async fn preview(
         move || {
             let mut db = Database::read(&path)?;
             let tx = db.transaction()?;
-            let mut replacement = plan(&tx, &edit)?;
-            // Only oversized, non-committable previews can omit affected lines.
+            let replacement = plan(&tx, &edit)?;
             let affected = replacement.impact.len();
-            if replacement.over_budget {
-                replacement.impact.truncate(catalog::ONLINE_WRITE_LIMIT);
-            }
-            Ok(json!({
-                "command":edit.command()?, "edit":edit, "impact":replacement.impact,
-                "affected":affected, "over_budget":replacement.over_budget,
-            }))
+            let mut reply = if replacement.over_budget {
+                approved::first_page(&tx, &edit, &replacement)?
+            } else {
+                json!({"impact":replacement.impact})
+            };
+            reply["command"] = json!(edit.command()?);
+            reply["edit"] = json!(edit);
+            reply["affected"] = json!(affected);
+            reply["over_budget"] = json!(replacement.over_budget);
+            Ok(reply)
         },
     )
     .await?;

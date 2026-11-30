@@ -2,7 +2,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 34;
+const SCHEMA: i32 = 35;
+const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const OPENING_PLAYBACK: &str = include_str!("opening_playback.sql");
 const ROOTED_OPENINGS: &str = include_str!("rooted_openings.sql");
 const OPENING_REVIEWS: &str = include_str!("opening_reviews.sql");
@@ -93,6 +94,7 @@ impl Database {
             [format!("{:032x}", rand::random::<u128>())],
         )?;
         db.execute_batch("PRAGMA application_id=1414352946;")?;
+        db.execute_batch(APPROVED_OPENING_EDITS)?;
         db.pragma_update(None, "user_version", SCHEMA)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -203,6 +205,7 @@ impl Database {
                 tx.execute_batch(ROOTED_OPENINGS)?;
             }
             tx.execute_batch(OPENING_PLAYBACK)?;
+            tx.execute_batch(APPROVED_OPENING_EDITS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -268,6 +271,7 @@ impl Database {
             valid,
             "foreign-key check failed after converting the archive"
         );
+        tx.execute_batch(APPROVED_OPENING_EDITS)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

@@ -10,6 +10,7 @@ pub type Choices = BTreeMap<String, String>;
 
 #[derive(Serialize)]
 pub struct ChangedLine {
+    pub id: String,
     name: String,
     before: String,
     after: Option<String>,
@@ -403,11 +404,12 @@ fn plan_changes(
                 .into_iter()
                 .map(|card| (card.position, card.version)),
         );
-        archived.push(line.id);
+        archived.push(line.id.clone());
         let mut input = line.input;
         input.route.moves = change.moves;
         let next = authored(&input)?;
         impact.push(ChangedLine {
+            id: line.id,
             name: input.name.clone(),
             before,
             after: next
@@ -475,7 +477,7 @@ fn plan_changes(
     Ok(Replacement {
         line_revision: revision(db, repertoire)?,
         impact,
-        over_budget: !fits_budget(db, writes, &retired)?,
+        over_budget: !fits_budget(db, writes, &retired, catalog::ONLINE_WRITE_LIMIT)?,
         base_writes: writes,
         archived,
         rewritten,
@@ -483,17 +485,24 @@ fn plan_changes(
     })
 }
 
-fn fits_budget(db: &Connection, mut writes: usize, retired: &[String]) -> Result<bool> {
+fn fits_budget(
+    db: &Connection,
+    mut writes: usize,
+    retired: &[String],
+    limit: usize,
+) -> Result<bool> {
     let mut repeats = db.prepare_cached(
-        "SELECT count(*) FROM (SELECT 1 FROM repeat_obligation WHERE card_id=?1 LIMIT 43)",
+        "SELECT count(*) FROM (SELECT 1 FROM repeat_obligation WHERE card_id=?1 LIMIT ?2)",
     )?;
     for card in retired {
-        if writes > catalog::ONLINE_WRITE_LIMIT {
+        if writes > limit {
             return Ok(false);
         }
-        writes += 3 * repeats.query_row([card], |row| row.get::<_, usize>(0))?;
+        writes += 3 * repeats.query_row(rusqlite::params![card, limit / 3 + 1], |row| {
+            row.get::<_, usize>(0)
+        })?;
     }
-    Ok(writes <= catalog::ONLINE_WRITE_LIMIT)
+    Ok(writes <= limit)
 }
 
 #[derive(Debug)]
@@ -507,10 +516,22 @@ impl std::fmt::Display for OverBudget {
 impl std::error::Error for OverBudget {}
 
 pub fn apply(db: &Connection, repertoire: &str, replacement: &Replacement) -> Result<Vec<String>> {
-    ensure!(
-        fits_budget(db, replacement.base_writes, &replacement.retired)?,
-        OverBudget
-    );
+    apply_with_limit(db, repertoire, replacement, catalog::ONLINE_WRITE_LIMIT)
+}
+
+impl Replacement {
+    pub fn fits(&self, db: &Connection, limit: usize) -> Result<bool> {
+        fits_budget(db, self.base_writes, &self.retired, limit)
+    }
+}
+
+pub fn apply_with_limit(
+    db: &Connection,
+    repertoire: &str,
+    replacement: &Replacement,
+    limit: usize,
+) -> Result<Vec<String>> {
+    ensure!(replacement.fits(db, limit)?, OverBudget);
     ensure!(
         revision(db, repertoire)? == replacement.line_revision,
         crate::gap_edit::Stale

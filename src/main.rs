@@ -980,6 +980,9 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             daily_store::run(&plan_db, plan_writer, plan_shutdown);
         })?;
     daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe());
+    if let Err(error) = study_move_review::approved::start(db.clone(), writer.clone(), shutdown.subscribe()) {
+        eprintln!("Approved opening edit worker unavailable: {error:#}");
+    }
     let staging = uploads::Staging::start(&db)?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let recovery = if without_worker {
@@ -1092,6 +1095,18 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         .route(
             "/api/openings/study-review/apply",
             post(http_analysis::apply_study_move_edit).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/openings/study-review/impact",
+            post(http_analysis::approved_edit_page).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/openings/study-review/approve",
+            post(http_analysis::submit_approved_edit).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/openings/study-review/approval-status",
+            post(http_analysis::approved_edit_status).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/openings/engine-moves",
