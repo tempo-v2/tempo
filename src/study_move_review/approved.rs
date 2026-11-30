@@ -368,14 +368,12 @@ fn run_one(
     drop(tx);
     let address = input.address();
     let claimed = address.clone();
-    let started =
-        writer.recovery_until((Instant::now() + WAIT).min(deadline), shutdown, move |db| {
-            metered_write(db, deadline, |db| {
-                Ok(finish(db, &claimed, "applying", None)? == 1)
-            })
-        })?;
-    if !started {
-        return Ok(None);
+    match writer_turn(writer, shutdown, deadline, move |db| {
+        Ok(finish(db, &claimed, "applying", None)? == 1)
+    })? {
+        Some(true) => {}
+        Some(false) => return Ok(None),
+        None => return Ok(Some(address)),
     }
 
     let prepared = (|| {
@@ -399,18 +397,29 @@ fn publication_turn(
     shutdown: &watch::Receiver<bool>,
     address: Status,
     deadline: Instant,
-    mut apply: impl FnMut(&mut Connection) -> Result<()> + Send + 'static,
+    apply: impl FnMut(&mut Connection) -> Result<()> + Send + 'static,
 ) -> Result<Option<Status>> {
+    Ok(writer_turn(writer, shutdown, deadline, apply)?
+        .is_none()
+        .then_some(address))
+}
+
+fn writer_turn<T: Send + 'static>(
+    writer: &writer::Writer,
+    shutdown: &watch::Receiver<bool>,
+    deadline: Instant,
+    mut apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+) -> Result<Option<T>> {
     let result =
         writer.recovery_until((Instant::now() + WAIT).min(deadline), shutdown, move |db| {
             metered_write(db, deadline, &mut apply)
         });
     match result {
-        Ok(()) => Ok(None),
+        Ok(value) => Ok(Some(value)),
         Err(error) if error.is::<writer::Unavailable>() && *shutdown.borrow() => Err(error),
         Err(error) => {
             eprintln!("Approved opening edit failed: {error:#}");
-            Ok(Some(address))
+            Ok(None)
         }
     }
 }
@@ -831,7 +840,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn expired_apply_admission_settles_without_running_publication() -> Result<()> {
+    async fn expired_writer_admission_settles_without_running_claim_or_publication() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("study.sqlite3");
         let db = Database::init(&path)?;
@@ -849,6 +858,12 @@ mod tests {
         let expected = address.clone();
         let expected_command = expected.command.clone();
         tokio::task::spawn_blocking(move || {
+            assert!(
+                writer_turn(&writer, &shutdown, expired, |_| -> Result<()> {
+                    panic!("Expired claim entered the writer")
+                })?
+                .is_none()
+            );
             let failure = publication_turn(&writer, &shutdown, address, expired, |_| {
                 panic!("Expired publication entered the writer")
             })?
