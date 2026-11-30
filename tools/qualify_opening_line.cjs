@@ -212,10 +212,13 @@ async function teachWhilePreparing(page, base) {
   const playCommands = [];
   const advanceStatuses = [];
   let blockCounts = false;
+  let holdCounts;
   let loseReceipt = true;
-  await page.route("**/api/study/counts", route => blockCounts
-    ? route.fulfill({ status: 503 })
-    : route.continue());
+  await page.route("**/api/study/counts", async route => {
+    if (holdCounts) await holdCounts;
+    if (blockCounts) return route.fulfill({ status: 503 });
+    return route.continue();
+  });
   await page.route(path, async route => {
     const command = route.request().postDataJSON();
     if (command.action.kind === "play") playCommands.push(command);
@@ -237,6 +240,28 @@ async function teachWhilePreparing(page, base) {
   const totals = page.getByText("2 new · 0 reviews", { exact: true });
   await totals.waitFor();
   const openingHeading = page.getByRole("heading", { name: "Opening line", exact: true });
+  if (!phone) {
+    await button(page, "Add more").click();
+    const submit = button(page, "Add cards");
+    await page.waitForFunction(() => Array.from(document.querySelectorAll("button"))
+      .some(button => button.textContent === "Add cards" && !button.disabled));
+    let releaseCounts;
+    holdCounts = new Promise(resolve => { releaseCounts = resolve; });
+    try {
+      await setBackgrounded(page, true);
+      const refresh = page.waitForRequest("**/api/study/counts");
+      await setBackgrounded(page, false);
+      await refresh;
+      assert.equal(await submit.isEnabled(), false);
+      assert.equal(await totals.textContent(), "2 new · 0 reviews");
+    } finally {
+      holdCounts = undefined;
+      releaseCounts();
+    }
+    await page.waitForFunction(() => Array.from(document.querySelectorAll("button"))
+      .some(button => button.textContent === "Add cards" && !button.disabled));
+    await button(page, "Add more").click();
+  }
   const top = (await openingHeading.boundingBox()).y;
   blockCounts = true;
   query("UPDATE daily_day SET openings_version=NULL");
@@ -248,6 +273,7 @@ async function teachWhilePreparing(page, base) {
   await preparing.waitFor();
   assert.equal(await totals.textContent(), "2 new · 0 reviews");
   assert.equal((await openingHeading.boundingBox()).y, top);
+  assert.equal(await page.getByText("Play e4", { exact: true }).count(), 0);
   assert.equal(await page.getByText("Loading next move…", { exact: false }).count(), 0);
   assert.equal(await button(page, "Next card").count(), 0);
   assert.equal(assessed(), 1);

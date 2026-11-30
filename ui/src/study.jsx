@@ -67,10 +67,11 @@ function useStudyCounts(dataset) {
     let pending = null;
     let dirty = false;
     async function refresh() {
-      if (!active || pending || document.visibilityState === "hidden") return;
+      if (!active || pending || document.hidden) return;
       const request = new AbortController();
       pending = request;
       dirty = false;
+      markUnconfirmed();
       const timeout = setTimeout(() => request.abort(), 1000);
       try {
         const response = await fetch("/api/study/counts", { signal: request.signal });
@@ -107,17 +108,26 @@ function useStudyCounts(dataset) {
       dirty = true;
       refresh();
     };
+    function onVisibility() {
+      if (document.hidden) {
+        dirty = true;
+        markUnconfirmed();
+        pending?.abort();
+      } else {
+        refresh();
+      }
+    }
     refresh();
     const timer = setInterval(refresh, 15_000);
     window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", refresh);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active = false;
       invalidate.current = null;
       pending?.abort();
       clearInterval(timer);
       window.removeEventListener("focus", refresh);
-      document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
   const matching = !dataset || snapshot?.latest.dataset === dataset ? snapshot : null;

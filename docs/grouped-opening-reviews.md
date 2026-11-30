@@ -23,6 +23,10 @@ new slot and its mix transition. Repeat fillers use normal Queue accounting.
 Fresh filler placement can wait behind a route's next window or prospective
 introductions while the repeat, spacing draw and grade are already durable.
 
+An issued rooted Teach pins its exact reply version in the opening planner,
+just like an issued direct introduction. A replan can retain selected
+descendants with that pending prerequisite. Issuing a descendant still
+requires the parent's accepted Learning record and charges only its own slot.
 A rooted Advance into a guided introduction checks the same Study day and
 the addressed authored reply, then uses the published opening lane and that
 slot's selected parents. A missing or stale lane returns `study_preparing`

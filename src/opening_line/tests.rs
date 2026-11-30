@@ -118,6 +118,45 @@ impl Fixture {
 }
 
 #[test]
+fn republishing_openings_retains_dependents_of_a_pending_rooted_teach() -> Result<()> {
+    let mut f = Fixture::new(&[])?;
+    f.db.execute(
+        "DELETE FROM learning WHERE card_id IN (?1,?2)",
+        (&f.cards[0], &f.cards[1]),
+    )?;
+    f.prepare()?;
+    let first = f.next()?;
+    assert_eq!(first["opening"]["guide"], "e2e4");
+    assert_eq!(first["opening"]["prompts"], 2);
+    f.db.execute("UPDATE daily_day SET openings_version=NULL", [])?;
+    f.prepare()?;
+    assert_eq!(
+        f.db.query_row(
+            "SELECT n.waiting,n.committed
+             FROM daily_day d JOIN daily_new n ON (n.day,n.generation)=(d.day,d.opening_new_head)
+             WHERE n.card_id=?1",
+            [&f.cards[1]],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+        )?,
+        (1, false)
+    );
+    let accepted = f.play(&first, "e2e4")?;
+    assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+    let next = f.advance(&accepted)?;
+    assert_eq!(next["opening"]["run"], first["opening"]["run"]);
+    assert_eq!(next["opening"]["guide"], "g1f3");
+    let completed = f.play(&next, "g1f3")?;
+    assert_eq!(completed["opening"]["phase"], "complete");
+    assert_eq!(completed["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(
+        f.db.query_row("SELECT opening_charged FROM daily_day", [], |r| r
+            .get::<_, u32>(0))?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
 fn rooted_teach_advance_waits_for_a_current_opening_lane() -> Result<()> {
     for retained in [true, false] {
         let mut f = Fixture::new(&[])?;

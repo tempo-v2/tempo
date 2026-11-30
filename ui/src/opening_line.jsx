@@ -290,7 +290,7 @@ export function OpeningLineBoard({
   const [reviewMark, setReviewMark] = useState(null);
   const [editing, setEditing] = useState(null);
   const [editPosition, setEditPosition] = useState(null);
-  const [lastInstruction, setLastInstruction] = useState(null);
+  const [lastRoleLabel, setLastRoleLabel] = useState(null);
   const previous = useRef(line);
   const auto = useRef(null);
   const openedReview = useRef(null);
@@ -422,12 +422,14 @@ export function OpeningLineBoard({
     send({ kind: "play", movement });
   };
   const shown = line.guide ?? feedback?.shown;
-  const instruction = (line.role === "teach" || line.phase === "correction")
+  const directed = line.role === "teach" || line.phase === "correction";
+  const roleLabel = line.role === "teach" ? "Guided move" : roleLabels[line.role];
+  const instruction = directed
     ? `Play ${play(new Chess(card.fen), shown).san}`
-    : roleLabels[line.role];
+    : roleLabel;
   useLayoutEffect(() => {
-    if (instruction) setLastInstruction(instruction);
-  }, [instruction]);
+    if (line.phase === "prompt" || line.phase === "correction") setLastRoleLabel(roleLabel);
+  }, [line.phase, roleLabel]);
   const shapes = shown && !arrival && (line.phase === "correction" || line.role === "teach")
     ? [{ orig: shown.slice(0, 2), dest: shown.slice(2, 4), brush: line.role === "teach" ? "yellow" : "green" }] : [];
   const editCard = editing?.assessment;
@@ -451,7 +453,7 @@ export function OpeningLineBoard({
     {!changed && <p className="opening-instruction">
       {preparing ? <span role="status">Preparing the next opening move…</span>
         : arrival ? null
-        : instruction ?? (line.phase === "accepted" || complete ? lastInstruction : null)}
+        : instruction ?? (line.phase === "accepted" ? lastRoleLabel : null)}
     </p>}
     <div ref={setPromotionTarget} />
     {children}

@@ -1178,9 +1178,18 @@ fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<Au
     let mut introduced = HashSet::new();
     let mut pinned = HashSet::new();
     let mut reserved_openings = Vec::new();
-    let mut stmt = db.prepare("SELECT p.card_id,p.availability_version,p.schedule_version,
+    // Both Study surfaces can own an issued introduction. Protect its
+    // dependents during replanning until the original grade is accepted.
+    let mut stmt = db.prepare("WITH issued_teach AS (
+            SELECT a.card_id,s.availability FROM opening_line_current c
+            JOIN opening_root_run r ON r.run=c.run
+            JOIN attempts a ON a.id=r.teach_attempt AND a.result IS NULL
+            JOIN study_opening_setup s ON s.attempt=a.id
+        )
+        SELECT p.card_id,p.availability_version,p.schedule_version,
             p.due_at IS NOT NULL,p.reserved,coalesce(n.committed,0),
             p.card_id IS (SELECT a.card_id FROM study s JOIN attempts a ON a.id=s.active WHERE a.result IS NULL)
+                OR EXISTS(SELECT 1 FROM issued_teach t WHERE t.card_id=p.card_id AND t.availability=p.availability_version)
         FROM prepared_queue p LEFT JOIN daily_new n ON n.day=?1 AND n.generation=0 AND n.card_id=p.card_id AND n.committed=1
         WHERE p.kind='opening' AND p.active=1")?;
     let mut rows = stmt.query([&day.key])?;
