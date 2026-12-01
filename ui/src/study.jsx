@@ -226,6 +226,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const recoveryCursors = useRef({});
   const [recoveryError, setRecoveryError] = useState(null);
   const recoveryPass = useRef(false);
+  const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
   const [counts, invalidateCounts] = useStudyCounts(card?.dataset);
@@ -489,7 +490,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     const dataset = recoveryDataset;
     const canDeliver = () => mounted.current && recoveryBasis.current === dataset && staleBasis.current?.dataset !== dataset &&
       !waiting.current && !document.hidden && !covered.current;
-    if (!dataset || recoveryPass.current || !canDeliver()) return;
+    if (!dataset || !canDeliver()) return;
+    if (recoveryPass.current) {
+      recoveryRequested.current = true;
+      return;
+    }
     recoveryPass.current = true;
     const cursors = recoveryCursors.current;
     let failure = null;
@@ -538,10 +543,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
         else setQueuedNext({ leave });
       }
     } catch (error) {
-      failure ??= error;
+      if (error.code === "stale_dataset") invalidateDataset(dataset);
+      else failure ??= error;
     } finally {
       recoveryPass.current = false;
       if (mounted.current && recoveryBasis.current === dataset) setRecoveryError(failure);
+      if (mounted.current && recoveryRequested.current) {
+        recoveryRequested.current = false;
+        queueMicrotask(() => { void recoverOtherCommands(); });
+      }
     }
   });
   useEffect(() => {
