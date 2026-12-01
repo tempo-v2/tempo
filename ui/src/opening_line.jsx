@@ -2,7 +2,8 @@ import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } f
 import { Chess } from "chess.js";
 import { api } from "./api.js";
 import {
-  acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningLeave, isMove, nextOpeningAction, resolveOpeningAction,
+  acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningAction, hasPendingOpeningLeave, isMove,
+  nextOpeningAction, resolveOpeningAction,
   resolveOpeningLeave, saveOpeningAction,
 } from "./answer-journal.js";
 import { boardMotionMs, ChessBoard, play } from "./board.jsx";
@@ -19,7 +20,10 @@ const terminal = ["stale_attempt", "stale_dataset", "answer_conflict", "illegal_
 // read a pending Leave before its acknowledgement committed. A hard reload
 // before that commit can only recover the immutable pending command.
 const acceptedOpeningLeaves = new Map();
-const openingLeaveDeliveries = new Map();
+// An interrupted local acknowledgement can outlive the Study mount. Retain
+// its resolved outcome until the journal commits and join in-flight deliveries.
+const resolvedOpeningActions = new Map();
+const openingDeliveries = new Map();
 export const settledOpeningLeave = Symbol("settled opening Leave");
 
 const leaveIdentity = ({ dataset, run, revision }) => JSON.stringify([dataset, run, revision]);
@@ -165,10 +169,7 @@ async function postOpeningAction(entry) {
     if (!terminal.includes(error.code)) throw error;
   }
   if (view === null) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
-  await resolveOpeningAction(intent).catch(() => {});
-  // Settle the immutable receipt even if the saved projection predates labels.
-  // The caller retries Current independently if refreshing the view fails.
-  return view?.opening.repertoire_label?.trim() ? view : undefined;
+  return view;
 }
 
 async function deliverOpeningLeave(entry) {
@@ -179,15 +180,33 @@ async function deliverOpeningLeave(entry) {
   return postOpeningAction(entry);
 }
 
-function deliverOpeningAction(entry) {
-  if (entry.intent.action?.kind !== "leave") return postOpeningAction(entry);
-  const key = leaveIdentity(entry.intent);
-  let delivery = openingLeaveDeliveries.get(key);
+async function settleOpeningAction(entry, key, recovering) {
+  const { intent } = entry;
+  if (!resolvedOpeningActions.has(key)) {
+    // Recovery may have read an entry while another mount was settling it.
+    if (recovering && !await hasPendingOpeningAction(intent)) return undefined;
+    resolvedOpeningActions.set(key, await postOpeningAction(entry));
+  }
+  const view = resolvedOpeningActions.get(key);
+  try {
+    await resolveOpeningAction(intent);
+  } catch (cause) {
+    throw new Error("Tempo received the opening response. Retry to finish saving it.", { cause });
+  }
+  resolvedOpeningActions.delete(key);
+  // Historical receipts settle before refreshing Current. Failed Current
+  // reads retry independently of the delivered command.
+  return view?.opening.repertoire_label?.trim() ? view : undefined;
+}
+
+function deliverOpeningAction(entry, recovering = false) {
+  const { dataset, run, revision, action } = entry.intent;
+  const key = JSON.stringify([dataset, run, revision, action.kind, action.movement ?? ""]);
+  let delivery = openingDeliveries.get(key);
   if (!delivery) {
-    delivery = deliverOpeningLeave(entry).finally(() => {
-      if (openingLeaveDeliveries.get(key) === delivery) openingLeaveDeliveries.delete(key);
-    });
-    openingLeaveDeliveries.set(key, delivery);
+    const operation = action.kind === "leave" ? deliverOpeningLeave(entry) : settleOpeningAction(entry, key, recovering);
+    delivery = operation.finally(() => openingDeliveries.delete(key));
+    openingDeliveries.set(key, delivery);
   }
   return delivery;
 }
@@ -202,7 +221,7 @@ export async function recoverOpeningActions() {
   let handledLeave = false;
   let entry;
   while ((entry = await nextOpeningAction(entry))) {
-    const result = await deliverOpeningAction(entry);
+    const result = await deliverOpeningAction(entry, true);
     if (result === null || result === settledOpeningLeave) handledLeave = true;
   }
   return handledLeave;
@@ -289,7 +308,7 @@ export function OpeningLineBoard({
   }, [held, sounds]);
 
   useLayoutEffect(() => {
-    if (held || (!cursor.moving && (!cursor.steps.length || blocked))) return;
+    if (held || (!cursor.moving && (!label || !cursor.steps.length || blocked))) return;
     let timer;
     let frame;
     if (cursor.moving) {
@@ -309,7 +328,7 @@ export function OpeningLineBoard({
       }, playbackDelay);
     }
     return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
-  }, [cursor, held, blocked, playbackDelay, sounds]);
+  }, [cursor, held, label, blocked, playbackDelay, sounds]);
 
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || !label || blocked || held || moving ||
@@ -362,14 +381,16 @@ export function OpeningLineBoard({
     promotionTarget={promotionTarget} shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
   const changed = line.phase === "changed";
+  const waitingForLabel = !label && !changed && (!complete || cursor.steps.length > 0);
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
-    disabled={blocked || held || moving}
+    disabled={blocked || held || cursor.moving || Boolean(label && cursor.steps.length)}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
   return <ExerciseLayout label="Study" board={board}>
     {heading}
     <h2>{label ? `${label} · ${card.color === "black" ? "Black" : "White"}` : "Opening line"}</h2>
-    {!label && !changed && !complete && <div role="status">
+    {waitingForLabel && <div role="status">
       Repertoire label unavailable. <button disabled={blocked || held} onClick={refresh}>Refresh exercise</button>
+      {complete && leave}
     </div>}
     {!changed && label && instruction && <p className="opening-instruction">{instruction}</p>}
     <div ref={setPromotionTarget} />

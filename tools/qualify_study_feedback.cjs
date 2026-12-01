@@ -318,6 +318,100 @@ const cases = [
       assert.equal(writes.length, 3);
     });
   }],
+  ...["retry", "remount", "in-flight"].map(recovery => [`opening_journal_${recovery}`, async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const receipt = { ...card, opening: { ...card.opening, repertoire_label: undefined, revision: 1,
+      phase: "correction", role: null, guide: "e2e4", assessment: 22,
+      feedback: { before: card.fen, correct: false, moves: [], shown: "e2e4", rating: "Again" } } };
+    const current = { ...receipt, opening: { ...receipt.opening, repertoire_label: "Test repertoire" } };
+    const gate = Promise.withResolvers();
+    const received = Promise.withResolvers();
+    const fixture = { card, openTactics: true, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      assert.equal(intent.action.kind, "reveal");
+      received.resolve();
+      if (recovery === "in-flight") await gate.promise;
+      fixture.card = current;
+      await intercepted.fulfill({ json: { ...intent, view: receipt } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      if (recovery === "in-flight") {
+        await page.evaluate(() => {
+          const getAll = IDBObjectStore.prototype.getAll;
+          IDBObjectStore.prototype.getAll = function (range, count) {
+            const request = getAll.call(this, range, count);
+            if (range?.lower?.[0] === "opening-line-v1") {
+              request.addEventListener("success", () => { window.openingRecoveryRead = request.result.length > 0; });
+            }
+            return request;
+          };
+        });
+      } else {
+        await page.evaluate(() => {
+          const remove = IDBObjectStore.prototype.delete;
+          IDBObjectStore.prototype.delete = function (key) {
+            const request = remove.call(this, key);
+            if (Array.isArray(key) && key[0] === "opening-line-v1") {
+              IDBObjectStore.prototype.delete = remove;
+              this.transaction.abort();
+            }
+            return request;
+          };
+        });
+      }
+      await button(page, "Reveal answer").click();
+      await received.promise;
+      try {
+        if (recovery !== "in-flight") {
+          await page.getByRole("alert").filter({ hasText: "Tempo received the opening response" }).waitFor();
+          assert.ok(await button(page, "Reveal answer").isDisabled());
+          assert.equal(reads.filter(url => url === "/api/study").length, 1, "Hold Current until acknowledgement commits");
+        }
+        if (recovery === "retry") {
+          await button(page, "Retry").click();
+        } else {
+          await button(page, "Tactics").click();
+          await button(page, "Study").click();
+          if (recovery === "in-flight") {
+            await page.waitForFunction(() => window.openingRecoveryRead);
+            assert.equal(writes.length, 1);
+          }
+        }
+      } finally {
+        gate.resolve();
+      }
+      await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 1, "Recovery settles the known receipt without posting it again");
+      await page.reload();
+      await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 1, "A committed acknowledgement survives reload");
+    });
+  }]),
+  ["opening_unlabelled_arrival", async (browser, surface) => {
+    const start = new Chess();
+    const arrive = new Chess();
+    play(arrive, "e2e4");
+    const card = openingCard(arrive.fen());
+    card.color = "black";
+    Object.assign(card.opening, { repertoire_label: undefined, arrival: { fen: start.fen(), moves: ["e2e4"] } });
+    const fixture = { card };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Refresh exercise").waitFor();
+      await page.waitForTimeout(350);
+      assert.ok(await page.locator("cg-board").evaluate(board =>
+        Array.from(board.querySelectorAll("piece")).some(node => node.cgKey === "e2" && node.cgPiece === "white pawn")),
+      "The board must hold the unlabelled arrival at its starting position");
+      assert.ok(await button(page, "Reveal answer").isDisabled());
+      assert.ok(await button(page, "Leave line").isEnabled());
+      assert.equal(writes.length, 0);
+      fixture.card = { ...card, opening: { ...card.opening, repertoire_label: "Test repertoire" } };
+      await button(page, "Refresh exercise").click();
+      await page.getByRole("heading", { name: "Test repertoire · Black", exact: true }).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await boardMatches(page, arrive);
+      assert.equal(writes.length, 0);
+    });
+  }],
   ["opening_hidden_and_overlay", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "replay");
