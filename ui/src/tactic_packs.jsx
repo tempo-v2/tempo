@@ -109,6 +109,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const returnFocus = useRef(false);
   const playing = Boolean(view);
   const successorPending = view && pendingSuccessor?.dataset === view.dataset && pendingSuccessor.play === view.play;
+  const packStartPending = !view && index && pendingSuccessor?.dataset === index.dataset &&
+    pendingSuccessor.revision === index.revision && pendingSuccessor.theme === theme && pendingSuccessor.band === selected;
 
   async function readIndex(signal) {
     const next = await readView(packsUrl, signal);
@@ -422,25 +424,29 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     (expandedHeader.current ?? themePicker.current)?.focus();
   }, [playing, selected, packs, restoredPack, packsIssue]);
   function remember(play, selectedBand = selected, request = null) {
-    savePackSession(index?.revision ? {
+    const session = index?.revision ? {
       dataset: index.dataset, revision: index.revision, theme, band: selectedBand, play, request,
-    } : null);
+    } : null;
+    savePackSession(session);
+    return session;
   }
-  function cancelPresentation() {
+  function cancelPresentation(keepStart = false) {
     presentationRevision.current += 1;
     playRequest.current?.abort();
     playRequest.current = null;
     setPlayIssue(null);
     setCheckingDecision(null);
-    setPendingSuccessor(null);
+    if (!keepStart) setPendingSuccessor(null);
   }
-  function choose(band) {
-    cancelPresentation();
-    remember(null, band);
+  function choose(band, abandonStart = false) {
+    const keepStart = !abandonStart && Boolean(issue && pendingSuccessor && pendingSuccessor.theme === theme &&
+      (band === null || band === pendingSuccessor.band));
+    cancelPresentation(keepStart);
+    if (!keepStart) remember(null, band);
     setSelected(band);
     setMembers(null);
     setMembersIssue("");
-    setIssue("");
+    if (!keepStart) setIssue("");
   }
   function showView(next) {
     if (currentView.current?.dataset !== next.dataset || currentView.current.play !== next.play) remember(next.play);
@@ -465,14 +471,15 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     setMorePacks(next.packs.length === 50);
   }
   function tryPuzzle(member) {
-    if (successorPending) return;
+    if (successorPending || packStartPending) return;
     cancelPresentation();
     const intent = { puzzle: member.puzzle, practice: member.done, request: crypto.randomUUID(),
       dataset: index.dataset, revision: index.revision };
     void run(async () => {
-      remember(view?.play ?? null, selected, intent.request);
+      setPendingSuccessor(remember(view?.play ?? null, selected, intent.request));
       const reply = await startPuzzle(intent, rememberAcceptedStart);
       if (!mounted.current) return;
+      setPendingSuccessor(null);
       if (reply) void activatePuzzle(reply);
       else {
         remember(null);
@@ -494,8 +501,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const selectedPack = visiblePacks?.find((pack) => pack.band === selected);
   const nextPack = selectedPack && packs?.find((pack) => pack.band > selected && pack.done < 20);
   function returnToPacks() {
-    cancelPresentation();
-    remember(null);
+    const keepStart = Boolean(successorPending && issue);
+    cancelPresentation(keepStart);
+    if (!keepStart) remember(null);
     returnFocus.current = true;
     currentView.current = null;
     setView(null);
@@ -555,7 +563,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         <label htmlFor={`${panelPrefix}-theme`}>Theme</label>
         <select id={`${panelPrefix}-theme`} ref={themePicker} value={theme} disabled={busy} onChange={(event) => {
           setTheme(event.target.value);
-          choose(null);
+          choose(null, true);
           savePackSession(null);
           setPacks(null);
           setRestoredPack(null);
@@ -596,10 +604,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             {!members && !membersIssue && <p role="status">Loading puzzles…</p>}
             {members && <>
               {nextMember
-                ? <button className="primary" disabled={busy} onClick={() => tryPuzzle(nextMember)}>{nextMember.resume ? "Resume puzzle" : "Play next puzzle"}</button>
+                ? <button className="primary" disabled={busy || packStartPending} onClick={() => tryPuzzle(nextMember)}>{nextMember.resume ? "Resume puzzle" : "Play next puzzle"}</button>
                 : nextPackButton}
               <ul className="items">{members.map((member, offset) => <li key={member.puzzle}>
-                <button disabled={busy || (!member.done && member.puzzle !== nextMember?.puzzle)}
+                <button disabled={busy || packStartPending || (!member.done && member.puzzle !== nextMember?.puzzle)}
                   onClick={() => tryPuzzle(member)}>
                   Puzzle {offset + 1} <small>{member.rating}{member.done ? " · Practice" : ""}</small>
                 </button>

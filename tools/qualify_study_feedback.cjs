@@ -2723,6 +2723,49 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays", start], ["/api/tactics/plays/move", moved]]);
     });
   }]),
+  ...[false, true].map(afterAgain => [`tactics_retry_lost_start_from_${afterAgain ? "again" : "pack"}`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const successor = { ...puzzle(nb4, 0, null, "first"), play: 12, puzzle: "next-puzzle" };
+    let accepted;
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, "Again", "first"),
+      session: afterAgain ? { dataset, revision, play: 11, theme: "hangingPiece", band: 1000 } : null,
+      gets: {
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
+          packs: [{ band: 1000, ceiling: 1100, done: 1 }] } }),
+        "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision, puzzles: [
+          { puzzle: "feedback-puzzle", rating: 1000, done: true, resume: false },
+          { puzzle: successor.puzzle, rating: 1010, done: false, resume: false },
+        ] } }),
+      }, posts: { "/api/tactics/plays": (route, intent) => {
+        assert.equal(intent.puzzle, successor.puzzle);
+        if (!accepted) {
+          accepted = intent;
+          return route.abort();
+        }
+        assert.deepEqual(intent, accepted);
+        return route.fulfill({ json: successor });
+      } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Tactics").click();
+      if (!afterAgain) await page.getByRole("button", { name: /^1000–1100/ }).click();
+      const action = button(page, afterAgain ? "Next puzzle" : "Play next puzzle");
+      await action.click();
+      await button(page, "Retry").waitFor();
+      await action.and(page.locator(":disabled")).waitFor();
+      if (afterAgain) await button(page, "Back to pack").click();
+      await button(page, "Play next puzzle").and(page.locator(":disabled")).waitFor();
+      await page.getByRole("button", { name: /^Puzzle 2 / }).and(page.locator(":disabled")).waitFor();
+      const db = "tempo-puzzle-command-journal";
+      const key = ["tactics", dataset, "start", accepted.request];
+      assert.deepEqual(await readStudyJournal(page, "pending", key, db), { kind: "start", intent: accepted });
+      assert.deepEqual(writes, [["/api/tactics/plays", accepted]]);
+      await button(page, "Retry").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await waitForJournalAcknowledgement(page, "pending", key, db);
+      assert.deepEqual(writes, [accepted, accepted].map(intent => ["/api/tactics/plays", intent]));
+    });
+  }]),
   ...["Good", "Again"].map(rating => [`tactics_holds_exact_pending_successor_after_${rating.toLowerCase()}`, async (browser, surface) => {
     const revision = "feedback-v1";
     const started = Promise.withResolvers();
