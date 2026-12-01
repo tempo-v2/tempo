@@ -6,7 +6,7 @@ import {
 
 const rejectedDraft = new Set([
   "capture_invalid", "capture_lookup_failed", "capture_setup_mismatch",
-  "capture_inconclusive", "capture_retired", "pgn_payload_too_large",
+  "capture_inconclusive", "capture_retired", "capture_identity_conflict", "pgn_payload_too_large",
 ]);
 const importFormats = {
   generic_pgn: "Generic PGN",

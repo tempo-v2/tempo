@@ -20,8 +20,13 @@ pub struct Database;
 
 impl Database {
     pub fn open(path: &Path) -> Result<Connection> {
+        Self::open_with_busy_timeout(path, Duration::from_secs(2))
+    }
+
+    pub fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        Self::configure(&db)?;
+        db.busy_timeout(busy_timeout)?;
+        Self::configure_connection_policies(&db)?;
         ensure!(
             db.pragma_query_value(None, "application_id", |r| r.get::<_, i32>(0))? == 0x544d5032,
             "this is not a lean Tempo database"

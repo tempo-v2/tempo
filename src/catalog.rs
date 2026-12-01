@@ -780,17 +780,10 @@ pub fn apply_authored_tactic(
     plan: &TacticPlan,
     source_url: Option<&str>,
 ) -> Result<Tactic> {
-    let retired = db
-        .query_row(
-            "SELECT retired FROM tactics WHERE id=?1 AND game_id IS NULL",
-            [&plan.id],
-            |row| row.get::<_, bool>(0),
-        )
-        .optional()?;
-    if retired == Some(true) {
-        return Err(RetiredTactic.into());
-    }
     let id = apply_tactic(db, plan)?;
+    let saved = authored_tactic_revision(db, &id)?.ok_or(AuthoredTacticConflict)?;
+    ensure!(!saved.retired, RetiredTactic);
+    ensure!(plan.matches_authored(&saved)?, AuthoredTacticConflict);
     if let Some(source_url) = source_url {
         db.execute(
             "UPDATE tactics SET source_url=?2 WHERE id=?1 AND source_url IS NULL",
@@ -810,6 +803,17 @@ impl std::fmt::Display for RetiredTactic {
 }
 
 impl std::error::Error for RetiredTactic {}
+
+#[derive(Debug)]
+pub struct AuthoredTacticConflict;
+
+impl std::fmt::Display for AuthoredTacticConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This puzzle identity already has a different stored start or solution.")
+    }
+}
+
+impl std::error::Error for AuthoredTacticConflict {}
 
 /// Immutable authored content and its catalog-owned availability, by exact ID.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]

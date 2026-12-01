@@ -148,6 +148,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<catalog::AuthoredTacticConflict>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"capture_identity_conflict","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<tactic_capture::Rejected>() {
             use tactic_capture::Rejected::*;
             let (status, code) = match error {
@@ -1337,16 +1344,34 @@ async fn import_tactic_file(path: &Path, input: String) -> Result<String> {
     })
     .await
     .map_err(|error| error.0)?;
-    let delivery_deadline = started + tactic_import::DELIVERY_TIME;
-    let _lock = lock_database(path)?;
-    let mut database = Database::init(path)?;
-    let remaining = delivery_deadline.saturating_duration_since(Instant::now());
-    ensure!(
-        !remaining.is_zero(),
-        tactic_import::Rejection::unavailable("Puzzle import timed out.")
-    );
-    database.busy_timeout(remaining)?;
-    Ok(tactic_import::apply_authored(&mut database, &prepared)?.id)
+    let apply = || -> Result<String> {
+        let _lock = lock_database(path)
+            .map_err(|error| tactic_import::Rejection::unavailable(error.to_string()))?;
+        let mut database = Database::open_with_busy_timeout(path, Duration::ZERO)?;
+        ensure!(
+            Database::version(&database)? == db::SCHEMA,
+            "Migrate the Tempo database before importing tactics."
+        );
+        ensure!(
+            Instant::now() < started + tactic_import::DELIVERY_TIME,
+            tactic_import::Rejection::unavailable("Puzzle import timed out.")
+        );
+        Ok(tactic_import::apply_authored(&mut database, &prepared)?.id)
+    };
+    apply().map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqliteFailure(detail, _))
+            if matches!(
+                detail.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            tactic_import::Rejection::unavailable(
+                "The puzzle library is busy. Retry the same draft.",
+            )
+            .into()
+        }
+        _ => error,
+    })
 }
 
 #[tokio::main]
@@ -2072,6 +2097,16 @@ mod preview_tests {
         )
         .await?
         .error_for_status()?;
+        let clock_conflict = post("tactics/capture", json!({
+            "dataset": command["dataset"],
+            "request":"00000000-0000-4000-8000-000000000014",
+            "input":{"pgn":solver_first.replace("b - - 0 1","b - - 99 1"),"first_move_is_setup":false}
+        })).await?;
+        assert_eq!(clock_conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            clock_conflict.json::<Value>().await?["code"],
+            "capture_identity_conflict"
+        );
         app.test_writer()
             .submit(true, |db| {
                 daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())?;

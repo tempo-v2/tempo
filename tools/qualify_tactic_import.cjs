@@ -72,6 +72,23 @@ async function qualify() {
     worker = spawn(workerBin, ["watch", db, stockfish]);
     worker.stderr.pipe(process.stderr);
     await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "engine")).catch(() => null))?.isSocket());
+    const locked = spawn("python3", ["-c",
+      "import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); db.execute('PRAGMA journal_mode=DELETE'); db.execute('BEGIN EXCLUSIVE'); print('locked', flush=True); sys.stdin.read(); db.rollback(); db.execute('PRAGMA journal_mode=WAL')",
+      db,
+    ]);
+    locked.stderr.pipe(process.stderr);
+    try {
+      const [ready] = await once(createInterface({ input: locked.stdout }), "line",
+        { signal: AbortSignal.timeout(5000) });
+      assert.equal(ready, "locked");
+      assert.throws(() => execFileSync(bin, args, { stdio: "pipe", timeout: 2000 }), (error) =>
+        JSON.parse(error.stdout).verdict === "unavailable");
+    } finally {
+      const released = once(locked, "exit");
+      locked.stdin.end();
+      const [code] = await released;
+      assert.equal(code, 0, "Restore fixture WAL mode after the lock probe");
+    }
     const id = execFileSync(bin, args, { encoding: "utf8" }).trim();
     assert.match(id, /^[0-9a-f]{64}$/);
     const origin = await serve();
