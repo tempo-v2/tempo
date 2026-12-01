@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog;
 use rusqlite::{
     TransactionBehavior::Immediate,
     hooks::{AuthAction, AuthContext, Authorization},
@@ -577,7 +578,6 @@ fn adapter_commands_are_independent_of_selection_and_generation_storage() -> Res
         _ => Authorization::Allow,
     }));
     let first = f.start(&cards[3])?;
-    assert_eq!(first["opening"]["repertoire_label"], "Italian repertoire");
     let target = f.prefix(first, false)?;
     let complete = f.play(&target, "c2c3")?;
     assert_eq!(complete["opening"]["phase"], "complete");
@@ -665,32 +665,44 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
             "INSERT INTO learning VALUES(?1,3,5,?2,?3)",
             (id, f.now - 172_800, f.now - 86_400),
         )?;
-        let issued = f.start(id)?;
-        assert_eq!(issued["opening"]["repertoire_label"], label);
-        assert_eq!(issued["opening"]["arrival"]["moves"], json!(["e2e4"]));
-        let command = f.input(&issued, json!({"kind":"play","movement":movement}));
-        // Model an accepted schema-37 receipt without the optional field.
-        // A failed display read must not interrupt acceptance or Learning.
-        f.db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = reads.clone();
+        f.db.flush_prepared_statement_cache();
+        f.db.authorizer(Some(move |event: AuthContext<'_>| match event.action {
             AuthAction::Read {
                 table_name: "repertoire_choices",
                 ..
-            } => Authorization::Deny,
+            } => {
+                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Authorization::Deny
+            }
             _ => Authorization::Allow,
         }));
+        let issued = f.start(id)?;
+        assert_eq!(issued["opening"]["arrival"]["moves"], json!(["e2e4"]));
+        assert_eq!(
+            serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?,
+            issued
+        );
+        let command = f.input(&issued, json!({"kind":"play","movement":movement}));
         let accepted = f.command(command.clone())?.reply;
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
-        assert!(
-            accepted["view"]["opening"]
-                .get("repertoire_label")
-                .is_none()
-        );
-        f.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         let writes = f.db.total_changes();
         let current = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
-        assert_eq!(current["opening"]["repertoire_label"], label);
+        assert_eq!(accepted["view"], current);
         assert_eq!(f.command(command)?.reply, accepted);
         assert_eq!(f.db.total_changes(), writes);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+        f.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let query = RunQuery {
+            dataset: db::dataset(&f.db)?,
+            run: issued["opening"]["run"].as_i64().unwrap(),
+        };
+        let (repertoire, color) = label_address(&f.db, query)?.unwrap();
+        assert_eq!(
+            catalog::repertoire_label(&f.db, &repertoire, &color)?.as_deref(),
+            Some(label)
+        );
         f.send(&current, json!({"kind":"leave"}))?;
     }
     assert_eq!(f.assessments()?, 2);

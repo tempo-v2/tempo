@@ -70,8 +70,7 @@ source-game navigation button or opponent-context fetch. Their components, calle
 the explicit Openings and Games pages remain separate operations.
 
 The opening wire has one run model: `run`, `revision`, `phase`, `role`, `index`,
-`prompts`, `feedback`, `assessment`, and optional `guide`, `arrival`, and
-`repertoire_label`. It has no
+`prompts`, `feedback`, `assessment`, and optional `guide` and `arrival`. It has no
 rooted/full-route modes, Practice mode, Repeat command, claim windows or remaining
 review counts. Opening Advance does not wait for Queue preparation or replenish
 claims. Queue readiness is considered only when requesting the next exercise.
@@ -83,7 +82,15 @@ feedback fallback. No preference, flag or error branch restores retired paths.
 
 ## Sources, identity and recovery
 
-The Study page reads the current exercise and Queue counts. Count polling is
+On entry, Study reads Current. HTTP 503 with `view_unavailable` gets one
+retry after 300 ms, with a one-second client deadline per delivery. Navigation and
+tab hiding cancel the delivery and the retry delay. A visible return resumes a
+cancelled Current read. A second failure exposes manual Retry. Only a valid
+empty response can begin Next.
+
+The opening heading reads its optional repertoire label separately once per
+visible run. It defaults to Opening line and the issued practice color.
+The Study page also reads Queue counts. Count polling is
 visible-only, every 15 seconds, refreshed on focus and accepted commands; reads
 are aborted on unmount. **Add more** is a separate Queue command with its own
 request receipt. The application reads the saved opening move pause. These page
