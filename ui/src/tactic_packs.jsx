@@ -36,7 +36,6 @@ const packSettlementObservers = new Map();
 let packDeliveryRevision = 0;
 
 const packPlayKey = (dataset, play) => JSON.stringify(["play", dataset, play]);
-const packPuzzleKey = (dataset, puzzle) => JSON.stringify(["puzzle", dataset, puzzle]);
 
 function observePackSettlement(key, signal) {
   const observers = packSettlementObservers.get(key) ?? new Set();
@@ -114,10 +113,7 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
       for (const accepted of record.listeners.keys()) accepted(reply, command);
     }).then(reply => {
       record.settled = true;
-      if (command.kind === "move") {
-        notePackSettlement(packPlayKey(dataset, play), step);
-        if (reply) notePackSettlement(packPuzzleKey(dataset, reply.puzzle), step);
-      }
+      if (command.kind === "move") notePackSettlement(packPlayKey(dataset, play), step);
       return reply;
     }).finally(() => {
       for (const detach of record.listeners.values()) detach();
@@ -385,9 +381,21 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         ready: new Promise(resolve => { finishRead = resolve; }) };
       claimedPlay = claim;
       let decision = pending ? moveDecision(pending) : null;
+      const previous = currentView.current;
+      if (previous && previous.dataset === address.dataset && previous.play === address.play) {
+        decision = moveDecision(previous);
+        setCheckingDecision(decision);
+      }
       setPlayIssue(null);
       try {
-        let read = hydrated ?? await readPlay(address, signal);
+        if (hydrated?.verifyStart) {
+          const issued = showRecoveredPlay(hydrated.view, signal);
+          if (issued) {
+            decision = moveDecision(issued);
+            setCheckingDecision(decision);
+          }
+        }
+        let read = hydrated?.verifyStart || !hydrated ? await readPlay(address, signal) : hydrated;
         for (let checked = 0; !signal.aborted; checked += 1) {
           const active = showRecoveredPlay(read.view, signal);
           claim.step = pending?.step ?? (active && !active.result ? active.step : null);
@@ -672,16 +680,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       dataset: index.dataset, revision: index.revision };
     void run(async () => {
       setPendingSuccessor(remember(view?.play ?? null, selected, intent.request));
-      // Start may resume an existing play whose identity arrives in its reply.
-      const observation = observePackSettlement(packPuzzleKey(intent.dataset, intent.puzzle), manualReads.current?.signal);
-      let reply;
-      try { reply = await startPuzzle(intent, sendSelected); }
-      finally { observation.close(); }
+      const reply = await startPuzzle(intent, sendSelected);
       if (!mounted.current) return;
       setPendingSuccessor(null);
-      if (reply) void activatePuzzle({
-        view: reply, deliveries: packMoveDeliveries(reply.dataset, reply.play), settledStep: observation.step,
-      });
+      // The receipt credits Start. Input resumes after reading that play's current view.
+      if (reply) void activatePuzzle({ view: reply, verifyStart: true });
       else {
         remember(null);
         setView(null);

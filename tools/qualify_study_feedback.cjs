@@ -2672,17 +2672,23 @@ const cases = [
       assert.equal(reads, 3);
     });
   }],
-  ...["resume_read", "start_reply", "start_refresh_retry"].map(source => [`tactics_observes_move_settlement_during_${source}`, async (browser, surface) => {
+  ...["resume_read", "start_reply", "start_refresh_retry", "fresh_practice_start", "fresh_practice_start_without_move", "start_conflict"].map(source => [`tactics_observes_move_settlement_during_${source}`, async (browser, surface) => {
     const revision = "feedback-v1";
-    const sibling = { ...moveIntent(), play: 10 };
-    const active = moveIntent();
+    const practice = source.startsWith("fresh_practice_start");
+    const practiceControl = source === "fresh_practice_start_without_move";
+    const terminalConflict = source === "start_conflict";
+    const sibling = { ...moveIntent(), play: practice ? 9 : 10 };
+    const active = { ...moveIntent(), play: practice ? 10 : 11 };
     const siblingEntered = Promise.withResolvers();
     const releaseSibling = Promise.withResolvers();
     const captured = Promise.withResolvers();
     const releaseSnapshot = Promise.withResolvers();
-    const failedRead = source === "start_refresh_retry";
+    const retryRead = Promise.withResolvers();
+    const releaseRetry = Promise.withResolvers();
+    const failedRead = source === "start_refresh_retry" || practice;
     let playReads = 0;
-    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+    const mode = practice ? "practice" : "first";
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, mode),
       gets: {
         "/api/tactics/plays": route => route.fulfill({ json: [{ play: 11, puzzle: "feedback-puzzle" }] }),
         "/api/tactics/plays/11": async route => {
@@ -2694,6 +2700,9 @@ const cases = [
             } else if (failedRead) {
               return route.fulfill({ status: 503, json: { error: "Accepted play temporarily unavailable" } });
             }
+          } else if (failedRead && playReads === 2) {
+            retryRead.resolve();
+            await releaseRetry.promise;
           }
           return route.fulfill({ json: snapshot });
         },
@@ -2701,10 +2710,11 @@ const cases = [
         "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
           packs: [{ band: 1000, ceiling: 1100, done: 0 }] } }),
         "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision, puzzles: [
-          { puzzle: "feedback-puzzle", rating: 1000, done: false, resume: true },
+          { puzzle: "feedback-puzzle", rating: 1000, done: practice, resume: !practice },
         ] } }),
       }, posts: {
-        "/api/tactics/plays": async route => {
+        "/api/tactics/plays": async (route, intent) => {
+          assert.equal(intent.practice, practice);
           const snapshot = fixture.pack;
           captured.resolve();
           await releaseSnapshot.promise;
@@ -2718,15 +2728,18 @@ const cases = [
             return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
           }
           assert.deepEqual(posted, active);
-          fixture.pack = puzzle(nb4, 0, "Again", "first");
-          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+          const updated = { ...puzzle(nb4, 0, "Again", mode), play: active.play };
+          if (!practice) fixture.pack = updated;
+          if (terminalConflict) return route.fulfill({ status: 409, json: { code: "answer_conflict" } });
+          return route.fulfill({ json: { ...updated, before_fen: nb4.fen } });
         },
       },
     };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
       const database = "tempo-puzzle-command-journal";
       const key = intent => ["tactics", dataset, "move", intent.play, intent.step, "reveal"];
-      for (const intent of [sibling, active]) {
+      const moves = practiceControl ? [sibling] : [sibling, active];
+      for (const intent of moves) {
         await writeStudyJournal(page, "pending", key(intent), { kind: "move", intent }, database);
       }
       await button(page, "Tactics").click();
@@ -2737,13 +2750,14 @@ const cases = [
           await button(page, "Resume feedback-puzzle").click();
         } else {
           await page.getByRole("button", { name: /^1000–1100/ }).click();
-          await button(page, "Resume puzzle").click();
+          if (practice) await page.getByRole("button", { name: /^Puzzle 1 .*Practice$/ }).click();
+          else await button(page, "Resume puzzle").click();
         }
         await captured.promise;
         assert.deepEqual(writes.filter(([endpoint]) => endpoint === "/api/tactics/plays/move"),
           [["/api/tactics/plays/move", sibling]]);
         releaseSibling.resolve();
-        await waitForJournalAcknowledgement(page, "pending", key(active), database);
+        await waitForJournalAcknowledgement(page, "pending", key(moves.at(-1)), database);
       } finally {
         releaseSibling.resolve();
         releaseSnapshot.resolve();
@@ -2752,13 +2766,22 @@ const cases = [
         await page.getByRole("alert").filter({ hasText: "Accepted play temporarily unavailable" }).waitFor();
         await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
         await button(page, "Retry").click();
+        try {
+          await retryRead.promise;
+          await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+        } finally {
+          releaseRetry.resolve();
+        }
       }
-      await feedback(page, nb4, 0);
-      assert.equal(await button(page, "Reveal answer").count(), 0);
+      if (practice) await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      else {
+        await feedback(page, nb4, 0);
+        assert.equal(await button(page, "Reveal answer").count(), 0);
+      }
       assert.deepEqual(writes.filter(([endpoint]) => endpoint === "/api/tactics/plays/move"),
-        [sibling, active].map(intent => ["/api/tactics/plays/move", intent]));
+        moves.map(intent => ["/api/tactics/plays/move", intent]));
       assert.equal(writes.filter(([endpoint]) => endpoint === "/api/tactics/plays").length, source === "resume_read" ? 0 : 1);
-      assert.equal(playReads, source === "start_reply" ? 1 : 2);
+      assert.equal(playReads, failedRead || source === "resume_read" ? 2 : 1);
     });
   }]),
   ["tactics_detaches_receipt_observers_after_settlement", async (browser, surface) => {
@@ -3119,7 +3142,7 @@ const cases = [
     const intent = { ...moveIntent(), play: next.play };
     const moving = Promise.withResolvers();
     const finishMove = Promise.withResolvers();
-    const fixture = { card: single(singleResult()),
+    const fixture = { card: single(singleResult()), next,
       session: { dataset, revision, play: 11, theme: "hangingPiece", band: null }, gets: {
         "/api/tactics/plays/11": route => route.fulfill({ status: 503, json: { error: "Saved play was unavailable" } }),
         "/api/tactics/plays/12": route => route.fulfill({ json: fixture.next }),
@@ -3304,6 +3327,7 @@ const cases = [
     const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, "Again", "first"),
       session: afterAgain ? { dataset, revision, play: 11, theme: "hangingPiece", band: 1000 } : null,
       gets: {
+        "/api/tactics/plays/12": route => route.fulfill({ json: successor }),
         "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
         "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
           packs: [{ band: 1000, ceiling: 1100, done: 1 }] } }),
