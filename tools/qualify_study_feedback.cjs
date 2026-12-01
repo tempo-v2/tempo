@@ -127,9 +127,16 @@ async function mounted(browser, surface, fixture, test) {
       if (handler) return handler(route, intent);
     } else {
       reads.push(pathname);
+      if (fixture.gets?.[pathname]) return fixture.gets[pathname](route);
       if (pathname === "/api/study/game-departure" && fixture.card?.activity_mode === "opening_line")
         return fixture.departure ? fixture.departure(route) : route.fulfill({ body: "null", contentType: "application/json" });
       if (pathname === "/api/study") return fixture.current ? fixture.current(route) : route.fulfill({ json: fixture.card });
+      if (pathname === "/api/study/opening-label") {
+        const address = new URL(request.url()).searchParams;
+        assert.equal(address.get("dataset"), fixture.card?.dataset ?? dataset);
+        return fixture.openingLabel ? fixture.openingLabel(route, Number(address.get("run"))) :
+          route.fulfill({ json: fixture.card?.opening?.repertoire_label ?? null });
+      }
       if (pathname === "/api/study/opening-handoff") {
         return fixture.handoff ? fixture.handoff(route) : route.fulfill({ json: Boolean(fixture.card) });
       }
@@ -258,7 +265,126 @@ async function trackOpeningMotion(page, checkViewport = false) {
   }, checkViewport);
 }
 
+const unavailableCurrent = route => route.fulfill({
+  status: 503, json: { code: "view_unavailable", error: "This view is temporarily unavailable." },
+});
+
 const cases = [
+  ...[false, true].map(persistent => [persistent ? "navbar_current_manual_retry" : "navbar_current_auto_retry", async (browser, surface) => {
+    let requests = 0;
+    let remainingFailures = 0;
+    const card = single();
+    const fixture = { card, openTactics: true, current: route => {
+      requests += 1;
+      if (remainingFailures > 0) {
+        remainingFailures -= 1;
+        return unavailableCurrent(route);
+      }
+      return route.fulfill({ json: card });
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const reveal = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await reveal.waitFor();
+      await button(page, "Tactics").click();
+      remainingFailures = persistent ? 2 : 1;
+      const failed = page.waitForResponse(response => response.url().endsWith("/api/study") && response.status() === 503);
+      await button(page, "Study").click();
+      await failed;
+      assert.equal(await page.getByRole("alert").count(), 0);
+      if (persistent) {
+        await button(page, "Retry").waitFor();
+        assert.equal(requests, 3, "The automatic retry has a fixed limit");
+        await button(page, "Retry").click();
+      }
+      await reveal.waitFor();
+      await boardMatches(page, new Chess(card.fen));
+      assert.equal(requests, persistent ? 4 : 3);
+      assert.equal(await button(page, "Retry").count(), 0);
+      assert.deepEqual(writes, []);
+    });
+  }]),
+  ...[[503, "service_busy"], [500, "view_unavailable"]].map(([status, code]) =>
+    [`navbar_current_manual_retry_for_${status}_${code}`, async (browser, surface) => {
+      let requests = 0;
+      const fixture = { card: single(), current: route => ++requests === 1
+        ? route.fulfill({ status, json: { code, error: "Study request failed" } })
+        : route.fulfill({ json: fixture.card }) };
+      await mounted(browser, surface, fixture, async ({ page, writes }) => {
+        await button(page, "Retry").waitFor();
+        assert.equal(requests, 1);
+        await button(page, "Retry").click();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.equal(requests, 2);
+        assert.deepEqual(writes, []);
+      });
+    }]),
+  ...["navigation", "visibility"].map(reason => [`navbar_current_cancels_retry_on_${reason}`, async (browser, surface) => {
+    let requests = 0;
+    const fixture = { card: single(), openTactics: true, current: route =>
+      ++requests === 2 ? unavailableCurrent(route) : route.fulfill({ json: fixture.card }) };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const reveal = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await reveal.waitFor();
+      await button(page, "Tactics").click();
+      const failed = page.waitForResponse(response => response.url().endsWith("/api/study") && response.status() === 503);
+      await button(page, "Study").click();
+      await failed;
+      if (reason === "navigation") {
+        await button(page, "Tactics").click();
+      } else {
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+      }
+      await page.waitForTimeout(400);
+      assert.equal(requests, 2);
+      if (reason === "navigation") {
+        await button(page, "Study").click();
+      } else {
+        await page.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+      }
+      await reveal.waitFor();
+      assert.equal(requests, 3);
+      assert.deepEqual(writes, []);
+    });
+  }]),
+  ["navbar_current_discards_late_reply", async (browser, surface) => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let requests = 0;
+    const fixture = { card: single(), openTactics: true, current: async route => {
+      if (++requests === 2) {
+        started.resolve();
+        await release.promise;
+        await route.fulfill({ json: single(singleResult()) }).catch(() => {});
+      } else {
+        await route.fulfill({ json: fixture.card });
+      }
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const reveal = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await reveal.waitFor();
+      await button(page, "Tactics").click();
+      try {
+        await button(page, "Study").click();
+        await started.promise;
+        await button(page, "Tactics").click();
+        await button(page, "Study").click();
+        await reveal.waitFor();
+      } finally {
+        release.resolve();
+      }
+      await reveal.waitFor();
+      assert.equal(await status(page, "Again").count(), 0);
+      assert.equal(requests, 3);
+      assert.deepEqual(writes, []);
+    });
+  }],
+
   ...["next", "another_tab"].map(source => [`matching_answer_after_${source}`, async (browser, surface) => {
     const held = Promise.withResolvers();
     const fixture = { card: source === "next" ? null : single(), posts: {
@@ -294,7 +420,10 @@ const cases = [
       assert.deepEqual(writes, source === "next" ? [["/api/study/next", { dataset, after: null }], answer] : [answer]);
     });
   }]),
-  ...["answer", "puzzle"].map(kind => [`predecessor_${kind}_cannot_replace_a_journaled_decision`, async (browser, surface) => {
+  ...[
+    ["answer", false], ["puzzle", false], ["answer", true], ["puzzle", true],
+  ].map(([kind, malformed]) => [
+    `predecessor_${kind}_cannot_${malformed ? "block" : "replace"}_a_journaled_decision`, async (browser, surface) => {
     const held = Promise.withResolvers();
     const result = kind === "puzzle" ? puzzle(nb4, 0, "Again") : singleResult();
     const card = kind === "puzzle" ? studyPuzzle(puzzle(nb4)) : single();
@@ -315,19 +444,20 @@ const cases = [
           await writeStudyJournal(page, "pending", [dataset, 7, "reveal"],
             { version: 1, dataset, attempt: 7, action: { kind: "reveal" } });
           await page.evaluate(data => localStorage.setItem("tempo.pending-answer.v2", JSON.stringify(data)),
-            { dataset, attempt: 7, played: "c2b4" });
+            { dataset, attempt: 7, played: malformed ? "invalid" : "c2b4" });
         } else {
           await writeStudyJournal(page, "pending", ["study", dataset, "move", 11, 0, "reveal"],
             { kind: "move", intent: moveIntent() }, "tempo-puzzle-command-journal");
           await page.evaluate(intent => sessionStorage.setItem("tempo.lichess.v1.study", JSON.stringify({ kind: "move", intent })),
-            moveIntent(0, "c2b4"));
+            moveIntent(0, malformed ? "invalid" : "c2b4"));
         }
       } finally {
         held.resolve();
       }
       await feedback(page, nb4, 0);
-      assert.equal(writes[0][0], endpoint);
-      assert.equal(writes[0][1].played, null, "The previously journaled decision must deliver first");
+      const expected = [endpoint, kind === "puzzle" ? moveIntent() : { dataset, attempt: 7, played: null }];
+      assert.deepEqual(writes[0], expected, "The previously journaled decision must deliver first");
+      if (malformed) assert.deepEqual(writes, [expected], "Malformed predecessor data must never be delivered");
     });
   }]),
   ["same_opening_action_keeps_the_retained_envelope", async (browser, surface) => {
@@ -432,6 +562,78 @@ const cases = [
       assert.equal(reads.filter(route => route === "/api/context").length, 1);
     });
   }]),
+  ["background_recovery_reaches_later_entries_after_failures", async (browser, surface) => {
+    const first = 101;
+    const last = 109;
+    const attempts = [];
+    const fixture = { card: single(), posts: { "/api/study/answer": (route, intent) => {
+      attempts.push(intent.attempt);
+      if (intent.attempt < last) return route.fulfill({ status: 503, json: { error: "Test unavailable" } });
+      return route.fulfill({ status: 409, json: { code: "stale_attempt", error: "Attempt expired" } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      for (let attempt = first; attempt <= last; attempt += 1) {
+        await writeStudyJournal(page, "pending", [dataset, attempt, "reveal"],
+          { version: 1, dataset, attempt, action: { kind: "reveal" } });
+      }
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      assert.deepEqual(attempts, [101, 102, 103, 104, 105, 106, 107, 108]);
+      const settled = page.waitForResponse(response =>
+        response.url().endsWith("/api/study/answer") && response.status() === 409);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await settled;
+      await page.waitForFunction(({ dataset, last }) => new Promise(resolve => {
+        const request = indexedDB.open("tempo-study-answer-journal", 1);
+        request.onsuccess = () => {
+          const db = request.result;
+          const read = db.transaction("pending").objectStore("pending").get([dataset, last, "reveal"]);
+          read.onsuccess = () => { db.close(); resolve(read.result === undefined); };
+        };
+      }), { dataset, last });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual(attempts, [101, 102, 103, 104, 105, 106, 107, 108, 109]);
+      assert.ok(await retry.isVisible());
+      assert.ok(await button(page, "Reveal answer").isEnabled());
+    });
+  }],
+  ["background_recovery_interruption_preserves_retry", async (browser, surface) => {
+    const attempt = 101;
+    let deliveries = 0;
+    const fixture = { card: single(), posts: { "/api/study/answer": route => {
+      deliveries += 1;
+      return route.fulfill({ status: 503, json: { error: "Test unavailable" } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "pending", [dataset, attempt, "reveal"],
+        { version: 1, dataset, attempt, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      await page.evaluate(dataset => {
+        const getAll = IDBObjectStore.prototype.getAll;
+        IDBObjectStore.prototype.getAll = function (range, count) {
+          const request = getAll.call(this, range, count);
+          if (this.name === "pending" && range?.lower?.[0] === dataset) {
+            IDBObjectStore.prototype.getAll = getAll;
+            Object.defineProperty(document, "hidden", { configurable: true, value: true });
+            document.dispatchEvent(new Event("visibilitychange"));
+            request.addEventListener("success", () => {
+              requestAnimationFrame(() => requestAnimationFrame(() => { window.backgroundScanInterrupted = true; }));
+            });
+          }
+          return request;
+        };
+      }, dataset);
+      await retry.click();
+      await page.waitForFunction(() => window.backgroundScanInterrupted);
+      assert.equal(deliveries, 1, "The interrupted pass never delivered the saved Answer");
+      assert.ok(await retry.isVisible());
+    });
+  }],
   ["background_handoff_keeps_current_reader_available", async (browser, surface) => {
     const held = Promise.withResolvers();
     const pending = Promise.withResolvers();
@@ -591,7 +793,7 @@ const cases = [
         leave.resolve();
         await page.locator("cg-board").waitFor({ state: "detached" });
         background.resolve();
-        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.equal(await button(page, "Reveal answer").count(), 0);
       } finally {
         leave.resolve();
         background.resolve();
@@ -600,6 +802,7 @@ const cases = [
           document.dispatchEvent(new Event("visibilitychange"));
         });
       }
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       const previous = await readStudyJournal(page, "metadata", ["opening-line-next-v1", dataset]);
       assert.equal(previous.dataset, dataset);
       assert.deepEqual(writes.map(([path]) => path), ["/api/study/answer", "/api/study/opening-line"]);
@@ -879,7 +1082,7 @@ const cases = [
       assert.deepEqual(endpoints, [1, 3, 5]);
     });
   }],
-  ["opening_legacy_label_recovery", async (browser, surface) => {
+  ["opening_unlabelled_receipt_recovery", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen);
     const accepted = openingSuccess(card, route);
@@ -887,7 +1090,8 @@ const cases = [
     const next = { ...legacy, fen: accepted.fen, legal: legal(accepted.fen),
       opening: { ...legacy.opening, revision: 2, index: 1, role: "scheduled", phase: "prompt", feedback: null } };
     let lost = false;
-    const fixture = { card, posts: { "/api/study/opening-line": (intercepted, intent) => {
+    const fixture = { card, openingLabel: route => route.fulfill({ json: "Test repertoire" }),
+      posts: { "/api/study/opening-line": (intercepted, intent) => {
       const view = intent.action.kind === "play" ? legacy : next;
       fixture.card = intent.action.kind === "play" ? accepted : view;
       if (!lost) {
@@ -901,19 +1105,13 @@ const cases = [
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await move(page, "e2e4");
       await button(page, "Retry").click();
-      await button(page, "Refresh exercise").waitFor();
-      assert.ok(await button(page, "Reveal answer").isDisabled());
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play", "play", "advance"]);
       assert.deepEqual(writes[0], writes[1], "An uncertain delivery retries the exact command");
-      assert.equal(reads.filter(url => url === "/api/study").length, 3);
+      assert.equal(reads.filter(url => url === "/api/study").length, 1);
       await page.reload();
-      await button(page, "Refresh exercise").waitFor();
-      assert.equal(writes.length, 3, "Reload must not redeliver an accepted command");
-      fixture.card = { ...next, opening: { ...next.opening, repertoire_label: "Test repertoire" } };
-      await button(page, "Refresh exercise").click();
-      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      assert.equal(writes.length, 3);
+      assert.equal(writes.length, 3, "Reload must not redeliver an accepted command");
     });
   }],
   ...["retry", "remount", "in-flight"].map(recovery => [`opening_journal_${recovery}`, async (browser, surface) => {
@@ -992,160 +1190,49 @@ const cases = [
       assert.equal(writes.length, 1, "A committed acknowledgement survives reload");
     });
   }]),
-  ...[
-    ["opening_unlabelled_arrival", true],
-    ["opening_compact_refresh_arrival", true, { width: 320, height: 568 }],
-    ["opening_compact_refresh_prompt", false, { width: 320, height: 568 }],
-    ["opening_compact_refresh_long_arrival", true, { width: 320, height: 568 }, "W".repeat(160)],
-  ].map(([name, arrival, viewport, label = "Test repertoire"]) => [name, async (browser, surface) => {
+  ...["slow", "failed", "missing"].map(labelState => [`opening_label_${labelState}_does_not_hold_study`, async (browser, surface) => {
     const start = new Chess();
-    const arrive = new Chess();
-    play(arrive, "e2e4");
-    const card = openingCard(arrive.fen());
+    const arrived = new Chess();
+    play(arrived, "e2e4");
+    const card = openingCard(arrived.fen());
     card.color = "black";
-    card.opening.repertoire_label = undefined;
-    if (arrival) card.opening.arrival = { fen: start.fen(), moves: ["e2e4"] };
-    const fixture = { card };
-    await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      const refresh = button(page, "Refresh exercise");
-      await refresh.waitFor();
-      if (arrival) {
-        await page.waitForTimeout(350);
-        await boardMatches(page, start);
-      } else {
-        await boardMatches(page, arrive);
-        await page.waitForFunction(() => {
-          const board = document.querySelector("cg-board");
-          const pawn = Array.from(board.querySelectorAll("piece"))
-            .find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
-          const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
-          return Math.abs(distance - 3) < .005;
-        });
-      }
-      assert.ok(await button(page, "Reveal answer").isDisabled());
-      assert.ok(await button(page, "Leave line").isEnabled());
-      assert.equal(writes.length, 0);
-      fixture.card = { ...card, opening: { ...card.opening, repertoire_label: label } };
-      if (viewport) {
-        await refresh.scrollIntoViewIfNeeded();
-        assert.ok(await page.evaluate(() => document.querySelector(".opening-board-heading").getBoundingClientRect().top < 0),
-          "The real below-board Refresh control has scrolled the heading offscreen");
-        await page.evaluate(() => {
-          window.openingArrivalFrames = [];
-          const sample = () => {
-            const board = document.querySelector("cg-board");
-            const pawn = Array.from(board.querySelectorAll("piece")).find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
-            if (pawn) {
-              const boardWidth = board.getBoundingClientRect().width;
-              const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (boardWidth / 8);
-              if (distance > 1.01 && distance < 2.99) {
-                const heading = document.querySelector(".opening-repertoire-heading");
-                const headingBox = heading.getBoundingClientRect();
-                const pawnBox = pawn.getBoundingClientRect();
-                window.openingArrivalFrames.push({
-                  label: heading.textContent,
-                  headingVisible: headingBox.top >= 0 && headingBox.bottom <= visualViewport.height,
-                  pawnVisible: pawnBox.top >= 0 && pawnBox.bottom <= visualViewport.height,
-                });
-              }
-            }
-            window.openingArrivalFrame = requestAnimationFrame(sample);
-          };
-          sample();
-        });
-        await refresh.tap();
-      } else {
-        await refresh.click();
-      }
-      const heading = page.getByRole("heading", { name: `${label} · Black`, exact: true });
-      await heading.waitFor();
-      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      await boardMatches(page, arrive);
-      if (viewport) {
-        const frames = await page.evaluate(() => {
-          cancelAnimationFrame(window.openingArrivalFrame);
-          return window.openingArrivalFrames;
-        });
-        if (arrival) {
-          assert.ok(frames.length, "Observe the actual intermediate arrival frames");
-          assert.ok(frames.every(({ label: shownLabel, headingVisible, pawnVisible }) =>
-            shownLabel === `${label} · Black` && headingVisible && pawnVisible), JSON.stringify(frames));
-        } else {
-          assert.deepEqual(frames, [], "Refreshing the label of a settled prompt does not move the board");
-        }
-        const headingBox = await heading.boundingBox();
-        assert.ok(headingBox.y >= 0 && headingBox.y + headingBox.height <= viewport.height,
-          "The full repertoire heading is in the initial answerable viewport");
-      }
-      assert.equal(writes.length, 0);
-    });
-  }, viewport]),
-  ...["manual", "receipt"].map(source => [`opening_failed_${source}_label_refresh`, async (browser, surface) => {
-    const manual = source === "manual";
-    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
-    const card = openingCard(route.fen, "recall");
-    const accepted = openingSuccess(card, route);
-    const legacy = { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } };
-    const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
-      opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
-    const refreshStarted = Promise.withResolvers();
-    const finishRefresh = Promise.withResolvers();
-    let reads = 0;
-    const fixture = {
-      card: manual ? { ...card, opening: { ...card.opening, repertoire_label: undefined } } : card,
-      current: async route => {
-        if (++reads === 2) {
-          refreshStarted.resolve();
-          await finishRefresh.promise;
-          return route.fulfill({ status: 503, json: { error: "Catalog temporarily unavailable" } });
-        }
-        return route.fulfill({ json: fixture.card });
+    card.opening.arrival = { fen: start.fen(), moves: ["e2e4"] };
+    const labelStarted = Promise.withResolvers();
+    const releaseLabel = Promise.withResolvers();
+    const correction = { ...card, opening: { ...card.opening, arrival: undefined, revision: 1, phase: "correction",
+      role: null, guide: "c7c6", assessment: 22,
+      feedback: { before: card.fen, correct: false, moves: [], shown: "c7c6", rating: "Again" } } };
+    const fixture = { card, delayMs: 100, glideMs: 100,
+      openingLabel: async route => {
+        labelStarted.resolve();
+        if (labelState === "slow") await releaseLabel.promise;
+        if (labelState === "failed") return route.fulfill({ status: 503, json: { code: "view_unavailable" } });
+        return route.fulfill({ json: labelState === "missing" ? null : "Test repertoire" });
       },
-      posts: {
-        "/api/study/next": route => route.fulfill({ json: single() }),
-        "/api/study/opening-line": (route, intent) => {
-          if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
-          if (intent.action.kind === "advance") return route.fulfill({ json: { ...intent, view: next } });
-          assert.deepEqual(intent.action, { kind: "play", movement: "e2e4" });
-          fixture.card = accepted;
-          return route.fulfill({ json: { ...intent, view: legacy } });
-        },
-      },
+      posts: { "/api/study/opening-line": async (route, intent) => {
+        assert.deepEqual(intent.action, { kind: "reveal" });
+        await route.fulfill({ json: { ...intent, view: correction } });
+      } },
     };
-    await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      const leave = button(page, "Leave line");
-      const reveal = button(page, "Reveal answer");
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await labelStarted.promise;
       try {
-        if (manual) await button(page, "Refresh exercise").click();
-        else {
-          await reveal.and(page.locator(":enabled")).waitFor();
-          await move(page, "e2e4");
-        }
-        await refreshStarted.promise;
-        assert.ok(await leave.isDisabled(), "The in-flight read holds exit until it settles");
+        await page.getByRole("heading", { name: "Opening line · Black", exact: true }).waitFor();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await boardMatches(page, arrived);
+        await button(page, "Reveal answer").click();
+        await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["reveal"]);
+        assert.equal(reads.filter(url => url === "/api/study").length, 1);
       } finally {
-        finishRefresh.resolve();
+        releaseLabel.resolve();
       }
-      await page.getByRole("alert").waitFor();
-      assert.ok(await reveal.isDisabled(), "A failed read cannot make the board interactive");
-      if (manual) {
-        assert.ok(await leave.isEnabled(), "A failed manual label refresh leaves exit available");
-        assert.ok(await button(page, "Refresh exercise").isEnabled());
-        await leave.click();
-        await reveal.and(page.locator(":enabled")).waitFor();
-        assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), ["leave", "/api/study/next"]);
-      } else {
-        assert.ok(await leave.isDisabled(), "Current recovery after an accepted command holds exit");
-        await button(page, "Retry").click();
-        await reveal.and(page.locator(":enabled")).waitFor();
-        assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play", "advance"],
-          "Recover using a read and the next action, with exactly one submission");
-      }
-      assert.equal(reads, manual ? 2 : 3);
+      const label = labelState === "slow" ? "Test repertoire" : "Opening line";
+      await page.getByRole("heading", { name: `${label} · Black`, exact: true }).waitFor();
     });
   }]),
   ...[
-    ["opening_label_lost_during_motion", [], "e2e4"],
+    ["opening_label_survives_receipt_without_metadata", [], "e2e4"],
     ["opening_compact_correction_heading", [], "e2e4", { width: 320, height: 568 }],
     ["opening_compact_advanced_pawn_heading", ["e2e4", "d7d5", "e4e5", "b7b6"], "e5e6", { width: 320, height: 568 }],
     ["opening_compact_long_correction_heading", ["e2e4", "d7d5", "e4e5", "b7b6"], "e5e6", { width: 320, height: 568 },
@@ -1157,17 +1244,27 @@ const cases = [
     const correction = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
       guide: movement, assessment: 22,
       feedback: { before: card.fen, correct: false, moves: [], shown: movement, rating: "Again" } } };
-    const accepted = { ...correction, fen: play(start, movement).after, legal: [],
+    play(start, movement);
+    const opponent = start.moves({ verbose: true }).find(move => !move.captured).lan;
+    play(start, opponent);
+    const accepted = { ...correction, fen: start.fen(), legal: [],
       opening: { ...correction.opening, guide: undefined, repertoire_label: undefined, revision: 2, phase: "accepted",
-        feedback: { ...correction.opening.feedback, moves: [movement] } } };
+        feedback: { ...correction.opening.feedback, moves: [movement, opponent] } } };
     const next = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: undefined } };
-    const fixture = { card: viewport ? card : correction, posts: {
+    const prompt = { ...accepted, legal: legal(accepted.fen),
+      opening: { ...accepted.opening, revision: 3, phase: "prompt", index: 1, role: "scheduled", assessment: null, feedback: null } };
+    const fixture = { card: viewport ? card : correction,
+      openingLabel: (route, run) => route.fulfill({ json: run === 7 ? label : null }), posts: {
       "/api/study/next": route => route.fulfill({ json: next }),
       "/api/study/opening-line": (route, intent) => {
         if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
         if (intent.action.kind === "reveal") {
           fixture.card = correction;
           return route.fulfill({ json: { ...intent, view: correction } });
+        }
+        if (intent.action.kind === "advance") {
+          fixture.card = prompt;
+          return route.fulfill({ json: { ...intent, view: prompt } });
         }
         assert.deepEqual(intent.action, { kind: "play", movement });
         fixture.card = accepted;
@@ -1213,7 +1310,7 @@ const cases = [
         sample();
       }, { from, to });
       await shown.click();
-      await button(page, "Refresh exercise").waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await button(page, "Leave line").and(page.locator(":enabled")).waitFor();
       const frames = await page.evaluate(() => {
         cancelAnimationFrame(window.openingFrame);
@@ -1228,12 +1325,12 @@ const cases = [
         assert.ok(control.y >= 0 && control.y + control.height <= board.y, "The correction button is above the board");
       }
       assert.ok(await heading.isVisible());
-      const commands = viewport ? ["reveal", "play"] : ["play"];
-      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "The prior heading cannot authorize Advance");
+      const commands = viewport ? ["reveal", "play", "advance"] : ["play", "advance"];
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Advance uses the accepted revision");
       await button(page, "Leave line").click();
-      await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Opening line · White", exact: true }).waitFor();
       assert.equal(await heading.count(), 0, "A new run cannot inherit the last run's label");
-      assert.ok(await button(page, "Reveal answer").isDisabled());
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), [...commands, "leave", "/api/study/next"]);
     });
   }, viewport]),
@@ -1295,25 +1392,27 @@ const cases = [
     const card = openingCard(route.fen, "recall");
     const accepted = openingSuccess(card, route);
     const changed = { ...card, legal: [],
-      opening: { ...card.opening, revision: expiry === "advance" ? 2 : 1, phase: "changed", role: null } };
+      opening: { ...card.opening, revision: expiry === "play" ? 1 : 2, phase: "changed", role: null } };
     const unlabelled = expiry === "current_unlabelled";
     if (unlabelled) delete changed.opening.repertoire_label;
     const passive = expiry === "current" || unlabelled;
     const playInMotion = Promise.withResolvers();
-    const initial = passive ? { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } } : card;
-    const fixture = { card: initial, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+    const fixture = { card: passive ? accepted : card,
+      openingLabel: unlabelled ? read => read.fulfill({ json: null }) : undefined, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      if (passive) {
+        assert.equal(intent.action.kind, "advance");
+        await playInMotion.promise;
+        fixture.card = changed;
+        return intercepted.fulfill({ status: 409, json: { code: "stale_attempt", error: "Opening work changed" } });
+      }
       if (expiry === "play") await playInMotion.promise;
       const view = expiry === "advance" && intent.action.kind === "play" ? accepted : changed;
       fixture.card = view;
       return intercepted.fulfill({ json: { ...intent, view } });
     } } };
-    await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      if (passive) {
-        await button(page, "Refresh exercise").and(page.locator(":enabled")).waitFor();
-        await boardMatches(page, position(route));
-      } else {
-        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      }
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      if (passive) await boardMatches(page, position(route));
+      else await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await page.evaluate(() => {
         window.openingRestoration = [];
         const sample = () => {
@@ -1329,12 +1428,8 @@ const cases = [
         };
         sample();
       });
-      if (passive) {
-        fixture.card = changed;
-        await button(page, "Refresh exercise").click();
-      } else {
-        await move(page, "e2e4");
-      }
+      if (passive) playInMotion.resolve();
+      else await move(page, "e2e4");
       if (expiry === "play") {
         try {
           await page.waitForFunction(() => {
@@ -1356,15 +1451,15 @@ const cases = [
         cancelAnimationFrame(window.openingFrame);
         return window.openingRestoration;
       });
-      assert.ok(restoration.length, "Observe the restoration to e2");
       assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
       await boardMatches(page, new Chess(route.fen));
       if (unlabelled) {
-        assert.equal(await page.getByRole("heading", { name: "Opening line", exact: true }).count(), 1);
+        assert.equal(await page.getByRole("heading", { name: "Opening line · White", exact: true }).count(), 1);
         assert.equal(await button(page, "Reveal answer").count(), 0);
       }
-      const commands = passive ? [] : expiry === "play" ? ["play"] : ["play", "advance"];
+      const commands = passive ? ["advance"] : expiry === "play" ? ["play"] : ["play", "advance"];
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands);
+      assert.equal(reads.filter(url => url === "/api/study").length, passive ? 2 : 1);
       await page.reload();
       await button(page, "Next card").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Reload keeps the Changed receipt settled");
@@ -1426,7 +1521,8 @@ const cases = [
         arrival: { fen: new Chess().fen(), moves: ["e2e4"] } },
     }));
     const answers = ["c7c6", "e7e6"];
-    const fixture = { card: repertoires[0], posts: {
+    const fixture = { card: repertoires[0],
+      openingLabel: (route, run) => route.fulfill({ json: repertoires[run - 7].opening.repertoire_label }), posts: {
       "/api/study/next": route => route.fulfill({ json: repertoires[1] }),
       "/api/study/opening-line": (route, intent) => {
         if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
@@ -1459,23 +1555,38 @@ const cases = [
     const card = openingCard(route.fen);
     const accepted = openingSuccess(card, route);
     const replied = Promise.withResolvers();
-    const fixture = { card, delayMs: 500, openTactics: true, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+    const firstLabel = Promise.withResolvers();
+    const releaseLabel = Promise.withResolvers();
+    const fixture = { card, delayMs: 500, openTactics: true, openingLabel: async (request, run) => {
+      if (run === 7) {
+        firstLabel.resolve();
+        await releaseLabel.promise;
+        return request.fulfill({ json: "Old repertoire" }).catch(() => {});
+      }
+      return request.fulfill({ json: "Replacement" });
+    }, posts: { "/api/study/opening-line": async (intercepted, intent) => {
       assert.equal(intent.action.kind, "play");
       await intercepted.fulfill({ json: { ...intent, view: accepted } });
       replied.resolve();
     } } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      await move(page, "e2e4");
-      await replied.promise;
-      await page.getByText("Playing the line", { exact: true }).waitFor();
-      fixture.card = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: "Replacement" } };
-      await button(page, "Tactics").click();
-      await button(page, "Study").click();
-      await page.getByRole("heading", { name: "Replacement · White" }).waitFor();
+      await firstLabel.promise;
+      try {
+        await move(page, "e2e4");
+        await replied.promise;
+        await page.getByText("Playing the line", { exact: true }).waitFor();
+        fixture.card = { ...card, attempt: 8, opening: { ...card.opening, run: 8 } };
+        await button(page, "Tactics").click();
+        await button(page, "Study").click();
+        await page.getByRole("heading", { name: "Replacement · White" }).waitFor();
+      } finally {
+        releaseLabel.resolve();
+      }
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await page.waitForTimeout(800);
       await boardMatches(page, new Chess());
+      assert.equal(await page.getByRole("heading", { name: "Old repertoire · White" }).count(), 0);
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play"]);
     });
   }],
@@ -1694,6 +1805,496 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays/move", moveIntent()]]);
     });
   }],
+  ...["deliver_saved_move", "restore_saved_play"].map(operation => [`tactics_${operation}_with_bad_predecessor`, async (browser, surface) => {
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, play: 11, revision: "feedback-v1", theme: "mix", band: null }, posts: {
+        "/api/tactics/plays/move": (route, intent) => {
+          assert.deepEqual(intent, moveIntent());
+          fixture.pack = puzzle(nb4, 0, "Again", "first");
+          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await page.evaluate(intent => sessionStorage.setItem("tempo.lichess.v1.tactics", JSON.stringify({ kind: "move", intent })),
+        { ...moveIntent(0, "invalid"), play: 12 });
+      if (operation === "deliver_saved_move") {
+        await writeStudyJournal(page, "pending", ["tactics", dataset, "move", 11, 0, "reveal"],
+          { kind: "move", intent: moveIntent() }, "tempo-puzzle-command-journal");
+      }
+      await button(page, "Tactics").click();
+      if (operation === "restore_saved_play") {
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes, []);
+        await button(page, "Reveal answer").click();
+      }
+      await feedback(page, nb4, 0);
+      assert.equal(reads.filter(read => read === "/api/tactics/plays/11").length,
+        operation === "deliver_saved_move" ? 2 : 1);
+      assert.deepEqual(writes, [["/api/tactics/plays/move", moveIntent()]]);
+    });
+  }]),
+  ...[11, 12].map(play => [`tactics_retry_${play === 11 ? "displayed" : "unrelated"}_saved_move`, async (browser, surface) => {
+    const intent = { ...moveIntent(), play };
+    const deliveryStarted = Promise.withResolvers();
+    const allowFailure = Promise.withResolvers();
+    let deliveries = 0;
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, play: 11, revision: "feedback-v1", theme: "mix", band: null }, posts: {
+        "/api/tactics/plays/move": async (route, posted) => {
+          assert.deepEqual(posted, intent);
+          if (++deliveries === 1) {
+            deliveryStarted.resolve();
+            if (play !== 11) await allowFailure.promise;
+            return route.fulfill({ status: 503, json: { error: "Puzzle move delivery failed" } });
+          }
+          if (play !== 11) return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+          fixture.pack = puzzle(nb4, 0, "Again", "first");
+          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const key = ["tactics", dataset, "move", play, 0, "reveal"];
+      const command = { kind: "move", intent };
+      const database = "tempo-puzzle-command-journal";
+      await writeStudyJournal(page, "pending", key, command, database);
+      await button(page, "Tactics").click();
+      try {
+        await deliveryStarted.promise;
+        await page.getByRole("heading", { name: "Lichess puzzle" }).waitFor();
+        await boardMatches(page, new Chess(nb4.fen));
+        const reveal = button(page, "Reveal answer");
+        await reveal.and(page.locator(play === 11 ? ":disabled" : ":enabled")).waitFor();
+      } finally {
+        allowFailure.resolve();
+      }
+      assert.deepEqual(await readStudyJournal(page, "pending", key, database), command);
+      await button(page, "Retry").click();
+      if (play === 11) await feedback(page, nb4, 0);
+      else await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await button(page, "Retry").waitFor({ state: "hidden" });
+      assert.equal(await readStudyJournal(page, "pending", key, database), undefined);
+      assert.deepEqual(writes, [["/api/tactics/plays/move", intent], ["/api/tactics/plays/move", intent]]);
+    });
+  }]),
+  ...[false, true].map(hasPlay => [`tactics_browse_while_saved_start_is_held_${hasPlay ? "with_play" : "without_play"}`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const first = { dataset, revision, puzzle: "feedback-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789010" };
+    const second = { ...first, request: "12345678-1234-1234-1234-123456789011" };
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, revision, play: hasPlay ? 11 : null, theme: "hangingPiece", band: null, request: first.request },
+      gets: {
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision, packs: [{ band: 1000, ceiling: 1100, done: 0 }] } }),
+        "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision,
+          puzzles: [{ puzzle: "feedback-puzzle", rating: 1000, done: false, resume: false }] } }),
+      }, posts: { "/api/tactics/plays": async (route, intent) => {
+        assert.deepEqual(intent, first);
+        started.resolve();
+        await finish.promise;
+        return route.fulfill({ json: fixture.pack });
+      } } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      const database = "tempo-puzzle-command-journal";
+      const key = intent => ["tactics", dataset, "start", intent.request];
+      for (const intent of [first, second]) await writeStudyJournal(page, "pending", key(intent), { kind: "start", intent }, database);
+      await button(page, "Tactics").click();
+      try {
+        await started.promise;
+        if (hasPlay) await button(page, "Back to packs").click();
+        await page.getByLabel("Theme").waitFor();
+        await page.getByRole("button", { name: /^1000–1100/ }).click();
+        await button(page, "Play next puzzle").and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes, [["/api/tactics/plays", first]]);
+      } finally {
+        finish.resolve();
+      }
+      await page.waitForFunction(studyJournalEntry, { database, store: "pending", key: key(first), removed: true });
+      assert.deepEqual(await readStudyJournal(page, "pending", key(second), database), { kind: "start", intent: second });
+      assert.equal(await page.getByRole("heading", { name: "Lichess puzzle" }).count(), 0);
+      const session = await page.evaluate(() => JSON.parse(sessionStorage.getItem("tempo.tactic-pack-session")));
+      assert.deepEqual(session, { dataset, revision, play: null, theme: "hangingPiece", band: 1000, request: null });
+      assert.equal(reads.filter(read => read === "/api/tactics/plays/11").length, hasPlay ? 1 : 0);
+      assert.deepEqual(writes, [["/api/tactics/plays", first]]);
+    });
+  }]),
+  ["tactics_keeps_conflicting_predecessor_start", async (browser, surface) => {
+    const intent = { dataset, revision: "feedback-v1", puzzle: "feedback-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789012" };
+    const retained = { kind: "start", intent };
+    const predecessor = { kind: "start", intent: { ...intent, puzzle: "other-puzzle", practice: true } };
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"), gets: {
+      "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision: intent.revision, packs: [] } }),
+    },
+      posts: { "/api/tactics/plays": route => route.fulfill({ json: fixture.pack }) } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const database = "tempo-puzzle-command-journal";
+      const key = ["tactics", dataset, "start", intent.request];
+      await writeStudyJournal(page, "pending", key, retained, database);
+      await page.evaluate(command => sessionStorage.setItem("tempo.lichess.v1.tactics", JSON.stringify(command)), predecessor);
+      await button(page, "Tactics").click();
+      await page.getByRole("alert").filter({ hasText: "Saved puzzle starts disagree" }).waitFor();
+      assert.deepEqual(await readStudyJournal(page, "pending", key, database), retained);
+      assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem("tempo.lichess.v1.tactics"))), predecessor);
+      assert.deepEqual(writes, []);
+    });
+  }],
+  ["tactics_browse_while_saved_play_read_is_held", async (browser, surface) => {
+    const revision = "feedback-v1";
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const fixture = { card: single(singleResult()),
+      session: { dataset, revision, play: 11, theme: "hangingPiece", band: null }, gets: {
+        "/api/tactics/plays/11": async route => {
+          started.resolve();
+          await finish.promise;
+          return route.fulfill({ json: puzzle(nb4, 0, null, "first") });
+        },
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
+          packs: [{ band: 1000, ceiling: 1100, done: 0 }] } }),
+        "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision, puzzles: [] } }),
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Tactics").click();
+      try {
+        await started.promise;
+        const band = page.getByRole("button", { name: /^1000–1100/ });
+        await band.and(page.locator(":enabled")).waitFor({ timeout: 800 });
+        assert.equal(await page.getByRole("heading", { name: "Lichess puzzle" }).count(), 0);
+        await band.click();
+        assert.equal(await band.getAttribute("aria-expanded"), "true");
+      } finally {
+        finish.resolve();
+      }
+      assert.deepEqual(writes, []);
+    });
+  }],
+  ...[false, true].map(retained => [`tactics_failed_saved_read_${retained ? "recovers_existing_start_reply" : "permits_new_play"}`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const next = { ...puzzle(nb4, 0, null, "first"), play: 12, puzzle: "next-puzzle" };
+    const intent = { ...moveIntent(), play: next.play };
+    const moving = Promise.withResolvers();
+    const finishMove = Promise.withResolvers();
+    const fixture = { card: single(singleResult()),
+      session: { dataset, revision, play: 11, theme: "hangingPiece", band: null }, gets: {
+        "/api/tactics/plays/11": route => route.fulfill({ status: 503, json: { error: "Saved play was unavailable" } }),
+        "/api/tactics/plays/12": route => route.fulfill({ json: fixture.next }),
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
+          packs: [{ band: 1000, ceiling: 1100, done: 0 }] } }),
+        "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision,
+          puzzles: [{ puzzle: next.puzzle, rating: 1000, done: false, resume: false }] } }),
+      }, posts: {
+        "/api/tactics/plays": route => route.fulfill({ json: next }),
+        "/api/tactics/plays/move": async (route, posted) => {
+          assert.deepEqual(posted, intent);
+          if (retained) { moving.resolve(); await finishMove.promise; }
+          fixture.next = { ...next, ...puzzle(nb4, 0, "Again", "first"), play: next.play, puzzle: next.puzzle };
+          return route.fulfill({ json: { ...fixture.next, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.evaluate(() => {
+        crypto.randomUUID ??= () => "12345678-1234-1234-1234-123456789014";
+      });
+      await button(page, "Tactics").click();
+      await page.getByRole("alert").filter({ hasText: "Saved play was unavailable" }).waitFor();
+      await page.getByRole("button", { name: /^1000–1100/ }).click();
+      if (retained) {
+        await writeStudyJournal(page, "pending", ["tactics", dataset, "move", next.play, 0, "reveal"],
+          { kind: "move", intent }, "tempo-puzzle-command-journal");
+      }
+      await button(page, "Play next puzzle").click();
+      if (!retained) await button(page, "Reveal answer").click();
+      else {
+        try {
+          await moving.promise;
+          await button(page, "Back to pack").and(page.locator(":enabled")).waitFor();
+          await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+        } finally {
+          finishMove.resolve();
+        }
+      }
+      await feedback(page, nb4, 0);
+      assert.equal(writes.length, 2);
+      assert.equal(writes[0][0], "/api/tactics/plays");
+      assert.deepEqual(writes[1], ["/api/tactics/plays/move", intent]);
+    });
+  }]),
+  ...[false, true].map(leave => [leave ? "tactics_browse_while_resumed_move_is_held"
+    : "tactics_resuming_same_play_recovers_its_retained_move_during_held_read", async (browser, surface) => {
+    const revision = "feedback-v1";
+    const firstRead = Promise.withResolvers();
+    const finishRead = Promise.withResolvers();
+    const sent = Promise.withResolvers();
+    const finishMove = Promise.withResolvers();
+    let readsOfPlay = 0;
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, revision, play: 11, theme: "hangingPiece", band: null }, gets: {
+        "/api/tactics/plays/11": async route => {
+          if (++readsOfPlay === 1) { firstRead.resolve(); await finishRead.promise; }
+          return route.fulfill({ json: fixture.pack });
+        },
+        "/api/tactics/plays": route => route.fulfill({ json: [{ play: 11, puzzle: "feedback-puzzle" }] }),
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
+          packs: [{ band: 1000, ceiling: 1100, done: 0 }] } }),
+        "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision,
+          puzzles: [{ puzzle: "feedback-puzzle", rating: 1000, done: false, resume: true }] } }),
+      }, posts: { "/api/tactics/plays/move": async (route, posted) => {
+        assert.deepEqual(posted, moveIntent());
+        sent.resolve();
+        await finishMove.promise;
+        fixture.pack = puzzle(nb4, 0, "Again", "first");
+        return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+      } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const database = "tempo-puzzle-command-journal";
+      const key = ["tactics", dataset, "move", 11, 0, "reveal"];
+      await writeStudyJournal(page, "pending", key, { kind: "move", intent: moveIntent() }, database);
+      const band = page.getByRole("button", { name: /^1000–1100/ });
+      await button(page, "Tactics").click();
+      try {
+        await firstRead.promise;
+        await page.getByText("In progress", { exact: true }).click();
+        await button(page, "Resume feedback-puzzle").click();
+        await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+        await sent.promise;
+        if (leave) {
+          await button(page, "Back to packs").click();
+          await band.click();
+          await button(page, "Resume puzzle").and(page.locator(":enabled")).waitFor();
+        }
+        assert.deepEqual(writes, [["/api/tactics/plays/move", moveIntent()]]);
+      } finally {
+        finishRead.resolve();
+        finishMove.resolve();
+      }
+      if (leave) {
+        await page.waitForFunction(studyJournalEntry, { database, store: "pending", key, removed: true });
+        assert.equal(await band.getAttribute("aria-expanded"), "true");
+        assert.equal(await page.getByRole("heading", { name: "Lichess puzzle" }).count(), 0);
+        assert.equal(readsOfPlay, 2);
+      } else await feedback(page, nb4, 0);
+      assert.deepEqual(writes, [["/api/tactics/plays/move", moveIntent()]]);
+    });
+  }]),
+  ["tactics_admits_only_one_move_for_the_displayed_decision", async (browser, surface) => {
+    const intent = moveIntent(0, "c2a3");
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, play: 11, revision: "feedback-v1", theme: "mix", band: null }, posts: {
+        "/api/tactics/plays/move": (route, played) => {
+          if (played.played !== intent.played) return route.fulfill({ status: 503, json: { error: "Competing move" } });
+          fixture.pack = puzzle(nb4, 0, "Again", "first");
+          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Tactics").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "pending", ["tactics", dataset, "move", 11, 0, intent.played],
+        { kind: "move", intent }, "tempo-puzzle-command-journal");
+      await button(page, "Reveal answer").click();
+      await page.getByRole("alert").filter({ hasText: "already saved" }).waitFor();
+      assert.deepEqual(writes, []);
+      await button(page, "Retry").click();
+      await feedback(page, nb4, 0);
+      assert.deepEqual(writes, [["/api/tactics/plays/move", intent]]);
+    });
+  }],
+  ...["request", "legacy", "sweep"].map(source => [`tactics_checks_play_discovered_by_${source}_recovery`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const running = Promise.withResolvers();
+    const finishStart = Promise.withResolvers();
+    const moving = Promise.withResolvers();
+    const finishMove = Promise.withResolvers();
+    const start = { dataset, revision, puzzle: "feedback-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789016" };
+    const moved = { ...moveIntent(), play: 12 };
+    const command = { kind: "move", intent: moved };
+    const fixture = { card: single(singleResult()), pack: { ...puzzle(nb4, 0, null, "first"), play: moved.play },
+      session: source === "sweep" ? null : { dataset, revision, play: null, theme: "mix", band: null, request: start.request },
+      gets: { "/api/tactics/plays/12": route => route.fulfill({ json: fixture.pack }) }, posts: {
+        "/api/tactics/plays": async (route, intent) => {
+          assert.deepEqual(intent, start);
+          running.resolve();
+          await finishStart.promise;
+          return route.fulfill({ json: fixture.pack });
+        },
+        "/api/tactics/plays/move": async (route, intent) => {
+          assert.deepEqual(intent, moved);
+          moving.resolve();
+          await finishMove.promise;
+          fixture.pack = { ...puzzle(nb4, 0, "Again", "first"), play: moved.play };
+          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const database = "tempo-puzzle-command-journal";
+      const key = ["tactics", dataset, "move", moved.play, 0, "reveal"];
+      await writeStudyJournal(page, "pending", ["tactics", dataset, "start", start.request], { kind: "start", intent: start }, database);
+      if (source === "request") await writeStudyJournal(page, "pending", key, command, database);
+      if (source === "legacy") await page.evaluate(value => sessionStorage.setItem("tempo.lichess.v1.tactics", JSON.stringify(value)), command);
+      await button(page, "Tactics").click();
+      try {
+        await running.promise;
+        if (source === "sweep") await writeStudyJournal(page, "pending", key, command, database);
+        finishStart.resolve();
+        await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+        await moving.promise;
+        assert.deepEqual(writes, [["/api/tactics/plays", start], ["/api/tactics/plays/move", moved]]);
+      } finally {
+        finishStart.resolve();
+        finishMove.resolve();
+      }
+      await feedback(page, nb4, 0);
+      assert.deepEqual(writes, [["/api/tactics/plays", start], ["/api/tactics/plays/move", moved]]);
+    });
+  }]),
+  ...[false, true].map(churn => [`tactics_${churn ? "bounds_activated_move_chain" : "checks_redirected_move_decision"}`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const route = churn ? { ...longer, moves: [...longer.moves, "a7a6", "b5a4", "g8f6"] } : longer;
+    const steps = churn ? [0, 2, 4, 6] : [0, 2];
+    const intents = steps.map((step, index) => moveIntent(step, index === steps.length - 1 ? null : route.moves[step]));
+    const revealing = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const fixture = { card: single(singleResult()), pack: puzzle(route, 0, null, "first"),
+      session: { dataset, revision, play: 11, theme: "mix", band: null }, posts: {
+        "/api/tactics/plays/move": async (intercepted, intent) => {
+          assert.deepEqual(intent, intents[steps.indexOf(intent.step)]);
+          if (intent.played === null) {
+            revealing.resolve();
+            await finish.promise;
+            fixture.pack = puzzle(route, intent.step, "Again", "first");
+          } else {
+            fixture.pack = puzzle(route, intent.step + 2, null, "first");
+          }
+          return intercepted.fulfill({ json: { ...fixture.pack, before_fen: position(route, intent.step).fen() } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const database = "tempo-puzzle-command-journal";
+      const key = intent => ["tactics", dataset, "move", 11, intent.step, intent.played ?? "reveal"];
+      const expected = intents.map(intent => ["/api/tactics/plays/move", intent]);
+      for (const intent of intents) await writeStudyJournal(page, "pending", key(intent), { kind: "move", intent }, database);
+      await button(page, "Tactics").click();
+      try {
+        if (churn) {
+          await page.getByRole("alert").filter({ hasText: "The puzzle kept changing" }).waitFor();
+          assert.deepEqual(writes, expected.slice(0, -1));
+          const retained = intents.at(-1);
+          assert.deepEqual(await readStudyJournal(page, "pending", key(retained), database), { kind: "move", intent: retained });
+          await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+          await button(page, "Retry").click();
+        }
+        await revealing.promise;
+        await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+        assert.deepEqual(writes, expected);
+      } finally {
+        finish.resolve();
+      }
+      await feedback(page, route, steps.at(-1));
+      assert.deepEqual(writes, expected);
+    });
+  }]),
+  ["tactics_retries_failed_redirected_activation", async (browser, surface) => {
+    const oldIntent = moveIntent();
+    const redirected = moveIntent(2);
+    const oldDelivery = Promise.withResolvers();
+    const finishOld = Promise.withResolvers();
+    let redirectedDeliveries = 0;
+    const fixture = { card: single(singleResult()), pack: puzzle(longer, 0, null, "first"),
+      session: { dataset, play: 11, revision: "feedback-v1", theme: "mix", band: null }, posts: {
+        "/api/tactics/plays/move": async (route, intent) => {
+          if (intent.step === oldIntent.step) {
+            assert.deepEqual(intent, oldIntent);
+            oldDelivery.resolve();
+            await finishOld.promise;
+            fixture.pack = puzzle(longer, redirected.step, null, "first");
+            return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+          }
+          assert.deepEqual(intent, redirected);
+          if (++redirectedDeliveries === 1) {
+            return route.fulfill({ status: 503, json: { error: "Redirected move delivery failed" } });
+          }
+          fixture.pack = puzzle(longer, redirected.step, "Again", "first");
+          return route.fulfill({ json: { ...fixture.pack, before_fen: position(longer, redirected.step).fen() } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Tactics").click();
+      await button(page, "Reveal answer").click();
+      try {
+        await oldDelivery.promise;
+        await writeStudyJournal(page, "pending", ["tactics", dataset, "move", 11, redirected.step, "reveal"],
+          { kind: "move", intent: redirected }, "tempo-puzzle-command-journal");
+      } finally {
+        finishOld.resolve();
+      }
+      await page.getByRole("alert").filter({ hasText: "Redirected move delivery failed" }).waitFor();
+      await boardMatches(page, position(longer, redirected.step));
+      await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+      const deliveries = [oldIntent, redirected].map(intent => ["/api/tactics/plays/move", intent]);
+      assert.deepEqual(writes, deliveries);
+      await button(page, "Retry").click();
+      await feedback(page, longer, redirected.step);
+      assert.deepEqual(writes, [...deliveries, deliveries[1]]);
+    });
+  }],
+  ...["Good", "Again"].map(rating => [`tactics_holds_exact_pending_successor_after_${rating.toLowerCase()}`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const members = Promise.withResolvers();
+    const intent = { dataset, revision, puzzle: "next-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789013" };
+    const successor = { ...puzzle(nb4, 0, null, "first"), play: 12, puzzle: intent.puzzle };
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, rating === "Good" ? 1 : 0, rating, "first"),
+      session: { dataset, revision, play: 11, theme: "hangingPiece", band: 1000, request: intent.request }, gets: {
+        "/api/tactics/plays/12": route => route.fulfill({ json: successor }),
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
+          packs: [{ band: 1000, ceiling: 1100, done: 1 }] } }),
+        "/api/tactics/packs/hangingPiece/1000": async route => {
+          await route.fulfill({ json: { revision, puzzles: [
+            { puzzle: "feedback-puzzle", rating: 1000, done: true, resume: false },
+            { puzzle: intent.puzzle, rating: 1010, done: false, resume: false },
+          ] } });
+          members.resolve();
+        },
+      }, posts: { "/api/tactics/plays": async (route, posted) => {
+        if (posted.request !== intent.request) return route.fulfill({ status: 503, json: { error: "Competing Start" } });
+        assert.deepEqual(posted, intent);
+        started.resolve();
+        await finish.promise;
+        return route.fulfill({ json: successor });
+      } } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await page.evaluate(() => {
+        crypto.randomUUID ??= () => "12345678-1234-1234-1234-123456789015";
+      });
+      await writeStudyJournal(page, "pending", ["tactics", dataset, "start", intent.request],
+        { kind: "start", intent }, "tempo-puzzle-command-journal");
+      await button(page, "Tactics").click();
+      try {
+        await started.promise;
+        await status(page, rating).waitFor();
+        await members.promise;
+        await button(page, "Back to pack").and(page.locator(":enabled")).waitFor();
+        if (rating === "Good") await page.waitForTimeout(1050);
+        else await button(page, "Next puzzle").and(page.locator(":disabled")).waitFor();
+        assert.deepEqual(writes, [["/api/tactics/plays", intent]]);
+      } finally {
+        finish.resolve();
+      }
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(reads.filter(read => read === "/api/tactics/plays/12").length, 1);
+      assert.deepEqual(writes, [["/api/tactics/plays", intent]]);
+    });
+  }]),
   ...["Good", null].map(rating => [`opening_return_to_route_${rating ?? "ungraded"}`, async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,

@@ -217,7 +217,47 @@ async function deliverAnswer(intent, fen, onStaleDataset) {
   return result;
 }
 
-class OpeningLabelRefreshError extends Error {}
+function waitForCurrent(signal, delay) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = delay === undefined ? undefined : setTimeout(finish, delay);
+    function finish() {
+      signal.removeEventListener("abort", cancel);
+      document.removeEventListener("visibilitychange", visible);
+      clearTimeout(timer);
+      if (signal.aborted) reject(signal.reason);
+      else resolve();
+    }
+    function cancel() { finish(); }
+    function visible() { if (!document.hidden) finish(); }
+    signal.addEventListener("abort", cancel, { once: true });
+    if (timer === undefined) document.addEventListener("visibilitychange", visible);
+  });
+}
+
+async function readCurrent(signal) {
+  for (;;) {
+    if (document.hidden) await waitForCurrent(signal);
+    signal.throwIfAborted();
+    const visibility = new AbortController();
+    const visibleSignal = AbortSignal.any([signal, visibility.signal]);
+    const onVisibility = () => { if (document.hidden) visibility.abort(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    try {
+      try {
+        return await readView("study", visibleSignal);
+      } catch (error) {
+        if (visibleSignal.aborted || error.status !== 503 || error.code !== "view_unavailable") throw error;
+      }
+      await waitForCurrent(visibleSignal, 300);
+      return await readView("study", visibleSignal);
+    } catch (error) {
+      if (!visibility.signal.aborted || signal.aborted) throw error;
+    } finally {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
+  }
+}
 
 export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const [card, setCard] = useState(null);
@@ -250,7 +290,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     currentRead.current = request;
     const staleAtStart = staleBasis.current;
     try {
-      const view = decodeStudyReply(await readView("study", request.signal));
+      const payload = await readCurrent(request.signal);
+      request.signal.throwIfAborted();
+      const view = decodeStudyReply(payload);
       if (view && mounted.current) confirmDataset(view.dataset, staleAtStart);
       return view;
     } finally {
@@ -356,16 +398,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     await adoptView(view, resolvedDecision);
     if (view === null && mounted.current) await refreshDataset();
   }
-  async function refreshOpeningLabel() {
-    let current;
-    try {
-      current = await loadCurrent();
-    } catch (cause) {
-      throw new OpeningLabelRefreshError(cause.message, { cause });
-    }
-    await adoptView(current);
-    if (current === null && mounted.current) await refreshDataset();
-  }
   async function requestNext(payload) {
     try {
       const body = await api("study/next", payload, undefined, { requireJson: true });
@@ -459,12 +491,18 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
         replay = () => deliverOpeningAction(entry, true, invalidateDataset);
       }
     } else if (active.activity_mode === "full_line" && !active.puzzle.result) {
-      await importPuzzleCommand("study", dataset, active.puzzle);
-      const entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
+      let entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
+      if (!entry) {
+        await importPuzzleCommand("study", dataset, active.puzzle);
+        entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
+      }
       if (entry) replay = () => deliverPuzzleCommand("study", entry.command, undefined, invalidateDataset);
     } else if (active.activity_mode === "single_answer" && !active.result) {
-      await importPredecessorAnswer(dataset, active.attempt);
-      const entry = await nextSavedAnswer(dataset, undefined, active.attempt);
+      let entry = await nextSavedAnswer(dataset, undefined, active.attempt);
+      if (!entry) {
+        await importPredecessorAnswer(dataset, active.attempt);
+        entry = await nextSavedAnswer(dataset, undefined, active.attempt);
+      }
       if (entry) replay = () => deliverAnswer(entry, active.fen, invalidateDataset);
     }
     if (!mounted.current || !replay) return;
@@ -508,8 +546,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     }
     recoveryPass.current = true;
     const cursors = recoveryCursors.current;
+    const startedAtBeginning = Object.values(cursors).every(cursor => !cursor);
     const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
     let failure = null;
+    let journalComplete = false;
     try {
       const recover = async (kind, read, applies, deliver, prepare) => {
         if (!canDeliver()) return;
@@ -521,23 +561,24 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
             const entry = await read(cursors[kind]);
             if (!canDeliver()) return;
             cursors[kind] = entry;
-            if (!entry) return;
+            if (!entry) return true;
             if (applies(entry)) continue;
             try { await deliver(entry); }
             catch (error) { failure ??= error; }
           }
         } catch (error) { failure ??= error; }
       };
-      await recover("answer", after => nextSavedAnswer(dataset, after),
+      const answerComplete = await recover("answer", after => nextSavedAnswer(dataset, after),
         entry => answerDecision(shownCard.current, entry),
         entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery), () => importPredecessorAnswer(dataset));
-      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset),
+      const puzzleComplete = await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset),
         entry => puzzleDecision(shownCard.current, entry.command.intent),
         entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
         () => importPuzzleCommand("study", dataset));
-      await recover("opening", after => nextOpeningAction(dataset, after),
+      const openingComplete = await recover("opening", after => nextOpeningAction(dataset, after),
         entry => openingDecision(shownCard.current, entry.intent),
         entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery));
+      journalComplete = answerComplete && puzzleComplete && openingComplete;
       if (canDeliver()) {
         const leave = await savedOpeningLeave(dataset);
         if (!leave || !canDeliver()) return;
@@ -559,10 +600,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       else failure ??= error;
     } finally {
       recoveryPass.current = false;
-      if (mounted.current && recoveryBasis.current === dataset) setRecoveryError(failure);
+      const sameDataset = recoveryBasis.current === dataset;
+      // A partial scan cannot clear a previously reported failure.
+      if (mounted.current && sameDataset && (failure || startedAtBeginning && journalComplete && canDeliver())) {
+        setRecoveryError(failure);
+      }
       if (mounted.current && recoveryRequested.current) {
         recoveryRequested.current = false;
-        if (!failure || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });
+        // A wakeup queued before this result cannot acknowledge or retry it.
+        if (!failure || !sameDataset) queueMicrotask(() => { void recoverOtherCommands(); });
       }
     }
   });
@@ -663,8 +709,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds}
-    blocked={pending || Boolean(staleDataset || error && !(error instanceof OpeningLabelRefreshError))}
-    overlay={overlayOpen} nextButton={nextButton} refresh={() => run(refreshOpeningLabel)}
+    blocked={pending || Boolean(staleDataset || error)}
+    overlay={overlayOpen} nextButton={nextButton}
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };

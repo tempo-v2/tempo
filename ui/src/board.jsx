@@ -81,7 +81,7 @@ function sameBoardView(a, b) {
     a?.version === b?.version && a?.fen === b?.fen;
 }
 
-export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = true, onStep }) {
+export function useBoardPlayback(view, { pauseMs, overlay, blocked, onStep }) {
   const [cursor, setCursor] = useState(() => presentBoard(view));
   const [visible, setVisible] = useState(() => !document.hidden);
   const pieceGlideMs = useContext(PieceGlideContext);
@@ -98,7 +98,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
   }, []);
 
   useLayoutEffect(() => {
-    if (held || (!animating && (!canStage || !cursor.steps.length || blocked))) return;
+    if (held || (!animating && (!cursor.steps.length || blocked))) return;
     let frame;
     let timer;
     if (animating) {
@@ -119,7 +119,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
       }, pauseMs);
     }
     return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
-  }, [animating, blocked, canStage, cursor, duration, held, pauseMs]);
+  }, [animating, blocked, cursor, duration, held, pauseMs]);
 
   // React rerenders before committing children. The reply's final FEN never
   // reaches Core ahead of the staged position.
@@ -136,7 +136,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
   }
 
   return {
-    held, moving, animating, queued: cursor.steps.length > 0, preview, previewed: cursor.previewed, fen: cursor.fen,
+    held, moving, preview, previewed: cursor.previewed, fen: cursor.fen,
     boardProps: cursor.fen && {
       key: cursor.key, identity: cursor.view.identity, game: new Chess(cursor.fen),
       lastMove: cursor.lastMove, animationDurationMs: duration,

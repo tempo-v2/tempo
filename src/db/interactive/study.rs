@@ -55,6 +55,20 @@ pub(crate) fn current(database: PathBuf) -> Query<(), Option<Review>> {
     }
 }
 
+pub(crate) fn opening_label(database: PathBuf) -> Query<opening_line::RunQuery, Option<String>> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningLabel,
+        read: |db, query| {
+            let tx = db.transaction()?;
+            let Some((repertoire, color)) = opening_line::label_address(&tx, query)? else {
+                return Ok(None);
+            };
+            crate::catalog::repertoire_label(&tx, &repertoire, &color)
+        },
+    }
+}
+
 pub(crate) fn opening_handoff(database: PathBuf) -> Query<opening_line::StepQuery, bool> {
     Query {
         database,

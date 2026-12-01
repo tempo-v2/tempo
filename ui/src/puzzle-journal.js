@@ -49,6 +49,10 @@ function commandKey(scope, command) {
   throw new Error("The saved puzzle command is invalid.");
 }
 
+function sameStartIntent(left, right) {
+  return left.puzzle === right.puzzle && left.revision === right.revision && left.practice === right.practice;
+}
+
 export async function savePuzzleCommand(scope, command, guardDecision = false) {
   const key = commandKey(scope, command);
   let saved = guardDecision ? undefined : command;
@@ -64,13 +68,10 @@ export async function savePuzzleCommand(scope, command, guardDecision = false) {
     prior.onsuccess = () => {
       if (!prior.result) {
         store.add(command, key);
-      } else if (command.kind === "start") {
-        const { puzzle, revision, practice } = prior.result.intent;
-        const intent = command.intent;
-        if (intent.puzzle !== puzzle || intent.revision !== revision || intent.practice !== practice) {
-          transaction.abort();
-        }
+      } else if (command.kind === "start" && !sameStartIntent(prior.result.intent, command.intent)) {
+        transaction.abort();
       }
+      if (prior.result) saved = prior.result;
     };
   });
   if (!saved) throw new SavedStudyDecision();
@@ -91,9 +92,19 @@ export async function nextPuzzleCommand(scope, after, dataset, decision) {
   return command ? { command, key: commandKey(scope, command) } : null;
 }
 
-export async function importPuzzleCommand(scope, dataset, decision) {
-  const key = `tempo.lichess.v1.${scope}`;
-  const previous = sessionStorage.getItem(key);
+export async function savedPuzzleStart({ dataset, request, revision }) {
+  const key = ["tactics", dataset, "start", request];
+  const command = await pending("readonly", store => store.get(key));
+  if (command === undefined) return null;
+  if (indexedDB.cmp(key, commandKey("tactics", command)) !== 0 || command.intent.revision !== revision) {
+    throw new Error("The saved puzzle start does not match this request. Retry.");
+  }
+  return { command, key };
+}
+
+export function preparePuzzleCommandImport(scope, dataset, decision) {
+  const scalar = `tempo.lichess.v1.${scope}`;
+  const previous = sessionStorage.getItem(scalar);
   if (!previous) return;
   let command;
   try { command = JSON.parse(previous); }
@@ -103,12 +114,31 @@ export async function importPuzzleCommand(scope, dataset, decision) {
   }
   if (dataset && command?.intent?.dataset !== dataset) return;
   if (decision && (command.intent.play !== decision.play || command.intent.step !== decision.step)) return;
-  try { await savePuzzleCommand(scope, command, scope === "study"); }
+  return {
+    key: commandKey(scope, command),
+    command,
+    matchesMove: view => command.kind === "move" && command.intent.dataset === view.dataset &&
+      command.intent.play === view.play && command.intent.step === view.step,
+    save: () => sessionStorage.getItem(scalar) === previous
+      ? savePuzzleCommand(scope, command, command.kind === "move") : null,
+    checkDuplicate: retained => {
+      if (retained && command.kind === "start" && !sameStartIntent(retained.intent, command.intent)) {
+        throw new Error("Saved puzzle starts disagree for the same request. Retry.");
+      }
+    },
+    clear: () => { if (sessionStorage.getItem(scalar) === previous) sessionStorage.removeItem(scalar); },
+  };
+}
+
+export async function importPuzzleCommand(scope, dataset, decision) {
+  const previous = preparePuzzleCommandImport(scope, dataset, decision);
+  if (!previous) return;
+  try { await previous.save(); }
   catch (error) {
     if (error instanceof SavedStudyDecision) return;
     throw error;
   }
-  if (sessionStorage.getItem(key) === previous) sessionStorage.removeItem(key);
+  previous.clear();
 }
 
 export function pendingTacticCapture(dataset) {

@@ -45,6 +45,7 @@ pub enum Reader {
     CoverageGaps,
     CoverageStudied,
     CurrentStudy,
+    OpeningLabel,
     OpeningHandoff,
     RepertoireSimilarity,
     RepertoireChoice,
@@ -81,7 +82,11 @@ impl Reader {
     fn hides_read_errors(self) -> bool {
         matches!(
             self,
-            Self::Counts | Self::OpeningPlaybackSettings | Self::GamesStatus | Self::Repertoires
+            Self::Counts
+                | Self::OpeningLabel
+                | Self::OpeningPlaybackSettings
+                | Self::GamesStatus
+                | Self::Repertoires
         )
     }
 }
@@ -390,7 +395,10 @@ mod tests {
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
         assert!(slot.try_acquire().is_err());
-        run(Reader::CurrentStudy.slot(), DEADLINE, |_, _| Ok(()))
+        // The integration test exercises real Study admission. Use a test
+        // lane here so the parallel runner cannot contend with that route.
+        static OTHER_TEST_LANE: Semaphore = Semaphore::const_new(1);
+        run(&OTHER_TEST_LANE, DEADLINE, |_, _| Ok(()))
             .await
             .unwrap();
         release.send(()).unwrap();
