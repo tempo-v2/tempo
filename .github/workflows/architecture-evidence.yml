@@ -1,0 +1,32 @@
+name: PR architecture
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: architecture-evidence-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  architecture_evidence:
+    name: Architecture evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Load the reviewed validator
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: tempo-v2/.planning
+          # Keep an independently reviewed commit pin; never use the PR head.
+          ref: 8dbb96c7c7a04f2c3b2ff5e693f4d2e9c6c79778
+          path: architecture-checker
+          persist-credentials: false
+      - name: Validate the current PR evidence
+        run: python3 architecture-checker/scripts/check_pr_architecture.py --github-event "$GITHUB_EVENT_PATH"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
