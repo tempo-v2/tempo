@@ -45,6 +45,7 @@ pub enum Reader {
     CoverageGaps,
     CoverageStudied,
     CurrentStudy,
+    OpeningLabel,
     OpeningHandoff,
     RepertoireSimilarity,
     RepertoireChoice,
@@ -81,7 +82,11 @@ impl Reader {
     fn hides_read_errors(self) -> bool {
         matches!(
             self,
-            Self::Counts | Self::OpeningPlaybackSettings | Self::GamesStatus | Self::Repertoires
+            Self::Counts
+                | Self::OpeningLabel
+                | Self::OpeningPlaybackSettings
+                | Self::GamesStatus
+                | Self::Repertoires
         )
     }
 }

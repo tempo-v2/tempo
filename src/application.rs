@@ -956,6 +956,14 @@ impl Current {
     }
 }
 
+store_capability!(OpeningLabel, study_storage::Query<crate::opening_line::RunQuery, Option<String>>, study_storage::opening_label, database);
+
+impl OpeningLabel {
+    pub(super) async fn read(&self, query: crate::opening_line::RunQuery) -> ViewResult {
+        self.0.execute(query).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(OpeningHandoff, study_storage::Query<crate::opening_line::StepQuery, bool>, study_storage::opening_handoff, database);
 
 impl OpeningHandoff {
