@@ -630,7 +630,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         }
         let prepared = true;
         try {
-          if (prepare) await prepare();
+          if (prepare) {
+            await prepare(() => {
+              // Metadata-only checks do not touch the pending journal.
+              if (!canDeliver() || !remaining[kind]) return false;
+              remaining[kind] -= 1;
+              return true;
+            });
+          }
         } catch (error) {
           failure ??= error;
           prepared = false;
@@ -667,14 +674,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         applies: entry => answerDecision(shownCard.current, entry),
         deliver: entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery),
         pending: hasPendingAnswer,
-        prepare: () => importPredecessorAnswer(dataset),
+        prepare: beforeInspect => importPredecessorAnswer(dataset, undefined, beforeInspect),
       });
       await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
         keyFor: entry => entry.key,
         applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
         deliver: entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
         pending: entry => hasPendingPuzzleCommand("study", entry.command),
-        prepare: () => importPuzzleCommand("study", dataset),
+        prepare: beforeInspect => importPuzzleCommand("study", dataset, undefined, beforeInspect),
       });
       await recover("opening", after => nextOpeningAction(dataset, after), {
         keyFor: entry => openingKey(entry.intent),

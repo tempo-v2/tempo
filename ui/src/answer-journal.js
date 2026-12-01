@@ -118,7 +118,7 @@ export function nextSavedAnswer(dataset, after, attempt) {
   )).then(([intent]) => intent);
 }
 
-export async function importPredecessorAnswer(dataset, attempt) {
+export async function importPredecessorAnswer(dataset, attempt, beforeInspect) {
   const raw = localStorage.getItem(predecessorKey);
   if (!raw) return;
   // Read only. An older tab could write a new scalar while this transaction runs.
@@ -135,7 +135,7 @@ export async function importPredecessorAnswer(dataset, attempt) {
     const metadata = tx.objectStore("metadata");
     const previous = metadata.get(predecessorKey);
     previous.onsuccess = () => {
-      if (previous.result === raw) return;
+      if (previous.result === raw || beforeInspect && !beforeInspect()) return;
       const store = tx.objectStore("pending");
       admitStudyDecision(store, key.slice(0, 2), key, retained => {
         if (!retained) store.put(intent, key);

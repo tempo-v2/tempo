@@ -53,11 +53,12 @@ function sameStartIntent(left, right) {
   return left.puzzle === right.puzzle && left.revision === right.revision && left.practice === right.practice;
 }
 
-export async function savePuzzleCommand(scope, command, guardDecision = false) {
+export async function savePuzzleCommand(scope, command, guardDecision = false, beforeInspect) {
   const key = commandKey(scope, command);
   let saved = guardDecision ? undefined : command;
   await pending("readwrite", (store, transaction) => {
     if (guardDecision) {
+      if (beforeInspect && !beforeInspect()) return;
       admitStudyDecision(store, key.slice(0, 5), key, retained => {
         if (!retained) store.put(command, key);
         saved = retained ?? command;
@@ -126,7 +127,7 @@ export function preparePuzzleCommandImport(scope, dataset, decision, start) {
     command,
     matchesMove: view => command.kind === "move" && command.intent.dataset === view.dataset &&
       command.intent.play === view.play && command.intent.step === view.step,
-    save: () => savePuzzleCommand(scope, command, command.kind === "move"),
+    save: beforeInspect => savePuzzleCommand(scope, command, command.kind === "move", beforeInspect),
     checkDuplicate: retained => {
       if (retained && command.kind === "start" && !sameStartIntent(retained.intent, command.intent)) {
         throw new Error("Saved puzzle starts disagree for the same request. Retry.");
@@ -136,10 +137,10 @@ export function preparePuzzleCommandImport(scope, dataset, decision, start) {
   };
 }
 
-export async function importPuzzleCommand(scope, dataset, decision) {
+export async function importPuzzleCommand(scope, dataset, decision, beforeInspect) {
   const previous = preparePuzzleCommandImport(scope, dataset, decision);
   if (!previous) return;
-  try { await previous.save(); }
+  try { await previous.save(beforeInspect); }
   catch (error) {
     if (error instanceof SavedStudyDecision) return;
     throw error;

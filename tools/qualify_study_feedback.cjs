@@ -958,6 +958,81 @@ const cases = [
       assert.deepEqual(writes.slice(first.length + 1).map(([, intent]) => intent.attempt), [...first.slice(0, 8), ...later]);
     });
   }],
+  ...["answer", "puzzle"].flatMap(family => ["match", "conflict", "unjournaled"].map(mode => [
+    `background_predecessor_${family}_${mode}_uses_one_pass_slot`, async (browser, surface) => {
+      const conflict = mode === "conflict";
+      const puzzleCommand = family === "puzzle";
+      const database = puzzleCommand ? "tempo-puzzle-command-journal" : "tempo-study-answer-journal";
+      const endpoint = puzzleCommand ? "/api/study/puzzle-move" : "/api/study/answer";
+      const keyFor = id => puzzleCommand ? ["study", dataset, "move", id, 0, "reveal"] : [dataset, id, "reveal"];
+      const valueFor = id => puzzleCommand
+        ? { kind: "move", intent: { dataset, play: id, step: 0, played: null } }
+        : { version: 1, dataset, attempt: id, action: { kind: "reveal" } };
+      const ids = [...Array.from({ length: 16 }, (_, i) => 20 + i), 90];
+      const fixture = { card: single(), posts: {
+        [endpoint]: (route, intent) => route.fulfill(conflict && (intent.attempt ?? intent.play) === 90
+          ? { status: 503, json: { error: "Original decision still pending" } }
+          : { status: 409, json: { code: "stale_attempt" } }),
+      } };
+      await mounted(browser, surface, fixture, async ({ page, writes }) => {
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await page.evaluate(() => Object.defineProperty(document, "hidden", { value: true, configurable: true }));
+        const journaled = mode === "unjournaled" ? ids.slice(0, -1) : ids;
+        for (const id of journaled) await writeStudyJournal(page, "pending", keyFor(id), valueFor(id), database);
+        await page.evaluate(({ dataset, database, puzzleCommand, conflict }) => {
+          const played = conflict ? "c2b4" : null;
+          if (puzzleCommand) {
+            sessionStorage.setItem("tempo.lichess.v1.study", JSON.stringify({
+              kind: "move", intent: { dataset, play: 90, step: 0, played },
+            }));
+          } else {
+            localStorage.setItem("tempo.pending-answer.v2", JSON.stringify({ dataset, attempt: 90, played }));
+          }
+          const stores = IDBObjectStore.prototype;
+          const { getAll, getAllKeys, getKey, get } = stores;
+          const belongs = (store, key) => store.name === "pending" && store.transaction.db.name === database &&
+            (puzzleCommand ? key?.[0] === "study" && key[1] === dataset : key?.[0] === dataset);
+          const id = key => key[puzzleCommand ? 3 : 1];
+          window.studyCompatibilityTrace = [[]];
+          const note = item => window.studyCompatibilityTrace.at(-1).push(item);
+          stores.getAll = function (range, count) {
+            const request = getAll.call(this, range, count);
+            if (belongs(this, range?.lower)) request.addEventListener("success", () => {
+              const entry = request.result[0];
+              note(entry ? `scan ${entry.attempt ?? entry.intent.play}` : "end");
+            });
+            return request;
+          };
+          stores.getAllKeys = function (range, count) {
+            if (belongs(this, range?.lower)) note(`guard ${id(range.lower)}`);
+            return getAllKeys.call(this, range, count);
+          };
+          stores.getKey = function (key) {
+            if (belongs(this, key)) note(`check ${id(key)}`);
+            return getKey.call(this, key);
+          };
+          stores.get = function (key) {
+            if (belongs(this, key)) note(`payload ${id(key)}`);
+            if (this.name === "metadata" && key?.[0] === "opening-line-next-v1") window.studyCompatibilityTrace.push([]);
+            return get.call(this, key);
+          };
+          delete document.hidden;
+          window.dispatchEvent(new Event("focus"));
+        }, { dataset, database, puzzleCommand, conflict });
+        await page.waitForFunction(() => window.studyCompatibilityTrace.slice(0, -1).some(pass => pass.includes("end")));
+        const trace = await page.evaluate(() => window.studyCompatibilityTrace);
+        assert.ok(trace[0].includes("guard 90"), JSON.stringify(trace));
+        assert.equal(trace[0].includes("payload 90"), mode === "match", JSON.stringify(trace));
+        assert.equal(trace[0].filter(entry => entry.startsWith("scan ")).length, 7, JSON.stringify(trace));
+        for (const pass of trace) {
+          assert.ok(pass.filter(entry => entry !== "end" && !entry.startsWith("payload ")).length <= 8, JSON.stringify(trace));
+        }
+        assert.deepEqual(writes.map(([path, intent]) => [path, intent.attempt ?? intent.play, intent.played]),
+          ids.map(id => [endpoint, id, null]));
+        if (conflict) await button(page, "Retry saved command").waitFor();
+      });
+    },
+  ])),
   ["background_recovery_reaches_later_entries_after_failures", async (browser, surface) => {
     const first = 101;
     const last = 109;
