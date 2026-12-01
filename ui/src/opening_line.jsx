@@ -27,6 +27,7 @@ const openingDeliveries = new Map();
 export const settledOpeningLeave = Symbol("settled opening Leave");
 
 const leaveIdentity = ({ dataset, run, revision }) => JSON.stringify([dataset, run, revision]);
+const sameBoard = (a, b) => new Chess(a).fen() === new Chess(b).fen();
 const knownOpeningLeave = intent => intent.action?.kind === "leave" && acceptedOpeningLeaves.has(leaveIdentity(intent));
 
 function settleOpeningLeave(intent) {
@@ -132,7 +133,6 @@ function openingReceipt(body, { version, intent, issued }) {
   const view = decodeOpeningLine(body.view, dataset);
   const { opening: line } = view;
   const feedback = line.feedback;
-  const sameBoard = (a, b) => new Chess(a).fen() === new Chess(b).fen();
   if (line.run !== run || line.revision !== revision + 1 || line.prompts !== issued.prompts) throw invalid();
   if (line.phase === "changed") {
     // Invalidating Advance keeps the current index but clears its feedback,
@@ -261,26 +261,27 @@ function playbackSteps(fen, moves, color) {
 
 function presentation(card, previous) {
   const { revision, phase, arrival, feedback } = card.opening;
+  const viewFen = card.fen;
   if (!previous) {
     return {
-      revision, phase, fen: arrival?.fen ?? card.fen, lastMove: null, moving: false,
+      revision, phase, viewFen, fen: arrival?.fen ?? viewFen, lastMove: null, moving: false,
       steps: arrival ? playbackSteps(arrival.fen, arrival.moves, card.color) : [],
     };
   }
-  // Current may reopen an already settled result after a reload. Only a
-  // successor of the mounted revision gets playback. Each run has its own
-  // cursor, so repeated UCI at a different revision is a new event.
+  // Only contiguous feedback that starts at the board's position (or whose
+  // first move is already staged locally) gets playback and sound.
   const successor = revision === previous.revision + 1;
-  const refreshedSubmission = revision === previous.revision && phase === previous.phase && previous.submitted;
-  if (!successor && !refreshedSubmission) return presentation(card);
   const steps = successor && feedback?.moves.length ? playbackSteps(feedback.before, feedback.moves, card.color) : [];
-  if (steps[0]?.fen === previous.fen) steps.shift();
-  if (!steps.length && new Chess(previous.fen).fen() !== new Chess(card.fen).fen()) {
-    // Restore the authoritative position after correction or invalidation.
-    // This intentional, silent movement uses the same settle window.
-    steps.push({ fen: card.fen, lastMove: null });
+  if (steps.length) {
+    if (sameBoard(steps[0].fen, previous.fen)) steps.shift();
+    else if (!sameBoard(feedback.before, previous.fen)) steps.length = 0;
   }
-  return { ...previous, revision, phase, steps, submitted: null };
+  if (!steps.length && !sameBoard(previous.fen, viewFen)) {
+    // Reconcile any other authoritative position silently before the
+    // mounted board can accept input or continue.
+    steps.push({ fen: viewFen, lastMove: null });
+  }
+  return { ...previous, revision, phase, viewFen, steps, submitted: null };
 }
 
 export function OpeningLineBoard({
@@ -362,7 +363,7 @@ export function OpeningLineBoard({
 
   // React restarts this render before committing its children. Board never
   // receives the receipt's final FEN ahead of the presentation cursor.
-  if (cursor.revision !== line.revision || cursor.phase !== line.phase ||
+  if (cursor.revision !== line.revision || cursor.phase !== line.phase || cursor.viewFen !== card.fen ||
       (cursor.submitted && cursor.submitted !== card)) {
     setCursor(presentation(card, cursor));
     return null;

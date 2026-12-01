@@ -507,21 +507,28 @@ const cases = [
     },
     viewport,
   ]),
-  ...["play", "advance"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
+  ...["play", "advance", "current"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "recall");
     const accepted = openingSuccess(card, route);
     const changed = { ...card, legal: [],
-      opening: { ...card.opening, revision: expiry === "play" ? 1 : 2, phase: "changed", role: null } };
+      opening: { ...card.opening, revision: expiry === "advance" ? 2 : 1, phase: "changed", role: null } };
+    const passive = expiry === "current";
     const playInMotion = Promise.withResolvers();
-    const fixture = { card, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+    const initial = passive ? { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } } : card;
+    const fixture = { card: initial, posts: { "/api/study/opening-line": async (intercepted, intent) => {
       if (expiry === "play") await playInMotion.promise;
       const view = expiry === "advance" && intent.action.kind === "play" ? accepted : changed;
       fixture.card = view;
       return intercepted.fulfill({ json: { ...intent, view } });
     } } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      if (passive) {
+        await button(page, "Refresh exercise").and(page.locator(":enabled")).waitFor();
+        await boardMatches(page, position(route));
+      } else {
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      }
       await page.evaluate(() => {
         window.openingRestoration = [];
         const sample = () => {
@@ -537,7 +544,12 @@ const cases = [
         };
         sample();
       });
-      await move(page, "e2e4");
+      if (passive) {
+        fixture.card = changed;
+        await button(page, "Refresh exercise").click();
+      } else {
+        await move(page, "e2e4");
+      }
       if (expiry === "play") {
         try {
           await page.waitForFunction(() => {
@@ -562,7 +574,7 @@ const cases = [
       assert.ok(restoration.length, "Observe the restoration to e2");
       assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
       await boardMatches(page, new Chess(route.fen));
-      const commands = expiry === "play" ? ["play"] : ["play", "advance"];
+      const commands = passive ? [] : expiry === "play" ? ["play"] : ["play", "advance"];
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands);
       await page.reload();
       await button(page, "Next card").and(page.locator(":enabled")).waitFor();
