@@ -48,7 +48,9 @@ edits and over-budget edits leave the database unchanged.
 The transaction archives the old route, publishes the replacement, retires
 unsupported replies and records a receipt. The same command returns its original
 receipt. The Library scopes pending saves using application context and retries
-the identical payload after a lost response or browser restart. Showing or editing
+the identical payload after a lost response or browser restart. Delivery to a
+different dataset leaves the original command pending. Only its matching
+receipt or a conclusive rejection from the addressed operation clears it. Showing or editing
 a draft creates no practice evidence. Schema 44 indexes line membership during
 stopped migration and resumes partial gap imports from their retained progress.
 

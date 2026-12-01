@@ -208,6 +208,12 @@ impl IntoResponse for ApiError {
         }
         if let Some(error) = self.0.downcast_ref::<opening_edit::Rejected>() {
             let (status, code) = match error {
+                opening_edit::Rejected::OtherDataset => {
+                    (StatusCode::CONFLICT, "other_opening_dataset")
+                }
+                opening_edit::Rejected::Invalid(_) => {
+                    (StatusCode::BAD_REQUEST, "invalid_opening_edit")
+                }
                 opening_edit::Rejected::Stale => (StatusCode::CONFLICT, "stale_opening_edit"),
                 opening_edit::Rejected::OverBudget => {
                     (StatusCode::PAYLOAD_TOO_LARGE, "opening_edit_over_budget")

@@ -9,12 +9,18 @@ use std::collections::BTreeSet;
 
 #[derive(Debug)]
 pub enum Rejected {
+    OtherDataset,
+    Invalid(String),
     Stale,
     OverBudget,
 }
 impl std::fmt::Display for Rejected {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(match self {
+            Self::OtherDataset => {
+                "This save belongs to a different dataset. Retry it in the original dataset."
+            }
+            Self::Invalid(message) => message,
             Self::Stale => {
                 "The saved repertoire changed. Reopen the line to edit its current moves."
             }
@@ -45,7 +51,7 @@ pub struct Prepared {
 
 impl Edit {
     pub fn prepare(self, db: &Connection) -> Result<Prepared> {
-        ensure!(db::dataset(db)? == self.dataset, Rejected::Stale);
+        ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
         let (repertoire, name, color, route, start_at) = db
             .query_row(
                 "SELECT repertoire_id,name,color,route,start_at FROM saved_opening_versions WHERE id=?1",
@@ -70,11 +76,12 @@ impl Edit {
         };
         ensure!(
             self.moves.get(..input.start_at) == input.route.moves.get(..input.start_at),
-            "Keep the starting moves of this continuation."
+            Rejected::Invalid("Keep the starting moves of this continuation.".into())
         );
         let old = catalog::prepare_opening(&input)?;
         input.route.moves = self.moves;
-        let next = catalog::prepare_opening(&input)?;
+        let next = catalog::prepare_opening(&input)
+            .map_err(|problem| Rejected::Invalid(problem.to_string()))?;
         let command = chess::id(&[
             "saved-line-edit-v1",
             &self.dataset,
@@ -113,7 +120,7 @@ pub fn apply(db: &mut Connection, edit: Prepared) -> Result<Value> {
 
 fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure!(db::dataset(&tx)? == edit.dataset, Rejected::Stale);
+    ensure!(db::dataset(&tx)? == edit.dataset, Rejected::OtherDataset);
     if let Some(receipt) = opening_replacement::receipt(&tx, &edit.command)? {
         return Ok(receipt);
     }
@@ -129,7 +136,7 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     let (destination, _) = catalog::opening_destination(&tx, &edit.next, Some(&edit.repertoire))?;
     ensure!(
         destination != edit.line,
-        "Change at least one move before saving."
+        Rejected::Invalid("Change at least one move before saving.".into())
     );
     let target = tx
         .query_row(
@@ -141,7 +148,9 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     if let Some((archived, name)) = &target {
         ensure!(
             *archived,
-            "Those moves already belong to the saved line “{name}”."
+            Rejected::Invalid(format!(
+                "Those moves already belong to the saved line “{name}”."
+            ))
         );
     }
     let before = tx.total_changes();

@@ -27,6 +27,9 @@ function parseMoves(fen, text) {
   return { game, error: "" };
 }
 
+const rejectedEdits = new Set([
+  "invalid_opening_edit", "stale_opening_edit", "opening_edit_over_budget", "opening_reply_conflict",
+]);
 const journalKey = dataset => "tempo-line-edit:" + dataset;
 
 function pendingLineEdit(dataset) {
@@ -70,7 +73,7 @@ export async function deliverLineEdit(entry) {
     await journal(false);
     return result;
   } catch (problem) {
-    if (problem.status >= 400 && problem.status < 500) await journal(false);
+    if (rejectedEdits.has(problem.code)) await journal(false);
     throw problem;
   }
 }
