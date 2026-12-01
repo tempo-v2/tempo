@@ -412,35 +412,53 @@ const cases = [
       assert.equal(writes.length, 0);
     });
   }],
-  ...[false, true].map(compact => [compact ? "opening_compact_correction_heading" : "opening_label_lost_during_motion", async (browser, surface) => {
-    const card = openingCard(new Chess().fen());
+  ...[
+    ["opening_label_lost_during_motion", [], "e2e4"],
+    ["opening_compact_correction_heading", [], "e2e4", { width: 320, height: 568 }],
+    ["opening_compact_advanced_pawn_heading", ["e2e4", "d7d5", "e4e5", "b7b6"], "e5e6", { width: 320, height: 568 }],
+  ].map(([name, lead, movement, viewport]) => [name, async (browser, surface) => {
+    const start = position({ fen: new Chess().fen(), moves: lead });
+    const card = openingCard(start.fen());
     const correction = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
-      guide: "e2e4", assessment: 22,
-      feedback: { before: card.fen, correct: false, moves: [], shown: "e2e4", rating: "Again" } } };
-    const accepted = { ...correction, fen: play(new Chess(card.fen), "e2e4").after, legal: [],
+      guide: movement, assessment: 22,
+      feedback: { before: card.fen, correct: false, moves: [], shown: movement, rating: "Again" } } };
+    const accepted = { ...correction, fen: play(start, movement).after, legal: [],
       opening: { ...correction.opening, guide: undefined, repertoire_label: undefined, revision: 2, phase: "accepted",
-        feedback: { ...correction.opening.feedback, moves: ["e2e4"] } } };
+        feedback: { ...correction.opening.feedback, moves: [movement] } } };
     const next = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: undefined } };
-    const fixture = { card: correction, posts: {
+    const fixture = { card: viewport ? card : correction, posts: {
       "/api/study/next": route => route.fulfill({ json: next }),
       "/api/study/opening-line": (route, intent) => {
         if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
-        assert.deepEqual(intent.action, { kind: "play", movement: "e2e4" });
+        if (intent.action.kind === "reveal") {
+          fixture.card = correction;
+          return route.fulfill({ json: { ...intent, view: correction } });
+        }
+        assert.deepEqual(intent.action, { kind: "play", movement });
         fixture.card = accepted;
         return route.fulfill({ json: { ...intent, view: accepted } });
       },
     } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      if (viewport) await button(page, "Reveal answer").click();
       const heading = page.getByRole("heading", { name: "Test repertoire · White", exact: true });
+      const shown = button(page, "Play shown move").and(page.locator(":enabled"));
       await heading.waitFor();
-      await page.evaluate(() => {
+      await shown.waitFor();
+      const [control, board] = await Promise.all([shown.boundingBox(), page.locator("cg-board").boundingBox()]);
+      const from = movement.slice(0, 2);
+      const to = movement.slice(2, 4);
+      await page.evaluate(({ from, to }) => {
         window.openingFrames = [];
+        const startRank = 8 - Number(from[1]);
+        const endRank = 8 - Number(to[1]);
         const sample = () => {
           const board = document.querySelector("cg-board");
-          const pawn = Array.from(board.querySelectorAll("piece")).find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
+          const pawn = Array.from(board.querySelectorAll("piece")).find(piece => piece.cgPiece === "white pawn" && piece.cgKey === to);
           if (pawn) {
-            const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
-            if (distance > 4.01 && distance < 5.99) {
+            const boardBounds = board.getBoundingClientRect();
+            const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (boardBounds.width / 8);
+            if (distance > Math.min(startRank, endRank) + .01 && distance < Math.max(startRank, endRank) - .01) {
               const heading = document.querySelector("h2");
               const bounds = heading.getBoundingClientRect();
               const pawnBounds = pawn.getBoundingClientRect();
@@ -448,39 +466,42 @@ const cases = [
               window.openingFrames.push({
                 label: heading.textContent,
                 visible: bounds.top >= 0 && bounds.bottom <= visualViewport.height && heading.contains(headingHit),
+                pawnVisible: pawnBounds.top >= 0 && pawnBounds.bottom <= visualViewport.height,
+                clearOfSquares: bounds.bottom <= boardBounds.top,
                 clearOfPawn: bounds.bottom <= pawnBounds.top || bounds.top >= pawnBounds.bottom,
-                clearOfControls: bounds.bottom <= document.querySelector(".study-panel").getBoundingClientRect().top,
-                scroll: scrollY,
+                boardTop: boardBounds.top + scrollY,
               });
             }
           }
           window.openingFrame = requestAnimationFrame(sample);
         };
         sample();
-      });
-      await button(page, "Play shown move").click();
+      }, { from, to });
+      await shown.click();
       await button(page, "Refresh exercise").waitFor();
       await button(page, "Leave line").and(page.locator(":enabled")).waitFor();
-      const headings = await page.evaluate(() => {
+      const frames = await page.evaluate(() => {
         cancelAnimationFrame(window.openingFrame);
         return window.openingFrames;
       });
-      assert.ok(headings.length, "Observe the pawn between e2 and e4");
-      assert.ok(headings.every(({ label }) => label === "Test repertoire · White"), JSON.stringify(headings));
-      if (compact) {
-        assert.ok(headings.some(({ scroll }) => scroll > 0), "Activating the below-board button scrolls the phone viewport");
-        assert.ok(headings.every(({ visible, clearOfPawn, clearOfControls }) => visible && clearOfPawn && clearOfControls),
-          JSON.stringify(headings));
+      assert.ok(frames.length, `Observe the pawn between ${from} and ${to}`);
+      assert.ok(frames.every(({ label }) => label === "Test repertoire · White"), JSON.stringify(frames));
+      if (viewport) {
+        assert.ok(frames.every(({ visible, pawnVisible, clearOfPawn }) => visible && pawnVisible && clearOfPawn), JSON.stringify(frames));
+        assert.ok(frames.every(({ clearOfSquares }) => clearOfSquares), "The heading stays above the board");
+        assert.ok(frames.every(({ boardTop }) => boardTop === frames[0].boardTop), "The receipt does not move the board");
+        assert.ok(control.y >= 0 && control.y + control.height <= board.y, "The correction button is above the board");
       }
       assert.ok(await heading.isVisible());
-      assert.equal(writes.length, 1, "The prior heading cannot authorize Advance");
+      const commands = viewport ? ["reveal", "play"] : ["play"];
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "The prior heading cannot authorize Advance");
       await button(page, "Leave line").click();
       await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
       assert.equal(await heading.count(), 0, "A new run cannot inherit the last run's label");
       assert.ok(await button(page, "Reveal answer").isDisabled());
-      assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), ["play", "leave", "/api/study/next"]);
+      assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), [...commands, "leave", "/api/study/next"]);
     });
-  }, compact ? { width: 320, height: 568 } : undefined]),
+  }, viewport]),
   ...[{ width: 320, height: 568 }, { width: 360, height: 640 }].map(viewport => [
     `opening_heading_portrait_${viewport.width}`,
     async (browser, surface) => {

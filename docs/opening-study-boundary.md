@@ -95,11 +95,11 @@ flowchart TD
 | Opening client | The cursor consumes the issued FEN, up to two accepted moves, the local move, dataset, run and revision. The existing Study endpoints supply commands and Current. The playback settings read stays with its existing owner. | A label-less receipt settles through its original command identity and triggers Current. A failed journal acknowledgement retries the local acknowledgement without reposting the known response in the open document. After a reload before acknowledgement, the retained command can still resolve through its original receipt. A subsequent view refresh retries only Current. A missing label holds new playback and answer input. A previously verified heading remains visible within the mounted run. Leaving remains available. |
 | ChessBoard | The pinned Core Components 0.2.2 renderer animates a FEN transition over 180 ms. The cursor waits a frame, the duration and a terminal frame before allowing another step or input. The saved playback speed supplies a pause between steps. | Tab visibility and Capture hold playback and continuation. Cursor timers cancel when the opening run unmounts. A response rerender at the same settled revision adds no motion or sound. |
 
-The repertoire heading sits directly above the opening board within the same
-region. On portrait phones the heading and board appear together, with Study
-counts and controls below. The heading sticks within the opening board region
-when the learner scrolls to a correction control. Puzzle layout uses the shared
-board region with its own content.
+The opening board region places the repertoire heading and **Play shown
+move** above the chess squares. The heading wraps beside the correction button.
+Entering correction brings that row into view, and the board keeps its position
+when the receipt hides the button. Study counts, correction feedback, and
+Leave remain in the separate panel.
 
 When content changes or the day expires before Advance, the accepted Changed
 receipt retains the current index and returns the original prefix position.

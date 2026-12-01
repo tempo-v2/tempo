@@ -294,6 +294,7 @@ export function OpeningLineBoard({
   const [visible, setVisible] = useState(!document.hidden);
   const auto = useRef(null);
   const submittedCard = useRef(null);
+  const openingHeader = useRef(null);
   const feedback = line.feedback;
   const held = !visible || overlay;
   const moving = cursor.moving || cursor.steps.length > 0;
@@ -318,6 +319,9 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     if (held) sounds.cancel();
   }, [held, sounds]);
+  useLayoutEffect(() => {
+    if (correction && !held) openingHeader.current?.scrollIntoView({ block: "nearest" });
+  }, [correction, held, line.revision]);
 
   useLayoutEffect(() => {
     if (held || (!cursor.moving && (!canStage || !cursor.steps.length || blocked))) return;
@@ -375,6 +379,7 @@ export function OpeningLineBoard({
   const acceptMove = movement => {
     if (locked || submittedCard.current === card || (correction && movement !== line.guide)) return;
     submittedCard.current = card;
+    if (correction) openingHeader.current?.scrollIntoView({ block: "nearest" });
     const [step] = playbackSteps(card.fen, [movement], card.color);
     sounds.play(step.cue);
     setCursor({ ...cursor, ...step, moving: true, submitted: card });
@@ -397,9 +402,16 @@ export function OpeningLineBoard({
     disabled={blocked || held || cursor.moving || Boolean(canStage && cursor.steps.length)}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
   const openingBoard = <>
-    <h2 className="opening-repertoire-heading">
-      {headingLabel ? `${headingLabel} · ${card.color === "black" ? "Black" : "White"}` : "Opening line"}
-    </h2>
+    <div className="opening-board-heading" ref={openingHeader}>
+      <h2 className="opening-repertoire-heading">
+        {headingLabel ? `${headingLabel} · ${card.color === "black" ? "Black" : "White"}` : "Opening line"}
+      </h2>
+      <button className="opening-correction-button" hidden={!correction} disabled={!correction || locked}
+        ref={correction ? nextButton : undefined} aria-keyshortcuts={correction ? "Space" : undefined}
+        onClick={() => acceptMove(shown)}>
+        Play shown move
+      </button>
+    </div>
     {board}
   </>;
   return <ExerciseLayout label="Study" board={openingBoard}>
@@ -417,10 +429,6 @@ export function OpeningLineBoard({
       ? <ExerciseFeedback fen={card.fen} answers={[shown]} guide
         rating={feedback.rating ?? (feedback.correct ? "Accepted reply" : "Try this move")}>
         {feedback.correct && <span>Play the saved move to continue.</span>}
-        <button ref={nextButton} aria-keyshortcuts="Space" disabled={locked}
-          onClick={() => acceptMove(shown)}>
-          Play shown move
-        </button>
         {leave}
       </ExerciseFeedback>
       : <div className="controls">
