@@ -611,6 +611,53 @@ const cases = [
       assert.deepEqual(writes.map(([, payload]) => payload.attempt), [9, 9, 10]);
     });
   }],
+  ["late_failure_cannot_restore_a_peer_acknowledged_notice", async (browser, surface) => {
+    const key = [dataset, 9, "reveal"];
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    let calls = 0;
+    const fixture = { card: single(), posts: {
+      "/api/study/answer": async route => {
+        if (++calls === 1) {
+          started.resolve();
+          await held.promise;
+          return route.fulfill({ status: 503, json: { error: "Delivery unavailable" } });
+        }
+        return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.evaluate(key => {
+        const get = IDBObjectStore.prototype.getKey;
+        IDBObjectStore.prototype.getKey = function (candidate) {
+          const request = get.call(this, candidate);
+          if (JSON.stringify(candidate) === JSON.stringify(key)) {
+            this.transaction.addEventListener("complete", () => { window.peerReconciled = request.result === undefined; });
+          }
+          return request;
+        };
+      }, key);
+      await writeStudyJournal(page, "pending", key, { version: 1, dataset, attempt: 9, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await started.promise;
+        const peer = await page.context().newPage();
+        try {
+          await peer.goto(origin);
+          await waitForJournalAcknowledgement(peer, "pending", key);
+        } finally {
+          await peer.close();
+        }
+      } finally {
+        held.resolve();
+      }
+      await page.waitForFunction(() => window.peerReconciled);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await button(page, "Retry saved command").count(), 0);
+      assert.deepEqual(writes.map(([, payload]) => payload.attempt), [9, 9]);
+    });
+  }],
   ["bounded_explicit_recovery_retains_remaining_commands", async (browser, surface) => {
     const key = attempt => [dataset, attempt, "reveal"];
     let available = false;

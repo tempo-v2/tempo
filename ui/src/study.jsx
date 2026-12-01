@@ -574,7 +574,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         cursors.failedLeave = undefined;
         await visitParked("retryPosition", async (key, entry) => {
           if (entry.applies()) return;
-          await entry.deliver();
+          try { await entry.deliver(); }
+          catch { return; } // The exact pending key is reconciled after sibling recovery.
           if (!(await entry.pending())) parked.delete(key);
         });
       }
@@ -593,13 +594,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             const key = JSON.stringify([kind, keyFor(entry)]);
             if (parked.has(key)) continue;
             try { await deliver(entry); }
-            catch (error) {
+            catch {
               parked.set(key, {
                 applies: () => applies(entry),
                 deliver: () => deliver(entry),
                 pending: () => pending(entry),
               });
-              failure ??= error;
             }
           }
         } catch (error) { failure ??= error; }
