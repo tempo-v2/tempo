@@ -511,6 +511,23 @@ const cases = [
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play"]);
     });
   }],
+  ["opening_terminal_leave", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const fixture = { card, posts: { "/api/study/opening-line": (route, intent) => {
+      assert.equal(intent.action.kind, "leave");
+      return route.fulfill({ status: 409, json: { code: "stale_attempt", error: "Stale opening run" } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const current = page.waitForResponse(response => response.url().endsWith("/api/study") && response.request().method() === "GET");
+      await button(page, "Leave line").click();
+      await current;
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 1);
+      await page.reload();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 1, "A rejected Leave clears its pending command without creating a handoff");
+    });
+  }],
   ["opening_terminal_same_revision", async (browser, surface) => {
     const card = openingCard(new Chess().fen());
     const fixture = { card, posts: { "/api/study/opening-line": route =>

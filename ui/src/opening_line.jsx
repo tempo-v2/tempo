@@ -160,24 +160,21 @@ function openingReceipt(body, { version, intent, issued }) {
 }
 
 async function postOpeningAction(entry) {
-  const { intent } = entry;
-  let view;
   try {
-    const body = await api("study/opening-line", intent, undefined, { requireJson: true });
-    view = openingReceipt(body, entry);
+    const body = await api("study/opening-line", entry.intent, undefined, { requireJson: true });
+    return openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;
+    return undefined;
   }
-  if (view === null) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
-  return view;
 }
 
-async function deliverOpeningLeave(entry) {
+async function deliverOpeningLeave(entry, key) {
   const { intent } = entry;
   if (knownOpeningLeave(intent)) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
   // A journal cursor can outlive the entry it read during another mount.
-  if (!await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
-  return postOpeningAction(entry);
+  if (!resolvedOpeningActions.has(key) && !await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
+  return settleOpeningAction(entry, key, false);
 }
 
 async function settleOpeningAction(entry, key, recovering) {
@@ -188,6 +185,10 @@ async function settleOpeningAction(entry, key, recovering) {
     resolvedOpeningActions.set(key, await postOpeningAction(entry));
   }
   const view = resolvedOpeningActions.get(key);
+  if (view === null) {
+    resolvedOpeningActions.delete(key);
+    return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
+  }
   try {
     await resolveOpeningAction(intent);
   } catch (cause) {
@@ -204,7 +205,7 @@ function deliverOpeningAction(entry, recovering = false) {
   const key = JSON.stringify([dataset, run, revision, action.kind, action.movement ?? ""]);
   let delivery = openingDeliveries.get(key);
   if (!delivery) {
-    const operation = action.kind === "leave" ? deliverOpeningLeave(entry) : settleOpeningAction(entry, key, recovering);
+    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key) : settleOpeningAction(entry, key, recovering);
     delivery = operation.finally(() => openingDeliveries.delete(key));
     openingDeliveries.set(key, delivery);
   }
