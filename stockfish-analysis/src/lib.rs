@@ -156,20 +156,27 @@ impl Stockfish {
         depth_range: std::ops::RangeInclusive<u8>,
         cancel: impl Future<Output = ()>,
     ) -> Result<Analysis, Error> {
-        let (board, mut search) = Search::validate(Request {
-            fen,
-            options: Options {
-                coverage: Coverage::All {},
-                depth: *depth_range.end(),
-            },
-        })?;
-        if *depth_range.start() == 0 || depth_range.is_empty() {
+        let (board, search) = Search::quick(fen, &depth_range)?;
+        self.run(board, search, deadline, cancel).await
+    }
+
+    pub async fn quick_root_pair_until(
+        &self,
+        [first, second]: [String; 2],
+        deadline: Instant,
+        depth_range: std::ops::RangeInclusive<u8>,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<[Analysis; 2], Error> {
+        let positions = [
+            Search::quick(first, &depth_range)?,
+            Search::quick(second, &depth_range)?,
+        ];
+        if positions.iter().any(|(_, search)| search.lines == 0) {
             return Err(Error::InvalidRequest {
-                reason: "invalid quick depth range",
+                reason: "expected two playable solver positions",
             });
         }
-        search.quick_min_depth = Some(*depth_range.start());
-        self.run(board, search, deadline, cancel).await
+        self.run_positions(positions, deadline, cancel).await
     }
 
     async fn run(
@@ -193,6 +200,21 @@ impl Stockfish {
                 },
             });
         }
+        let [result] = self
+            .run_positions([(board, search)], deadline, cancel)
+            .await?;
+        Ok(result)
+    }
+
+    async fn run_positions<const N: usize>(
+        &self,
+        positions: [(Chess, Search); N],
+        deadline: Instant,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<[Analysis; N], Error> {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
         let slot = self
             .slot
             .clone()
@@ -210,7 +232,7 @@ impl Stockfish {
                     .build()
                     .map_err(|_| Error::EngineUnavailable)
                     .and_then(|worker| {
-                        worker.block_on(uci::analyze(&executable, board, search, deadline, async {
+                        worker.block_on(uci::analyze(&executable, positions, deadline, async {
                             tokio::select! {
                                 _ = &mut cancelled => {}
                                 _ = reply.closed() => {}
@@ -242,6 +264,23 @@ struct Search {
 }
 
 impl Search {
+    fn quick(fen: String, depth: &std::ops::RangeInclusive<u8>) -> Result<(Chess, Self), Error> {
+        if *depth.start() == 0 || depth.is_empty() {
+            return Err(Error::InvalidRequest {
+                reason: "invalid quick depth range",
+            });
+        }
+        let (board, mut search) = Self::validate(Request {
+            fen,
+            options: Options {
+                coverage: Coverage::All {},
+                depth: *depth.end(),
+            },
+        })?;
+        search.quick_min_depth = Some(*depth.start());
+        Ok((board, search))
+    }
+
     fn validate(Request { fen, options }: Request) -> Result<(Chess, Search), Error> {
         let invalid = |reason| Error::InvalidRequest { reason };
         let fields = fen.split_ascii_whitespace();

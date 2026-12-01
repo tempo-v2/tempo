@@ -303,7 +303,7 @@ function useOpeningLabel(dataset, run, overlay) {
 }
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, children,
+  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, isHandoff, children,
 }) {
   const line = card.opening;
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -316,13 +316,20 @@ export function OpeningLineBoard({
     const boardRegion = openingBoardRegion.current;
     if (!boardRegion) return;
     const height = window.visualViewport?.height ?? window.innerHeight;
-    const target = boardRegion.getBoundingClientRect().height <= height ? boardRegion : openingHeader.current;
-    target?.scrollIntoView({ block: "nearest" });
+    const board = boardRegion.getBoundingClientRect();
+    const headingTop = openingHeader.current?.getBoundingClientRect().top ?? board.top;
+    if (board.bottom - headingTop <= height) {
+      const offset = board.bottom > height ? board.bottom - height : Math.min(0, headingTop);
+      if (offset) window.scrollBy({ top: offset, behavior: "instant" });
+    } else {
+      (board.height <= height ? boardRegion : openingHeader.current)?.scrollIntoView({ block: "nearest" });
+    }
   }, []);
   const feedback = line.feedback;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
   const replay = ["replay", "show"].includes(line.role);
+  const blind = line.phase === "prompt" && !replay && line.role !== "teach";
   const interactive = line.phase === "prompt" && !replay || correction;
   const { arrival } = line;
   const motion = useBoardPlayback({
@@ -338,7 +345,7 @@ export function OpeningLineBoard({
         step.move.color === card.color[0] ? "move-self" : "move-opponent"));
     },
   });
-  const { held, moving } = motion;
+  const { held, moving, animating } = motion;
   const label = useOpeningLabel(card.dataset, line.run, overlay);
   const locked = held || blocked || moving || !interactive || motion.previewed;
 
@@ -349,11 +356,12 @@ export function OpeningLineBoard({
     const boardRegion = openingBoardRegion.current;
     if (locked || !boardRegion || document.hidden) return;
     alignOpeningBoard();
-    // The board can set its initial size after the ready view has committed.
+    // A delayed repertoire label can resize the heading without resizing the board.
     const observer = new ResizeObserver(() => {
       if (!document.hidden) alignOpeningBoard();
     });
     observer.observe(boardRegion);
+    if (openingHeader.current) observer.observe(openingHeader.current);
     return () => observer.disconnect();
   }, [alignOpeningBoard, locked, line.revision]);
 
@@ -404,41 +412,42 @@ export function OpeningLineBoard({
     promotionTarget={promotionTarget} shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
-    disabled={blocked || held || moving}
+    disabled={blocked || held || animating || motion.queued}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
-  const openingBoard = <div ref={openingBoardRegion}>
-    <div className="opening-board-heading" ref={openingHeader}>
-      <h2 className="opening-repertoire-heading">
-        {label || "Opening line"} · {card.color === "black" ? "Black" : "White"}
-      </h2>
-      <button className="opening-correction-button" hidden={!correction} disabled={!correction || locked}
-        ref={correction ? nextButton : undefined} aria-keyshortcuts={correction ? "Space" : undefined}
-        onClick={() => acceptMove(shown)}>
-        Play shown move
-      </button>
-    </div>
-    {board}
+  const context = <div className="opening-board-heading" ref={openingHeader}>
+    <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
+    <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
   </div>;
-  return <ExerciseLayout label="Study" board={openingBoard}>
-    {heading}
-    {!changed && instruction && <p className="opening-instruction">{instruction}</p>}
-    <div ref={setPromotionTarget} />
-    {children}
-    {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&
-      <ExerciseFeedback fen={feedback.before} answers={[feedback.moves[0]]} rating={feedback.rating} />}
-    {!complete && (line.phase === "correction"
-      ? <ExerciseFeedback fen={card.fen} answers={[shown]} guide
-        rating={feedback.rating ?? (feedback.correct ? "Accepted reply" : "Try this move")}>
-        {feedback.correct && <span>Play the saved move to continue.</span>}
-        {leave}
-      </ExerciseFeedback>
-      : <div className="controls">
-      {line.phase === "prompt" && !replay && <>
-        <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal answer</button>
+  return <ExerciseLayout label="Study" top={heading} context={context}
+    board={<div ref={openingBoardRegion}>{board}</div>}>
+    <div className="study-action">
+      {isHandoff && !changed && !correction && (line.revision === 0 || replay || moving) &&
+        <p className="study-action-state" role="status">Next opening move</p>}
+      {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
+      <div ref={setPromotionTarget} />
+      {children}
+      {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&
+        <ExerciseFeedback fen={feedback.before} answers={[feedback.moves[0]]} rating={feedback.rating} />}
+      {correction && <>
+        <strong className="study-action-state" role="status">
+          {feedback.rating === "Again" ? "Marked for review" : feedback.rating ?? (feedback.correct ? "Accepted reply" : "Try this move")}
+        </strong>
+        <h3>Your repertoire move is {play(new Chess(card.fen), shown).san}.</h3>
+        <div className="controls">
+          <button className="primary" disabled={locked} ref={nextButton} aria-keyshortcuts="Space"
+            onClick={() => acceptMove(shown)}>Play shown move</button>
+          {leave}
+        </div>
       </>}
-      {changed && <span role="status">Opening work changed. Return to Study to continue.</span>}
-      {leave}
-    </div>)}
+      {!complete && !correction && <>
+        {blind && <p>Reveal shows the saved move and marks this move for review.</p>}
+        {changed && <p role="status">Opening work changed. Return to Study to continue.</p>}
+        <div className="controls">
+          {blind && <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal answer</button>}
+          {leave}
+        </div>
+      </>}
+    </div>
     {departure && <p>{departure.note}</p>}
   </ExerciseLayout>;
 }

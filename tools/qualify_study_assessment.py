@@ -2,6 +2,7 @@
 """Check current Study assessment ownership using a disposable opening fixture."""
 
 from contextlib import closing
+from copy import deepcopy
 import json
 from pathlib import Path
 import sqlite3
@@ -53,10 +54,11 @@ def main(candidate):
         root = Path(directory)
         database = root / "trial.sqlite3"
         opening = root / "opening.json"
+        moves = ["e2e4", "e7e5", "g1f3", "b8c6"]
         opening.write_text(json.dumps({
             "name": "Assessment fixture",
             "color": "black",
-            "route": {"fen": "", "moves": ["e2e4", "e7e5", "g1f3", "b8c6"]},
+            "route": {"fen": "", "moves": moves},
         }))
         subprocess.run([candidate, "import-content", database, "opening", opening],
                        check=True, capture_output=True, text=True, timeout=30)
@@ -78,6 +80,12 @@ def main(candidate):
             second = wait(lambda: tempo.request("/api/study/next", {"after": None, "dataset": dataset}), bool)
             assert second["activity_mode"] == "opening_line", second
             assert second["opening"]["run"] != first["opening"]["run"], second
+            assert second["opening"]["arrival"] == {
+                "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                "moves": moves[:1],
+            }, second
+            settled_second = deepcopy(second)
+            del settled_second["opening"]["arrival"]
             [(target_attempt,)] = sql(database, "SELECT attempt FROM opening_session_run WHERE id=?",
                                       (second["opening"]["run"],))
 
@@ -92,7 +100,7 @@ def main(candidate):
                 forged = {"dataset": dataset, "attempt": attempt, "played": None}
                 wrong_surface(lambda: tempo.request("/api/study/answer", forged))
             assert tempo.request("/api/study/opening-line", first_command) == accepted
-            assert tempo.request("/api/study") == second
+            assert tempo.request("/api/study") == settled_second
             assert study_state(database) == previous
 
             target = known_moves[second["opening"]["prompts"] - 1]

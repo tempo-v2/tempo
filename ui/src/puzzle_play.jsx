@@ -13,7 +13,7 @@ const endpoint = {
   tactics: "tactics/plays/move",
   study: "study/puzzle-move",
 };
-const terminalErrors = ["stale_attempt", "stale_dataset", "answer_conflict", "illegal_move", "pack_changed"];
+const terminalErrors = ["stale_attempt", "answer_conflict", "illegal_move", "pack_changed"];
 
 export function decodePuzzle(value, scope, intent, issuedFen) {
   const failed = "The puzzle reply was incomplete. Retry.";
@@ -101,26 +101,25 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
   return reply;
 }
 
-async function sendPuzzleAction(scope, command, onAccepted) {
-  await savePuzzleCommand(scope, command);
-  return deliverPuzzleCommand(scope, command, onAccepted);
-}
-
 export async function recoverPuzzleActions(scope, {
-  active, start, onAccepted, onFailure, onActiveChecked, onStartChecked, signal, scanRemaining = false,
+  dataset, active, play, start, skip, onAccepted, onFailure, signal,
   deliverCommand = (command, accepted) => deliverPuzzleCommand(scope, command, accepted),
 }) {
   const activeEntry = active && !active.result && await nextPuzzleCommand(scope, undefined, active.dataset, active);
+  const address = play === undefined ? undefined : { play };
   let predecessor;
   let predecessorReadable = true;
-  try { predecessor = preparePuzzleCommandImport(scope); }
+  try { predecessor = preparePuzzleCommandImport(scope, dataset, active ?? address, start); }
   catch (error) { predecessorReadable = false; onFailure(error); }
   async function deliver(command) {
     try {
       await deliverCommand(command, onAccepted);
       return true;
     }
-    catch (error) { onFailure(error, command); }
+    catch (error) {
+      if (error.code === "stale_dataset") throw error;
+      onFailure(error, command);
+    }
   }
   function clearPredecessor() {
     try { predecessor.clear(); }
@@ -140,30 +139,21 @@ export async function recoverPuzzleActions(scope, {
     try { saved = await predecessor.save(); }
     catch (error) { onFailure(error, predecessor.command); predecessor = null; return; }
     clearPredecessor();
-    if (saved && !signal.aborted) return deliver(saved);
-  }
-  let settledActive = false;
-  let activeKey = activeEntry?.key;
-  if (signal.aborted) return;
-  if (activeEntry) {
-    settledActive = await deliverSaved(activeEntry);
-  } else if (active && !active.result && predecessor?.matchesMove(active)) {
-    activeKey = predecessor.key;
-    settledActive = await deliverPredecessor();
+    if (!signal.aborted) return saved ? deliver(saved) : true;
   }
   if (signal.aborted) return;
-  await onActiveChecked?.(settledActive);
-  if (!scanRemaining) return;
-  let startKey;
+  if (active) {
+    if (activeEntry) return deliverSaved(activeEntry);
+    if (!active.result && predecessor?.matchesMove(active)) return deliverPredecessor();
+    return false;
+  }
   if (start && !signal.aborted) {
     const entry = await savedPuzzleStart(start);
     let settled = predecessorReadable;
     if (entry) {
-      startKey = entry.key;
       if (!signal.aborted) settled = await deliverSaved(entry);
     } else if (predecessor?.command.kind === "start" && predecessor.command.intent.dataset === start.dataset &&
         predecessor.command.intent.request === start.request) {
-      startKey = predecessor.key;
       if (predecessor.command.intent.revision === start.revision) {
         if (!signal.aborted) settled = await deliverPredecessor();
       } else {
@@ -172,23 +162,22 @@ export async function recoverPuzzleActions(scope, {
         settled = false;
       }
     }
-    if (signal.aborted) return;
-    await onStartChecked(settled);
+    return settled;
   }
   let entry;
-  while (!signal.aborted && (entry = await nextPuzzleCommand(scope, entry?.key)) && !signal.aborted) {
-    if (activeKey && indexedDB.cmp(activeKey, entry.key) === 0) continue;
-    if (startKey && indexedDB.cmp(startKey, entry.key) === 0) continue;
+  while (!signal.aborted && (entry = await nextPuzzleCommand(scope, entry?.key, dataset, address)) && !signal.aborted) {
+    if (skip?.(entry.command)) continue;
     await deliverSaved(entry);
   }
-  if (predecessor && !signal.aborted) await deliverPredecessor();
+  if (predecessor && !signal.aborted && !skip?.(predecessor.command)) await deliverPredecessor();
 }
 
-export function startPuzzle(intent, onAccepted) {
-  return sendPuzzleAction("tactics", { kind: "start", intent }, onAccepted);
+export async function startPuzzle(intent, deliverCommand) {
+  const command = await savePuzzleCommand("tactics", { kind: "start", intent });
+  return deliverCommand(command);
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, blocked = false, holdContinuation }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, deliverCommand, blocked = false, holdContinuation }) {
   const [delivery, setDelivery] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const inFlight = useRef(null);
@@ -236,7 +225,8 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
           sounds.play(moveCue(play(board, played), board));
         }
       }
-      const next = await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
+      const next = deliverCommand ? await deliverCommand(saved) :
+        await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
       if (!isCurrent()) return;
       if (next) {
         if (next.result?.rating === "Again") {
@@ -277,8 +267,9 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     onMove={finished ? undefined : move} locked={blocked || pending || Boolean(issue)} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
     onClick={() => run(addressedDelivery.operation.retry)}>Retry</button></span>;
-  return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board}>
-    {heading}
+  return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board}
+    top={scope === "study" ? heading : undefined}>
+    {scope !== "study" && heading}
     {!finished && <h2>{view.color === "white" ? "White to move" : "Black to move"}</h2>}
     <div ref={setPromotionTarget} />
     {finished

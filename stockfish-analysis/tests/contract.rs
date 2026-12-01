@@ -385,6 +385,75 @@ async fn quick_roots_share_the_physical_slot_and_reap_on_deadline() {
     assert_dead(&pid);
 }
 
+#[tokio::test]
+async fn quick_pair_uses_one_process_and_holds_slot_through_second_search_cancellation() {
+    let fixture = Fixture::new(
+        r#"printf '%s\n' "$$" >> "${0%/*}/starts"
+printf 'id name Stockfish fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        ucinewgame) next=1 ;;
+        go*)
+            if [ "$next" = 1 ]; then
+                printf '%s\n' "$$" > "${0%/*}/second"
+                exec /bin/sleep 30
+            fi
+            printf 'info depth 6 multipv 1 score cp 20 pv d8g5\n'
+            printf 'info depth 6 multipv 2 score cp 15 pv g7f6\n'
+            printf 'info depth 6 multipv 3 score cp 9 pv g7h8\n'
+            printf 'bestmove d8g5\n'
+            ;;
+    esac
+done"#,
+    );
+    let stockfish = fixture.stockfish();
+    let worker = stockfish.clone();
+    let (stop, cancelled) = tokio::sync::oneshot::channel();
+    let pair = tokio::spawn(async move {
+        worker
+            .quick_root_pair_until(
+                [THREE_ROOTS.into(), THREE_ROOTS.into()],
+                Instant::now() + Duration::from_secs(3),
+                6..=12,
+                async { cancelled.await.unwrap() },
+            )
+            .await
+    });
+    let first_pid = fixture.pid().await;
+    let second_pid = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(contents) = fs::read_to_string(fixture.path.join("second"))
+                && !contents.trim().is_empty()
+            {
+                break contents.trim().to_string();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        second_pid, first_pid,
+        "Both searches must use the same engine"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.path.join("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(quick(&stockfish).await, Err(Error::Busy));
+    stop.send(()).unwrap();
+    assert_eq!(pair.await.unwrap(), Err(Error::Cancelled));
+    assert_dead(&first_pid);
+    assert!(matches!(
+        quick(&stockfish).await,
+        Ok(Analysis::Evaluated { depth: 6, .. })
+    ));
+}
+
 fn start() -> Request {
     Request {
         fen: START.to_string(),

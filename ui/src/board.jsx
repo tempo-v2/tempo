@@ -81,7 +81,7 @@ function sameBoardView(a, b) {
     a?.version === b?.version && a?.fen === b?.fen;
 }
 
-export function useBoardPlayback(view, { pauseMs, overlay, blocked, onStep }) {
+export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = true, onStep }) {
   const [cursor, setCursor] = useState(() => presentBoard(view));
   const [visible, setVisible] = useState(() => !document.hidden);
   const pieceGlideMs = useContext(PieceGlideContext);
@@ -98,7 +98,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, onStep }) {
   }, []);
 
   useLayoutEffect(() => {
-    if (held || (!animating && (!cursor.steps.length || blocked))) return;
+    if (held || (!animating && (!canStage || !cursor.steps.length || blocked))) return;
     let frame;
     let timer;
     if (animating) {
@@ -119,7 +119,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, onStep }) {
       }, pauseMs);
     }
     return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
-  }, [animating, blocked, cursor, duration, held, pauseMs]);
+  }, [animating, blocked, canStage, cursor, duration, held, pauseMs]);
 
   // React rerenders before committing children. The reply's final FEN never
   // reaches Core ahead of the staged position.
@@ -136,7 +136,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, onStep }) {
   }
 
   return {
-    held, moving, preview, previewed: cursor.previewed, fen: cursor.fen,
+    held, moving, animating, queued: cursor.steps.length > 0, preview, previewed: cursor.previewed, fen: cursor.fen,
     boardProps: cursor.fen && {
       key: cursor.key, identity: cursor.view.identity, game: new Chess(cursor.fen),
       lastMove: cursor.lastMove, animationDurationMs: duration,
@@ -148,6 +148,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const ref = useRef(null);
+  const firstPromotion = useRef(null);
   const fen = game.fen();
   const destinations = useMemo(() => {
     const result = new Map();
@@ -161,25 +162,46 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   }, [legal]);
   const key = identity + fen;
   const choices = !locked && onMove && promotion?.key === key ? promotion.choices : null;
+  const defaultPromotion = choices?.find(move => move[4] === "q") ?? choices?.[0];
+  const promotionSpaceTarget = useRef(null);
   useLayoutEffect(() => {
     if (locked || !onMove) setPromotion(null);
   }, [locked, Boolean(onMove)]);
+  useLayoutEffect(() => {
+    promotionSpaceTarget.current = null;
+    if (choices) firstPromotion.current?.focus();
+  }, [choices]);
   const turn = game.turn() === "w" ? "white" : "black";
-  const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to">
+  const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to"
+    onKeyDown={event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      // The board can open these controls and move focus during keydown.
+      if (event.repeat) event.preventDefault();
+      else if (event.key === " ") promotionSpaceTarget.current = event.target;
+    }}
+    onKeyUp={event => {
+      if (event.key !== " ") return;
+      if (promotionSpaceTarget.current !== event.target) event.preventDefault();
+      promotionSpaceTarget.current = null;
+    }}>
     {choices.map((move) => {
       const { role, label } = promotions[move[4]];
-      return <button key={move} onClick={() => {
+      return <button key={move} ref={move === defaultPromotion ? firstPromotion : undefined} onClick={() => {
         ref.current?.previewPromotion(move.slice(2, 4), role);
         setPromotion(null);
         onMove(move);
       }}>{label}</button>;
     })}
-    <button onClick={() => { setPromotion(null); ref.current?.clearInput(); }}>Cancel</button>
+    <button onClick={() => {
+      setPromotion(null);
+      ref.current?.clearInput();
+      ref.current?.focus();
+    }}>Cancel</button>
   </div>;
   return <div className="board-shell">
     <Board ref={ref} animationDurationMs={animationDurationMs ?? pieceGlideMs} positionIdentity={key} positionRevision={0} fen={fen}
       orientation={orientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
-      mode="legal" readOnly={!onMove} locked={locked || Boolean(choices)}
+      mode="legal" keyboardMoves={Boolean(onMove)} readOnly={!onMove} locked={locked || Boolean(choices)}
       retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={570}
       destinations={destinations}
       onRejectedMove={onRejectedMove}

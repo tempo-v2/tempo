@@ -53,11 +53,12 @@ function sameStartIntent(left, right) {
   return left.puzzle === right.puzzle && left.revision === right.revision && left.practice === right.practice;
 }
 
-export async function savePuzzleCommand(scope, command, guardDecision = false) {
+export async function savePuzzleCommand(scope, command, guardDecision = false, beforeInspect) {
   const key = commandKey(scope, command);
   let saved = guardDecision ? undefined : command;
   await pending("readwrite", (store, transaction) => {
     if (guardDecision) {
+      if (beforeInspect && !beforeInspect()) return;
       admitStudyDecision(store, key.slice(0, 5), key, retained => {
         if (!retained) store.put(command, key);
         saved = retained ?? command;
@@ -78,6 +79,11 @@ export async function savePuzzleCommand(scope, command, guardDecision = false) {
   return saved;
 }
 
+export function hasPendingPuzzleCommand(scope, command) {
+  return pending("readonly", store => store.getKey(commandKey(scope, command)))
+    .then(key => key !== undefined);
+}
+
 export function resolvePuzzleCommand(scope, command) {
   const key = commandKey(scope, command);
   return pending("readwrite", (store) => store.delete(key));
@@ -85,8 +91,8 @@ export function resolvePuzzleCommand(scope, command) {
 
 export async function nextPuzzleCommand(scope, after, dataset, decision) {
   // The array prefix limits recovery to the mounting controller's surface.
-  const prefix = decision ? [scope, dataset, "move", decision.play, decision.step]
-    : dataset ? [scope, dataset] : [scope];
+  const prefix = decision ? [scope, dataset, "move", decision.play] : dataset ? [scope, dataset] : [scope];
+  if (decision?.step !== undefined) prefix.push(decision.step);
   const range = IDBKeyRange.bound(after ?? prefix, [...prefix, []], true, true);
   const [command] = await pending("readonly", (store) => store.getAll(range, 1));
   return command ? { command, key: commandKey(scope, command) } : null;
@@ -102,25 +108,27 @@ export async function savedPuzzleStart({ dataset, request, revision }) {
   return { command, key };
 }
 
-export function preparePuzzleCommandImport(scope, dataset, decision) {
+export function preparePuzzleCommandImport(scope, dataset, decision, start) {
   const scalar = `tempo.lichess.v1.${scope}`;
   const previous = sessionStorage.getItem(scalar);
   if (!previous) return;
   let command;
   try { command = JSON.parse(previous); }
   catch (error) {
-    if (!decision) throw error;
+    if (!decision && !start) throw error;
     return;
   }
   if (dataset && command?.intent?.dataset !== dataset) return;
-  if (decision && (command.intent.play !== decision.play || command.intent.step !== decision.step)) return;
+  if (start && (command?.kind !== "start" || command.intent.request !== start.request)) return;
+  if (decision && (command.intent.play !== decision.play ||
+      (decision.step !== undefined && command.intent.step !== decision.step))) return;
   return {
     key: commandKey(scope, command),
     command,
     matchesMove: view => command.kind === "move" && command.intent.dataset === view.dataset &&
       command.intent.play === view.play && command.intent.step === view.step,
-    save: () => sessionStorage.getItem(scalar) === previous
-      ? savePuzzleCommand(scope, command, command.kind === "move") : null,
+    save: beforeInspect => sessionStorage.getItem(scalar) === previous
+      ? savePuzzleCommand(scope, command, command.kind === "move", beforeInspect) : null,
     checkDuplicate: retained => {
       if (retained && command.kind === "start" && !sameStartIntent(retained.intent, command.intent)) {
         throw new Error("Saved puzzle starts disagree for the same request. Retry.");
@@ -130,10 +138,10 @@ export function preparePuzzleCommandImport(scope, dataset, decision) {
   };
 }
 
-export async function importPuzzleCommand(scope, dataset, decision) {
+export async function importPuzzleCommand(scope, dataset, decision, beforeInspect) {
   const previous = preparePuzzleCommandImport(scope, dataset, decision);
   if (!previous) return;
-  try { await previous.save(); }
+  try { await previous.save(beforeInspect); }
   catch (error) {
     if (error instanceof SavedStudyDecision) return;
     throw error;

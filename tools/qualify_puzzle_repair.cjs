@@ -172,6 +172,7 @@ async function qualify() {
     await page.reload();
     const retrySaved = page.getByRole("button", { name: "Retry saved command", exact: true });
     await retrySaved.waitFor();
+    await page.getByRole("status").filter({ hasText: "A saved Study command is still pending." }).waitFor();
     await page.getByRole("button", { name: "Reveal answer", exact: true }).and(page.locator(":enabled")).waitFor();
     let next;
     await until(async () => (next = await readStudy()) !== null);
@@ -203,7 +204,8 @@ async function qualify() {
     ));
     await captureDialog.getByRole("button", { name: "Retry save" }).click();
     assert.deepEqual(await (await captured).json(), oldCaptureReceipt);
-    await captureDialog.getByText("Saved", { exact: true }).waitFor();
+    await captureDialog.getByText("Puzzle saved", { exact: true }).waitFor();
+    await captureDialog.getByRole("button", { name: "View in Puzzle library", exact: true }).waitFor();
     assert.equal(resentOversized, false);
     await captureDialog.getByRole("button", { name: "Close", exact: true }).click();
     await until(async () => JSON.stringify(await journal(page)) === JSON.stringify([unrelatedKey]));

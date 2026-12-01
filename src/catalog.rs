@@ -412,11 +412,20 @@ pub fn existing_repertoire(db: &Connection, id: &str, color: &str) -> Result<()>
 }
 
 #[derive(Debug)]
-pub struct OpeningConflict(String);
+pub struct OpeningConflict {
+    message: String,
+    pub replies: Option<ConflictingReplies>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConflictingReplies {
+    saved: String,
+    proposed: String,
+}
 
 impl std::fmt::Display for OpeningConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -482,6 +491,20 @@ pub(crate) struct OpeningCard {
     pub(crate) fen: String,
     pub(crate) answers: String,
     pub(crate) context: String,
+}
+
+fn reply_san(fen: &str, answers: &str) -> Option<String> {
+    let [movement]: [String; 1] = serde_json::from_str(answers).ok()?;
+    let board = chess::position(fen).ok()?;
+    let movement = chess::parse_move(&board, &movement).ok()?;
+    Some(pgn_reader::SanPlus::from_move(board, movement).to_string())
+}
+
+fn conflicting_replies(card: &OpeningCard, saved: &str) -> Option<ConflictingReplies> {
+    Some(ConflictingReplies {
+        saved: reply_san(&card.fen, saved)?,
+        proposed: reply_san(&card.fen, &card.answers)?,
+    })
 }
 
 fn canonical_opening_route(
@@ -698,7 +721,8 @@ fn apply_opening_cards(
             (&repertoire, &plan.color),
             |row| row.get::<_, bool>(0),
         )?;
-    let mut pending = std::collections::HashMap::new();
+    let mut pending: std::collections::HashMap<String, (String, &OpeningCard)> =
+        std::collections::HashMap::new();
     for card in cards {
         let card_id = chess::id(&[
             "opening-card-v1",
@@ -707,26 +731,50 @@ fn apply_opening_cards(
             &card.version,
         ]);
         let prior = db.query_row(
-            "SELECT id,quarantined FROM cards WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND opening_retired=0
+            "SELECT id,quarantined,answers FROM cards WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND opening_retired=0
              ORDER BY quarantined LIMIT 1",
             params![repertoire,card.position],
-            |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?)),
+            |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?,row.get::<_,String>(2)?)),
         ).optional()?;
-        if prior.as_ref().is_some_and(|(_, quarantined)| *quarantined) {
-            return Err(OpeningConflict(format!(
-                "Move {}: this repertoire has conflicting replies at this position awaiting resolution.", card.ply
-            )).into());
-        }
-        let earlier = prior
+        if prior
             .as_ref()
-            .map(|(id, _)| id)
-            .or_else(|| pending.get(&card.position).map(|(id, _)| id));
-        if let Some(earlier) = earlier {
-            if earlier != &card_id {
-                return Err(OpeningConflict(format!(
-                    "Move {}: this repertoire already has a different reply at this position.",
-                    card.ply
-                ))
+            .is_some_and(|(_, quarantined, _)| *quarantined)
+        {
+            return Err(OpeningConflict {
+                message: format!("Move {}: this repertoire has conflicting replies at this position awaiting resolution.", card.ply),
+                replies: None,
+            }.into());
+        }
+        if let Some((saved_id, _, answers)) = prior {
+            if saved_id != card_id {
+                return Err(OpeningConflict {
+                    message: format!(
+                        "Move {}: this repertoire already has a different reply at this position.",
+                        card.ply
+                    ),
+                    replies: conflicting_replies(card, &answers),
+                }
+                .into());
+            }
+        } else if let Some((earlier_id, earlier)) = pending.get(&card.position) {
+            if *earlier_id != card_id {
+                let message = match (
+                    reply_san(&card.fen, &earlier.answers),
+                    reply_san(&card.fen, &card.answers),
+                ) {
+                    (Some(earlier), Some(proposed)) => format!(
+                        "Move {} returns to a position where this line played {earlier}. This move proposes {proposed}.",
+                        card.ply
+                    ),
+                    _ => format!(
+                        "Move {}: the submitted line has two different replies at this position.",
+                        card.ply
+                    ),
+                };
+                return Err(OpeningConflict {
+                    message,
+                    replies: None,
+                }
                 .into());
             }
         } else {
@@ -1181,6 +1229,77 @@ pub fn comparison_reply_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn opening_save_explains_reply_conflicts_by_source() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("openings.sqlite3");
+        let db = crate::db::Database::init(&database)?;
+        let observer = crate::db::Database::read(&database)?;
+        let data_version =
+            || observer.pragma_query_value(None, "data_version", |row| row.get::<_, u64>(0));
+        let runtime = std::sync::Arc::new(crate::Runtime::new(
+            database,
+            crate::writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(
+            axum::serve(listener, crate::router(directory.path(), port, runtime)).into_future(),
+        );
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()?;
+            let endpoint = format!("http://127.0.0.1:{port}/api/openings");
+            let post = |body: serde_json::Value| client.post(&endpoint).json(&body).send();
+            let mut draft = serde_json::json!({
+                "name": "Return to the starting position",
+                "color": "white",
+                "route": {"fen": "", "moves": ["g1f3", "g8f6", "f3g1", "f6g8", "e2e4"]},
+                "destination": {"kind": "new"}
+            });
+            let before = data_version()?;
+            let conflict = post(draft.clone()).await?;
+            assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+            let conflict: serde_json::Value = conflict.json().await?;
+            assert_eq!(conflict["code"], "opening_reply_conflict");
+            assert_eq!(
+                conflict["error"],
+                "Move 3 returns to a position where this line played Nf3. This move proposes e4."
+            );
+            assert!(conflict.get("replies").is_none());
+            assert_eq!(data_version()?, before);
+
+            let saved: serde_json::Value = post(serde_json::json!({
+                "name": "Saved repertoire",
+                "color": "white",
+                "route": {"fen": "", "moves": ["e2e4"]},
+                "destination": {"kind": "new"}
+            }))
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+            draft["destination"] =
+                serde_json::json!({"kind": "existing", "repertoire_id": saved["id"]});
+            let before = data_version()?;
+            let conflict = post(draft).await?;
+            assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+            let conflict: serde_json::Value = conflict.json().await?;
+            assert_eq!(conflict["code"], "opening_reply_conflict");
+            assert_eq!(
+                conflict["replies"],
+                serde_json::json!({"saved": "e4", "proposed": "Nf3"})
+            );
+            assert_eq!(data_version()?, before);
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
 
     #[test]
     fn opening_replay_uses_canonical_moves_and_preserves_the_saved_title() -> Result<()> {

@@ -115,7 +115,7 @@ pub async fn evaluate(
     forward(endpoint, request, Instant::now() + Duration::from_secs(5))
         .await
         .unwrap_or_else(|failure| match failure {
-            wire::QuickRootsReply::Busy => wire::EngineReply::Busy,
+            wire::QuickRootsReply::Busy {} => wire::EngineReply::Busy,
             _ => wire::EngineReply::Unavailable,
         })
 }
@@ -137,7 +137,7 @@ pub async fn compare_replies(
     )
     .await
     .unwrap_or_else(|failure| match failure {
-        wire::QuickRootsReply::Busy => wire::ReplyComparison::Busy,
+        wire::QuickRootsReply::Busy {} => wire::ReplyComparison::Busy,
         _ => wire::ReplyComparison::Unavailable,
     })
 }
@@ -160,6 +160,29 @@ pub async fn quick_roots(
     .unwrap_or_else(|failure| failure)
 }
 
+pub async fn quick_root_pair(
+    endpoint: Option<&Endpoint>,
+    [fen, second_fen]: [String; 2],
+    deadline: Instant,
+) -> Result<[wire::QuickRootsReply; 2], wire::QuickRootsReply> {
+    let reply = forward(
+        endpoint,
+        wire::EngineRequest {
+            fen,
+            mode: wire::EngineMode::QuickRootPair {
+                second_fen,
+                remaining_ms: 0,
+            },
+        },
+        deadline,
+    )
+    .await?;
+    match reply {
+        wire::QuickRootPairReply::Compared { frames } => Ok(frames),
+        wire::QuickRootPairReply::Failure(failure) => Err(failure),
+    }
+}
+
 async fn forward<T: serde::de::DeserializeOwned>(
     endpoint: Option<&Endpoint>,
     mut request: wire::EngineRequest,
@@ -167,32 +190,37 @@ async fn forward<T: serde::de::DeserializeOwned>(
 ) -> Result<T, wire::QuickRootsReply> {
     use wire::QuickRootsReply::{Busy, Invalid, Malformed, TimedOut, Unavailable};
 
-    let endpoint = endpoint.ok_or(Unavailable)?;
-    let _permit = SLOT.try_acquire().map_err(|_| Busy)?;
+    let endpoint = endpoint.ok_or(Unavailable {})?;
+    let _permit = SLOT.try_acquire().map_err(|_| Busy {})?;
     timeout_at(deadline, async {
-        let mut stream = endpoint.connect().await.map_err(|_| Unavailable)?;
-        if let wire::EngineMode::QuickRoots { remaining_ms } = &mut request.mode {
+        let mut stream = endpoint.connect().await.map_err(|_| Unavailable {})?;
+        if let wire::EngineMode::QuickRoots { remaining_ms }
+        | wire::EngineMode::QuickRootPair { remaining_ms, .. } = &mut request.mode
+        {
             *remaining_ms = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .min(u128::from(wire::QUICK_MAX_MILLIS)) as u16;
             if *remaining_ms == 0 {
-                return Err(TimedOut);
+                return Err(TimedOut {});
             }
         }
-        let mut message = serde_json::to_vec(&request).map_err(|_| Invalid)?;
+        let mut message = serde_json::to_vec(&request).map_err(|_| Invalid {})?;
         message.push(b'\n');
         if message.len() > wire::ENGINE_REQUEST_BYTES {
-            return Err(Invalid);
+            return Err(Invalid {});
         }
-        stream.write_all(&message).await.map_err(|_| Unavailable)?;
+        stream
+            .write_all(&message)
+            .await
+            .map_err(|_| Unavailable {})?;
         wire::read::<T>(&mut stream)
             .await
             .map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidData if error.get_ref().is_some() => Malformed,
-                _ => Unavailable,
+                io::ErrorKind::InvalidData if error.get_ref().is_some() => Malformed {},
+                _ => Unavailable {},
             })
     })
     .await
-    .map_err(|_| TimedOut)?
+    .map_err(|_| TimedOut {})?
 }

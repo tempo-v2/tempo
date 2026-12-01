@@ -320,7 +320,14 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if self.0.is::<catalog::OpeningConflict>() || self.0.is::<gap_edit::Conflicts>() {
+        if let Some(conflict) = self.0.downcast_ref::<catalog::OpeningConflict>() {
+            let mut reply = json!({"code":"opening_reply_conflict","error":conflict.to_string()});
+            if let Some(replies) = &conflict.replies {
+                reply["replies"] = json!(replies);
+            }
+            return (StatusCode::CONFLICT, Json(reply)).into_response();
+        }
+        if self.0.is::<gap_edit::Conflicts>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"opening_reply_conflict","error":self.0.to_string()})),
@@ -482,29 +489,34 @@ async fn tactics(State(api): State<application::Tactics>, Query(q): Query<Page>)
 #[derive(Clone, Copy)]
 struct PgnReceiveDeadline(Instant);
 
-async fn puzzle_import_options(
-    Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
-    request: Request,
-) -> Response {
+async fn puzzle_import_options(request: Request) -> Response {
+    let deadline = Instant::now() + PGN_DEADLINE;
     let Ok(permit) = TACTIC_IMPORT_PREVIEW.try_acquire() else {
         return ApiError(optional_read::Unavailable.into()).into_response();
     };
+    let request = match buffer_pgn_with_limit(request, deadline, TACTIC_PGN_BODY_LIMIT).await {
+        Ok(request) => request,
+        Err(error) => return error.into_response(),
+    };
     let runtime = tokio::runtime::Handle::current();
     let reply = run_preview(permit, deadline, move || {
-        let Json(input) = match runtime.block_on(Json::<tactic_import::OptionsInput>::from_request(
+        let Json(input) = match runtime.block_on(Json::<tactic_import::PreviewInput>::from_request(
             request,
             &(),
         )) {
             Ok(input) => input,
             Err(error) => return Ok(error.into_response()),
         };
-        tactic_import::ensure_pgn_size(&input.pgn)?;
+        tactic_import::ensure_pgn_size(&input.source.pgn)?;
+        if input.include_starts {
+            return Ok(Json(tactic_import::start_options(&input.source, deadline)?).into_response());
+        }
         let options = tactic_import::options(
             PreviewInput {
-                bytes: input.pgn.as_bytes(),
+                bytes: input.source.pgn.as_bytes(),
                 deadline,
             },
-            input.puzzle_url.as_deref(),
+            input.source.puzzle_url.as_deref(),
         )?;
         Ok(Json(options).into_response())
     })
@@ -1353,10 +1365,13 @@ fn common_routes(app: &App) -> Router<App> {
             "/api/tactics/capture/lichess",
             post(save_lichess_capture).layer(DefaultBodyLimit::max(16 * 1024)),
         )
-        .merge(
-            Router::new()
-                .route("/api/tactics/capture", post(save_pgn_capture))
-                .route("/api/tactics/import-options", post(puzzle_import_options))
+        .route(
+            "/api/tactics/import-options",
+            post(puzzle_import_options).layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT)),
+        )
+        .route(
+            "/api/tactics/capture",
+            post(save_pgn_capture)
                 .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
                 .layer(middleware::from_fn_with_state(
                     app.tactics_pgn_receive(),
@@ -1597,6 +1612,9 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    // These HTTP tests share the process-wide preview permit.
+    static TACTIC_PREVIEW_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     async fn study_current_and_opening_label_have_independent_admission() -> Result<()> {
@@ -1943,22 +1961,21 @@ mod preview_tests {
                     continue;
                 }
                 let request: wire::EngineRequest = serde_json::from_str(&input).unwrap();
-                assert!(matches!(request.mode, wire::EngineMode::QuickRoots { .. }));
                 count.fetch_add(1, Ordering::SeqCst);
                 use wire::QuickRootsReply::*;
-                let reply = match mode.load(Ordering::SeqCst) {
-                    1 => Busy,
-                    2 => TimedOut,
-                    3 => Incomplete,
-                    4 => Malformed,
+                let reply = |fen: &str| match mode.load(Ordering::SeqCst) {
+                    1 => Busy {},
+                    2 => TimedOut {},
+                    3 => Incomplete {},
+                    4 => Malformed {},
                     _ => {
-                        let board = chess::position(&request.fen).unwrap();
+                        let board = chess::position(fen).unwrap();
                         let lines = chess::legal(&board)
                             .into_iter()
                             .map(|first_move| {
                                 let white = if first_move == "h7h5" {
                                     850
-                                } else if first_move == "e8d8" && request.fen.contains("R3") {
+                                } else if first_move == "e8d8" && fen.contains("R3") {
                                     500
                                 } else {
                                     0
@@ -1976,7 +1993,40 @@ mod preview_tests {
                         }
                     }
                 };
-                let _ = wire::send(&mut stream, &reply).await;
+                match request.mode {
+                    wire::EngineMode::QuickRoots { .. } => {
+                        if mode.load(Ordering::SeqCst) == 5
+                            && request.fen.starts_with("6k1/6P1/7p/")
+                        {
+                            continue;
+                        }
+                        let _ = wire::send(&mut stream, &reply(&request.fen)).await;
+                    }
+                    wire::EngineMode::QuickRootPair { second_fen, .. } => {
+                        if mode.load(Ordering::SeqCst) == 5 {
+                            continue;
+                        }
+                        if mode.load(Ordering::SeqCst) == 1 {
+                            use tokio::io::AsyncWriteExt;
+                            let _ = stream.write_all(br#"{"status":"busy"}"#).await;
+                            continue;
+                        }
+                        let response: wire::QuickRootPairReply = match reply(&request.fen) {
+                            first @ Evaluated { .. } => wire::QuickRootPairReply::Compared {
+                                frames: [first, reply(&second_fen)],
+                            },
+                            failure => wire::QuickRootPairReply::Failure(failure),
+                        };
+                        if mode.load(Ordering::SeqCst) == 6 {
+                            let mut contradictory = serde_json::to_value(response).unwrap();
+                            contradictory["status"] = json!("busy");
+                            let _ = wire::send(&mut stream, &contradictory).await;
+                        } else {
+                            let _ = wire::send(&mut stream, &response).await;
+                        }
+                    }
+                    _ => panic!("unexpected verification request"),
+                }
             }
         });
         Ok((owner, behavior, calls, server))
@@ -1997,6 +2047,9 @@ mod preview_tests {
 
     #[tokio::test]
     async fn authored_pgn_import_normalizes_then_uses_the_existing_study_card() -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
         const PGN: &str = include_str!("../tests/fixtures/chesscom-2293026.pgn");
         const URL: &str = "https://www.chess.com/puzzles/problem/2293026";
         const FEN: &str = "r3k2r/3q1p2/8/p6p/P3pRn1/B1P5/3P3P/1N1QK3 w kq - 0 2";
@@ -2035,7 +2088,52 @@ mod preview_tests {
             detected,
             json!({"format":"chess_com_puzzle","source_url":URL})
         );
+        let single: Value = post(
+            "tactics/import-options",
+            json!({"pgn":"1. d4 *","include_starts":true}),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+        assert_eq!(single["format"], "generic_pgn");
+        assert_eq!(single["starts"].as_array().unwrap().len(), 1);
+        assert_eq!(single["starts"][0]["setup"], false);
+        assert_eq!(engine_calls.load(SeqCst), 0);
         drop(writes_busy);
+        let read = Database::read(&database)?;
+        let dataset = db::dataset(&read)?;
+        for format in [
+            None,
+            Some("generic_pgn"),
+            Some("lichess_pgn"),
+            Some("chess_com_puzzle"),
+        ] {
+            let refused = post(
+                "tactics/capture",
+                json!({
+                    "dataset":dataset,
+                    "request":"00000000-0000-4000-8000-000000000014",
+                    "input":{"pgn":"1. d4 *","format":format}
+                }),
+            )
+            .await?;
+            let status = refused.status();
+            let body: Value = refused.json().await?;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{format:?}: {body}"
+            );
+            assert_eq!(body["code"], "capture_inconclusive");
+        }
+        assert_eq!(engine_calls.load(SeqCst), 0);
+        assert_eq!(
+            read.query_row("SELECT count(*) FROM tactic_capture_receipts", [], |row| {
+                row.get::<_, i64>(0)
+            })?,
+            0
+        );
         let saved: Value = post(
             "tactics",
             json!({"name":"Chess.com fixture","pgn":PGN,"format":"chess_com_puzzle"}),
@@ -2054,7 +2152,6 @@ mod preview_tests {
             json!(["f4e4", "e8d8", "e4d4", "h8e8", "e1f1"])
         );
 
-        use std::sync::atomic::Ordering::SeqCst;
         let calls_before_study = engine_calls.load(SeqCst);
         engine_behavior.store(1, SeqCst);
         app.test_writer()
@@ -2288,6 +2385,33 @@ mod preview_tests {
             "request": "00000000-0000-4000-8000-000000000011",
             "input": {"pgn": PGN}
         });
+        let before_pair = read.query_row(
+            "SELECT (SELECT count(*) FROM cards), (SELECT count(*) FROM tactic_import_provenance)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        engine_behavior.store(6, SeqCst);
+        let response = post(
+            "tactics/capture",
+            json!({
+                "dataset": command["dataset"],
+                "request": "00000000-0000-4000-8000-000000000013",
+                "input": {"pgn":"1. e4 e5 *","first_move_is_setup":false}
+            }),
+        )
+        .await?;
+        let status = response.status();
+        let body: Value = response.json().await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "capture_inconclusive");
+        assert_eq!(
+            read.query_row(
+                "SELECT (SELECT count(*) FROM cards), (SELECT count(*) FROM tactic_import_provenance)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?,
+            before_pair
+        );
         for (mode, status, code) in [
             (
                 1,
@@ -2319,7 +2443,8 @@ mod preview_tests {
             .json::<Value>()
             .await?;
         assert_eq!(capture["id"], id);
-        let solver_first = r#"[FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
+        let solver_first = r#"[ChapterURL "https://lichess.org/study/iu5BCtnV/Es7tMPbS"]
+[FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
 
 1... c1=Q+ *"#;
         post(
@@ -2327,16 +2452,20 @@ mod preview_tests {
             json!({
                 "dataset": command["dataset"],
                 "request":"00000000-0000-4000-8000-000000000013",
-                "input":{"pgn":solver_first,"first_move_is_setup":false}
+                "input":{"pgn":solver_first}
             }),
         )
         .await?
         .error_for_status()?;
-        let clock_conflict = post("tactics/capture", json!({
-            "dataset": command["dataset"],
-            "request":"00000000-0000-4000-8000-000000000014",
-            "input":{"pgn":solver_first.replace("b - - 0 1","b - - 99 1"),"first_move_is_setup":false}
-        })).await?;
+        let clock_conflict = post(
+            "tactics/capture",
+            json!({
+                "dataset": command["dataset"],
+                "request":"00000000-0000-4000-8000-000000000014",
+                "input":{"pgn":solver_first.replace("b - - 0 1","b - - 99 1")}
+            }),
+        )
+        .await?;
         assert_eq!(clock_conflict.status(), StatusCode::CONFLICT);
         assert_eq!(
             clock_conflict.json::<Value>().await?["code"],
@@ -2350,6 +2479,21 @@ mod preview_tests {
             })?
             .wait()
             .await?;
+        engine_behavior.store(5, SeqCst);
+        let audit = tactic_import::audit_route(
+            &chess::Route {
+                fen: "6k1/6p1/5P1p/8/5K2/3Q3P/1rp4n/8 w - - 0 1".into(),
+                moves: vec!["f6g7".into(), "c2c1q".into()],
+            },
+            &[],
+            Some(&opening_engine::Endpoint::new(&database, owner)),
+        )
+        .await?;
+        assert_eq!(audit["verdict"], "unavailable");
+        assert!(audit["evidence"][0].is_object(), "{audit}");
+        assert!(audit["evidence"][1].is_null(), "{audit}");
+        engine_behavior.store(0, SeqCst);
+
         let calls_after_save = engine_calls.load(SeqCst);
         engine.abort(); // The companion is absent when the accepted delivery is replayed.
         let captured = post(
@@ -2504,9 +2648,15 @@ mod preview_tests {
 
     #[tokio::test]
     async fn incomplete_pgn_receive_uses_only_its_route_slot() -> Result<()> {
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("fixture.sqlite3");
         let db = Database::init(&database)?;
+        let capture = json!({
+            "dataset":db::dataset(&db)?,
+            "request":"00000000-0000-4000-8000-000000000001",
+            "input":{"pgn":"1. d4 d5 *","first_move_is_setup":false}
+        });
         let app = Arc::new(Runtime::new(
             database.clone(),
             writer::Writer::start(db, None)?,
@@ -2587,9 +2737,16 @@ mod preview_tests {
             assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(refused.json::<Value>().await?["code"], "pgn_receive_busy");
             if path == "tactics" {
+                let refused = post("tactics/capture", &capture).await?;
+                assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(refused.json::<Value>().await?["code"], "pgn_receive_busy");
                 let preview = post("tactics/import-options", &tactic).await?;
-                assert_eq!(preview.status(), StatusCode::SERVICE_UNAVAILABLE);
-                assert_eq!(preview.json::<Value>().await?["code"], "pgn_receive_busy");
+                assert_eq!(
+                    preview.status(),
+                    StatusCode::OK,
+                    "{}",
+                    preview.text().await?
+                );
             }
             client
                 .get(format!("{origin}/health"))
@@ -2614,12 +2771,62 @@ mod preview_tests {
             drop(stream);
             drop(tokio::time::timeout(Duration::from_secs(1), slot.acquire()).await??);
         }
+
+        let mut preview = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let body = serde_json::to_vec(&json!({"pgn":"1. d4 *","include_starts":true}))?;
+        let headers = format!(
+            "POST /api/tactics/import-options HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        preview.write_all(headers.as_bytes()).await?;
+        preview.write_all(&body[..1]).await?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while TACTIC_IMPORT_PREVIEW.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(tactic_import::DELIVERY_TIME + Duration::from_millis(50)).await;
+
+        let competing = post("tactics/import-options", &tactic).await?;
+        assert_eq!(competing.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(competing.json::<Value>().await?["code"], "view_unavailable");
+        for (path, command) in [("tactics/capture", &capture), ("tactics", &tactic)] {
+            let delivery = post(path, command).await?;
+            assert_eq!(delivery.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                delivery.json::<Value>().await?["code"],
+                "capture_verification_unavailable"
+            );
+        }
+        post("games/uploads", &upload).await?.error_for_status()?;
+        assert_eq!(
+            Database::read(&database)?.query_row(
+                "SELECT count(*) FROM tactic_capture_receipts",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?,
+            0
+        );
+        preview.write_all(&body[1..]).await?;
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            preview.read_to_string(&mut response),
+        )
+        .await??;
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(
+            response.contains("\"format\":\"generic_pgn\""),
+            "{response}"
+        );
         server.abort();
         Ok(())
     }
 
     #[tokio::test]
     async fn preparation_slots_keep_preview_staging_and_commands_independent() -> Result<()> {
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
         let directory =
             std::env::temp_dir().join(format!("tempo-preview-{:x}", rand::random::<u128>()));
         std::fs::create_dir(&directory)?;

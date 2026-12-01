@@ -3,7 +3,7 @@ use shakmaty::{Chess, Color, EnPassantMode, Position, fen::Fen, uci::UciMove};
 use std::{collections::HashSet, future::Future, path::Path, process::Stdio, time::Instant};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout_at,
 };
 
@@ -11,13 +11,12 @@ const MAX_LINE_BYTES: usize = 8 * 1024;
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VARIATION_PLIES: usize = 256;
 
-pub(super) async fn analyze(
+pub(super) async fn analyze<const N: usize>(
     executable: &Path,
-    board: Chess,
-    search: Search,
+    positions: [(Chess, Search); N],
     deadline: Instant,
     cancel: impl Future<Output = ()>,
-) -> Result<Analysis, Error> {
+) -> Result<[Analysis; N], Error> {
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
@@ -31,17 +30,20 @@ pub(super) async fn analyze(
     let result = tokio::select! {
         biased;
         () = cancel => Err(Error::Cancelled),
-        result = timeout_at(deadline.into(), exchange(&mut child, board, search)) => {
+        result = timeout_at(deadline.into(), exchange(&mut child, positions)) => {
             result.unwrap_or(Err(Error::Timeout))
         }
     };
-    // Each request owns a fresh engine. Wait for OS acknowledgement even on timeout.
+    // Each request owns one engine. Wait for OS acknowledgement even on timeout.
     let _ = child.start_kill();
     child.wait().await.map_err(|_| Error::Protocol)?;
     result
 }
 
-async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Analysis, Error> {
+async fn exchange<const N: usize>(
+    child: &mut Child,
+    positions: [(Chess, Search); N],
+) -> Result<[Analysis; N], Error> {
     let mut input = child.stdin.take().ok_or(Error::Protocol)?;
     let mut output = Output {
         reader: BufReader::new(child.stdout.take().ok_or(Error::Protocol)?),
@@ -66,10 +68,31 @@ async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Ana
         }
     }
     let engine = engine.ok_or(Error::Protocol)?;
-    let configure = format!(
-        "setoption name Threads value 1\nsetoption name Hash value 16\nsetoption name MultiPV value {}\nisready\n",
-        search.lines
-    );
+    input
+        .write_all(b"setoption name Threads value 1\nsetoption name Hash value 16\n")
+        .await
+        .map_err(|_| Error::Protocol)?;
+    let mut results = Vec::with_capacity(N);
+    for (index, (board, search)) in positions.into_iter().enumerate() {
+        if index != 0 {
+            input
+                .write_all(b"ucinewgame\n")
+                .await
+                .map_err(|_| Error::Protocol)?;
+        }
+        results.push(search_position(&mut input, &mut output, &engine, board, search).await?);
+    }
+    results.try_into().map_err(|_| Error::Protocol)
+}
+
+async fn search_position(
+    input: &mut ChildStdin,
+    output: &mut Output,
+    engine: &str,
+    board: Chess,
+    search: Search,
+) -> Result<Analysis, Error> {
+    let configure = format!("setoption name MultiPV value {}\nisready\n", search.lines);
     input
         .write_all(configure.as_bytes())
         .await
@@ -101,7 +124,7 @@ async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Ana
                 }
                 let (depth, lines) = complete.ok_or(Error::Incomplete)?;
                 return Ok(Analysis::Evaluated {
-                    engine,
+                    engine: engine.to_owned(),
                     depth,
                     lines,
                 });
@@ -111,7 +134,7 @@ async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Ana
                 return Err(Error::Protocol);
             }
             return Ok(Analysis::Evaluated {
-                engine,
+                engine: engine.to_owned(),
                 depth: search.depth,
                 lines,
             });

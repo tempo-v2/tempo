@@ -57,7 +57,7 @@ export function answerPayload(intent) {
   return { dataset: intent.dataset, attempt: intent.attempt, played };
 }
 
-function identity(intent) {
+export function answerKey(intent) {
   const { dataset, attempt, played } = answerPayload(intent);
   return [dataset, attempt, played ?? "reveal"];
 }
@@ -84,7 +84,7 @@ export function admitStudyDecision(store, prefix, key, admit) {
 }
 
 export async function saveAnswer(intent) {
-  const key = identity(intent);
+  const key = answerKey(intent);
   let saved;
   await journal(["pending"], "readwrite", tx => {
     const store = tx.objectStore("pending");
@@ -97,8 +97,13 @@ export async function saveAnswer(intent) {
   return saved;
 }
 
+export function hasPendingAnswer(intent) {
+  return journal(["pending"], "readonly", tx => tx.objectStore("pending").getKey(answerKey(intent)))
+    .then(key => key !== undefined);
+}
+
 export function resolveAnswer(intent) {
-  const key = identity(intent);
+  const key = answerKey(intent);
   return journal(["pending"], "readwrite", (tx) => tx.objectStore("pending").delete(key));
 }
 
@@ -109,11 +114,11 @@ function journalRange(prefix, after) {
 export function nextSavedAnswer(dataset, after, attempt) {
   const prefix = attempt === undefined ? [dataset] : [dataset, attempt];
   return journal(["pending"], "readonly", tx => tx.objectStore("pending").getAll(
-    journalRange(prefix, after && identity(after)), 1
+    journalRange(prefix, after && answerKey(after)), 1
   )).then(([intent]) => intent);
 }
 
-export async function importPredecessorAnswer(dataset, attempt) {
+export async function importPredecessorAnswer(dataset, attempt, beforeInspect) {
   const raw = localStorage.getItem(predecessorKey);
   if (!raw) return;
   // Read only. An older tab could write a new scalar while this transaction runs.
@@ -125,12 +130,12 @@ export async function importPredecessorAnswer(dataset, attempt) {
   }
   if (previous?.dataset !== dataset || (attempt !== undefined && previous.attempt !== attempt)) return;
   const intent = answerIntent(previous);
-  const key = identity(intent);
+  const key = answerKey(intent);
   await journal(["pending", "metadata"], "readwrite", (tx) => {
     const metadata = tx.objectStore("metadata");
     const previous = metadata.get(predecessorKey);
     previous.onsuccess = () => {
-      if (previous.result === raw) return;
+      if (previous.result === raw || beforeInspect && !beforeInspect()) return;
       const store = tx.objectStore("pending");
       admitStudyDecision(store, key.slice(0, 2), key, retained => {
         if (!retained) store.put(intent, key);
@@ -149,7 +154,7 @@ const openingSettledPrefix = "opening-line-settled-v1";
 // Study retains closed runs and allocates increasing run IDs within a dataset.
 const compareOpeningLeaves = (a, b) => a.run - b.run || a.revision - b.revision;
 
-function openingKey(intent) {
+export function openingKey(intent) {
   const { dataset, run, revision, action } = intent;
   if (typeof dataset !== "string" || !dataset || !Number.isSafeInteger(run) || run < 1 ||
       !Number.isSafeInteger(revision) || revision < 0 ||

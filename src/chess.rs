@@ -4,7 +4,12 @@ use pgn_reader::shakmaty::{
 };
 use pgn_reader::{RawTag, Reader, SanPlus, Visitor};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Read, ops::ControlFlow};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+    ops::ControlFlow,
+    time::Instant,
+};
 
 pub const MAX_PLIES: usize = 1024;
 const MODE: CastlingMode = CastlingMode::Standard;
@@ -498,17 +503,41 @@ impl std::fmt::Display for ExpandedPgn {
 impl std::error::Error for ExpandedPgn {}
 
 pub fn parse_gap_pgn(text: &str) -> Result<Pgn> {
-    single_authored_pgn(text, 8_000_000)
+    single_authored_pgn(text.as_bytes(), 8_000_000)
 }
 
 pub fn parse_tactic_pgn(text: &str) -> Result<Pgn> {
-    let mut reader = Reader::new(std::io::Cursor::new(text.as_bytes()));
+    parse_tactic_pgn_before(text, None)
+}
+
+struct TacticPgnBytes<'a> {
+    bytes: &'a [u8],
+    deadline: Option<Instant>,
+}
+
+fn check_pgn_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+impl Read for TacticPgnBytes<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        check_pgn_deadline(self.deadline)?;
+        self.bytes.read(buffer)
+    }
+}
+
+pub fn parse_tactic_pgn_before(text: &str, deadline: Option<Instant>) -> Result<Pgn> {
+    let bytes = text.as_bytes();
+    let mut reader = Reader::new(TacticPgnBytes { bytes, deadline });
     reader
         .read_game(&mut TagsOnly)?
         .context("PGN has no games")?;
-    let start = reader.get_ref().position() as usize - reader.buffer().len();
-    let tokens = tactic_move_tokens(&text.as_bytes()[start..])?;
-    let game = single_authored_pgn(text, 2_000_000)?;
+    let start = bytes.len() - reader.get_ref().bytes.len() - reader.buffer().len();
+    let tokens = tactic_move_tokens(&bytes[start..], deadline)?;
+    let game = single_authored_pgn(TacticPgnBytes { bytes, deadline }, 2_000_000)?;
     ensure!(
         tokens == game.moves_read,
         "The PGN reader did not account for every authored move."
@@ -518,12 +547,13 @@ pub fn parse_tactic_pgn(text: &str) -> Result<Pgn> {
 
 // pgn-reader deliberately skips malformed SAN. Check the bounded movetext
 // tokens before legal replay so a discarded token cannot shorten a solution.
-fn tactic_move_tokens(mut rest: &[u8]) -> Result<usize> {
+fn tactic_move_tokens(mut rest: &[u8], deadline: Option<Instant>) -> Result<usize> {
     let mut count = 0;
     let mut depth = 0;
     let mut ended = false;
     let mut at_line_start = true;
     while let Some((&first, tail)) = rest.split_first() {
+        check_pgn_deadline(deadline)?;
         match first {
             b' ' | b'\t' | b'\r' | b'\n' => {
                 at_line_start |= first == b'\n';
@@ -608,8 +638,8 @@ fn tactic_move_tokens(mut rest: &[u8]) -> Result<usize> {
     Ok(count)
 }
 
-fn single_authored_pgn(text: &str, max_expanded_work: usize) -> Result<Pgn> {
-    let mut reader = Reader::new(text.as_bytes());
+fn single_authored_pgn(input: impl Read, max_expanded_work: usize) -> Result<Pgn> {
+    let mut reader = Reader::new(input);
     let mut parser = Parser {
         branches: true,
         // Conservatively bounds both expanded route storage and card contexts.

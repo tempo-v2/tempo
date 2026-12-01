@@ -162,6 +162,10 @@ pub enum EngineMode {
     QuickRoots {
         remaining_ms: u16,
     },
+    QuickRootPair {
+        second_fen: String,
+        remaining_ms: u16,
+    },
 }
 impl EngineMode {
     fn is_default(&self) -> bool {
@@ -216,10 +220,18 @@ pub enum QuickRootsReply {
         depth: u8,
         lines: Vec<Root>,
     },
-    Busy,
-    Unavailable,
-    Incomplete,
-    Malformed,
-    TimedOut,
-    Invalid,
+    // Empty struct variants apply deny_unknown_fields to status-only replies.
+    Busy {},
+    Unavailable {},
+    Incomplete {},
+    Malformed {},
+    TimedOut {},
+    Invalid {},
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum QuickRootPairReply {
+    Compared { frames: [QuickRootsReply; 2] },
+    Failure(QuickRootsReply),
 }

@@ -135,12 +135,19 @@ progression command against the existing run revision.
 Tactics checks a restored play's exact dataset, play and step in the journal
 before enabling input. If a replay's fresh play read advances to a different
 unfinished step, activation checks that step as well. An activation checks up
-to three addressed decisions, with at most one exact replay and one bounded
-play read per decision. If the play advances again, the latest board stays
-visible with input held and an explicit Retry. Catalog browsing and leaving the
-play stay available while a saved Move is in flight. Leaving cancels further
-reads and board updates while the sent command can still settle its journal.
-Retry preserves the original saved commands.
+to three addressed decisions. It makes a bounded initial play read and at
+most one exact replay and one bounded read per checked decision. A play read
+observes settlements for its addressed play throughout the request. An accepted
+Start preserves its receipt and prompts a bounded read of the exact returned
+play before enabling input. A failed view read retries that address
+without resending Start. If a Move settles while a view response is
+outstanding, the per-decision read refreshes the snapshot without resending
+the settled command.
+If the play advances again after the third decision, the latest board stays
+visible with input held and an explicit Retry. Catalog and unrelated recovery
+stay available independently. Leaving cancels further addressed reads and
+board updates while a sent command can still settle its journal. Retry
+preserves the original saved commands.
 
 ## Verification
 

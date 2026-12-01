@@ -76,8 +76,10 @@ board. The component instance is keyed by dataset and run. Within it, revision
 and local stage distinguish arrival, an optimistic learner move, and each
 authoritative playback step. A contiguous successor can add up to two steps.
 An accepted learner move keeps its position and cue. An off-route or wrong move
-can be silently restored as an explicit correction stage. Reload into a
-settled revision renders that position directly.
+can be silently restored as an explicit correction stage. Only fresh issuance
+carries initial opponent playback. Current and Next resumption render the
+settled position directly, including on revision zero. When keyboard movement
+opens promotion choices, a held key cannot activate the newly focused piece.
 
 ```mermaid
 flowchart TD
@@ -93,15 +95,16 @@ flowchart TD
 | --- | --- | --- |
 | Opening label, Study and Catalog | `GET /api/study/opening-label` takes a dataset and issued run. In one read snapshot Study resolves the active run's repertoire and color and Catalog returns its indexed display name, up to 4 KiB. | One dedicated slot with immediate admission, zero SQLite lock wait and a 250 ms deadline. Stale addresses or missing labels return null. The board uses the issued color and a generic heading while the optional read is pending or unavailable. |
 | Opening client | The cursor consumes the issued FEN, up to two accepted moves, the local move, dataset, run and revision. Study Current and command responses carry the exercise, and exact replay returns the stored reply. | A failed journal acknowledgement retries the local acknowledgement without reposting a known response in the open document. After reload the retained command resolves by its original identity. Command recovery that requires Current retries that read separately. A valid current-format receipt advances independently of its display metadata. |
-| Shared board playback | Study and Drill submit ordered plies to the same board interface. Core Components 0.2.6 renders staged FEN changes. Each stage captures the browser's piece glide duration for both the renderer and the cursor. The cursor waits a frame, that duration and a terminal frame before allowing another step or input. The saved opening move pause supplies a separate delay before each staged step. | Tab visibility and Capture hold playback and continuation. Cursor timers cancel when the opening run unmounts. A response rerender at the same settled revision adds no motion or sound. A piece glide change during a stage applies to later stages. |
+| Shared board playback | Study and Drill submit ordered plies to the same board interface. Core Components 0.2.7 renders staged FEN changes and mounts a retained position without a glide. Each stage captures the browser's piece glide duration for both the renderer and the cursor. The cursor waits a frame, that duration and a terminal frame before allowing another step or input. The saved opening move pause supplies a separate delay before each staged step. | Tab visibility and Capture hold playback and continuation. Cursor timers cancel when the opening run unmounts. A response rerender at the same settled revision adds no motion or sound. A piece glide change during a stage applies to later stages. |
 
-The opening board region places the repertoire heading and **Play shown
-move** above the chess squares. The heading wraps beside the correction button and uses the full width above
-it on compact screens. Before a staged move starts or answer input becomes
-available, the client brings the heading and board into view together if they
-fit the viewport. Otherwise it brings the heading into view. The board keeps
-its position when the receipt hides the correction button. Study counts,
-correction feedback, and Leave remain in the separate panel.
+Study groups the repertoire and practice side above the board. The action panel
+contains the issued move instruction, blind Reveal, or the accepted correction
+and its **Play shown move** action. Teach displays its guide and uses the board.
+On narrow screens the panel precedes the board. Before playback or input, Study
+keeps the heading and board visible together when they fit. The header holds
+counts and Add more without moving the board as correction controls change.
+Only a delivered new run can show **Next opening move**. Its cue does not inspect
+Queue policy, and the same restored run returns without a new announcement.
 
 When content changes or the day expires before Advance, the accepted Changed
 receipt retains the current index and returns the original prefix position.
