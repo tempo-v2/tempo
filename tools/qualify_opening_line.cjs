@@ -166,7 +166,7 @@ async function move(page, movement, mobile, black = false) {
   }
 }
 async function playPrefix(page, movement, mobile) {
-  await ready(page, "Recall · a miss schedules a review");
+  await ready(page, "Your move");
   const accepted = openingResponse(page, "play");
   const advanced = openingResponse(page, "advance");
   await move(page, movement, mobile);
@@ -177,7 +177,7 @@ async function playPrefix(page, movement, mobile) {
   await advanced;
 }
 async function finishTarget(page, movement, mobile) {
-  await ready(page, "Scheduled review");
+  await ready(page, "Your move");
   const response = openingResponse(page, "play");
   await move(page, movement, mobile);
   const view = (await (await response).json()).view;
@@ -216,7 +216,7 @@ async function journey(browser, name, mobile) {
     page.on("request", request => {
       const endpoint = new URL(request.url()).pathname;
       if (endpoint === "/api/study/opening-line") commands.push(request.postDataJSON());
-      if (/^\/api\/study\/\d+\//.test(endpoint) || /^\/api\/openings\//.test(endpoint) ||
+      if (/^\/api\/study\/\d+\//.test(endpoint) || /^\/api\/(openings|repertoires)(\/|$)/.test(endpoint) ||
           endpoint.startsWith("/api/games")) forbidden.push(endpoint);
     });
     page.on("response", async response => {
@@ -226,7 +226,7 @@ async function journey(browser, name, mobile) {
     });
     try {
       await page.goto(origin);
-      await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Context qualification · White", exact: true }).waitFor();
       if (name === "drill") {
         await button(page, "Drill").click();
         await page.getByRole("button", {name: /Context qualification.*white/}).click();
@@ -281,12 +281,12 @@ async function journey(browser, name, mobile) {
       }
       await cleanControls(page);
       if (name === "unknown-prefix") {
-        await ready(page, "Recall · a miss schedules a review");
+        await ready(page, "Your move");
         assert.deepEqual(commands.map(command => command.action.kind), ["replay", "advance"]);
         assert.equal(snapshot(database).coverage, 0, "Showing unknown context never marks recall coverage");
         await sameBoard(page, position(route, 2));
       } else if (name === "recall-miss") {
-        await ready(page, "Recall · a miss schedules a review");
+        await ready(page, "Your move");
         const missed = openingResponse(page, "reveal");
         await button(page, "Reveal answer").click();
         const view = (await (await missed).json()).view;
@@ -303,7 +303,7 @@ async function journey(browser, name, mobile) {
         await advanced;
         assert.equal(snapshot(database).grades, beforeCorrection.grades, "Guided correction cannot grade again");
       } else if (name === "recovery") {
-        await ready(page, "Recall · a miss schedules a review");
+        await ready(page, "Your move");
         let lost, intent;
         await page.route(exercisePath, async intercepted => {
           intent = intercepted.request().postDataJSON();
@@ -331,12 +331,13 @@ async function journey(browser, name, mobile) {
         await playPrefix(page, route[0], mobile);
       }
       for (const ply of [2, 4]) await playPrefix(page, route[ply], mobile);
-      await ready(page, "Scheduled review");
+      await ready(page, "Your move");
       await sameBoard(page, position(route, 6));
       const completed = await finishTarget(page, route[6], mobile);
       assert.equal(positionKey(completed.fen), positionKey(position(route, 7).fen()));
       if (name === "italian") {
-        await ready(page, "Scheduled review");
+        await ready(page, "Your move");
+        await page.getByRole("heading", { name: "Context qualification · White", exact: true }).waitFor();
         await sameBoard(page, position(knights, 6));
         const second = await finishTarget(page, knights[6], mobile);
         assert.equal(positionKey(second.fen), positionKey(position(knights, 7).fen()));

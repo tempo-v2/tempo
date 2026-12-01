@@ -144,6 +144,11 @@ export async function saveOpeningAction(entry) {
   return status;
 }
 
+export function hasPendingOpeningAction(intent) {
+  return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getKey(openingKey(intent)))
+    .then(key => key !== undefined);
+}
+
 export function resolveOpeningAction(intent) {
   return journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").delete(openingKey(intent)));
 }

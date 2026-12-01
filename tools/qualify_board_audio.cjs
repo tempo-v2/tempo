@@ -111,6 +111,7 @@ async function qualify() {
     let playbackDelay = 100;
     const playbackSaves = [];
     let cardHeld;
+    let correctionReply;
     let answers = 0;
     let responseHeld = Promise.withResolvers();
     await page.route("http://tempo.test/**", async route => {
@@ -143,7 +144,14 @@ async function qualify() {
         const intent = route.request().postDataJSON();
         const line = card.opening;
         let view = null;
-        if (intent.action.kind === "replay") view = {
+        if (line.phase === "correction") {
+          assert.deepEqual(intent.action, { kind: "play", movement: "e2e4" });
+          await correctionReply.promise;
+          const final = new Chess(fen);
+          final.move("e4");
+          view = { ...card, legal: [], fen: final.fen(), opening: { ...line, revision: 2, phase: "complete",
+            guide: undefined, feedback: { ...line.feedback, moves: ["e2e4"] } } };
+        } else if (intent.action.kind === "replay") view = {
           ...card, fen: afterReply.fen,
           opening: { ...line, revision: 1, phase: "accepted", role: null,
             feedback: { before: fen, moves: ["e2e4", "e7e5"], correct: true, shown: null, rating: null } },
@@ -230,6 +238,7 @@ async function qualify() {
     await page.getByRole("checkbox", { name: "Board sounds" }).check();
     card = { ...ordinary, attempt: 2, kind: "opening", activity_mode: "opening_line", legal: [],
       opening: { run: 2, revision: 0, phase: "prompt", role: "replay", index: 0, prompts: 2,
+        repertoire_label: "Audio repertoire",
         assessment: null, feedback: null } };
     const glide = page.getByRole("slider", { name: "Piece glide duration" });
     const wait = page.getByRole("slider", { name: "Opening move pause" });
@@ -262,8 +271,8 @@ async function qualify() {
     await heard(page, ["move-self", "move-opponent"]);
     assert.equal(await page.evaluate(() => localStorage.getItem("tempo-v2-piece-glide-ms")), "500");
     const [firstFrame, secondFrame] = await page.evaluate(() => window.boardAudio.startTimes);
-    assert.ok(secondFrame - firstFrame >= 275, JSON.stringify({ firstFrame, secondFrame }));
-    await page.getByText("Scheduled review", { exact: true }).waitFor();
+    assert.ok(secondFrame - firstFrame >= 775, JSON.stringify({ firstFrame, secondFrame }));
+    await page.getByRole("button", { name: "Reveal answer", exact: true }).and(page.locator(":enabled")).waitFor();
     await page.evaluate(() => {
       window.boardAudio.hold = true;
       window.boardAudio.stopped.length = 0;
@@ -271,6 +280,24 @@ async function qualify() {
     await move(page, "g1", "f3");
     await page.getByRole("heading", { name: "White to move" }).waitFor();
     await page.waitForFunction(() => window.boardAudio.stopped.includes("move-self"));
+
+    for (const manual of [true, false]) {
+      const run = manual ? 4 : 5;
+      correctionReply = Promise.withResolvers();
+      card = { ...ordinary, attempt: run, kind: "opening", activity_mode: "opening_line",
+        opening: { run, revision: 1, phase: "correction", role: null, index: 0, prompts: 1, guide: "e2e4",
+          repertoire_label: "Audio repertoire", assessment: 23,
+          feedback: { before: fen, moves: [], correct: false, shown: "e2e4", rating: "Again" } } };
+      await page.reload();
+      await prime();
+      await page.getByText("Play e4", { exact: true }).waitFor();
+      if (manual) await move(page, "e2", "e4");
+      else await page.getByRole("button", { name: "Play shown move", exact: true }).click();
+      await heard(page, ["move-self"]);
+      correctionReply.resolve();
+      await page.getByRole("heading", { name: "White to move" }).waitFor();
+      await heard(page, ["move-self"]);
+    }
 
     await page.getByRole("button", { name: "Openings", exact: true }).click();
     const saved = page.getByRole("button", { name: "Saved audio line white" });

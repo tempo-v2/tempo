@@ -5,7 +5,7 @@
 //! `opening_session`, which cannot read storage. The application transaction
 //! accepts assessment intents and settles the returned ticket effect.
 use crate::{
-    chess, db,
+    catalog, chess, db,
     learning::{self, Rating},
     opening_session::{self as session, Action, Phase, Role},
     study::{self, Activity, AnswerAction, Conflict, Review},
@@ -63,6 +63,8 @@ pub struct View {
     pub guide: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arrival: Option<chess::Route>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repertoire_label: Option<String>,
 }
 
 pub struct Assessment {
@@ -369,6 +371,13 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
         shown: f.shown.clone(),
         rating: f.assessment.map(rating),
     });
+    // Presentation only. A missing or unreadable choice cannot roll back an
+    // accepted command. Current can supply the label when it is available.
+    let repertoire_label = catalog::repertoire(db, &run.exercise.repertoire, &run.exercise.color)
+        .ok()
+        .flatten()
+        .map(|choice| choice.example_line)
+        .filter(|label| !label.trim().is_empty());
     Ok(Review {
         attempt: run.id,
         dataset: db::dataset(db)?,
@@ -396,6 +405,7 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
                 arrival: (state.phase == Phase::Prompt && state.revision == 0)
                     .then_some(run.exercise.arrival)
                     .flatten(),
+                repertoire_label,
             },
         },
     })
