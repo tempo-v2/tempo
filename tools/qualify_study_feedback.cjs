@@ -2865,6 +2865,151 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }],
+  ...["resume", "refresh"].map(action => [`tactics_cancels_manual_${action}_on_visibility_loss`, async (browser, surface) => {
+    const refresh = action === "refresh";
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const revision = "feedback-v1";
+    const initial = puzzle(longer, 0, null, "first");
+    const advanced = puzzle(longer, 2, null, "first");
+    const session = refresh ? { dataset, revision, play: 11, theme: "hangingPiece", band: null } : null;
+    const held = refresh ? 2 : 1;
+    let playReads = 0;
+    const fixture = { card: single(), session, gets: {
+      "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+      "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision, packs: [] } }),
+      "/api/tactics/plays": route => route.fulfill({ json: [{ play: 11, puzzle: initial.puzzle }] }),
+      "/api/tactics/plays/11": async route => {
+        const sequence = ++playReads;
+        if (sequence === held) {
+          entered.resolve();
+          await release.promise;
+        }
+        await route.fulfill({ json: sequence > held ? advanced : initial }).catch(error => {
+          if (sequence !== held) throw error;
+        });
+      },
+    }, posts: { "/api/tactics/plays/move": route => route.fulfill({ status: 409, json: { code: "stale_attempt" } }) } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.evaluate(() => {
+        const fetchPage = window.fetch;
+        const signals = [];
+        window.packPlaySignals = signals;
+        window.fetch = function(path, options) {
+          if (path === "/api/tactics/plays/11") signals.push(options.signal);
+          return fetchPage.call(this, path, options);
+        };
+      });
+      const hidden = value => page.evaluate(value => {
+        Object.defineProperty(document, "hidden", { configurable: true, value });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, value);
+      await button(page, "Tactics").click();
+      if (refresh) await button(page, "Reveal answer").click();
+      else {
+        await page.getByText("In progress", { exact: true }).click();
+        await button(page, "Resume feedback-puzzle").click();
+      }
+      try {
+        await entered.promise;
+        if (refresh) {
+          await page.getByRole("banner").getByRole("button", { name: "Capture", exact: true }).click();
+          await page.getByRole("dialog").waitFor();
+        } else await hidden(true);
+        assert.equal(await page.evaluate(() => window.packPlaySignals.at(-1).aborted), true,
+          "Suspending Pack must immediately cancel its manual addressed read");
+        if (!refresh) {
+          const saved = await page.evaluate(() => sessionStorage.getItem("tempo.tactic-pack-session"));
+          assert.equal(saved, null, "An interrupted Resume must not write an unverified play");
+        }
+      } finally {
+        release.resolve();
+      }
+      if (refresh) await button(page, "Close").click();
+      else await hidden(false);
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await boardMatches(page, position(longer, 2));
+      assert.equal(playReads, held + 1);
+      assert.deepEqual(writes, refresh ? [["/api/tactics/plays/move", moveIntent()]] : []);
+    });
+  }]),
+  ...["hide", "remount"].map(suspension => [`tactics_preserves_start_during_journal_admission_${suspension}`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const playView = puzzle(nb4, 0, null, "first");
+    const database = "tempo-puzzle-command-journal";
+    const fixture = { card: single(), gets: {
+      "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+      "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision, packs: [{ band: 1000, ceiling: 1100, done: 0 }] } }),
+      "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision,
+        puzzles: [{ puzzle: playView.puzzle, rating: 1000, done: false, resume: false }] } }),
+      "/api/tactics/plays/11": route => route.fulfill({ json: playView }),
+    }, posts: { "/api/tactics/plays": route => route.fulfill({ json: playView }) } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.evaluate(dataset => {
+        const getAll = IDBObjectStore.prototype.getAll;
+        IDBObjectStore.prototype.getAll = function(range, limit) {
+          const request = getAll.call(this, range, limit);
+          if (range?.lower?.[0] === "tactics" && range.lower[1] === dataset) {
+            request.addEventListener("success", () => {
+              if (request.result.length === 0) window.packSweepReady = true;
+            });
+          }
+          return request;
+        };
+      }, dataset);
+      await button(page, "Tactics").click();
+      await page.getByRole("button", { name: /^1000–1100/ }).click();
+      const start = button(page, "Play next puzzle");
+      await start.waitFor();
+      await page.waitForFunction(() => window.packSweepReady);
+      await page.evaluate(database => {
+        const open = IDBFactory.prototype.open;
+        IDBFactory.prototype.open = function(name, ...args) {
+          const request = open.call(this, name, ...args);
+          if (name === database) {
+            IDBFactory.prototype.open = open;
+            Object.defineProperty(request, "onsuccess", { set(callback) {
+              request.addEventListener("success", () => {
+                window.releasePackJournalOpen = () => callback.call(request);
+              }, { once: true });
+            } });
+          }
+          return request;
+        };
+      }, database);
+      const snapshot = () => page.evaluate(() => JSON.parse(sessionStorage.getItem("tempo.tactic-pack-session")));
+      const hidden = value => page.evaluate(value => {
+        Object.defineProperty(document, "hidden", { configurable: true, value });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, value);
+      await start.click();
+      await page.waitForFunction(() => typeof window.releasePackJournalOpen === "function");
+      const { request } = await snapshot();
+      assert.ok(request);
+      if (suspension === "hide") {
+        await hidden(true);
+        await page.evaluate(() => window.releasePackJournalOpen());
+        const key = ["tactics", dataset, "start", request];
+        for (let i = 0; i < 100 && !(await readStudyJournal(page, "pending", key, database)); i++) {
+          await page.waitForTimeout(10);
+        }
+        assert.ok(await readStudyJournal(page, "pending", key, database));
+        assert.equal((await snapshot()).request, request);
+        assert.deepEqual(writes, []);
+        await hidden(false);
+      } else {
+        await button(page, "Study").click();
+        await button(page, "Tactics").click();
+        await start.and(page.locator(":disabled")).waitFor();
+        await page.waitForTimeout(75);
+        assert.equal((await snapshot()).request, request);
+        assert.deepEqual(writes, []);
+        await page.evaluate(() => window.releasePackJournalOpen());
+      }
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes, [["/api/tactics/plays", { puzzle: playView.puzzle, practice: false, request, dataset, revision }]]);
+    });
+  }]),
   ...["hidden", "capture"].map(reason => [`tactics_pauses_saved_moves_for_${reason}`, async (browser, surface) => {
     const first = Promise.withResolvers();
     const release = Promise.withResolvers();

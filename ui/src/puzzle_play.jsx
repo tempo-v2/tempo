@@ -182,12 +182,7 @@ export async function recoverPuzzleActions(scope, {
   return false;
 }
 
-export async function startPuzzle(intent, deliverCommand) {
-  const command = await savePuzzleCommand("tactics", { kind: "start", intent });
-  return deliverCommand(command);
-}
-
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, deliverCommand, blocked = false, holdContinuation }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, blocked = false, holdContinuation }) {
   const [delivery, setDelivery] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const inFlight = useRef(null);
@@ -216,7 +211,12 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     } catch (error) {
       if (error instanceof SavedStudyDecision) operation.retry = onRefresh;
       if (mounted.current && currentDecision.current === decision) {
-        setDelivery(current => current?.operation === operation ? { operation, error: error.message } : current);
+        if (beginDelivery && error.name === "AbortError") {
+          setDelivery(current => current?.operation === operation ? null : current);
+          await onRefresh();
+        } else {
+          setDelivery(current => current?.operation === operation ? { operation, error: error.message } : current);
+        }
       }
     } finally {
       if (inFlight.current === operation) inFlight.current = null;
@@ -227,7 +227,11 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     const intent = { dataset: view.dataset, play: view.play, step: view.step, played };
     const isCurrent = () => mounted.current && currentDecision.current === decision;
     let saved;
+    // Capture visibility before the journal transaction can suspend execution.
+    let send = beginDelivery?.();
     void run(async operation => {
+      const deliver = send ?? beginDelivery?.();
+      send = undefined;
       if (!saved) {
         saved = await savePuzzleCommand(scope, { kind: "move", intent, issuedFen: view.fen }, true);
         if (played && isCurrent()) {
@@ -235,7 +239,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
           sounds.play(moveCue(play(board, played), board));
         }
       }
-      const next = deliverCommand ? await deliverCommand(saved) :
+      const next = deliver ? await deliver(saved) :
         await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
       if (!isCurrent()) return;
       if (next) {
