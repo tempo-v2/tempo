@@ -313,28 +313,27 @@ async function fullLineContinuation(browser) {
         assert.equal((await route.fetch()).status(), 200);
         await route.abort();
       });
-      await button(page, "Reveal solution").and(page.locator(":enabled")).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       const reply = page.waitForResponse(res => res.url().endsWith("/api/study/puzzle-move"));
       await play(page, "e2e4");
       assert.equal((await (await reply).json()).result, null);
       assert.equal(requests.length, 1);
-      await button(page, "Reveal solution").and(page.locator(":enabled")).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       const failedNext = page.waitForEvent("requestfailed", req => req.url().endsWith("/api/study/next"));
       await play(page, "g1f3");
       await page.waitForFunction(() => {
         if (!document.body.textContent.includes("Preparing fixture queue")) return false;
-        const review = Array.from(document.querySelectorAll("button")).find(button =>
-          button.textContent === "Show solution" && !button.disabled);
-        if (!review) return false;
-        review.click();
+        const capture = document.querySelector(".header-actions button");
+        if (!capture || capture.disabled) return false;
+        capture.click();
         return true;
       });
       await page.waitForTimeout(950);
       assert.equal(nextDeliveries, 1);
-      await button(page, "Back to result").click();
+      await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
       await failedNext;
       await button(page, "Retry next card").click();
-      await button(page, "Reveal solution").waitFor();
+      await button(page, "Reveal answer").waitFor();
       const expectedNext = { dataset, after: first.attempt };
       assert.deepEqual(requests, [
         ["/api/study/puzzle-move", { dataset, play: first.puzzle.play, step: 0, played: "e2e4" }],

@@ -4,6 +4,7 @@ import {
 } from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
+import { answerPresentation, ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { decodePuzzle, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -37,12 +38,6 @@ function openingFrames(route, targetFen, learner) {
   } catch {
     return null;
   }
-}
-
-function markedMove(move, brush) {
-  if (!move) return [];
-  const [orig, dest] = move;
-  return [{ orig, dest, brush }, { orig: dest, brush }];
 }
 
 function validStudyCount(value) {
@@ -146,6 +141,7 @@ function playableMoves(fen, incompleteReply) {
 function decodeResult(body, incompleteReply, playable) {
   if (!["Good", "Again"].includes(body?.rating) ||
       !Array.isArray(body.answers) || !body.answers.length || !body.answers.every(isMove) ||
+      !body.answers.includes(body.display_move) ||
       (playable && body.answers.some((move) => !playable.has(move))) ||
       !(body.repeat_after === null || Number.isInteger(body.repeat_after) &&
         body.repeat_after >= 0 && body.repeat_after <= 255)) {
@@ -153,7 +149,6 @@ function decodeResult(body, incompleteReply, playable) {
   }
   return {
     ...body,
-    display_move: body.answers.includes(body.display_move) ? body.display_move : body.answers[0],
     played_in_game: isMove(body.played_in_game) ? body.played_in_game : null,
   };
 }
@@ -226,7 +221,6 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
   const [reviewMarked, setReviewMarked] = useState(null);
   const [reviewOpen, setReviewOpen] = useState(null);
   const [reviewPosition, setReviewPosition] = useState(null);
-  const [solutionReview, setSolutionReview] = useState(null);
   const reviewButton = useRef(null);
   const [sourceRead, setSource] = useState(null);
   const [opponent, setOpponent] = useState(null);
@@ -259,7 +253,6 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
   useLayoutEffect(() => { covered.current = overlayOpen; }, [overlayOpen]);
   const reviewing = Boolean(card?.result && reviewOpen === attemptKey);
-  const reviewingSolution = solutionReview !== null && solutionReview === attemptKey;
   const canReview = allowOpeningEdits && card?.kind === "opening" && card.activity_mode === "single_answer";
 
   function openReview() {
@@ -319,7 +312,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
     JSON.stringify([preparingAdvance.dataset, preparingAdvance.run, preparingAdvance.revision]);
   const preparationIdentity = preparingIdentity || (preparingNext && JSON.stringify(error.studyNext));
   useEffect(() => {
-    if (!preparationIdentity || pending || overlayOpen || reviewing || reviewingSolution) return;
+    if (!preparationIdentity || pending || overlayOpen || reviewing) return;
     if (preparationRetries.current.identity !== preparationIdentity) {
       preparationRetries.current = { identity: preparationIdentity, count: 0 };
     }
@@ -340,7 +333,7 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [error, preparationIdentity, pending, overlayOpen, reviewing, reviewingSolution]);
+  }, [error, preparationIdentity, pending, overlayOpen, reviewing]);
   function showCard(view) {
     setCard(view);
     setLoaded(true);
@@ -591,21 +584,20 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
     heading={heading}
     onSolved={() => next(card.attempt)}
     holdContinuation={pending || overlayOpen || Boolean(error)}
-    continuationPending={pending}
-    onSolutionVisibilityChange={visible => setSolutionReview(visible ? attemptKey : null)}
     continuation={card.puzzle.result?.rating === "Again" &&
-      <button ref={nextButton} disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next</button>}>
+      <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
+        disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next card</button>}>
     {allowOpeningEdits && <OpeningEditStatus save={openingEdit} card={card} />}
     {error && <div role={preparingNext ? "status" : "alert"}>{error.message} {retryControl}</div>}
   </PuzzleBoard>;
 
   const frame = openingPlaying ? frames[openingPly] : frames?.at(-1);
-  const game = card && new Chess(openingPlaying ? frame.fen : card.fen);
+  const feedback = card?.result && answerPresentation(card.fen, card.result.answers, card.result.display_move);
+  const game = feedback?.game ?? (card && new Chess(openingPlaying ? frame.fen : card.fen));
   const movePrompt = game?.turn() === "w" ? "White to move" : "Black to move";
   const displayed = card?.result?.display_move;
   const awaitingResult = !card?.result && !openingPlaying && submitted?.key === attemptKey ? submitted?.move : undefined;
   const boardMove = displayed ?? awaitingResult;
-  const played = displayed ? [displayed.slice(0, 2), displayed.slice(2, 4)] : undefined;
   const lastMove = boardMove ? [boardMove.slice(0, 2), boardMove.slice(2, 4)] : frame?.lastMove;
   const previous = card?.kind === "opening"
     ? (frame?.movedBy !== learner ? frame?.lastMove : undefined)
@@ -619,14 +611,13 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
   }
   const introduction = !openingPlaying && !card?.result && !awaitingResult && !pending && !error
     ? card?.introduction_move : undefined;
-  const shapes = [...markedMove(previous, "red"), ...markedMove(played, "green")];
+  const shapes = [...moveShapes(previous?.join(""), "red"), ...(feedback?.shapes ?? [])];
   if (introduction) shapes.push({ orig: introduction.slice(0, 2), dest: introduction.slice(2, 4), brush: "yellow" });
   const introductionPrompt = introduction && `Play ${play(new Chess(card.fen), introduction).san}`;
-  if (boardMove) play(game, boardMove);
+  if (boardMove && !feedback) play(game, boardMove);
   const reviewBoard = reviewing && <ChessBoard game={new Chess(reviewPosition?.fen ?? card.fen)}
     orientation={card.color} identity={`review-${attemptKey}-${reviewPosition?.fen ?? card.fen}`}
-    shapes={reviewPosition?.move ? markedMove(
-      [reviewPosition.move.slice(0, 2), reviewPosition.move.slice(2, 4)], "green") : []} />;
+    shapes={moveShapes(reviewPosition?.move)} />;
   const board = card && <ChessBoard game={game} legal={openingPlaying ? undefined : card.legal} orientation={card.color}
     identity={`study-${card.attempt}-${epoch}`} locked={openingPlaying || pending || Boolean(error) || Boolean(card.result) || Boolean(awaitingResult)}
     lastMove={lastMove}
@@ -646,13 +637,12 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
     {card && <>
       <h2>{card.result ? card.title : openingPlaying ? "Playing opening moves" : introductionPrompt ?? movePrompt}</h2>
       <div ref={setPromotionTarget} />
-      <div className="controls">
-        {card.result ? <>
-          <strong role="status">{card.result.rating}</strong>
+      {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers}
+        rating={card.result.rating} showAnswer={!reviewing}>
           {canReview && <button ref={reviewButton} aria-expanded={reviewing} disabled={pending || reviewing}
             onClick={openReview}>Review move</button>}
           {!correctSingle && <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)" disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next card</button>}
-        </> : openingPlaying
+        </ExerciseFeedback> : <div className="controls">{openingPlaying
           ? <button onClick={() => {
             sounds.cancel();
             setOpeningProgress({ key: attemptKey, ply: lastPly });
@@ -663,11 +653,10 @@ export function Study({ openGame, sounds, playbackSpeed, overlayOpen = false, al
               disabled={pending || Boolean(error)} aria-pressed={reviewMarked === attemptKey}
               onClick={() => setReviewMarked(reviewMarked === attemptKey ? null : attemptKey)}>Review after answer</button>}
           </>}
-      </div>
+      </div>}
       {reviewing && <StudyMoveReview key={attemptKey} card={card} boardPosition={setReviewPosition}
         save={openingEdit} onClose={closeReview} />}
       {card.result && !reviewing && <div className="feedback">
-        <p>Answer: {card.result.answers.map((move) => play(new Chess(card.fen), move).san).join(" or ")}</p>
         {playedInGame && <p>In the game you played {playedInGame}.</p>}
         {openGame && source?.game_id && <button onClick={() => openGame(source.game_id, source.ply)}>View source game</button>}
       </div>}

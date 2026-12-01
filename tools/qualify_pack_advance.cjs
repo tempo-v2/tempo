@@ -59,13 +59,13 @@ async function clickSquare(page, color, square) {
 }
 
 async function solve(page, play) {
-  await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+  await page.locator("button:enabled").filter({ hasText: /^Reveal answer$/ }).waitFor();
   const intermediate = page.waitForResponse(movePath);
   await clickSquare(page, play.color, "d6");
   await clickSquare(page, play.color, "b8");
   assert.equal((await (await intermediate).json()).result, null);
   await page.waitForFunction(() =>
-    [...document.querySelectorAll("button")].some(button => button.textContent === "Reveal solution" && !button.disabled));
+    [...document.querySelectorAll("button")].some(button => button.textContent === "Reveal answer" && !button.disabled));
   const terminal = page.waitForResponse(movePath);
   await clickSquare(page, play.color, "a7");
   await clickSquare(page, play.color, "b8");
@@ -162,7 +162,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
         await secondary.getByText("In progress", { exact: true }).click();
         await button(secondary, `Resume ${firstPlay.puzzle}`).click();
         await button(secondary, "Back to pack").waitFor();
-        await button(secondary, "Reveal solution").waitFor();
+        await button(secondary, "Reveal answer").waitFor();
       } finally {
         releaseMembers.resolve();
         await secondary.close();
@@ -177,10 +177,9 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     }
     await solve(page, firstPlay);
 
-    await button(page, "Show solution").click();
-    await pause(1000);
-    assert.equal(starts.length, 1);
-    await button(page, "Back to result").click();
+    assert.equal(await button(page, "Show solution").count(), 0);
+    assert.equal(await button(page, "Back to result").count(), 0);
+    assert.equal(await page.getByText(/^Repeat after \d+ cards$/).count(), 0);
     await page.locator(".header-actions").getByRole("button", { name: "Capture" }).click();
     await pause(1000);
     assert.equal(starts.length, 1);
@@ -201,7 +200,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
         route.fulfill({ status: 503, json: { error: "Pack members unavailable" } }), { times: 1 });
       await button(page, "Retry").click();
       await page.getByRole("alert").filter({ hasText: "Pack members unavailable" }).waitFor();
-      await page.getByRole("status").filter({ hasText: "Solved" }).waitFor();
+      await page.getByRole("status").filter({ hasText: "Good" }).waitFor();
       assert.equal(starts.length, 1);
       assert.equal(moves.length, 2);
       await button(page, "Retry").click();
@@ -209,7 +208,9 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     const second = await accepted.promise;
     assert.equal(moves.length, 2);
     try {
-      assert.equal(await button(page, "Show solution").isDisabled(), true);
+      assert.equal(await button(page, "Reveal answer").count(), 0);
+      assert.equal(await page.getByRole("status").filter({ hasText: "Good" }).count(), 1);
+      assert.equal(moves.length, 2, "Starting the next puzzle must not submit another move");
     } finally {
       loseResponse.resolve();
     }
@@ -234,7 +235,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     await page.waitForFunction(play => window.packPlayBeforeCleanup === play, second.play);
     try {
       await solve(page, second);
-      await page.getByRole("status").filter({ hasText: "Solved" }).waitFor();
+      await page.getByRole("status").filter({ hasText: "Good" }).waitFor();
       assert.equal(starts.length, 3);
     } finally {
       allowIndex.resolve();
@@ -294,7 +295,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       await button(page, "Tactics").click();
       assert.deepEqual(await (await restoredStart).json(), pinnedPlay);
       assert.deepEqual(starts.at(-1), exactStart);
-      await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+      await page.locator("button:enabled").filter({ hasText: /^Reveal answer$/ }).waitFor();
       await button(page, "Back to packs").waitFor();
       assert.equal(memberReads.length, selectedReads);
 
@@ -309,7 +310,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       await button(page, "Tactics").click();
       assert.deepEqual(await (await restoredPlay).json(), pinnedPlay);
       try {
-        await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+        await page.locator("button:enabled").filter({ hasText: /^Reveal answer$/ }).waitFor();
       } finally {
         failIndex.resolve();
       }
@@ -331,7 +332,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       await page.reload();
       await button(page, "Tactics").click();
       await page.getByLabel("Theme").waitFor();
-      assert.equal(await button(page, "Reveal solution").count(), 0);
+      assert.equal(await button(page, "Reveal answer").count(), 0);
       assert.equal(await page.evaluate(() => sessionStorage.getItem("tempo.tactic-pack-session")), null);
       assert.equal(starts.length, countAfterReplay);
     }
@@ -351,7 +352,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     sql(updated, `UPDATE metadata SET value='${"1".repeat(64)}' WHERE key='source_sha256'`);
     await exercise(chromium, {}, join(root, "chromium.db"), pack, bands[0], updated);
     await exercise(webkit, devices["iPhone 13"], join(root, "webkit.db"), pack, bands.at(-1));
-    console.log("Chromium and mobile WebKit passed pack continuation, review and Capture holds, exact Start recovery across a catalog update, independent catalog reads, pack completion, practice return and deep-band pagination.");
+    console.log("Chromium and mobile WebKit passed pack continuation, shared feedback and Capture holds, exact Start recovery across a catalog update, independent catalog reads, pack completion, practice return and deep-band pagination.");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

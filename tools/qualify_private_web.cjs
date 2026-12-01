@@ -140,14 +140,15 @@ async function journey(db, desktop, web, phone) {
       assert.ok(view.play, JSON.stringify(view));
     }
     assert.equal(view.result.rating, "Good");
-    await page.getByRole("status").filter({ hasText: "Solved" }).waitFor();
+    await page.getByRole("status").filter({ hasText: "Good" }).waitFor();
     if (phone) {
       const board = await page.locator("cg-board").boundingBox();
       const controls = await page.locator(".study-panel").boundingBox();
       assert.ok(board.x + board.width <= viewport.width && board.y + board.height <= controls.y);
     }
-    await press(button(page, "Show solution"));
-    await button(page, "Close solution").or(button(page, "Back to result")).waitFor();
+    assert.equal(await button(page, "Show solution").count(), 0);
+    assert.equal(await button(page, "Back to result").count(), 0);
+    assert.equal(await page.getByText(/^Repeat after \d+ cards$/).count(), 0);
 
     await press(page.locator("header").getByRole("button", { name: "Capture", exact: true }));
     const dialog = page.getByRole("dialog", { name: "Capture puzzle" });

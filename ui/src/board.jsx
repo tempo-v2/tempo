@@ -69,7 +69,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   </div>;
 }
 
-export function Replay({ route, color, ply, onPly, sounds, controlsTarget }) {
+export function Replay({ route, color, ply, onPly, sounds }) {
   const forward = useRef(null);
   useLayoutEffect(() => sounds.cancel, [sounds]);
   useLayoutEffect(() => {
@@ -110,5 +110,5 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget }) {
         onClick={() => seek(index + 1)}>{san}</button>)}
     </div>
   </>;
-  return <>{board}{controlsTarget ? createPortal(controls, controlsTarget) : controls}</>;
+  return <>{board}{controls}</>;
 }
