@@ -34,13 +34,17 @@ const recoveryLanes = { selected: null, unrelated: null };
 const packDeliveries = new Map();
 
 function observePackDelivery(record, command, onAccepted, signal) {
-  if (!onAccepted) return;
+  if (!onAccepted || record.listeners.has(onAccepted)) return;
   if (record.reply) {
     onAccepted(record.reply, command);
     return;
   }
-  record.listeners.add(onAccepted);
-  signal.addEventListener("abort", () => record.listeners.delete(onAccepted), { once: true });
+  function detach() {
+    signal.removeEventListener("abort", detach);
+    record.listeners.delete(onAccepted);
+  }
+  record.listeners.set(onAccepted, detach);
+  signal.addEventListener("abort", detach, { once: true });
 }
 
 async function deliverPackRecovery(lane, command, onAccepted, signal, authorized) {
@@ -65,14 +69,14 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
       recheck = false;
       continue;
     }
-    const record = { reply: null, listeners: new Set() };
+    const record = { reply: null, listeners: new Map() };
     observePackDelivery(record, command, onAccepted, signal);
     const delivery = deliverPuzzleCommand("tactics", command, reply => {
       record.reply = reply;
       if (command.kind === "start") rememberAcceptedStart(reply, command);
-      for (const accepted of record.listeners) accepted(reply, command);
+      for (const accepted of record.listeners.keys()) accepted(reply, command);
     }).finally(() => {
-      record.listeners.clear();
+      for (const detach of record.listeners.values()) detach();
       packDeliveries.delete(key);
       recoveryLanes[lane] = null;
     });
