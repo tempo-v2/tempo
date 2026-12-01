@@ -2471,9 +2471,9 @@ const cases = [
       assert.deepEqual(writes, [sibling, active].map(intent => ["/api/tactics/plays/move", intent]));
     });
   }],
-  ...["move", "start", "start_before_context"].map(kind => [`tactics_reentry_shares_foreground_${kind}`, async (browser, surface) => {
-    const moving = kind === "move";
-    const slowContext = kind === "start_before_context";
+  ...["move", "move_before_context", "start", "start_before_context"].map(kind => [`tactics_reentry_shares_foreground_${kind}`, async (browser, surface) => {
+    const moving = kind.startsWith("move");
+    const slowContext = kind.endsWith("_before_context");
     const entered = Promise.withResolvers();
     const release = Promise.withResolvers();
     const reentryContext = Promise.withResolvers();
@@ -2526,11 +2526,18 @@ const cases = [
         const key = moving ? ["tactics", dataset, "move", 11, 0, "reveal"]
           : ["tactics", dataset, "start", initial.request];
         if (slowContext) {
+          if (moving) {
+            await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+            await page.waitForTimeout(100);
+            assert.ok(await readStudyJournal(page, "pending", key, database));
+          }
           release.resolve();
           await waitForJournalAcknowledgement(page, "pending", key, database);
-          const session = await page.evaluate(() => JSON.parse(sessionStorage.getItem("tempo.tactic-pack-session")));
-          assert.equal(session.play, 11);
-          assert.equal(session.acceptedRequest, initial.request);
+          if (!moving) {
+            const session = await page.evaluate(() => JSON.parse(sessionStorage.getItem("tempo.tactic-pack-session")));
+            assert.equal(session.play, 11);
+            assert.equal(session.acceptedRequest, initial.request);
+          }
         } else {
           await button(page, moving ? "Reveal answer" : "Play next puzzle").and(page.locator(":disabled")).waitFor();
           await page.waitForTimeout(150);

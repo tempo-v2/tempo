@@ -32,6 +32,7 @@ function pendingStart(session) {
 // receipt, while each lane keeps its slot until the underlying delivery settles.
 const recoveryLanes = { selected: null, unrelated: null };
 const packDeliveries = new Map();
+let packDeliveryRevision = 0;
 
 function observePackDelivery(record, command, onAccepted, signal) {
   if (!onAccepted || record.listeners.has(onAccepted)) return;
@@ -51,25 +52,30 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
   const { dataset, play, step, played, request } = command.intent;
   const key = command.kind === "start"
     ? JSON.stringify([dataset, "start", request]) : JSON.stringify([dataset, "move", play, step, played]);
-  let recheck = false;
+  let journalPending;
+  let checkedRevision;
   while (!signal.aborted && authorized()) {
     const exact = packDeliveries.get(key);
     if (exact) {
       observePackDelivery(exact, command, onAccepted, signal);
       return exact.delivery;
     }
+    if (journalPending === false) return null;
     const busy = recoveryLanes[lane];
     if (busy) {
       await busy.catch(() => {});
-      recheck = true;
+      journalPending = undefined;
       continue;
     }
-    if (recheck) {
-      if (!await hasPendingPuzzleCommand("tactics", command)) return null;
-      recheck = false;
+    // Context and slot waits can outlive the journal entry. Check the exact
+    // key before a fresh POST, then revisit the live deliveries after the read.
+    if (journalPending === undefined || checkedRevision !== packDeliveryRevision) {
+      checkedRevision = packDeliveryRevision;
+      journalPending = await hasPendingPuzzleCommand("tactics", command);
       continue;
     }
     const record = { reply: null, listeners: new Map() };
+    packDeliveryRevision += 1;
     observePackDelivery(record, command, onAccepted, signal);
     const delivery = deliverPuzzleCommand("tactics", command, reply => {
       record.reply = reply;
