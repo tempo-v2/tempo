@@ -8,7 +8,7 @@ import {
 import { ChessBoard, play } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
-import { openingPlaybackDelay } from "./opening_playback.js";
+import { openingPause } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
 
 const phases = ["prompt", "accepted", "correction", "complete", "changed"];
@@ -234,7 +234,7 @@ const roleLabels = {
 };
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, playbackSpeed, completionPauseMs, children,
+  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, children,
 }) {
   const line = card.opening;
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -257,7 +257,7 @@ export function OpeningLineBoard({
   const replay = ["replay", "show"].includes(line.role);
   const interactive = line.phase === "prompt" && !replay || correction;
   const locked = held || blocked || Boolean(arrival) || !interactive || Boolean(submitted);
-  const playbackDelay = openingPlaybackDelay(playbackSpeed, 100);
+  const playbackDelay = playbackDelayMs ?? openingPause.min;
 
   useEffect(() => {
     const update = () => setVisible(!document.hidden);

@@ -67,7 +67,7 @@ feedback fallback. No preference, flag or error branch restores retired paths.
 The Study page reads the current exercise and Queue counts. Count polling is
 visible-only, every 15 seconds, refreshed on focus and accepted commands; reads
 are aborted on unmount. **Add more** is a separate Queue command with its own
-request receipt. The application reads the saved playback speed. These page
+request receipt. The application reads the saved opening move pause. These page
 controls do not supply exercise content or grading facts.
 
 Exercise commands are limited to ordinary `study/answer`, tactical

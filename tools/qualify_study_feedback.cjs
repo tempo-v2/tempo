@@ -130,7 +130,7 @@ async function mounted(browser, surface, fixture, test) {
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
       } });
-      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { speed: "normal" } });
+      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { delay_ms: 100 } });
       if (pathname === "/api/tactics/capture-context") return route.fulfill({ json: { dataset } });
       if (pathname === "/api/tactics/packs") return route.fulfill({ json: { dataset, revision: "feedback-v1", themes: [] } });
       if (pathname === "/api/tactics/plays/11" && fixture.pack) return route.fulfill({ json: fixture.pack });

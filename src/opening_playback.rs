@@ -3,43 +3,48 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Speed {
-    Normal,
-    Slow,
-    VerySlow,
+#[serde(try_from = "u16", into = "u16")]
+struct DelayMs(u16);
+
+impl TryFrom<u16> for DelayMs {
+    type Error = &'static str;
+
+    fn try_from(value: u16) -> std::result::Result<Self, Self::Error> {
+        if (100..=750).contains(&value) && value.is_multiple_of(25) {
+            Ok(Self(value))
+        } else {
+            Err("opening move pause must be 100 to 750 ms in 25 ms steps")
+        }
+    }
+}
+
+impl From<DelayMs> for u16 {
+    fn from(value: DelayMs) -> Self {
+        value.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
-    speed: Speed,
+    delay_ms: DelayMs,
 }
 
 pub(super) fn read(db: &Connection) -> Result<Settings> {
-    let saved: String = db.query_row(
-        "SELECT speed FROM opening_playback WHERE singleton=1",
+    let saved: u16 = db.query_row(
+        "SELECT delay_ms FROM opening_playback WHERE singleton=1",
         [],
         |row| row.get(0),
     )?;
-    let speed = match saved.as_str() {
-        "normal" => Speed::Normal,
-        "slow" => Speed::Slow,
-        "very_slow" => Speed::VerySlow,
-        _ => anyhow::bail!("invalid saved opening playback speed"),
-    };
-    Ok(Settings { speed })
+    Ok(Settings {
+        delay_ms: DelayMs::try_from(saved).map_err(anyhow::Error::msg)?,
+    })
 }
 
 pub(super) fn save(db: &Connection, settings: Settings) -> Result<Settings> {
-    let speed = match settings.speed {
-        Speed::Normal => "normal",
-        Speed::Slow => "slow",
-        Speed::VerySlow => "very_slow",
-    };
     let changed = db.execute(
-        "UPDATE opening_playback SET speed=?1 WHERE singleton=1",
-        [speed],
+        "UPDATE opening_playback SET delay_ms=?1 WHERE singleton=1",
+        [settings.delay_ms.0],
     )?;
     ensure!(changed == 1, "missing opening playback setting");
     Ok(settings)
@@ -70,7 +75,7 @@ mod tests {
 
         Database::migrate_games(&path)?;
         let migrated = Database::init(&path)?;
-        assert_eq!(read(&migrated)?.speed, Speed::Normal);
+        assert_eq!(read(&migrated)?.delay_ms, DelayMs(100));
         assert_eq!(db::dataset(&migrated)?, dataset);
         assert_eq!(
             migrated.query_row("SELECT username FROM settings", [], |row| row
@@ -85,12 +90,36 @@ mod tests {
         save(
             &migrated,
             Settings {
-                speed: Speed::VerySlow,
+                delay_ms: DelayMs(725),
             },
         )?;
         drop(migrated);
         Database::migrate_games(&path)?;
-        assert_eq!(read(&Database::init(&path)?)?.speed, Speed::VerySlow);
+        assert_eq!(read(&Database::init(&path)?)?.delay_ms, DelayMs(725));
+        Ok(())
+    }
+
+    #[test]
+    fn opening_playback_preserves_each_schema_38_preset() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        for (preset, delay) in [("normal", 100), ("slow", 500), ("very_slow", 750)] {
+            let path = files.path().join(preset);
+            let db = Database::predecessor(&path, 38)?;
+            db.execute("UPDATE opening_playback SET speed=?1", [preset])?;
+            let dataset = db::dataset(&db)?;
+            drop(db);
+
+            Database::migrate_games(&path)?;
+            Database::migrate_games(&path)?;
+            let migrated = Database::init(&path)?;
+            assert_eq!(read(&migrated)?.delay_ms, DelayMs(delay));
+            assert_eq!(db::dataset(&migrated)?, dataset);
+            assert!(
+                migrated
+                    .execute("UPDATE opening_playback SET delay_ms=301", [])
+                    .is_err()
+            );
+        }
         Ok(())
     }
 
@@ -143,22 +172,26 @@ mod tests {
                     .error_for_status()?
                     .json::<Value>()
                     .await?,
-                json!({"speed":"normal"})
+                json!({"delay_ms":100})
             );
             assert_eq!(
                 client
                     .post(&desktop_url)
-                    .json(&json!({"speed":"slow"}))
+                    .json(&json!({"delay_ms":300}))
                     .send()
                     .await?
                     .error_for_status()?
                     .json::<Value>()
                     .await?,
-                json!({"speed":"slow"})
+                json!({"delay_ms":300})
             );
             for invalid in [
-                json!({"speed":"fast"}),
-                json!({"speed":"normal","extra":true}),
+                json!({"delay_ms":75}),
+                json!({"delay_ms":775}),
+                json!({"delay_ms":301}),
+                json!({"delay_ms":300.5}),
+                json!({"delay_ms":"300"}),
+                json!({"delay_ms":300,"extra":true}),
             ] {
                 assert_eq!(
                     client
@@ -172,7 +205,7 @@ mod tests {
             }
             assert_eq!(
                 private_request(reqwest::Method::POST)
-                    .json(&json!({"speed":"normal"}))
+                    .json(&json!({"delay_ms":100}))
                     .send()
                     .await?
                     .status(),
@@ -185,9 +218,9 @@ mod tests {
                     .error_for_status()?
                     .json::<Value>()
                     .await?,
-                json!({"speed":"slow"})
+                json!({"delay_ms":300})
             );
-            assert_eq!(read(&Database::read(&database)?)?.speed, Speed::Slow);
+            assert_eq!(read(&Database::read(&database)?)?.delay_ms, DelayMs(300));
             Ok(())
         }
         .await;

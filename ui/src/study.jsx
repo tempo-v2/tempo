@@ -179,7 +179,7 @@ async function deliverAnswer(intent, fen) {
   return result;
 }
 
-export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
+export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const [card, setCard] = useState(null);
   const [counts, invalidateCounts] = useStudyCounts(card?.dataset);
   const confirmedCounts = counts?.ready;
@@ -422,7 +422,7 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
     overlay={overlayOpen} nextButton={nextButton}
-    playbackSpeed={playbackSpeed} completionPauseMs={successPauseMs}
+    playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
       const deliver = openingActionDelivery(intent, card);

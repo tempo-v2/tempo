@@ -2,25 +2,19 @@ import { useEffect, useRef, useState } from "react";
 import { api, readView } from "./api.js";
 
 const path = "settings/opening-playback";
-export const openingPlaybackSpeeds = {
-  normal: { label: "Normal" },
-  slow: { label: "Slow", delay: 500 },
-  very_slow: { label: "Very slow", delay: 750 },
-};
+export const openingPause = { min: 100, max: 750, step: 25 };
 
-export function openingPlaybackDelay(speed, normalDelay) {
-  return openingPlaybackSpeeds[speed]?.delay ?? normalDelay;
-}
-
-function decodeSpeed(reply) {
-  if (typeof reply?.speed !== "string" || !Object.hasOwn(openingPlaybackSpeeds, reply.speed)) {
-    throw new Error("Tempo returned an invalid opening playback speed.");
+function decodeDelay(reply) {
+  const delay = reply?.delay_ms;
+  if (!Number.isInteger(delay) || delay < openingPause.min || delay > openingPause.max ||
+      delay % openingPause.step !== 0) {
+    throw new Error("Tempo returned an invalid opening move pause.");
   }
-  return reply.speed;
+  return delay;
 }
 
 export function useOpeningPlayback(page, privateAccess) {
-  const [speed, setSpeed] = useState(null);
+  const [delay, setDelay] = useState(null);
   const [readError, setReadError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -36,9 +30,9 @@ export function useOpeningPlayback(page, privateAccess) {
       const request = new AbortController();
       read.current = request;
       try {
-        const saved = decodeSpeed(await readView(path, request.signal));
+        const saved = decodeDelay(await readView(path, request.signal));
         if (request.signal.aborted) return;
-        setSpeed(saved);
+        setDelay(saved);
         setReadError("");
       } catch (error) {
         if (!request.signal.aborted) setReadError(error.message);
@@ -64,13 +58,13 @@ export function useOpeningPlayback(page, privateAccess) {
   }, [page, privateAccess, attempt]);
 
   async function save(next) {
-    if (saveInFlight.current) throw new Error("A playback speed save is already in progress.");
+    if (saveInFlight.current) throw new Error("An opening move pause save is already in progress.");
     saveInFlight.current = true;
     setSaving(true);
     read.current?.abort();
     try {
-      const saved = decodeSpeed(await api(path, { speed: next }, undefined, { requireJson: true }));
-      setSpeed(saved);
+      const saved = decodeDelay(await api(path, { delay_ms: next }, undefined, { requireJson: true }));
+      setDelay(saved);
       setReadError("");
     } catch (error) {
       // An interrupted response can leave the write committed. Read it back.
@@ -82,5 +76,5 @@ export function useOpeningPlayback(page, privateAccess) {
     }
   }
 
-  return { speed, readError, reload, save, saving };
+  return { delay, readError, reload, save, saving };
 }

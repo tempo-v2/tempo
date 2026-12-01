@@ -8,6 +8,7 @@ import { Games } from "./games.jsx";
 import { Settings } from "./settings.jsx";
 import { TacticCapture } from "./tactic_capture.jsx";
 import { createBoardSounds } from "./sounds.js";
+import { PieceGlideContext, usePieceGlide } from "./piece_glide.js";
 import { useOpeningPlayback } from "./opening_playback.js";
 
 import { Gaps } from "./gaps.jsx";
@@ -18,6 +19,7 @@ function App({ privateAccess }) {
   const [sounds] = useState(createBoardSounds);
   const [page, setPage] = useState("Study");
   const openingPlayback = useOpeningPlayback(page, privateAccess);
+  const pieceGlide = usePieceGlide();
   const [openingTab,setOpeningTab] = useState("Library");
   const [captureOpener, setCaptureOpener] = useState(null);
   const [captured, setCaptured] = useState(null);
@@ -33,7 +35,8 @@ function App({ privateAccess }) {
     requestAnimationFrame(() => captureOpener?.focus({ preventScroll: true }));
   }
   function addOpening(route) { setOpeningTab("Library"); setDraft(route); setPage("Openings"); }
-  return <div onPointerDownCapture={sounds.unlock} onPointerUpCapture={sounds.unlock} onKeyDownCapture={sounds.unlock}>
+  return <PieceGlideContext value={pieceGlide.duration}>
+  <div onPointerDownCapture={sounds.unlock} onPointerUpCapture={sounds.unlock} onKeyDownCapture={sounds.unlock}>
     <header><div className="header-actions"><strong>Tempo</strong>
       <button className="primary" onClick={openCapture}>Capture</button>
     </div><nav aria-label="Main navigation">
@@ -42,16 +45,17 @@ function App({ privateAccess }) {
     </nav></header>
     <main>
       {page === "Study" && <Study
-        sounds={sounds} playbackSpeed={openingPlayback.speed} overlayOpen={Boolean(captureOpener)} />}
+        sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />}
       {page === "Openings" && <nav aria-label="Openings">{["Library","Gaps"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} fromGame={draft} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)} openGame={privateAccess ? undefined : openGame} openCapture={openCapture} captured={captured} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening} settings={() => setPage("Settings")} />}
-      {page === "Settings" && <Settings sounds={sounds} openingPlayback={openingPlayback} privateAccess={privateAccess} />}
+      {page === "Settings" && <Settings sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback} privateAccess={privateAccess} />}
     </main>
     {captureOpener && <TacticCapture onSaved={setCaptured} onClose={closeCapture} />}
-  </div>;
+  </div>
+  </PieceGlideContext>;
 }
 const root = document.getElementById("root");
 createRoot(root).render(<App privateAccess={root.dataset.profile === "private"} />);
