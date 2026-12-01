@@ -62,6 +62,20 @@ async function boardMatches(page, game) {
     return JSON.stringify(actual) === JSON.stringify(expected);
   }, pieces);
 }
+async function assertStudyBoardFits(page) {
+  const geometry = await page.locator(".study-main").evaluate(study => {
+    const boxes = [...study.querySelectorAll("cg-board, coords.ranks, coords.files")]
+      .map(element => element.getBoundingClientRect().toJSON());
+    const { offsetLeft, offsetTop, width, height } = visualViewport;
+    return { boxes, viewport: { left: offsetLeft, top: offsetTop, right: offsetLeft + width, bottom: offsetTop + height },
+      panelTop: study.querySelector(".study-panel").getBoundingClientRect().top };
+  });
+  const { boxes, viewport, panelTop } = geometry;
+  assert.equal(boxes.length, 3, "The board has file and rank labels");
+  assert.ok(boxes.every(box => box.width > 0 && box.height > 0 &&
+    box.left >= viewport.left && box.right <= viewport.right && box.top >= viewport.top &&
+    box.bottom <= Math.min(panelTop, viewport.bottom)), JSON.stringify(geometry));
+}
 async function arrowShows(page, movement) {
   const arrow = page.locator('svg.cg-shapes line[stroke="#4f8a59"]');
   await arrow.waitFor({ state: "attached" });
@@ -1859,7 +1873,7 @@ const cases = [
         assert.ok(frames.every(({ visible, pawnVisible, clearOfPawn }) => visible && pawnVisible && clearOfPawn), JSON.stringify(frames));
         assert.ok(frames.every(({ clearOfSquares }) => clearOfSquares), "The heading stays above the board");
         assert.ok(frames.every(({ boardTop }) => boardTop === frames[0].boardTop), "The receipt does not move the board");
-        assert.ok(control.y >= 0 && control.y + control.height <= board.y, "The correction button is above the board");
+        assert.ok(control.y >= board.y + board.height, "The correction button follows the board");
       }
       assert.ok(await heading.isVisible());
       const commands = viewport ? ["reveal", "play", "advance"] : ["play", "advance"];
@@ -1875,10 +1889,13 @@ const cases = [
   ...[
     ["opening_heading_portrait_320", { width: 320, height: 568 }, "Caro-Kann"],
     ["opening_heading_portrait_360", { width: 360, height: 640 }, "Caro-Kann"],
+    ["opening_heading_short_iphone", { width: 393, height: 640 }, "Gustafsson's Aggressive 1.e4 · Latvian Gambit 1.e4 e5 2.Nf3",
+      { width: 393, height: 580 }],
+    ["opening_heading_landscape", { width: 844, height: 390 }, "Gustafsson's Aggressive 1.e4 · Latvian Gambit 1.e4 e5 2.Nf3"],
     ["opening_long_heading_portrait", { width: 320, height: 568 },
       "Caro-Kann Advance Variation with the early h-pawn, queenside knight setup and the main line following the bishop trade"],
     ["opening_maximum_heading_portrait", { width: 320, height: 568 }, "W".repeat(160)],
-  ].map(([name, viewport, label]) => [
+  ].map(([name, viewport, label, resizedViewport]) => [
     name,
     async (browser, surface) => {
       const board = new Chess();
@@ -1903,6 +1920,12 @@ const cases = [
         await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
         await heading.waitFor();
         await boardMatches(page, new Chess(card.fen));
+        await assertStudyBoardFits(page);
+        if (resizedViewport) {
+          await page.setViewportSize(resizedViewport);
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          await assertStudyBoardFits(page);
+        }
         const [headingBox, boardBox, view] = await Promise.all([
           heading.boundingBox(), page.locator("cg-board").boundingBox(),
           page.evaluate(() => ({ width: visualViewport.width, height: visualViewport.height, scrollY })),
@@ -1919,12 +1942,30 @@ const cases = [
         await page.touchscreen.tap(x, boardBox.y + 6.5 * boardBox.height / 8);
         await page.touchscreen.tap(x, boardBox.y + 5.5 * boardBox.height / 8);
         await status(page, "Good").waitFor();
+        await assertStudyBoardFits(page);
         assert.equal(writes[0]?.[1]?.action?.movement, movement);
         assert.equal(await page.evaluate(() => scrollY), view.scrollY, "The ready board accepts a move without additional scrolling");
       });
     },
     viewport,
   ]),
+  ...[
+    ["study_tactic_board_short_iphone", { width: 393, height: 640 }],
+    ["study_tactic_board_short_landscape", { width: 667, height: 320 }],
+    ["study_tactic_board_short_window", { width: 460, height: 420 }],
+  ].map(([name, viewport]) => [name, async (browser, surface) => {
+    const card = single();
+    await mounted(browser, surface, { card, posts: {
+      "/api/study/answer": route => route.fulfill({ json: singleResult() }),
+    } }, async ({ page, writes }) => {
+      await boardMatches(page, new Chess(card.fen));
+      await assertStudyBoardFits(page);
+      await button(page, "Reveal answer").tap();
+      await status(page, "Again").waitFor();
+      await assertStudyBoardFits(page);
+      assert.equal(writes.length, 1);
+    });
+  }, viewport]),
   ...["play", "advance", "current", "current_unlabelled"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "recall");

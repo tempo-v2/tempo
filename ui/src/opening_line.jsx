@@ -315,7 +315,9 @@ export function OpeningLineBoard({
   const alignOpeningBoard = useCallback(() => {
     const boardRegion = openingBoardRegion.current;
     if (!boardRegion) return;
-    const height = window.visualViewport?.height ?? window.innerHeight;
+    const viewport = window.visualViewport;
+    if (viewport && viewport.scale > 1) return;
+    const height = viewport?.height ?? window.innerHeight;
     const board = boardRegion.getBoundingClientRect();
     const headingTop = openingHeader.current?.getBoundingClientRect().top ?? board.top;
     if (board.bottom - headingTop <= height) {
@@ -357,12 +359,18 @@ export function OpeningLineBoard({
     if (locked || !boardRegion || document.hidden) return;
     alignOpeningBoard();
     // A delayed repertoire label can resize the heading without resizing the board.
-    const observer = new ResizeObserver(() => {
+    const keepBoardVisible = () => {
       if (!document.hidden) alignOpeningBoard();
-    });
+    };
+    const observer = new ResizeObserver(keepBoardVisible);
     observer.observe(boardRegion);
     if (openingHeader.current) observer.observe(openingHeader.current);
-    return () => observer.disconnect();
+    const viewport = window.visualViewport;
+    viewport?.addEventListener("resize", keepBoardVisible);
+    return () => {
+      observer.disconnect();
+      viewport?.removeEventListener("resize", keepBoardVisible);
+    };
   }, [alignOpeningBoard, locked, line.revision]);
 
   useEffect(() => {
