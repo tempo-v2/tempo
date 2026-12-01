@@ -912,6 +912,19 @@ const cases = [
       }
       await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
       assert.equal(writes.length, 1, "Recovery settles the known receipt without posting it again");
+      // Current can render a newer correction while the older receipt is
+      // acknowledged in the background. Reload after that transaction commits.
+      await page.waitForFunction(key => new Promise((resolve, reject) => {
+        const open = indexedDB.open("tempo-study-answer-journal", 1);
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction("metadata");
+          const entry = tx.objectStore("metadata").getKey(key);
+          tx.oncomplete = () => { db.close(); resolve(entry.result === undefined); };
+          tx.onabort = () => { db.close(); reject(tx.error); };
+        };
+      }), ["opening-line-v1", dataset, card.opening.run, card.opening.revision, "reveal", ""]);
       await page.reload();
       await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
       assert.equal(writes.length, 1, "A committed acknowledgement survives reload");
