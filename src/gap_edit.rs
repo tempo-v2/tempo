@@ -121,20 +121,18 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
     let mut pending_conflicts = Vec::new();
     let mut wanted_contexts = BTreeMap::new();
     let mut new_responses = 0;
-    let mut reply_writes = 0;
+    let mut reply_writes: usize = 0;
     for (position, cards) in responses {
         let prior = catalog::current_opening_reply(c, &scan.repertoire, &position)?;
         let unanimous = cards.iter().all(|card| card.version == cards[0].version);
         let status = match &prior {
             None if unanimous => {
                 new_responses += 1;
-                if reply_writes <= catalog::ONLINE_WRITE_LIMIT {
-                    reply_writes += catalog::publication_writes(
-                        c,
-                        &cards[0].id(&scan.repertoire),
-                        catalog::ONLINE_WRITE_LIMIT - reply_writes,
-                    )?;
-                }
+                reply_writes += catalog::publication_writes(
+                    c,
+                    &cards[0].id(&scan.repertoire),
+                    catalog::ONLINE_WRITE_LIMIT.saturating_sub(reply_writes),
+                )?;
                 "new"
             }
             Some(prior) if !prior.quarantined && unanimous && prior.version == cards[0].version => {

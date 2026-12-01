@@ -58,3 +58,6 @@ The original creation name and prior labels remain recoverable, including for
 a repertoire root. Active duplicate routes continue to reject the edit.
 Gaps budgets reactivation of retained replies, including Queue projection
 effects, when previewing a save and when choosing its next batch prefix.
+When a removed reply loses its last authored line it leaves the current
+repertoire even if the version was quarantined. The historical hold and
+Learning remain recorded. Publishing that held version returns a conflict.

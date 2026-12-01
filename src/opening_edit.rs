@@ -266,6 +266,99 @@ mod tests {
     }
 
     #[test]
+    fn trimmed_migrated_conflicts_retire_exact_replies_and_keep_their_holds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("conflicts.db");
+        let old = Connection::open(&path)?;
+        // In the original schema only Games had a source URL. Tactics
+        // acquired it during the later source migration.
+        old.execute_batch(
+            &include_str!("schema.sql")
+                .replace("game_ply INTEGER, source_url TEXT", "game_ply INTEGER"),
+        )?;
+        old.pragma_update(None, "application_id", 0x544d5032)?;
+        old.execute("INSERT INTO metadata VALUES('legacy')", [])?;
+        let mut ids = vec![];
+        let mut position = String::new();
+        for (id, reply) in [("alpha", "g1f3"), ("beta", "f1c4")] {
+            let route = chess::Route {
+                fen: String::new(),
+                moves: ["e2e4", "e7e5", reply].map(str::to_owned).to_vec(),
+            };
+            old.execute(
+                "INSERT INTO openings VALUES(?1,'alpha',?1,'white',?2,0)",
+                (id, serde_json::to_string(&route)?),
+            )?;
+            let plan = catalog::prepare_opening(&catalog::OpeningInput {
+                name: id.into(),
+                color: "white".into(),
+                route,
+                start_at: 0,
+            })?;
+            for card in &plan.cards {
+                old.execute("INSERT OR IGNORE INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version,context)
+                    VALUES (?1,'opening',?2,'white',?3,?4,?5,'alpha',?6,?7)",
+                    (card.id("alpha"),id,&card.fen,&card.position,&card.answers,&card.version,&card.context))?;
+            }
+            let last = plan.cards.last().unwrap();
+            position = last.position.clone();
+            ids.push(last.id("alpha"));
+        }
+        old.execute("INSERT INTO learning VALUES(?1,3.0,2.0,100,200)", [&ids[0]])?;
+        drop(old);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        let state = |db: &Connection, id: &str| {
+            db.query_row(
+                "SELECT quarantined,opening_retired FROM cards WHERE id=?1",
+                [id],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )
+        };
+        for id in &ids {
+            assert_eq!(state(&db, id)?, (true, false));
+        }
+        for (index, (line, trimmed)) in [("alpha", "e2e4 e7e5"), ("beta", "e2e4")]
+            .into_iter()
+            .enumerate()
+        {
+            let revision = opening_replacement::revision(&db, "alpha")?;
+            let remove = command(&db, line, revision, trimmed)?;
+            let receipt = apply(&mut db, remove)?;
+            assert_eq!(state(&db, &ids[index])?, (true, true));
+            let current = catalog::current_opening_reply(&db, "alpha", &position)?;
+            if index == 0 {
+                assert_eq!(current.unwrap().id, ids[1]);
+            } else {
+                assert!(current.is_none());
+                let short = receipt["id"].as_str().unwrap();
+                let revision = receipt["revision"].as_i64().unwrap();
+                let restore = command(&db, short, revision, "e2e4 e7e5 g1f3")?;
+                assert!(
+                    apply(&mut db, restore)
+                        .unwrap_err()
+                        .is::<catalog::OpeningConflict>()
+                );
+                assert_eq!(state(&db, &ids[0])?, (true, true));
+                let alternative = command(&db, short, revision, "e2e4 e7e5 b1c3")?;
+                apply(&mut db, alternative)?;
+                let accepted = catalog::current_opening_reply(&db, "alpha", &position)?.unwrap();
+                assert!(!accepted.quarantined);
+                assert_eq!(accepted.answers, "[\"b1c3\"]");
+            }
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT due_at FROM learning WHERE card_id=?1",
+                [&ids[0]],
+                |r| r.get::<_, i64>(0)
+            )?,
+            200
+        );
+        Ok(())
+    }
+
+    #[test]
     fn edit_migrated_line_preserves_shared_replies_and_replays_once() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("repertoire.db");

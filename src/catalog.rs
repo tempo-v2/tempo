@@ -712,16 +712,30 @@ impl OpeningCard {
     }
 }
 
+/// Eligibility belongs to the exact saved reply version. Removing its last
+/// owner retires it for authoring without releasing a pre-existing hold.
+fn publishable_retirement(db: &Connection, card: &str) -> Result<Option<bool>> {
+    let state = db
+        .query_row(
+            "SELECT opening_retired,quarantined FROM cards WHERE id=?1",
+            [card],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    match state {
+        Some((_, true)) => Err(OpeningConflict {
+            message: "This reply version is quarantined after a saved repertoire conflict.".into(),
+            replies: None,
+        }
+        .into()),
+        other => Ok(other.map(|(retired, _)| retired)),
+    }
+}
+
 /// Maximum projection writes to publish this reply, including any retained
 /// Queue work released by a reactivation. Existing active replies cost zero.
 pub(super) fn publication_writes(db: &Connection, card: &str, budget: usize) -> Result<usize> {
-    let retired = db
-        .query_row(
-            "SELECT opening_retired FROM cards WHERE id=?1",
-            [card],
-            |row| row.get::<_, bool>(0),
-        )
-        .optional()?;
+    let retired = publishable_retirement(db, card)?;
     match retired {
         None => Ok(OPENING_REPLY_WRITES),
         Some(false) => Ok(0),
@@ -945,6 +959,10 @@ fn apply_opening_cards(
                 writes += 1;
             }
             ensure!(writes <= limit, OverBudget);
+        }
+    } else {
+        for (card_id, _) in pending.values() {
+            publishable_retirement(db, card_id)?;
         }
     }
     let before = db.total_changes();

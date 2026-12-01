@@ -475,10 +475,13 @@ fn plan_changes(
     };
     for (position, version) in removed.difference(&supported) {
         check()?;
-        if let Some(current) = active(position)?
-            && &current.version == version
-        {
-            retired.insert(current.id);
+        let card = catalog::opening_card_id(repertoire, position, version);
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND opening_retired=0)",
+            [&card],
+            |row| row.get::<_, bool>(0),
+        )? {
+            retired.insert(card);
         }
     }
     for (position, movement) in selected {
@@ -560,7 +563,7 @@ pub(super) fn retire_reply(db: &Connection, id: &str, before: u64) -> Result<()>
 
 fn retire(db: &Connection, id: &str) -> Result<()> {
     db.execute(
-        "UPDATE cards SET opening_retired=1 WHERE id=?1 AND opening_retired=0 AND quarantined=0",
+        "UPDATE cards SET opening_retired=1 WHERE id=?1 AND opening_retired=0",
         [id],
     )?;
     crate::queue_store::cancel(db, id)
