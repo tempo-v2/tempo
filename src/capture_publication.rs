@@ -4,10 +4,14 @@ use crate::{
     chess, db, queue_store,
     tactic_qualification::{self, Decision, Evidence},
     tactic_worker_protocol::{Failure, Work},
+    writer::Unavailable,
 };
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate, params,
+};
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct InvalidEvidence(anyhow::Error);
@@ -104,9 +108,43 @@ fn addressed(db: &Connection, work: &Work) -> Result<Candidate> {
     Ok(candidate)
 }
 
-pub fn retry(db: &mut Connection, work: &Work, error: Failure, now: i64) -> Result<()> {
-    let tx = db.transaction_with_behavior(Immediate)?;
-    let candidate = addressed(&tx, work)?;
+// Qualification applies use the service writer without its ordinary SQLite lock wait.
+fn apply_before<T>(
+    db: &mut Connection,
+    deadline: Instant,
+    apply: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    ensure!(Instant::now() < deadline, Unavailable);
+    let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    db.busy_timeout(Duration::ZERO)?;
+    let result = (|| {
+        ensure!(Instant::now() < deadline, Unavailable);
+        let tx = db.transaction_with_behavior(Immediate)?;
+        tx.progress_handler(100, Some(move || Instant::now() >= deadline));
+        let outcome = apply(&tx);
+        // Leave rollback and a started commit free to complete.
+        tx.progress_handler(0, None::<fn() -> bool>);
+        ensure!(Instant::now() < deadline, Unavailable);
+        let outcome = outcome?;
+        tx.commit()?;
+        Ok(outcome)
+    })();
+    db.busy_timeout(Duration::from_millis(wait))?;
+    result
+}
+
+pub fn retry(
+    db: &mut Connection,
+    work: &Work,
+    error: Failure,
+    now: i64,
+    deadline: Instant,
+) -> Result<()> {
+    apply_before(db, deadline, |tx| record_retry(tx, work, error, now))
+}
+
+fn record_retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> Result<()> {
+    let candidate = addressed(tx, work)?;
     if candidate.result.is_none() {
         tx.execute(
             "UPDATE capture_qualification
@@ -120,13 +158,20 @@ pub fn retry(db: &mut Connection, work: &Work, error: Failure, now: i64) -> Resu
             ],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 
-pub fn submit(db: &mut Connection, work: &Work, evidence: &Evidence) -> Result<String> {
-    let tx = db.transaction_with_behavior(Immediate)?;
-    let candidate = addressed(&tx, work)?;
+pub fn submit(
+    db: &mut Connection,
+    work: &Work,
+    evidence: &Evidence,
+    deadline: Instant,
+) -> Result<String> {
+    apply_before(db, deadline, |tx| publish(tx, work, evidence))
+}
+
+fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<String> {
+    let candidate = addressed(tx, work)?;
     if let Some(result) = candidate.result {
         return Ok(result);
     }
@@ -147,7 +192,7 @@ pub fn submit(db: &mut Connection, work: &Work, evidence: &Evidence) -> Result<S
         _ => None,
     };
     let qualification = catalog::qualify_game_tactic(
-        &tx,
+        tx,
         &work.game,
         work.ply,
         &work.fen,
@@ -160,7 +205,7 @@ pub fn submit(db: &mut Connection, work: &Work, evidence: &Evidence) -> Result<S
         GameTacticQualification::Narrowed => "narrowed",
         GameTacticQualification::Absent | GameTacticQualification::Removed { .. } => {
             if let GameTacticQualification::Removed { card } = qualification {
-                queue_store::cancel(&tx, &card)?;
+                queue_store::cancel(tx, &card)?;
             }
             match decision {
                 Decision::EquivalentAlternatives => "equivalent",
@@ -183,7 +228,6 @@ pub fn submit(db: &mut Connection, work: &Work, evidence: &Evidence) -> Result<S
         tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
         "Capture qualification exceeds its transaction row budget"
     );
-    tx.commit()?;
     Ok(outcome.to_owned())
 }
 
@@ -208,6 +252,10 @@ pub mod test_support {
     use super::*;
     use crate::tactic_qualification::{Root, Score};
 
+    pub fn test_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
     pub fn fixture_evidence(work: &Work, best: &str) -> Result<Evidence> {
         let mut moves = chess::legal(&chess::position(&work.fen)?);
         moves.sort_by_key(|root| root != best);
@@ -231,11 +279,11 @@ pub mod test_support {
         let best = candidate(db, &work.game, work.ply)?.unwrap().captures[0].clone();
         let evidence = fixture_evidence(&work, &best)?;
         db.execute_batch("CREATE TRIGGER fail_publish BEFORE INSERT ON tactics BEGIN SELECT raise(abort,'fixture failure'); END;")?;
-        assert!(submit(db, &work, &evidence).is_err());
+        assert!(submit(db, &work, &evidence, test_deadline()).is_err());
         assert_eq!(next(db, 0)?.unwrap().token, work.token);
         db.execute_batch("DROP TRIGGER fail_publish;")?;
-        assert_eq!(submit(db, &work, &evidence)?, "published");
-        assert_eq!(submit(db, &work, &evidence)?, "published");
+        assert_eq!(submit(db, &work, &evidence, test_deadline())?, "published");
+        assert_eq!(submit(db, &work, &evidence, test_deadline())?, "published");
         assert!(next(db, 0)?.is_none());
         Ok(())
     }
@@ -243,7 +291,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::fixture_evidence;
+    use super::test_support::{fixture_evidence, test_deadline};
     use super::*;
     use crate::{
         db::Database,
@@ -278,17 +326,174 @@ mod tests {
         catalog::apply_tactic(db, &plan)
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tactic_socket_lock_leaves_writes_unaccepted_and_preserves_verdict_replay() -> Result<()>
+    {
+        use crate::{tactic_worker_protocol as wire, tactic_worker_socket, writer::Writer};
+        use tokio::{net::UnixStream, time::timeout};
+
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let path = dir.path().join("db");
+        let mut database = Database::init(&path)?;
+        let card = existing(&database, Some(FEN))?;
+        assert!(queue_store::seed_batch(&mut database)?);
+        study_store::issue(&database, Some((&card, "tactic")))?;
+        let view = study_store::current(&database)?.unwrap();
+        let work = next(&database, 0)?.unwrap();
+        let evidence = serde_json::to_value(fixture_evidence(&work, B)?)?;
+        let writer = Writer::start(database, None)?;
+        tactic_worker_socket::start(&path, writer.clone())?;
+
+        let request = |message| {
+            let socket = wire::socket_path(&path);
+            async move {
+                let mut stream = UnixStream::connect(socket).await?;
+                wire::send(&mut stream, &message).await?;
+                Ok::<Value, anyhow::Error>(wire::read(&mut stream).await?)
+            }
+        };
+        let submit = || wire::Request::Submit {
+            work: work.clone(),
+            evidence: evidence.clone(),
+        };
+        let mut locker = Database::open(&path)?;
+        let lock = locker.transaction_with_behavior(Immediate)?;
+        for message in [
+            wire::Request::Retry {
+                work: work.clone(),
+                error: Failure::Timeout,
+            },
+            submit(),
+        ] {
+            let reply = timeout(Duration::from_secs(1), request(message)).await??;
+            assert_eq!(reply["status"], "unavailable");
+        }
+        assert_eq!(status(&lock)?["unresolved"], 1);
+        assert_eq!(status(&lock)?["retrying"], 0);
+        assert_eq!(status(&lock)?["narrowed"], 0);
+        assert_eq!(next(&lock, 0)?.unwrap().token, work.token);
+        lock.rollback()?;
+
+        // The socket reply can be lost after publication. Read the durable transition
+        // and then send the original work and evidence again.
+        let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
+        wire::send(&mut stream, &submit()).await?;
+        drop(stream);
+        timeout(Duration::from_secs(2), async {
+            while status(&locker)?["narrowed"] != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let before = locker.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
+        assert_eq!(
+            request(submit()).await?,
+            json!({"status":"ok","outcome":"narrowed"})
+        );
+        assert_eq!(
+            locker.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?,
+            before
+        );
+
+        let accepted = writer
+            .foreground(move |db| {
+                let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+                assert_eq!(wait, 2000);
+                review::answer(
+                    db,
+                    AnswerIntentV1 {
+                        attempt: view.attempt,
+                        dataset: view.dataset,
+                        action: AnswerAction::Play(A.into()),
+                    },
+                )
+            })
+            .await?;
+        assert_eq!(serde_json::to_value(accepted)?["rating"], "Good");
+        Ok(())
+    }
+
+    #[test]
+    fn tactic_socket_closes_on_deadline_when_dispatch_cannot_start() -> Result<()> {
+        use crate::{tactic_worker_protocol as wire, tactic_worker_socket, writer::Writer};
+        use tokio::{io::AsyncReadExt, net::UnixStream, time::timeout};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let dir = tempfile::tempdir_in("/tmp")?;
+            let path = dir.path().join("db");
+            let database = Database::init(&path)?;
+            existing(&database, Some(FEN))?;
+            let work = next(&database, 0)?.unwrap();
+            tactic_worker_socket::start(&path, Writer::start(database, None)?)?;
+            let (started, active) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let occupied = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = blocked.recv();
+            });
+            active.await?;
+            let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
+            wire::send(
+                &mut stream,
+                &wire::Request::Retry {
+                    work,
+                    error: Failure::Timeout,
+                },
+            )
+            .await?;
+            let mut bytes = Vec::new();
+            let reply = timeout(Duration::from_secs(3), stream.read_to_end(&mut bytes)).await;
+            drop(release);
+            occupied.await?;
+            assert_eq!(reply??, 0, "An expired socket must close without a reply");
+            let database = Database::open(&path)?;
+            assert_eq!(status(&database)?["retrying"], 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn claimed_qualification_rolls_back_if_its_deadline_expires_before_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut database = Database::init(&dir.path().join("db"))?;
+        existing(&database, Some(FEN))?;
+        let work = next(&database, 0)?.unwrap();
+        let evidence = fixture_evidence(&work, B)?;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = apply_before(&mut database, deadline, |tx| {
+            assert_eq!(publish(tx, &work, &evidence)?, "narrowed");
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Ok(())
+        });
+        assert!(result.unwrap_err().is::<Unavailable>());
+        assert_eq!(status(&database)?["narrowed"], 0);
+        assert_eq!(next(&database, 0)?.unwrap().token, work.token);
+        Ok(())
+    }
+
     #[test]
     fn exact_status_is_constant_work_and_tracks_retry_and_verdict() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut db = Database::init(&directory.path().join("db"))?;
         existing(&db, Some(FEN))?;
         let work = next(&db, 0)?.unwrap();
-        retry(&mut db, &work, Failure::Timeout, 0)?;
+        retry(&mut db, &work, Failure::Timeout, 0, test_deadline())?;
         assert_eq!(status(&db)?["retrying"], 1);
         let evidence = fixture_evidence(&work, A)?;
-        assert_eq!(submit(&mut db, &work, &evidence)?, "narrowed");
-        assert_eq!(submit(&mut db, &work, &evidence)?, "narrowed");
+        assert_eq!(
+            submit(&mut db, &work, &evidence, test_deadline())?,
+            "narrowed"
+        );
+        assert_eq!(
+            submit(&mut db, &work, &evidence, test_deadline())?,
+            "narrowed"
+        );
         assert_eq!(status(&db)?["retrying"], 0);
         assert_eq!(status(&db)?["narrowed"], 1);
         fn measure(db: &Connection) -> Result<(Value, usize)> {
@@ -337,7 +542,10 @@ mod tests {
         assert_eq!(work.fen, FEN);
         let evidence = fixture_evidence(&work, B)?;
         db.execute("UPDATE cards SET title='Display only' WHERE id=?1", [&id])?;
-        assert_eq!(submit(&mut db, &work, &evidence)?, "narrowed");
+        assert_eq!(
+            submit(&mut db, &work, &evidence, test_deadline())?,
+            "narrowed"
+        );
         assert_eq!(catalog::tactics(&db, "")?[0].route.moves, [B]);
         let answer = || AnswerIntentV1 {
             attempt: view.attempt,
@@ -352,7 +560,10 @@ mod tests {
             serde_json::to_value(review::answer(&mut db, answer())?)?,
             accepted
         );
-        assert_eq!(submit(&mut db, &work, &evidence)?, "narrowed");
+        assert_eq!(
+            submit(&mut db, &work, &evidence, test_deadline())?,
+            "narrowed"
+        );
         assert_eq!(
             db.query_row("SELECT answers FROM cards WHERE id=?1", [&id], |r| r
                 .get::<_, String>(0))?,
@@ -397,7 +608,10 @@ mod tests {
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
-        assert_eq!(submit(&mut db, &work, &evidence)?, "narrowed");
+        assert_eq!(
+            submit(&mut db, &work, &evidence, test_deadline())?,
+            "narrowed"
+        );
         Ok(())
     }
 
@@ -420,7 +634,7 @@ mod tests {
         let work = next(&db, 0)?.unwrap();
         let evidence = fixture_evidence(&work, "e1e2")?;
         assert_eq!(
-            submit(&mut db, &work, &evidence)?,
+            submit(&mut db, &work, &evidence, test_deadline())?,
             "best_outside_candidates"
         );
         assert!(catalog::tactics(&db, "")?.is_empty());
