@@ -182,7 +182,7 @@ export async function recoverPuzzleActions(scope, {
   return false;
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, blocked = false, holdContinuation }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation }) {
   const [delivery, setDelivery] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const inFlight = useRef(null);
@@ -233,7 +233,8 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
       const deliver = send ?? beginDelivery?.();
       send = undefined;
       if (!saved) {
-        saved = await savePuzzleCommand(scope, { kind: "move", intent, issuedFen: view.fen }, true);
+        const command = { kind: "move", intent, issuedFen: view.fen };
+        saved = await (admitMove ? admitMove(command) : savePuzzleCommand(scope, command, true));
         if (played && isCurrent()) {
           const board = new Chess(view.fen);
           sounds.play(moveCue(play(board, played), board));

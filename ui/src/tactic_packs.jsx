@@ -32,7 +32,7 @@ function pendingStart(session) {
 // receipt, while each lane keeps its slot until the underlying delivery settles.
 const recoveryLanes = { selected: null, unrelated: null };
 const packDeliveries = new Map();
-const packStartAdmissions = new Map();
+const packAdmissions = new Map();
 // Failed unrelated deliveries require a deliberate retry across Pack mounts.
 const parkedPackCommands = new Map();
 let packFailureNumber = 0;
@@ -43,6 +43,17 @@ const packPlayKey = (dataset, play) => JSON.stringify(["play", dataset, play]);
 function packCommandKey({ kind, intent: { dataset, play, step, played, request } }) {
   return kind === "start" ? JSON.stringify([dataset, "start", request]) :
     JSON.stringify([dataset, "move", play, step, played]);
+}
+
+// A returning Pack must wait for an exact journal write already begun in this tab.
+async function admitPackCommand(command) {
+  const move = command.kind === "move";
+  const key = move ? moveDecision(command.intent) : packCommandKey(command);
+  while (packAdmissions.has(key)) await packAdmissions.get(key).catch(() => {});
+  const admission = savePuzzleCommand("tactics", command, move);
+  packAdmissions.set(key, admission);
+  try { return await admission; }
+  finally { packAdmissions.delete(key); }
 }
 
 function observePackSettlement(key, signal) {
@@ -412,7 +423,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       let finishRead;
       const claim = { dataset: address.dataset, play: address.play, step: undefined,
         ready: new Promise(resolve => { finishRead = resolve; }) };
-      claimedPlay = claim;
+      const manual = manualResume.current?.address === address;
+      // A not-yet-selected browser result can observe other Move settlement
+      // during its first read. Its decision becomes selected when validated.
+      claimedPlay = manual ? undefined : claim;
       let decision = pending ? moveDecision(pending) : null;
       const previous = currentView.current;
       if (previous && previous.dataset === address.dataset && previous.play === address.play) {
@@ -430,10 +444,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         let read = hydrated;
         if (!hydrated || hydrated.verifyStart) {
-          read = manualResume.current?.address === address
-            ? await resume(address.play, address.dataset, signal) : await readPlay(address, signal);
+          read = manual ? await resume(address.play, address.dataset, signal) : await readPlay(address, signal);
         }
         for (let checked = 0; !signal.aborted; checked += 1) {
+          claimedPlay = claim;
           const active = showRecoveredPlay(read.view, signal);
           claim.step = pending?.step ?? (active && !active.result ? active.step : null);
           finishRead();
@@ -455,6 +469,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           if (checked === maxActivationDecisions) {
             throw new Error("The puzzle kept changing while its saved moves were recovering. Retry.");
           }
+          await packAdmissions.get(moveDecision(pending));
+          if (signal.aborted) return;
           let failure;
           const settled = await recoverPuzzleActions("tactics", {
             dataset: active.dataset, active: pending, signal,
@@ -501,7 +517,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       let failure;
       setStartIssue(null);
       try {
-        await packStartAdmissions.get(packCommandKey({ kind: "start", intent: start }));
+        await packAdmissions.get(packCommandKey({ kind: "start", intent: start }));
         if (signal.aborted) return;
         const dataset = contextDataset.current ?? await readContext();
         if (signal.aborted) return;
@@ -851,13 +867,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       const deliver = send ?? beginSelectedDelivery();
       send = undefined;
       setPendingSuccessor(remember(view?.play ?? null, selected, intent.request));
-      const command = { kind: "start", intent };
-      const key = packCommandKey(command);
-      const admission = savePuzzleCommand("tactics", command);
-      packStartAdmissions.set(key, admission);
-      let saved;
-      try { saved = await admission; }
-      finally { packStartAdmissions.delete(key); }
+      const saved = await admitPackCommand({ kind: "start", intent });
       const reply = await deliver(saved);
       if (!mounted.current) return;
       setPendingSuccessor(null);
@@ -913,6 +923,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const nextPackButton = nextPack && <button disabled={busy} onClick={openNextPack}>Open next pack {band(nextPack)}</button>;
   if (view) return <PuzzleBoard key={view.play} view={view} scope="tactics" sounds={sounds} onView={showView}
     beginDelivery={beginSelectedDelivery}
+    admitMove={admitPackCommand}
     onRefresh={() => {
       if (currentView.current && moveDecision(currentView.current) === displayedDecision) {
         return restoreAddressedPlay.current?.(view);

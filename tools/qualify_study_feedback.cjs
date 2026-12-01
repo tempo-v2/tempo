@@ -169,6 +169,24 @@ async function mounted(browser, surface, fixture, test) {
   }
 }
 
+async function holdNextPackJournalOpen(page, database) {
+  await page.evaluate(database => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function(name, ...args) {
+      const request = open.call(this, name, ...args);
+      if (name === database) {
+        IDBFactory.prototype.open = open;
+        Object.defineProperty(request, "onsuccess", { set(callback) {
+          request.addEventListener("success", () => {
+            window.releasePackJournalOpen = () => callback.call(request);
+          }, { once: true });
+        } });
+      }
+      return request;
+    };
+  }, database);
+}
+
 function writeStudyJournal(page, store, key, value, database = "tempo-study-answer-journal") {
   return page.evaluate(({ store, key, value, database }) => new Promise((resolve, reject) => {
     const request = indexedDB.open(database, 1);
@@ -2962,21 +2980,7 @@ const cases = [
       const start = button(page, "Play next puzzle");
       await start.waitFor();
       await page.waitForFunction(() => window.packSweepReady);
-      await page.evaluate(database => {
-        const open = IDBFactory.prototype.open;
-        IDBFactory.prototype.open = function(name, ...args) {
-          const request = open.call(this, name, ...args);
-          if (name === database) {
-            IDBFactory.prototype.open = open;
-            Object.defineProperty(request, "onsuccess", { set(callback) {
-              request.addEventListener("success", () => {
-                window.releasePackJournalOpen = () => callback.call(request);
-              }, { once: true });
-            } });
-          }
-          return request;
-        };
-      }, database);
+      await holdNextPackJournalOpen(page, database);
       const snapshot = () => page.evaluate(() => JSON.parse(sessionStorage.getItem("tempo.tactic-pack-session")));
       const hidden = value => page.evaluate(value => {
         Object.defineProperty(document, "hidden", { configurable: true, value });
@@ -3010,6 +3014,49 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays", { puzzle: playView.puzzle, practice: false, request, dataset, revision }]]);
     });
   }]),
+  ["tactics_preserves_move_during_journal_admission_remount", async (browser, surface) => {
+    const revision = "feedback-v1";
+    const database = "tempo-puzzle-command-journal";
+    const key = ["tactics", dataset, "move", 11, 0, "reveal"];
+    const fixture = { card: single(), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, play: 11, revision, theme: "hangingPiece" }, posts: {
+        "/api/tactics/plays/move": route => {
+          fixture.pack = puzzle(nb4, 0, "Again", "first");
+          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.evaluate(dataset => {
+        const getAll = IDBObjectStore.prototype.getAll;
+        IDBObjectStore.prototype.getAll = function(range, limit) {
+          const request = getAll.call(this, range, limit);
+          if (range?.lower?.[0] === "tactics" && range.lower[1] === dataset && range.lower.length === 2) {
+            request.addEventListener("success", () => {
+              if (request.result.length === 0) window.packSweepReady = true;
+            });
+          }
+          return request;
+        };
+      }, dataset);
+      await button(page, "Tactics").click();
+      const reveal = button(page, "Reveal answer");
+      await reveal.and(page.locator(":enabled")).waitFor();
+      await page.waitForFunction(() => window.packSweepReady);
+      await holdNextPackJournalOpen(page, database);
+      await reveal.click();
+      await page.waitForFunction(() => typeof window.releasePackJournalOpen === "function");
+      await button(page, "Study").click();
+      await button(page, "Tactics").click();
+      await reveal.waitFor();
+      await page.waitForTimeout(75);
+      assert.equal(await reveal.isDisabled(), true, "A returning board must hold the exact still-admitting Move");
+      assert.deepEqual(writes, []);
+      await page.evaluate(() => window.releasePackJournalOpen());
+      await feedback(page, nb4, 0);
+      await waitForJournalAcknowledgement(page, "pending", key, database);
+      assert.deepEqual(writes, [["/api/tactics/plays/move", moveIntent()]]);
+    });
+  }],
   ...["hidden", "capture"].map(reason => [`tactics_pauses_saved_moves_for_${reason}`, async (browser, surface) => {
     const first = Promise.withResolvers();
     const release = Promise.withResolvers();
