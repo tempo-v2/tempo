@@ -51,6 +51,12 @@ async function qualify() {
   }
 
   try {
+    const fifo = path.join(arena, "named-pipe");
+    execFileSync("mkfifo", [fifo]);
+    assert.throws(() => execFileSync(bin, ["import-content", db, "tactic", fifo], {
+      stdio: "pipe", timeout: 2000,
+    }), (error) => JSON.parse(error.stdout).verdict === "invalid_solution");
+
     await serve();
     await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "io")).catch(() => null))?.isSocket());
     await stop(server);
@@ -84,15 +90,28 @@ async function qualify() {
     const save = dialog.getByRole("button", { name: "Save puzzle" });
     const route = "**/api/tactics/capture";
     // Keep the CLI card unissued until the real Capture binds its solution.
-    await page.route("**/api/study/next", (route) => route.fulfill({ json: null }));
+    let mountedNext = 0;
+    await page.route("**/api/study/next", (route) => {
+      mountedNext++;
+      return route.fulfill({ json: null });
+    });
     await page.goto(origin);
     await capture.click();
+    const beforeSpace = mountedNext;
+    await page.keyboard.press("Space");
+    assert.equal(mountedNext, beforeSpace, "Capture overlays must suspend Study's Space shortcut");
     await editor.fill(original);
     const rejected = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));
     await save.click();
     const refusal = await rejected;
     assert.equal(refusal.status(), 422, await refusal.text());
     assert.equal((await refusal.json()).code, "capture_setup_mismatch");
+    await dialog.getByText("Proposed start: black to play c2c1q").waitFor();
+    assert.equal(await editor.inputValue(), original);
+    assert.equal(await editor.isEditable(), true);
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await page.reload();
+    await capture.click();
     await dialog.getByText("Proposed start: black to play c2c1q").waitFor();
     assert.equal(await editor.inputValue(), original);
     assert.equal(await editor.isEditable(), true);
@@ -144,6 +163,37 @@ async function qualify() {
     });
     assert.equal(graded.status, 200, await graded.clone().text());
     assert.equal((await graded.json()).result.rating, "Good");
+    await editor.fill("00008");
+    await page.route("**/api/tactics/capture/lichess", route => route.abort(), { times: 1 });
+    await save.click();
+    await retry.waitFor();
+    await page.route("**/api/tactics/capture/lichess", route => route.fulfill({
+      status: 502, json: { code: "capture_lookup_failed", error: "Lookup fixture is unavailable." },
+    }), { times: 1 });
+    await retry.click();
+    await dialog.getByText("Lookup fixture is unavailable.").waitFor();
+    assert.equal(await editor.inputValue(), "00008");
+    assert.equal(await editor.isEditable(), true);
+
+    await page.route("**/api/tactics/import-options", route => route.fulfill({
+      status: 503, json: { error: "Fixture preview is unavailable." },
+    }), { times: 1 });
+    if (!(await dialog.locator("details").evaluate(element => element.open))) {
+      await dialog.getByText("Import options", { exact: true }).click();
+    }
+    await editor.fill(original);
+    await dialog.getByText("Could not detect the import format. Choose a format to continue.").waitFor();
+    assert.equal(await save.isDisabled(), true);
+    await dialog.getByLabel("Import format").selectOption("generic_pgn");
+    assert.equal(await save.isEnabled(), true);
+
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await page.locator("header button:focus").filter({ hasText: "Capture" }).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await capture.click();
+    assert.ok((await dialog.boundingBox()).width < 390);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
     console.log("Verified CLI solver-first publication, Capture suggestion, exactly-once correction, browser receipt replay and engine-independent Study.");
   } finally {
     await browser?.close();

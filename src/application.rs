@@ -352,7 +352,7 @@ impl Tactics {
 
 static TACTIC_PARSE: Semaphore = Semaphore::const_new(1);
 
-async fn parse_tactic<T: Send + 'static>(
+pub(super) async fn prepare_tactic<T: Send + 'static>(
     deadline: tokio::time::Instant,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -367,7 +367,20 @@ async fn parse_tactic<T: Send + 'static>(
     let permit = TACTIC_PARSE.try_acquire().map_err(|_| unavailable())?;
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        work()
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            tactic_import::Rejection::unavailable(
+                "Puzzle verification timed out. Retry the same draft."
+            )
+        );
+        let result = work();
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            tactic_import::Rejection::unavailable(
+                "Puzzle verification timed out. Retry the same draft."
+            )
+        );
+        result
     });
     tokio::time::timeout_at(deadline, task)
         .await
@@ -397,7 +410,7 @@ impl SaveTactic {
         started: Instant,
     ) -> ApiResult {
         let deadline = (started + tactic_import::VERIFICATION_TIME).into();
-        let parsed = parse_tactic(deadline, move || {
+        let parsed = prepare_tactic(deadline, move || {
             Ok(tactic_import::parse(input, true).map_err(tactic_import::Rejection::invalid)?)
         })
         .await?;
@@ -405,10 +418,12 @@ impl SaveTactic {
             .check(self.engine.as_ref(), deadline)
             .await
             .map_err(|error| ApiError(error.into()))?;
-        let prepared = parsed
-            .prepared(decision, None)
-            .map_err(tactic_import::Rejection::invalid)
-            .map_err(|error| ApiError(error.into()))?;
+        let prepared = prepare_tactic(deadline, move || {
+            Ok(parsed
+                .prepared(decision, None)
+                .map_err(tactic_import::Rejection::invalid)?)
+        })
+        .await?;
         command_json(
             self.save
                 .execute_before(prepared, started + tactic_import::DELIVERY_TIME)
@@ -462,7 +477,7 @@ impl SavePgnCapture {
     ) -> ApiResult {
         let deadline = (started + tactic_import::VERIFICATION_TIME).into();
         let receipts = self.receipts.clone();
-        let pending = parse_tactic(deadline, move || {
+        let pending = prepare_tactic(deadline, move || {
             let key = command.key("capture-pgn-v1")?;
             if let Some(reply) = receipts.delivered(&key)? {
                 return Ok(Err(reply));
@@ -480,15 +495,17 @@ impl SavePgnCapture {
             .check(self.engine.as_ref(), deadline)
             .await
             .map_err(|error| ApiError(error.into()))?;
-        let puzzle = parsed
-            .prepared(decision, Some(key.request()))
-            .map_err(tactic_import::Rejection::invalid)
-            .map_err(|error| ApiError(error.into()))?;
-        let capture = commands::Capture {
-            key,
-            puzzle,
-            permit: None,
-        };
+        let capture = prepare_tactic(deadline, move || {
+            let puzzle = parsed
+                .prepared(decision, Some(key.request()))
+                .map_err(tactic_import::Rejection::invalid)?;
+            Ok(commands::Capture {
+                key,
+                puzzle,
+                permit: None,
+            })
+        })
+        .await?;
         command_json(
             self.save
                 .execute_before(capture, started + tactic_import::DELIVERY_TIME)

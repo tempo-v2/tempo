@@ -1284,10 +1284,14 @@ fn print_similarity(result: Result<impl Serialize, repertoire_similarity::Error>
 }
 
 fn bounded_file(path: &str, limit: usize) -> Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
     let mut input = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut input)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "Input must be a regular file.");
+    file.take(limit as u64 + 1).read_to_end(&mut input)?;
     ensure!(
         input.len() <= limit,
         "Input exceeds the operation size limit."
@@ -1308,6 +1312,41 @@ async fn print_tactic_audit(path: &str, after: &str) -> Result<()> {
     let report = tactic_audit::evaluate(page, endpoint.as_ref()).await;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+async fn import_tactic_file(path: &Path, input: String) -> Result<String> {
+    let started = Instant::now();
+    let verification_deadline = (started + tactic_import::VERIFICATION_TIME).into();
+    let parsed = application::prepare_tactic(verification_deadline, move || {
+        let parse = || {
+            let bytes = bounded_file(&input, TACTIC_PGN_BODY_LIMIT)?;
+            tactic_import::parse(serde_json::from_slice(&bytes)?, true)
+        };
+        Ok(parse().map_err(tactic_import::Rejection::invalid)?)
+    })
+    .await
+    .map_err(|error| error.0)?;
+    let endpoint = tactic_engine_endpoint(path);
+    let decision = parsed
+        .check(endpoint.as_ref(), verification_deadline)
+        .await?;
+    let prepared = application::prepare_tactic(verification_deadline, move || {
+        Ok(parsed
+            .prepared(decision, None)
+            .map_err(tactic_import::Rejection::invalid)?)
+    })
+    .await
+    .map_err(|error| error.0)?;
+    let delivery_deadline = started + tactic_import::DELIVERY_TIME;
+    let _lock = lock_database(path)?;
+    let mut database = Database::init(path)?;
+    let remaining = delivery_deadline.saturating_duration_since(Instant::now());
+    ensure!(
+        !remaining.is_zero(),
+        tactic_import::Rejection::unavailable("Puzzle import timed out.")
+    );
+    database.busy_timeout(remaining)?;
+    Ok(tactic_import::apply_authored(&mut database, &prepared)?.id)
 }
 
 #[tokio::main]
@@ -1359,25 +1398,15 @@ async fn main() -> Result<()> {
             print_tactic_audit(db, after).await
         }
         [command, db, kind, input] if command == "import-content" && kind == "tactic" => {
-            let path = Path::new(db);
-            let deadline = tokio::time::Instant::now() + tactic_import::VERIFICATION_TIME;
-            let input = serde_json::from_slice(&bounded_file(input, TACTIC_PGN_BODY_LIMIT)?)?;
-            let parsed =
-                tactic_import::parse(input, true).map_err(tactic_import::Rejection::invalid)?;
-            let endpoint = tactic_engine_endpoint(path);
-            let decision = match parsed.check(endpoint.as_ref(), deadline).await {
-                Ok(decision) => decision,
-                Err(rejection) => {
-                    println!("{}", serde_json::to_string(&rejection)?);
-                    return Err(rejection.into());
+            match import_tactic_file(Path::new(db), input.clone()).await {
+                Ok(id) => println!("{id}"),
+                Err(error) => {
+                    if let Some(rejection) = error.downcast_ref::<tactic_import::Rejection>() {
+                        println!("{}", serde_json::to_string(rejection)?);
+                    }
+                    return Err(error);
                 }
-            };
-            let prepared = parsed
-                .prepared(decision, None)
-                .map_err(tactic_import::Rejection::invalid)?;
-            let _lock = lock_database(path)?;
-            let puzzle = tactic_import::apply_authored(&mut Database::init(path)?, &prepared)?;
-            println!("{}", puzzle.id);
+            }
             Ok(())
         }
         [command, db, kind, input] if command == "import-content" => {

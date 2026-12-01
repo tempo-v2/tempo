@@ -82,6 +82,15 @@ pub fn recover(connection: &Connection, dataset: &str, request: &str) -> Result<
         .transpose()?)
 }
 
+/// An accepted Capture has an immutable versioned solution binding.
+pub fn requires_publication(connection: &Connection, card: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactic_capture_receipts WHERE card_id=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
 impl<T: Serialize> Command<T> {
     pub fn key(&self, operation: &str) -> Result<Key> {
         check_request(&self.request)?;
@@ -102,7 +111,10 @@ impl Key {
     }
 
     pub fn delivered(&self, database: &Path) -> Result<Option<Value>> {
-        self.receipt(&db::Database::read(database)?)
+        self.receipt(&db::Database::read_with_busy_timeout(
+            database,
+            Duration::from_millis(200),
+        )?)
     }
 
     fn receipt(&self, connection: &Connection) -> Result<Option<Value>> {

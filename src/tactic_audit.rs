@@ -1,5 +1,8 @@
 //! Explicit batch inspection of authored publication. No writer capability.
-use crate::{catalog, chess, db, full_line_store, opening_engine, puzzle_repair, tactic_import};
+use crate::{
+    catalog, chess, db, full_line_store, opening_engine, puzzle_repair, tactic_capture,
+    tactic_import,
+};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
@@ -20,6 +23,7 @@ struct Saved {
     retired: bool,
     publication: Option<full_line_store::CardPublication>,
     publication_invalid: bool,
+    expects_capture_publication: bool,
     repaired: bool,
 }
 
@@ -67,6 +71,7 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
                 retired: row.get(6)?,
                 publication: None,
                 publication_invalid: false,
+                expects_capture_publication: false,
                 repaired: false,
             })
         })?
@@ -92,9 +97,15 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
             }
             Err(error) => return Err(error),
         }
-        if let Some(published) = &row.publication {
-            row.repaired = puzzle_repair::confirms_destination(&tx, &row.id, &published.route)?;
+        if let Some(route) = row
+            .route
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+        {
+            row.repaired = puzzle_repair::confirms_destination(&tx, &row.id, &route)?;
         }
+        row.expects_capture_publication =
+            row.repaired || tactic_capture::requires_publication(&tx, &row.id)?;
     }
     Ok(Page {
         dataset,
@@ -138,17 +149,25 @@ pub async fn evaluate(page: Page, endpoint: Option<&opening_engine::Endpoint>) -
                 })
                 .is_ok_and(|plan| plan.id() == saved.id);
                 let publication_matches = !saved.publication_invalid
-                    && saved
-                        .publication
-                        .as_ref()
-                        .is_none_or(|entry| entry.route == route);
+                    && if saved.expects_capture_publication {
+                        saved.publication.as_ref().is_some_and(|entry| {
+                            entry.puzzle == format!("capture:{}", saved.id)
+                                && entry.version == "1"
+                                && entry.route == route
+                        })
+                    } else {
+                        saved
+                            .publication
+                            .as_ref()
+                            .is_none_or(|entry| entry.route == route)
+                    };
                 if !catalog_matches || !publication_matches {
                     counts["suspicious_unresolved"] =
                         json!(counts["suspicious_unresolved"].as_u64().unwrap_or_default() + 1);
                     puzzles.push(report_row(saved, provenance.is_some(), "suspicious_unresolved", json!({
                         "verdict":"invalid_solution", "current":route,
                         "reason": if !catalog_matches { "The catalog card does not match its legal authored identity." }
-                            else { "The immutable published route is unreadable or differs from the catalog route." },
+                            else { "The immutable published route is missing, unreadable or differs from the catalog binding." },
                     })));
                     continue;
                 }
@@ -260,6 +279,10 @@ mod tests {
                 .unwrap();
             assert_eq!(damaged["status"], "suspicious_unresolved");
         }
+        db.execute("DELETE FROM lichess_cards WHERE card=?1", [&imported[0]])?;
+        let report = evaluate(load(&mut Database::read(&path)?, "")?, None).await;
+        assert_eq!(report["counts"]["verified_solver_first"], 1);
+        assert_eq!(report["counts"]["suspicious_unresolved"], 1);
         Ok(())
     }
 }

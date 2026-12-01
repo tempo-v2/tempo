@@ -20,6 +20,7 @@ CREATE TRIGGER project_tactic_retirement AFTER UPDATE OF retired ON tactics BEGI
 END;
 
 CREATE INDEX tactic_authored ON tactics(id) WHERE game_id IS NULL;
+CREATE INDEX tactic_capture_receipts_by_card ON tactic_capture_receipts(card_id);
 CREATE TABLE tactic_import_provenance (
     card_id TEXT NOT NULL REFERENCES tactics(id),
     decision_id TEXT NOT NULL,

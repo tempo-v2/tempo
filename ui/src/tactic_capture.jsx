@@ -1,6 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, fileText, readView } from "./api.js";
-import { pendingTacticCapture, resolveTacticCapture, saveTacticCapture } from "./puzzle-journal.js";
+import {
+  editableTacticCapture, pendingTacticCapture, resolveTacticCapture, saveEditableTacticCapture, saveTacticCapture,
+} from "./puzzle-journal.js";
 
 const rejectedDraft = new Set([
   "capture_invalid", "capture_lookup_failed", "capture_setup_mismatch",
@@ -20,6 +22,7 @@ export function TacticCapture({ onSaved, onClose }) {
   const preview = useRef(null);
   const previewRunning = useRef(null);
   const sending = useRef(false);
+  const retainsDraft = useRef(false);
   const [dataset, setDataset] = useState(null);
   const [loadError, setLoadError] = useState("");
   const [loadRetry, setLoadRetry] = useState(0);
@@ -63,16 +66,23 @@ export function TacticCapture({ onSaved, onClose }) {
       try {
         const { dataset } = await readView("tactics/capture-context", controller.signal);
         const command = await pendingTacticCapture(dataset);
+        const editable = command ? null : await editableTacticCapture(dataset);
         if (controller.signal.aborted) return;
         setDataset(dataset);
-        if (command) {
-          const draft = command.input;
-          setPending(command);
+        const draft = command?.input ?? editable?.input;
+        if (draft) {
+          setPending(command ?? null);
           setInput(draft.pgn ?? draft.id);
           setName(draft.name ?? "");
           setUrl(draft.puzzle_url ?? "");
           setFormatChoice(draft.format ?? null);
           setSetupChoice(draft.first_move_is_setup ?? null);
+          if (editable) {
+            retainsDraft.current = true;
+            setError(editable.message);
+            setVerification(editable.verification);
+            if (editable.verification) optionsPanel.current.open = true;
+          }
         }
       } catch (failure) {
         if (!controller.signal.aborted) setLoadError(failure.message);
@@ -140,6 +150,32 @@ export function TacticCapture({ onSaved, onClose }) {
     }
   }
 
+  function draftInput() {
+    return isId ? { id: input.trim(), name } : {
+      pgn: input, name, puzzle_url: url, format: formatChoice, first_move_is_setup: setupChoice,
+    };
+  }
+
+  async function dismiss() {
+    if (sending.current) return;
+    if (dataset && !pending && retainsDraft.current) {
+      sending.current = true;
+      setBusy(true);
+      try {
+        await saveEditableTacticCapture(dataset, input.trim() ? {
+          input: draftInput(), message: error, verification,
+        } : null);
+      } catch (failure) {
+        setError(failure.message);
+        return;
+      } finally {
+        sending.current = false;
+        setBusy(false);
+      }
+    }
+    onClose();
+  }
+
   async function save(event) {
     event.preventDefault();
     if (sending.current || previewRunning.current || waitingForOptions || reading || !dataset || !input.trim()) return;
@@ -150,11 +186,7 @@ export function TacticCapture({ onSaved, onClose }) {
     preview.current?.abort();
     const command = pending ?? {
       dataset, request: crypto.randomUUID(),
-      input: isId ? { id: input.trim(), name } : {
-        pgn: input, name, puzzle_url: url,
-        format: formatChoice,
-        first_move_is_setup: setupChoice,
-      },
+      input: draftInput(),
     };
     try {
       if (!pending) {
@@ -183,6 +215,7 @@ export function TacticCapture({ onSaved, onClose }) {
       setNotice("Saved");
       onSaved(result.puzzle);
       await resolveTacticCapture(command);
+      retainsDraft.current = false;
       setPending(null);
       setInput("");
       setName("");
@@ -195,9 +228,13 @@ export function TacticCapture({ onSaved, onClose }) {
       if (rejectedDraft.has(failure.code)
           || failure.code === "capture_conflict" || failure.code === "capture_dataset_changed") {
         try {
-          await resolveTacticCapture(command);
+          const keep = failure.code !== "capture_dataset_changed";
+          await resolveTacticCapture(command, keep ? {
+            input: command.input, message: failure.message, verification: failure.verification ?? null,
+          } : null);
+          retainsDraft.current = keep;
           setPending(null);
-          if (failure.code === "capture_dataset_changed") setDataset(null);
+          if (!keep) setDataset(null);
           if (failure.verification) {
             setVerification(failure.verification);
             optionsPanel.current.open = true;
@@ -216,11 +253,11 @@ export function TacticCapture({ onSaved, onClose }) {
 
   return <dialog ref={dialog} className="tactic-capture" aria-labelledby="capture-title" onCancel={(event) => {
     event.preventDefault();
-    if (!sending.current) onClose();
+    void dismiss();
   }}>
     <div className="tactic-capture-heading">
       <h2 id="capture-title">Capture puzzle</h2>
-      <button type="button" disabled={busy} onClick={onClose}>Close</button>
+      <button type="button" disabled={busy} onClick={dismiss}>Close</button>
     </div>
     <form onSubmit={save}>
       <fieldset className="puzzle-import-fields" disabled={settingsLocked}>

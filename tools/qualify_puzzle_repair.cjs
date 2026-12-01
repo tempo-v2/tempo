@@ -110,7 +110,10 @@ async function qualify() {
       loseDelivery({ request, accepted, status: response.status() });
     }, { times: 1 });
     await move(page, ["g4", "h3"], "black");
-    const accepted = await acceptedWithoutDelivery;
+    const accepted = await Promise.race([
+      acceptedWithoutDelivery,
+      delay(10000, undefined, { ref: false }).then(() => { throw new Error("The predecessor browser did not submit the move."); }),
+    ]);
     assert.equal(accepted.status, 200, JSON.stringify(accepted.accepted));
     assert.equal(accepted.accepted.step, 2);
     const { dataset, play } = accepted.request;
