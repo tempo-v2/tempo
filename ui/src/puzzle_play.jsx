@@ -7,7 +7,7 @@ import { api } from "./api.js";
 import { ChessBoard, play, position } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
-import { importPuzzleCommand, nextPuzzleCommand, resolvePuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
+import { nextPuzzleCommand, preparePuzzleCommandImport, resolvePuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 
 const endpoint = {
   tactics: "tactics/plays/move",
@@ -106,12 +106,48 @@ async function sendPuzzleAction(scope, command, onAccepted) {
   return deliverPuzzleCommand(scope, command, onAccepted);
 }
 
-export async function recoverPuzzleActions(scope, onAccepted) {
-  await importPuzzleCommand(scope);
-  let entry;
-  while ((entry = await nextPuzzleCommand(scope, entry?.key))) {
-    await deliverPuzzleCommand(scope, entry.command, onAccepted);
+export async function recoverPuzzleActions(scope, { active, onAccepted, onFailure, onActiveChecked, signal }) {
+  const activeEntry = active && !active.result && await nextPuzzleCommand(scope, undefined, active.dataset, active);
+  let predecessor;
+  try { predecessor = preparePuzzleCommandImport(scope); }
+  catch (error) { onFailure(error); }
+  async function deliver(command) {
+    try {
+      await deliverPuzzleCommand(scope, command, onAccepted);
+      return true;
+    }
+    catch (error) { onFailure(error, command); }
   }
+  function clearPredecessor() {
+    try { predecessor.clear(); }
+    catch (error) { onFailure(error); }
+    predecessor = null;
+  }
+  async function deliverPredecessor() {
+    let saved;
+    try { saved = await predecessor.save(); }
+    catch (error) { onFailure(error, predecessor.command); predecessor = null; return; }
+    clearPredecessor();
+    if (!signal.aborted) return deliver(saved);
+  }
+  let settledActive = false;
+  let activeKey = activeEntry?.key;
+  if (signal.aborted) return;
+  if (activeEntry) {
+    settledActive = await deliver(activeEntry.command);
+    if (predecessor && indexedDB.cmp(predecessor.key, activeEntry.key) === 0) clearPredecessor();
+  } else if (active && !active.result && predecessor?.matchesMove(active)) {
+    activeKey = predecessor.key;
+    settledActive = await deliverPredecessor();
+  }
+  if (signal.aborted) return;
+  await onActiveChecked(settledActive);
+  let entry;
+  while (!signal.aborted && (entry = await nextPuzzleCommand(scope, entry?.key)) && !signal.aborted) {
+    if (!activeKey || indexedDB.cmp(activeKey, entry.key) !== 0) await deliver(entry.command);
+    if (predecessor && indexedDB.cmp(predecessor.key, entry.key) === 0) clearPredecessor();
+  }
+  if (predecessor && !signal.aborted) await deliverPredecessor();
 }
 
 export function startPuzzle(intent, onAccepted) {
