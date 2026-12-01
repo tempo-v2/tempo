@@ -450,7 +450,7 @@ export function OpeningLineBoard({
   const instruction = moving || replay ? "Playing the line" : line.role === "teach"
     ? `Play ${play(new Chess(card.fen), shown).san}`
     : line.phase === "prompt" ? "Your move" : null;
-  const drawDeparture = departure && !moving && cursor.fen === (feedback?.before ?? card.fen);
+  const drawDeparture = departure && !moving && sameBoard(cursor.fen, feedback?.before ?? card.fen);
   const guideShapes = shown && !moving && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
   const shapes = drawDeparture
