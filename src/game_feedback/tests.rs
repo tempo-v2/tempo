@@ -653,20 +653,27 @@ fn drill_signal_requires_exact_route_and_current_reply_including_backfill() -> R
     apply(&mut db, &batch)?;
     assert!(apply(&mut db, &batch).is_err());
     db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    let count =
-        |db: &Connection, path: &[&str]| -> Result<u64> {
-            let prefix = path.iter().map(|m| m.to_string()).collect::<Vec<_>>();
-            Ok(crate::drill_signals::branches(
-                db,
-                &pair.repertoire,
-                "",
-                &prefix,
-                &["g7g6".to_owned()],
-            )?[0]
-                .misses)
+    db.execute(
+        "INSERT INTO learning SELECT id,1,1,1,2 FROM active_cards WHERE repertoire_id=?1",
+        [&pair.repertoire],
+    )?;
+    let matching = ["g1f3", "g8f6", "g2g3"].map(String::from);
+    let transposed = ["g2g3", "g8f6", "g1f3"].map(String::from);
+    let count = |db: &Connection, prefix: &[String]| -> Result<u64> {
+        use crate::drill_routes::{self, RootPage};
+        let root = match drill_routes::root_page(db, &pair.repertoire, "white", None)? {
+            RootPage::Done(Some(root)) => root,
+            RootPage::Done(None) => return Ok(0),
+            RootPage::More(_) => anyhow::bail!("expected one authored root"),
         };
-    let matching = ["g1f3", "g8f6", "g2g3"];
-    let transposed = ["g2g3", "g8f6", "g1f3"];
+        let choices = drill_routes::moves(db, &pair.repertoire, &root, &matching)?;
+        let Some(reply) = choices.into_iter().find(|movement| movement.uci == "g7g6") else {
+            return Ok(0);
+        };
+        crate::drill_signals::branches(db, &pair.repertoire, &root.fen, prefix, &[reply])?[0]
+            .misses
+            .context("fixture Games counts must be available")
+    };
     assert_eq!(count(&db, &matching)?, 1);
     assert_eq!(count(&db, &transposed)?, 0);
     // Recompare this archived game after an independent edit of the repertoire.
@@ -693,5 +700,16 @@ fn drill_signal_requires_exact_route_and_current_reply_including_backfill() -> R
     assert_eq!(count(&db, &matching)?, 1);
     change_expected_move(&db, &pair.repertoire, "f1g2", "d2d4")?;
     assert_eq!(count(&db, &matching)?, 0);
+    let root_fen = chess::fen(&chess::position("")?);
+    let prefix = games::miss_counts::prefix_key(&root_fen, &matching);
+    let new_version = chess::id(&["answer-v1", "d2d4"]);
+    assert_eq!(
+        games::miss_counts::count(&db, &pair.repertoire, &prefix, "g7g6", &new_version)?,
+        0
+    );
+    assert_eq!(
+        games::miss_counts::count(&db, &pair.repertoire, &prefix, "g7g6", &version)?,
+        1
+    );
     Ok(())
 }
