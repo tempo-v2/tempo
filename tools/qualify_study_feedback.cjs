@@ -178,17 +178,21 @@ function writeStudyJournal(page, store, key, value, database = "tempo-study-answ
   }), { store, key, value, database });
 }
 
-function readStudyJournal(page, store, key, database = "tempo-study-answer-journal") {
-  return page.evaluate(({ database, store, key }) => new Promise((resolve, reject) => {
+function studyJournalEntry({ database, store, key, removed = false }) {
+  return new Promise((resolve, reject) => {
     const request = indexedDB.open(database, 1);
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {
       const db = request.result;
       const read = db.transaction(store).objectStore(store).get(key);
       read.onerror = () => { db.close(); reject(read.error); };
-      read.onsuccess = () => { db.close(); resolve(read.result); };
+      read.onsuccess = () => { db.close(); resolve(removed ? read.result === undefined : read.result); };
     };
-  }), { database, store, key });
+  });
+}
+
+function readStudyJournal(page, store, key, database = "tempo-study-answer-journal") {
+  return page.evaluate(studyJournalEntry, { database, store, key });
 }
 
 function openingCard(fen, role = "scheduled") {
@@ -973,6 +977,13 @@ const cases = [
         gate.resolve();
       }
       await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
+      // Newer Current remains usable while the older response is being
+      // acknowledged. Reload only after the acknowledgement this case tests.
+      await page.waitForFunction(studyJournalEntry, {
+        database: "tempo-study-answer-journal", store: "metadata",
+        key: ["opening-line-v1", dataset, card.opening.run, card.opening.revision, "reveal", ""],
+        removed: true,
+      });
       assert.equal(writes.length, 1, "Recovery settles the known receipt without posting it again");
       await page.reload();
       await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
