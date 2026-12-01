@@ -1391,20 +1391,27 @@ const cases = [
     const card = openingCard(route.fen, "recall");
     const accepted = openingSuccess(card, route);
     const changed = { ...card, legal: [],
-      opening: { ...card.opening, revision: expiry === "advance" ? 2 : 1, phase: "changed", role: null } };
+      opening: { ...card.opening, revision: expiry === "play" ? 1 : 2, phase: "changed", role: null } };
     const unlabelled = expiry === "current_unlabelled";
     if (unlabelled) delete changed.opening.repertoire_label;
     const passive = expiry === "current" || unlabelled;
     const playInMotion = Promise.withResolvers();
-    const initial = passive ? changed : card;
-    const fixture = { card: initial, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+    const fixture = { card: passive ? accepted : card,
+      openingLabel: unlabelled ? read => read.fulfill({ json: null }) : undefined, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      if (passive) {
+        assert.equal(intent.action.kind, "advance");
+        await playInMotion.promise;
+        fixture.card = changed;
+        return intercepted.fulfill({ status: 409, json: { code: "stale_attempt", error: "Opening work changed" } });
+      }
       if (expiry === "play") await playInMotion.promise;
       const view = expiry === "advance" && intent.action.kind === "play" ? accepted : changed;
       fixture.card = view;
       return intercepted.fulfill({ json: { ...intent, view } });
     } } };
-    await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      if (!passive) await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      if (passive) await boardMatches(page, position(route));
+      else await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await page.evaluate(() => {
         window.openingRestoration = [];
         const sample = () => {
@@ -1420,7 +1427,8 @@ const cases = [
         };
         sample();
       });
-      if (!passive) await move(page, "e2e4");
+      if (passive) playInMotion.resolve();
+      else await move(page, "e2e4");
       if (expiry === "play") {
         try {
           await page.waitForFunction(() => {
@@ -1436,21 +1444,21 @@ const cases = [
         }
       }
       await page.getByText("Opening work changed. Return to Study to continue.", { exact: true }).waitFor();
-      if (!passive) await page.waitForFunction(() => window.openingRestoration.length > 0);
+      await page.waitForFunction(() => window.openingRestoration.length > 0);
       await button(page, "Next card").and(page.locator(":enabled")).waitFor();
       const restoration = await page.evaluate(() => {
         cancelAnimationFrame(window.openingFrame);
         return window.openingRestoration;
       });
-      if (!passive) assert.ok(restoration.length, "Observe the restoration to e2");
       assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
       await boardMatches(page, new Chess(route.fen));
       if (unlabelled) {
         assert.equal(await page.getByRole("heading", { name: "Opening line · White", exact: true }).count(), 1);
         assert.equal(await button(page, "Reveal answer").count(), 0);
       }
-      const commands = passive ? [] : expiry === "play" ? ["play"] : ["play", "advance"];
+      const commands = passive ? ["advance"] : expiry === "play" ? ["play"] : ["play", "advance"];
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands);
+      assert.equal(reads.filter(url => url === "/api/study").length, passive ? 2 : 1);
       await page.reload();
       await button(page, "Next card").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Reload keeps the Changed receipt settled");
