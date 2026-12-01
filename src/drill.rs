@@ -128,6 +128,13 @@ enum Action {
     Continue,
 }
 #[derive(Clone, Serialize)]
+struct Playback {
+    before: String,
+    moves: Vec<String>,
+    reset: bool,
+}
+
+#[derive(Clone, Serialize)]
 struct View {
     incarnation: String,
     session_id: String,
@@ -140,6 +147,8 @@ struct View {
     last_move: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revealed_uci: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    playback: Option<Playback>,
 }
 #[derive(Clone)]
 struct Session {
@@ -235,6 +244,7 @@ impl Session {
                 legal_moves: Vec::new(),
                 last_move: None,
                 revealed_uci: None,
+                playback: None,
             },
             source,
             last_action: None,
@@ -248,6 +258,7 @@ impl Session {
         self.prepare_page(read)
     }
     fn prepare_page(&mut self, read: &Read<'_>) -> Result<()> {
+        self.view.playback = None;
         self.root = match read.root_page(self.preparing.take())? {
             route::RootPage::More(cursor) => {
                 self.root = None;
@@ -268,6 +279,11 @@ impl Session {
         if let Some(root) = &self.root {
             ensure!(root.color == self.source.color, "Invalid repertoire color");
             self.board = chess::position(&root.fen)?;
+            self.view.playback = Some(Playback {
+                before: chess::fen(&self.board),
+                moves: Vec::new(),
+                reset: true,
+            });
         } else {
             self.board = Chess::default();
         }
@@ -282,6 +298,9 @@ impl Session {
         self.board.play_unchecked(m);
         self.prefix.push(uci.to_owned());
         self.view.last_move = Some(uci.to_owned());
+        if let Some(playback) = &mut self.view.playback {
+            playback.moves.push(uci.to_owned());
+        }
         Ok(())
     }
     fn offer(&mut self, read: &Read<'_>) -> Result<()> {
@@ -321,6 +340,7 @@ impl Session {
             return Ok(());
         }
         ensure!(replay || rev == self.view.revision, Conflict::Revision);
+        self.view.playback = None;
         if action == Action::Continue && self.preparing.is_some() {
             self.prepare_page(read)?;
         } else if action == Action::Continue && !replay {
@@ -341,6 +361,11 @@ impl Session {
             match &action {
                 Action::Reveal => self.view.revealed_uci = Some(moves[0].clone()),
                 Action::Move(m) if moves.contains(m) => {
+                    self.view.playback = Some(Playback {
+                        before: self.view.fen.clone(),
+                        moves: Vec::new(),
+                        reset: false,
+                    });
                     self.advance(m)?;
                     self.view.revealed_uci = None;
                     self.offer(read)?;
@@ -589,8 +614,10 @@ mod tests {
         assert_eq!(s.view.status, "playing");
         s.execute(&read, 1, Action::Move("d2d4".into()))?;
         assert_eq!(s.view.status, "wrong");
+        assert!(s.view.playback.is_none());
         s.execute(&read, 2, Action::Reveal)?;
         assert_eq!(s.view.revealed_uci.as_deref(), Some("e2e4"));
+        assert!(s.view.playback.is_none());
         let play = Action::Move("e2e4".into());
         let mut late = s.clone();
         late.execute(&read, 3, play.clone())?;
@@ -600,6 +627,19 @@ mod tests {
         s.execute(&read, 3, play.clone())?;
         let first = serde_json::to_value(&s.view)?;
         assert!(matches!(s.view.last_move.as_deref(), Some("e7e5" | "c7c5")));
+        let playback = s.view.playback.as_ref().expect("accepted plies");
+        assert!(!playback.reset);
+        assert_eq!(playback.before, chess::fen(&Chess::default()));
+        assert_eq!(
+            playback.moves,
+            ["e2e4", s.view.last_move.as_deref().unwrap()]
+        );
+        let mut board = chess::position(&playback.before)?;
+        for uci in &playback.moves {
+            let movement = chess::parse_move(&board, uci)?;
+            board.play_unchecked(movement);
+        }
+        assert_eq!(chess::fen(&board), s.view.fen);
         s.execute(&read, 3, play)?;
         assert_eq!(serde_json::to_value(&s.view)?, first);
         assert!(s.execute(&read, 3, Action::Restart).is_err());
