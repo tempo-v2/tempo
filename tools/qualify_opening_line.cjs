@@ -243,8 +243,9 @@ async function cleanControls(page) {
 
 async function journey(browser, name, mobile) {
   await fixture(name, mobile, async ({ origin, database, route, seed, initial, api }) => {
+    const phoneViewport = name === "drill" ? { width: 320, height: 640 } : { width: 390, height: 844 };
     const context = await browser.newContext(mobile
-      ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }
+      ? { viewport: phoneViewport, isMobile: true, hasTouch: true }
       : { viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
@@ -435,14 +436,12 @@ print('null')`);
         await select(/Context qualification.*white/);
         await page.getByText("Your move.", { exact: true }).waitFor();
         if (mobile) {
-          await page.setViewportSize({ width: 320, height: 640 });
           const tabRows = await nav.getByRole("button").evaluateAll(tabs =>
             tabs.map(tab => tab.getBoundingClientRect().top));
           assert.equal(new Set(tabRows).size, 1, "Private tabs fit on one row at 320 px");
           const board = await page.locator("cg-board").boundingBox();
           assert.ok(board.x >= 0 && board.x + board.width <= 320);
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-          await page.setViewportSize({ width: 390, height: 844 });
         }
         const before = snapshot(database);
         await move(page, "d2d4", mobile);
