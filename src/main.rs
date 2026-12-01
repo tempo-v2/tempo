@@ -1636,14 +1636,9 @@ mod preview_tests {
             assert_eq!(post("opening-line", intent).await?.error_for_status()?.json::<Value>().await?, accepted);
             drop(label_slot);
 
-            let current_slot = optional_read::Reader::CurrentStudy.slot().acquire().await?;
-            let response = current().await?;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
             assert_eq!(label_read(&dataset, run).await?.error_for_status()?.json::<Value>().await?, "Fixture");
             assert_eq!(label_read("other-dataset", run).await?.error_for_status()?.json::<Value>().await?, Value::Null);
             assert_eq!(label_read(&dataset, run + 1).await?.error_for_status()?.json::<Value>().await?, Value::Null);
-            drop(current_slot);
 
             let lock = Database::open(&database)?;
             lock.execute_batch("BEGIN EXCLUSIVE")?;

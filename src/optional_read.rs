@@ -395,7 +395,14 @@ mod tests {
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
         assert!(slot.try_acquire().is_err());
-        run(Reader::CurrentStudy.slot(), DEADLINE, |_, _| Ok(()))
+        let current = tokio::time::timeout(
+            Duration::from_secs(1),
+            Reader::CurrentStudy.slot().acquire(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        run_before(current, Instant::now() + DEADLINE, |_, _| Ok(()))
             .await
             .unwrap();
         release.send(()).unwrap();
