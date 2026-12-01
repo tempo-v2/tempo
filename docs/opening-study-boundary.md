@@ -56,6 +56,57 @@ reads expose an expired unfinished exercise as changed, with no playable prompt,
 so yesterday's deep cursor cannot bypass today's contextual recall. Closing that
 exercise releases its target normally; the next exercise starts from its context.
 
+## Opening presentation
+
+Before this change, each action reply committed its final FEN to the imperative
+board. A parent layout effect then supplied an earlier position so the opponent
+reply could play, creating a backwards motion inside a single accepted segment.
+
+```mermaid
+flowchart TD
+    A["Study reply"] --> B["Commit final FEN"]
+    A --> C["Parent layout effect"]
+    C --> D["Commit earlier FEN"]
+    D --> E["Play forward"]
+    B --> D
+```
+
+The presentation cursor now supplies the only FEN that reaches the opening
+board. The component instance is keyed by dataset and run. Within it, revision
+and local stage distinguish arrival, an optimistic learner move, and each
+authoritative playback step. A contiguous successor can add up to two steps.
+An accepted learner move keeps its position and cue. An off-route or wrong move
+can be silently restored as an explicit correction stage. Reload into a
+settled revision renders that position directly.
+
+```mermaid
+flowchart TD
+    A["Issued exercise and receipt"] --> B["Presentation cursor"]
+    C["Catalog label lookup"] --> A
+    D["Local learner move"] --> B
+    B --> E["Commit one position"]
+    E --> F["Wait for visible motion"]
+    F --> B
+```
+
+| Boundary | Allowed inputs and work | Recovery |
+| --- | --- | --- |
+| Start, Current and new command view | The opening adapter uses the issued repertoire ID and color for one Catalog primary-key lookup. Catalog owns the display name in `repertoire_choices.example_line`. The view uses the same color as the issued exercise. | An empty or failed lookup omits the label. A readable label is fresh as of projection, and a new receipt keeps its original projection. Replaying a receipt performs no label read and returns the saved reply. |
+| Opening client | The cursor consumes the issued FEN, up to two accepted moves, the local move, dataset, run and revision. The existing Study endpoints supply commands and Current. The playback settings read stays with its existing owner. | A label-less receipt settles through its original command identity and triggers Current. A subsequent refresh retries only Current. An unidentified exercise holds answer input. Leaving remains available. |
+| ChessBoard | The pinned Core Components 0.2.2 renderer animates a FEN transition over 180 ms. The cursor waits a frame, the duration and a terminal frame before allowing another step or input. The saved playback speed supplies a pause between steps. | Tab visibility and Capture hold playback and continuation. Cursor timers cancel when the opening run unmounts. A response rerender at the same settled revision adds no motion or sound. |
+
+The added dependency is the opening adapter's read of Catalog's addressed
+`repertoire` operation. The pure opening-study crate, Queue selection,
+assessment and Learning dependencies, command writes, schema, and persisted
+Exercise format retain the same contracts. The browser requests neither the
+repertoire list nor authored lines for this view.
+
+The diagnosis and trajectory negative probe use Tempo PR 176 at
+`e73bbe52098e4c5fdd7d8d06a91b32fc47b4fe2e`. The current Planning guidance was
+read at `44593eab50b549365e07d3a290e8cc45436b1af9`. The installed baseline
+was verified separately from the source checkout by matching the launchd
+binary path and recorded binary and UI hashes, and reading SQLite schema 37.
+
 ## Retired features and cutover
 
 Schema 37 removes adaptive multi-target grouping, six-target claim windows,

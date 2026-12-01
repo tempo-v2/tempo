@@ -130,10 +130,11 @@ async function mounted(browser, surface, fixture, test) {
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
       } });
-      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { speed: "normal" } });
+      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { speed: fixture.speed ?? "normal" } });
       if (pathname === "/api/tactics/capture-context") return route.fulfill({ json: { dataset } });
       if (pathname === "/api/tactics/packs") return route.fulfill({ json: { dataset, revision: "feedback-v1", themes: [] } });
       if (pathname === "/api/tactics/plays/11" && fixture.pack) return route.fulfill({ json: fixture.pack });
+      if (pathname === "/api/tactics/packs/hangingPiece" && fixture.openTactics) return route.fulfill({ json: null });
       if (pathname === "/api/tactics/plays") return route.fulfill({ json: [] });
     }
     unexpected.push([request.method(), pathname]);
@@ -151,7 +152,287 @@ async function mounted(browser, surface, fixture, test) {
   }
 }
 
+function openingCard(fen, role = "scheduled") {
+  return { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Authored line title",
+    color: "white", fen, legal: role === "replay" ? [] : legal(fen), result: null,
+    opening: { run: 7, repertoire_label: "Test repertoire", revision: 0, phase: "prompt", index: 0, prompts: 2,
+      role, assessment: null, feedback: null } };
+}
+
+function openingSuccess(card, route) {
+  return { ...card, fen: position(route, 2).fen(), legal: [],
+    opening: { ...card.opening, revision: 1, phase: "accepted", role: null,
+      feedback: { before: route.fen, correct: true, moves: route.moves.slice(0, 2), shown: null, rating: null } } };
+}
+
+async function trackOpeningMotion(page) {
+  await page.evaluate(() => {
+    const board = document.querySelector("cg-board");
+    const trace = window.openingMotion = { board, white: [], black: [], unlockedBeforeSettle: false };
+    const width = board.getBoundingClientRect().width / 8;
+    // Capture synchronous renderer writes too. The erroneous layout-effect
+    // ordering can reach the destination and restage within a single frame.
+    const record = (piece, style) => {
+      const [, x, y] = style?.match(/translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/) ?? [];
+      if (piece.tagName !== "PIECE" || y === undefined) return;
+      const file = Math.round(Number(x) / width);
+      const at = performance.now();
+      const rank = Number(y) / width;
+      if (piece.cgPiece === "black pawn" && file === 2) trace.black.push({ at, rank });
+      if (piece.cgPiece === "white pawn" && file === 4) trace.white.push({ at, rank });
+    };
+    new MutationObserver(records => {
+      const targets = new Set();
+      for (const { target, oldValue } of records) {
+        record(target, oldValue);
+        targets.add(target);
+      }
+      for (const target of targets) record(target, target.getAttribute("style"));
+    }).observe(board, { attributes: true, attributeFilter: ["style"], attributeOldValue: true, subtree: true });
+    const check = () => {
+      const reveal = [...document.querySelectorAll("button")].find(button => button.textContent === "Reveal answer");
+      const rank = trace.black.at(-1)?.rank;
+      if (reveal && !reveal.disabled && rank > 1.005 && rank < 1.995) trace.unlockedBeforeSettle = true;
+      requestAnimationFrame(check);
+    };
+    requestAnimationFrame(check);
+  });
+}
+
 const cases = [
+  ...["normal", "slow", "automatic"].map(mode => [`opening_trajectory_${mode}`, async (browser, surface) => {
+    const automatic = mode === "automatic";
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6", "d2d4"] };
+    const card = openingCard(route.fen, automatic ? "replay" : "recall");
+    const accepted = openingSuccess(card, route);
+    const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
+      opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
+    const go = Promise.withResolvers();
+    const fixture = { card, speed: automatic ? "normal" : mode, posts: {
+      "/api/study/opening-line": async (intercepted, intent) => {
+        if (intent.action.kind !== "advance") await go.promise;
+        return intercepted.fulfill({ json: { ...intent, view: intent.action.kind === "advance" ? next : accepted } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.locator("cg-board piece").first().waitFor();
+      await trackOpeningMotion(page);
+      const advanced = page.waitForRequest(request => request.url().endsWith("/api/study/opening-line") &&
+        request.postDataJSON().action.kind === "advance");
+      if (!automatic) {
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await move(page, "e2e4");
+      }
+      go.resolve();
+      await advanced;
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.waitForFunction(() => Math.abs(window.openingMotion.black.at(-1)?.rank - 2) < .005);
+      const { black, white, unlockedBeforeSettle, boardReplaced } = await page.evaluate(() => ({
+        ...window.openingMotion, boardReplaced: document.querySelector("cg-board") !== window.openingMotion.board,
+      }));
+      const offsets = black.map(({ rank }) => rank);
+      assert.ok(offsets.some(rank => rank > 1.03 && rank < 1.97), JSON.stringify(offsets));
+      assert.ok(offsets.every((rank, i) => !i || rank >= offsets[i - 1] - .005),
+        `c7–c6 must move forward once at ${mode}: ${JSON.stringify(offsets)}`);
+      assert.ok(Math.abs(offsets.at(-1) - 2) < .005);
+      assert.equal(boardReplaced, false, "One board must render the full segment");
+      assert.equal(unlockedBeforeSettle, false, "Input must wait for visible movement to settle");
+      if (automatic) {
+        const firstReplyFrame = black.find(({ rank }) => rank > 1.01).at;
+        assert.ok(white.some(({ rank }) => rank < 5.9 && rank > 4.1), JSON.stringify(white));
+        assert.ok(white.find(({ rank }) => rank <= 4.005).at < firstReplyFrame,
+          "The learner move must settle before the opponent moves");
+      }
+      await page.getByRole("heading", { name: "Test repertoire · White", exact: true }).waitFor();
+      await page.getByText("Your move", { exact: true }).waitFor();
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), [automatic ? "replay" : "play", "advance"]);
+      await noRetiredControls(page);
+    });
+  }]),
+  ["opening_repeated_move_text", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6"] };
+    const card = openingCard(route.fen, "replay");
+    card.opening.prompts = 4;
+    const endpoints = [];
+    let page;
+    const fixture = { card, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      const replay = intent.action.kind === "replay";
+      const index = Math.floor(intent.revision / 2);
+      const after = position(route, (index + 1) * 2);
+      if (!replay) {
+        // Advance cannot precede the displayed reply. The final FEN alone
+        // would miss playback of identical moves at revisions 1 and 5.
+        await boardMatches(page, after);
+        endpoints.push(intent.revision);
+      }
+      const playable = !replay && index === 2;
+      const view = { ...card, fen: after.fen(), legal: playable ? legal(after.fen()) : [],
+        opening: { ...card.opening, revision: intent.revision + 1, index: index + Number(!replay),
+          phase: replay ? "accepted" : "prompt", role: replay ? null : playable ? "scheduled" : "replay",
+          feedback: replay ? { before: position(route, index * 2).fen(), moves: route.moves.slice(index * 2, index * 2 + 2),
+            correct: true, shown: null, rating: null } : null } };
+      await intercepted.fulfill({ json: { ...intent, view } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page: mountedPage, writes }) => {
+      page = mountedPage;
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes.map(([, intent]) => [intent.revision, intent.action.kind]),
+        [[0, "replay"], [1, "advance"], [2, "replay"], [3, "advance"], [4, "replay"], [5, "advance"]]);
+      assert.deepEqual(endpoints, [1, 3, 5]);
+    });
+  }],
+  ["opening_legacy_label_recovery", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen);
+    const accepted = openingSuccess(card, route);
+    const legacy = { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } };
+    const next = { ...legacy, fen: accepted.fen, legal: legal(accepted.fen),
+      opening: { ...legacy.opening, revision: 2, index: 1, role: "scheduled", phase: "prompt", feedback: null } };
+    let lost = false;
+    const fixture = { card, posts: { "/api/study/opening-line": (intercepted, intent) => {
+      const view = intent.action.kind === "play" ? legacy : next;
+      fixture.card = intent.action.kind === "play" ? accepted : view;
+      if (!lost) {
+        lost = true;
+        return intercepted.abort();
+      }
+      return intercepted.fulfill({ json: { ...intent, view } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await move(page, "e2e4");
+      await button(page, "Retry").click();
+      await button(page, "Refresh exercise").waitFor();
+      assert.ok(await button(page, "Reveal answer").isDisabled());
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play", "play", "advance"]);
+      assert.deepEqual(writes[0], writes[1], "An uncertain delivery retries the exact command");
+      assert.equal(reads.filter(url => url === "/api/study").length, 3);
+      await page.reload();
+      await button(page, "Refresh exercise").waitFor();
+      assert.equal(writes.length, 3, "Reload must not redeliver an accepted command");
+      fixture.card = { ...next, opening: { ...next.opening, repertoire_label: "Test repertoire" } };
+      await button(page, "Refresh exercise").click();
+      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 3);
+    });
+  }],
+  ["opening_hidden_and_overlay", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen, "replay");
+    const accepted = openingSuccess(card, route);
+    const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
+      opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
+    const go = Promise.withResolvers();
+    const delivered = Promise.withResolvers();
+    const fixture = { card, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      if (intent.action.kind === "advance") return intercepted.fulfill({ json: { ...intent, view: next } });
+      await go.promise;
+      await intercepted.fulfill({ json: { ...intent, view: accepted } });
+      delivered.resolve();
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
+      await button(page, "Capture").click();
+      await page.getByRole("dialog").waitFor();
+      go.resolve();
+      await delivered.promise;
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await button(page, "Close").click();
+      await page.waitForTimeout(350);
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["replay"]);
+      await boardMatches(page, new Chess());
+      await page.evaluate(() => {
+        delete document.hidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await boardMatches(page, position(route));
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["replay", "advance"]);
+    });
+  }],
+  ["opening_two_black_repertoires", async (browser, surface) => {
+    const starting = new Chess();
+    const fen = play(starting, "e2e4").after;
+    const repertoires = ["Caro-Kann", "E45"].map((label, index) => ({
+      ...openingCard(fen), color: "black", attempt: 7 + index,
+      opening: { ...openingCard(fen).opening, run: 7 + index, prompts: 1, repertoire_label: label,
+        arrival: { fen: new Chess().fen(), moves: ["e2e4"] } },
+    }));
+    const answers = ["c7c6", "e7e6"];
+    const fixture = { card: repertoires[0], posts: {
+      "/api/study/next": route => route.fulfill({ json: repertoires[1] }),
+      "/api/study/opening-line": (route, intent) => {
+        if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
+        const index = intent.run - 7;
+        const card = repertoires[index];
+        assert.deepEqual(intent.action, { kind: "play", movement: answers[index] });
+        const view = { ...card, legal: [], fen: play(new Chess(fen), answers[index]).after,
+          opening: { ...card.opening, arrival: undefined, revision: 1, phase: "complete", role: null, assessment: 22 + index,
+            feedback: { before: fen, correct: true, moves: [answers[index]], shown: null, rating: "Good" } } };
+        return route.fulfill({ json: { ...intent, view } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      for (const [index, card] of repertoires.entries()) {
+        const heading = page.getByRole("heading", { name: card.opening.repertoire_label + " · Black", exact: true });
+        await heading.waitFor();
+        assert.equal(await page.getByRole("heading", { name: "Authored line title" }).count(), 0);
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await boardMatches(page, new Chess(fen));
+        await move(page, answers[index], "black");
+        await status(page, "Good").waitFor();
+        assert.ok(await heading.isVisible());
+      }
+      assert.deepEqual(writes.filter(([, intent]) => intent.action?.kind === "play")
+        .map(([, intent]) => [intent.run, intent.action.movement]), [[7, "c7c6"], [8, "e7e6"]]);
+    });
+  }],
+  ["opening_run_replacement", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen);
+    const accepted = openingSuccess(card, route);
+    const replied = Promise.withResolvers();
+    const fixture = { card, speed: "slow", openTactics: true, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      assert.equal(intent.action.kind, "play");
+      await intercepted.fulfill({ json: { ...intent, view: accepted } });
+      replied.resolve();
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await move(page, "e2e4");
+      await replied.promise;
+      await page.getByText("Playing the line", { exact: true }).waitFor();
+      fixture.card = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: "Replacement" } };
+      await button(page, "Tactics").click();
+      await button(page, "Study").click();
+      await page.getByRole("heading", { name: "Replacement · White" }).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.waitForTimeout(800);
+      await boardMatches(page, new Chess());
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play"]);
+    });
+  }],
+  ["opening_terminal_same_revision", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const fixture = { card, posts: { "/api/study/opening-line": route =>
+      route.fulfill({ status: 409, json: { code: "illegal_move", error: "Illegal move" } }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      const refreshed = page.waitForRequest(request => request.url().endsWith("/api/study") && request.method() === "GET");
+      await move(page, "e2e4");
+      await refreshed;
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await boardMatches(page, new Chess());
+      assert.equal(writes.length, 1);
+      assert.equal(reads.filter(url => url === "/api/study").length, 2);
+    });
+  }],
   ["resumed_nb4", async (browser, surface) => {
     // The original screenshot fails here on the baseline: it leaves the knight
     // on c2 and hides the answer behind its optional solution viewer.
@@ -337,7 +618,7 @@ const cases = [
   ...["Good", null].map(rating => [`opening_return_to_route_${rating ?? "ungraded"}`, async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
-      opening: { run: 7, revision: 1, phase: "correction", index: 0, prompts: 2,
+      opening: { run: 7, repertoire_label: "Test repertoire", revision: 1, phase: "correction", index: 0, prompts: 2,
         role: null, guide: "c2b4", assessment: rating ? 23 : null,
         feedback: { before: nb4.fen, correct: true, moves: [], shown: "c2b4", rating } } };
     await mounted(browser, surface, { card }, async ({ page, writes }) => {
@@ -393,7 +674,7 @@ const cases = [
   ["opening_guided_correction", async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
-      opening: { run: 7, revision: 0, phase: "prompt", index: 0, prompts: 1,
+      opening: { run: 7, repertoire_label: "Test repertoire", revision: 0, phase: "prompt", index: 0, prompts: 1,
         role: "scheduled", assessment: null, feedback: null } };
     const corrected = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
       guide: "c2b4", assessment: 23,
@@ -414,20 +695,30 @@ const cases = [
 ];
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: options["--browser-path"] });
+  const singleProcess = Boolean(process.env.TEMPO_QUALIFY_SINGLE_PROCESS);
+  const launch = () => chromium.launch({
+    executablePath: options["--browser-path"],
+    args: singleProcess ? ["--single-process", "--disable-gpu"] : [],
+  });
+  const shared = singleProcess ? null : await launch();
   let passed = 0;
   try {
     const selected = cases.filter(([name]) => !options["--case"] || name === options["--case"]);
     assert.ok(selected.length, "Unknown --case");
     for (const surface of [{ name: "desktop", mobile: false }, { name: "private-mobile", mobile: true }]) {
       for (const [name, run] of selected) {
-        await run(browser, surface);
-        passed += 1;
-        console.log(`PASS ${surface.name}: ${name}`);
+        const browser = shared ?? await launch();
+        try {
+          await run(browser, surface);
+          passed += 1;
+          console.log(`PASS ${surface.name}: ${name}`);
+        } finally {
+          if (!shared) await browser.close();
+        }
       }
     }
   } finally {
-    await browser.close();
+    await shared?.close();
   }
   console.log(`${passed} mounted feedback journeys passed in Chromium using the built production client.`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

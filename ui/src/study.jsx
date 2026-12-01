@@ -252,6 +252,10 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
     setLoaded(true);
     invalidateCounts.current?.();
   }
+  async function refreshOpening() {
+    const current = await loadCurrent();
+    if (mounted.current) showCard(current);
+  }
   async function requestNext(payload) {
     try {
       const body = await api("study/next", payload, undefined, { requireJson: true });
@@ -421,7 +425,7 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
-    overlay={overlayOpen} nextButton={nextButton}
+    overlay={overlayOpen} nextButton={nextButton} refresh={() => run(refreshOpening)}
     playbackSpeed={playbackSpeed} completionPauseMs={successPauseMs}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
@@ -435,12 +439,8 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
           invalidateCounts.current?.();
           setQueuedNext({ leave: intent });
         } else if (view === undefined) {
-          const refresh = async () => {
-            const current = await loadCurrent();
-            if (mounted.current) showCard(current);
-          };
-          retry.current = refresh;
-          await refresh();
+          retry.current = refreshOpening;
+          await refreshOpening();
         } else {
           showCard(view === settledOpeningLeave ? null : view);
         }

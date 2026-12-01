@@ -4,6 +4,10 @@ import { createPortal } from "react-dom";
 import { Chess } from "chess.js";
 import { moveCue } from "./sounds.js";
 
+// Core Components 0.2.2 runs FEN transitions for 180 ms from Board's
+// layout commit. Sequential playback waits for this window after a frame.
+export const boardMotionMs = 180;
+
 const promotions = {
   q: { role: "queen", label: "Queen" },
   r: { role: "rook", label: "Rook" },
