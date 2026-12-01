@@ -92,6 +92,16 @@ export async function nextPuzzleCommand(scope, after, dataset, decision) {
   return command ? { command, key: commandKey(scope, command) } : null;
 }
 
+export async function savedPuzzleStart({ dataset, request, revision }) {
+  const key = ["tactics", dataset, "start", request];
+  const command = await pending("readonly", store => store.get(key));
+  if (command === undefined) return null;
+  if (indexedDB.cmp(key, commandKey("tactics", command)) !== 0 || command.intent.revision !== revision) {
+    throw new Error("The saved puzzle start does not match this request. Retry.");
+  }
+  return { command, key };
+}
+
 export function preparePuzzleCommandImport(scope, dataset, decision) {
   const scalar = `tempo.lichess.v1.${scope}`;
   const previous = sessionStorage.getItem(scalar);
