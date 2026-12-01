@@ -53,6 +53,19 @@ card, position, answer version and current whole-book revision. The verifier
 publishes its first unambiguous learner departure in its ordinary result write.
 The offline schema-41 migration reads retained verifier records in 24-row pages.
 
+On startup and after an authored-book change, the Games verifier revisits
+retained game rows marked by a completed whole-book evaluation. A revision
+change immediately invalidates the old cue. A separate background worker seeks
+at most 12 rows per 15-second turn and publishes only if the authoring revision
+and cursor still match. It stores its cursor with its cue updates so a restart resumes the
+unfinished revision. Each turn uses the existing bounded book capture and one
+archive mainline per selected row. Games supplies the recorded day and learner side.
+Each publication uses zero SQLite lock wait and checks expiry before commit.
+A failed turn retries after two seconds.
+New, ambiguous or removed departures follow the current whole-book verdict.
+The worker writes only cue columns and its cursor, with its own slot and no
+dependency on the automatic Learning setting or the recovery worker.
+
 The read uses one dedicated optional slot, the 250 ms server deadline and one
 indexed latest occurrence. It orders and displays the archived source date.
 An automatic Show or Replay produces no cue. For an accepted prefix, Study
