@@ -499,15 +499,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
           return;
         }
         if (sameHandoff(attemptedHandoff.current, leave)) return;
-        // Establish that the successor exists after this exact acknowledgement.
-        // A previously displayed board or empty Next is not an acknowledgement.
-        const current = decodeStudyReply(await readView("study"), dataset);
+        // Use the addressed acknowledgement's own reader. A parked
+        // recovery probe cannot occupy the foreground Study reader.
+        const successor = await readView("study/opening-handoff?" + new URLSearchParams({ dataset, run: leave.run, revision: leave.revision }));
         if (!canDeliver()) return;
-        if (current && current.opening?.run !== leave.run) {
-          await finishOpeningHandoff(leave);
-        } else if (current === null) {
-          setQueuedNext({ leave });
-        }
+        if (typeof successor !== "boolean") throw new Error("Opening handoff status was incomplete.");
+        if (successor) await finishOpeningHandoff(leave);
+        else setQueuedNext({ leave });
       }
     } catch (error) {
       failure ??= error;

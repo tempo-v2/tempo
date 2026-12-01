@@ -130,6 +130,9 @@ async function mounted(browser, surface, fixture, test) {
       if (pathname === "/api/study/game-departure" && fixture.card?.activity_mode === "opening_line")
         return fixture.departure ? fixture.departure(route) : route.fulfill({ body: "null", contentType: "application/json" });
       if (pathname === "/api/study") return fixture.current ? fixture.current(route) : route.fulfill({ json: fixture.card });
+      if (pathname === "/api/study/opening-handoff") {
+        return fixture.handoff ? fixture.handoff(route) : route.fulfill({ json: Boolean(fixture.card) });
+      }
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
       } });
@@ -340,6 +343,32 @@ const cases = [
       assert.equal(reads.filter(route => route === "/api/context").length, 1);
     });
   }]),
+  ["background_handoff_keeps_current_reader_available", async (browser, surface) => {
+    const held = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const fixture = { card: single(), openTactics: true, handoff: async route => {
+      pending.resolve();
+      await held.promise;
+      return route.fulfill({ json: true }).catch(() => {});
+    } };
+    await mounted(browser, surface, fixture, async ({ page, reads }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const deadline = AbortSignal.timeout(4000);
+      try {
+        await Promise.race([pending.promise, new Promise((_, reject) => {
+          deadline.addEventListener("abort", () => reject(new Error("The addressed handoff read did not start")));
+        })]);
+        await button(page, "Tactics").click();
+        await button(page, "Study").click();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.equal(reads.filter(path => path === "/api/study").length, 2);
+      } finally {
+        held.resolve();
+      }
+    });
+  }],
   ["leave_ack_is_newer_than_an_empty_next", async (browser, surface) => {
     let next = 0;
     const fixture = { card: null, posts: {

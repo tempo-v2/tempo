@@ -715,6 +715,15 @@ async fn save_opening_playback_settings(
 async fn current(State(api): State<application::Current>) -> ViewResult {
     api.current().await
 }
+async fn opening_handoff(
+    State(api): State<application::OpeningHandoff>,
+    Query(step): Query<opening_line::StepQuery>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(step).await.into_response(),
+    )
+}
 async fn game_departure(
     State(api): State<application::GameDeparture>,
     Query(step): Query<opening_line::StepQuery>,
@@ -1289,6 +1298,7 @@ fn common_routes(app: &App) -> Router<App> {
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
+        .route("/api/study/opening-handoff", get(opening_handoff))
         .route("/api/study/game-departure", get(game_departure))
         .route("/api/study/counts", get(study_counts))
         .route(

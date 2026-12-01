@@ -948,6 +948,14 @@ impl Current {
     }
 }
 
+store_capability!(OpeningHandoff, study_storage::Query<crate::opening_line::StepQuery, bool>, study_storage::opening_handoff, database);
+
+impl OpeningHandoff {
+    pub(super) async fn read(&self, step: crate::opening_line::StepQuery) -> ViewResult {
+        self.0.execute(step).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(GameDeparture, study_storage::Query<crate::opening_line::StepQuery, Option<crate::game_departure::Cue>>, study_storage::game_departure, database);
 impl GameDeparture {
     pub(super) async fn read(&self, step: crate::opening_line::StepQuery) -> ViewResult {

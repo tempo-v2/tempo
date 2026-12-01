@@ -55,6 +55,18 @@ pub(crate) fn current(database: PathBuf) -> Query<(), Option<Review>> {
     }
 }
 
+pub(crate) fn opening_handoff(database: PathBuf) -> Query<opening_line::StepQuery, bool> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningHandoff,
+        read: |db, step| {
+            let tx = db.transaction()?;
+            opening_line::require_accepted_leave(&tx, step)?;
+            Ok(opening_line::has_current(&tx)? || study_store::state(&tx)?.is_some())
+        },
+    }
+}
+
 pub(crate) fn game_departure(
     database: PathBuf,
 ) -> Query<crate::opening_line::StepQuery, Option<crate::game_departure::Cue>> {

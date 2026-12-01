@@ -45,6 +45,7 @@ pub enum Reader {
     CoverageGaps,
     CoverageStudied,
     CurrentStudy,
+    OpeningHandoff,
     RepertoireSimilarity,
     RepertoireChoice,
     FeedbackRepertoires,

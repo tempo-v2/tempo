@@ -952,6 +952,10 @@ mod tests {
         use crate::study::{AnswerAction, AnswerReceipt, AnswerResultV1, Conflict};
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::Relaxed},
+        };
 
         let files = tempfile::tempdir()?;
         let path = files.path().join("study-upgrade.sqlite3");
@@ -997,7 +1001,17 @@ mod tests {
         );
         db.execute("UPDATE cards SET played_move='c2c4' WHERE id='a'", [])?;
         db.flush_prepared_statement_cache();
-        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        let replay = Arc::new(AtomicBool::new(true));
+        let replay_guard = Arc::clone(&replay);
+        db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "cards",
+                column_name: "answers",
+            }
+            | AuthAction::Read {
+                table_name: "attempts",
+                column_name: "issued_answers",
+            } if replay_guard.load(Relaxed) => Authorization::Deny,
             AuthAction::Read {
                 table_name: "cards",
                 column_name: "played_move",
@@ -1033,17 +1047,67 @@ mod tests {
             matches!(answer(&mut db, intent(1,"d2d4")), Err(error) if matches!(error.downcast_ref::<Conflict>(), Some(Conflict::Submission)))
         );
         assert_eq!(db.total_changes(), changes);
+        replay.store(false, Relaxed);
+        db.flush_prepared_statement_cache();
         study_store::issue(&db, Some(("a", "tactic")))?;
         let active = study_store::state(&db)?.unwrap();
         let fresh = serde_json::to_value(answer(&mut db, intent(active, "e2e4"))?)?;
         assert_eq!(fresh["rating"], "Good");
         assert_eq!(fresh["played_in_game"], serde_json::Value::Null);
+        replay.store(true, Relaxed);
+        db.flush_prepared_statement_cache();
         let changes = db.total_changes();
         assert_eq!(
             serde_json::to_value(answer(&mut db, intent(active, "e2e4"))?)?,
             fresh
         );
         assert_eq!(db.total_changes(), changes);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opening_handoff_requires_the_exact_leave_and_reports_only_a_successor() -> Result<()> {
+        use crate::catalog;
+        use serde_json::json;
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("handoff.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name": "Fixture", "color": "white", "route": {"fen": "", "moves": ["e2e4"]}
+            }))?,
+            None,
+        )?;
+        test_day(&mut db)?;
+        let next_command = || Next {
+            after: None,
+            dataset: None,
+        };
+        let view = serde_json::to_value(next(&mut db, next_command())?.unwrap())?;
+        let dataset = view["dataset"].as_str().unwrap().to_string();
+        let run = view["opening"]["run"].as_i64().unwrap();
+        let revision = view["opening"]["revision"].as_i64().unwrap();
+        let step = |revision| opening_line::StepQuery {
+            dataset: dataset.clone(),
+            run,
+            revision,
+        };
+        let status = db::interactive::study::opening_handoff(path);
+        assert!(status.execute(step(revision)).await.is_err());
+        let leave = opening_line::Command {
+            dataset: dataset.clone(),
+            run,
+            revision,
+            action: json!({"kind":"leave"}),
+        };
+        let reply = opening_command(&mut db, leave)?;
+        assert!(reply["view"].is_null());
+        assert!(status.execute(step(revision + 1)).await.is_err());
+        assert_eq!(status.execute(step(revision)).await?, b"false");
+        assert!(next(&mut db, next_command())?.is_some());
+        assert_eq!(status.execute(step(revision)).await?, b"true");
         Ok(())
     }
 

@@ -242,13 +242,12 @@ pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerSta
         return Err(Conflict::FullSolution.into());
     }
     reject_external_assessment(db, input.attempt)?;
-    type IssuedRow = (String, Option<String>, Option<String>, String, String);
-    let (card, submission, accepted, fen, answers): IssuedRow = db
+    let (submission, accepted, fen): (Option<String>, Option<String>, String) = db
         .query_row(
-            "SELECT a.card_id,a.submission,a.result,c.fen,coalesce(a.issued_answers,c.answers)
+            "SELECT a.submission,a.result,c.fen
              FROM attempts a JOIN cards c ON c.id=a.card_id WHERE a.id=?1",
             [input.attempt],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
         .ok_or(Conflict::Attempt)?;
@@ -263,17 +262,17 @@ pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerSta
             submission.as_deref(),
         )?));
     }
-    ensure!(
-        db.query_row(
-            "SELECT kind='tactic' FROM cards WHERE id=?1",
-            [&card],
-            |r| r.get::<_, bool>(0)
-        )?,
-        Conflict::Attempt
-    );
-    let active = state(db)?;
-    ensure!(active == Some(input.attempt), Conflict::Attempt);
+    ensure!(state(db)? == Some(input.attempt), Conflict::Attempt);
     let action = input.action.canonical(&fen)?;
+    let (card, answers): (String, String) = db
+        .query_row(
+            "SELECT a.card_id,coalesce(a.issued_answers,c.answers) FROM attempts a
+             JOIN cards c ON c.id=a.card_id WHERE a.id=?1 AND c.kind='tactic'",
+            [input.attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Conflict::Attempt)?;
     let answers: Vec<String> = serde_json::from_str(&answers)?;
     Ok(AnswerState::Pending(IssuedAnswer {
         card,
