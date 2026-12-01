@@ -102,14 +102,16 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
 }
 
 export async function recoverPuzzleActions(scope, {
-  dataset, active, play, start, skip, onAccepted, onFailure, signal,
+  dataset, active, play, start, page, skip, onAccepted, onFailure, signal, authorized,
   deliverCommand = (command, accepted) => deliverPuzzleCommand(scope, command, accepted),
 }) {
   const activeEntry = active && !active.result && await nextPuzzleCommand(scope, undefined, active.dataset, active);
   const address = play === undefined ? undefined : { play };
+  let remaining = 8;
+  const canScan = () => !signal.aborted && (!authorized || authorized());
   let predecessor;
   let predecessorReadable = true;
-  try { predecessor = preparePuzzleCommandImport(scope, dataset, active ?? address, start); }
+  try { predecessor = preparePuzzleCommandImport(scope, dataset, active ?? address, start, () => remaining--); }
   catch (error) { predecessorReadable = false; onFailure(error); }
   async function deliver(command) {
     try {
@@ -117,8 +119,8 @@ export async function recoverPuzzleActions(scope, {
       return true;
     }
     catch (error) {
-      if (error.code === "stale_dataset") throw error;
       onFailure(error, command);
+      if (error.code === "stale_dataset") throw error;
     }
   }
   function clearPredecessor() {
@@ -164,20 +166,23 @@ export async function recoverPuzzleActions(scope, {
     }
     return settled;
   }
-  let entry;
-  while (!signal.aborted && (entry = await nextPuzzleCommand(scope, entry?.key, dataset, address)) && !signal.aborted) {
-    if (skip?.(entry.command)) continue;
-    await deliverSaved(entry);
+  while (remaining-- > 0 && canScan()) {
+    const entry = await nextPuzzleCommand(scope, page.after, dataset, address, page);
+    if (!canScan()) return false;
+    if (!entry) {
+      const withinRange = !page.first || (predecessor &&
+        indexedDB.cmp(predecessor.key, page.first) >= 0 && indexedDB.cmp(predecessor.key, page.last) <= 0);
+      if (predecessor && withinRange && !skip?.(predecessor.command, predecessor.key)) await deliverPredecessor();
+      return canScan();
+    }
+    if (!skip?.(entry.command, entry.key)) await deliverSaved(entry);
+    if (!canScan()) return false;
+    page.after = entry.key;
   }
-  if (predecessor && !signal.aborted && !skip?.(predecessor.command)) await deliverPredecessor();
+  return false;
 }
 
-export async function startPuzzle(intent, deliverCommand) {
-  const command = await savePuzzleCommand("tactics", { kind: "start", intent });
-  return deliverCommand(command);
-}
-
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, deliverCommand, blocked = false, holdContinuation }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation }) {
   const [delivery, setDelivery] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const inFlight = useRef(null);
@@ -206,7 +211,12 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     } catch (error) {
       if (error instanceof SavedStudyDecision) operation.retry = onRefresh;
       if (mounted.current && currentDecision.current === decision) {
-        setDelivery(current => current?.operation === operation ? { operation, error: error.message } : current);
+        if (beginDelivery && error.name === "AbortError") {
+          setDelivery(current => current?.operation === operation ? null : current);
+          await onRefresh();
+        } else {
+          setDelivery(current => current?.operation === operation ? { operation, error: error.message } : current);
+        }
       }
     } finally {
       if (inFlight.current === operation) inFlight.current = null;
@@ -217,15 +227,20 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     const intent = { dataset: view.dataset, play: view.play, step: view.step, played };
     const isCurrent = () => mounted.current && currentDecision.current === decision;
     let saved;
+    // Capture visibility before the journal transaction can suspend execution.
+    let send = beginDelivery?.();
     void run(async operation => {
+      const deliver = send ?? beginDelivery?.();
+      send = undefined;
       if (!saved) {
-        saved = await savePuzzleCommand(scope, { kind: "move", intent, issuedFen: view.fen }, true);
+        const command = { kind: "move", intent, issuedFen: view.fen };
+        saved = await (admitMove ? admitMove(command) : savePuzzleCommand(scope, command, true));
         if (played && isCurrent()) {
           const board = new Chess(view.fen);
           sounds.play(moveCue(play(board, played), board));
         }
       }
-      const next = deliverCommand ? await deliverCommand(saved) :
+      const next = deliver ? await deliver(saved) :
         await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
       if (!isCurrent()) return;
       if (next) {

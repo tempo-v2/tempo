@@ -89,11 +89,13 @@ export function resolvePuzzleCommand(scope, command) {
   return pending("readwrite", (store) => store.delete(key));
 }
 
-export async function nextPuzzleCommand(scope, after, dataset, decision) {
+export async function nextPuzzleCommand(scope, after, dataset, decision, { first, last } = {}) {
   // The array prefix limits recovery to the mounting controller's surface.
   const prefix = decision ? [scope, dataset, "move", decision.play] : dataset ? [scope, dataset] : [scope];
   if (decision?.step !== undefined) prefix.push(decision.step);
-  const range = IDBKeyRange.bound(after ?? prefix, [...prefix, []], true, true);
+  if (after && last && indexedDB.cmp(after, last) >= 0) return null;
+  const range = IDBKeyRange.bound(after ?? first ?? prefix, last ?? [...prefix, []],
+    Boolean(after || !first), !last);
   const [command] = await pending("readonly", (store) => store.getAll(range, 1));
   return command ? { command, key: commandKey(scope, command) } : null;
 }
@@ -108,10 +110,11 @@ export async function savedPuzzleStart({ dataset, request, revision }) {
   return { command, key };
 }
 
-export function preparePuzzleCommandImport(scope, dataset, decision, start) {
+export function preparePuzzleCommandImport(scope, dataset, decision, start, onInspect) {
   const scalar = `tempo.lichess.v1.${scope}`;
   const previous = sessionStorage.getItem(scalar);
   if (!previous) return;
+  onInspect?.();
   let command;
   try { command = JSON.parse(previous); }
   catch (error) {
