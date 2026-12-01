@@ -11,7 +11,7 @@ import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } f
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
-  answerIntent, answerPayload, hasOpeningLeave, importPredecessorAnswer, isMove, nextOpeningAction, nextSavedAnswer, resolveAnswer,
+  answerIntent, answerKey, answerPayload, hasOpeningLeave, importPredecessorAnswer, isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
   saveAnswer, savedOpeningLeave, SavedStudyDecision,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
@@ -464,13 +464,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     try {
       await finishOpeningHandoff(leave);
     } catch (failure) {
-      parkRecovery(leave.dataset, failure);
+      if (mounted.current && recoveryBasis.current === leave.dataset) {
+        recoveryCursors.current.failedLeave = leave;
+        setRecoveryError(failure);
+      }
     }
-  }
-  function parkRecovery(dataset, failure) {
-    if (!mounted.current || recoveryBasis.current !== dataset) return;
-    recoveryCursors.current.failed = true;
-    setRecoveryError(failure);
   }
   function next(after = null) {
     const payload = { after, dataset: card?.dataset ?? recoveryDataset };
@@ -542,17 +540,18 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     const dataset = recoveryDataset;
     const canDeliver = () => mounted.current && recoveryBasis.current === dataset && staleBasis.current?.dataset !== dataset &&
       !waiting.current && !document.hidden && !covered.current;
-    if (!dataset || !canDeliver() || recoveryCursors.current.failed) return;
+    if (!dataset || !canDeliver()) return;
     if (recoveryPass.current) {
       recoveryRequested.current = true;
       return;
     }
     recoveryPass.current = true;
     const cursors = recoveryCursors.current;
+    const parked = cursors.parked ??= new Set();
     const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
     let failure = null;
     try {
-      const recover = async (kind, read, applies, deliver, prepare) => {
+      const recover = async (kind, read, keyFor, applies, deliver, prepare) => {
         if (!canDeliver()) return;
         try {
           if (prepare) await prepare();
@@ -564,26 +563,31 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             cursors[kind] = entry;
             if (!entry) return;
             if (applies(entry)) continue;
+            const key = JSON.stringify([kind, keyFor(entry)]);
+            if (parked.has(key)) continue;
             try { await deliver(entry); }
-            catch (error) { failure ??= error; }
+            catch (error) { parked.add(key); failure ??= error; }
           }
         } catch (error) { failure ??= error; }
       };
-      await recover("answer", after => nextSavedAnswer(dataset, after),
+      await recover("answer", after => nextSavedAnswer(dataset, after), answerKey,
         entry => answerDecision(shownCard.current, entry),
         entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery), () => importPredecessorAnswer(dataset));
-      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset),
+      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), entry => entry.key,
         entry => puzzleDecision(shownCard.current, entry.command.intent),
         entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
         () => importPuzzleCommand("study", dataset));
-      await recover("opening", after => nextOpeningAction(dataset, after),
+      await recover("opening", after => nextOpeningAction(dataset, after), entry => openingKey(entry.intent),
         entry => openingDecision(shownCard.current, entry.intent),
         entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery));
       if (canDeliver()) {
         const leave = await savedOpeningLeave(dataset);
-        if (!leave || !canDeliver()) return;
+        if (!canDeliver()) return;
+        if (leave && sameHandoff(cursors.failedLeave, leave)) return;
+        cursors.failedLeave = undefined;
+        if (!leave) return;
         if (sameHandoff(confirmedHandoff.current, leave)) {
-          await finishOpeningHandoff(leave);
+          await cleanHandoff(leave);
           return;
         }
         if (sameHandoff(attemptedHandoff.current, leave)) return;
@@ -600,9 +604,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       else failure ??= error;
     } finally {
       recoveryPass.current = false;
-      if (cursors === recoveryCursors.current) {
-        if (failure) parkRecovery(dataset, failure);
-        else if (!cursors.failed && canDeliver()) setRecoveryError(null);
+      if (mounted.current && recoveryBasis.current === dataset && cursors === recoveryCursors.current) {
+        setRecoveryError(Boolean(failure || parked.size || cursors.failedLeave));
       }
       if (mounted.current && recoveryRequested.current) {
         recoveryRequested.current = false;

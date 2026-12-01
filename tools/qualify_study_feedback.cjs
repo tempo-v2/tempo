@@ -184,6 +184,33 @@ function writeStudyJournal(page, store, key, value, database = "tempo-study-answ
   }), { store, key, value, database });
 }
 
+async function waitForJournalAcknowledgement(page, store, key) {
+  const settled = await page.evaluate(async ({ store, key }) => {
+    const open = indexedDB.open("tempo-study-answer-journal", 1);
+    const db = await new Promise((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      const deadline = performance.now() + 5000;
+      while (performance.now() < deadline) {
+        const absent = await new Promise((resolve, reject) => {
+          const tx = db.transaction(store);
+          const entry = tx.objectStore(store).getKey(key);
+          tx.oncomplete = () => resolve(entry.result === undefined);
+          tx.onabort = () => reject(tx.error);
+        });
+        if (absent) return true;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      return false;
+    } finally {
+      db.close();
+    }
+  }, { store, key });
+  assert.ok(settled, `The exact journal entry remains pending: ${JSON.stringify(key)}`);
+}
+
 function openingCard(fen, role = "scheduled") {
   return { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Authored line title",
     color: "white", fen, legal: role === "replay" ? [] : legal(fen), result: null,
@@ -495,6 +522,64 @@ const cases = [
       assert.equal(reads.filter(route => route === "/api/context").length, 1);
     });
   }]),
+  ["failed_background_answer_leaves_other_receipts_recoverable", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const intent = { dataset, run: 7, revision: 0, action: { kind: "reveal" } };
+    const current = { ...card, opening: { ...card.opening, revision: 1, phase: "correction",
+      role: null, guide: "e2e4", assessment: 22,
+      feedback: { before: card.fen, correct: false, moves: [], shown: "e2e4", rating: "Again" } } };
+    const answerKey = [dataset, 9, "reveal"];
+    const openingKey = ["opening-line-v1", dataset, 7, 0, "reveal", ""];
+    const held = Promise.withResolvers();
+    let answerCalls = 0;
+    const fixture = { card: current, posts: {
+      "/api/study/answer": async route => {
+        if (++answerCalls === 1) {
+          await held.promise;
+          return route.fulfill({ status: 503, json: { error: "Delivery unavailable" } });
+        }
+        return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+      },
+      "/api/study/opening-line": (route, posted) => {
+        assert.deepEqual(posted, intent);
+        return route.fulfill({ json: { ...posted, view: current } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
+      const delivering = page.waitForRequest(request => request.url().endsWith("/api/study/answer"));
+      await writeStudyJournal(page, "pending", answerKey,
+        { version: 1, dataset, attempt: 9, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await delivering;
+        await writeStudyJournal(page, "metadata", openingKey, {
+          version: 2, intent,
+          issued: { index: 0, phase: "prompt", prompts: card.opening.prompts, role: card.opening.role, fen: card.fen },
+        });
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+      } finally {
+        held.resolve();
+      }
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      assert.equal(writes.length, 1, "No new background delivery while hidden");
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: false });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitForJournalAcknowledgement(page, "metadata", openingKey);
+      assert.deepEqual(writes.map(([path]) => path), ["/api/study/answer", "/api/study/opening-line"]);
+      await retry.click();
+      await waitForJournalAcknowledgement(page, "pending", answerKey);
+      await retry.waitFor({ state: "hidden" });
+      assert.deepEqual(writes.map(([path]) => path),
+        ["/api/study/answer", "/api/study/opening-line", "/api/study/answer"]);
+    });
+  }],
   ["background_handoff_keeps_current_reader_available", async (browser, surface) => {
     const held = Promise.withResolvers();
     const pending = Promise.withResolvers();
@@ -914,17 +999,8 @@ const cases = [
       assert.equal(writes.length, 1, "Recovery settles the known receipt without posting it again");
       // Current can render a newer correction while the older receipt is
       // acknowledged in the background. Reload after that transaction commits.
-      await page.waitForFunction(key => new Promise((resolve, reject) => {
-        const open = indexedDB.open("tempo-study-answer-journal", 1);
-        open.onerror = () => reject(open.error);
-        open.onsuccess = () => {
-          const db = open.result;
-          const tx = db.transaction("metadata");
-          const entry = tx.objectStore("metadata").getKey(key);
-          tx.oncomplete = () => { db.close(); resolve(entry.result === undefined); };
-          tx.onabort = () => { db.close(); reject(tx.error); };
-        };
-      }), ["opening-line-v1", dataset, card.opening.run, card.opening.revision, "reveal", ""]);
+      await waitForJournalAcknowledgement(page, "metadata",
+        ["opening-line-v1", dataset, card.opening.run, card.opening.revision, "reveal", ""]);
       await page.reload();
       await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
       assert.equal(writes.length, 1, "A committed acknowledgement survives reload");
