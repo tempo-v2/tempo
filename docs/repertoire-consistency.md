@@ -1,0 +1,29 @@
+# Review similar positions
+
+Openings owns this desktop review and the player’s confirmed edits. Under
+Openings → Review similar positions, the player selects one repertoire and
+practice color. The structural results are available independently of Stockfish.
+A player can keep both replies for the current page or choose one legal saved
+reply to preview on the other board, with or without engine evidence.
+
+| Operation | Authority and effect | Bounds and failure |
+| --- | --- | --- |
+| Context and scan | Context returns only the active dataset. A scan captures the selected repertoire's current unambiguous authored replies and its reply and line revisions in a read transaction. Chess canonical position identity collapses transpositions. After the snapshot closes, compare distinct same-repertoire positions that have different saved replies. The distance weights each pawn bit difference by three, each other piece bit difference by one, and includes castling and legal en passant differences. Include distances through eight, nearest first, with canonical position identities breaking ties. Report the total and page by the last distance and canonical pair against the captured dataset, repertoire, practice color and both revisions. | At most 8,192 positions, 33,550,336 distinct board pairs and 24 pairs per response. Group by exact pawn structure and skip crossing groups when the pawn distance alone exceeds eight. One physical scan slot, immediate admission, a two-second deadline and eight million SQL steps. An oversized repertoire returns a work limit. An old page returns stale. No engine, Learning, Study, Games or Coverage report inputs. |
+| Saved routes | For one selected pair, resolve one current authored route per reply version. Return numbered SAN through the reply. A missing route leaves structural evidence visible and the response distinguishes a search limit. | One physical slot, immediate admission, the same two-second deadline and SQL budget, at most 2,000 selected-repertoire lines and 100,000 plies. Empty routes and search bounds are explicit. |
+| Stockfish comparison | For a current pair on which both moves are legal, compare all legal first moves on each board in the same search frame. The engine companion returns the two authored replies, up to five plies per line, and the best legal root. Chess checks the variation and displays SAN. Use depth eight on both boards and scores relative to the repertoire side. Prefer a common reply only if it improves the other board by at least 50 centipawns and is within 30 centipawns of best on both boards. Gaining a forced win or escaping a forced loss counts as an improvement; a winning mate can match a winning-mate baseline. Keep mate distinct from centipawns. Both boards must finish at the same configured depth with matching engine identities. The addressed analysis rechecks the pair’s structural distance and revisions. | One pair in flight with immediate admission. An addressed read of two replies precedes at most two sequential companion requests within nine seconds. The shared companion owns process admission and cancellation, retains its physical slot through child cleanup, and inherits its five-second ceiling per position. An addressed freshness read also uses the original nine-second deadline. Busy, unavailable or incompatible evidence leaves structural results and editing available. |
+| Preview and save | A preview addresses the captured pair and one of its current replies. Chess verifies legality on the other board. Openings uses the existing replacement planner for all affected authored routes, continuation trimming, reply retirement and transactional write budgets. Preview shows the before and after of each changed route. A preview is rejected if the position supplying the common reply loses its last authored route. Confirming sends the exact versioned preview identity; neither engine evidence nor a suggested ranking authorizes a write. | Preview and save preparation each have one read slot, immediate admission, a two-second deadline and an eight-million-step SQL budget. Use the replacement planner's bounded repertoires and actual 128-row online transaction limit. The foreground writer checks dataset, reply and line revisions and commits the changes and exact receipt atomically. Receipt lookup precedes freshness on replay. Archived lines and Study history remain recoverable. Stale or over-budget saves make no new changes. |
+
+The routes are under `/api/openings/consistency`. The mounted page reads
+the repertoire picker and dataset context, then uses explicit scan, engine,
+preview and save requests. Only the visible selected pair reads saved routes.
+It can check eight pairs per click in sequence. Completed evidence may promote a
+pair within the current page. Visibility or navigation cancels obsolete
+disposable reads, including analysis when the player requests another results page. There is no polling. A saved revision supersedes old results. Route lookup and engine availability do not gate preview or save.
+The browser journals a confirmed command per dataset before delivery and retries
+the same command after a missing response, reload or navigation. Only that
+command's matching receipt confirms it. Keeping both replies marks the pair
+reviewed for the current page and writes nothing.
+
+The review accepts JSON bodies up to 2 KiB. View serialization is limited to
+2 MiB. It uses read-only connections with no SQLite lock wait. Save uses the
+normal bounded Lean writer queue. No schema migration is required.

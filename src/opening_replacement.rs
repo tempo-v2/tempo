@@ -321,7 +321,47 @@ pub fn plan(
         selected,
         incoming,
         &proposed,
+        None,
         &|| Ok(()),
+    )
+}
+
+pub struct RetainReply<'a> {
+    pub position: &'a str,
+    pub version: &'a str,
+}
+
+#[derive(Debug)]
+pub struct SourceWouldDisappear;
+
+impl std::fmt::Display for SourceWouldDisappear {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("This change would remove the other position from the repertoire.")
+    }
+}
+impl std::error::Error for SourceWouldDisappear {}
+
+/// Preview one changed reply in the current authored repertoire using the
+/// same continuation, retirement and write rules as PGN replacement.
+pub fn plan_reply(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    position: String,
+    movement: String,
+    retain: RetainReply<'_>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Replacement> {
+    let selected = Choices::from([(position, movement)]);
+    plan_changes(
+        db,
+        repertoire,
+        color,
+        &selected,
+        &[],
+        &Choices::new(),
+        Some(retain),
+        check,
     )
 }
 
@@ -333,6 +373,7 @@ fn plan_changes(
     selected: &Choices,
     incoming: &[catalog::OpeningPlan],
     proposed: &Choices,
+    retain: Option<RetainReply<'_>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Replacement> {
     let lines = saved_lines(db, repertoire, color, check)?;
@@ -419,6 +460,12 @@ fn plan_changes(
         );
     }
     supported.extend(installed.iter().cloned());
+    if let Some(retain) = retain {
+        ensure!(
+            supported.contains(&(retain.position.to_owned(), retain.version.to_owned())),
+            SourceWouldDisappear
+        );
+    }
     // Current card rows with no surviving authored occurrence are retired, but
     // only if an affected line previously owned that reply.
     let mut retired = BTreeSet::new();
@@ -473,16 +520,11 @@ fn fits_budget(
     retired: &[String],
     limit: usize,
 ) -> Result<bool> {
-    let mut repeats = db.prepare_cached(
-        "SELECT count(*) FROM (SELECT 1 FROM queue_pending WHERE card_id=?1 UNION ALL SELECT 1 FROM queue_issued WHERE card_id=?1 LIMIT ?2)",
-    )?;
     for card in retired {
         if writes > limit {
             return Ok(false);
         }
-        writes += 3 * repeats.query_row(rusqlite::params![card, limit / 3 + 1], |row| {
-            row.get::<_, usize>(0)
-        })?;
+        writes += crate::queue_store::cancellation_write_cost(db, card, limit - writes)?;
     }
     Ok(writes <= limit)
 }
@@ -523,7 +565,7 @@ pub fn apply_with_limit(
     ensure!(replacement.fits(db, limit)?, OverBudget);
     ensure!(
         revision(db, repertoire)? == replacement.line_revision,
-        crate::gap_edit::Stale
+        crate::catalog::Stale
     );
     for id in &replacement.archived {
         check()?;

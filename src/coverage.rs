@@ -355,7 +355,7 @@ pub async fn apply(
             "SELECT v.model_id,i.reach FROM coverage_view v JOIN coverage_rank_input i USING(report_id) WHERE report_id=?1",
             [&id],|row| Ok((row.get(0)?,row.get(1)?)))?;
         ensure!(serde_json::from_str::<ForecastModel>(&model)?.is_current(), SupersededModel);
-        ensure!(revision(&tx,&scan.repertoire)?==rev,crate::gap_edit::Stale);
+        ensure!(revision(&tx,&scan.repertoire)?==rev,crate::catalog::Stale);
         let reach: HashMap<String,f64>=serde_json::from_str(&reach)?;
         let reply=json!({"id":id,"command":input.command,"cards":reach.len()});
         let order=crate::opening_rank::StagedOrder::prepare(&tx,&id,&reach)?;
@@ -365,7 +365,7 @@ pub async fn apply(
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             ensure!(
                 revision(&tx, &scan.repertoire)? == rev,
-                crate::gap_edit::Stale
+                crate::catalog::Stale
             );
             ensure!(
                 tx.execute(

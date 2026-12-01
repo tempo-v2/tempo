@@ -1,0 +1,390 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Chess } from "chess.js";
+import { api, readView, visibleRead } from "./api.js";
+import { ChessBoard } from "./board.jsx";
+import { ReplacementImpact } from "./replacement_impact.jsx";
+import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
+
+const endpoint = "openings/consistency/";
+const journal = "tempo-opening-reply-save:";
+const saveEvent = "tempo-opening-reply-save-changed";
+const engineBatch = 8;
+const terminalSaveErrors = new Set([
+  "invalid_repertoire_review", "stale_repertoire_review", "replacement_over_budget",
+  "replacement_preview_unavailable", "review_source_would_disappear",
+]);
+
+const pairKey = ({ address }) => address.positions.join("/");
+const canCompare = pair => pair.replies.every(reply => reply.cross_san);
+const selectedMove = (pair, i) => pair.replies[i].san;
+
+function pendingSave(dataset) {
+  const value = localStorage.getItem(journal + dataset);
+  return value && JSON.parse(value);
+}
+
+async function journalSave(dataset, change) {
+  return navigator.locks.request(journal + dataset, () => {
+    const next = change(pendingSave(dataset));
+    if (next) localStorage.setItem(journal + dataset, JSON.stringify(next));
+    else localStorage.removeItem(journal + dataset);
+    window.dispatchEvent(new Event(saveEvent));
+  });
+}
+
+function timed(signal, millis) {
+  return AbortSignal.any([signal, AbortSignal.timeout(millis)]);
+}
+
+function scoreText(score, color) {
+  if (score.kind === "mate") {
+    return score.winner === color ? `Mate in ${score.moves}` : `Mated in ${score.moves}`;
+  }
+  const points = score.white * (color === "white" ? 1 : -1) / 100;
+  return `${points > 0 ? "+" : ""}${points.toFixed(2)}`;
+}
+
+function recommendation(evidence) {
+  return evidence?.assessment?.kind === "prefer" ? evidence.assessment.keep : null;
+}
+
+function priority(evidence) {
+  const keep = recommendation(evidence);
+  if (keep === null) return -Infinity;
+  return evidence.boards[1 - keep].gain_cp ?? Infinity;
+}
+
+function assessmentLabel(pair, evidence) {
+  const keep = recommendation(evidence);
+  if (keep !== null) return `Consider ${selectedMove(pair, keep)} in both`;
+  if (!canCompare(pair)) return "A saved reply is illegal on the other board";
+  if (evidence?.assessment?.kind === "each_favors_own") return "Each position favors its current reply";
+  if (evidence?.status === "compared") return "No clear shared reply";
+  if (evidence?.status === "busy") return "Stockfish is busy";
+  if (evidence?.status === "unavailable") return "Stockfish unavailable";
+  return "Stockfish unchecked";
+}
+
+function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDisabled }) {
+  const color = pair.address.basis.selection.color;
+  const [routes, setRoutes] = useState(null);
+  const [routesError, setRoutesError] = useState("");
+  const [routeAttempt, setRouteAttempt] = useState(0);
+  const [preview, setPreview] = useState(null);
+  const [previewError, setPreviewError] = useState("");
+  const [previewing, setPreviewing] = useState(false);
+  const reviewing = useRef(null);
+  const activeKey = pairKey(pair);
+
+  useEffect(() => visibleRead(async signal => {
+    setRoutesError("");
+    try {
+      const result = await api(endpoint + "routes", pair.address, timed(signal, 3000), { requireJson: true });
+      setRoutes(result);
+    } catch (error) {
+      if (!signal.aborted) setRoutesError(error.message);
+    }
+  }), [pair, routeAttempt]);
+
+  useEffect(() => {
+    function visibilityChanged() {
+      if (document.hidden) reviewing.current?.abort();
+    }
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      reviewing.current?.abort();
+      document.removeEventListener("visibilitychange", visibilityChanged);
+    };
+  }, []);
+
+  async function previewMove(keep) {
+    if (reviewing.current || document.hidden) return;
+    const request = new AbortController();
+    reviewing.current = request;
+    setPreview(null);
+    setPreviewError("");
+    setPreviewing(true);
+    try {
+      const result = await api(endpoint + "preview", { address: pair.address, keep },
+        timed(request.signal, 3000), { requireJson: true });
+      setPreview(result);
+    } catch (error) {
+      if (!request.signal.aborted) setPreviewError(error.message);
+    } finally {
+      reviewing.current = null;
+      setPreviewing(false);
+    }
+  }
+
+  const preferred = recommendation(evidence);
+  return <section className="repertoire-review-pair" aria-label="Selected position pair">
+    <h3>{assessmentLabel(pair, evidence)}</h3>
+    <div className="repertoire-review-boards">
+      {pair.replies.map((reply, index) => {
+        const board = evidence?.boards?.[index];
+        return <article key={pair.address.positions[index]}>
+          <h4>Position {index + 1} · Saved reply {reply.san}</h4>
+          <ChessBoard game={new Chess(reply.fen)} orientation={color}
+            identity={activeKey + "/" + index} locked />
+          <p>{routes?.lines[index] ?? (routes?.limited ? "Saved route search limit reached"
+            : routes || routesError ? "Saved route unavailable" : "Loading saved route…")}</p>
+          {board ? <>
+            <dl className="repertoire-review-eval">
+              <dt>{reply.san} · Saved</dt><dd>{scoreText(board.saved.score, color)}</dd>
+              <dt>{reply.cross_san} · From other position</dt><dd>{scoreText(board.alternative.score, color)}</dd>
+              <dt>{board.best_san} · Best legal move</dt><dd>{scoreText(board.best, color)}</dd>
+              {board.gain_cp !== null && <>
+                <dt>Change in evaluation</dt>
+                <dd>{board.gain_cp > 0 ? "+" : ""}{(board.gain_cp / 100).toFixed(2)}</dd>
+              </>}
+            </dl>
+            <small>Stockfish depth {evidence.depth} · Scores from {color === "white" ? "White" : "Black"}’s side</small>
+            <details><summary>Engine lines</summary>
+              <p>{board.saved.variation}</p><p>{board.alternative.variation}</p>
+            </details>
+          </> : reply.cross_san && <p>Other reply here · {reply.cross_san}</p>}
+        </article>;
+      })}
+    </div>
+    {routesError && <p className="error" role="alert">{routesError}{" "}
+      <button onClick={() => setRouteAttempt(value => value + 1)}>Retry saved routes</button>
+    </p>}
+    <div className="repertoire-review-actions">
+      <button onClick={keepBoth} disabled={saveDisabled}>Keep both replies</button>
+      {canCompare(pair) && evidence?.status !== "compared" &&
+        <button onClick={analyze} disabled={analyzing}>Check this pair with Stockfish</button>}
+      {pair.replies.map((reply, keep) => pair.replies[1 - keep].cross_san &&
+        <button key={keep} onClick={() => previewMove(keep)}
+          disabled={previewing || saveDisabled}
+          className={preferred === keep ? "primary" : undefined}>
+          Preview {reply.san} in both
+        </button>)}
+    </div>
+    {previewing && <p role="status">Preparing replacement preview…</p>}
+    {previewError && <p className="error" role="alert">{previewError}</p>}
+    {preview && <section aria-label="Replacement preview">
+      <h4>Use {selectedMove(pair, preview.edit.keep)} in both positions</h4>
+      <p>{preview.impact.length} saved {preview.impact.length === 1 ? "line changes" : "lines change"}.</p>
+      <ReplacementImpact impact={preview.impact} />
+      {preview.over_budget && <p>This edit exceeds the atomic save limit.</p>}
+      <button className="primary" disabled={preview.over_budget || saveDisabled}
+        onClick={() => save({ command: preview.command, edit: preview.edit })}>Confirm and save</button>{" "}
+      <button disabled={saveDisabled} onClick={() => setPreview(null)}>Cancel preview</button>
+    </section>}
+  </section>;
+}
+
+export function RepertoireConsistency() {
+  const repertoires = useRepertoirePages();
+  const [dataset, setDataset] = useState("");
+  const [contextAttempt, setContextAttempt] = useState(0);
+  const [contextError, setContextError] = useState("");
+  const [selection, setSelection] = useState("");
+  const [report, setReport] = useState(null);
+  const [selected, setSelected] = useState("");
+  const [kept, setKept] = useState([]);
+  const [evidence, setEvidence] = useState({});
+  const [scanning, setScanning] = useState(false);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState(null);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const scanRequest = useRef(null);
+  const engineRequest = useRef(null);
+  const savingRef = useRef(false);
+
+  useEffect(() => visibleRead(async signal => {
+    setContextError("");
+    try {
+      const context = await readView(endpoint + "context", signal);
+      if (!context?.dataset) throw new Error("Repertoire review context is unavailable.");
+      setDataset(context.dataset);
+    } catch (failure) {
+      if (!signal.aborted) setContextError(failure.message);
+    }
+  }), [contextAttempt]);
+
+  useEffect(() => {
+    function refresh() {
+      if (!dataset) return;
+      try {
+        setPending(pendingSave(dataset));
+      } catch (failure) {
+        setError(failure.message);
+      }
+    }
+    window.addEventListener("storage", refresh);
+    window.addEventListener(saveEvent, refresh);
+    refresh();
+    return () => {
+      window.removeEventListener("storage", refresh);
+      window.removeEventListener(saveEvent, refresh);
+    };
+  }, [dataset]);
+
+  useEffect(() => {
+    function cancelReads() {
+      scanRequest.current?.abort();
+      engineRequest.current?.abort();
+    }
+    function visibilityChanged() {
+      if (document.hidden) cancelReads();
+    }
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      cancelReads();
+      document.removeEventListener("visibilitychange", visibilityChanged);
+    };
+  }, []);
+
+  const repertoire = repertoires.rows.find(entry => repertoireKey(entry) === selection);
+  const pairs = (report?.pairs ?? []).filter(pair => !kept.includes(pairKey(pair))).sort((a, b) =>
+    priority(evidence[pairKey(b)]) - priority(evidence[pairKey(a)]) || a.distance - b.distance);
+  const current = pairs.find(pair => pairKey(pair) === selected) ?? pairs[0];
+  const unchecked = pairs.filter(pair => canCompare(pair) && evidence[pairKey(pair)]?.status !== "compared");
+
+  function clearReport() {
+    engineRequest.current?.abort();
+    setReport(null);
+    setSelected("");
+    setEvidence({});
+    setKept([]);
+  }
+
+  async function scan(after = null) {
+    if (!repertoire || !dataset || scanRequest.current || document.hidden) return;
+    const request = new AbortController();
+    scanRequest.current = request;
+    clearReport();
+    setError("");
+    setScanning(true);
+    try {
+      const result = await api(endpoint + "scan",
+        { selection: { dataset, repertoire: repertoire.id, color: repertoire.color }, after },
+        timed(request.signal, 3000), { requireJson: true });
+      setReport(result);
+      setSelected(result.pairs[0] ? pairKey(result.pairs[0]) : "");
+    } catch (failure) {
+      if (!request.signal.aborted) {
+        if (failure.code === "stale_repertoire_review") setContextAttempt(count => count + 1);
+        setError(failure.message);
+      }
+    } finally {
+      scanRequest.current = null;
+      setScanning(false);
+    }
+  }
+
+  async function compare(batch) {
+    if (!batch.length || engineRequest.current || document.hidden) return;
+    const request = new AbortController();
+    engineRequest.current = request;
+    setAnalyzing(true);
+    setError("");
+    try {
+      for (const pair of batch) {
+        request.signal.throwIfAborted();
+        const result = await api(endpoint + "engine", pair.address, timed(request.signal, 10500), { requireJson: true });
+        setEvidence(previous => ({ ...previous, [pairKey(pair)]: result }));
+        if (result.status === "busy" || result.status === "unavailable") break;
+      }
+    } catch (failure) {
+      if (!request.signal.aborted) setError(failure.message);
+    } finally {
+      engineRequest.current = null;
+      setAnalyzing(false);
+    }
+  }
+
+  async function save(command) {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      await journalSave(dataset, current => {
+        if (current && current.command !== command.command) {
+          throw new Error("Resolve the existing repertoire save before confirming another edit.");
+        }
+        return command;
+      });
+      let accepted;
+      try {
+        accepted = await api(endpoint + "save", command, undefined, { requireJson: true });
+      } catch (failure) {
+        if (terminalSaveErrors.has(failure.code)) {
+          await journalSave(dataset, current => current?.command === command.command ? null : current);
+          clearReport();
+        }
+        throw failure;
+      }
+      if (accepted?.command !== command.command) throw new Error("Save confirmation was incomplete. Retry the same save.");
+      await journalSave(dataset, current => current?.command === command.command ? null : current);
+      clearReport();
+      setNotice("Repertoire change saved. Scan again to see the updated replies.");
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+
+  return <section aria-label="Review similar positions">
+    <h1>Review similar positions</h1>
+    <p>Find nearby positions where your repertoire uses different replies.</p>
+    <div className="repertoire-review-actions">
+      <label htmlFor="repertoire-review-choice">Repertoire</label>
+      <select id="repertoire-review-choice" value={selection} disabled={scanning || saving || Boolean(pending)}
+        onChange={event => { setSelection(event.target.value); clearReport(); setNotice(""); setError(""); }}>
+        <option value="">Choose a repertoire</option>
+        {repertoires.rows.map(entry => <option key={repertoireKey(entry)} value={repertoireKey(entry)}>
+          {entry.color === "white" ? "White" : "Black"} · {entry.example_line}
+        </option>)}
+      </select>
+      <button className="primary" disabled={!dataset || !repertoire || scanning || saving || Boolean(pending)}
+        onClick={() => scan()}>{scanning ? "Scanning…" : "Scan repertoire"}</button>
+      {repertoires.more && <button disabled={repertoires.busy} onClick={() => repertoires.load(true)}>More repertoires</button>}
+    </div>
+    {repertoires.error && <p className="error" role="alert">{repertoires.error.message}{" "}
+      <button disabled={repertoires.busy} onClick={() => repertoires.load(repertoires.error.append)}>Retry repertoires</button>
+    </p>}
+    {contextError && <p className="error" role="alert">{contextError}{" "}
+      <button onClick={() => setContextAttempt(count => count + 1)}>Retry context</button>
+    </p>}
+    {error && <p className="error" role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {pending && <p role="status">{saving ? "Saving repertoire change…" : "A repertoire save is awaiting confirmation. "}
+      {!saving && <button onClick={() => save(pending)}>Retry the same save</button>}
+    </p>}
+    {report && <>
+      <div className="repertoire-review-actions">
+        <p>{report.matches === 0 ? `No similar positions with different replies across ${report.positions} saved positions.`
+          : `${report.matches} matching ${report.matches === 1 ? "pair" : "pairs"} across ${report.positions} saved positions.`}
+        </p>
+        {report.next && <button disabled={saving || Boolean(pending)}
+          onClick={() => scan(report.next)}>More position pairs</button>}
+        {unchecked.length > 0 && <button disabled={analyzing} onClick={() => compare(unchecked.slice(0, engineBatch))}>
+          {analyzing ? "Checking with Stockfish…" : `Check ${Math.min(engineBatch, unchecked.length)} ${Math.min(engineBatch, unchecked.length) === 1 ? "pair" : "pairs"} with Stockfish`}
+        </button>}
+      </div>
+      {current ? <div className="repertoire-review-layout">
+        <ol className="repertoire-review-list" aria-label="Position pairs">
+          {pairs.map(pair => {
+            const key = pairKey(pair);
+            return <li key={key}><button aria-pressed={pair === current} onClick={() => setSelected(key)}>
+              <strong>{pair.replies.map(reply => reply.san).join(" and ")}</strong>
+              <small>{assessmentLabel(pair, evidence[key])}</small>
+            </button></li>;
+          })}
+        </ol>
+        <ReviewPair key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
+          analyzing={analyzing} analyze={() => compare([current])} save={save}
+          saveDisabled={saving || Boolean(pending)}
+          keepBoth={() => setKept(previous => [...previous, pairKey(current)])} />
+      </div> : kept.length > 0 && <p role="status">You kept both replies for every displayed pair.</p>}
+    </>}
+  </section>;
+}
