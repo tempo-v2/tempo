@@ -170,13 +170,15 @@ async function qualify() {
       await route.fulfill({ response });
     });
     await page.reload();
-    await page.getByText("Temporary repair-test delivery failure").waitFor();
+    const retrySaved = page.getByRole("button", { name: "Retry saved command", exact: true });
+    await retrySaved.waitFor();
+    await page.getByRole("status").filter({ hasText: "A saved Study command is still pending." }).waitFor();
     assert.deepEqual(recovery, [
       { body: accepted.request, status: 200, json: accepted.accepted },
       { body: stale.intent, status: 503 },
     ]);
     assert.deepEqual(await journal(page), [captureKey, staleKey, unrelatedKey]);
-    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await retrySaved.click();
     await until(async () => recovery.length === 3);
     assert.deepEqual(recovery[2].body, stale.intent);
     assert.equal(recovery[2].status, 409);
@@ -193,7 +195,8 @@ async function qualify() {
     ));
     await captureDialog.getByRole("button", { name: "Retry save" }).click();
     assert.deepEqual(await (await captured).json(), oldCaptureReceipt);
-    await captureDialog.getByText("Saved", { exact: true }).waitFor();
+    await captureDialog.getByText("Puzzle saved", { exact: true }).waitFor();
+    await captureDialog.getByRole("button", { name: "View in Puzzle library", exact: true }).waitFor();
     assert.equal(resentOversized, false);
     await captureDialog.getByRole("button", { name: "Close", exact: true }).click();
     await until(async () => JSON.stringify(await journal(page)) === JSON.stringify([unrelatedKey]));
