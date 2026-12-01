@@ -395,14 +395,10 @@ mod tests {
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
         assert!(slot.try_acquire().is_err());
-        let current = tokio::time::timeout(
-            Duration::from_secs(1),
-            Reader::CurrentStudy.slot().acquire(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        run_before(current, Instant::now() + DEADLINE, |_, _| Ok(()))
+        // The integration test exercises real Study admission. Use a test
+        // lane here so the parallel runner cannot contend with that route.
+        static OTHER_TEST_LANE: Semaphore = Semaphore::const_new(1);
+        run(&OTHER_TEST_LANE, DEADLINE, |_, _| Ok(()))
             .await
             .unwrap();
         release.send(()).unwrap();
