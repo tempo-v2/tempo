@@ -505,6 +505,10 @@ async fn save_tactic(
         .await
 }
 
+async fn capture_context(State(api): State<application::CaptureContext>) -> ViewResult {
+    api.read().await
+}
+
 async fn application_context(State(api): State<application::ApplicationContext>) -> ViewResult {
     api.application_context().await
 }
@@ -1271,7 +1275,7 @@ fn common_routes(app: &App) -> Router<App> {
         )
         .route("/api/tactics", get(tactics))
         .route("/api/context", get(application_context))
-        .route("/api/tactics/capture-context", get(application_context))
+        .route("/api/tactics/capture-context", get(capture_context))
         .route(
             "/api/tactics/capture-receipts/{request}",
             get(capture_receipt),
@@ -1523,6 +1527,44 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn capture_context_cannot_occupy_application_context_capacity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("application-context.sqlite3");
+        let connection = Database::init(&database)?;
+        let dataset = db::dataset(&connection)?;
+        let writer = writer::Writer::start(connection, None)?;
+        let app = Arc::new(Runtime::new(database, writer, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let capture = optional_read::Reader::CaptureContext.slot().try_acquire()?;
+            let http = reqwest::Client::new();
+            let origin = format!("http://127.0.0.1:{port}");
+            let response = http.get(format!("{origin}/api/context")).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().await?, json!({"dataset":dataset}));
+            let response = http
+                .get(format!("{origin}/api/tactics/capture-context"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            drop(capture);
+            let response = http
+                .get(format!("{origin}/api/tactics/capture-context"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().await?, json!({"dataset":dataset}));
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
 
     #[tokio::test]
     async fn games_worker_readiness_gates_only_new_games_work() -> Result<()> {

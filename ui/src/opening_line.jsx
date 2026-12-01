@@ -26,6 +26,7 @@ const acceptedOpeningLeaves = new Map();
 const resolvedOpeningActions = new Map();
 const openingDeliveries = new Map();
 export const settledOpeningLeave = Symbol("settled opening Leave");
+const staleOpeningDataset = Symbol("stale opening dataset");
 
 const leaveIdentity = ({ dataset, run, revision }) => JSON.stringify([dataset, run, revision]);
 const sameBoard = (a, b) => new Chess(a).fen() === new Chess(b).fen();
@@ -168,19 +169,19 @@ async function postOpeningAction(entry) {
     return openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;
-    return undefined;
+    return error.code === "stale_dataset" ? staleOpeningDataset : undefined;
   }
 }
 
-async function deliverOpeningLeave(entry, key) {
+async function deliverOpeningLeave(entry, key, onStaleDataset) {
   const { intent } = entry;
   if (knownOpeningLeave(intent)) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
   // A journal cursor can outlive the entry it read during another mount.
   if (!resolvedOpeningActions.has(key) && !await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
-  return settleOpeningAction(entry, key, false);
+  return settleOpeningAction(entry, key, false, onStaleDataset);
 }
 
-async function settleOpeningAction(entry, key, recovering) {
+async function settleOpeningAction(entry, key, recovering, onStaleDataset) {
   const { intent } = entry;
   if (!resolvedOpeningActions.has(key)) {
     // Recovery may have read an entry while another mount was settling it.
@@ -188,6 +189,7 @@ async function settleOpeningAction(entry, key, recovering) {
     resolvedOpeningActions.set(key, await postOpeningAction(entry));
   }
   const view = resolvedOpeningActions.get(key);
+  if (view === staleOpeningDataset) onStaleDataset?.(intent.dataset);
   if (view === null) {
     resolvedOpeningActions.delete(key);
     return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
@@ -200,19 +202,24 @@ async function settleOpeningAction(entry, key, recovering) {
   resolvedOpeningActions.delete(key);
   // Historical receipts settle before refreshing Current. Failed Current
   // reads retry independently of the delivered command.
+  if (view === staleOpeningDataset) return view;
   return view?.opening.repertoire_label?.trim() ? view : undefined;
 }
 
-export function deliverOpeningAction(entry, recovering = false) {
+export async function deliverOpeningAction(entry, recovering = false, onStaleDataset) {
   const { dataset, run, revision, action } = entry.intent;
   const key = JSON.stringify([dataset, run, revision, action.kind, action.movement ?? ""]);
   let delivery = openingDeliveries.get(key);
   if (!delivery) {
-    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key) : settleOpeningAction(entry, key, recovering);
+    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key, onStaleDataset)
+      : settleOpeningAction(entry, key, recovering, onStaleDataset);
     delivery = operation.finally(() => openingDeliveries.delete(key));
     openingDeliveries.set(key, delivery);
   }
-  return delivery;
+  const view = await delivery;
+  if (view !== staleOpeningDataset) return view;
+  onStaleDataset?.(dataset);
+  return undefined;
 }
 
 export function openingActionDelivery(intent, card) {

@@ -82,7 +82,7 @@ function matchesMoveReply(value, { step, played }, afterFen, issuedFen) {
     position(solution, step).fen() === beforeFen;
 }
 
-export async function deliverPuzzleCommand(scope, command, onAccepted) {
+export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDataset) {
   let reply = null;
   try {
     const url = command.kind === "start" ? "tactics/plays" : endpoint[scope];
@@ -90,6 +90,7 @@ export async function deliverPuzzleCommand(scope, command, onAccepted) {
     reply = decodePuzzle(body, scope, command.intent, command.issuedFen);
   } catch (error) {
     if (!terminalErrors.includes(error.code)) throw error;
+    if (error.code === "stale_dataset") onStaleDataset?.(command.intent.dataset);
   }
   if (reply) onAccepted?.(reply, command);
   // A cleanup failure can cause another exact replay. It cannot undo settlement.
