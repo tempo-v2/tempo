@@ -105,9 +105,7 @@ fn run(db: &Connection) -> Result<Option<Run>> {
         .optional()?)
 }
 
-fn authoring(db: &Connection) -> Result<i64> {
-    Ok(db.query_row("SELECT authoring FROM daily_clock", [], |r| r.get(0))?)
-}
+use crate::opening_book::revision as authoring;
 
 fn check_dataset(db: &Connection, expected: &str) -> Result<()> {
     ensure!(db::dataset(db)? == expected, Conflict("stale_dataset"));
@@ -291,6 +289,7 @@ pub fn status(db: &Connection, input: StatusQuery) -> Result<Value> {
 }
 
 struct Chronology {
+    source_day: NaiveDate,
     day: String,
     timestamp: Option<i64>,
 }
@@ -303,6 +302,7 @@ fn chronology(origin: &MissOrigin) -> Option<Chronology> {
         .and_then(|time| time.parse::<NaiveTime>().ok())
         .map(|time| day.and_time(time).and_utc());
     Some(Chronology {
+        source_day: day,
         day: utc
             .map_or(day, |time| time.with_timezone(&Local).date_naive())
             .to_string(),
@@ -338,7 +338,16 @@ impl Chronology {
     }
 }
 
+struct VerifiedDeparture {
+    source_day: String,
+    book: i64,
+    target: Box<crate::catalog::MissTarget>,
+    ply: usize,
+    played: String,
+}
+
 struct Item {
+    departure: Option<VerifiedDeparture>,
     ordinal: i64,
     game_id: String,
     day: String,
@@ -362,6 +371,7 @@ impl Item {
         let origin = games::miss_origin(tx, &game.id)?;
         let date = chronology(&origin);
         let mut item = Self {
+            departure: None,
             ordinal: game.ordinal,
             game_id: game.id,
             day: date.as_ref().map_or("", |d| &d.day).into(),
@@ -405,6 +415,13 @@ impl Item {
                 item.detail["ply"] = json!(ply);
                 item.detail["played_uci"] = json!(played);
                 item.detail["target"] = json!(target);
+                item.departure = Some(VerifiedDeparture {
+                    source_day: date.source_day.to_string(),
+                    book: revision,
+                    target,
+                    ply,
+                    played,
+                });
                 item.detail["planned_effect"] = json!(if introduced {
                     "again"
                 } else {
@@ -421,11 +438,15 @@ impl Item {
     }
 
     fn persist(&self, db: &Connection, run: &str, cohort: &str) -> Result<()> {
+        let departure = self.departure.as_ref();
         db.execute(
-            "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,played_at,result,preview,detail)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,played_at,result,preview,detail,
+                verified_book,verified_card,verified_position,verified_version,verified_ply,verified_move,verified_source_day)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![run,cohort,self.ordinal,self.game_id,self.day,self.played_at,self.result,self.preview,
-                serde_json::to_string(&self.detail)?],
+                serde_json::to_string(&self.detail)?,departure.map(|d| d.book),departure.map(|d| &d.target.card_id),
+                departure.map(|d| &d.target.position_id),departure.map(|d| &d.target.answer_version),
+                departure.map(|d| d.ply),departure.map(|d| &d.played), departure.map(|d| &d.source_day)],
         )?;
         Ok(())
     }
@@ -785,6 +806,7 @@ mod tests {
             (None, Some("indeterminate_activation_day")),
         ] {
             let game = Chronology {
+                source_day: day.parse().unwrap(),
                 day: day.clone(),
                 timestamp,
             };

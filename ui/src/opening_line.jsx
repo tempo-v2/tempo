@@ -1,6 +1,6 @@
 import React, { useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api } from "./api.js";
+import { api, readView } from "./api.js";
 import {
   acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningAction, hasPendingOpeningLeave, isMove,
   nextOpeningAction, resolveOpeningAction,
@@ -284,6 +284,52 @@ function presentation(card, previous) {
   return { ...previous, revision, phase, viewFen, steps, submitted: null };
 }
 
+function departureShapes(guideShapes, movement) {
+  const [played, ring] = moveShapes(movement, "red");
+  const guide = guideShapes[0];
+  if (guide?.orig === played.orig && guide.dest === played.dest) {
+    // Alternative promotions share the entire path. The wider prepared
+    // arrow outlines the historical move, including its arrowhead.
+    return [{ ...guide, modifiers: { lineWidth: 14 } },
+      { ...played, modifiers: { lineWidth: 6 } }, ring];
+  }
+  return [played, ring, ...guideShapes.filter(shape => shape.dest || shape.orig !== played.dest)];
+}
+
+const gameDay = new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeZone: "UTC" });
+
+function useGameDeparture(card, visible) {
+  const { run, revision, feedback } = card.opening;
+  const before = feedback?.before ?? card.fen;
+  const query = visible ? new URLSearchParams({ dataset: card.dataset, run, revision }).toString() : null;
+  const [result, setResult] = useState(null);
+  useEffect(() => {
+    if (!query) { setResult(null); return; }
+    const controller = new AbortController();
+    let expiry;
+    async function refresh() {
+      setResult(null);
+      try {
+        const cue = await readView("study/game-departure?" + query, controller.signal);
+        if (!cue || !isMove(cue.movement) || !/^\d{4}-\d{2}-\d{2}$/.test(cue.day)) return;
+        const date = new Date(cue.day + "T00:00:00Z");
+        if (date.toISOString().slice(0, 10) !== cue.day) return;
+        const { san } = play(new Chess(before), cue.movement);
+        if (controller.signal.aborted) return;
+        setResult({ query, before, movement: cue.movement,
+          note: `On ${gameDay.format(date)}, you played ${san} here.` });
+        expiry = setTimeout(refresh, 5000);
+      } catch {
+        // A missing or expired observation has no effect on the exercise.
+      }
+    }
+    void refresh();
+    return () => { controller.abort(); clearTimeout(expiry); };
+
+  }, [query, before]);
+  return query && result?.query === query && result.before === before ? result : null;
+}
+
 export function OpeningLineBoard({
   card, heading, sounds, send, refresh, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, children,
 }) {
@@ -295,6 +341,7 @@ export function OpeningLineBoard({
   const pieceGlideMs = useContext(PieceGlideContext);
   const [visible, setVisible] = useState(!document.hidden);
   const auto = useRef(null);
+  const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
   const openingHeader = useRef(null);
   const openingBoardRegion = useRef(null);
@@ -373,6 +420,7 @@ export function OpeningLineBoard({
     if ((line.phase !== "accepted" && !replay) || !label || blocked || held || moving ||
         auto.current === line.revision) return;
     auto.current = line.revision;
+    if (replay) replayResultRevision.current = line.revision + 1;
     send({ kind: replay ? "replay" : "advance" });
   }, [line, replay, label, held, blocked, moving, send]);
 
@@ -389,6 +437,10 @@ export function OpeningLineBoard({
     const timer = setTimeout(() => leaveCompleted(revision), completionPauseMs);
     return () => clearTimeout(timer);
   }, [completionReady, completionPauseMs, line.revision]);
+
+  const answeredPrefix = line.phase === "accepted" && line.revision !== replayResultRevision.current;
+  const departure = useGameDeparture(card, !held && !moving && !cursor.submitted &&
+    (correction || line.role === "teach" || answeredPrefix || complete));
 
   // React restarts this render before committing its children. Board never
   // receives the receipt's final FEN ahead of the presentation cursor.
@@ -413,8 +465,10 @@ export function OpeningLineBoard({
   const instruction = moving || replay ? "Playing the line" : line.role === "teach"
     ? `Play ${play(new Chess(card.fen), shown).san}`
     : line.phase === "prompt" ? "Your move" : null;
-  const shapes = shown && !moving && directed
+  const drawDeparture = departure && !moving && sameBoard(cursor.fen, feedback?.before ?? card.fen);
+  const guideShapes = shown && !moving && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
+  const shapes = drawDeparture ? departureShapes(guideShapes, departure.movement) : guideShapes;
   const board = <ChessBoard game={game} legal={correction ? [line.guide] : card.legal} orientation={card.color}
     identity={`opening/${card.dataset}/${line.run}`} locked={locked}
     animationDurationMs={motionDuration}
@@ -462,5 +516,6 @@ export function OpeningLineBoard({
       {changed && <span role="status">Opening work changed. Return to Study to continue.</span>}
       {leave}
     </div>)}
+    {departure && <p>{departure.note}</p>}
   </ExerciseLayout>;
 }

@@ -14,6 +14,7 @@ mod drill_routes;
 mod drill_signals;
 mod full_line;
 mod full_line_store;
+mod game_departure;
 mod game_feedback;
 mod game_ir;
 mod game_pipeline;
@@ -714,6 +715,15 @@ async fn save_opening_playback_settings(
 async fn current(State(api): State<application::Current>) -> ViewResult {
     api.current().await
 }
+async fn game_departure(
+    State(api): State<application::GameDeparture>,
+    Query(step): Query<opening_line::StepQuery>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(step).await.into_response(),
+    )
+}
 async fn study_counts(State(api): State<application::StudyCounts>) -> impl IntoResponse {
     api.study_counts().await
 }
@@ -1278,6 +1288,7 @@ fn common_routes(app: &App) -> Router<App> {
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
+        .route("/api/study/game-departure", get(game_departure))
         .route("/api/study/counts", get(study_counts))
         .route(
             "/api/study/add-new",

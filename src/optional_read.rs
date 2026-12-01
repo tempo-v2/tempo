@@ -59,6 +59,7 @@ pub enum Reader {
     GameSyncSettings,
     CaptureReceipt,
     Drill,
+    GameDeparture,
     OpeningPlaybackSettings,
 }
 

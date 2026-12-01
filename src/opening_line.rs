@@ -411,6 +411,55 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
     })
 }
 
+#[derive(Deserialize)]
+pub struct StepQuery {
+    pub dataset: String,
+    pub run: i64,
+    pub revision: i64,
+}
+
+pub fn disclosed_step(
+    db: &Connection,
+    step: StepQuery,
+) -> Result<Option<(String, String, String)>> {
+    if step.dataset.len() > 128 || db::dataset(db)? != step.dataset {
+        return Ok(None);
+    }
+    let Some(run) = load(db)? else {
+        return Ok(None);
+    };
+    let state = &run.state;
+    if run.id != step.run || state.revision != step.revision {
+        return Ok(None);
+    }
+    let visible = match state.phase {
+        // Accepted includes automatic Replay/Show. Only a learner's Play
+        // receipt discloses a game cue for an answered prefix, even on resume.
+        Phase::Accepted => db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM opening_session_receipt
+                WHERE run=?1 AND revision=?2 AND json_extract(action,'$.kind')='play')",
+            (run.id, state.revision - 1),
+            |r| r.get(0),
+        )?,
+        Phase::Prompt => state.role == Some(Role::Teach),
+        Phase::Correction | Phase::Complete => true,
+        _ => false,
+    };
+    if !visible
+        || run.day != learning::day_at(chrono::Utc::now().timestamp())?
+        || !content_current(db, &run, state.index)?
+    {
+        return Ok(None);
+    }
+    Ok(run.exercise.content[state.index].as_ref().map(|fact| {
+        (
+            fact.card.clone(),
+            fact.position.clone(),
+            fact.version.clone(),
+        )
+    }))
+}
+
 pub fn current(db: &Connection) -> Result<Option<Review>> {
     current_at(db, chrono::Utc::now().timestamp())
 }

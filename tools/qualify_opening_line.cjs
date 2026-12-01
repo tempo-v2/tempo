@@ -308,6 +308,14 @@ async function journey(browser, name, mobile) {
         await sameBoard(page, position(route, 2));
       } else if (name === "recall-miss") {
         await ready(page, "Your move");
+        // A delayed optional read must not hold the correction command or paint
+        // the following blind prompt, even when its old answer is usable.
+        let oldRead;
+        const pendingCue = new Promise(resolve => { oldRead = resolve; });
+        await page.route("**/api/study/game-departure?**", route => {
+          if (route.request().url().includes("revision=1")) oldRead(route);
+          else return route.fulfill({ status: 503, json: { error: "Unavailable" } });
+        });
         const missed = openingResponse(page, "reveal");
         await button(page, "Reveal answer").click();
         const view = (await (await missed).json()).view;
@@ -317,11 +325,15 @@ async function journey(browser, name, mobile) {
         await page.getByText("Play e4", { exact: true }).waitFor();
         await page.locator('svg.cg-shapes line[stroke="#4f8a59"]').waitFor({ state: "attached" });
         await sameBoard(page, new Chess());
+        const stale = await pendingCue;
         const beforeCorrection = snapshot(database);
         assert.equal(beforeCorrection.grades, initial.grades + 1);
         const advanced = openingResponse(page, "advance");
         await button(page, "Play shown move").click();
         await advanced;
+        await ready(page, "Your move");
+        await stale.fulfill({ json: { day: "2026-11-24", movement: "d2d4" } });
+        assert.equal(await page.getByText(/you played d4 here/).count(), 0);
         assert.equal(snapshot(database).grades, beforeCorrection.grades, "Guided correction cannot grade again");
       } else if (name === "recovery") {
         await ready(page, "Your move");

@@ -102,8 +102,8 @@ async function move(page, movement, color = "white") {
 
 async function mounted(browser, surface, fixture, test) {
   const context = await browser.newContext(surface.mobile
-    ? { viewport: surface.viewport ?? { width: 390, height: 844 }, isMobile: true, hasTouch: true }
-    : { viewport: { width: 1280, height: 900 } });
+    ? { locale: "en-US", viewport: surface.viewport ?? { width: 390, height: 844 }, isMobile: true, hasTouch: true }
+    : { locale: "en-US", viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   const writes = [], reads = [], faults = [], unexpected = [];
@@ -127,6 +127,8 @@ async function mounted(browser, surface, fixture, test) {
       if (handler) return handler(route, intent);
     } else {
       reads.push(pathname);
+      if (pathname === "/api/study/game-departure" && fixture.card?.activity_mode === "opening_line")
+        return fixture.departure ? fixture.departure(route) : route.fulfill({ body: "null", contentType: "application/json" });
       if (pathname === "/api/study") return fixture.current ? fixture.current(route) : route.fulfill({ json: fixture.card });
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
@@ -239,7 +241,7 @@ const cases = [
         return intercepted.fulfill({ json: { ...intent, view: intent.action.kind === "advance" ? next : accepted } });
       },
     } };
-    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
       observedPage = page;
       await page.locator("cg-board piece").first().waitFor();
       await trackOpeningMotion(page, compact);
@@ -274,6 +276,7 @@ const cases = [
       assert.equal(boardReplaced, false, "One board must render the full segment");
       assert.equal(unlockedBeforeSettle, false, "Input must wait for visible movement to settle");
       if (automatic) {
+        assert.ok(!reads.includes("/api/study/game-departure"), "Automatic replay cannot request a game cue");
         const firstReplyFrame = black.find(({ rank }) => rank > 1.01).at;
         assert.ok(white.some(({ rank }) => rank < 5.9 && rank > 4.1), JSON.stringify(white));
         assert.ok(white.find(({ rank }) => rank <= 4.005).at < firstReplyFrame,
@@ -1186,6 +1189,53 @@ const cases = [
       assert.equal(writes.length, 1, "A settled retired command cannot be re-delivered or rendered");
     });
   }],
+  ...["teach", "correction"].map(mode => [`departure_promotion_${mode}`, async (browser, surface) => {
+    const fen = "4k3/8/8/8/8/8/p6K/8 b - - 0 1";
+    const guided = mode === "teach";
+    const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Promotions",
+      color: "black", fen, legal: legal(fen), result: null,
+      opening: { run: 7, repertoire_label: "Promotions", revision: guided ? 0 : 1,
+        index: 0, prompts: 1, phase: guided ? "prompt" : "correction",
+        role: guided ? "teach" : null, guide: "a2a1q", assessment: guided ? null : 23,
+        feedback: guided ? null : { before: fen, correct: false, moves: [], shown: "a2a1q", rating: "Again" } } };
+    await mounted(browser, surface, { card, departure: route =>
+      route.fulfill({ json: { day: "2026-11-24", movement: "a2a1n" } }) }, async ({ page, writes }) => {
+      await page.getByText("Play a1=Q", { exact: true }).waitFor();
+      await page.getByText("On November 24, 2026, you played a1=N here.").waitFor();
+      await page.locator('svg.cg-shapes g[cgHash*="a1,red"] circle').waitFor({ state: "attached" });
+      const lines = await page.locator('svg.cg-shapes g[cgHash*="a2,a1,"] line').evaluateAll(elements =>
+        elements.map(line => ({
+          stroke: line.getAttribute("stroke"), width: Number(line.getAttribute("stroke-width")),
+          endpoints: ["x1","y1","x2","y2"].map(attr => line.getAttribute(attr)),
+        })));
+      assert.deepEqual(lines.map(l => l.stroke), [guided ? "#d0a83f" : "#4f8a59", "#b45f50"],
+        "The prepared stroke must paint behind the historical stroke");
+      assert.deepEqual(lines[0].endpoints, lines[1].endpoints);
+      assert.ok(lines[1].width > 0 && lines[1].width <= lines[0].width * 0.6,
+        "Both colors must remain visible along the shared arrow");
+      assert.deepEqual(writes, []);
+    });
+  }]),
+  ["black_departure_same_destination", async (browser, surface) => {
+    const fen = "4k3/8/8/1r2r3/8/8/8/K7 b - - 0 1";
+    const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Rooks",
+      color: "black", fen, legal: legal(fen), result: null,
+      opening: { run: 7, repertoire_label: "Rooks", revision: 0, phase: "prompt", index: 0, prompts: 1,
+        role: "teach", guide: "b5d5", assessment: null, feedback: null } };
+    let reads = 0;
+    await mounted(browser, surface, { card, departure: route => ++reads === 1
+      ? route.fulfill({ json: { day: "2026-11-24", movement: "e5d5" } })
+      : route.fulfill({ status: 503, json: { error: "Unavailable" } }) }, async ({ page, writes }) => {
+      await page.getByText("Play Rbd5", { exact: true }).waitFor();
+      const note = page.getByText("On November 24, 2026, you played Red5 here.");
+      await note.waitFor();
+      for (const [shape, element] of [["b5,d5,yellow","line"], ["e5,d5,red","line"], ["d5,red","circle"]])
+        await page.locator(`svg.cg-shapes g[cgHash*="${shape}"] ${element}`).waitFor({ state: "attached" });
+      await note.waitFor({ state: "hidden", timeout: 8000 });
+      await page.getByText("Play Rbd5", { exact: true }).waitFor();
+      assert.deepEqual(writes, []);
+    });
+  }],
   ["opening_guided_correction", async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
@@ -1194,10 +1244,20 @@ const cases = [
     const corrected = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
       guide: "c2b4", assessment: 23,
       feedback: { before: nb4.fen, correct: false, moves: [], shown: "c2b4", rating: "Again" } } };
-    await mounted(browser, surface, { card, posts: {
+    let cueReads = 0;
+    await mounted(browser, surface, { card, departure: route => {
+      cueReads++;
+      assert.equal(new URL(route.request().url()).searchParams.get("revision"), "1");
+      return route.fulfill({ json: { day: "2026-11-24", movement: "c2e3" } });
+    }, posts: {
       "/api/study/opening-line": (route, intent) => route.fulfill({ json: { ...intent, view: corrected } }),
     } }, async ({ page, writes }) => {
+      await button(page, "Reveal answer").waitFor();
+      assert.equal(cueReads, 0);
       await button(page, "Reveal answer").click();
+      await page.getByText("On November 24, 2026, you played Ne3 here.").waitFor();
+      await page.locator('svg.cg-shapes g[cgHash*="c2,e3,red"] line').waitFor({ state: "attached" });
+      await page.locator('svg.cg-shapes g[cgHash*="e3,red"] circle').waitFor({ state: "attached" });
       await status(page, "Again").waitFor();
       await page.getByText("Play Nb4", { exact: true }).waitFor();
       await arrowShows(page, "c2b4");

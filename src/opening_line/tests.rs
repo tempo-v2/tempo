@@ -616,6 +616,31 @@ fn assessment_failure_rolls_back_session_receipt_coverage_and_learning() -> Resu
 }
 
 #[test]
+fn departure_disclosure_requires_the_current_revealed_revision() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.now = chrono::Utc::now().timestamp();
+    let cards = f.route(&GP)?;
+    let blind = f.start(&cards[3])?;
+    let query = |view: &Value| StepQuery {
+        dataset: "opening-test".into(),
+        run: view["opening"]["run"].as_i64().unwrap(),
+        revision: view["opening"]["revision"].as_i64().unwrap(),
+    };
+    assert!(disclosed_step(&f.db, query(&blind))?.is_none());
+    let revealed = f.send(&blind, json!({"kind":"reveal"}))?;
+    assert!(disclosed_step(&f.db, query(&blind))?.is_none());
+    assert_eq!(
+        disclosed_step(&f.db, query(&revealed))?.unwrap().0,
+        cards[0]
+    );
+    let accepted = f.play(&revealed, "e2e4")?;
+    let next = f.advance(&accepted)?;
+    assert!(disclosed_step(&f.db, query(&accepted))?.is_none());
+    assert!(disclosed_step(&f.db, query(&next))?.is_none());
+    Ok(())
+}
+
+#[test]
 fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() -> Result<()> {
     let mut f = Fixture::new()?;
     let mut board = chess::position("")?;
@@ -669,5 +694,40 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         f.send(&current, json!({"kind":"leave"}))?;
     }
     assert_eq!(f.assessments()?, 2);
+    Ok(())
+}
+
+#[test]
+fn departure_disclosure_distinguishes_answered_prefix_from_show_and_replay() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.now = chrono::Utc::now().timestamp();
+    let cards = f.route(&GP)?;
+    for (role, action) in [
+        ("recall", json!({"kind":"play","movement":"e2e4"})),
+        ("replay", json!({"kind":"replay"})),
+        ("show", json!({"kind":"replay"})),
+    ] {
+        if role == "show" {
+            f.db.execute("DELETE FROM learning WHERE card_id=?1", [&cards[0]])?;
+        }
+        let prompt = f.start(&cards[3])?;
+        assert_eq!(prompt["opening"]["role"], role);
+        let command = f.input(&prompt, action);
+        let accepted = f.command(command.clone())?.reply;
+        assert_eq!(accepted["view"]["opening"]["phase"], "accepted");
+        let restored = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+        assert_eq!(restored, accepted["view"]);
+        assert_eq!(f.command(command)?.reply, accepted);
+        let step: StepQuery = serde_json::from_value(json!({
+            "dataset":restored["dataset"],"run":restored["opening"]["run"],
+            "revision":restored["opening"]["revision"]
+        }))?;
+        assert_eq!(
+            disclosed_step(&f.db, step)?.is_some(),
+            role == "recall",
+            "{role}"
+        );
+        f.send(&restored, json!({"kind":"leave"}))?;
+    }
     Ok(())
 }
