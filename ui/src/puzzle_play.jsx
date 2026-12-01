@@ -115,7 +115,7 @@ export function startPuzzle(intent, onAccepted) {
   return sendPuzzleAction("tactics", { kind: "start", intent }, onAccepted);
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, blocked = false, holdContinuation }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, blocked = false, holdContinuation }) {
   const [pending, setPending] = useState(false);
   const [issue, setIssue] = useState("");
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -160,7 +160,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
           sounds.play(moveCue(play(board, played), board));
         }
       }
-      const next = await deliverPuzzleCommand(scope, saved);
+      const next = await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
       const current = currentView.current;
       if (!mounted.current || current.dataset !== intent.dataset || current.play !== intent.play ||
           current.step !== intent.step || current.result !== null) return;
