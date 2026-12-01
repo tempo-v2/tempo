@@ -177,8 +177,11 @@ async function qualify() {
       if (pathname === "/api/tactics") {
         return route.fulfill({ json: [{ id: "audio-line", name: "Audio replay", route: solved.solution }] });
       }
+      if (pathname === "/api/context") return route.fulfill({ json: { dataset: ordinary.dataset } });
       if (pathname === "/api/tactics/plays") return route.fulfill({ json: [] });
-      if (pathname === "/api/tactics/packs") return route.fulfill({ json: { themes: [] } });
+      if (pathname === "/api/tactics/packs") {
+        return route.fulfill({ json: { dataset: ordinary.dataset, revision: null, themes: [] } });
+      }
       if (pathname === "/api/openings") {
         return route.fulfill({ json: [{ id: "saved-opening", name: "Saved audio line", color: "white", route: solved.solution }] });
       }
@@ -309,6 +312,7 @@ async function qualify() {
     await page.waitForFunction(() => window.boardAudio.stopped.includes("move-self"));
 
     await page.getByRole("button", { name: "Tactics", exact: true }).click();
+    await page.getByText("Puzzle packs have not been imported.", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Puzzle library", exact: true }).click();
     await page.getByRole("button", { name: "Audio replay" }).click();
     // Replay remains a library operation. Finished Study uses immediate feedback.
