@@ -138,7 +138,9 @@ unfinished step, activation checks that step as well. An activation checks up
 to three addressed decisions, with at most one exact replay and one bounded
 play read per decision. If the play advances again, the latest board stays
 visible with input held and an explicit Retry. Catalog browsing and leaving the
-play stay available, and Retry preserves the original saved commands.
+play stay available while a saved Move is in flight. Leaving cancels further
+reads and board updates while the sent command can still settle its journal.
+Retry preserves the original saved commands.
 
 ## Verification
 

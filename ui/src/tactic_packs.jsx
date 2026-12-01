@@ -77,6 +77,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const [pendingPlays, setPendingPlays] = useState([]);
   const [view, setView] = useState(null);
   const [issue, setIssue] = useState("");
+  const [activationIssue, setActivationIssue] = useState(null);
   const [recoveryIssue, setRecoveryIssue] = useState(null);
   const [recovering, setRecovering] = useState(false);
   const [checkingDecision, setCheckingDecision] = useState(null);
@@ -399,13 +400,17 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     activationRequest.current?.abort();
     setCheckingDecision(null);
     setPendingSuccessor(null);
+    setActivationIssue(null);
+  }
+  function selectBand(band) {
+    setSelected(band);
+    setMembers(null);
+    setMembersIssue("");
   }
   function choose(band) {
     cancelRecovery();
     remember(null, band);
-    setSelected(band);
-    setMembers(null);
-    setMembersIssue("");
+    selectBand(band);
     setIssue("");
   }
   function showView(next, selectedBand = selected) {
@@ -422,64 +427,79 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     setPendingPlays((old) => old.filter((item) => item.play !== next.play));
   }
   async function activatePuzzle(view, {
-    selectedBand = selected, signal: owner, publish = showView, deliverCommand = deliverRecovered,
-  } = {}) {
-    if (owner?.aborted || !mounted.current) return;
-    activationRequest.current?.abort();
-    const request = new AbortController();
-    const signal = owner ? AbortSignal.any([owner, request.signal]) : request.signal;
-    activationRequest.current = request;
+    selectedBand = selected, signal, publish = showView, deliverCommand = deliverRecovered,
+  }) {
+    const ownsActivation = () => !signal.aborted && mounted.current &&
+      (!catalogBasis.current || catalogBasis.current.dataset === view.dataset);
+    if (!ownsActivation()) return;
     let active = view;
-    try {
-      for (let checked = 0; checked < maxActivationDecisions; checked += 1) {
-        const decision = moveDecision(active);
-        setCheckingDecision(active.result ? null : decision);
-        publish(active, selectedBand);
-        let failure;
-        let refreshed;
-        if (!active.result) {
-          await recoverPuzzleActions("tactics", {
-            active, signal, deliverCommand,
-            onFailure: (error, command) => { if (command) failure ??= error; },
-            onActiveChecked: async settled => {
-              if (settled) refreshed = await resume(active.play, active.dataset, signal);
-            },
-          });
-        }
-        if (signal.aborted || !mounted.current) return;
-        if (failure) throw failure;
-        const checkedView = active;
-        setRecoveryIssue(issue => {
-          const matchedRead = issue && matchesPlay(issue.unavailable, checkedView);
-          if (!matchedRead && !issue?.moves?.has(decision)) return issue;
-          const moves = new Set(issue.moves);
-          moves.delete(decision);
-          const unavailable = matchedRead ? null : issue.unavailable;
-          return unavailable || moves.size ? { ...issue, unavailable, moves } : null;
-        });
-        if (refreshed && !refreshed.result && moveDecision(refreshed) !== decision) {
-          active = refreshed;
-          continue;
-        }
-        if (refreshed) publish(refreshed, selectedBand);
-        setCheckingDecision(null);
-        return;
-      }
-      setCheckingDecision(moveDecision(active));
+    for (let checked = 0; checked < maxActivationDecisions; checked += 1) {
+      const decision = moveDecision(active);
+      setCheckingDecision(active.result ? null : decision);
       publish(active, selectedBand);
-      throw new Error("The puzzle kept changing while its saved moves were recovering. Retry.");
+      let failure;
+      let refreshed;
+      if (!active.result) {
+        await recoverPuzzleActions("tactics", {
+          active, signal, deliverCommand,
+          onFailure: (error, command) => { if (command) failure ??= error; },
+          onActiveChecked: async settled => {
+            if (settled && ownsActivation()) refreshed = await resume(active.play, active.dataset, signal);
+          },
+        });
+      }
+      if (!ownsActivation()) return;
+      if (failure) throw failure;
+      const checkedView = active;
+      setRecoveryIssue(issue => {
+        const matchedRead = issue && matchesPlay(issue.unavailable, checkedView);
+        if (!matchedRead && !issue?.moves?.has(decision)) return issue;
+        const moves = new Set(issue.moves);
+        moves.delete(decision);
+        const unavailable = matchedRead ? null : issue.unavailable;
+        return unavailable || moves.size ? { ...issue, unavailable, moves } : null;
+      });
+      if (refreshed && !refreshed.result && moveDecision(refreshed) !== decision) {
+        active = refreshed;
+        continue;
+      }
+      if (refreshed) publish(refreshed, selectedBand);
+      setCheckingDecision(null);
+      return;
+    }
+    setCheckingDecision(moveDecision(active));
+    publish(active, selectedBand);
+    throw new Error("The puzzle kept changing while its saved moves were recovering. Retry.");
+  }
+  async function startActivation(address, { issued, checkMembership = false } = {}) {
+    cancelRecovery();
+    setIssue("");
+    const request = new AbortController();
+    const ownsAddress = () => !request.signal.aborted && mounted.current &&
+      (!catalogBasis.current || catalogBasis.current.dataset === address.dataset);
+    activationRequest.current = request;
+    const displayed = currentView.current;
+    if (displayed && matchesPlay(address, displayed) && !displayed.result) {
+      setCheckingDecision(moveDecision(displayed));
+    }
+    try {
+      const next = issued ?? await resume(address.play, address.dataset, request.signal);
+      if (!ownsAddress()) return;
+      const belongs = !checkMembership || !members || members.some(member => member.puzzle === next.puzzle);
+      if (!belongs) selectBand(null);
+      await activatePuzzle(next, { signal: request.signal, selectedBand: belongs ? selected : null });
+    } catch (error) {
+      if (ownsAddress()) {
+        setActivationIssue({ message: error.message, retry: () => startActivation(address, { checkMembership }) });
+      }
     } finally {
       if (activationRequest.current === request) activationRequest.current = null;
     }
   }
   function refreshPuzzle(view) {
     const address = { dataset: view.dataset, play: view.play };
-    return run(async () => {
-      const displayed = currentView.current;
-      if (!displayed || !matchesPlay(address, displayed)) return;
-      const next = await resume(address.play, address.dataset);
-      if (mounted.current && currentView.current === displayed) await activatePuzzle(next);
-    });
+    const displayed = currentView.current;
+    if (displayed && matchesPlay(address, displayed)) return startActivation(address);
   }
   async function loadMorePacks() {
     cancelRecovery();
@@ -498,10 +518,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       const reply = await startPuzzle(intent, rememberAcceptedStart);
       if (!mounted.current) return;
       if (reply) {
-        retry.current = () => resume(reply.play, reply.dataset).then(activatePuzzle);
-        await activatePuzzle(reply);
-      }
-      else {
+        void startActivation({ dataset: reply.dataset, play: reply.play }, { issued: reply });
+      } else {
         remember(null);
         setView(null);
         async function refreshPacks() {
@@ -543,6 +561,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     onClick={() => run(indexIssue.retry)}>Retry</button></p>;
   const commandRecovery = recoveryIssue && <p role="alert">{recoveryIssue.message} <button disabled={recovering || busy}
     onClick={() => void recoveryIssue.retry()}>Retry</button></p>;
+  const playRecovery = activationIssue && <p role="alert">{activationIssue.message}{" "}
+    <button onClick={() => void activationIssue.retry()}>Retry</button></p>;
   const displayedDecision = view && moveDecision(view);
   const savedReadUncertain = view && matchesPlay(recoveryIssue?.unavailable, view);
   const blocked = view && (checkingDecision === displayedDecision || savedReadUncertain ||
@@ -550,7 +570,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const nextPackButton = nextPack && <button disabled={busy} onClick={openNextPack}>Open next pack {band(nextPack)}</button>;
   if (view) return <PuzzleBoard key={view.play} view={view} scope="tactics" sounds={sounds} onView={showView}
     onRefresh={() => refreshPuzzle(view)}
-    onSolved={!busy && !issue && !blocked && !successorPending && !awaitingSelectedPack ? continueSolved : undefined}
+    onSolved={!busy && !issue && !activationIssue && !blocked && !successorPending && !awaitingSelectedPack ? continueSolved : undefined}
     blocked={blocked}
     holdContinuation={overlayOpen}
     heading={<>
@@ -562,6 +582,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       : nextPackButton)}>
     {indexRecovery}
     {commandRecovery}
+    {playRecovery}
     {awaitingSelectedPack && membersIssue && <p role="alert">{membersIssue} <button disabled={busy}
       onClick={() => setRetryMembers((value) => value + 1)}>Retry</button></p>}
     {issue && <p role="alert">{issue} <button disabled={busy} onClick={() => run(retry.current)}>Retry</button></p>}
@@ -571,6 +592,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     {issue && <p role="alert">{issue} <button disabled={busy} onClick={() => run(retry.current)}>Retry</button></p>}
     {indexRecovery}
     {commandRecovery}
+    {playRecovery}
     {!index && !issue && !indexIssue && <p role="status">Loading puzzle packs…</p>}
     {index?.revision === null && <p>Puzzle packs have not been imported.</p>}
     {index?.revision && <>
@@ -591,16 +613,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       {pendingPlays.length > 0 && <details className="pack-progress">
         <summary>In progress</summary>
         <ul className="items">{pendingPlays.map((item) => <li key={item.play}>
-          <button disabled={busy} onClick={() => run(async () => {
-            cancelRecovery();
-            const resumed = await resume(item.play, index.dataset);
-            if (!mounted.current) return;
-            const belongsToPack = !members || members.some(member => member.puzzle === resumed.puzzle);
-            const selectedBand = belongsToPack ? selected : null;
-            if (!belongsToPack) choose(null);
-            retry.current = async () => activatePuzzle(await resume(resumed.play, resumed.dataset), { selectedBand });
-            await activatePuzzle(resumed, { selectedBand });
-          })}>Resume {item.puzzle}</button>
+          <button disabled={busy} onClick={() => void startActivation({ dataset: index.dataset, play: item.play }, { checkMembership: true })}
+          >Resume {item.puzzle}</button>
         </li>)}</ul>
         {pendingPlays.length % 50 === 0 && <button disabled={busy} onClick={() => run(() => readPending(pendingPlays.at(-1).play))}>More in-progress puzzles</button>}
       </details>}
