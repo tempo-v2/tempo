@@ -1,5 +1,4 @@
 //! Compose addressed Games and Maia facts for the opponent's current fork.
-pub(crate) use crate::games::miss_counts::upgrade;
 use crate::{
     catalog, chess, coverage::saved, games::miss_counts as game_misses, scanner::AuthoredReply,
 };

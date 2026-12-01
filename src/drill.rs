@@ -71,7 +71,15 @@ impl Service {
             .sessions
             .try_lock()
             .map_err(|_| optional_read::Unavailable)?;
-        slots.retain(|_, slot| slot.touched.elapsed() < IDLE_LIMIT);
+        slots.retain(|_, slot| {
+            if slot.touched.elapsed() >= IDLE_LIMIT {
+                return false;
+            }
+            // A failed or cancelled start leaves no session. Reclaim its placeholder
+            // once the physical reader has released its reference.
+            Arc::strong_count(&slot.state) > 1
+                || slot.state.try_lock().is_ok_and(|state| state.is_some())
+        });
         if let Some(slot) = slots.get_mut(id) {
             slot.touched = Instant::now();
             return Ok(slot.state.clone());
@@ -119,6 +127,7 @@ enum Action {
     Move(String),
     Reveal,
     Restart,
+    Continue,
 }
 #[derive(Clone, Serialize)]
 struct View {
@@ -137,6 +146,7 @@ struct View {
 struct Session {
     source: Start,
     root: Option<route::Root>,
+    preparing: Option<route::RootCursor>,
     prefix: Vec<String>,
     board: Chess,
     view: View,
@@ -150,18 +160,20 @@ pub(super) fn routes() -> Router<App> {
         .route("/api/drill/move", post(play))
         .route("/api/drill/reveal", post(reveal))
         .route("/api/drill/restart", post(restart))
+        .route("/api/drill/continue", post(continue_page))
         .route("/api/drill/stop", post(stop))
         .layer(DefaultBodyLimit::max(1024))
 }
 
 struct Read<'a> {
+    draw: fn() -> f64,
     db: &'a Connection,
     repertoire: &'a str,
     color: &'a str,
 }
 impl Read<'_> {
-    fn root(&self) -> Result<Option<route::Root>> {
-        route::root(self.db, self.repertoire, self.color)
+    fn root_page(&self, cursor: Option<route::RootCursor>) -> Result<route::RootPage> {
+        route::root_page(self.db, self.repertoire, self.color, cursor)
     }
     fn current(&self, root: &route::Root) -> Result<bool> {
         route::current(self.db, self.repertoire, root)
@@ -178,7 +190,7 @@ impl Read<'_> {
             branches.len() == moves.len(),
             "Incomplete drill branch evidence"
         );
-        Ok(sample(&branches, rand::random()))
+        Ok(sample(&branches, (self.draw)()))
     }
 }
 
@@ -212,6 +224,7 @@ impl Session {
         let mut s = Self {
             board: Chess::default(),
             root: None,
+            preparing: None,
             prefix: Vec::new(),
             view: View {
                 session_id: id,
@@ -231,7 +244,24 @@ impl Session {
         Ok(s)
     }
     fn reset(&mut self, read: &Read<'_>) -> Result<()> {
-        self.root = read.root()?;
+        self.preparing = None;
+        self.prepare_page(read)
+    }
+    fn prepare_page(&mut self, read: &Read<'_>) -> Result<()> {
+        self.root = match read.root_page(self.preparing.take())? {
+            route::RootPage::More(cursor) => {
+                self.root = None;
+                self.preparing = Some(cursor);
+                self.view.status = "preparing";
+                self.view.fen.clear();
+                self.view.legal_moves.clear();
+                self.view.last_move = None;
+                self.view.revealed_uci = None;
+                self.prefix.clear();
+                return Ok(());
+            }
+            route::RootPage::Done(root) => root,
+        };
         self.prefix.clear();
         self.view.revealed_uci = None;
         self.view.last_move = None;
@@ -287,11 +317,15 @@ impl Session {
             None => false,
         };
         let replay = self.last_action.as_ref() == Some(&action) && self.last_revision == Some(rev);
-        if current && replay {
+        if (current || self.root.is_none()) && replay {
             return Ok(());
         }
         ensure!(replay || rev == self.view.revision, Conflict::Revision);
-        if !current || action == Action::Restart {
+        if action == Action::Continue && self.preparing.is_some() {
+            self.prepare_page(read)?;
+        } else if action == Action::Continue && !replay {
+            return Err(Conflict::Revision.into());
+        } else if !current || action == Action::Restart {
             self.reset(read)?;
             if !current && self.view.status == "playing" && action != Action::Restart {
                 self.view.status = "reset";
@@ -312,7 +346,7 @@ impl Session {
                     self.offer(read)?;
                 }
                 Action::Move(_) => self.view.status = "wrong",
-                Action::Restart => unreachable!(),
+                Action::Restart | Action::Continue => unreachable!(),
             }
         }
         self.view.revision += 1;
@@ -339,6 +373,7 @@ async fn start(
             let rep = source.repertoire_id.clone();
             let color = source.color.clone();
             let read = Read {
+                draw: rand::random,
                 db: &tx,
                 repertoire: &rep,
                 color: &color,
@@ -381,6 +416,7 @@ async fn run(service: Service, cursor: Cursor, action: Action) -> Result<Json<Vi
             let mut next = saved.clone();
             let tx = db.transaction()?;
             let read = Read {
+                draw: rand::random,
                 db: &tx,
                 repertoire: &saved.source.repertoire_id,
                 color: &saved.source.color,
@@ -404,6 +440,12 @@ async fn reveal(State(s): State<Service>, Json(c): Json<Cursor>) -> Result<Json<
 }
 async fn restart(State(s): State<Service>, Json(c): Json<Cursor>) -> Result<Json<View>, ApiError> {
     run(s, c, Action::Restart).await
+}
+async fn continue_page(
+    State(s): State<Service>,
+    Json(c): Json<Cursor>,
+) -> Result<Json<View>, ApiError> {
+    run(s, c, Action::Continue).await
 }
 async fn stop(
     State(s): State<Service>,
@@ -454,6 +496,7 @@ mod tests {
             _ => Authorization::Deny,
         }));
         let read = Read {
+            draw: rand::random,
             db: &db,
             repertoire: &repertoire,
             color: "white",
@@ -487,6 +530,150 @@ mod tests {
         writer.execute("DELETE FROM learning", [])?;
         s.execute(&read, 5, Action::Restart)?;
         assert_eq!(s.view.status, "empty");
+        Ok(())
+    }
+    #[test]
+    fn increasing_archived_misses_changes_the_reply_in_a_live_repetition() -> Result<()> {
+        use crate::{catalog, games::miss_counts, scanner::AuthoredReply};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fork.sqlite3");
+        let writer = crate::db::Database::init(&path)?;
+        let line = |reply| {
+            serde_json::from_value(serde_json::json!({
+                "name":"Fork", "color":"white", "route":{"fen":"","moves":["e2e4",reply,"g1f3"]}
+            }))
+        };
+        let rep = catalog::save_opening(&writer, &line("c7c5")?, None)?;
+        catalog::save_opening(&writer, &line("e7e5")?, Some(&rep))?;
+        writer.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        let db = crate::db::Database::read(&path)?;
+        let repetitions = || -> Result<Vec<String>> {
+            // These quantiles cover the entire normalized Maia range. With either optional
+            // model outcome at least one identical draw must switch toward the new misses.
+            let draws: [fn() -> f64; 3] = [|| 0.25, || 0.50, || 0.75];
+            draws
+                .into_iter()
+                .map(|draw| {
+                    let read = Read {
+                        db: &db,
+                        repertoire: &rep,
+                        color: "white",
+                        draw,
+                    };
+                    let start = Start {
+                        color: "white".into(),
+                        repertoire_id: rep.clone(),
+                        session_id: "test".into(),
+                    };
+                    let mut session = Session::new(&read, start, "test".into())?;
+                    session.execute(&read, 0, Action::Move("e2e4".into()))?;
+                    Ok(session.view.last_move.expect("opponent response"))
+                })
+                .collect()
+        };
+        let misses = |reply: &str, count: i64| -> Result<()> {
+            let root = chess::fen(&Chess::default());
+            let moves = ["e2e4", reply];
+            let mut board = Chess::default();
+            for m in moves {
+                let parsed = chess::parse_move(&board, m)?;
+                board.play_unchecked(parsed);
+            }
+            let AuthoredReply::Expected { version, .. } =
+                catalog::comparison_reply_at(&writer, &chess::position_id(&board), &rep, "white")?
+            else {
+                anyhow::bail!("missing prepared answer")
+            };
+            let prefix = miss_counts::prefix_key(&root, moves).finalize();
+            writer.execute(
+                "INSERT INTO drill_game_misses VALUES(?1,?2,?3,?4)",
+                rusqlite::params![rep, prefix.as_bytes(), version, count],
+            )?;
+            Ok(())
+        };
+        misses("c7c5", 20)?;
+        let before = repetitions()?;
+        misses("e7e5", 400)?;
+        let after = repetitions()?;
+        assert!(
+            before
+                .iter()
+                .zip(after.iter())
+                .any(|(a, b)| a == "c7c5" && b == "e7e5"),
+            "{before:?} -> {after:?}"
+        );
+        assert!(
+            !before
+                .iter()
+                .zip(after.iter())
+                .any(|(a, b)| a == "e7e5" && b == "c7c5")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lost_final_page_followed_by_reset_recovers_at_the_new_frontier() -> Result<()> {
+        use crate::{catalog, db::Database};
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("pages");
+        let db = Database::init(&path)?;
+        let mut rep = None;
+        for clock in 1..=4 {
+            let input = serde_json::from_value(serde_json::json!({
+                "name":format!("Start {clock}"), "color":"white",
+                "route":{"fen":format!("7k/8/8/8/8/8/P7/4K3 w - - 0 {clock}"),"moves":["a2a3"]}
+            }))?;
+            let id = catalog::save_opening(&db, &input, rep.as_deref())?;
+            rep.get_or_insert(id);
+        }
+        let repertoire = rep.unwrap();
+        db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards", [])?;
+        let read = Read {
+            db: &db,
+            repertoire: &repertoire,
+            color: "white",
+            draw: || 0.5,
+        };
+        let start = Start {
+            repertoire_id: repertoire.clone(),
+            color: "white".into(),
+            session_id: "test".into(),
+        };
+        let mut session = Session::new(&read, start, "test".into())?;
+        assert_eq!(session.view.status, "preparing");
+        session.execute(&read, 0, Action::Continue)?;
+        assert_eq!(session.view.status, "playing");
+        db.execute("DELETE FROM learning", [])?;
+        session.execute(&read, 0, Action::Continue)?;
+        assert_eq!(session.view.status, "preparing");
+        session.execute(&read, session.view.revision, Action::Continue)?;
+        assert_eq!(session.view.status, "empty");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_start_reservations_do_not_consume_capacity() -> Result<()> {
+        let service = Service::new(PathBuf::new());
+        for id in 0..SESSION_LIMIT * 2 {
+            drop(service.slot(&format!("{id:032x}"), true)?);
+        }
+        let pending: Vec<_> = (0..SESSION_LIMIT)
+            .map(|id| service.slot(&format!("{id:032x}"), true))
+            .collect::<Result<_>>()?;
+        assert!(
+            service
+                .slot(&format!("{:032x}", SESSION_LIMIT), true)
+                .is_err()
+        );
+        drop(pending);
+        assert!(
+            service
+                .slot(&format!("{:032x}", SESSION_LIMIT), true)
+                .is_ok()
+        );
         Ok(())
     }
     #[test]

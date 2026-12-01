@@ -253,6 +253,7 @@ fn detector_turn(
             job: id,
             detector,
             version,
+            prefixes: db.mismatch_prefixes(&game, version, &findings)?,
             game,
             file: Some(file),
             before: job.window_offset,
@@ -318,6 +319,7 @@ fn detector_turn(
             before: job.window_offset,
             after: 0,
             findings: Vec::new(),
+            prefixes: Default::default(),
             finished: true,
             cursor: next_cursor,
         };
@@ -363,7 +365,7 @@ fn feedback_turn(
                 .take((game_feedback::MAX_REPORT_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)
                 .context("Could not read the sealed comparison. Retry to resume it.")?;
-            game_feedback::Batch::decode(
+            db.decode_feedback(
                 id,
                 claim,
                 file.clone(),

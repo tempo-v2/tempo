@@ -14,15 +14,15 @@ CREATE TABLE opening_introduction_order (
 ) STRICT;
 INSERT INTO opening_introduction_order(card,version)
 SELECT c.id,c.answer_version FROM learning l JOIN cards c ON c.id=l.card_id
-WHERE c.kind='opening';
+WHERE c.kind='opening' AND length(c.answer_version)>0;
 CREATE TRIGGER record_opening_introduction AFTER INSERT ON learning
-WHEN (SELECT kind FROM cards WHERE id=new.card_id)='opening' BEGIN
+WHEN EXISTS(SELECT 1 FROM cards WHERE id=new.card_id AND kind='opening' AND length(answer_version)>0) BEGIN
  INSERT INTO opening_introduction_order(card,version)
  SELECT id,answer_version FROM cards WHERE id=new.card_id;
 END;
 CREATE TABLE opening_introduction_resets(repertoire TEXT PRIMARY KEY,revision INTEGER NOT NULL) STRICT;
 CREATE TRIGGER record_opening_reset BEFORE DELETE ON learning
-WHEN (SELECT kind FROM cards WHERE id=old.card_id)='opening' BEGIN
+WHEN EXISTS(SELECT 1 FROM opening_introduction_order WHERE card=old.card_id) BEGIN
  INSERT INTO opening_introduction_resets SELECT repertoire_id,1 FROM cards WHERE id=old.card_id
  ON CONFLICT(repertoire) DO UPDATE SET revision=revision+1;
 END;

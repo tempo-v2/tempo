@@ -62,11 +62,14 @@ function Session({ repertoire, stop, overlayOpen }) {
     session_id: view.session_id, revision: view.revision, ...extra,
   }), [view, send]);
   useEffect(() => {
-    if (view?.status !== "complete" || busy || failure || overlayOpen) return;
+    if (!["complete", "preparing"].includes(view?.status) || busy || failure || overlayOpen) return;
     let timer;
     const schedule = () => {
       clearTimeout(timer);
-      if (!document.hidden) timer = setTimeout(() => command("restart"), 1100);
+      if (!document.hidden) {
+        const preparing = view.status === "preparing";
+        timer = setTimeout(() => command(preparing ? "continue" : "restart"), preparing ? 0 : 1100);
+      }
     };
     schedule();
     document.addEventListener("visibilitychange", schedule);
@@ -75,7 +78,7 @@ function Session({ repertoire, stop, overlayOpen }) {
       document.removeEventListener("visibilitychange", schedule);
     };
   }, [view, command, busy, failure, overlayOpen]);
-  const playing = view && !["complete", "empty"].includes(view.status);
+  const playing = view && !["complete", "empty", "preparing"].includes(view.status);
   const locked = busy || !!failure || overlayOpen || !playing;
   const board = view?.fen && <ChessBoard identity={view.session_id + "/" + view.revision}
     game={new Chess(view.fen)} orientation={view.color} legal={view.legal_moves ?? []}
@@ -87,7 +90,7 @@ function Session({ repertoire, stop, overlayOpen }) {
     {failure && <div role="alert">{failure.message} <button onClick={() => failure.code === "drill_session_expired"
       ? start() : send(failure.operation, failure.body)}>Retry</button></div>}
     {view?.revealed_uci ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Shown move" />
-      : <p role="status">{{ complete: "Line complete", empty: "Introduce an opening move in Study to start drilling this repertoire.",
+      : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "Introduce an opening move in Study to start drilling this repertoire.",
         wrong: "Try again.", reset: "Repertoire changed. Starting again.", playing: "Your move." }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
       {playing && <button disabled={locked || !!view.revealed_uci} onClick={() => command("reveal")}>Show move</button>}

@@ -178,7 +178,11 @@ pub struct Mismatch<'a> {
     pub detector_version: i64,
 }
 
-pub fn write_mismatch(db: &Connection, miss: Mismatch<'_>) -> Result<()> {
+pub fn write_mismatch(
+    db: &Connection,
+    miss: Mismatch<'_>,
+    prefixes: &crate::games::miss_counts::Prefixes,
+) -> Result<()> {
     let inserted = db.execute(
         "INSERT OR IGNORE INTO mismatches VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
@@ -192,12 +196,12 @@ pub fn write_mismatch(db: &Connection, miss: Mismatch<'_>) -> Result<()> {
         ],
     )?;
     if inserted == 1 && miss.detector_version == crate::scanner::REPERTOIRE_VERSION {
-        crate::games::miss_counts::record_new(
+        crate::games::miss_counts::apply(
             db,
-            miss.game,
             miss.ply,
             miss.repertoire,
             miss.answer_version,
+            prefixes,
         )?;
     }
     Ok(())
@@ -212,6 +216,7 @@ pub struct DetectorBatch {
     pub before: u64,
     pub after: u64,
     pub findings: Vec<Observation>,
+    pub prefixes: crate::games::miss_counts::Prefixes,
     pub finished: bool,
     pub cursor: Option<String>,
 }
@@ -273,6 +278,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                         played,
                         detector_version: batch.version,
                     },
+                    &batch.prefixes,
                 )?;
             }
             Observation::Capture {
@@ -547,6 +553,7 @@ mod tests {
                 file: Some("fixture".into()),
                 before: 0,
                 after: 1,
+                prefixes: Default::default(),
                 findings,
                 finished: true,
                 cursor: Some("advanced".into()),
@@ -591,6 +598,7 @@ mod tests {
             file: Some("fixture".into()),
             before: 0,
             after: bytes.len() as u64,
+            prefixes: Default::default(),
             findings,
             finished: true,
             cursor: None,
@@ -649,6 +657,7 @@ mod tests {
                 before: 0,
                 after: replacement.len() as u64,
                 finished: true,
+                prefixes: Default::default(),
                 findings,
                 cursor: None,
             },

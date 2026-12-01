@@ -133,6 +133,9 @@ impl Database {
         if version >= 39 {
             db.execute_batch(OPENING_PLAYBACK_DELAY)?;
         }
+        if version >= 40 {
+            upgrade_drill(&db)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -257,7 +260,9 @@ impl Database {
             if version < 38 {
                 upgrade_captured_tactic_retirement(&tx)?;
             }
-            if version < 39 { tx.execute_batch(OPENING_PLAYBACK_DELAY)?; }
+            if version < 39 {
+                tx.execute_batch(OPENING_PLAYBACK_DELAY)?;
+            }
             upgrade_drill(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -571,7 +576,8 @@ mod tests {
             assert_eq!(Database::version(&db)?, SCHEMA);
             assert_eq!(super::dataset(&db)?, dataset);
             assert_eq!(
-                db.query_row("SELECT delay_ms FROM opening_playback", [], |r| r.get::<_, u16>(0))?,
+                db.query_row("SELECT delay_ms FROM opening_playback", [], |r| r
+                    .get::<_, u16>(0))?,
                 500
             );
             assert_eq!(db.query_row("SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id='retry'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?, learning);

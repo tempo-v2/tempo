@@ -2,7 +2,7 @@
 use crate::chess;
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Chess, Position};
-use rand::seq::IndexedRandom;
+use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -34,55 +34,71 @@ fn basis(db: &Connection, repertoire: &str) -> Result<Basis> {
     })
 }
 
-pub(crate) fn root(db: &Connection, repertoire: &str, color: &str) -> Result<Option<Root>> {
-    // Skip all sibling lines with the same starting FEN in a single indexed seek.
-    const MAX_STARTS: usize = 16;
+#[derive(Clone, Debug)]
+pub(crate) struct RootCursor {
+    basis: Basis,
+    last_fen: String,
+    introduced_through: i64,
+    eligible: u64,
+    sample: Option<Root>,
+}
+
+pub(crate) enum RootPage {
+    More(RootCursor),
+    Done(Option<Root>),
+}
+
+/// One indexed seek skips all lines sharing the previous FEN. Reservoir
+/// sampling gives every eligible start equal probability across all pages.
+pub(crate) fn root_page(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    cursor: Option<RootCursor>,
+) -> Result<RootPage> {
+    const STARTS_PER_PAGE: usize = 4;
+    let basis = basis(db, repertoire)?;
+    let mut cursor = match cursor {
+        Some(cursor) if cursor.basis == basis => cursor,
+        _ => RootCursor {
+            basis,
+            last_fen: String::new(),
+            introduced_through: db.query_row(
+                "SELECT coalesce(max(sequence),0) FROM opening_introduction_order",
+                [],
+                |row| row.get(0),
+            )?,
+            eligible: 0,
+            sample: None,
+        },
+    };
     let mut stmt = db.prepare_cached(
         "SELECT drill_root FROM openings INDEXED BY drill_authored_prefix
          WHERE repertoire_id=?1 AND color=?2 AND archived=0 AND alias_of IS NULL AND drill_root>?3
          ORDER BY drill_root LIMIT 1",
     )?;
-    let mut starts: Vec<String> = Vec::new();
-    while let Some(fen) = stmt
-        .query_row(
-            (
-                repertoire,
-                color,
-                starts.last().map(String::as_str).unwrap_or(""),
-            ),
-            |r| r.get(0),
-        )
-        .optional()?
-    {
-        ensure!(
-            starts.len() < MAX_STARTS,
-            "Drill supports up to {MAX_STARTS} starting positions per repertoire"
-        );
-        starts.push(fen);
-    }
-    if starts.is_empty() {
-        return Ok(None);
-    }
-    let basis = basis(db, repertoire)?;
-    let introduced_through = db.query_row(
-        "SELECT coalesce(max(sequence),0) FROM opening_introduction_order",
-        [],
-        |row| row.get(0),
-    )?;
-    let multiple = starts.len() > 1;
-    let mut eligible = Vec::new();
-    for fen in starts {
+    for _ in 0..STARTS_PER_PAGE {
+        let fen: Option<String> = stmt
+            .query_row((repertoire, color, &cursor.last_fen), |row| row.get(0))
+            .optional()?;
+        let Some(fen) = fen else {
+            return Ok(RootPage::Done(cursor.sample));
+        };
+        cursor.last_fen = fen.clone();
         let root = Root {
             fen,
             color: color.to_owned(),
-            basis: basis.clone(),
-            introduced_through,
+            basis: cursor.basis.clone(),
+            introduced_through: cursor.introduced_through,
         };
-        if !multiple || !moves(db, repertoire, &root, &[])?.is_empty() {
-            eligible.push(root);
+        if !moves(db, repertoire, &root, &[])?.is_empty() {
+            cursor.eligible += 1;
+            if rand::rng().random_range(0..cursor.eligible) == 0 {
+                cursor.sample = Some(root);
+            }
         }
     }
-    Ok(eligible.choose(&mut rand::rng()).cloned())
+    Ok(RootPage::More(cursor))
 }
 
 pub(crate) fn current(db: &Connection, repertoire: &str, issued: &Root) -> Result<bool> {
@@ -95,13 +111,16 @@ fn has_prefix(db: &Connection, repertoire: &str, root: &Root, path: &[String]) -
     let mut key = serde_json::to_string(path)?;
     key.pop();
     let upper = format!("{key}~");
-    Ok(db.query_row(
+    let mut exists = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM openings INDEXED BY drill_authored_prefix
       WHERE repertoire_id=?1 AND drill_root=?2 AND color=?5 AND archived=0 AND alias_of IS NULL
       AND drill_path>=?3 AND drill_path<?4)",
-        params![repertoire, root.fen, key, upper, root.color],
-        |r| r.get(0),
-    )?)
+    )?;
+    Ok(
+        exists.query_row(params![repertoire, root.fen, key, upper, root.color], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 fn replies(
@@ -111,13 +130,21 @@ fn replies(
     board: &Chess,
     path: &mut Vec<String>,
 ) -> Result<Vec<String>> {
-    let answers: Option<String> = db.query_row(
+    let mut introduced = db.prepare_cached(
         "SELECT c.answers
         FROM active_cards c JOIN opening_introduction_order i ON i.card=c.id AND i.version=c.answer_version
         WHERE c.kind='opening' AND c.repertoire_id=?1 AND c.position_id=?2 AND i.sequence<=?3",
-        params![repertoire, chess::position_id(board), root.introduced_through],
-        |row| row.get(0),
-    ).optional()?;
+    )?;
+    let answers: Option<String> = introduced
+        .query_row(
+            params![
+                repertoire,
+                chess::position_id(board),
+                root.introduced_through
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
     let Some(answers) = answers else {
         return Ok(vec![]);
     };
@@ -171,11 +198,21 @@ mod tests {
     use super::*;
     use crate::{catalog, db::Database};
 
+    fn root(db: &Connection, repertoire: &str, color: &str) -> Result<Option<Root>> {
+        let mut cursor = None;
+        loop {
+            match root_page(db, repertoire, color, cursor)? {
+                RootPage::Done(root) => return Ok(root),
+                RootPage::More(next) => cursor = Some(next),
+            }
+        }
+    }
+
     #[test]
     fn introduced_frontier_is_pinned_and_reset_invalidates_the_route() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("drill");
-        let db = Database::predecessor(&path, 38)?;
+        let db = Database::predecessor(&path, 39)?;
         let input = catalog::OpeningInput {
             name: "French".into(),
             color: "black".into(),
@@ -192,9 +229,36 @@ mod tests {
             "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE answers='[\"e7e6\"]'",
             [],
         )?;
+        // A predecessor may contain unversioned content. It remains valid
+        // Learning history, but cannot identify an introduced authored reply.
+        db.execute_batch(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id)
+            VALUES ('legacy','opening','Retained','black','initial','legacy','[]','legacy');
+            INSERT INTO learning VALUES ('legacy',1,1,1,2)",
+        )?;
         drop(db);
         Database::migrate_games(&path)?;
         let db = Database::init(&path)?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM learning WHERE card_id='legacy'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM opening_introduction_order WHERE card='legacy'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        db.execute_batch(
+            "DELETE FROM learning WHERE card_id='legacy';
+            INSERT INTO learning VALUES ('legacy',1,1,1,2)",
+        )?;
         let issued = root(&db, &repertoire, "black")?.unwrap();
         assert_eq!(moves(&db, &repertoire, &issued, &[])?, ["e2e4"]);
         let through = ["e2e4".to_owned(), "e7e6".to_owned()];
@@ -209,8 +273,7 @@ mod tests {
         assert_eq!(moves(&db, &repertoire, &fresh, &through)?, ["d2d4"]);
         db.execute("DELETE FROM learning", [])?;
         assert!(!current(&db, &repertoire, &fresh)?);
-        let reset = root(&db, &repertoire, "black")?.unwrap();
-        assert!(moves(&db, &repertoire, &reset, &[])?.is_empty());
+        assert!(root(&db, &repertoire, "black")?.is_none());
         Ok(())
     }
     #[test]
@@ -238,7 +301,16 @@ mod tests {
         save("", &a)?;
         save("", &b)?;
         db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards", [])?;
-        save("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", &["e1g1"])?;
+        for fullmove in 1..=17 {
+            save(
+                &format!("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 {fullmove}"),
+                &["e1g1"],
+            )?;
+        }
+        assert!(matches!(
+            root_page(&db, "routes", "white", None)?,
+            RootPage::More(_)
+        ));
         let issued = root(&db, "routes", "white")?.unwrap();
         assert_eq!(issued.fen, chess::fen(&Chess::default()));
         for path in [a, b] {

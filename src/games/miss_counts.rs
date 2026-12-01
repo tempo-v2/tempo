@@ -1,7 +1,8 @@
 //! Games' addressed count of archived, versioned learner departures.
 use crate::{game_ir::Mainline, scanner::REPERTOIRE_VERSION};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{BTreeMap, BTreeSet};
 // The archive's ply identifies a unique prefix length within a canonical game.
 // Prefixes use canonical UCI and the four position-bearing FEN fields.
 fn position_fields(fen: &str) -> &str {
@@ -48,21 +49,58 @@ pub fn upgrade(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Called only when Games inserted a new canonical game/ply/version observation.
-pub fn record_new(
+pub type Prefixes = BTreeMap<usize, blake3::Hash>;
+
+/// One indexed archive read and one traversal for all differing plies in a sealed batch.
+/// The job reader calls this before submitting any transaction to the writer.
+pub fn prefixes(
     db: &Connection,
     game: &str,
+    plies: impl IntoIterator<Item = usize>,
+) -> Result<Prefixes> {
+    let wanted: BTreeSet<_> = plies.into_iter().filter(|ply| *ply > 0).collect();
+    let mut found = Prefixes::new();
+    let Some(&end) = wanted.last() else {
+        return Ok(found);
+    };
+    ensure!(
+        end < crate::chess::MAX_PLIES,
+        "Invalid archived mismatch ply"
+    );
+    let bytes: Vec<u8> = db.query_row("SELECT game_ir FROM games WHERE id=?1", [game], |row| {
+        row.get(0)
+    })?;
+    let game = Mainline::decode(&bytes)?;
+    let mut hash = prefix_key(game.start(), std::iter::empty::<&str>());
+    for (ply, movement) in game.moves().enumerate().take(end + 1) {
+        if wanted.contains(&ply) {
+            found.insert(ply, hash.finalize());
+        }
+        hash.update(b" ").update(movement.as_bytes());
+    }
+    ensure!(
+        found.len() == wanted.len(),
+        "Archived mismatch lies beyond the game"
+    );
+    Ok(found)
+}
+
+pub fn apply(
+    db: &Connection,
     ply: usize,
     repertoire: &str,
     version: &str,
+    keys: &Prefixes,
 ) -> Result<()> {
     if ply == 0 {
         return Ok(());
     }
-    let bytes: Vec<u8> = db.query_row("SELECT game_ir FROM games WHERE id=?1", [game], |row| {
-        row.get(0)
-    })?;
-    record(db, ply, repertoire, version, &bytes)
+    increment(
+        db,
+        repertoire,
+        version,
+        keys.get(&ply).context("Missing prepared archive prefix")?,
+    )
 }
 
 fn record(
@@ -79,6 +117,10 @@ fn record(
         moves.next().is_some(),
         "Archived mismatch lies beyond the game"
     );
+    increment(db, repertoire, version, &key)
+}
+
+fn increment(db: &Connection, repertoire: &str, version: &str, key: &blake3::Hash) -> Result<()> {
     db.prepare_cached(
         "INSERT INTO drill_game_misses VALUES(?1,?2,?3,1)
         ON CONFLICT(repertoire,prefix,answer_version) DO UPDATE SET games=games+1",
