@@ -163,14 +163,27 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   const key = identity + fen;
   const choices = !locked && onMove && promotion?.key === key ? promotion.choices : null;
   const defaultPromotion = choices?.find(move => move[4] === "q") ?? choices?.[0];
+  const promotionSpaceTarget = useRef(null);
   useLayoutEffect(() => {
     if (locked || !onMove) setPromotion(null);
   }, [locked, Boolean(onMove)]);
   useLayoutEffect(() => {
+    promotionSpaceTarget.current = null;
     if (choices) firstPromotion.current?.focus();
   }, [choices]);
   const turn = game.turn() === "w" ? "white" : "black";
-  const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to">
+  const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to"
+    onKeyDown={event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      // The board can open these controls and move focus during keydown.
+      if (event.repeat) event.preventDefault();
+      else if (event.key === " ") promotionSpaceTarget.current = event.target;
+    }}
+    onKeyUp={event => {
+      if (event.key !== " ") return;
+      if (promotionSpaceTarget.current !== event.target) event.preventDefault();
+      promotionSpaceTarget.current = null;
+    }}>
     {choices.map((move) => {
       const { role, label } = promotions[move[4]];
       return <button key={move} ref={move === defaultPromotion ? firstPromotion : undefined} onClick={() => {

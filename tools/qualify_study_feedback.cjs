@@ -1550,7 +1550,8 @@ const cases = [
       const commands = viewport ? ["reveal", "play", "advance"] : ["play", "advance"];
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Advance uses the accepted revision");
       await button(page, "Leave line").click();
-      await page.getByRole("heading", { name: "Opening line · White", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+      await page.getByText("Play as White", { exact: true }).waitFor();
       assert.equal(await heading.count(), 0, "A new run cannot inherit the last run's label");
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), [...commands, "leave", "/api/study/next"]);
@@ -1669,7 +1670,8 @@ const cases = [
       assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
       await boardMatches(page, new Chess(route.fen));
       if (unlabelled) {
-        assert.equal(await page.getByRole("heading", { name: "Opening line · White", exact: true }).count(), 1);
+        assert.equal(await page.getByRole("heading", { name: "Opening line", exact: true }).count(), 1);
+        assert.equal(await page.getByText("Play as White", { exact: true }).count(), 1);
         assert.equal(await button(page, "Reveal answer").count(), 0);
       }
       const commands = passive ? [] : expiry === "play" ? ["play"] : ["play", "advance"];
@@ -2108,7 +2110,7 @@ const cases = [
       }]);
     });
   }],
-  ["keyboard_teach_promotion", async (browser, surface) => {
+  ...["Enter", "Space"].map(key => [`keyboard_teach_promotion_${key.toLowerCase()}`, async (browser, surface) => {
     const fen = "4k3/8/8/8/8/8/p6K/8 b - - 0 1";
     const card = { ...openingCard(fen, "teach"), color: "black" };
     card.opening.guide = "a2a1q";
@@ -2130,18 +2132,29 @@ const cases = [
       for (let i = 0; i < 6; i++) await page.keyboard.press("ArrowUp");
       await page.keyboard.press("Enter");
       await page.keyboard.press("ArrowUp");
-      await page.keyboard.press("Space");
+      await page.keyboard.down(key);
       const queen = button(page, "Queen");
       await queen.waitFor();
       assert.ok(await queen.evaluate(element => document.activeElement === element));
       assert.deepEqual(writes, [], "Selecting a destination does not submit a promotion");
-      await page.keyboard.press("Enter");
+      await page.evaluate(() => {
+        window.promotionClicks = 0;
+        document.addEventListener("click", event => {
+          if (event.target.closest('[aria-label="Piece to promote to"]')) window.promotionClicks++;
+        }, true);
+      });
+      await page.keyboard.down(key);
+      await page.keyboard.up(key);
+      assert.equal(await page.evaluate(() => window.promotionClicks), 0, "A held board key cannot click the promoted piece");
+      assert.ok(await queen.evaluate(element => document.activeElement === element));
+      assert.deepEqual(writes, []);
+      await page.keyboard.press(key);
       await status(page, "Good").waitFor();
       assert.deepEqual(writes[0], ["/api/study/opening-line", {
         dataset, run: 7, revision: 0, action: { kind: "play", movement: "a2a1q" },
       }]);
     });
-  }],
+  }]),
   ...["teach", "correction"].map(mode => [`departure_promotion_${mode}`, async (browser, surface) => {
     const fen = "4k3/8/8/8/8/8/p6K/8 b - - 0 1";
     const guided = mode === "teach";

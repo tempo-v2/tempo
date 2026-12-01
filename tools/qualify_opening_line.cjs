@@ -20,7 +20,7 @@ const piano = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "
 const knights = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5", "e1g1", "d7d6", "b1c3"];
 const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6", "c1e3"];
 const exercisePath = "**/api/study/opening-line";
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "drill"];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill"];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -99,14 +99,19 @@ async function fixture(name, mobile, run) {
       await pause(20);
     }
     await api("settings/new-openings", { paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0 });
-    const route = name === "screenshot-context" ? fantasy : piano;
-    const saved = await api("openings", { name: "Context qualification", color: "white", route: { fen: "", moves: route } });
+    const blackArrival = name === "retained-arrival";
+    if (blackArrival) await api("settings/opening-playback", { delay_ms: 750 });
+    const route = blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy : piano;
+    const saved = await api("openings", {
+      name: "Context qualification", color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
+    });
     if (name === "italian") await api("openings", {
       name: "Two Knights qualification", color: "white", route: { fen: "", moves: knights }, source_opening: saved.id,
     });
     const routes = name === "italian" ? [piano, knights] : [route];
-    const targets = routes.map(moves => positionKey(position(moves, 6).fen()));
-    const learned = [...new Set(routes.flatMap(moves => [0, 2, 4, 6].map(ply => positionKey(position(moves, ply).fen()))))];
+    const targets = routes.map(moves => positionKey(position(moves, blackArrival ? 1 : 6).fen()));
+    const prefixPlies = blackArrival ? [1] : [0, 2, 4, 6];
+    const learned = [...new Set(routes.flatMap(moves => prefixPlies.map(ply => positionKey(position(moves, ply).fen()))))];
     const seed = sqlite(database, `now=int(time.time())
 assert con.execute('SELECT count(*) FROM attempts').fetchone()[0]==0
 assert con.execute('SELECT count(*) FROM games').fetchone()[0]==0
@@ -261,6 +266,48 @@ async function journey(browser, name, mobile) {
       if (view?.kind === "opening" && view.activity_mode !== "opening_line") wrongViews.push(view);
     });
     try {
+      if (name === "retained-arrival") {
+        // Sample the first rendered board on navigation, even if resume then
+        // changes it before the learner can make a move.
+        await page.addInitScript(() => {
+          function sample() {
+            const board = document.querySelector("cg-board");
+            const pawn = [...board?.querySelectorAll("piece.white.pawn") ?? []]
+              .find(piece => ["e2", "e4"].includes(piece.cgKey));
+            if (pawn) window.firstOpeningPawn = pawn.cgKey;
+            else requestAnimationFrame(sample);
+          }
+          requestAnimationFrame(sample);
+        });
+        const next = page.waitForResponse(response => response.url().endsWith("/api/study/next") && response.ok());
+        await page.goto(origin);
+        const issued = await (await next).json();
+        const start = new Chess();
+        const prompt = position(route, 1);
+        assert.deepEqual(issued.opening.arrival, { fen: start.fen(), moves: ["e2e4"] });
+        await page.waitForFunction(() => window.firstOpeningPawn !== undefined);
+        assert.equal(await page.evaluate(() => window.firstOpeningPawn), "e2", "Fresh issuance shows the opponent move");
+        await ready(page, "Your move");
+        await sameBoard(page, prompt);
+
+        const effects = snapshot(database);
+        const current = page.waitForResponse(response => response.url().endsWith("/api/study") && response.ok());
+        await page.reload();
+        const restored = await (await current).json();
+        await page.waitForFunction(() => window.firstOpeningPawn !== undefined);
+        assert.equal(await page.evaluate(() => window.firstOpeningPawn), "e4", "Restored Current mounts its settled position");
+        assert.equal(restored.opening.arrival, undefined);
+        assert.equal(restored.opening.run, issued.opening.run);
+        assert.equal(restored.fen, issued.fen);
+        await ready(page, "Your move");
+        assert.deepEqual(await api("study/next", { after: null, dataset: restored.dataset }), restored,
+          "Next also delivers settled Current if another request already issued the run");
+        assert.deepEqual(snapshot(database), effects);
+        assert.deepEqual(commands, []);
+        assert.deepEqual(forbidden, []);
+        assert.deepEqual(faults, []);
+        return;
+      }
       if (name === "recovery-isolation") {
         const issued = await api("study/next", { after: null });
         const foreign = "another-dataset";

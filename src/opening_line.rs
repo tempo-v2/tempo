@@ -97,7 +97,6 @@ struct Exercise {
     context_version: String,
     steps: Vec<session::Step>,
     content: Vec<Option<Content>>,
-    arrival: Option<chess::Route>,
 }
 
 struct Run {
@@ -148,7 +147,7 @@ fn read_content(db: &Connection, repertoire: &str, position: &str) -> Result<Opt
 
 /// Interpret only the already parsed, saved prefix for this addressed card.
 /// There is no repertoire scan and no source-specific routing policy here.
-fn hydrate(db: &Connection, card: &str) -> Result<Exercise> {
+fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route>)> {
     let row = db
         .query_row(
             "SELECT title,color,fen,position_id,repertoire_id,answer_version,answers,context,
@@ -242,15 +241,17 @@ fn hydrate(db: &Connection, card: &str) -> Result<Exercise> {
         introduced,
     }));
     ensure!(steps.len() <= chess::MAX_PLIES / 2 + 1, ContextUnavailable);
-    Ok(Exercise {
-        title,
-        color,
-        repertoire,
-        context_version: chess::id(&[&context]),
-        steps,
-        content,
+    Ok((
+        Exercise {
+            title,
+            color,
+            repertoire,
+            context_version: chess::id(&[&context]),
+            steps,
+            content,
+        },
         arrival,
-    })
+    ))
 }
 
 fn covered(db: &Connection, exercise: &Exercise, index: usize, day: &str) -> Result<bool> {
@@ -287,7 +288,7 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
     ensure!(work > 0 && !has_current(db)?, Conflict::Attempt);
     // Hydration is fallible before any writes. A caller rollback also abandons
     // its selection ticket; missing context never becomes a direct-card test.
-    let exercise = hydrate(db, card)?;
+    let (exercise, arrival) = hydrate(db, card)?;
     let encoded = serde_json::to_string(&exercise)?;
     ensure!(encoded.len() <= MAX_EXERCISE_BYTES, ContextUnavailable);
     let day = learning::day_at(now)?;
@@ -319,6 +320,7 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
             assessment: None,
             settled: false,
         },
+        arrival,
     )
 }
 
@@ -347,7 +349,7 @@ fn load(db: &Connection) -> Result<Option<Run>> {
     .transpose()
 }
 
-fn project(db: &Connection, run: Run) -> Result<Review> {
+fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<Review> {
     let state = &run.state;
     let step = &run.exercise.steps[state.index];
     let mut board = chess::position(&step.fen)?;
@@ -393,9 +395,7 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
                 feedback,
                 assessment: run.assessment,
                 guide,
-                arrival: (state.phase == Phase::Prompt && state.revision == 0)
-                    .then_some(run.exercise.arrival)
-                    .flatten(),
+                arrival,
             },
         },
     })
@@ -492,7 +492,7 @@ pub fn current_at(db: &Connection, now: i64) -> Result<Option<Review>> {
         run.state.feedback = None;
         run.assessment = None;
     }
-    project(db, run).map(Some)
+    project(db, run, None).map(Some)
 }
 
 pub fn has_current(db: &Connection) -> Result<bool> {
@@ -697,7 +697,7 @@ pub fn apply(
         db.execute("DELETE FROM opening_session_current WHERE run=?1", [run.id])?;
         Value::Null
     } else {
-        serde_json::to_value(project(db, run)?)?
+        serde_json::to_value(project(db, run, None)?)?
     };
     let reply = serde_json::json!({ "dataset":input.dataset,"run":input.run,"revision":input.revision,
         "action":input.action,"view":view });

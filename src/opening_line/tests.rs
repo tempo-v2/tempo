@@ -680,10 +680,41 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         }));
         let issued = f.start(id)?;
         assert_eq!(issued["opening"]["arrival"]["moves"], json!(["e2e4"]));
+        // Retained run JSON from the former writer can still contain arrival.
+        f.db.execute(
+            "UPDATE opening_session_run SET exercise=json_set(exercise,'$.arrival',json(?2))
+             WHERE id=?1",
+            (
+                issued["opening"]["run"].as_i64().unwrap(),
+                issued["opening"]["arrival"].to_string(),
+            ),
+        )?;
+        let mut settled = issued.clone();
+        settled["opening"]
+            .as_object_mut()
+            .unwrap()
+            .remove("arrival");
+        let writes = f.db.total_changes();
+        let dataset = db::dataset(&f.db)?;
         assert_eq!(
             serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?,
-            issued
+            settled
         );
+        assert_eq!(
+            serde_json::to_value(
+                crate::review::next_at(
+                    &mut f.db,
+                    crate::study::Next {
+                        dataset: Some(dataset),
+                        after: None,
+                    },
+                    f.now,
+                )?
+                .unwrap()
+            )?,
+            settled
+        );
+        assert_eq!(f.db.total_changes(), writes);
         let command = f.input(&issued, json!({"kind":"play","movement":movement}));
         let accepted = f.command(command.clone())?.reply;
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
