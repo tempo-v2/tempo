@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
@@ -6,11 +6,10 @@ import {
   resolveOpeningAction,
   resolveOpeningLeave, saveOpeningAction,
 } from "./answer-journal.js";
-import { ChessBoard, play } from "./board.jsx";
+import { ChessBoard, play, useBoardPlayback } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { openingPause } from "./opening_playback.js";
-import { PieceGlideContext } from "./piece_glide.js";
 import { moveCue } from "./sounds.js";
 
 const phases = ["prompt", "accepted", "correction", "complete", "changed"];
@@ -237,42 +236,6 @@ export function openingActionDelivery(intent, card, onStaleDataset) {
   };
 }
 
-function playbackSteps(fen, moves, color) {
-  const game = new Chess(fen);
-  return moves.map(uci => {
-    const move = play(game, uci);
-    return {
-      fen: game.fen(), lastMove: [move.from, move.to],
-      cue: moveCue(move, game, move.color === color[0] ? "move-self" : "move-opponent"),
-    };
-  });
-}
-
-function presentation(card, previous) {
-  const { revision, phase, arrival, feedback } = card.opening;
-  const viewFen = card.fen;
-  if (!previous) {
-    return {
-      revision, phase, viewFen, fen: arrival?.fen ?? viewFen, lastMove: null, motionDuration: null,
-      steps: arrival ? playbackSteps(arrival.fen, arrival.moves, card.color) : [],
-    };
-  }
-  // Only contiguous feedback that starts at the board's position (or whose
-  // first move is already staged locally) gets playback and sound.
-  const successor = revision === previous.revision + 1;
-  const steps = successor && feedback?.moves.length ? playbackSteps(feedback.before, feedback.moves, card.color) : [];
-  if (steps.length) {
-    if (sameBoard(steps[0].fen, previous.fen)) steps.shift();
-    else if (!sameBoard(feedback.before, previous.fen)) steps.length = 0;
-  }
-  if (!steps.length && !sameBoard(previous.fen, viewFen)) {
-    // Reconcile any other authoritative position silently before the
-    // mounted board can accept input or continue.
-    steps.push({ fen: viewFen, lastMove: null });
-  }
-  return { ...previous, revision, phase, viewFen, steps, submitted: null };
-}
-
 function departureShapes(guideShapes, movement) {
   const [played, ring] = moveShapes(movement, "red");
   const guide = guideShapes[0];
@@ -338,9 +301,6 @@ export function OpeningLineBoard({
 }) {
   const line = card.opening;
   const [promotionTarget, setPromotionTarget] = useState(null);
-  const [cursor, setCursor] = useState(() => presentation(card));
-  const pieceGlideMs = useContext(PieceGlideContext);
-  const [visible, setVisible] = useState(!document.hidden);
   const auto = useRef(null);
   const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
@@ -354,25 +314,28 @@ export function OpeningLineBoard({
     target?.scrollIntoView({ block: "nearest" });
   }, []);
   const feedback = line.feedback;
-  const held = !visible || overlay;
-  const label = useOpeningLabel(card.dataset, line.run, !held);
-  const animating = cursor.motionDuration !== null;
-  // The renderer captures the duration when the movement starts. Keep its
-  // input and the settlement timer aligned when settings change mid-move.
-  const motionDuration = cursor.motionDuration ?? pieceGlideMs;
-  const moving = animating || cursor.steps.length > 0;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
   const replay = ["replay", "show"].includes(line.role);
   const interactive = line.phase === "prompt" && !replay || correction;
-  const locked = held || blocked || moving || !interactive || Boolean(cursor.submitted);
-  const playbackDelay = playbackDelayMs ?? openingPause.min;
+  const { arrival } = line;
+  const motion = useBoardPlayback({
+    identity: `opening/${card.dataset}/${line.run}`, revision: line.revision,
+    version: line.phase, source: card, fen: card.fen,
+    playback: arrival ? { before: arrival.fen, moves: arrival.moves, reset: true }
+      : feedback ? { before: feedback.before, moves: feedback.moves, reset: false } : null,
+  }, {
+    pauseMs: playbackDelayMs ?? openingPause.min, overlay, blocked,
+    onStep: step => {
+      alignOpeningBoard();
+      if (step.move) sounds.play(moveCue(step.move, new Chess(step.fen),
+        step.move.color === card.color[0] ? "move-self" : "move-opponent"));
+    },
+  });
+  const { held, moving, animating } = motion;
+  const label = useOpeningLabel(card.dataset, line.run, !held);
+  const locked = held || blocked || moving || !interactive || motion.previewed;
 
-  useEffect(() => {
-    const update = () => setVisible(!document.hidden);
-    document.addEventListener("visibilitychange", update);
-    return () => document.removeEventListener("visibilitychange", update);
-  }, []);
   useLayoutEffect(() => {
     if (held) sounds.cancel();
   }, [held, sounds]);
@@ -387,30 +350,6 @@ export function OpeningLineBoard({
     observer.observe(boardRegion);
     return () => observer.disconnect();
   }, [alignOpeningBoard, locked, line.revision]);
-
-  useLayoutEffect(() => {
-    if (held || (!animating && (!cursor.steps.length || blocked))) return;
-    let timer;
-    let frame;
-    if (animating) {
-      // The board applies the FEN in a child layout effect. Allow a frame
-      // for the renderer before timing the full movement window.
-      frame = requestAnimationFrame(() => {
-        timer = setTimeout(() => {
-          frame = requestAnimationFrame(() => setCursor({ ...cursor, motionDuration: null }));
-        }, motionDuration);
-      });
-    } else {
-      timer = setTimeout(() => {
-        if (document.hidden) return;
-        alignOpeningBoard();
-        const [step, ...steps] = cursor.steps;
-        if (step.cue) sounds.play(step.cue);
-        setCursor({ ...cursor, ...step, steps, motionDuration });
-      }, playbackDelay);
-    }
-    return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
-  }, [alignOpeningBoard, cursor, animating, motionDuration, held, blocked, playbackDelay, sounds]);
 
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || blocked || held || moving ||
@@ -435,25 +374,13 @@ export function OpeningLineBoard({
   }, [completionReady, completionPauseMs, line.revision]);
 
   const answeredPrefix = line.phase === "accepted" && line.revision !== replayResultRevision.current;
-  const departure = useGameDeparture(card, !held && !moving && !cursor.submitted &&
+  const departure = useGameDeparture(card, !held && !moving && !motion.previewed &&
     (correction || line.role === "teach" || answeredPrefix || complete));
 
-  // React restarts this render before committing its children. Board never
-  // receives the receipt's final FEN ahead of the presentation cursor.
-  if (cursor.revision !== line.revision || cursor.phase !== line.phase || cursor.viewFen !== card.fen ||
-      (cursor.submitted && cursor.submitted !== card)) {
-    setCursor(presentation(card, cursor));
-    return null;
-  }
-
-  const game = new Chess(cursor.fen);
   const acceptMove = movement => {
-    if (locked || submittedCard.current === card || (correction && movement !== line.guide)) return;
+    if (locked || submittedCard.current === card || (correction && movement !== line.guide) ||
+        !motion.preview(movement)) return;
     submittedCard.current = card;
-    alignOpeningBoard();
-    const [step] = playbackSteps(card.fen, [movement], card.color);
-    sounds.play(step.cue);
-    setCursor({ ...cursor, ...step, motionDuration, submitted: card });
     send({ kind: "play", movement });
   };
   const shown = line.guide ?? feedback?.shown;
@@ -461,18 +388,17 @@ export function OpeningLineBoard({
   const instruction = moving || replay ? "Playing the line" : line.role === "teach"
     ? `Play ${play(new Chess(card.fen), shown).san}`
     : line.phase === "prompt" ? "Your move" : null;
-  const drawDeparture = departure && !moving && sameBoard(cursor.fen, feedback?.before ?? card.fen);
+  const drawDeparture = departure && !moving && sameBoard(motion.fen, feedback?.before ?? card.fen);
   const guideShapes = shown && !moving && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
   const shapes = drawDeparture ? departureShapes(guideShapes, departure.movement) : guideShapes;
-  const board = <ChessBoard game={game} legal={correction ? [line.guide] : card.legal} orientation={card.color}
-    identity={`opening/${card.dataset}/${line.run}`} locked={locked}
-    animationDurationMs={motionDuration}
-    lastMove={cursor.lastMove}
+  const { key, ...boardProps } = motion.boardProps;
+  const board = <ChessBoard key={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color}
+    locked={locked}
     promotionTarget={promotionTarget} shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
-    disabled={blocked || held || animating || Boolean(cursor.steps.length)}
+    disabled={blocked || held || animating || motion.queued}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
   const openingBoard = <div ref={openingBoardRegion}>
     <div className="opening-board-heading" ref={openingHeader}>

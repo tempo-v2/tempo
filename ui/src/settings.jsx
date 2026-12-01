@@ -37,7 +37,7 @@ function InstallationSettings({ openingPlayback }) {
   }), [readAttempt]);
   const [readError, setReadError] = useState("");
   return <>
-    <TimingSetting label="Opening move pause" description="Wait before each automatic opening move in Study."
+    <TimingSetting label="Opening move pause" description="Wait before each automatic opening move in Study and Drill."
       range={openingPause} value={openingPlayback.delay} save={openingPlayback.save}
       saving={openingPlayback.saving} readError={openingPlayback.readError} reload={openingPlayback.reload} />
     <DailyQueueSettings />
