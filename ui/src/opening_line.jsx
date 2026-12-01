@@ -171,15 +171,15 @@ async function postOpeningAction(entry) {
   }
 }
 
-async function deliverOpeningLeave(entry, key, onStaleDataset) {
+async function deliverOpeningLeave(entry, key) {
   const { intent } = entry;
   if (knownOpeningLeave(intent)) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
   // A journal cursor can outlive the entry it read during another mount.
   if (!resolvedOpeningActions.has(key) && !await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
-  return settleOpeningAction(entry, key, false, onStaleDataset);
+  return settleOpeningAction(entry, key, false);
 }
 
-async function settleOpeningAction(entry, key, recovering, onStaleDataset) {
+async function settleOpeningAction(entry, key, recovering) {
   const { intent } = entry;
   if (!resolvedOpeningActions.has(key)) {
     // Recovery may have read an entry while another mount was settling it.
@@ -187,7 +187,10 @@ async function settleOpeningAction(entry, key, recovering, onStaleDataset) {
     resolvedOpeningActions.set(key, await postOpeningAction(entry));
   }
   const view = resolvedOpeningActions.get(key);
-  if (view === staleOpeningDataset) onStaleDataset?.(intent.dataset);
+  if (view === staleOpeningDataset) {
+    resolvedOpeningActions.delete(key);
+    return view;
+  }
   if (view === null) {
     resolvedOpeningActions.delete(key);
     return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
@@ -206,8 +209,8 @@ export async function deliverOpeningAction(entry, recovering = false, onStaleDat
   const key = JSON.stringify([dataset, run, revision, action.kind, action.movement ?? ""]);
   let delivery = openingDeliveries.get(key);
   if (!delivery) {
-    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key, onStaleDataset)
-      : settleOpeningAction(entry, key, recovering, onStaleDataset);
+    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key)
+      : settleOpeningAction(entry, key, recovering);
     delivery = operation.finally(() => openingDeliveries.delete(key));
     openingDeliveries.set(key, delivery);
   }

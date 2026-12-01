@@ -198,21 +198,6 @@ pub fn work(db: &Connection, attempt: i64) -> Result<Option<i64>> {
         .optional()?)
 }
 
-/// A legacy attempt may predate issued-answer snapshots. Preserve its
-/// original answer set before a catalog revision takes effect on new work.
-pub(crate) fn preserve_issued_answers(
-    db: &Connection,
-    card: &str,
-    answers: &[String],
-) -> Result<()> {
-    db.execute(
-        "UPDATE attempts SET issued_answers=?2 WHERE id=(SELECT active FROM study) AND card_id=?1
-         AND result IS NULL AND issued_answers IS NULL",
-        params![card, serde_json::to_string(answers)?],
-    )?;
-    Ok(())
-}
-
 fn reject_external_assessment(db: &Connection, attempt: i64) -> Result<()> {
     ensure!(
         !db.query_row(
@@ -266,8 +251,9 @@ pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerSta
     let action = input.action.canonical(&fen)?;
     let (card, answers): (String, String) = db
         .query_row(
-            "SELECT a.card_id,coalesce(a.issued_answers,c.answers) FROM attempts a
-             JOIN cards c ON c.id=a.card_id WHERE a.id=?1 AND c.kind='tactic'",
+            "SELECT a.card_id,a.issued_answers FROM attempts a
+             JOIN cards c ON c.id=a.card_id
+             WHERE a.id=?1 AND c.kind='tactic' AND a.issued_answers IS NOT NULL",
             [input.attempt],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

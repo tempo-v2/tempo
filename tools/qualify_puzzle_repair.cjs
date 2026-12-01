@@ -173,6 +173,14 @@ async function qualify() {
     const retrySaved = page.getByRole("button", { name: "Retry saved command", exact: true });
     await retrySaved.waitFor();
     await page.getByRole("status").filter({ hasText: "A saved Study command is still pending." }).waitFor();
+    await page.getByRole("button", { name: "Reveal answer", exact: true }).and(page.locator(":enabled")).waitFor();
+    let next;
+    await until(async () => (next = await readStudy()) !== null);
+    assert.equal(next.puzzle.puzzle, corrected[0].puzzle);
+    assert.equal(next.puzzle.fen, corrected[0].route.fen);
+    assert.equal(next.puzzle.color, "white");
+    assert.equal(next.puzzle.step, 0);
+    assert.notEqual(next.attempt, old.attempt);
     assert.deepEqual(recovery, [
       { body: accepted.request, status: 200, json: accepted.accepted },
       { body: stale.intent, status: 503 },
@@ -184,6 +192,7 @@ async function qualify() {
     assert.equal(recovery[2].status, 409);
     assert.equal(recovery[2].json.code, "stale_attempt");
     await until(async () => JSON.stringify(await journal(page)) === JSON.stringify([captureKey, unrelatedKey]));
+    await retrySaved.waitFor({ state: "hidden" });
     const captureDialog = page.getByRole("dialog", { name: "Capture puzzle" });
     await page.locator("header").getByRole("button", { name: "Capture", exact: true }).click();
     let resentOversized = false;
@@ -201,14 +210,7 @@ async function qualify() {
     await captureDialog.getByRole("button", { name: "Close", exact: true }).click();
     await until(async () => JSON.stringify(await journal(page)) === JSON.stringify([unrelatedKey]));
 
-    let next;
-    await until(async () => (next = await readStudy()) !== null);
-    assert.ok(corrected.some(item => item.puzzle === next.puzzle.puzzle));
-    assert.equal(next.puzzle.puzzle, corrected[0].puzzle);
-    assert.equal(next.puzzle.fen, corrected[0].route.fen);
-    assert.equal(next.puzzle.color, "white");
-    assert.equal(next.puzzle.step, 0);
-    assert.notEqual(next.attempt, old.attempt);
+    assert.deepEqual(await readStudy(), next);
     console.log("Verified mounted Study replay of an old intermediate receipt, transient journal retention, permanent invalidation, oversized predecessor Capture receipt recovery, and corrected issuance after schema-37 repair.");
   } finally {
     await browser?.close();
