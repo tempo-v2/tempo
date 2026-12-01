@@ -48,7 +48,7 @@ pub enum Reader {
     RepertoireSimilarity,
     RepertoireChoice,
     FeedbackRepertoires,
-    CaptureContext,
+    ApplicationContext,
     GameFeedback,
     OpeningMissPreview,
     OpeningMissReceipt,

@@ -435,10 +435,10 @@ impl SaveTactic {
     }
 }
 
-store_capability!(CaptureContext, Query<(), Value>, queries::capture_context, database);
+store_capability!(ApplicationContext, Query<(), Value>, queries::application_context, database);
 
-impl CaptureContext {
-    pub(super) async fn capture_context(&self) -> ViewResult {
+impl ApplicationContext {
+    pub(super) async fn application_context(&self) -> ViewResult {
         self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }

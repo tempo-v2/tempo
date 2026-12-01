@@ -1,4 +1,4 @@
-import { isMove } from "./answer-journal.js";
+import { admitStudyDecision, isMove, SavedStudyDecision } from "./answer-journal.js";
 
 function openJournal() {
   return new Promise((resolve, reject) => {
@@ -49,9 +49,17 @@ function commandKey(scope, command) {
   throw new Error("The saved puzzle command is invalid.");
 }
 
-export function savePuzzleCommand(scope, command) {
+export async function savePuzzleCommand(scope, command, guardDecision = false) {
   const key = commandKey(scope, command);
-  return pending("readwrite", (store, transaction) => {
+  let admitted = !guardDecision;
+  await pending("readwrite", (store, transaction) => {
+    if (guardDecision) {
+      admitStudyDecision(store, key.slice(0, 5), key, () => {
+        store.put(command, key);
+        admitted = true;
+      });
+      return;
+    }
     const prior = store.get(key);
     prior.onsuccess = () => {
       if (!prior.result) {
@@ -59,12 +67,13 @@ export function savePuzzleCommand(scope, command) {
       } else if (command.kind === "start") {
         const { puzzle, revision, practice } = prior.result.intent;
         const intent = command.intent;
-        if (puzzle !== intent.puzzle || revision !== intent.revision || practice !== intent.practice) {
+        if (intent.puzzle !== puzzle || intent.revision !== revision || intent.practice !== practice) {
           transaction.abort();
         }
       }
     };
   });
+  if (!admitted) throw new SavedStudyDecision();
 }
 
 export function resolvePuzzleCommand(scope, command) {
@@ -72,18 +81,28 @@ export function resolvePuzzleCommand(scope, command) {
   return pending("readwrite", (store) => store.delete(key));
 }
 
-export async function nextPuzzleCommand(scope, after) {
+export async function nextPuzzleCommand(scope, after, dataset, decision) {
   // The array prefix limits recovery to the mounting controller's surface.
-  const range = IDBKeyRange.bound(after ?? [scope], [scope, []], true, true);
+  const prefix = decision ? [scope, dataset, "move", decision.play, decision.step]
+    : dataset ? [scope, dataset] : [scope];
+  const range = IDBKeyRange.bound(after ?? prefix, [...prefix, []], true, true);
   const [command] = await pending("readonly", (store) => store.getAll(range, 1));
   return command ? { command, key: commandKey(scope, command) } : null;
 }
 
-export async function importPuzzleCommand(scope) {
+export async function importPuzzleCommand(scope, dataset, decision) {
   const key = `tempo.lichess.v1.${scope}`;
   const previous = sessionStorage.getItem(key);
   if (!previous) return;
-  await savePuzzleCommand(scope, JSON.parse(previous));
+  let command;
+  try { command = JSON.parse(previous); }
+  catch (error) {
+    if (!decision) throw error;
+    return;
+  }
+  if (dataset && command?.intent?.dataset !== dataset) return;
+  if (decision && (command.intent.play !== decision.play || command.intent.step !== decision.step)) return;
+  await savePuzzleCommand(scope, command);
   if (sessionStorage.getItem(key) === previous) sessionStorage.removeItem(key);
 }
 

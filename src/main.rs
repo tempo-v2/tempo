@@ -505,8 +505,8 @@ async fn save_tactic(
         .await
 }
 
-async fn capture_context(State(api): State<application::CaptureContext>) -> ViewResult {
-    api.capture_context().await
+async fn application_context(State(api): State<application::ApplicationContext>) -> ViewResult {
+    api.application_context().await
 }
 
 async fn prepare_book_misses(
@@ -1261,7 +1261,8 @@ fn common_routes(app: &App) -> Router<App> {
             get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),
         )
         .route("/api/tactics", get(tactics))
-        .route("/api/tactics/capture-context", get(capture_context))
+        .route("/api/context", get(application_context))
+        .route("/api/tactics/capture-context", get(application_context))
         .route(
             "/api/tactics/capture-receipts/{request}",
             get(capture_receipt),
