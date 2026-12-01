@@ -2950,6 +2950,37 @@ const cases = [
       assert.deepEqual(writes.map(([, intent]) => intent), [failed, later, failed]);
     });
   }]),
+  ["tactics_resumes_deferred_receipts_after_selected_read_retry", async (browser, surface) => {
+    const release = Promise.withResolvers();
+    const earlier = moveIntent();
+    const unrelated = { ...earlier, play: 12 };
+    const db = "tempo-puzzle-command-journal";
+    const key = intent => ["tactics", dataset, "move", intent.play, intent.step, "reveal"];
+    let reads = 0;
+    const fixture = { card: single(), session: { dataset, play: earlier.play, revision: "feedback-v1", theme: "mix" },
+      gets: { "/api/tactics/plays/11": async route => {
+        if (++reads === 1) {
+          await release.promise;
+          return route.fulfill({ status: 503, json: { error: "Selected play unavailable" } });
+        }
+        return route.fulfill({ json: puzzle(longer, 2, null, "first") });
+      } },
+      posts: { "/api/tactics/plays/move": route => route.fulfill({ status: 409, json: { code: "stale_attempt" } }) },
+    };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      for (const intent of [earlier, unrelated]) {
+        await writeStudyJournal(page, "pending", key(intent), { kind: "move", intent }, db);
+      }
+      await button(page, "Tactics").click();
+      await waitForJournalAcknowledgement(page, "pending", key(unrelated), db);
+      release.resolve();
+      await page.getByText("Selected play unavailable").waitFor();
+      assert.deepEqual(writes.map(([, intent]) => intent), [unrelated]);
+      await button(page, "Retry").click();
+      await waitForJournalAcknowledgement(page, "pending", key(earlier), db);
+      assert.deepEqual(writes.map(([, intent]) => intent), [unrelated, earlier]);
+    });
+  }],
   ["tactics_restarts_a_completed_scan_to_discover_earlier_keys", async (browser, surface) => {
     const first = { ...moveIntent(), play: 200 };
     const laterSaved = { ...moveIntent(), play: 100 };

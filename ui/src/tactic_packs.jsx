@@ -420,6 +420,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           const active = showRecoveredPlay(read.view, signal);
           claim.step = pending?.step ?? (active && !active.result ? active.step : null);
           finishRead();
+          if (sweep?.waitingForPlay && sweep.dataset === claim.dataset && sweep.deferredPlay === claim.play) {
+            sweep.waitingForPlay = false;
+            complete = false;
+            scheduleRecovery();
+          }
           onResumed?.();
           onResumed = undefined;
           if (!active) {
@@ -551,6 +556,19 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         const scan = sweep;
         const canPresent = () => !signal.aborted && presentationRevision.current === scan.revision;
+        const pendingDeferredClaim = () => scan.deferredPlay !== undefined &&
+          claimedPlay?.dataset === dataset && claimedPlay.play === scan.deferredPlay &&
+          claimedPlay.step === undefined ? claimedPlay : null;
+        const pendingClaim = pendingDeferredClaim();
+        if (pendingClaim) {
+          await pendingClaim.ready;
+          if (!signal.aborted && pendingDeferredClaim() === pendingClaim) {
+            // Keep this range until an addressed retry establishes the active step.
+            scan.waitingForPlay = true;
+            complete = true;
+          }
+          return;
+        }
         function skip(command, key) {
           const { kind, intent } = command;
           if (kind === "start" && intent.dataset === scan.saved?.dataset && intent.request === scan.saved.request) {
@@ -559,7 +577,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           if (kind === "move" && intent.dataset === claimedPlay?.dataset && intent.play === claimedPlay.play) {
             if (claimedPlay.step === undefined) {
               if (scan.deferredPlay === undefined) {
-                if (scan.deferred?.claim !== claimedPlay) scan.deferred = { claim: claimedPlay, first: key, last: key };
+                if (scan.deferred?.play !== claimedPlay.play) scan.deferred = { play: claimedPlay.play, first: key, last: key };
                 else {
                   if (indexedDB.cmp(key, scan.deferred.first) < 0) scan.deferred.first = key;
                   if (indexedDB.cmp(key, scan.deferred.last) > 0) scan.deferred.last = key;
@@ -578,7 +596,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         const done = await recoverPuzzleActions("tactics", {
           dataset, skip, signal, page: scan.page, play: scan.deferredPlay,
-          authorized: () => visible() && contextDataset.current === dataset,
+          authorized: () => visible() && contextDataset.current === dataset && !pendingDeferredClaim(),
           onAccepted: reply => {
             if (!canPresent()) return;
             scan.multiple ||= Boolean(scan.recovered && scan.recovered.play !== reply.play);
@@ -595,10 +613,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         if (!done) return;
         // Revisit only the addressed play after its read has determined the active step.
         if (scan.deferred && scan.deferredPlay === undefined) {
-          const { claim, first, last } = scan.deferred;
-          await claim.ready;
-          if (signal.aborted) return;
-          scan.deferredPlay = claim.play;
+          const { play, first, last } = scan.deferred;
+          scan.deferredPlay = play;
           scan.page = { first, last };
           return;
         }
@@ -645,7 +661,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       }
       // A completed pass is a snapshot of the work it saw. Other tabs may
       // have since added an earlier journal key.
-      if (complete) sweep = undefined;
+      if (complete || sweep?.deferred) sweep = undefined;
       complete = false;
       const saved = savedPackSession();
       const address = currentView.current ?? saved;
