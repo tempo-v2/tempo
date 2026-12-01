@@ -195,6 +195,39 @@ async function sameBoard(page, game) {
   await page.waitForFunction(expected => JSON.stringify([...document.querySelectorAll("cg-board piece:not(.fading)")]
     .map(piece => [piece.cgKey, piece.cgPiece]).sort()) === JSON.stringify(expected), expected);
 }
+async function trackDrillMotion(page, squares) {
+  await page.evaluate(squares => {
+    const trace = { frames: [] };
+    window.drillMotion = trace;
+    function record(at) {
+      if (window.drillMotion !== trace) return;
+      const board = document.querySelector("cg-board");
+      if (board) {
+        const bounds = board.getBoundingClientRect();
+        const pieces = [...board.querySelectorAll("piece:not(.fading)")];
+        const control = [...document.querySelectorAll("button")].find(button => button.textContent === "Show move");
+        const ranks = squares.map(pair => {
+          const piece = pieces.find(piece => pair.includes(piece.cgKey));
+          return piece ? (piece.getBoundingClientRect().top - bounds.top) / (bounds.height / 8) : null;
+        });
+        trace.frames.push({ at, ranks, animating: Boolean(board.querySelector("piece.anim")),
+          locked: !control || control.disabled });
+        trace.board ??= board;
+      }
+      requestAnimationFrame(record);
+    }
+    requestAnimationFrame(record);
+  }, squares);
+}
+
+function assertMonotonePly(values, from, to) {
+  const travel = values.filter(value => value !== null).map(rank => (rank - from) / (to - from));
+  assert.ok(travel.some(ratio => ratio > .02 && ratio < .98), "The piece must visibly travel between squares");
+  assert.ok(travel.every((ratio, i) => !i || ratio >= travel[i - 1] - .005),
+    "The piece must move forward once: " + JSON.stringify(travel));
+  assert.ok(Math.abs(travel.at(-1) - 1) < .005, JSON.stringify(travel));
+}
+
 async function cleanControls(page) {
   for (const label of ["Review move", "Review after answer", "Review after line", "View source game",
     "Skip to your move", "Show solution", "Back to result", "Repeat this line", "Next move"]) {
@@ -210,7 +243,10 @@ async function journey(browser, name, mobile) {
       : { viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
-    await page.addInitScript(() => localStorage.setItem("tempo-v2-board-sounds", "false"));
+    await page.addInitScript(drill => {
+      localStorage.setItem("tempo-v2-board-sounds", "false");
+      if (drill) localStorage.setItem("tempo-v2-piece-glide-ms", "500");
+    }, name === "drill");
     const commands = [], forbidden = [], faults = [], wrongViews = [];
     page.on("pageerror", error => faults.push(error.message));
     page.on("request", request => {
@@ -298,6 +334,11 @@ async function journey(browser, name, mobile) {
       await page.goto(origin);
       await page.getByRole("heading", { name: "Context qualification · White", exact: true }).waitFor();
       if (name === "drill") {
+        await api("settings/opening-playback", { delay_ms: 500 });
+        const pauseReads = [];
+        page.on("response", response => {
+          if (response.url().endsWith("/api/settings/opening-playback") && response.ok()) pauseReads.push(response);
+        });
         await button(page, "Drill").click();
         await page.getByRole("button", {name: /Context qualification.*white/}).click();
         await page.getByText("Your move.", { exact: true }).waitFor();
@@ -307,25 +348,69 @@ async function journey(browser, name, mobile) {
         await sameBoard(page, new Chess());
         await button(page, "Show move").click();
         await page.getByText("Play e4", { exact: true }).waitFor();
-        let lost;
+        const previews = [["e2", "e4"], ["e7", "e5"]];
+        await trackDrillMotion(page, previews);
+        const accepted = Promise.withResolvers();
+        const releaseMove = Promise.withResolvers();
         await page.route("**/api/drill/move", async intercepted => {
-          const accepted = await intercepted.fetch();
-          assert.equal(accepted.status(), 200);
-          lost = { command: intercepted.request().postDataJSON(), view: await accepted.json() };
+          const response = await intercepted.fetch();
+          assert.equal(response.status(), 200);
+          accepted.resolve({ command: intercepted.request().postDataJSON(), view: await response.json() });
+          await releaseMove.promise;
           await intercepted.abort();
         }, { times: 1 });
         await move(page, route[0], false);
+        const lost = await accepted.promise;
+        // A network response is still withheld after the server has accepted
+        // the move. The real board must keep the learner's committed drop.
+        try {
+          await sameBoard(page, position(route, 1));
+          await page.waitForFunction(() => !document.querySelector("cg-board piece.anim"));
+          assert.equal(await button(page, "Show move").isDisabled(), true);
+        } finally {
+          releaseMove.resolve();
+        }
         await button(page, "Retry").waitFor();
+        await sameBoard(page, position(route, 1));
         const replayed = page.waitForResponse(response => response.url().endsWith("/api/drill/move"));
         await button(page, "Retry").click();
         const recovered = await replayed;
         assert.deepEqual(recovered.request().postDataJSON(), lost.command);
         assert.deepEqual(await recovered.json(), lost.view);
+        await page.locator("cg-board piece.black.pawn.anim").waitFor({ state: "attached" });
+        await page.evaluate(() => {
+          const key = "tempo-v2-piece-glide-ms";
+          localStorage.setItem(key, "80");
+          window.dispatchEvent(new StorageEvent("storage", { key, newValue: "80", storageArea: localStorage }));
+        });
+        await button(page, "Show move").and(page.locator(":enabled")).waitFor();
+        const trace = await page.evaluate(() => {
+          const { frames, board } = window.drillMotion;
+          delete window.drillMotion;
+          return { frames, replaced: board !== document.querySelector("cg-board") };
+        });
+        assert.equal(trace.replaced, false);
+        assertMonotonePly(trace.frames.map(frame => frame.ranks[0]), 6, 4);
+        assertMonotonePly(trace.frames.map(frame => frame.ranks[1]), 1, 3);
+        const reply = trace.frames.find(frame => frame.ranks[1] > 1.02);
+        const learnerSettled = trace.frames.find(frame => frame.ranks[0] <= 4.005 && !frame.animating);
+        assert.ok(reply.at - learnerSettled.at >= 450, "Drill must use the saved opening pause");
+        assert.equal(pauseReads.length, 1);
+        assert.equal((await pauseReads[0].json()).delay_ms, 500);
+        assert.ok(trace.frames.filter(frame => frame.animating).every(frame => frame.locked));
+        assert.deepEqual(lost.view.playback.moves, route.slice(0, 2));
+        assert.equal(lost.view.playback.before, new Chess().fen());
+        const restarted = page.waitForRequest(r => r.url().endsWith("/api/drill/restart"));
         for (const ply of [2, 4, 6]) {
           await sameBoard(page, position(route, ply));
+          await button(page, "Show move").and(page.locator(":enabled")).waitFor();
           await move(page, route[ply], false);
         }
         await page.getByText("Line complete", { exact: true }).waitFor();
+        const completed = Date.now();
+        assert.equal(await page.locator("cg-board piece.anim").count(), 0);
+        await restarted;
+        assert.ok(Date.now() - completed >= 850, "The restart pause must begin after the final move settles");
         await sameBoard(page, new Chess());
         assert.deepEqual(snapshot(database), before);
         // A queued but unintroduced root cuts off even introduced descendants.
@@ -336,16 +421,57 @@ async function journey(browser, name, mobile) {
         await api("openings", { name: "Queen pawn", color: "black", source_opening: black.id, route: { fen: "", moves: ["d2d4","d7d5"] } });
         sqlite(database, "con.execute(\"INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE color='black' AND kind='opening'\")\nprint('null')");
         await button(page, "Stop").click();
+        await trackDrillMotion(page, [["d2", "d4"], ["e2", "e4"]]);
         const blackStart = page.waitForResponse(r => r.url().endsWith("/api/drill/start"));
         await page.getByRole("button", {name: /\(black\)/}).click();
         const blackView = await (await blackStart).json();
         assert.equal(blackView.color, "black");
         assert.ok(["d2d4","e2e4"].includes(blackView.last_move));
+        assert.deepEqual(blackView.playback, { before: new Chess().fen(), moves: [blackView.last_move], reset: true });
         await sameBoard(page, position([blackView.last_move]));
+        await button(page, "Show move").and(page.locator(":enabled")).waitFor();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+        const arrival = await page.evaluate(() => {
+          const { frames } = window.drillMotion;
+          delete window.drillMotion;
+          return frames;
+        });
+        assertMonotonePly(arrival.map(frame => frame.ranks[Number(blackView.last_move === "e2e4")]), 1, 3);
+        assert.ok(arrival.filter(frame => frame.animating).every(frame => frame.locked));
         await move(page, blackView.last_move === "d2d4" ? "d7d5" : "c7c5", false, true);
         await page.getByText("Line complete", { exact: true }).waitFor();
+        const promotionFen = "1r5k/P7/8/8/8/8/8/7K w - - 0 1";
+        const promotion = await api("openings", {
+          name: "Promotion drill", color: "white", route: { fen: promotionFen, moves: ["a7b8n"] },
+        });
+        sqlite(database, `con.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM active_cards WHERE repertoire_id=?",(v,))
+print('null')`, promotion.id);
         await button(page, "Stop").click();
-        await page.getByRole("button", {name: /Context qualification.*white/}).waitFor();
+        await page.getByRole("button", {name: /Promotion drill.*white/}).click();
+        await button(page, "Show move").and(page.locator(":enabled")).waitFor();
+        const promotionReceived = Promise.withResolvers();
+        const releasePromotion = Promise.withResolvers();
+        await page.route("**/api/drill/move", async intercepted => {
+          const response = await intercepted.fetch();
+          promotionReceived.resolve(await response.json());
+          await releasePromotion.promise;
+          await intercepted.fulfill({ response });
+        }, { times: 1 });
+        try {
+          await move(page, "a7b8", false);
+          await button(page, "Knight").click();
+          assert.equal((await promotionReceived.promise).status, "complete");
+          const promoted = new Chess(promotionFen);
+          promoted.move({ from: "a7", to: "b8", promotion: "n" });
+          await sameBoard(page, promoted);
+          await page.waitForFunction(() => !document.querySelector("cg-board piece.anim, cg-board piece.fading"));
+          assert.equal(await page.locator("cg-board piece.pawn, cg-board piece.black.rook").count(), 0,
+            "The promoted piece replaces the dropped pawn and captured rook while delivery is pending");
+        } finally {
+          releasePromotion.resolve();
+        }
+        await page.getByText("Line complete", { exact: true }).waitFor();
+        await button(page, "Stop").click();
         // Leave while the server has started a session but its view is in transit.
         let releaseStart, receivedStart;
         const release = new Promise(resolve => { releaseStart = resolve; });
