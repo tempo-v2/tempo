@@ -82,6 +82,28 @@ command!(
     |db, settings| opening_playback::save(db, settings)
 );
 
+#[derive(Clone)]
+pub(crate) struct EditOpeningPreparation(PathBuf);
+
+impl EditOpeningPreparation {
+    pub(crate) fn new(database: PathBuf) -> Self {
+        Self(database)
+    }
+    pub(crate) fn execute(
+        &self,
+        input: crate::opening_edit::Edit,
+    ) -> Result<crate::opening_edit::Prepared> {
+        input.prepare(&db::Database::read(&self.0)?)
+    }
+}
+
+command!(
+    edit_opening,
+    crate::opening_edit::Prepared,
+    Value,
+    crate::opening_edit::apply
+);
+
 pub(crate) struct OpeningSave {
     pub(crate) plan: catalog::OpeningPlan,
     pub(crate) destination: Option<catalog::OpeningDestination>,

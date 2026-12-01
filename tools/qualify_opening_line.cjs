@@ -20,7 +20,7 @@ const piano = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "
 const knights = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5", "e1g1", "d7d6", "b1c3"];
 const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6", "c1e3"];
 const exercisePath = "**/api/study/opening-line";
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games"];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line"];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -247,7 +247,7 @@ async function journey(browser, name, mobile) {
     const context = await browser.newContext(mobile
       ? { viewport: phoneViewport, isMobile: true, hasTouch: true }
       : { viewport: { width: 1280, height: 900 } });
-    const page = await context.newPage();
+    let page = await context.newPage();
     page.setDefaultTimeout(8000);
     await page.addInitScript(drill => {
       localStorage.setItem("tempo-v2-board-sounds", "false");
@@ -267,6 +267,91 @@ async function journey(browser, name, mobile) {
       if (view?.kind === "opening" && view.activity_mode !== "opening_line") wrongViews.push(view);
     });
     try {
+      if (name === "edit-line") {
+        // A failed optional preview for a sibling must leave this line editable.
+        await page.route("**/api/openings", async intercepted => {
+          const response = await intercepted.fetch();
+          const rows = await response.json();
+          await intercepted.fulfill({ json: [...rows, { ...rows[0], id: "other", name: "Other line",
+            route: { fen: "invalid preview", moves: [] } }] });
+        });
+        await page.goto(origin);
+        await button(page, "Openings").click();
+        await page.getByText("Move preview unavailable").waitFor();
+        await button(page, "Edit line Context qualification").click();
+        const notation = page.getByLabel("Line moves");
+        const before = await notation.inputValue();
+        await notation.fill(before + " Qz9");
+        assert.ok(await button(page, "Save changes").isDisabled());
+        await button(page, "Cancel").click();
+        assert.deepEqual((await api("openings"))[0].route.moves, route);
+
+        await button(page, "Edit line Context qualification").click();
+        await notation.fill(before.replace(/cxd4$/, "e5"));
+        const edits = [];
+        await context.route("**/api/openings/edit", async intercepted => {
+          edits.push(intercepted.request().postDataJSON());
+          if (edits.length === 2) {
+            // Deliver the identical retry to a second service with its own dataset.
+            await fixture("other-dataset", false, async ({ origin: other }) => {
+              const response = await intercepted.fetch({ url: other + "/api/openings/edit",
+                headers: { ...intercepted.request().headers(), origin: other } });
+              assert.equal((await response.json()).code, "other_opening_dataset");
+              await intercepted.fulfill({ response });
+            });
+            return;
+          }
+          if (edits.length > 2) return intercepted.continue();
+          assert.ok((await intercepted.fetch()).ok());
+          await intercepted.abort("failed");
+        });
+        await button(page, "Save changes").click();
+        await button(page, "Retry save").waitFor();
+        await page.close();
+        // The command is recoverable even when its line is off the visible list.
+        await context.route("**/api/openings", route => route.fulfill({ json: [] }));
+        page = await context.newPage();
+        await page.goto(origin);
+        await button(page, "Openings").click();
+        const wrongDataset = page.waitForResponse(r => r.url().endsWith("/api/openings/edit"));
+        await button(page, "Retry save").click();
+        assert.equal((await wrongDataset).status(), 409);
+        await page.getByRole("alert").waitFor();
+        assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key))?.command,
+          "tempo-line-edit:" + edits[0].dataset), edits[0]);
+        await button(page, "Retry save").click();
+        await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+        assert.equal(edits.length, 3);
+        assert.deepEqual(edits[0], edits[2]);
+        assert.deepEqual(edits[0], edits[1]);
+        await context.unroute("**/api/openings");
+        await page.reload();
+        await button(page, "Openings").click();
+        await button(page, "Edit line Context qualification").click();
+        assert.match(await page.getByLabel("Line moves").inputValue(), /e5$/);
+        const saved = await api("openings");
+        assert.equal(saved.length, 1);
+        assert.deepEqual(saved[0].route.moves, [...route.slice(0, -1), "e4e5"]);
+        await page.getByLabel("Board position").selectOption("4");
+        await move(page, "f1b5", false);
+        await page.getByRole("option", { name: "After 3. Bb5", exact: true }).waitFor({ state: "attached" });
+        assert.equal(await page.getByLabel("Line moves").inputValue(), "1. e4 e5 2. Nf3 Nc6 3. Bb5");
+        await button(page, "Save changes").click();
+        await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+        assert.deepEqual((await api("openings"))[0].route.moves, [...route.slice(0, 4), "f1b5"]);
+        // The addressed dataset can conclusively reject a competing edit.
+        const current = (await api("openings"))[0];
+        await button(page, "Edit line").click();
+        await api("openings/edit", { dataset: current.dataset, line_id: current.id,
+          revision: current.revision, moves: [...current.route.moves, "a7a6"] });
+        await page.getByLabel("Line moves").fill("1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6");
+        await button(page, "Save changes").click();
+        await button(page, "Return to saved lines").waitFor();
+        assert.equal(await page.evaluate(key => localStorage.getItem(key),
+          "tempo-line-edit:" + current.dataset), null);
+        assert.deepEqual(faults, []);
+        return;
+      }
       if (name === "retained-arrival") {
         // Sample the first rendered board on navigation, even if resume then
         // changes it before the learner can make a move.
@@ -702,6 +787,7 @@ print('null')`, promotion.id);
   let passed = 0;
   try {
     for (const mobile of [false, true]) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
+      if (mobile && name === "edit-line") continue;
       await journey(browser, name, mobile);
       passed++;
       console.log(`PASS ${mobile ? "private-mobile" : "desktop"}: ${name}`);

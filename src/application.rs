@@ -199,6 +199,34 @@ impl Repertoire {
     }
 }
 
+pub(super) struct EditOpeningOperation {
+    save: Command<crate::opening_edit::Prepared, Value>,
+    source: commands::EditOpeningPreparation,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for EditOpeningOperation {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::edit_opening(app.writer.clone()),
+            source: commands::EditOpeningPreparation::new(app.database.clone()),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
+
+impl EditOpeningOperation {
+    pub(super) async fn edit_opening(self, input: crate::opening_edit::Edit) -> ApiResult {
+        let prepared = prepare(
+            &self.content_preparation,
+            || ApiError(writer::Unavailable.into()),
+            move || self.source.execute(input),
+        )
+        .await?;
+        command_json(self.save.execute(prepared).await.map_err(ApiError)?)
+    }
+}
+
 pub(super) struct SaveOpeningOperation {
     save: Command<commands::OpeningSave, Value>,
     content_preparation: Arc<Semaphore>,

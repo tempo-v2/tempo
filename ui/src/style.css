@@ -225,3 +225,13 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
   .repertoire-review-layout { grid-template-columns: minmax(0, 1fr); }
   .repertoire-review-list { max-height: 12rem; overflow: auto; }
 }
+
+.saved-repertoire-lines .items {
+  max-height: 12rem;
+  overflow-y: auto;
+}
+.saved-repertoire-lines .items li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}

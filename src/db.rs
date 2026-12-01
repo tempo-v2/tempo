@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 43;
+pub(crate) const SCHEMA: i32 = 44;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -71,8 +71,15 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=42).contains(&version), "Unsupported test predecessor");
-        Self::create(path, version)
+        ensure!((34..=43).contains(&version), "Unsupported test predecessor");
+        let db = Self::create(path, version)?;
+        // Current fixture seeders can populate their projection while writing
+        // predecessor rows. The ephemeral table disappears on close, leaving
+        // the actual predecessor file for the stopped migration.
+        db.execute_batch(
+            &include_str!("opening_membership.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"),
+        )?;
+        Ok(db)
     }
 
     fn create(path: &Path, version: i32) -> Result<Connection> {
@@ -145,6 +152,11 @@ impl Database {
         }
         if version >= 43 {
             db.execute_batch(include_str!("game_departure_refresh.sql"))?;
+        }
+        if version >= 44 {
+            db.execute_batch(include_str!("opening_membership.sql"))?;
+            db.execute_batch(include_str!("opening_line_label.sql"))?;
+            db.execute_batch(crate::catalog::GAP_MEMBERSHIP_CURSOR)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -282,7 +294,10 @@ impl Database {
             if version < 42 {
                 tx.execute_batch(STUDY_ANSWER_ARCHIVE)?;
             }
-            tx.execute_batch(include_str!("game_departure_refresh.sql"))?;
+            if version < 43 {
+                tx.execute_batch(include_str!("game_departure_refresh.sql"))?;
+            }
+            crate::catalog::migrate_opening_membership(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -357,6 +372,7 @@ impl Database {
         crate::game_departure::upgrade(&tx)?;
         tx.execute_batch(STUDY_ANSWER_ARCHIVE)?;
         tx.execute_batch(include_str!("game_departure_refresh.sql"))?;
+        crate::catalog::migrate_opening_membership(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

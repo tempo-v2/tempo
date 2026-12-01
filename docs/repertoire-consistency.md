@@ -27,3 +27,39 @@ reviewed for the current page and writes nothing.
 The review accepts JSON bodies up to 2 KiB. View serialization is limited to
 2 MiB. It uses read-only connections with no SQLite lock wait. Save uses the
 normal bounded Lean writer queue. No schema migration is required.
+
+## Editing one saved line
+
+In Openings → Library, Edit line opens the selected route as numbered notation.
+The board follows the notation. Playing from an earlier board position replaces
+the continuation in the draft. Save changes confirms the displayed revision.
+Branch here remains available in the viewer for creating a separate variation.
+
+Openings owns `POST /api/openings/edit`. The command carries the dataset,
+selected saved line, repertoire line revision and proposed moves. The stored
+line supplies its name, repertoire, practice color, initial position and
+continuation start. Chess validates the moves. The request is limited to 16 KiB
+and 1,024 plies. Preparation uses the existing two content-preparation slots.
+The writer checks up to 2,048 indexed references for other lines supporting
+removed replies and applies a maximum of 128 row changes in one transaction.
+Shared replies remain available to other lines. Incompatible replies, stale
+edits and over-budget edits leave the database unchanged.
+
+The transaction archives the old route, publishes the replacement, retires
+unsupported replies and records a receipt. The same command returns its original
+receipt. The Library scopes pending saves using application context and retries
+the identical payload after a lost response or browser restart. Delivery to a
+different dataset leaves the original command pending. Only its matching
+receipt or a conclusive rejection from the addressed operation clears it. Showing or editing
+a draft creates no practice evidence. Schema 44 indexes line membership during
+stopped migration and resumes partial gap imports from their retained progress.
+
+When an edited route matches an archived route in the same repertoire, its
+canonical route ID is reused. The published label follows the selected line.
+The original creation name and prior labels remain recoverable, including for
+a repertoire root. Active duplicate routes continue to reject the edit.
+Gaps budgets reactivation of retained replies, including Queue projection
+effects, when previewing a save and when choosing its next batch prefix.
+When a removed reply loses its last authored line it leaves the current
+repertoire even if the version was quarantined. The historical hold and
+Learning remain recorded. Publishing that held version returns a conflict.

@@ -1,8 +1,9 @@
+import { EditOpening, deliverLineEdit, usePendingLineEdit } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, fileText, readView } from "./api.js";
+import { api, fileText, readView, visibleRead } from "./api.js";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -76,6 +77,18 @@ export function More({ list }) {
     {list.more && <button disabled={list.busy} onClick={() => list.load(true)}>Load more</button>}</>;
 }
 
+function LinePreview({ route }) {
+  const preview = React.useMemo(() => {
+    try {
+      const first = position(route, 6).history().join(" ");
+      return route.moves.length > 6 ? first + " …" : first;
+    } catch {
+      return "Move preview unavailable";
+    }
+  }, [route]);
+  return <small>{preview}</small>;
+}
+
 function downloadOpeningDraft(draft) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(draft)], { type: "application/json" }));
   const link = document.createElement("a");
@@ -104,11 +117,14 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
-export function Openings({ fromGame, onSaved, sounds }) {
+export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const list = useList("openings");
   const [draft, setDraft] = useState(fromGame ?? initial);
+  const [creating, setCreating] = useState(Boolean(fromGame || beginCreate));
+  const [editing, setEditing] = useState(null);
+  const [opening, setOpening] = useState(null);
   const { rows: repertoires, more: moreRepertoires, busy: loadingRepertoires,
-    error: repertoireFailure, load: loadRepertoires } = useRepertoirePages();
+    error: repertoireFailure, load: loadRepertoires } = useRepertoirePages(undefined, creating && !opening && !editing);
   const [destination, setDestination] = useState(fromGame ? null : "new");
   const choiceKey = repertoireKey;
   const saveDestination = destination === "new" ? null : destination;
@@ -117,7 +133,6 @@ export function Openings({ fromGame, onSaved, sounds }) {
   const [name, setName] = useState("");
   const [color, setColor] = useState(fromGame?.color ?? "white");
   const [startingText, setStartingText] = useState("");
-  const [opening, setOpening] = useState(null);
   const [ply, setPly] = useState(0);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -161,6 +176,7 @@ export function Openings({ fromGame, onSaved, sounds }) {
     setDraft(next);
   }
   function addLine(source, branchAt) {
+    setCreating(true);
     const branching = branchAt !== undefined;
     editDraft(branching ? {
       ...source.route, moves: source.route.moves.slice(0, branchAt), start_at: branchAt,
@@ -228,6 +244,7 @@ export function Openings({ fromGame, onSaved, sounds }) {
     };
     try {
       await api("openings", request);
+      setCreating(true);
       setNotice("Opening saved. New responses enter the next daily queue.");
       setSavedRevision(revision => revision + 1);
       onSaved();
@@ -242,13 +259,73 @@ export function Openings({ fromGame, onSaved, sounds }) {
     }
     finally { setBusy(false); }
   }
+  const [dataset, setDataset] = useState(null);
+  const [contextFailure, setContextFailure] = useState("");
+  const [contextAttempt, setContextAttempt] = useState(0);
+  useEffect(() => visibleRead(async signal => {
+    try {
+      const context = await readView("context", signal);
+      if (!context?.dataset) throw new Error("Could not check for unconfirmed line edits.");
+      setDataset(context.dataset);
+      setContextFailure("");
+    } catch (failure) {
+      if (!signal.aborted) setContextFailure(failure.message);
+    }
+  }), [contextAttempt]);
+  const pendingEdit = usePendingLineEdit(dataset);
+  async function retryLineEdit() {
+    setBusy(true);
+    setError("");
+    try {
+      await deliverLineEdit(pendingEdit);
+      setNotice(pendingEdit.name + " saved.");
+      setOpening(null);
+      list.load();
+      onSaved();
+    } catch (problem) {
+      setError(problem.message);
+      list.load();
+    } finally { setBusy(false); }
+  }
+  function openEditor(line) {
+    cancelSource();
+    setNotice("");
+    setError("");
+    setEditing(line);
+  }
+  if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
+    onReload={() => { setEditing(null); setOpening(null); list.load(); }}
+    onSaved={updated => {
+      setNotice(updated.name + " saved.");
+      setEditing(null);
+      setOpening(updated);
+      setPly(updated.route.moves.length);
+      list.load();
+      setSavedRevision(revision => revision + 1);
+      onSaved();
+    }} />;
   return <section aria-label="Openings"><h1>Openings</h1>
-    <div className="split">
+    <section aria-label="Saved repertoire lines" className="saved-repertoire-lines">
+        <h2>Saved repertoire lines</h2>
+        {contextFailure && <p role="alert">{contextFailure}{" "}
+          <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry save recovery check</button></p>}
+        {pendingEdit && <p role="status">Save confirmation pending for {pendingEdit.name}.{" "}
+          <button disabled={busy} onClick={retryLineEdit}>Retry save</button></p>}
+        {(!creating || opening) && <button onClick={() => { cancelSource(); setOpening(null); setCreating(true); setNotice(""); }}>Create a line</button>}
+        <ul className="items">{list.rows.map((line) => <li key={line.id}>
+          <button onClick={() => { cancelSource(); setNotice(""); setError(""); setOpening(line); setPly(0); }}>{line.name} <small>{line.color}</small></button>{" "}
+          <button disabled={Boolean(pendingEdit)} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
+          <LinePreview route={line.route} />
+        </li>)}</ul>
+        <More list={list} />
+    </section>
+    {(opening || creating) && <div className="split">
       <div>
         {opening ? <><h2>{opening.name}</h2>
           <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly} />
           <div className="controls">
-            <button className="primary" onClick={() => addLine(opening)}>Add a line</button>
+            <button className="primary" disabled={Boolean(pendingEdit)} onClick={() => openEditor(opening)}>Edit line</button>
+            <button onClick={() => addLine(opening)}>Add a line</button>
             <button onClick={() => addLine(opening, ply)}>Branch here</button>
           </div>
         </> : <>
@@ -296,8 +373,7 @@ export function Openings({ fromGame, onSaved, sounds }) {
         {!opening && saveDestination && !busy && <SimilarMoves
           key={JSON.stringify([draft, saveDestination.id, saveDestination.color, savedRevision])}
           game={game} repertoire={saveDestination} onUse={appendMove} />}
-        {notice && <p role="status">{notice}</p>}
-        {error && <p className="error" role="alert">{error}</p>}
+
         {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
         {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
         <details><summary>Start from PGN or FEN</summary>
@@ -306,14 +382,11 @@ export function Openings({ fromGame, onSaved, sounds }) {
           <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
           <button disabled={!startingText.trim()} onClick={() => chooseStart(true)}>Use these moves as the line</button>
         </details>
-        <h2>Saved openings</h2>
-        {opening && <button onClick={() => { cancelSource(); setOpening(null); }}>Back to editor</button>}
-        <ul className="items">{list.rows.map((line) => <li key={line.id}>
-          <button onClick={() => { cancelSource(); setOpening(line); setPly(0); }}>{line.name} <small>{line.color}</small></button>
-        </li>)}</ul>
-        <More list={list} />
+
       </div>
-    </div>
+    </div>}
+    {notice && <p role="status">{notice}</p>}
+    {error && <p className="error" role="alert">{error}</p>}
   </section>;
 }
 

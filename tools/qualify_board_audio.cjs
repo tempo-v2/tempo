@@ -29,7 +29,9 @@ const solved = {
 };
 
 async function move(page, from, to) {
-  const { x, y, width, height } = await page.locator("cg-board").boundingBox();
+  const board = page.locator("cg-board");
+  await board.scrollIntoViewIfNeeded();
+  const { x, y, width, height } = await board.boundingBox();
   for (const square of [from, to]) {
     await page.mouse.click(x + (square.charCodeAt(0) - 97 + 0.5) * width / 8, y + (8.5 - Number(square[1])) * height / 8);
   }
@@ -305,9 +307,15 @@ async function qualify() {
     await page.getByRole("button", { name: "Openings", exact: true }).click();
     const saved = page.getByRole("button", { name: "Saved audio line white" });
     await saved.waitFor();
-    await page.evaluate(() => { window.boardAudio.stopped.length = 0; });
+    await page.getByRole("button", { name: "Create a line", exact: true }).click();
+    const earlier = await page.evaluate(() => {
+      window.boardAudio.hold = true;
+      window.boardAudio.stopped.length = 0;
+      return window.boardAudio.started.length;
+    });
     await move(page, "e2", "e4");
-    await page.waitForFunction(() => window.boardAudio.started.at(-1) === "move-self");
+    await page.waitForFunction(count => window.boardAudio.started.length > count &&
+      window.boardAudio.started.at(-1) === "move-self", earlier);
     await saved.click();
     await page.waitForFunction(() => window.boardAudio.stopped.includes("move-self"));
 
