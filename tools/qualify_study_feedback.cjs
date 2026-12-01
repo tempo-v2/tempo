@@ -2400,12 +2400,17 @@ const cases = [
       assert.deepEqual(await readStudyJournal(page, "pending", key(second), db), command(second));
       assert.deepEqual(await readStudyJournal(page, "pending", key(third), db), command(third));
       assert.deepEqual(writes.map(([, intent]) => intent), [first, second]);
+      await button(page, "Study").click();
+      await button(page, "Tactics").click();
+      await waitForJournalAcknowledgement(page, "pending", key(third), db);
+      assert.deepEqual(writes.map(([, intent]) => intent), [first, second, third],
+        "Reentry must park the exact stale-dataset failure while recovering other work");
       rejectSecond = false;
       await button(page, "Retry").click();
       await feedback(page, nb4, 0);
       await waitForJournalAcknowledgement(page, "pending", key(second), db);
       await waitForJournalAcknowledgement(page, "pending", key(third), db);
-      assert.deepEqual(writes, [first, second, second, third].map(intent => ["/api/tactics/plays/move", intent]));
+      assert.deepEqual(writes, [first, second, third, second].map(intent => ["/api/tactics/plays/move", intent]));
     });
   }],
   ["tactics_fences_late_saved_play_against_current_dataset", async (browser, surface) => {
@@ -2982,7 +2987,7 @@ const cases = [
       assert.ok(await readStudyJournal(page, "pending", key(old), db));
     });
   }],
-  ["tactics_recovery_yields_after_eight_journal_entries", async (browser, surface) => {
+  ...[false, true].map(predecessor => [`tactics_recovery_yields_after_eight_${predecessor ? "with_predecessor" : "indexed"}_entries`, async (browser, surface) => {
     const db = "tempo-puzzle-command-journal";
     const first = { ...moveIntent(), play: 100 };
     let retry = false;
@@ -2997,37 +3002,52 @@ const cases = [
         await writeStudyJournal(page, "pending", ["tactics", dataset, "move", play, 0, "reveal"],
           { kind: "move", intent }, db);
       }
+      if (predecessor) await page.evaluate(command => {
+        sessionStorage.setItem("tempo.lichess.v1.tactics", JSON.stringify(command));
+      }, { kind: "move", intent: { ...first, play: 200 } });
       await page.evaluate(dataset => {
         const getAll = IDBObjectStore.prototype.getAll;
         const setTimeout = window.setTimeout;
+        const getItem = Storage.prototype.getItem;
+        let countedPredecessor = false;
         const counts = { turns: [], reads: 0 };
         window.packRecoveryProbe = counts;
         IDBObjectStore.prototype.getAll = function(range, limit) {
           if (range?.lower?.[0] === "tactics" && range.lower[1] === dataset) counts.reads++;
           return getAll.call(this, range, limit);
         };
+        Storage.prototype.getItem = function(key) {
+          const value = getItem.call(this, key);
+          if (!countedPredecessor && this === sessionStorage && key === "tempo.lichess.v1.tactics" && value) {
+            counts.reads++;
+            countedPredecessor = true;
+          }
+          return value;
+        };
         window.setTimeout = function(callback, delay, ...args) {
           if (delay === 0 && counts.reads) {
             counts.turns.push(counts.reads);
             counts.reads = 0;
+            countedPredecessor = false;
           }
           return setTimeout.call(this, callback, delay, ...args);
         };
       }, dataset);
       await button(page, "Tactics").click();
-      for (let i = 0; writes.length < 12 && i < 100; i++) await page.waitForTimeout(25);
-      assert.equal(writes.length, 12);
+      const count = predecessor ? 13 : 12;
+      for (let i = 0; writes.length < count && i < 100; i++) await page.waitForTimeout(25);
+      assert.equal(writes.length, count);
       const { turns, reads } = await page.evaluate(() => window.packRecoveryProbe);
       assert.ok(turns.includes(8), JSON.stringify({ turns, reads }));
       assert.ok(Math.max(...turns, reads) <= 8, JSON.stringify({ turns, reads }));
       await page.getByText("Saved move failed").waitFor();
       retry = true;
       await button(page, "Retry").click();
-      for (let i = 0; writes.length < 13 && i < 100; i++) await page.waitForTimeout(25);
-      assert.equal(writes.length, 13);
-      assert.deepEqual(writes[12][1], first);
+      for (let i = 0; writes.length < count + 1 && i < 100; i++) await page.waitForTimeout(25);
+      assert.equal(writes.length, count + 1);
+      assert.deepEqual(writes[count][1], first);
     });
-  }],
+  }]),
   ["tactics_bounds_matching_and_unrelated_receipts_independently", async (browser, surface) => {
     const active = moveIntent();
     const sibling = { ...active, play: 12 };

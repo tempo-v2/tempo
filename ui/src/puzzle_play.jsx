@@ -102,14 +102,16 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
 }
 
 export async function recoverPuzzleActions(scope, {
-  dataset, active, play, start, page, skip, onAccepted, onFailure, signal,
+  dataset, active, play, start, page, skip, onAccepted, onFailure, signal, authorized,
   deliverCommand = (command, accepted) => deliverPuzzleCommand(scope, command, accepted),
 }) {
   const activeEntry = active && !active.result && await nextPuzzleCommand(scope, undefined, active.dataset, active);
   const address = play === undefined ? undefined : { play };
+  let remaining = 8;
+  const canScan = () => !signal.aborted && (!authorized || authorized());
   let predecessor;
   let predecessorReadable = true;
-  try { predecessor = preparePuzzleCommandImport(scope, dataset, active ?? address, start); }
+  try { predecessor = preparePuzzleCommandImport(scope, dataset, active ?? address, start, () => remaining--); }
   catch (error) { predecessorReadable = false; onFailure(error); }
   async function deliver(command) {
     try {
@@ -117,8 +119,8 @@ export async function recoverPuzzleActions(scope, {
       return true;
     }
     catch (error) {
-      if (error.code === "stale_dataset") throw error;
       onFailure(error, command);
+      if (error.code === "stale_dataset") throw error;
     }
   }
   function clearPredecessor() {
@@ -164,17 +166,17 @@ export async function recoverPuzzleActions(scope, {
     }
     return settled;
   }
-  for (let examined = 0; examined < 8 && !signal.aborted; examined += 1) {
+  while (remaining-- > 0 && canScan()) {
     const entry = await nextPuzzleCommand(scope, page.after, dataset, address, page);
-    if (signal.aborted) return false;
+    if (!canScan()) return false;
     if (!entry) {
       const withinRange = !page.first || (predecessor &&
         indexedDB.cmp(predecessor.key, page.first) >= 0 && indexedDB.cmp(predecessor.key, page.last) <= 0);
       if (predecessor && withinRange && !skip?.(predecessor.command, predecessor.key)) await deliverPredecessor();
-      return !signal.aborted;
+      return canScan();
     }
     if (!skip?.(entry.command, entry.key)) await deliverSaved(entry);
-    if (signal.aborted) return false;
+    if (!canScan()) return false;
     page.after = entry.key;
   }
   return false;

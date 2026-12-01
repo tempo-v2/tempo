@@ -110,10 +110,11 @@ export async function savedPuzzleStart({ dataset, request, revision }) {
   return { command, key };
 }
 
-export function preparePuzzleCommandImport(scope, dataset, decision, start) {
+export function preparePuzzleCommandImport(scope, dataset, decision, start, onInspect) {
   const scalar = `tempo.lichess.v1.${scope}`;
   const previous = sessionStorage.getItem(scalar);
   if (!previous) return;
+  onInspect?.();
   let command;
   try { command = JSON.parse(previous); }
   catch (error) {

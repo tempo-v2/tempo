@@ -578,6 +578,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         const done = await recoverPuzzleActions("tactics", {
           dataset, skip, signal, page: scan.page, play: scan.deferredPlay,
+          authorized: () => visible() && contextDataset.current === dataset,
           onAccepted: reply => {
             if (!canPresent()) return;
             scan.multiple ||= Boolean(scan.recovered && scan.recovered.play !== reply.play);
@@ -587,15 +588,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             if (command) parkedPackCommands.set(packCommandKey(command), { error, number: ++packFailureNumber });
             scan.failure ??= error;
           },
-          deliverCommand: async (command, onAccepted) => {
-            const reply = await deliverAuthorized("unrelated", command, onAccepted, signal);
-            if (!signal.aborted && contextDataset.current !== dataset) {
-              const error = new Error("Tempo changed datasets during saved puzzle recovery. Retry.");
-              error.code = "stale_dataset";
-              throw error;
-            }
-            return reply;
-          },
+          deliverCommand: (command, onAccepted) => deliverAuthorized("unrelated", command, onAccepted, signal),
         });
         if (signal.aborted) return;
         if (scan.failure) setRecoveryIssue({ message: scan.failure.message, retry: retryRecovery });
