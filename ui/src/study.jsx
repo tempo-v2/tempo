@@ -271,6 +271,17 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [loaded, setLoaded] = useState(false);
   const [emptyResult, setEmptyResult] = useState(null);
+  useLayoutEffect(() => {
+    if (!freshCounts) return;
+    setEmptyResult(empty => {
+      if (empty?.dataset !== freshCounts.dataset) return empty;
+      const dayAdvanced = empty.day && freshCounts.day > empty.day;
+      const sameDay = !empty.day || freshCounts.day === empty.day;
+      const readyWork = sameDay && !freshCounts.preparing && (freshCounts.new !== 0 || freshCounts.reviews !== 0);
+      if (dayAdvanced || readyWork) return null;
+      return empty.day ? empty : { ...empty, day: freshCounts.day };
+    });
+  }, [freshCounts]);
   const [openingHandoff, setOpeningHandoff] = useState(null);
   const [error, setError] = useState(null);
   const [pending, setPending] = useState(false);
@@ -407,6 +418,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   function hasCurrentDataset(dataset) {
     return dataset === recoveryBasis.current && staleBasis.current?.dataset !== dataset;
   }
+  function recordNextResult(view, dataset) {
+    const day = counts?.latest.dataset === dataset ? counts.latest.day : null;
+    setEmptyResult(view === null ? { dataset, day } : null);
+  }
   async function loadNext(payload) {
     if (!hasCurrentDataset(payload.dataset)) {
       await resumeStudy();
@@ -420,7 +435,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       throw error;
     }
     if (mounted.current) {
-      setEmptyResult(view === null ? payload.dataset : null);
+      recordNextResult(view, payload.dataset);
       if (payload.after != null && view?.opening) {
         setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
       }
@@ -457,7 +472,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     confirmedHandoff.current = leave;
     void cleanHandoff(leave);
     if (mounted.current) {
-      setEmptyResult(view === null ? leave.dataset : null);
+      recordNextResult(view, leave.dataset);
       if (view?.opening && view.opening.run !== leave.run) {
         setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
       }
@@ -842,7 +857,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {!loaded && !error && <p role="status">{pending ? "Checking for study cards…" : "Loading Study…"}</p>}
     {loaded && !card && !error && <div className="study-action">
       <p role="status">{pending ? "Checking for study cards…" : counts?.latest.preparing
-        ? "Preparing today’s study cards…" : emptyResult === recoveryDataset && emptyResult
+        ? "Preparing today’s study cards…" : emptyResult?.dataset === recoveryDataset
           ? "No study cards are ready now." : "Check whether study cards are ready."}</p>
       <div className="controls">
         <button onClick={() => next()} disabled={pending || Boolean(staleDataset)}>Check again</button>

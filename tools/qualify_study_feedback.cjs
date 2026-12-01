@@ -139,7 +139,7 @@ async function mounted(browser, surface, fixture, test) {
       if (pathname === "/api/study/opening-handoff") {
         return fixture.handoff ? fixture.handoff(route) : route.fulfill({ json: Boolean(fixture.card) });
       }
-      if (pathname === "/api/study/counts") return route.fulfill({ json: {
+      if (pathname === "/api/study/counts") return fixture.counts ? fixture.counts(route) : route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
       } });
       if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { delay_ms: fixture.delayMs ?? 100 } });
@@ -1246,6 +1246,60 @@ const cases = [
       assert.equal(reads.filter(route => route === "/api/study").length, 2);
     });
   }],
+  ["empty_study_refreshes_after_add_more", async (browser, surface) => {
+    const day = "2026-12-01";
+    let added = 0;
+    const fixture = { card: null, counts: route => route.fulfill({ json: {
+      dataset, day, new: added, reviews: 0, preparing: false,
+    } }), posts: {
+      "/api/study/next": route => route.fulfill({ json: added ? single() : null }),
+      "/api/study/add-new": route => {
+        added = 1;
+        return route.fulfill({ json: { status: "added", added } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.getByText("No study cards are ready now.", { exact: true }).waitFor();
+      await page.getByText("0 new · 0 reviews", { exact: true }).waitFor();
+      await button(page, "Add more").click();
+      await page.getByLabel("Extra cards today").fill("1");
+      await button(page, "Add cards").click();
+      await page.getByText("Added 1 opening move.", { exact: true }).waitFor();
+      await page.getByText("1 new · 0 reviews", { exact: true }).waitFor();
+      await page.getByText("Check whether study cards are ready.", { exact: true }).waitFor();
+      assert.equal(await page.getByText("No study cards are ready now.", { exact: true }).count(), 0);
+      assert.deepEqual(writes.map(([endpoint]) => endpoint), ["/api/study/next", "/api/study/add-new"]);
+      const { request, ...scope } = writes[1][1];
+      assert.match(request, /^[0-9a-f]{32}$/);
+      assert.deepEqual(scope, { dataset, day, kind: "opening", quantity: 1 });
+      await button(page, "Check again").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes[2], ["/api/study/next", { dataset, after: null }]);
+    });
+  }],
+  ...[
+    ["typed_reviews", { reviews: { at_least: 37 } }],
+    ["day_rollover", { day: "2026-12-02" }],
+  ].map(([change, delta]) => [`empty_study_invalidates_on_${change}`, async (browser, surface) => {
+    let counts = { dataset, day: "2026-12-01", new: 0, reviews: 0, preparing: false };
+    const fixture = { card: null, counts: route => route.fulfill({ json: counts }), posts: {
+      "/api/study/next": route => route.fulfill({ json: null }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.getByText("No study cards are ready now.", { exact: true }).waitFor();
+      await page.getByText("0 new · 0 reviews", { exact: true }).waitFor();
+      if (change === "day_rollover") {
+        counts = { ...counts, ...delta, preparing: true };
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await page.getByText("Preparing today’s study cards…", { exact: true }).waitFor();
+      }
+      counts = { ...counts, ...delta, preparing: false };
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      if (change === "typed_reviews") await page.getByText("0 new · 37+ reviews", { exact: true }).waitFor();
+      await page.getByText("Check whether study cards are ready.", { exact: true }).waitFor();
+      assert.deepEqual(writes, [["/api/study/next", { dataset, after: null }]]);
+    });
+  }]),
   ["leave_ack_is_newer_than_an_empty_next", async (browser, surface) => {
     let next = 0;
     const fixture = { card: null, posts: {
@@ -2320,7 +2374,10 @@ const cases = [
   const singleProcess = Boolean(process.env.TEMPO_QUALIFY_SINGLE_PROCESS);
   const launch = () => chromium.launch({
     executablePath: options["--browser-path"],
-    args: singleProcess ? ["--single-process", "--disable-gpu"] : [],
+    // The fixture origin is intercepted, but its durable commands still need
+    // the secure-context Web Crypto API used on loopback and private HTTPS.
+    args: [`--unsafely-treat-insecure-origin-as-secure=${origin}`,
+      ...(singleProcess ? ["--single-process", "--disable-gpu"] : [])],
   });
   const shared = singleProcess ? null : await launch();
   let passed = 0;
