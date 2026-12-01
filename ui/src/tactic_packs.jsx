@@ -33,18 +33,25 @@ function pendingStart(session) {
 const recoveryLanes = { selected: null, unrelated: null };
 const packDeliveries = new Map();
 
-async function deliverPackRecovery(lane, command, onAccepted, signal) {
+function observePackDelivery(record, command, onAccepted, signal) {
+  if (!onAccepted) return;
+  if (record.reply) {
+    onAccepted(record.reply, command);
+    return;
+  }
+  record.listeners.add(onAccepted);
+  signal.addEventListener("abort", () => record.listeners.delete(onAccepted), { once: true });
+}
+
+async function deliverPackRecovery(lane, command, onAccepted, signal, authorized) {
   const { dataset, play, step, played, request } = command.intent;
   const key = command.kind === "start"
     ? JSON.stringify([dataset, "start", request]) : JSON.stringify([dataset, "move", play, step, played]);
   let recheck = false;
-  while (!signal.aborted) {
+  while (!signal.aborted && authorized()) {
     const exact = packDeliveries.get(key);
     if (exact) {
-      if (onAccepted) {
-        if (exact.reply) onAccepted(exact.reply, command);
-        else exact.listeners.add(onAccepted);
-      }
+      observePackDelivery(exact, command, onAccepted, signal);
       return exact.delivery;
     }
     const busy = recoveryLanes[lane];
@@ -58,11 +65,14 @@ async function deliverPackRecovery(lane, command, onAccepted, signal) {
       recheck = false;
       continue;
     }
-    const record = { reply: null, listeners: new Set(onAccepted ? [onAccepted] : []) };
+    const record = { reply: null, listeners: new Set() };
+    observePackDelivery(record, command, onAccepted, signal);
     const delivery = deliverPuzzleCommand("tactics", command, reply => {
       record.reply = reply;
+      if (command.kind === "start") rememberAcceptedStart(reply, command);
       for (const accepted of record.listeners) accepted(reply, command);
     }).finally(() => {
+      record.listeners.clear();
       packDeliveries.delete(key);
       recoveryLanes[lane] = null;
     });
@@ -96,7 +106,7 @@ function rememberAcceptedStart(reply, { intent }) {
   const session = savedPackSession();
   if (session?.request === intent.request && session.dataset === intent.dataset &&
       session.revision === intent.revision) {
-    savePackSession({ ...session, play: reply.play, request: null });
+    savePackSession({ ...session, play: reply.play, request: null, acceptedRequest: intent.request });
   }
 }
 
@@ -140,6 +150,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const playRequest = useRef(null);
   const startRequest = useRef(null);
   const restoreAddressedPlay = useRef(null);
+  const foregroundDelivery = useRef(null);
   const presentationRevision = useRef(0);
   const restoringSelection = useRef(false);
   const catalogBasis = useRef(null);
@@ -276,17 +287,27 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       return displayed;
     }
     async function deliverAuthorized(lane, command, onAccepted, signal) {
-      try { return await deliverPackRecovery(lane, command, onAccepted, signal); }
+      const authorized = () => contextDataset.current === command.intent.dataset;
+      try { return await deliverPackRecovery(lane, command, onAccepted, signal, authorized); }
       catch (error) {
         if (error.code === "stale_dataset") contextDataset.current = null;
         throw error;
       }
     }
-    async function deliverAddressed(command, onAccepted, signal) {
+    async function deliverAddressed(command, onAccepted, signal, foreground = false) {
       const dataset = contextDataset.current ?? await readContext();
-      if (dataset !== command.intent.dataset || signal.aborted) return null;
-      return deliverAuthorized("selected", command, onAccepted, signal);
+      if (signal.aborted) return null;
+      if (dataset !== command.intent.dataset) {
+        if (foreground) throw new Error("This puzzle belongs to a different Tempo dataset.");
+        return null;
+      }
+      const reply = await deliverAuthorized("selected", command, onAccepted, signal);
+      if (!reply && foreground && !signal.aborted && contextDataset.current !== dataset) {
+        throw new Error("This puzzle belongs to a different Tempo dataset.");
+      }
+      return reply;
     }
+    foregroundDelivery.current = command => deliverAddressed(command, undefined, contextRequest.signal, true);
     function discardUnavailablePlay(address) {
       const session = savedPackSession();
       if (session?.dataset === address.dataset && session.play === address.play && !session.request) {
@@ -377,24 +398,24 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         const settled = await recoverPuzzleActions("tactics", {
           dataset, start, signal,
-          onAccepted: (reply, command) => {
-            rememberAcceptedStart(reply, command);
-            accepted = reply;
-          },
+          onAccepted: reply => { accepted = reply; },
           onFailure: error => { failure ??= error; },
           deliverCommand: (command, onAccepted) => deliverAddressed(command, onAccepted, signal),
         });
         if (signal.aborted) return;
         if (failure) throw failure;
-        if (accepted) {
-          void restorePlay(accepted, null, () => setPendingSuccessor(null));
-        } else if (settled) {
+        if (!accepted && settled) {
           const session = savedPackSession();
-          if (session?.dataset === start.dataset && session.request === start.request) {
-            savePackSession({ ...session, request: null });
+          if (session?.dataset === start.dataset && session.revision === start.revision) {
+            if (session.acceptedRequest === start.request && Number.isSafeInteger(session.play) && session.play > 0) {
+              accepted = session;
+            } else if (session.request === start.request) {
+              savePackSession({ ...session, request: null });
+            }
           }
-          setPendingSuccessor(null);
         }
+        if (accepted) void restorePlay(accepted, null, () => setPendingSuccessor(null));
+        else if (settled) setPendingSuccessor(null);
       } catch (error) {
         if (!signal.aborted) setStartIssue({ message: error.message, retry: () => restoreStart(start) });
       } finally {
@@ -474,6 +495,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       startRequest.current?.abort();
       playRequest.current?.abort();
       restoreAddressedPlay.current = null;
+      foregroundDelivery.current = null;
       recoveryRequest.current?.abort();
     };
   }, []);
@@ -579,6 +601,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     setPacks((old) => [...old, ...next.packs]);
     setMorePacks(next.packs.length === 50);
   }
+  function sendSelected(command) {
+    return foregroundDelivery.current?.(command) ?? null;
+  }
   function tryPuzzle(member) {
     if (successorPending || packStartPending) return;
     cancelPresentation();
@@ -586,7 +611,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       dataset: index.dataset, revision: index.revision };
     void run(async () => {
       setPendingSuccessor(remember(view?.play ?? null, selected, intent.request));
-      const reply = await startPuzzle(intent, rememberAcceptedStart);
+      const reply = await startPuzzle(intent, sendSelected);
       if (!mounted.current) return;
       setPendingSuccessor(null);
       if (reply) void activatePuzzle(reply);
@@ -639,6 +664,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const blocked = view && (checkingDecision === displayedDecision || playIssue?.decision === displayedDecision);
   const nextPackButton = nextPack && <button disabled={busy} onClick={openNextPack}>Open next pack {band(nextPack)}</button>;
   if (view) return <PuzzleBoard key={view.play} view={view} scope="tactics" sounds={sounds} onView={showView}
+    deliverCommand={sendSelected}
     onRefresh={async () => {
       const next = await resume(view.play, view.dataset);
       if (mounted.current && currentView.current === view) await activatePuzzle(next);

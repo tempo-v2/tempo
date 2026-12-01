@@ -2390,6 +2390,81 @@ const cases = [
       assert.deepEqual(writes, [sibling, active].map(intent => ["/api/tactics/plays/move", intent]));
     });
   }],
+  ...["move", "start", "start_before_context"].map(kind => [`tactics_reentry_shares_foreground_${kind}`, async (browser, surface) => {
+    const moving = kind === "move";
+    const slowContext = kind === "start_before_context";
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const reentryContext = Promise.withResolvers();
+    const releaseContext = Promise.withResolvers();
+    const revision = "feedback-v1";
+    let contexts = 0;
+    let initial;
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+      session: moving ? { dataset, revision, play: 11, theme: "hangingPiece", band: null } : null,
+      gets: {
+        "/api/context": async route => {
+          if (++contexts === 2) {
+            reentryContext.resolve();
+            if (slowContext) await releaseContext.promise;
+          }
+          return route.fulfill({ json: { dataset } });
+        },
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: {
+          revision, packs: [{ band: 1000, ceiling: 1100, done: 0 }],
+        } }),
+        "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision, puzzles: [
+          { puzzle: "feedback-puzzle", rating: 1000, done: false, resume: false },
+        ] } }),
+      }, posts: {
+        [moving ? "/api/tactics/plays/move" : "/api/tactics/plays"]: async (route, intent) => {
+          if (moving) assert.deepEqual(intent, moveIntent());
+          else assert.equal(intent.puzzle, fixture.pack.puzzle);
+          initial ??= intent;
+          entered.resolve();
+          await release.promise;
+          if (!moving) return route.fulfill({ json: fixture.pack });
+          fixture.pack = puzzle(nb4, 0, "Again", "first");
+          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const database = "tempo-puzzle-command-journal";
+      await button(page, "Tactics").click();
+      if (moving) await button(page, "Reveal answer").click();
+      else {
+        await page.getByRole("button", { name: /^1000–1100/ }).click();
+        await button(page, "Play next puzzle").click();
+      }
+      try {
+        await entered.promise;
+        await button(page, "Study").click();
+        await button(page, "Tactics").click();
+        await reentryContext.promise;
+        const key = moving ? ["tactics", dataset, "move", 11, 0, "reveal"]
+          : ["tactics", dataset, "start", initial.request];
+        if (slowContext) {
+          release.resolve();
+          await waitForJournalAcknowledgement(page, "pending", key, database);
+          const session = await page.evaluate(() => JSON.parse(sessionStorage.getItem("tempo.tactic-pack-session")));
+          assert.equal(session.play, 11);
+          assert.equal(session.acceptedRequest, initial.request);
+        } else {
+          await button(page, moving ? "Reveal answer" : "Play next puzzle").and(page.locator(":disabled")).waitFor();
+          await page.waitForTimeout(150);
+          assert.equal(writes.length, 1);
+          assert.ok(await readStudyJournal(page, "pending", key, database));
+        }
+      } finally {
+        release.resolve();
+        releaseContext.resolve();
+      }
+      if (moving) await feedback(page, nb4, 0);
+      else await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes, [[moving ? "/api/tactics/plays/move" : "/api/tactics/plays", initial]]);
+    });
+  }]),
   ["tactics_leaving_cancels_disposable_pack_paging", async (browser, surface) => {
     const revision = "r1";
     const entered = Promise.withResolvers();

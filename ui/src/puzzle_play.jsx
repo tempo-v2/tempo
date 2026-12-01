@@ -101,11 +101,6 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
   return reply;
 }
 
-async function sendPuzzleAction(scope, command, onAccepted) {
-  await savePuzzleCommand(scope, command);
-  return deliverPuzzleCommand(scope, command, onAccepted);
-}
-
 export async function recoverPuzzleActions(scope, {
   dataset, active, play, start, skip, onAccepted, onFailure, signal,
   deliverCommand = (command, accepted) => deliverPuzzleCommand(scope, command, accepted),
@@ -177,11 +172,12 @@ export async function recoverPuzzleActions(scope, {
   if (predecessor && !signal.aborted && !skip?.(predecessor.command)) await deliverPredecessor();
 }
 
-export function startPuzzle(intent, onAccepted) {
-  return sendPuzzleAction("tactics", { kind: "start", intent }, onAccepted);
+export async function startPuzzle(intent, deliverCommand) {
+  const command = await savePuzzleCommand("tactics", { kind: "start", intent });
+  return deliverCommand(command);
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, blocked = false, holdContinuation }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, deliverCommand, blocked = false, holdContinuation }) {
   const [delivery, setDelivery] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const inFlight = useRef(null);
@@ -229,7 +225,8 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
           sounds.play(moveCue(play(board, played), board));
         }
       }
-      const next = await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
+      const next = deliverCommand ? await deliverCommand(saved) :
+        await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
       if (!isCurrent()) return;
       if (next) {
         if (next.result?.rating === "Again") {
