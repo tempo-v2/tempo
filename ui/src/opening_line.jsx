@@ -284,6 +284,8 @@ export function OpeningLineBoard({
   card, heading, sounds, send, refresh, blocked, overlay, nextButton, playbackSpeed, completionPauseMs, children,
 }) {
   const line = card.opening;
+  const label = line.repertoire_label?.trim();
+  const [lastVerifiedLabel, setLastVerifiedLabel] = useState(label);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [cursor, setCursor] = useState(() => presentation(card));
   const [visible, setVisible] = useState(!document.hidden);
@@ -295,7 +297,10 @@ export function OpeningLineBoard({
   const correction = line.phase === "correction";
   const replay = ["replay", "show"].includes(line.role);
   const interactive = line.phase === "prompt" && !replay || correction;
-  const label = line.repertoire_label?.trim();
+  // Study keys this board by dataset and run. Keep the verified heading for
+  // that run while a label read fails. Only the current label unlocks play.
+  if (label && label !== lastVerifiedLabel) setLastVerifiedLabel(label);
+  const headingLabel = label || lastVerifiedLabel;
   const locked = held || blocked || moving || !interactive || !label || Boolean(cursor.submitted);
   const playbackDelay = openingPlaybackDelay(playbackSpeed, 100);
 
@@ -388,7 +393,7 @@ export function OpeningLineBoard({
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
   return <ExerciseLayout label="Study" board={board}>
     {heading}
-    <h2>{label ? `${label} · ${card.color === "black" ? "Black" : "White"}` : "Opening line"}</h2>
+    <h2>{headingLabel ? `${headingLabel} · ${card.color === "black" ? "Black" : "White"}` : "Opening line"}</h2>
     {waitingForLabel && <div role="status">
       Repertoire label unavailable. <button disabled={blocked || held} onClick={refresh}>Refresh exercise</button>
       {complete && leave}

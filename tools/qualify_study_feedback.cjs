@@ -412,6 +412,58 @@ const cases = [
       assert.equal(writes.length, 0);
     });
   }],
+  ["opening_label_lost_during_motion", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const correction = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
+      guide: "e2e4", assessment: 22,
+      feedback: { before: card.fen, correct: false, moves: [], shown: "e2e4", rating: "Again" } } };
+    const accepted = { ...correction, fen: play(new Chess(card.fen), "e2e4").after, legal: [],
+      opening: { ...correction.opening, guide: undefined, repertoire_label: undefined, revision: 2, phase: "accepted",
+        feedback: { ...correction.opening.feedback, moves: ["e2e4"] } } };
+    const next = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: undefined } };
+    const fixture = { card: correction, posts: {
+      "/api/study/next": route => route.fulfill({ json: next }),
+      "/api/study/opening-line": (route, intent) => {
+        if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
+        assert.deepEqual(intent.action, { kind: "play", movement: "e2e4" });
+        fixture.card = accepted;
+        return route.fulfill({ json: { ...intent, view: accepted } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const heading = page.getByRole("heading", { name: "Test repertoire · White", exact: true });
+      await heading.waitFor();
+      await page.evaluate(() => {
+        window.openingFrames = [];
+        const sample = () => {
+          const board = document.querySelector("cg-board");
+          const pawn = Array.from(board.querySelectorAll("piece")).find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
+          if (pawn) {
+            const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
+            if (distance > 4.01 && distance < 5.99) window.openingFrames.push(document.querySelector("h2").textContent);
+          }
+          window.openingFrame = requestAnimationFrame(sample);
+        };
+        sample();
+      });
+      await button(page, "Play shown move").click();
+      await button(page, "Refresh exercise").waitFor();
+      await button(page, "Leave line").and(page.locator(":enabled")).waitFor();
+      const headings = await page.evaluate(() => {
+        cancelAnimationFrame(window.openingFrame);
+        return window.openingFrames;
+      });
+      assert.ok(headings.length, "Observe the pawn between e2 and e4");
+      assert.ok(headings.every(label => label === "Test repertoire · White"), JSON.stringify(headings));
+      assert.ok(await heading.isVisible());
+      assert.equal(writes.length, 1, "The prior heading cannot authorize Advance");
+      await button(page, "Leave line").click();
+      await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+      assert.equal(await heading.count(), 0, "A new run cannot inherit the last run's label");
+      assert.ok(await button(page, "Reveal answer").isDisabled());
+      assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), ["play", "leave", "/api/study/next"]);
+    });
+  }],
   ["opening_hidden_and_overlay", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "replay");
