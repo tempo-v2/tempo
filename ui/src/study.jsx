@@ -575,39 +575,59 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     const parked = cursors.parked ??= new Map();
     const completed = cursors.completed ??= new Set();
     const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
+    // Scanning, explicit retry and peer reconciliation share each family’s budget.
+    const remaining = { answer: recoveryPage, puzzle: recoveryPage, opening: recoveryPage };
     let failure = null;
     let scanComplete = false;
     let moreCommands = false;
-    async function visitParked(position, check) {
-      const limit = Math.min(recoveryPage, parked.size);
-      for (let count = 0; count < limit && canDeliver(); count += 1) {
-        cursors[position] ??= parked.entries();
-        let next = cursors[position].next();
-        if (next.done) {
-          cursors[position] = parked.entries();
-          next = cursors[position].next();
+    let moreReconciliation = false;
+    async function visitParked(cursor, limit, retry = false) {
+      let visited = 0;
+      while (visited < limit && canDeliver()) {
+        let next = cursor.next ?? cursor.entries.next();
+        if (next.done && retry) {
+          cursor.entries = parked.entries();
+          next = cursor.entries.next();
         }
-        if (next.done) return;
+        if (next.done) break;
         const [key, entry] = next.value;
+        if (!remaining[entry.kind]) {
+          cursor.next = next;
+          break;
+        }
+        cursor.next = null;
+        remaining[entry.kind] -= 1;
+        visited += 1;
         try {
           if (!(await entry.pending())) parked.delete(key);
-          else if (canDeliver() && check) await check(key, entry);
+          else if (retry && canDeliver() && !entry.applies()) {
+            try { await entry.deliver(); }
+            catch { /* Failed delivery stays parked for another deliberate retry. */ }
+          }
         } catch (error) { failure ??= error; }
       }
+      return visited;
     }
+    async function reconcileParked() {
+      const cursor = cursors.reconciliation ??= { entries: parked.entries(), remaining: parked.size };
+      cursor.remaining -= await visitParked(cursor, Math.min(recoveryPage, cursor.remaining));
+    }
+    const retryRequested = cursors.retryRequested;
+    const reconcileFirst = cursors.reconcileFirst && !retryRequested;
     try {
-      const retryRequested = cursors.retryRequested;
       if (retryRequested) {
         cursors.retryRequested = false;
-        await visitParked("retryPosition", async (key, entry) => {
-          if (entry.applies()) return;
-          try { await entry.deliver(); }
-          catch { return; } // The exact pending key is reconciled after sibling recovery.
-          if (!(await entry.pending())) parked.delete(key);
-        });
+        cursors.reconciliation = undefined;
+        cursors.retryPosition ??= { entries: parked.entries() };
+        await visitParked(cursors.retryPosition, Math.min(recoveryPage, parked.size), true);
       }
+      if (reconcileFirst) await reconcileParked();
       const recover = async (kind, read, { keyFor, applies, deliver, pending, prepare }) => {
         if (!canDeliver() || completed.has(kind)) return;
+        if (!remaining[kind]) {
+          moreCommands = true;
+          return;
+        }
         let prepared = true;
         try {
           if (prepare) await prepare();
@@ -616,7 +636,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           prepared = false;
         }
         try {
-          for (let count = 0; count < recoveryPage && canDeliver(); count += 1) {
+          while (remaining[kind] && canDeliver()) {
             const entry = await read(cursors[kind]);
             if (!canDeliver()) return;
             cursors[kind] = entry;
@@ -624,16 +644,19 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
               if (prepared) completed.add(kind);
               return;
             }
+            remaining[kind] -= 1;
             if (applies(entry)) continue;
             const key = JSON.stringify([kind, keyFor(entry)]);
             if (parked.has(key)) continue;
             try { await deliver(entry); }
             catch {
               parked.set(key, {
+                kind,
                 applies: () => applies(entry),
                 deliver: () => deliver(entry),
                 pending: () => pending(entry),
               });
+              if (cursors.reconciliation) cursors.reconciliation.remaining += 1;
             }
           }
           if (canDeliver()) moreCommands = true;
@@ -659,6 +682,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         deliver: entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery),
         pending: entry => hasPendingOpeningAction(entry.intent),
       });
+      // Reconciliation visits each parked entry once per sweep. If a scan
+      // used its budget, give reconciliation the first turn on the next pass.
+      if (!reconcileFirst && canDeliver()) await reconcileParked();
+      moreReconciliation = Boolean(cursors.reconciliation?.remaining);
       if (canDeliver()) {
         const leave = await savedOpeningLeave(dataset);
         if (!canDeliver()) return;
@@ -683,19 +710,18 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (error.code === "stale_dataset") refreshDatasetAfterRecovery(dataset);
       else failure ??= error;
     } finally {
-      // The durable journal may have settled in another tab. Check addressed
-      // entries after processing independent commands and handoffs.
-      await visitParked("reconcilePosition");
       recoveryPass.current = false;
+      cursors.reconcileFirst = moreReconciliation && !reconcileFirst;
       if (mounted.current && recoveryBasis.current === dataset && cursors === recoveryCursors.current) {
         // An interrupted or partial scan cannot acknowledge an earlier scan failure.
         cursors.scanFailed = Boolean(failure || cursors.scanFailed && !(scanComplete && canDeliver()));
         setRecoveryError(Boolean(cursors.scanFailed || parked.size || cursors.failedLeave));
       }
-      if (moreCommands && canDeliver()) {
+      if ((moreCommands || moreReconciliation) && canDeliver()) {
         queueMicrotask(() => { void recoverOtherCommands(); });
       } else {
         completed.clear();
+        if (!moreReconciliation) cursors.reconciliation = undefined;
         if (mounted.current && recoveryRequested.current) {
           recoveryRequested.current = false;
           if (!failure || cursors.retryRequested || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });

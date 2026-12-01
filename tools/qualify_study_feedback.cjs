@@ -877,6 +877,87 @@ const cases = [
       assert.ok(await button(page, "Reveal answer").isEnabled());
     });
   }],
+  ["background_study_pass_shares_answer_budget_with_retry_and_reconciliation", async (browser, surface) => {
+    const answerKey = attempt => [dataset, attempt, "reveal"];
+    const first = Array.from({ length: 16 }, (_, i) => 20 + i);
+    const later = Array.from({ length: 8 }, (_, i) => 40 + i);
+    const opening = { dataset, run: 91, revision: 0, action: { kind: "reveal" } };
+    let available = false;
+    const expired = { status: 409, json: { code: "stale_attempt" } };
+    const fixture = { card: single(), posts: {
+      "/api/study/answer": (route, intent) => route.fulfill(available || intent.attempt >= 28
+        ? expired : { status: 503, json: { error: "Delivery unavailable" } }),
+      "/api/study/opening-line": route => route.fulfill(expired),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const putAnswers = async attempts => {
+        for (const attempt of attempts) {
+          await writeStudyJournal(page, "pending", answerKey(attempt),
+            { version: 1, dataset, attempt, action: { kind: "reveal" } });
+        }
+      };
+      const waitForSweep = () => page.waitForFunction(() =>
+        window.studyAnswerBudget.slice(0, -1).some(pass => pass.includes("end")));
+      const checkBudget = async () => {
+        const passes = await page.evaluate(() => window.studyAnswerBudget);
+        assert.ok(passes.flat().some(read => read.startsWith("check ")), "Observe addressed reconciliation");
+        for (const pass of passes) {
+          assert.ok(pass.filter(read => read !== "end").length <= 8, JSON.stringify(passes));
+        }
+      };
+      const reveal = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await reveal.waitFor();
+      await page.evaluate(() => Object.defineProperty(document, "hidden", { value: true, configurable: true }));
+      await putAnswers(first);
+      await writeStudyJournal(page, "metadata", ["opening-line-v1", dataset, 91, 0, "reveal", ""],
+        { version: 1, intent: opening });
+      await page.evaluate(dataset => {
+        const stores = IDBObjectStore.prototype;
+        const { getAll, getKey, get } = stores;
+        window.studyAnswerBudget = [[]];
+        stores.getAll = function (range, count) {
+          const request = getAll.call(this, range, count);
+          if (this.name === "pending" && range?.lower?.[0] === dataset) {
+            request.addEventListener("success", () => {
+              const entry = request.result[0];
+              window.studyAnswerBudget.at(-1).push(entry ? `scan ${entry.attempt}` : "end");
+            });
+          }
+          return request;
+        };
+        stores.getKey = function (key) {
+          if (this.name === "pending" && key?.[0] === dataset) {
+            window.studyAnswerBudget.at(-1).push(`check ${key[1]}`);
+          }
+          return getKey.call(this, key);
+        };
+        stores.get = function (key) {
+          if (this.name === "metadata" && key?.[0] === "opening-line-next-v1") window.studyAnswerBudget.push([]);
+          return get.call(this, key);
+        };
+        delete document.hidden;
+        window.dispatchEvent(new Event("focus"));
+      }, dataset);
+      await waitForSweep();
+      await checkBudget();
+      const opened = writes.findIndex(([endpoint]) => endpoint === "/api/study/opening-line");
+      assert.equal(opened, 8, "A different command family progresses while Answer has more pages");
+      assert.deepEqual(writes.filter(([endpoint]) => endpoint === "/api/study/answer")
+        .map(([, intent]) => intent.attempt), first);
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      assert.ok(await reveal.isEnabled());
+
+      await putAnswers(later);
+      await page.evaluate(() => { window.studyAnswerBudget = [[]]; });
+      available = true;
+      await retry.click();
+      await waitForSweep();
+      await retry.waitFor({ state: "hidden" });
+      await checkBudget();
+      assert.deepEqual(writes.slice(first.length + 1).map(([, intent]) => intent.attempt), [...first.slice(0, 8), ...later]);
+    });
+  }],
   ["background_recovery_reaches_later_entries_after_failures", async (browser, surface) => {
     const first = 101;
     const last = 109;
