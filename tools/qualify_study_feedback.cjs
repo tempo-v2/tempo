@@ -178,6 +178,19 @@ function writeStudyJournal(page, store, key, value, database = "tempo-study-answ
   }), { store, key, value, database });
 }
 
+function readStudyMetadata(page, key) {
+  return page.evaluate(key => new Promise((resolve, reject) => {
+    const request = indexedDB.open("tempo-study-answer-journal", 1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const read = db.transaction("metadata").objectStore("metadata").get(key);
+      read.onerror = () => { db.close(); reject(read.error); };
+      read.onsuccess = () => { db.close(); resolve(read.result); };
+    };
+  }), key);
+}
+
 function openingCard(fen, role = "scheduled") {
   return { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Authored line title",
     color: "white", fen, legal: role === "replay" ? [] : legal(fen), result: null,
@@ -547,19 +560,100 @@ const cases = [
           document.dispatchEvent(new Event("visibilitychange"));
         });
       }
-      const previous = await page.evaluate(dataset => new Promise((resolve, reject) => {
-        const request = indexedDB.open("tempo-study-answer-journal", 1);
-        request.onerror = () => reject(request.error);
-        request.onsuccess = () => {
-          const db = request.result;
-          const read = db.transaction("metadata").objectStore("metadata").get(["opening-line-next-v1", dataset]);
-          read.onsuccess = () => { resolve(read.result); db.close(); };
-        };
-      }), dataset);
+      const previous = await readStudyMetadata(page, ["opening-line-next-v1", dataset]);
       assert.equal(previous.dataset, dataset);
       assert.deepEqual(writes.map(([path]) => path), ["/api/study/answer", "/api/study/opening-line"]);
     });
   }],
+  ["stale_leave_next_keeps_the_handoff_until_its_dataset_returns", async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const card = openingCard(new Chess().fen());
+    const { run, revision } = card.opening;
+    const leaveKey = ["opening-line-next-v1", dataset];
+    const stale = route => route.fulfill({
+      status: 409, json: { code: "stale_dataset", error: "Study dataset changed" },
+    });
+    const fixture = { card, handoff: route => {
+      const address = new URL(route.request().url()).searchParams;
+      assert.deepEqual(Object.fromEntries(address), { dataset, run: String(run), revision: String(revision) });
+      return route.fulfill({ json: true });
+    }, posts: {
+      "/api/study/opening-line": (route, intent) => route.fulfill({ json: { ...intent, view: null } }),
+      "/api/study/next": (route, intent) => {
+        assert.deepEqual(intent, { dataset, after: null });
+        fixture.card = { ...single(), dataset: replacement };
+        return stale(route);
+      },
+      "/api/study/answer": (route, intent) => {
+        assert.equal(intent.dataset, replacement);
+        fixture.card = single();
+        return stale(route);
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Leave line").click();
+      await button(page, "Retry").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(await readStudyMetadata(page, leaveKey), { dataset, run, revision });
+      assert.equal(await readStudyMetadata(page, ["opening-line-settled-v1", dataset]), undefined);
+      const probed = page.waitForResponse(response => response.url().includes("/api/study/opening-handoff?"));
+      await button(page, "Reveal answer").click();
+      assert.equal((await probed).status(), 200);
+      assert.deepEqual(writes.map(([path]) => path), ["/api/study/opening-line", "/api/study/next", "/api/study/answer"]);
+      assert.equal(reads.filter(route => route === "/api/study").length, 3);
+    });
+  }],
+  ...["dataset", "step"].map(change => [`obsolete_puzzle_delivery_cannot_block_the_replacement_${change}`, async (browser, surface) => {
+    const oldMove = Promise.withResolvers();
+    const background = Promise.withResolvers();
+    const basis = change === "dataset" ? "replacement-dataset" : dataset;
+    const route = change === "dataset" ? nb4 : longer;
+    const step = change === "dataset" ? 0 : 2;
+    const replacement = { ...puzzle(route, step), dataset: basis };
+    const fixture = { card: studyPuzzle(puzzle(longer), longer), posts: {
+      "/api/study/answer": async request => {
+        await background.promise;
+        fixture.card = { ...studyPuzzle(replacement, route), dataset: basis };
+        return request.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+      },
+      "/api/study/puzzle-move": async (request, intent) => {
+        if (intent.dataset === dataset && intent.step === 0) {
+          await oldMove.promise;
+          return request.fulfill({ status: 503, json: { error: "Old puzzle delivery failed" } }).catch(() => {});
+        }
+        assert.deepEqual(intent, { dataset: basis, play: 11, step, played: null });
+        return request.fulfill({ json: { ...puzzle(route, step, "Again"), dataset: basis, before_fen: replacement.fen } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const revealed = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await revealed.waitFor();
+      const parkedAnswer = page.waitForRequest(request => request.url().endsWith("/api/study/answer"));
+      await writeStudyJournal(page, "pending", [dataset, 4, "reveal"],
+        { version: 1, dataset, attempt: 4, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await parkedAnswer;
+        const parkedMove = page.waitForRequest(request => request.url().endsWith("/api/study/puzzle-move"));
+        await revealed.click();
+        await parkedMove;
+        background.resolve();
+        await boardMatches(page, position(route, step));
+        await revealed.waitFor();
+        const failure = page.waitForResponse(response => response.url().endsWith("/api/study/puzzle-move") && response.status() === 503);
+        oldMove.resolve();
+        await failure;
+        await revealed.click();
+        await feedback(page, route, step);
+        assert.equal(await button(page, "Retry").count(), 0);
+        assert.deepEqual(writes.filter(([path, intent]) => path === "/api/study/puzzle-move" &&
+          intent.dataset === basis && intent.step === step), [["/api/study/puzzle-move", { dataset: basis, play: 11, step, played: null }]]);
+      } finally {
+        background.resolve();
+        oldMove.resolve();
+      }
+    });
+  }]),
   ["single_answer_keeps_the_drop_while_journal_admits", async (browser, surface) => {
     const fixture = { card: single(), posts: {
       "/api/study/answer": (route, intent) => {

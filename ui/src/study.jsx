@@ -413,7 +413,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       view = await requestNext({ after: null, dataset: leave.dataset });
     } catch (error) {
       if (error.code !== "stale_dataset") throw error;
-      void cleanHandoff(leave);
+      attemptedHandoff.current = null;
       retry.current = resumeStudy;
       throw error;
     }
@@ -683,7 +683,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     }}>
     {error && <div role="alert">{error.message} {retryControl}</div>}
   </OpeningLineBoard>;
-  if (card?.activity_mode === "full_line") return <PuzzleBoard key={card.puzzle.play} view={card.puzzle} scope="study" sounds={sounds}
+  if (card?.activity_mode === "full_line") return <PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds}
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
     onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}
