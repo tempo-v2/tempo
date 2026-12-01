@@ -77,6 +77,11 @@ export async function savePuzzleCommand(scope, command, guardDecision = false) {
   return saved;
 }
 
+export function hasPendingPuzzleCommand(scope, command) {
+  return pending("readonly", store => store.getKey(commandKey(scope, command)))
+    .then(key => key !== undefined);
+}
+
 export function resolvePuzzleCommand(scope, command) {
   const key = commandKey(scope, command);
   return pending("readwrite", (store) => store.delete(key));

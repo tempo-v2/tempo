@@ -113,7 +113,7 @@ async function mounted(browser, surface, fixture, test) {
     if (glideMs) localStorage.setItem("tempo-v2-piece-glide-ms", String(glideMs));
   }, { session: fixture.session ?? null, glideMs: fixture.glideMs });
   page.on("pageerror", error => faults.push(error.message));
-  await page.route(origin + "/**", async route => {
+  await context.route(origin + "/**", async route => {
     const request = route.request();
     const { pathname } = new URL(request.url());
     if (!pathname.startsWith("/api/")) {
@@ -578,6 +578,73 @@ const cases = [
       await retry.waitFor({ state: "hidden" });
       assert.deepEqual(writes.map(([path]) => path),
         ["/api/study/answer", "/api/study/opening-line", "/api/study/answer"]);
+    });
+  }],
+  ["peer_acknowledgement_clears_the_parked_notice", async (browser, surface) => {
+    const key = [dataset, 9, "reveal"];
+    const unrelated = [dataset, 10, "reveal"];
+    let calls = 0;
+    const fixture = { card: single(), posts: {
+      "/api/study/answer": (route, posted) => route.fulfill(posted.attempt === 9 && ++calls === 1
+        ? { status: 503, json: { error: "Delivery unavailable" } }
+        : { status: 409, json: { code: "stale_attempt" } }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "pending", key, { version: 1, dataset, attempt: 9, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      const peer = await page.context().newPage();
+      try {
+        await peer.goto(origin);
+        await waitForJournalAcknowledgement(peer, "pending", key);
+      } finally {
+        await peer.close();
+      }
+
+      await writeStudyJournal(page, "pending", unrelated,
+        { version: 1, dataset, attempt: 10, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await waitForJournalAcknowledgement(page, "pending", unrelated);
+      await retry.waitFor({ state: "hidden" });
+      assert.deepEqual(writes.map(([, payload]) => payload.attempt), [9, 9, 10]);
+    });
+  }],
+  ["bounded_explicit_recovery_retains_remaining_commands", async (browser, surface) => {
+    const key = attempt => [dataset, attempt, "reveal"];
+    let available = false;
+    const fixture = { card: single(), posts: {
+      "/api/study/answer": route => route.fulfill(available
+        ? { status: 409, json: { code: "stale_attempt" } }
+        : { status: 503, json: { error: "Delivery unavailable" } }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      for (let attempt = 20; attempt < 29; attempt += 1) {
+        await writeStudyJournal(page, "pending", key(attempt),
+          { version: 1, dataset, attempt, action: { kind: "reveal" } });
+      }
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      const ninth = page.waitForResponse(response => response.url().endsWith("/api/study/answer") &&
+        response.request().postDataJSON().attempt === 28);
+      const handoff = ["opening-line-next-v1", dataset];
+      await writeStudyJournal(page, "metadata", handoff, { dataset, run: 15, revision: 4 });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await ninth;
+      await waitForJournalAcknowledgement(page, "metadata", handoff);
+
+      available = true;
+      await retry.click();
+      await waitForJournalAcknowledgement(page, "pending", key(27));
+      assert.ok(await retry.isVisible(), "One exact command still needs retry");
+      assert.equal(writes.filter(([, payload]) => payload.attempt === 28).length, 1);
+      await retry.click();
+      await waitForJournalAcknowledgement(page, "pending", key(28));
+      await retry.waitFor({ state: "hidden" });
+      assert.equal(writes.filter(([, payload]) => payload.attempt === 28).length, 2);
     });
   }],
   ["failed_handoff_cleanup_stays_available_for_explicit_retry", async (browser, surface) => {

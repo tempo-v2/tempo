@@ -6,12 +6,13 @@ import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard } from "./puzzle_play.jsx";
-import { importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
+import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
-  answerIntent, answerKey, answerPayload, hasOpeningLeave, importPredecessorAnswer, isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
+  answerIntent, answerKey, answerPayload, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
+  isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
   saveAnswer, savedOpeningLeave, SavedStudyDecision,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
@@ -547,11 +548,37 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     }
     recoveryPass.current = true;
     const cursors = recoveryCursors.current;
-    const parked = cursors.parked ??= new Set();
+    const parked = cursors.parked ??= new Map();
     const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
     let failure = null;
+    async function visitParked(position, check) {
+      const limit = Math.min(recoveryPage, parked.size);
+      for (let count = 0; count < limit && canDeliver(); count += 1) {
+        cursors[position] ??= parked.entries();
+        let next = cursors[position].next();
+        if (next.done) {
+          cursors[position] = parked.entries();
+          next = cursors[position].next();
+        }
+        if (next.done) return;
+        const [key, entry] = next.value;
+        try {
+          if (!(await entry.pending())) parked.delete(key);
+          else if (canDeliver() && check) await check(key, entry);
+        } catch (error) { failure ??= error; }
+      }
+    }
     try {
-      const recover = async (kind, read, keyFor, applies, deliver, prepare) => {
+      if (cursors.retryRequested) {
+        cursors.retryRequested = false;
+        cursors.failedLeave = undefined;
+        await visitParked("retryPosition", async (key, entry) => {
+          if (entry.applies()) return;
+          await entry.deliver();
+          if (!(await entry.pending())) parked.delete(key);
+        });
+      }
+      const recover = async (kind, read, { keyFor, applies, deliver, pending, prepare }) => {
         if (!canDeliver()) return;
         try {
           if (prepare) await prepare();
@@ -566,20 +593,37 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             const key = JSON.stringify([kind, keyFor(entry)]);
             if (parked.has(key)) continue;
             try { await deliver(entry); }
-            catch (error) { parked.add(key); failure ??= error; }
+            catch (error) {
+              parked.set(key, {
+                applies: () => applies(entry),
+                deliver: () => deliver(entry),
+                pending: () => pending(entry),
+              });
+              failure ??= error;
+            }
           }
         } catch (error) { failure ??= error; }
       };
-      await recover("answer", after => nextSavedAnswer(dataset, after), answerKey,
-        entry => answerDecision(shownCard.current, entry),
-        entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery), () => importPredecessorAnswer(dataset));
-      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), entry => entry.key,
-        entry => puzzleDecision(shownCard.current, entry.command.intent),
-        entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
-        () => importPuzzleCommand("study", dataset));
-      await recover("opening", after => nextOpeningAction(dataset, after), entry => openingKey(entry.intent),
-        entry => openingDecision(shownCard.current, entry.intent),
-        entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery));
+      await recover("answer", after => nextSavedAnswer(dataset, after), {
+        keyFor: answerKey,
+        applies: entry => answerDecision(shownCard.current, entry),
+        deliver: entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery),
+        pending: hasPendingAnswer,
+        prepare: () => importPredecessorAnswer(dataset),
+      });
+      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
+        keyFor: entry => entry.key,
+        applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
+        deliver: entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
+        pending: entry => hasPendingPuzzleCommand("study", entry.command),
+        prepare: () => importPuzzleCommand("study", dataset),
+      });
+      await recover("opening", after => nextOpeningAction(dataset, after), {
+        keyFor: entry => openingKey(entry.intent),
+        applies: entry => openingDecision(shownCard.current, entry.intent),
+        deliver: entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery),
+        pending: entry => hasPendingOpeningAction(entry.intent),
+      });
       if (canDeliver()) {
         const leave = await savedOpeningLeave(dataset);
         if (!canDeliver()) return;
@@ -603,6 +647,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (error.code === "stale_dataset") refreshDatasetAfterRecovery(dataset);
       else failure ??= error;
     } finally {
+      // The durable journal may have settled in another tab. Check addressed
+      // entries after processing independent commands and handoffs.
+      await visitParked("reconcilePosition");
       recoveryPass.current = false;
       if (mounted.current && recoveryBasis.current === dataset && cursors === recoveryCursors.current) {
         setRecoveryError(Boolean(failure || parked.size || cursors.failedLeave));
@@ -699,7 +746,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {recoveryError && <div role="status">
       A saved Study command is still pending.{" "}
       <button disabled={pending || overlayOpen || Boolean(staleDataset)}
-        onClick={() => { recoveryCursors.current = {}; void recoverOtherCommands(); }}>Retry saved command</button>
+        onClick={() => { recoveryCursors.current.retryRequested = true; void recoverOtherCommands(); }}>Retry saved command</button>
     </div>}
   </>;
   const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;

@@ -97,6 +97,11 @@ export async function saveAnswer(intent) {
   return saved;
 }
 
+export function hasPendingAnswer(intent) {
+  return journal(["pending"], "readonly", tx => tx.objectStore("pending").getKey(answerKey(intent)))
+    .then(key => key !== undefined);
+}
+
 export function resolveAnswer(intent) {
   const key = answerKey(intent);
   return journal(["pending"], "readwrite", (tx) => tx.objectStore("pending").delete(key));
