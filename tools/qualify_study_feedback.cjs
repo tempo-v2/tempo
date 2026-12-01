@@ -335,6 +335,21 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }]),
+  ...[[503, "service_busy"], [500, "view_unavailable"]].map(([status, code]) =>
+    [`navbar_current_manual_retry_for_${status}_${code}`, async (browser, surface) => {
+      let requests = 0;
+      const fixture = { card: single(), current: route => ++requests === 1
+        ? route.fulfill({ status, json: { code, error: "Study request failed" } })
+        : route.fulfill({ json: fixture.card }) };
+      await mounted(browser, surface, fixture, async ({ page, writes }) => {
+        await button(page, "Retry").waitFor();
+        assert.equal(requests, 1);
+        await button(page, "Retry").click();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.equal(requests, 2);
+        assert.deepEqual(writes, []);
+      });
+    }]),
   ...["navigation", "visibility"].map(reason => [`navbar_current_cancels_retry_on_${reason}`, async (browser, surface) => {
     let requests = 0;
     const fixture = { card: single(), openTactics: true, current: route =>
@@ -437,7 +452,10 @@ const cases = [
       assert.deepEqual(writes, source === "next" ? [["/api/study/next", { dataset, after: null }], answer] : [answer]);
     });
   }]),
-  ...["answer", "puzzle"].map(kind => [`predecessor_${kind}_cannot_replace_a_journaled_decision`, async (browser, surface) => {
+  ...[
+    ["answer", false], ["puzzle", false], ["answer", true], ["puzzle", true],
+  ].map(([kind, malformed]) => [
+    `predecessor_${kind}_cannot_${malformed ? "block" : "replace"}_a_journaled_decision`, async (browser, surface) => {
     const held = Promise.withResolvers();
     const result = kind === "puzzle" ? puzzle(nb4, 0, "Again") : singleResult();
     const card = kind === "puzzle" ? studyPuzzle(puzzle(nb4)) : single();
@@ -458,19 +476,20 @@ const cases = [
           await writeStudyJournal(page, "pending", [dataset, 7, "reveal"],
             { version: 1, dataset, attempt: 7, action: { kind: "reveal" } });
           await page.evaluate(data => localStorage.setItem("tempo.pending-answer.v2", JSON.stringify(data)),
-            { dataset, attempt: 7, played: "c2b4" });
+            { dataset, attempt: 7, played: malformed ? "invalid" : "c2b4" });
         } else {
           await writeStudyJournal(page, "pending", ["study", dataset, "move", 11, 0, "reveal"],
             { kind: "move", intent: moveIntent() }, "tempo-puzzle-command-journal");
           await page.evaluate(intent => sessionStorage.setItem("tempo.lichess.v1.study", JSON.stringify({ kind: "move", intent })),
-            moveIntent(0, "c2b4"));
+            moveIntent(0, malformed ? "invalid" : "c2b4"));
         }
       } finally {
         held.resolve();
       }
       await feedback(page, nb4, 0);
-      assert.equal(writes[0][0], endpoint);
-      assert.equal(writes[0][1].played, null, "The previously journaled decision must deliver first");
+      const expected = [endpoint, kind === "puzzle" ? moveIntent() : { dataset, attempt: 7, played: null }];
+      assert.deepEqual(writes[0], expected, "The previously journaled decision must deliver first");
+      if (malformed) assert.deepEqual(writes, [expected], "Malformed predecessor data must never be delivered");
     });
   }]),
   ["same_opening_action_keeps_the_retained_envelope", async (browser, surface) => {

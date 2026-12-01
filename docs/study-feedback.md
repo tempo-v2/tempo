@@ -95,8 +95,8 @@ feedback fallback. No preference, flag or error branch restores retired paths.
 
 ## Sources, identity and recovery
 
-On entry, Study reads Current. Typed temporary unavailability gets one retry
-after 300 ms, with a one-second client deadline per delivery. Navigation and
+On entry, Study reads Current. HTTP 503 with `view_unavailable` gets one
+retry after 300 ms, with a one-second client deadline per delivery. Navigation and
 tab hiding cancel the delivery and the retry delay. A visible return resumes a
 cancelled Current read. A second failure exposes manual Retry. Only a valid
 empty response can begin Next.

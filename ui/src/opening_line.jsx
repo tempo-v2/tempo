@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, readView } from "./api.js";
+import { api, readView, visibleRead } from "./api.js";
 import {
   acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningAction, hasPendingOpeningLeave, isMove,
   resolveOpeningAction,
@@ -285,17 +285,20 @@ function useGameDeparture(card, visible) {
   return query && result?.query === query && result.before === before ? result : null;
 }
 
-function useOpeningLabel(dataset, run, visible) {
+function useOpeningLabel(dataset, run, overlay) {
   const [label, setLabel] = useState(null);
   useEffect(() => {
-    if (!visible || label !== null || document.hidden) return;
-    const request = new AbortController();
+    if (overlay || label !== null) return;
     const query = new URLSearchParams({ dataset, run });
-    void readView("study/opening-label?" + query, request.signal).then(value => {
-      if (!request.signal.aborted) setLabel(typeof value === "string" ? value.trim() : "");
-    }).catch(() => {});
-    return () => request.abort();
-  }, [dataset, run, visible, label]);
+    return visibleRead(async signal => {
+      try {
+        const value = await readView("study/opening-label?" + query, signal);
+        if (!signal.aborted) setLabel(typeof value === "string" ? value.trim() : "");
+      } catch {
+        // The issued board and color are sufficient to practise the line.
+      }
+    });
+  }, [dataset, run, overlay, label]);
   return label;
 }
 
@@ -343,7 +346,7 @@ export function OpeningLineBoard({
     },
   });
   const { held, moving, animating } = motion;
-  const label = useOpeningLabel(card.dataset, line.run, !held);
+  const label = useOpeningLabel(card.dataset, line.run, overlay);
   const locked = held || blocked || moving || !interactive || motion.previewed;
 
   useLayoutEffect(() => {

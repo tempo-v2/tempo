@@ -241,7 +241,7 @@ async function readCurrent(signal) {
       try {
         return await readView("study", visibleSignal);
       } catch (error) {
-        if (visibleSignal.aborted || error.code !== "view_unavailable") throw error;
+        if (visibleSignal.aborted || error.status !== 503 || error.code !== "view_unavailable") throw error;
       }
       await waitForCurrent(visibleSignal, 300);
       return await readView("study", visibleSignal);
@@ -502,12 +502,18 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         replay = () => deliverOpeningAction(entry, true, invalidateDataset);
       }
     } else if (active.activity_mode === "full_line" && !active.puzzle.result) {
-      await importPuzzleCommand("study", dataset, active.puzzle);
-      const entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
+      let entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
+      if (!entry) {
+        await importPuzzleCommand("study", dataset, active.puzzle);
+        entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
+      }
       if (entry) replay = () => deliverPuzzleCommand("study", entry.command, undefined, invalidateDataset);
     } else if (active.activity_mode === "single_answer" && !active.result) {
-      await importPredecessorAnswer(dataset, active.attempt);
-      const entry = await nextSavedAnswer(dataset, undefined, active.attempt);
+      let entry = await nextSavedAnswer(dataset, undefined, active.attempt);
+      if (!entry) {
+        await importPredecessorAnswer(dataset, active.attempt);
+        entry = await nextSavedAnswer(dataset, undefined, active.attempt);
+      }
       if (entry) replay = () => deliverAnswer(entry, active.fen, invalidateDataset);
     }
     if (!mounted.current || !replay) return;
