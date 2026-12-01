@@ -3320,6 +3320,67 @@ const cases = [
       assert.deepEqual([...writes].sort(compareEndpoint), expected);
     });
   }]),
+  ["tactics_holds_next_puzzle_until_the_accepted_again_play_is_read", async (browser, surface) => {
+    const revision = "feedback-v1";
+    const again = puzzle(nb4, 0, "Again", "first");
+    const successor = { ...puzzle(nb4, 0, null, "first"), play: 12, puzzle: "next-puzzle" };
+    const retryEntered = Promise.withResolvers();
+    const releaseRetry = Promise.withResolvers();
+    let addressedReads = 0;
+    const fixture = { card: single(singleResult()), gets: {
+      "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+      "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: {
+        revision, packs: [{ band: 1000, ceiling: 1100, done: 0 }],
+      } }),
+      "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision, puzzles: [
+        { puzzle: again.puzzle, rating: 1000, done: false, resume: true },
+        { puzzle: successor.puzzle, rating: 1010, done: false, resume: false },
+      ] } }),
+      "/api/tactics/plays/11": async route => {
+        if (++addressedReads === 1) return route.fulfill({ status: 503, json: { error: "Position unavailable" } });
+        retryEntered.resolve();
+        await releaseRetry.promise;
+        return route.fulfill({ json: again });
+      },
+      "/api/tactics/plays/12": route => route.fulfill({ json: successor }),
+    }, posts: {
+      "/api/tactics/plays": (route, intent) => {
+        assert.ok([again.puzzle, successor.puzzle].includes(intent.puzzle));
+        return route.fulfill({ json: intent.puzzle === again.puzzle ? again : successor });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Tactics").click();
+      await page.getByRole("button", { name: /^1000–1100/ }).click();
+      await button(page, "Resume puzzle").click();
+      const warning = page.getByRole("alert").filter({ hasText: "Position unavailable" });
+      await warning.waitFor();
+      const next = button(page, "Next puzzle");
+      const first = writes[0][1];
+      await waitForJournalAcknowledgement(page, "pending", ["tactics", dataset, "start", first.request],
+        "tempo-puzzle-command-journal");
+      await button(page, "Back to pack").and(page.locator(":enabled")).waitFor();
+      await next.and(page.locator(":disabled")).waitFor();
+      assert.deepEqual(writes, [["/api/tactics/plays", first]]);
+      try {
+        await warning.getByRole("button", { name: "Retry" }).click();
+        await retryEntered.promise;
+        await next.and(page.locator(":disabled")).waitFor();
+        await button(page, "Back to pack").and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes, [["/api/tactics/plays", first]]);
+      } finally {
+        releaseRetry.resolve();
+      }
+      await next.and(page.locator(":enabled")).click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(addressedReads, 2);
+      assert.equal(writes.length, 2);
+      const [endpoint, second] = writes[1];
+      assert.equal(endpoint, "/api/tactics/plays");
+      assert.notEqual(second.request, first.request);
+      assert.deepEqual(second, { ...first, puzzle: successor.puzzle, request: second.request });
+    });
+  }],
   ...[false, true].map(afterAgain => [`tactics_retry_lost_start_from_${afterAgain ? "again" : "pack"}`, async (browser, surface) => {
     const revision = "feedback-v1";
     const successor = { ...puzzle(nb4, 0, null, "first"), play: 12, puzzle: "next-puzzle" };

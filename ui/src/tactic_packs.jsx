@@ -674,7 +674,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     return foregroundDelivery.current?.(command) ?? null;
   }
   function tryPuzzle(member) {
-    if (successorPending || packStartPending) return;
+    if (blocked || successorPending || packStartPending) return;
     cancelPresentation();
     const intent = { puzzle: member.puzzle, practice: member.done, request: crypto.randomUUID(),
       dataset: index.dataset, revision: index.revision };
@@ -747,7 +747,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       <h2>Lichess puzzle</h2>
     </>}
     continuation={view.result?.rating === "Again" && view.mode === "first" && members && (following
-      ? <button disabled={busy || successorPending} onClick={() => tryPuzzle(following)}>Next puzzle</button>
+      ? <button disabled={busy || blocked || successorPending} onClick={() => tryPuzzle(following)}>Next puzzle</button>
       : nextPackButton)}>
     {indexRecovery}
     {commandRecovery}
