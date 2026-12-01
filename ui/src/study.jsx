@@ -554,6 +554,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     const parked = cursors.parked ??= new Map();
     const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
     let failure = null;
+    let scanComplete = false;
     async function visitParked(position, check) {
       const limit = Math.min(recoveryPage, parked.size);
       for (let count = 0; count < limit && canDeliver(); count += 1) {
@@ -572,9 +573,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       }
     }
     try {
-      if (cursors.retryRequested) {
+      const retryRequested = cursors.retryRequested;
+      if (retryRequested) {
         cursors.retryRequested = false;
-        cursors.failedLeave = undefined;
         await visitParked("retryPosition", async (key, entry) => {
           if (entry.applies()) return;
           try { await entry.deliver(); }
@@ -592,7 +593,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             const entry = await read(cursors[kind]);
             if (!canDeliver()) return;
             cursors[kind] = entry;
-            if (!entry) return;
+            if (!entry) return true;
             if (applies(entry)) continue;
             const key = JSON.stringify([kind, keyFor(entry)]);
             if (parked.has(key)) continue;
@@ -607,21 +608,21 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           }
         } catch (error) { failure ??= error; }
       };
-      await recover("answer", after => nextSavedAnswer(dataset, after), {
+      const answerComplete = await recover("answer", after => nextSavedAnswer(dataset, after), {
         keyFor: answerKey,
         applies: entry => answerDecision(shownCard.current, entry),
         deliver: entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery),
         pending: hasPendingAnswer,
         prepare: () => importPredecessorAnswer(dataset),
       });
-      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
+      const puzzleComplete = await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
         keyFor: entry => entry.key,
         applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
         deliver: entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
         pending: entry => hasPendingPuzzleCommand("study", entry.command),
         prepare: () => importPuzzleCommand("study", dataset),
       });
-      await recover("opening", after => nextOpeningAction(dataset, after), {
+      const openingComplete = await recover("opening", after => nextOpeningAction(dataset, after), {
         keyFor: entry => openingKey(entry.intent),
         applies: entry => openingDecision(shownCard.current, entry.intent),
         deliver: entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery),
@@ -630,7 +631,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (canDeliver()) {
         const leave = await savedOpeningLeave(dataset);
         if (!canDeliver()) return;
-        if (leave && sameHandoff(cursors.failedLeave, leave)) return;
+        scanComplete = answerComplete && puzzleComplete && openingComplete;
+        if (leave && sameHandoff(cursors.failedLeave, leave) && !retryRequested) return;
         cursors.failedLeave = undefined;
         if (!leave) return;
         if (sameHandoff(confirmedHandoff.current, leave)) {
@@ -655,11 +657,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       await visitParked("reconcilePosition");
       recoveryPass.current = false;
       if (mounted.current && recoveryBasis.current === dataset && cursors === recoveryCursors.current) {
-        setRecoveryError(Boolean(failure || parked.size || cursors.failedLeave));
+        // An interrupted or partial scan cannot acknowledge an earlier scan failure.
+        cursors.scanFailed = Boolean(failure || cursors.scanFailed && !(scanComplete && canDeliver()));
+        setRecoveryError(Boolean(cursors.scanFailed || parked.size || cursors.failedLeave));
       }
       if (mounted.current && recoveryRequested.current) {
         recoveryRequested.current = false;
-        if (!failure || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });
+        if (!failure || cursors.retryRequested || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });
       }
     }
   });

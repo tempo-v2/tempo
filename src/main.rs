@@ -1634,8 +1634,21 @@ mod preview_tests {
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let server =
-            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let server = tokio::spawn(
+            axum::serve(listener, router(root.path(), port, app.clone())).into_future(),
+        );
+        let phone = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let private_label = format!("http://{}/api/study/opening-label", phone.local_addr()?);
+        const HOST: &str = "lean.example.ts.net:10000";
+        const ORIGIN: &str = "https://lean.example.ts.net:10000";
+        const LOGIN: &str = "owner@example.com";
+        let private_server = tokio::spawn(
+            axum::serve(
+                phone,
+                private_router(root.path(), private_web::Access::new(ORIGIN, LOGIN)?, app),
+            )
+            .into_future(),
+        );
         let result = async {
             let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
             let origin = format!("http://127.0.0.1:{port}/api/study");
@@ -1661,6 +1674,16 @@ mod preview_tests {
             assert_eq!(label_read("other-dataset", run).await?.error_for_status()?.json::<Value>().await?, Value::Null);
             assert_eq!(label_read(&dataset, run + 1).await?.error_for_status()?.json::<Value>().await?, Value::Null);
 
+            let private = client.get(private_label)
+                .header("host", HOST)
+                .header("x-forwarded-host", HOST)
+                .header("x-forwarded-proto", "https")
+                .header("tailscale-user-login", LOGIN)
+                .query(&[("dataset", &dataset), ("run", &run.to_string())])
+                .send().await?.error_for_status()?;
+            assert_eq!(private.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+            assert_eq!(private.json::<Value>().await?, "Fixture");
+
             let lock = Database::open(&database)?;
             lock.execute_batch("BEGIN EXCLUSIVE")?;
             let response = current().await?;
@@ -1671,6 +1694,7 @@ mod preview_tests {
             Ok(())
         }.await;
         server.abort();
+        private_server.abort();
         result
     }
 

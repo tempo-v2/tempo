@@ -794,6 +794,71 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }],
+  ["background_recovery_reaches_later_entries_after_failures", async (browser, surface) => {
+    const first = 101;
+    const last = 109;
+    const attempts = [];
+    const fixture = { card: single(), posts: { "/api/study/answer": (route, intent) => {
+      attempts.push(intent.attempt);
+      if (intent.attempt < last) return route.fulfill({ status: 503, json: { error: "Test unavailable" } });
+      return route.fulfill({ status: 409, json: { code: "stale_attempt", error: "Attempt expired" } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      for (let attempt = first; attempt <= last; attempt += 1) {
+        await writeStudyJournal(page, "pending", [dataset, attempt, "reveal"],
+          { version: 1, dataset, attempt, action: { kind: "reveal" } });
+      }
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      assert.deepEqual(attempts, [101, 102, 103, 104, 105, 106, 107, 108]);
+      const settled = page.waitForResponse(response =>
+        response.url().endsWith("/api/study/answer") && response.status() === 409);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await settled;
+      await waitForJournalAcknowledgement(page, "pending", [dataset, last, "reveal"]);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual(attempts, [101, 102, 103, 104, 105, 106, 107, 108, 109]);
+      assert.ok(await retry.isVisible());
+      assert.ok(await button(page, "Reveal answer").isEnabled());
+    });
+  }],
+  ["background_recovery_interruption_preserves_retry", async (browser, surface) => {
+    const attempt = 101;
+    let deliveries = 0;
+    const fixture = { card: single(), posts: { "/api/study/answer": route => {
+      deliveries += 1;
+      return route.fulfill({ status: 503, json: { error: "Test unavailable" } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "pending", [dataset, attempt, "reveal"],
+        { version: 1, dataset, attempt, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      await page.evaluate(dataset => {
+        const getKey = IDBObjectStore.prototype.getKey;
+        IDBObjectStore.prototype.getKey = function (key) {
+          const request = getKey.call(this, key);
+          if (this.name === "pending" && key?.[0] === dataset) {
+            IDBObjectStore.prototype.getKey = getKey;
+            Object.defineProperty(document, "hidden", { configurable: true, value: true });
+            document.dispatchEvent(new Event("visibilitychange"));
+            request.addEventListener("success", () => {
+              requestAnimationFrame(() => requestAnimationFrame(() => { window.backgroundScanInterrupted = true; }));
+            });
+          }
+          return request;
+        };
+      }, dataset);
+      await retry.click();
+      await page.waitForFunction(() => window.backgroundScanInterrupted);
+      assert.equal(deliveries, 1, "The interrupted pass never delivered the saved Answer");
+      assert.ok(await retry.isVisible());
+    });
+  }],
   ["background_handoff_keeps_current_reader_available", async (browser, surface) => {
     const held = Promise.withResolvers();
     const pending = Promise.withResolvers();
@@ -1485,7 +1550,7 @@ const cases = [
       const commands = viewport ? ["reveal", "play", "advance"] : ["play", "advance"];
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Advance uses the accepted revision");
       await button(page, "Leave line").click();
-      await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Opening line · White", exact: true }).waitFor();
       assert.equal(await heading.count(), 0, "A new run cannot inherit the last run's label");
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), [...commands, "leave", "/api/study/next"]);
@@ -1604,7 +1669,7 @@ const cases = [
       assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
       await boardMatches(page, new Chess(route.fen));
       if (unlabelled) {
-        assert.equal(await page.getByRole("heading", { name: "Opening line", exact: true }).count(), 1);
+        assert.equal(await page.getByRole("heading", { name: "Opening line · White", exact: true }).count(), 1);
         assert.equal(await button(page, "Reveal answer").count(), 0);
       }
       const commands = passive ? [] : expiry === "play" ? ["play"] : ["play", "advance"];
