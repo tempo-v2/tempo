@@ -25,7 +25,7 @@ identity.
 
 The previous runtime is available in repository history. The current
 runtime and browser application are GPL-3.0-or-later. The original license
-notice is retained in LICENSE. The vendored Core 0.2.2 artifact contains its
+notice is retained in LICENSE. The vendored Core 0.2.6 artifact contains its
 third-party notices.
 
 ## Run locally
