@@ -130,6 +130,12 @@ async function mounted(browser, surface, fixture, test) {
       if (pathname === "/api/study/game-departure" && fixture.card?.activity_mode === "opening_line")
         return fixture.departure ? fixture.departure(route) : route.fulfill({ body: "null", contentType: "application/json" });
       if (pathname === "/api/study") return fixture.current ? fixture.current(route) : route.fulfill({ json: fixture.card });
+      if (pathname === "/api/study/opening-label") {
+        const address = new URL(request.url()).searchParams;
+        assert.equal(address.get("dataset"), fixture.card?.dataset ?? dataset);
+        return fixture.openingLabel ? fixture.openingLabel(route, Number(address.get("run"))) :
+          route.fulfill({ json: fixture.card?.opening?.repertoire_label ?? null });
+      }
       if (pathname === "/api/study/opening-handoff") {
         return fixture.handoff ? fixture.handoff(route) : route.fulfill({ json: Boolean(fixture.card) });
       }
@@ -241,7 +247,111 @@ async function trackOpeningMotion(page, checkViewport = false) {
   }, checkViewport);
 }
 
+const unavailableCurrent = route => route.fulfill({
+  status: 503, json: { code: "view_unavailable", error: "This view is temporarily unavailable." },
+});
+
 const cases = [
+  ...[false, true].map(persistent => [persistent ? "navbar_current_manual_retry" : "navbar_current_auto_retry", async (browser, surface) => {
+    let requests = 0;
+    let remainingFailures = 0;
+    const card = single();
+    const fixture = { card, openTactics: true, current: route => {
+      requests += 1;
+      if (remainingFailures > 0) {
+        remainingFailures -= 1;
+        return unavailableCurrent(route);
+      }
+      return route.fulfill({ json: card });
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const reveal = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await reveal.waitFor();
+      await button(page, "Tactics").click();
+      remainingFailures = persistent ? 2 : 1;
+      const failed = page.waitForResponse(response => response.url().endsWith("/api/study") && response.status() === 503);
+      await button(page, "Study").click();
+      await failed;
+      assert.equal(await page.getByRole("alert").count(), 0);
+      if (persistent) {
+        await button(page, "Retry").waitFor();
+        assert.equal(requests, 3, "The automatic retry has a fixed limit");
+        await button(page, "Retry").click();
+      }
+      await reveal.waitFor();
+      await boardMatches(page, new Chess(card.fen));
+      assert.equal(requests, persistent ? 4 : 3);
+      assert.equal(await button(page, "Retry").count(), 0);
+      assert.deepEqual(writes, []);
+    });
+  }]),
+  ...["navigation", "visibility"].map(reason => [`navbar_current_cancels_retry_on_${reason}`, async (browser, surface) => {
+    let requests = 0;
+    const fixture = { card: single(), openTactics: true, current: route =>
+      ++requests === 2 ? unavailableCurrent(route) : route.fulfill({ json: fixture.card }) };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const reveal = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await reveal.waitFor();
+      await button(page, "Tactics").click();
+      const failed = page.waitForResponse(response => response.url().endsWith("/api/study") && response.status() === 503);
+      await button(page, "Study").click();
+      await failed;
+      if (reason === "navigation") {
+        await button(page, "Tactics").click();
+      } else {
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+      }
+      await page.waitForTimeout(400);
+      assert.equal(requests, 2);
+      if (reason === "navigation") {
+        await button(page, "Study").click();
+      } else {
+        await page.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+      }
+      await reveal.waitFor();
+      assert.equal(requests, 3);
+      assert.deepEqual(writes, []);
+    });
+  }]),
+  ["navbar_current_discards_late_reply", async (browser, surface) => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let requests = 0;
+    const fixture = { card: single(), openTactics: true, current: async route => {
+      if (++requests === 2) {
+        started.resolve();
+        await release.promise;
+        await route.fulfill({ json: single(singleResult()) }).catch(() => {});
+      } else {
+        await route.fulfill({ json: fixture.card });
+      }
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const reveal = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await reveal.waitFor();
+      await button(page, "Tactics").click();
+      try {
+        await button(page, "Study").click();
+        await started.promise;
+        await button(page, "Tactics").click();
+        await button(page, "Study").click();
+        await reveal.waitFor();
+      } finally {
+        release.resolve();
+      }
+      await reveal.waitFor();
+      assert.equal(await status(page, "Again").count(), 0);
+      assert.equal(requests, 3);
+      assert.deepEqual(writes, []);
+    });
+  }],
+
   ...["next", "another_tab"].map(source => [`matching_answer_after_${source}`, async (browser, surface) => {
     const held = Promise.withResolvers();
     const fixture = { card: source === "next" ? null : single(), posts: {
@@ -697,7 +807,7 @@ const cases = [
       assert.deepEqual(endpoints, [1, 3, 5]);
     });
   }],
-  ["opening_legacy_label_recovery", async (browser, surface) => {
+  ["opening_unlabelled_receipt_recovery", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen);
     const accepted = openingSuccess(card, route);
@@ -705,7 +815,8 @@ const cases = [
     const next = { ...legacy, fen: accepted.fen, legal: legal(accepted.fen),
       opening: { ...legacy.opening, revision: 2, index: 1, role: "scheduled", phase: "prompt", feedback: null } };
     let lost = false;
-    const fixture = { card, posts: { "/api/study/opening-line": (intercepted, intent) => {
+    const fixture = { card, openingLabel: route => route.fulfill({ json: "Test repertoire" }),
+      posts: { "/api/study/opening-line": (intercepted, intent) => {
       const view = intent.action.kind === "play" ? legacy : next;
       fixture.card = intent.action.kind === "play" ? accepted : view;
       if (!lost) {
@@ -719,19 +830,13 @@ const cases = [
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await move(page, "e2e4");
       await button(page, "Retry").click();
-      await button(page, "Refresh exercise").waitFor();
-      assert.ok(await button(page, "Reveal answer").isDisabled());
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play", "play", "advance"]);
       assert.deepEqual(writes[0], writes[1], "An uncertain delivery retries the exact command");
-      assert.equal(reads.filter(url => url === "/api/study").length, 3);
+      assert.equal(reads.filter(url => url === "/api/study").length, 1);
       await page.reload();
-      await button(page, "Refresh exercise").waitFor();
-      assert.equal(writes.length, 3, "Reload must not redeliver an accepted command");
-      fixture.card = { ...next, opening: { ...next.opening, repertoire_label: "Test repertoire" } };
-      await button(page, "Refresh exercise").click();
-      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      assert.equal(writes.length, 3);
+      assert.equal(writes.length, 3, "Reload must not redeliver an accepted command");
     });
   }],
   ...["retry", "remount", "in-flight"].map(recovery => [`opening_journal_${recovery}`, async (browser, surface) => {
@@ -803,160 +908,49 @@ const cases = [
       assert.equal(writes.length, 1, "A committed acknowledgement survives reload");
     });
   }]),
-  ...[
-    ["opening_unlabelled_arrival", true],
-    ["opening_compact_refresh_arrival", true, { width: 320, height: 568 }],
-    ["opening_compact_refresh_prompt", false, { width: 320, height: 568 }],
-    ["opening_compact_refresh_long_arrival", true, { width: 320, height: 568 }, "W".repeat(160)],
-  ].map(([name, arrival, viewport, label = "Test repertoire"]) => [name, async (browser, surface) => {
+  ...["slow", "failed", "missing"].map(labelState => [`opening_label_${labelState}_does_not_hold_study`, async (browser, surface) => {
     const start = new Chess();
-    const arrive = new Chess();
-    play(arrive, "e2e4");
-    const card = openingCard(arrive.fen());
+    const arrived = new Chess();
+    play(arrived, "e2e4");
+    const card = openingCard(arrived.fen());
     card.color = "black";
-    card.opening.repertoire_label = undefined;
-    if (arrival) card.opening.arrival = { fen: start.fen(), moves: ["e2e4"] };
-    const fixture = { card };
-    await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      const refresh = button(page, "Refresh exercise");
-      await refresh.waitFor();
-      if (arrival) {
-        await page.waitForTimeout(350);
-        await boardMatches(page, start);
-      } else {
-        await boardMatches(page, arrive);
-        await page.waitForFunction(() => {
-          const board = document.querySelector("cg-board");
-          const pawn = Array.from(board.querySelectorAll("piece"))
-            .find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
-          const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
-          return Math.abs(distance - 3) < .005;
-        });
-      }
-      assert.ok(await button(page, "Reveal answer").isDisabled());
-      assert.ok(await button(page, "Leave line").isEnabled());
-      assert.equal(writes.length, 0);
-      fixture.card = { ...card, opening: { ...card.opening, repertoire_label: label } };
-      if (viewport) {
-        await refresh.scrollIntoViewIfNeeded();
-        assert.ok(await page.evaluate(() => document.querySelector(".opening-board-heading").getBoundingClientRect().top < 0),
-          "The real below-board Refresh control has scrolled the heading offscreen");
-        await page.evaluate(() => {
-          window.openingArrivalFrames = [];
-          const sample = () => {
-            const board = document.querySelector("cg-board");
-            const pawn = Array.from(board.querySelectorAll("piece")).find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
-            if (pawn) {
-              const boardWidth = board.getBoundingClientRect().width;
-              const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (boardWidth / 8);
-              if (distance > 1.01 && distance < 2.99) {
-                const heading = document.querySelector(".opening-repertoire-heading");
-                const headingBox = heading.getBoundingClientRect();
-                const pawnBox = pawn.getBoundingClientRect();
-                window.openingArrivalFrames.push({
-                  label: heading.textContent,
-                  headingVisible: headingBox.top >= 0 && headingBox.bottom <= visualViewport.height,
-                  pawnVisible: pawnBox.top >= 0 && pawnBox.bottom <= visualViewport.height,
-                });
-              }
-            }
-            window.openingArrivalFrame = requestAnimationFrame(sample);
-          };
-          sample();
-        });
-        await refresh.tap();
-      } else {
-        await refresh.click();
-      }
-      const heading = page.getByRole("heading", { name: `${label} · Black`, exact: true });
-      await heading.waitFor();
-      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      await boardMatches(page, arrive);
-      if (viewport) {
-        const frames = await page.evaluate(() => {
-          cancelAnimationFrame(window.openingArrivalFrame);
-          return window.openingArrivalFrames;
-        });
-        if (arrival) {
-          assert.ok(frames.length, "Observe the actual intermediate arrival frames");
-          assert.ok(frames.every(({ label: shownLabel, headingVisible, pawnVisible }) =>
-            shownLabel === `${label} · Black` && headingVisible && pawnVisible), JSON.stringify(frames));
-        } else {
-          assert.deepEqual(frames, [], "Refreshing the label of a settled prompt does not move the board");
-        }
-        const headingBox = await heading.boundingBox();
-        assert.ok(headingBox.y >= 0 && headingBox.y + headingBox.height <= viewport.height,
-          "The full repertoire heading is in the initial answerable viewport");
-      }
-      assert.equal(writes.length, 0);
-    });
-  }, viewport]),
-  ...["manual", "receipt"].map(source => [`opening_failed_${source}_label_refresh`, async (browser, surface) => {
-    const manual = source === "manual";
-    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
-    const card = openingCard(route.fen, "recall");
-    const accepted = openingSuccess(card, route);
-    const legacy = { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } };
-    const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
-      opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
-    const refreshStarted = Promise.withResolvers();
-    const finishRefresh = Promise.withResolvers();
-    let reads = 0;
-    const fixture = {
-      card: manual ? { ...card, opening: { ...card.opening, repertoire_label: undefined } } : card,
-      current: async route => {
-        if (++reads === 2) {
-          refreshStarted.resolve();
-          await finishRefresh.promise;
-          return route.fulfill({ status: 503, json: { error: "Catalog temporarily unavailable" } });
-        }
-        return route.fulfill({ json: fixture.card });
+    card.opening.arrival = { fen: start.fen(), moves: ["e2e4"] };
+    const labelStarted = Promise.withResolvers();
+    const releaseLabel = Promise.withResolvers();
+    const correction = { ...card, opening: { ...card.opening, revision: 1, phase: "correction",
+      role: null, guide: "c7c6", assessment: 22,
+      feedback: { before: card.fen, correct: false, moves: [], shown: "c7c6", rating: "Again" } } };
+    const fixture = { card, delayMs: 100, glideMs: 100,
+      openingLabel: async route => {
+        labelStarted.resolve();
+        if (labelState === "slow") await releaseLabel.promise;
+        if (labelState === "failed") return route.fulfill({ status: 503, json: { code: "view_unavailable" } });
+        return route.fulfill({ json: labelState === "missing" ? null : "Test repertoire" });
       },
-      posts: {
-        "/api/study/next": route => route.fulfill({ json: single() }),
-        "/api/study/opening-line": (route, intent) => {
-          if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
-          if (intent.action.kind === "advance") return route.fulfill({ json: { ...intent, view: next } });
-          assert.deepEqual(intent.action, { kind: "play", movement: "e2e4" });
-          fixture.card = accepted;
-          return route.fulfill({ json: { ...intent, view: legacy } });
-        },
-      },
+      posts: { "/api/study/opening-line": async (route, intent) => {
+        assert.deepEqual(intent.action, { kind: "reveal" });
+        await route.fulfill({ json: { ...intent, view: correction } });
+      } },
     };
-    await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      const leave = button(page, "Leave line");
-      const reveal = button(page, "Reveal answer");
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await labelStarted.promise;
       try {
-        if (manual) await button(page, "Refresh exercise").click();
-        else {
-          await reveal.and(page.locator(":enabled")).waitFor();
-          await move(page, "e2e4");
-        }
-        await refreshStarted.promise;
-        assert.ok(await leave.isDisabled(), "The in-flight read holds exit until it settles");
+        await page.getByRole("heading", { name: "Opening line · Black", exact: true }).waitFor();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await boardMatches(page, arrived);
+        await button(page, "Reveal answer").click();
+        await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["reveal"]);
+        assert.equal(reads.filter(url => url === "/api/study").length, 1);
       } finally {
-        finishRefresh.resolve();
+        releaseLabel.resolve();
       }
-      await page.getByRole("alert").waitFor();
-      assert.ok(await reveal.isDisabled(), "A failed read cannot make the board interactive");
-      if (manual) {
-        assert.ok(await leave.isEnabled(), "A failed manual label refresh leaves exit available");
-        assert.ok(await button(page, "Refresh exercise").isEnabled());
-        await leave.click();
-        await reveal.and(page.locator(":enabled")).waitFor();
-        assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), ["leave", "/api/study/next"]);
-      } else {
-        assert.ok(await leave.isDisabled(), "Current recovery after an accepted command holds exit");
-        await button(page, "Retry").click();
-        await reveal.and(page.locator(":enabled")).waitFor();
-        assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play", "advance"],
-          "Recover using a read and the next action, with exactly one submission");
-      }
-      assert.equal(reads, manual ? 2 : 3);
+      const label = labelState === "slow" ? "Test repertoire" : "Opening line";
+      await page.getByRole("heading", { name: `${label} · Black`, exact: true }).waitFor();
     });
   }]),
   ...[
-    ["opening_label_lost_during_motion", [], "e2e4"],
+    ["opening_label_survives_receipt_without_metadata", [], "e2e4"],
     ["opening_compact_correction_heading", [], "e2e4", { width: 320, height: 568 }],
     ["opening_compact_advanced_pawn_heading", ["e2e4", "d7d5", "e4e5", "b7b6"], "e5e6", { width: 320, height: 568 }],
     ["opening_compact_long_correction_heading", ["e2e4", "d7d5", "e4e5", "b7b6"], "e5e6", { width: 320, height: 568 },
@@ -972,13 +966,20 @@ const cases = [
       opening: { ...correction.opening, guide: undefined, repertoire_label: undefined, revision: 2, phase: "accepted",
         feedback: { ...correction.opening.feedback, moves: [movement] } } };
     const next = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: undefined } };
-    const fixture = { card: viewport ? card : correction, posts: {
+    const prompt = { ...accepted, legal: legal(accepted.fen),
+      opening: { ...accepted.opening, revision: 3, phase: "prompt", index: 1, role: "scheduled", feedback: null } };
+    const fixture = { card: viewport ? card : correction,
+      openingLabel: (route, run) => route.fulfill({ json: run === 7 ? label : null }), posts: {
       "/api/study/next": route => route.fulfill({ json: next }),
       "/api/study/opening-line": (route, intent) => {
         if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
         if (intent.action.kind === "reveal") {
           fixture.card = correction;
           return route.fulfill({ json: { ...intent, view: correction } });
+        }
+        if (intent.action.kind === "advance") {
+          fixture.card = prompt;
+          return route.fulfill({ json: { ...intent, view: prompt } });
         }
         assert.deepEqual(intent.action, { kind: "play", movement });
         fixture.card = accepted;
@@ -1024,7 +1025,7 @@ const cases = [
         sample();
       }, { from, to });
       await shown.click();
-      await button(page, "Refresh exercise").waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await button(page, "Leave line").and(page.locator(":enabled")).waitFor();
       const frames = await page.evaluate(() => {
         cancelAnimationFrame(window.openingFrame);
@@ -1039,12 +1040,12 @@ const cases = [
         assert.ok(control.y >= 0 && control.y + control.height <= board.y, "The correction button is above the board");
       }
       assert.ok(await heading.isVisible());
-      const commands = viewport ? ["reveal", "play"] : ["play"];
-      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "The prior heading cannot authorize Advance");
+      const commands = viewport ? ["reveal", "play", "advance"] : ["play", "advance"];
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Advance uses the accepted revision");
       await button(page, "Leave line").click();
-      await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Opening line · White", exact: true }).waitFor();
       assert.equal(await heading.count(), 0, "A new run cannot inherit the last run's label");
-      assert.ok(await button(page, "Reveal answer").isDisabled());
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), [...commands, "leave", "/api/study/next"]);
     });
   }, viewport]),
@@ -1111,7 +1112,7 @@ const cases = [
     if (unlabelled) delete changed.opening.repertoire_label;
     const passive = expiry === "current" || unlabelled;
     const playInMotion = Promise.withResolvers();
-    const initial = passive ? { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } } : card;
+    const initial = passive ? changed : card;
     const fixture = { card: initial, posts: { "/api/study/opening-line": async (intercepted, intent) => {
       if (expiry === "play") await playInMotion.promise;
       const view = expiry === "advance" && intent.action.kind === "play" ? accepted : changed;
@@ -1119,12 +1120,7 @@ const cases = [
       return intercepted.fulfill({ json: { ...intent, view } });
     } } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      if (passive) {
-        await button(page, "Refresh exercise").and(page.locator(":enabled")).waitFor();
-        await boardMatches(page, position(route));
-      } else {
-        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      }
+      if (!passive) await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await page.evaluate(() => {
         window.openingRestoration = [];
         const sample = () => {
@@ -1140,12 +1136,7 @@ const cases = [
         };
         sample();
       });
-      if (passive) {
-        fixture.card = changed;
-        await button(page, "Refresh exercise").click();
-      } else {
-        await move(page, "e2e4");
-      }
+      if (!passive) await move(page, "e2e4");
       if (expiry === "play") {
         try {
           await page.waitForFunction(() => {
@@ -1161,17 +1152,17 @@ const cases = [
         }
       }
       await page.getByText("Opening work changed. Return to Study to continue.", { exact: true }).waitFor();
-      await page.waitForFunction(() => window.openingRestoration.length > 0);
+      if (!passive) await page.waitForFunction(() => window.openingRestoration.length > 0);
       await button(page, "Next card").and(page.locator(":enabled")).waitFor();
       const restoration = await page.evaluate(() => {
         cancelAnimationFrame(window.openingFrame);
         return window.openingRestoration;
       });
-      assert.ok(restoration.length, "Observe the restoration to e2");
+      if (!passive) assert.ok(restoration.length, "Observe the restoration to e2");
       assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
       await boardMatches(page, new Chess(route.fen));
       if (unlabelled) {
-        assert.equal(await page.getByRole("heading", { name: "Opening line", exact: true }).count(), 1);
+        assert.equal(await page.getByRole("heading", { name: "Opening line · White", exact: true }).count(), 1);
         assert.equal(await button(page, "Reveal answer").count(), 0);
       }
       const commands = passive ? [] : expiry === "play" ? ["play"] : ["play", "advance"];

@@ -114,8 +114,7 @@ export function decodeOpeningLine(body, dataset) {
   } catch {
     throw invalid();
   }
-  return typeof line.repertoire_label === "string"
-    ? body : { ...body, opening: { ...line, repertoire_label: undefined } };
+  return body;
 }
 
 function openingReceipt(body, { version, intent, issued }) {
@@ -200,10 +199,7 @@ async function settleOpeningAction(entry, key, recovering, onStaleDataset) {
     throw new Error("Tempo received the opening response. Retry to finish saving it.", { cause });
   }
   resolvedOpeningActions.delete(key);
-  // Historical receipts settle before refreshing Current. Failed Current
-  // reads retry independently of the delivered command.
-  if (view === staleOpeningDataset) return view;
-  return view?.opening.repertoire_label?.trim() ? view : undefined;
+  return view;
 }
 
 export async function deliverOpeningAction(entry, recovering = false, onStaleDataset) {
@@ -323,12 +319,24 @@ function useGameDeparture(card, visible) {
   return query && result?.query === query && result.before === before ? result : null;
 }
 
+function useOpeningLabel(dataset, run, visible) {
+  const [label, setLabel] = useState(null);
+  useEffect(() => {
+    if (!visible || label !== null || document.hidden) return;
+    const request = new AbortController();
+    const query = new URLSearchParams({ dataset, run });
+    void readView("study/opening-label?" + query, request.signal).then(value => {
+      if (!request.signal.aborted) setLabel(typeof value === "string" ? value.trim() : "");
+    }).catch(() => {});
+    return () => request.abort();
+  }, [dataset, run, visible, label]);
+  return label;
+}
+
 export function OpeningLineBoard({
-  card, heading, sounds, send, refresh, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, children,
+  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, children,
 }) {
   const line = card.opening;
-  const label = line.repertoire_label?.trim();
-  const [lastVerifiedLabel, setLastVerifiedLabel] = useState(label);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [cursor, setCursor] = useState(() => presentation(card));
   const pieceGlideMs = useContext(PieceGlideContext);
@@ -347,6 +355,7 @@ export function OpeningLineBoard({
   }, []);
   const feedback = line.feedback;
   const held = !visible || overlay;
+  const label = useOpeningLabel(card.dataset, line.run, !held);
   const animating = cursor.motionDuration !== null;
   // The renderer captures the duration when the movement starts. Keep its
   // input and the settlement timer aligned when settings change mid-move.
@@ -354,15 +363,9 @@ export function OpeningLineBoard({
   const moving = animating || cursor.steps.length > 0;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
-  // Changed has no feedback, so a queued step can only restore the board.
-  const canStage = Boolean(label) || changed;
   const replay = ["replay", "show"].includes(line.role);
   const interactive = line.phase === "prompt" && !replay || correction;
-  // Study keys this board by dataset and run. Keep the verified heading for
-  // that run while a label read fails. Only the current label unlocks play.
-  if (label && label !== lastVerifiedLabel) setLastVerifiedLabel(label);
-  const headingLabel = label || lastVerifiedLabel;
-  const locked = held || blocked || moving || !interactive || !label || Boolean(cursor.submitted);
+  const locked = held || blocked || moving || !interactive || Boolean(cursor.submitted);
   const playbackDelay = playbackDelayMs ?? openingPause.min;
 
   useEffect(() => {
@@ -386,7 +389,7 @@ export function OpeningLineBoard({
   }, [alignOpeningBoard, locked, line.revision]);
 
   useLayoutEffect(() => {
-    if (held || (!animating && (!canStage || !cursor.steps.length || blocked))) return;
+    if (held || (!animating && (!cursor.steps.length || blocked))) return;
     let timer;
     let frame;
     if (animating) {
@@ -407,15 +410,15 @@ export function OpeningLineBoard({
       }, playbackDelay);
     }
     return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
-  }, [alignOpeningBoard, cursor, animating, motionDuration, held, canStage, blocked, playbackDelay, sounds]);
+  }, [alignOpeningBoard, cursor, animating, motionDuration, held, blocked, playbackDelay, sounds]);
 
   useEffect(() => {
-    if ((line.phase !== "accepted" && !replay) || !label || blocked || held || moving ||
+    if ((line.phase !== "accepted" && !replay) || blocked || held || moving ||
         auto.current === line.revision) return;
     auto.current = line.revision;
     if (replay) replayResultRevision.current = line.revision + 1;
     send({ kind: replay ? "replay" : "advance" });
-  }, [line, replay, label, held, blocked, moving, send]);
+  }, [line, replay, held, blocked, moving, send]);
 
   const complete = line.phase === "complete";
   const completionReady = complete && !blocked && !held && !moving;
@@ -468,14 +471,13 @@ export function OpeningLineBoard({
     lastMove={cursor.lastMove}
     promotionTarget={promotionTarget} shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
-  const waitingForLabel = !label && !changed && (!complete || cursor.steps.length > 0);
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
-    disabled={blocked || held || animating || Boolean(canStage && cursor.steps.length)}
+    disabled={blocked || held || animating || Boolean(cursor.steps.length)}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
   const openingBoard = <div ref={openingBoardRegion}>
     <div className="opening-board-heading" ref={openingHeader}>
       <h2 className="opening-repertoire-heading">
-        {headingLabel ? `${headingLabel} · ${card.color === "black" ? "Black" : "White"}` : "Opening line"}
+        {label || "Opening line"} · {card.color === "black" ? "Black" : "White"}
       </h2>
       <button className="opening-correction-button" hidden={!correction} disabled={!correction || locked}
         ref={correction ? nextButton : undefined} aria-keyshortcuts={correction ? "Space" : undefined}
@@ -487,11 +489,7 @@ export function OpeningLineBoard({
   </div>;
   return <ExerciseLayout label="Study" board={openingBoard}>
     {heading}
-    {waitingForLabel && <div role="status">
-      Repertoire label unavailable. <button disabled={blocked || held} onClick={refresh}>Refresh exercise</button>
-      {complete && leave}
-    </div>}
-    {!changed && label && instruction && <p className="opening-instruction">{instruction}</p>}
+    {!changed && instruction && <p className="opening-instruction">{instruction}</p>}
     <div ref={setPromotionTarget} />
     {children}
     {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&

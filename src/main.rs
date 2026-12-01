@@ -743,6 +743,16 @@ async fn current(State(api): State<application::Current>) -> impl IntoResponse {
         api.current().await.into_response(),
     )
 }
+
+async fn opening_label(
+    State(api): State<application::OpeningLabel>,
+    Query(query): Query<opening_line::RunQuery>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(query).await.into_response(),
+    )
+}
 async fn opening_handoff(
     State(api): State<application::OpeningHandoff>,
     Query(step): Query<opening_line::StepQuery>,
@@ -1351,6 +1361,7 @@ fn common_routes(app: &App) -> Router<App> {
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
         .route("/api/study/opening-handoff", get(opening_handoff))
+        .route("/api/study/opening-label", get(opening_label))
         .route("/api/study/game-departure", get(game_departure))
         .route("/api/study/counts", get(study_counts))
         .route(
@@ -1575,6 +1586,77 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn study_current_and_opening_label_have_independent_admission() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let mut db = Database::init(&database)?;
+        // Force a real reader lock on the disposable database after the journey.
+        db.pragma_update(None, "journal_mode", "DELETE")?;
+        let dataset = db::dataset(&db)?;
+        catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Fixture",
+                "color":"white",
+                "route":{"fen":"", "moves":["e2e4", "e7e5", "g1f3"]}
+            }))?,
+            None,
+        )?;
+        queue_store::seed_batch(&mut db)?;
+        daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        let app = Arc::new(Runtime::new(
+            database.clone(),
+            writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+            let origin = format!("http://127.0.0.1:{port}/api/study");
+            let current = || client.get(&origin).send();
+            let post = |path, body: Value| client.post(format!("{origin}/{path}")).json(&body).send();
+            let label_read = |dataset: &str, run: i64| {
+                client.get(format!("{origin}/opening-label")).query(&[("dataset", dataset), ("run", &run.to_string())]).send()
+            };
+            let label_slot = optional_read::Reader::OpeningLabel.slot().acquire().await?;
+            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, Value::Null);
+            let issued: Value = post("next", json!({"after":null,"dataset":dataset}))
+                .await?.error_for_status()?.json().await?;
+            let run = issued["opening"]["run"].as_i64().expect("issued opening");
+            assert_eq!(label_read(&dataset, run).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, issued);
+            let intent = json!({"dataset":dataset,"run":run,"revision":0,"action":{"kind":"play","movement":"e2e4"}});
+            let accepted: Value = post("opening-line", intent.clone()).await?.error_for_status()?.json().await?;
+            assert_ne!(accepted["view"]["opening"]["revision"], issued["opening"]["revision"]);
+            assert_eq!(post("opening-line", intent).await?.error_for_status()?.json::<Value>().await?, accepted);
+            drop(label_slot);
+
+            let current_slot = optional_read::Reader::CurrentStudy.slot().acquire().await?;
+            let response = current().await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
+            assert_eq!(label_read(&dataset, run).await?.error_for_status()?.json::<Value>().await?, "Fixture");
+            assert_eq!(label_read("other-dataset", run).await?.error_for_status()?.json::<Value>().await?, Value::Null);
+            assert_eq!(label_read(&dataset, run + 1).await?.error_for_status()?.json::<Value>().await?, Value::Null);
+            drop(current_slot);
+
+            let lock = Database::open(&database)?;
+            lock.execute_batch("BEGIN EXCLUSIVE")?;
+            let response = current().await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
+            lock.execute_batch("ROLLBACK")?;
+            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, accepted["view"]);
+            Ok(())
+        }.await;
+        server.abort();
+        result
+    }
 
     #[tokio::test]
     async fn capture_context_cannot_occupy_application_context_capacity() -> Result<()> {

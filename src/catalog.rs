@@ -127,6 +127,20 @@ pub fn repertoire(db: &Connection, id: &str, color: &str) -> Result<Option<Reper
         .optional()?)
 }
 
+pub(crate) fn repertoire_label(db: &Connection, id: &str, color: &str) -> Result<Option<String>> {
+    const MAX_LABEL_BYTES: usize = 4096;
+    Ok(db
+        .query_row(
+            "SELECT CASE WHEN length(CAST(example_line AS BLOB)) <= ?3 THEN example_line END
+         FROM repertoire_choices WHERE repertoire_id=?1 AND color=?2",
+            (id, color, MAX_LABEL_BYTES),
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .filter(|label| !label.trim().is_empty()))
+}
+
 pub const REPERTOIRE_PAGE: usize = 50;
 
 /// One bounded, color-filtered page, with a lookahead for availability.

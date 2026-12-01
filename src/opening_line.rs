@@ -63,8 +63,6 @@ pub struct View {
     pub guide: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arrival: Option<chess::Route>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repertoire_label: Option<String>,
 }
 
 pub struct Assessment {
@@ -371,13 +369,6 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
         shown: f.shown.clone(),
         rating: f.assessment.map(rating),
     });
-    // Presentation only. A missing or unreadable choice cannot roll back an
-    // accepted command. Current can supply the label when it is available.
-    let repertoire_label = catalog::repertoire(db, &run.exercise.repertoire, &run.exercise.color)
-        .ok()
-        .flatten()
-        .map(|choice| choice.example_line)
-        .filter(|label| !label.trim().is_empty());
     Ok(Review {
         attempt: run.id,
         dataset: db::dataset(db)?,
@@ -405,10 +396,30 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
                 arrival: (state.phase == Phase::Prompt && state.revision == 0)
                     .then_some(run.exercise.arrival)
                     .flatten(),
-                repertoire_label,
             },
         },
     })
+}
+
+#[derive(Deserialize)]
+pub struct RunQuery {
+    pub dataset: String,
+    pub run: i64,
+}
+
+pub(crate) fn label_address(db: &Connection, query: RunQuery) -> Result<Option<(String, String)>> {
+    if query.run <= 0 || query.dataset.len() > 128 || db::dataset(db)? != query.dataset {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT json_extract(r.exercise, '$.repertoire'), json_extract(r.exercise, '$.color')
+         FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
+         WHERE c.singleton=1 AND c.run=?1",
+            [query.run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
 }
 
 #[derive(Deserialize)]

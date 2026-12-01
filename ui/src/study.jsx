@@ -214,7 +214,47 @@ async function deliverAnswer(intent, fen, onStaleDataset) {
   return result;
 }
 
-class OpeningLabelRefreshError extends Error {}
+function waitForCurrent(signal, delay) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = delay === undefined ? undefined : setTimeout(finish, delay);
+    function finish() {
+      signal.removeEventListener("abort", cancel);
+      document.removeEventListener("visibilitychange", visible);
+      clearTimeout(timer);
+      if (signal.aborted) reject(signal.reason);
+      else resolve();
+    }
+    function cancel() { finish(); }
+    function visible() { if (!document.hidden) finish(); }
+    signal.addEventListener("abort", cancel, { once: true });
+    if (timer === undefined) document.addEventListener("visibilitychange", visible);
+  });
+}
+
+async function readCurrent(signal) {
+  for (;;) {
+    if (document.hidden) await waitForCurrent(signal);
+    signal.throwIfAborted();
+    const visibility = new AbortController();
+    const visibleSignal = AbortSignal.any([signal, visibility.signal]);
+    const onVisibility = () => { if (document.hidden) visibility.abort(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    try {
+      try {
+        return await readView("study", visibleSignal);
+      } catch (error) {
+        if (visibleSignal.aborted || error.code !== "view_unavailable") throw error;
+      }
+      await waitForCurrent(visibleSignal, 300);
+      return await readView("study", visibleSignal);
+    } catch (error) {
+      if (!visibility.signal.aborted || signal.aborted) throw error;
+    } finally {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
+  }
+}
 
 export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const [card, setCard] = useState(null);
@@ -247,7 +287,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     currentRead.current = request;
     const staleAtStart = staleBasis.current;
     try {
-      const view = decodeStudyReply(await readView("study", request.signal));
+      const payload = await readCurrent(request.signal);
+      request.signal.throwIfAborted();
+      const view = decodeStudyReply(payload);
       if (view && mounted.current) confirmDataset(view.dataset, staleAtStart);
       return view;
     } finally {
@@ -352,16 +394,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     const view = await loadCurrent();
     await adoptView(view, resolvedDecision);
     if (view === null && mounted.current) await refreshDataset();
-  }
-  async function refreshOpeningLabel() {
-    let current;
-    try {
-      current = await loadCurrent();
-    } catch (cause) {
-      throw new OpeningLabelRefreshError(cause.message, { cause });
-    }
-    await adoptView(current);
-    if (current === null && mounted.current) await refreshDataset();
   }
   async function requestNext(payload) {
     try {
@@ -655,8 +687,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds}
-    blocked={pending || Boolean(staleDataset || error && !(error instanceof OpeningLabelRefreshError))}
-    overlay={overlayOpen} nextButton={nextButton} refresh={() => run(refreshOpeningLabel)}
+    blocked={pending || Boolean(staleDataset || error)}
+    overlay={overlayOpen} nextButton={nextButton}
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
