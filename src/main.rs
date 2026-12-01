@@ -1963,19 +1963,27 @@ mod preview_tests {
                 };
                 match request.mode {
                     wire::EngineMode::QuickRoots { .. } => {
+                        if mode.load(Ordering::SeqCst) == 5
+                            && request.fen.starts_with("6k1/6P1/7p/")
+                        {
+                            continue;
+                        }
                         let _ = wire::send(&mut stream, &reply(&request.fen)).await;
                     }
                     wire::EngineMode::QuickRootPair { second_fen, .. } => {
+                        if mode.load(Ordering::SeqCst) == 5 {
+                            continue;
+                        }
+                        if mode.load(Ordering::SeqCst) == 1 {
+                            use tokio::io::AsyncWriteExt;
+                            let _ = stream.write_all(br#"{"status":"busy"}"#).await;
+                            continue;
+                        }
                         let response: wire::QuickRootPairReply = match reply(&request.fen) {
-                            first @ Evaluated { .. } => {
-                                let second = if mode.load(Ordering::SeqCst) == 5 {
-                                    Incomplete
-                                } else {
-                                    reply(&second_fen)
-                                };
-                                Ok([first, second])
-                            }
-                            failure => Err(failure),
+                            first @ Evaluated { .. } => wire::QuickRootPairReply::Compared {
+                                frames: [first, reply(&second_fen)],
+                            },
+                            failure => wire::QuickRootPairReply::Failure(failure),
                         };
                         let _ = wire::send(&mut stream, &response).await;
                     }
@@ -2364,7 +2372,7 @@ mod preview_tests {
             Some(&opening_engine::Endpoint::new(&database, owner)),
         )
         .await?;
-        assert_eq!(audit["verdict"], "inconclusive");
+        assert_eq!(audit["verdict"], "unavailable");
         assert!(audit["evidence"][0].is_object(), "{audit}");
         assert!(audit["evidence"][1].is_null(), "{audit}");
         engine_behavior.store(0, SeqCst);

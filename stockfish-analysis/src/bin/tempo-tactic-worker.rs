@@ -197,10 +197,11 @@ async fn serve_engine(
             let budget =
                 Duration::from_millis(u64::from((*remaining_ms).min(wire::QUICK_MAX_MILLIS)));
             let deadline = accepted_at + budget;
-            let response: wire::QuickRootPairReply = if budget <= QUICK_CLEANUP_MARGIN {
-                Err(wire::QuickRootsReply::TimedOut)
+            use wire::QuickRootPairReply::{Compared, Failure};
+            let response = if budget <= QUICK_CLEANUP_MARGIN {
+                Failure(wire::QuickRootsReply::TimedOut)
             } else if let Ok(_permit) = admission.try_acquire() {
-                engine
+                let result = engine
                     .quick_root_pair_until(
                         [request.fen, second_fen.clone()],
                         (deadline - QUICK_CLEANUP_MARGIN).into_std(),
@@ -209,11 +210,15 @@ async fn serve_engine(
                             let _ = reader.read_u8().await;
                         },
                     )
-                    .await
-                    .map(|frames| frames.map(quick_engine_reply))
-                    .map_err(|error| quick_engine_reply(Err(error)))
+                    .await;
+                match result {
+                    Ok(frames) => Compared {
+                        frames: frames.map(|frame| quick_engine_reply(Ok(frame))),
+                    },
+                    Err(error) => Failure(quick_engine_reply(Err(error))),
+                }
             } else {
-                Err(wire::QuickRootsReply::Busy)
+                Failure(wire::QuickRootsReply::Busy)
             };
             drop(reader);
             timeout_at(deadline, wire::send(&mut stream, &response)).await??;

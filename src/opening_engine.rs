@@ -164,8 +164,8 @@ pub async fn quick_root_pair(
     endpoint: Option<&Endpoint>,
     [fen, second_fen]: [String; 2],
     deadline: Instant,
-) -> wire::QuickRootPairReply {
-    forward::<wire::QuickRootPairReply>(
+) -> Result<[wire::QuickRootsReply; 2], wire::QuickRootsReply> {
+    let reply = forward(
         endpoint,
         wire::EngineRequest {
             fen,
@@ -176,7 +176,11 @@ pub async fn quick_root_pair(
         },
         deadline,
     )
-    .await?
+    .await?;
+    match reply {
+        wire::QuickRootPairReply::Compared { frames } => Ok(frames),
+        wire::QuickRootPairReply::Failure(failure) => Err(failure),
+    }
 }
 
 async fn forward<T: serde::de::DeserializeOwned>(

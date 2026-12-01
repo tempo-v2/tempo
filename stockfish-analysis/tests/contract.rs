@@ -386,7 +386,7 @@ async fn quick_roots_share_the_physical_slot_and_reap_on_deadline() {
 }
 
 #[tokio::test]
-async fn quick_pair_retains_first_frame_and_slot_through_second_search_cancellation() {
+async fn quick_pair_uses_one_process_and_holds_slot_through_second_search_cancellation() {
     let fixture = Fixture::new(
         r#"printf '%s\n' "$$" >> "${0%/*}/starts"
 printf 'id name Stockfish fixture\nuciok\n'
@@ -419,7 +419,6 @@ done"#,
                 async { cancelled.await.unwrap() },
             )
             .await
-            .unwrap()
     });
     let first_pid = fixture.pid().await;
     let second_pid = timeout(Duration::from_secs(2), async {
@@ -447,9 +446,7 @@ done"#,
     );
     assert_eq!(quick(&stockfish).await, Err(Error::Busy));
     stop.send(()).unwrap();
-    let [first, second] = pair.await.unwrap();
-    assert!(matches!(first, Ok(Analysis::Evaluated { depth: 6, .. })));
-    assert_eq!(second, Err(Error::Cancelled));
+    assert_eq!(pair.await.unwrap(), Err(Error::Cancelled));
     assert_dead(&first_pid);
     assert!(matches!(
         quick(&stockfish).await,

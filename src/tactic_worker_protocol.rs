@@ -228,4 +228,9 @@ pub enum QuickRootsReply {
     Invalid,
 }
 
-pub type QuickRootPairReply = Result<[QuickRootsReply; 2], QuickRootsReply>;
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum QuickRootPairReply {
+    Compared { frames: [QuickRootsReply; 2] },
+    Failure(QuickRootsReply),
+}

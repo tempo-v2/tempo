@@ -715,8 +715,7 @@ impl Parsed {
         deadline: Instant,
     ) -> Result<Verification, Rejection> {
         self.validate_selected()?;
-        let (evidence, result) = self.collect_evidence(endpoint, deadline).await;
-        result?;
+        let evidence = self.collect_evidence(endpoint, deadline).await?;
         self.decide(evidence)
     }
 
@@ -724,26 +723,20 @@ impl Parsed {
         &self,
         endpoint: Option<&opening_engine::Endpoint>,
         deadline: Instant,
-    ) -> ([Option<Coverage>; 2], Result<(), Rejection>) {
-        let mut evidence = [None, None];
-        let result = async {
-            if let Some(second) = &self.h1 {
-                let pair = [self.h0.route.fen.clone(), second.route.fen.clone()];
-                let [first, last] = opening_engine::quick_root_pair(endpoint, pair, deadline)
-                    .await
-                    .map_err(verification_failure)?;
-                evidence[0] = Some(coverage(&self.h0, first)?);
-                evidence[1] = Some(coverage(second, last)?);
-            } else {
-                let first =
-                    opening_engine::quick_roots(endpoint, self.h0.route.fen.clone(), deadline)
-                        .await;
-                evidence[0] = Some(coverage(&self.h0, first)?);
-            }
-            Ok(())
+    ) -> Result<[Option<Coverage>; 2], Rejection> {
+        if let Some(second) = &self.h1 {
+            let pair = [self.h0.route.fen.clone(), second.route.fen.clone()];
+            let [first, last] = opening_engine::quick_root_pair(endpoint, pair, deadline)
+                .await
+                .map_err(verification_failure)?;
+            return Ok([
+                Some(coverage(&self.h0, first)?),
+                Some(coverage(second, last)?),
+            ]);
         }
-        .await;
-        (evidence, result)
+        let first =
+            opening_engine::quick_roots(endpoint, self.h0.route.fen.clone(), deadline).await;
+        Ok([Some(coverage(&self.h0, first)?), None])
     }
 
     pub fn prepared(
@@ -846,16 +839,33 @@ pub async fn audit_route(
         h0,
         h1,
     };
-    let (evidence, result) = parsed
-        .collect_evidence(endpoint, Instant::now() + VERIFICATION_TIME)
-        .await;
-    let mut report = json!({
+    // Audit keeps completed evidence even if the companion fails on the next start.
+    // Capture can request the pair because publication needs both results.
+    let deadline = Instant::now() + VERIFICATION_TIME;
+    let mut evidence = [None, None];
+    let mut failure = None;
+    for (start, slot) in [Some(&parsed.h0), parsed.h1.as_ref()]
+        .into_iter()
+        .zip(&mut evidence)
+    {
+        let Some(start) = start else { break };
+        let reply = opening_engine::quick_roots(endpoint, start.route.fen.clone(), deadline).await;
+        match coverage(start, reply) {
+            Ok(result) => *slot = Some(result),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    let report = json!({
         "policy": POLICY, "whole_route_legal": true, "whole_solution_engine_checked": false,
         "current": parsed.h0.start, "current_solver_checkmated": parsed.h0.solver_mated,
         "alternative": parsed.h1.as_ref().map(|start| &start.start),
         "evidence": evidence,
     });
-    match result.and_then(|()| parsed.decide(evidence)) {
+    let mut report = report;
+    match failure.map_or_else(|| parsed.decide(evidence), Err) {
         Ok(_) => report["verdict"] = json!(Verdict::Verified),
         Err(error) => {
             report["verdict"] = json!(error.verdict);
