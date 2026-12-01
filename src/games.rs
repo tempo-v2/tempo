@@ -258,6 +258,16 @@ pub fn read(db: &Connection, id: &str) -> Result<Game> {
     read_fields(db, id, FIELDS)
 }
 
+/// Chess facts required for an addressed whole-book comparison.
+pub fn book_game(db: &Connection, id: &str) -> Result<(Mainline, Color)> {
+    let (ir, learner): (Vec<u8>, String) = db.query_row(
+        "SELECT game_ir, learner_color FROM games WHERE id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((Mainline::decode(&ir)?, color(&learner)?))
+}
+
 pub fn archived_learner_color(db: &Connection, id: &str) -> Result<Option<String>> {
     Ok(db
         .query_row("SELECT learner_color FROM games WHERE id=?1", [id], |row| {
@@ -269,6 +279,12 @@ pub fn archived_learner_color(db: &Connection, id: &str) -> Result<Option<String
 #[derive(Serialize)]
 pub struct MissOrigin {
     pub source_url: Option<String>,
+    #[serde(flatten)]
+    pub chronology: MissChronology,
+}
+
+#[derive(Serialize)]
+pub struct MissChronology {
     pub source_date: Option<String>,
     pub source_time: Option<String>,
     pub precision: Option<&'static str>,
@@ -283,6 +299,26 @@ pub fn miss_origin(db: &Connection, id: &str) -> Result<MissOrigin> {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+    Ok(MissOrigin {
+        source_url,
+        chronology: decode_miss_chronology(played_on, occurrence)?,
+    })
+}
+
+/// Read the archived source date for cue refresh without provenance links.
+pub fn archived_source_day(db: &Connection, id: &str) -> Result<Option<NaiveDate>> {
+    let (played_on, occurrence) = db.query_row(
+        "SELECT substr(played_on,1,64),occurrence FROM games WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(decode_miss_chronology(played_on, occurrence)?
+        .source_date
+        .as_deref()
+        .and_then(|day| day.parse().ok()))
+}
+
+fn decode_miss_chronology(played_on: Option<String>, occurrence: String) -> Result<MissChronology> {
     let Occurrence([utc, time, date, _]) = serde_json::from_str(&occurrence)?;
     let (source_date, source_time, origin) = if let Some(utc) = utc {
         (Some(utc), time, "pgn_utc_date")
@@ -302,8 +338,7 @@ pub fn miss_origin(db: &Connection, id: &str) -> Result<MissOrigin> {
     } else {
         source_date.as_ref().map(|_| "date")
     };
-    Ok(MissOrigin {
-        source_url,
+    Ok(MissChronology {
         source_date,
         source_time,
         precision,

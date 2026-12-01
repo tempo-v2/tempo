@@ -213,7 +213,7 @@ def main(binary):
             duplicate = queue_upload(tempo, pgn)
             wait(lambda: sql(database, "SELECT status FROM jobs WHERE id=?", (duplicate,)),
                  lambda status: status == [("done",)])
-            upload(tempo, database, "LaterOld", date(10), "1. e4 e5 2. Nf3 Nf6")
+            upload(tempo, database, "LaterOld", date(10), "1. e4 c6 2. d4 Nf6")
             wait(lambda: backfill_status(tempo, dataset), lambda x: entry(x, "future", "outside_window") == 1)
             assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(3,)]
             assert sql(database, "SELECT count(*),count(DISTINCT game) FROM verified_game_departure") == [(3, 3)]
@@ -223,6 +223,14 @@ def main(binary):
             before = history()
             current = lambda: sql(database, """SELECT played FROM verified_game_departure
                     WHERE book=(SELECT authoring FROM daily_clock) ORDER BY played""")
+            # The verifier needs the learner side and mainline. An unrelated
+            # outcome must not block the cue for this or later evaluated rows.
+            with closing(sqlite3.connect(database)) as fixture, fixture:
+                fixture.execute("PRAGMA ignore_check_constraints=ON")
+                fixture.execute("UPDATE games SET outcome='corrupt' WHERE white='Unique'")
+                fixture.execute("UPDATE games SET outcome='0-1' WHERE white='Crossing'")
+                fixture.execute("""UPDATE book_miss_item SET result='unknown_legacy_label'
+                    WHERE game_id=(SELECT id FROM games WHERE white='LaterOld')""")
             # This introduces another black reply on the path of both ...Nf6
             # departures. The unrelated Caro-Kann cue must return after refresh.
             tempo.request("/api/openings", {"name": "Petrov", "color": "black",
