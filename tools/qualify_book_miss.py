@@ -168,6 +168,10 @@ def main(binary):
             upload(tempo, database, "Followed", date(2), "1. e4 c6 2. d4 d5")
             upload(tempo, database, "Old", date(30), "1. e4 e5 2. Nf3 Nf6")
             upload(tempo, database, "Unknown", "????.??.??", "1. e4 e5 2. Nf3 Nf6")
+            # Recovery's chronology can use the PGN date without decoding
+            # an archive round that only matters to occurrence matching.
+            with closing(sqlite3.connect(database)) as fixture, fixture:
+                fixture.execute("UPDATE games SET occurrence=json_set(occurrence,'$[3]',7) WHERE white='Ambiguous'")
             prepared = cli(address, "prepare")
             assert prepared["state"] == "ready", prepared
             assert prepared["unknown_date"] == prepared["outside_window"] == 1, prepared
@@ -228,6 +232,7 @@ def main(binary):
             with closing(sqlite3.connect(database)) as fixture, fixture:
                 fixture.execute("PRAGMA ignore_check_constraints=ON")
                 fixture.execute("UPDATE games SET outcome='corrupt' WHERE white='Unique'")
+                fixture.execute("UPDATE games SET occurrence=json_set(occurrence,'$[3]',7) WHERE white='Unique'")
                 fixture.execute("UPDATE games SET outcome='0-1' WHERE white='Crossing'")
                 fixture.execute("""UPDATE book_miss_item SET result='unknown_legacy_label'
                     WHERE game_id=(SELECT id FROM games WHERE white='LaterOld')""")
