@@ -225,7 +225,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const restoreAddressedPlay = useRef(null);
   const releasePlayClaim = useRef(null);
   const foregroundDelivery = useRef(null);
-  const presentationRevision = useRef(0);
+  const restoreRecoveredSelection = useRef(true);
   const restoringSelection = useRef(false);
   const catalogBasis = useRef(null);
   const contextDataset = useRef(null);
@@ -586,12 +586,12 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         const dataset = contextDataset.current ?? await readContext();
         if (signal.aborted) return;
         if (sweep?.dataset !== dataset) {
-          sweep = { dataset, revision: presentationRevision.current, saved: savedPackSession(), page: {},
+          sweep = { dataset, saved: savedPackSession(), page: {},
             retryThrough: retryParked?.dataset === dataset ? retryParked.through : 0 };
           retryParked = undefined;
         }
         const scan = sweep;
-        const canPresent = () => !signal.aborted && presentationRevision.current === scan.revision;
+        const canPresent = () => !signal.aborted && restoreRecoveredSelection.current;
         const pendingDeferredClaim = () => scan.deferredPlay !== undefined &&
           claimedPlay?.dataset === dataset && claimedPlay.play === scan.deferredPlay &&
           claimedPlay.step === undefined ? claimedPlay : null;
@@ -656,7 +656,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         complete = true;
         if (!scan.failure) setRecoveryIssue(null);
-        if (canPresent() && !manualResume.current && !scan.saved && !scan.multiple && scan.recovered) {
+        if (canPresent() && !scan.saved && !scan.multiple && scan.recovered) {
           const basis = catalogBasis.current;
           savePackSession({
             dataset, revision: basis?.dataset === dataset ? basis.revision : null, theme, band: null,
@@ -796,7 +796,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     return session;
   }
   function cancelPresentation(keepStart = false) {
-    presentationRevision.current += 1;
+    restoreRecoveredSelection.current = false;
     catalogRetry.current = null;
     manualResume.current = null;
     playRequest.current?.abort();
