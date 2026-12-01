@@ -62,9 +62,9 @@ pub fn openings(db: &Connection, after: &str) -> Result<Vec<Opening>> {
     let mut q = db.prepare(
         "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,o.route,o.start_at,
                 coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=o.repertoire_id),0),(SELECT dataset FROM metadata)
-         FROM authored_openings o CROSS JOIN repertoire_choices r
+         FROM saved_opening_versions o CROSS JOIN repertoire_choices r
          ON r.repertoire_id=o.repertoire_id AND r.color=o.color
-         WHERE o.id>?1 ORDER BY o.id LIMIT 100",
+         WHERE o.archived=0 AND o.id>?1 ORDER BY o.id LIMIT 100",
     )?;
     let rows = q.query_map([after], |r| {
         Ok((
