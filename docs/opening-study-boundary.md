@@ -104,8 +104,9 @@ When content changes or the day expires before Advance, the accepted Changed
 receipt retains the current index and returns the original prefix position.
 The browser settles that receipt and any silent restoration before enabling
 Next. A Play that returns Changed and a passive Current read that discovers
-invalidation both settle any same-run board restoration before Next. Neither
-reconciliation adds a playback cue.
+invalidation both settle any same-run board restoration before Next. Changed
+carries no feedback. Its board restoration uses neither a playback cue nor a
+repertoire label.
 
 The added dependency is the opening adapter's read of Catalog's addressed
 `repertoire` operation. The pure opening-study crate, Queue selection,

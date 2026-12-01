@@ -61,6 +61,7 @@ export function decodeOpeningLine(body, dataset) {
   const prompt = line?.phase === "prompt";
   const automatic = ["replay", "show"].includes(line?.role);
   const correction = line?.phase === "correction";
+  const changed = line?.phase === "changed";
   const guided = correction || ["teach", "show"].includes(line?.role);
   if (body?.activity_mode !== "opening_line" || body.kind !== "opening" || body.result !== null ||
       typeof body.fen !== "string" || !body.fen || typeof body.dataset !== "string" || !body.dataset ||
@@ -86,29 +87,27 @@ export function decodeOpeningLine(body, dataset) {
       for (const movement of line.arrival.moves) play(arrival, movement);
       if (arrival.fen() !== board.fen()) throw invalid();
     }
-    if (prompt && (feedback !== null || line.assessment !== null || board.turn() !== body.color[0])) throw invalid();
+    if ((prompt || changed) && (feedback !== null || line.assessment !== null)) throw invalid();
+    if (prompt && board.turn() !== body.color[0]) throw invalid();
     const playable = new Set(board.moves({ verbose: true }).map(move => move.lan));
     if (guided && !playable.has(line.guide)) throw invalid();
     if (prompt && !automatic || correction) {
       if (!body.legal.length || body.legal.length !== playable.size ||
           new Set(body.legal).size !== playable.size || body.legal.some(move => !playable.has(move))) throw invalid();
     } else if (body.legal.length) throw invalid();
-    if (!prompt) {
-      if (!feedback && !(line.phase === "changed" && line.assessment === null)) throw invalid();
-      if (feedback) {
-        if (typeof feedback.before !== "string" || !feedback.before ||
-            typeof feedback.correct !== "boolean" || !Array.isArray(feedback.moves) ||
-            feedback.moves.length > 2 || !feedback.moves.every(isMove) ||
-            !(feedback.rating === null || ["Good", "Again"].includes(feedback.rating)) ||
-            ((feedback.rating === null) !== (line.assessment === null)) ||
-            !(feedback.shown === null || isMove(feedback.shown)) ||
-            (correction ? feedback.moves.length || line.guide !== feedback.shown
-              : !feedback.moves.length)) throw invalid();
-        const prior = new Chess(feedback.before);
-        if (feedback.shown) play(new Chess(feedback.before), feedback.shown);
-        for (const movement of feedback.moves) play(prior, movement);
-        if (prior.fen() !== board.fen()) throw invalid();
-      }
+    if (!prompt && !changed) {
+      if (!feedback || typeof feedback.before !== "string" || !feedback.before ||
+          typeof feedback.correct !== "boolean" || !Array.isArray(feedback.moves) ||
+          feedback.moves.length > 2 || !feedback.moves.every(isMove) ||
+          !(feedback.rating === null || ["Good", "Again"].includes(feedback.rating)) ||
+          ((feedback.rating === null) !== (line.assessment === null)) ||
+          !(feedback.shown === null || isMove(feedback.shown)) ||
+          (correction ? feedback.moves.length || line.guide !== feedback.shown
+            : !feedback.moves.length)) throw invalid();
+      const prior = new Chess(feedback.before);
+      if (feedback.shown) play(new Chess(feedback.before), feedback.shown);
+      for (const movement of feedback.moves) play(prior, movement);
+      if (prior.fen() !== board.fen()) throw invalid();
     }
   } catch {
     throw invalid();
@@ -138,7 +137,7 @@ function openingReceipt(body, { version, intent, issued }) {
     // Invalidating Advance keeps the current index but clears its feedback,
     // so the server projects the prefix position before the accepted playback.
     const matchesIssued = action.kind === "advance" ? issued.phase === "accepted" : sameBoard(view.fen, issued.fen);
-    if (line.index !== issued.index || feedback !== null || line.assessment !== null || !matchesIssued) throw invalid();
+    if (line.index !== issued.index || !matchesIssued) throw invalid();
     return view;
   }
   if (action.kind === "advance") {
@@ -299,6 +298,9 @@ export function OpeningLineBoard({
   const held = !visible || overlay;
   const moving = cursor.moving || cursor.steps.length > 0;
   const correction = line.phase === "correction";
+  const changed = line.phase === "changed";
+  // Changed has no feedback, so a queued step can only restore the board.
+  const canStage = Boolean(label) || changed;
   const replay = ["replay", "show"].includes(line.role);
   const interactive = line.phase === "prompt" && !replay || correction;
   // Study keys this board by dataset and run. Keep the verified heading for
@@ -318,7 +320,7 @@ export function OpeningLineBoard({
   }, [held, sounds]);
 
   useLayoutEffect(() => {
-    if (held || (!cursor.moving && (!label || !cursor.steps.length || blocked))) return;
+    if (held || (!cursor.moving && (!canStage || !cursor.steps.length || blocked))) return;
     let timer;
     let frame;
     if (cursor.moving) {
@@ -338,7 +340,7 @@ export function OpeningLineBoard({
       }, playbackDelay);
     }
     return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
-  }, [cursor, held, label, blocked, playbackDelay, sounds]);
+  }, [cursor, held, canStage, blocked, playbackDelay, sounds]);
 
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || !label || blocked || held || moving ||
@@ -390,10 +392,9 @@ export function OpeningLineBoard({
     lastMove={cursor.lastMove}
     promotionTarget={promotionTarget} shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
-  const changed = line.phase === "changed";
   const waitingForLabel = !label && !changed && (!complete || cursor.steps.length > 0);
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
-    disabled={blocked || held || cursor.moving || Boolean(label && cursor.steps.length)}
+    disabled={blocked || held || cursor.moving || Boolean(canStage && cursor.steps.length)}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
   const openingBoard = <>
     <h2 className="opening-repertoire-heading">

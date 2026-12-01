@@ -507,13 +507,15 @@ const cases = [
     },
     viewport,
   ]),
-  ...["play", "advance", "current"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
+  ...["play", "advance", "current", "current_unlabelled"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "recall");
     const accepted = openingSuccess(card, route);
     const changed = { ...card, legal: [],
       opening: { ...card.opening, revision: expiry === "advance" ? 2 : 1, phase: "changed", role: null } };
-    const passive = expiry === "current";
+    const unlabelled = expiry === "current_unlabelled";
+    if (unlabelled) delete changed.opening.repertoire_label;
+    const passive = expiry === "current" || unlabelled;
     const playInMotion = Promise.withResolvers();
     const initial = passive ? { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } } : card;
     const fixture = { card: initial, posts: { "/api/study/opening-line": async (intercepted, intent) => {
@@ -574,6 +576,10 @@ const cases = [
       assert.ok(restoration.length, "Observe the restoration to e2");
       assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
       await boardMatches(page, new Chess(route.fen));
+      if (unlabelled) {
+        assert.equal(await page.getByRole("heading", { name: "Opening line", exact: true }).count(), 1);
+        assert.equal(await button(page, "Reveal answer").count(), 0);
+      }
       const commands = passive ? [] : expiry === "play" ? ["play"] : ["play", "advance"];
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands);
       await page.reload();
@@ -581,6 +587,16 @@ const cases = [
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Reload keeps the Changed receipt settled");
     });
   }]),
+  ["opening_changed_rejects_feedback", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const accepted = openingSuccess(openingCard(route.fen, "recall"), route);
+    const card = { ...accepted, opening: { ...accepted.opening, phase: "changed", repertoire_label: undefined } };
+    await mounted(browser, surface, { card }, async ({ page, writes }) => {
+      await page.getByRole("alert").filter({ hasText: "The opening exercise reply was incomplete" }).waitFor();
+      assert.equal(await page.locator("cg-board").count(), 0);
+      assert.deepEqual(writes, []);
+    });
+  }],
   ["opening_hidden_and_overlay", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "replay");
