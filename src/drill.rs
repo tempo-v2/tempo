@@ -186,10 +186,15 @@ impl Read<'_> {
     fn current(&self, root: &route::Root) -> Result<bool> {
         route::current(self.db, self.repertoire, root)
     }
-    fn moves(&self, root: &route::Root, prefix: &[String]) -> Result<Vec<String>> {
+    fn moves(&self, root: &route::Root, prefix: &[String]) -> Result<Vec<route::Move>> {
         route::moves(self.db, self.repertoire, root, prefix)
     }
-    fn choose(&self, root: &route::Root, prefix: &[String], moves: &[String]) -> Result<usize> {
+    fn choose(
+        &self,
+        root: &route::Root,
+        prefix: &[String],
+        moves: &[route::Move],
+    ) -> Result<usize> {
         if moves.len() == 1 {
             return Ok(0);
         }
@@ -204,7 +209,10 @@ impl Read<'_> {
 
 fn sample(branches: &[drill_signals::Signal], draw: f64) -> usize {
     let n = branches.len() as f64;
-    let misses: f64 = branches.iter().map(|b| b.misses as f64).sum();
+    let misses = branches
+        .iter()
+        .try_fold(0.0, |total, b| b.misses.map(|count| total + count as f64))
+        .filter(|total| *total > 0.0);
     let maia = branches
         .iter()
         .try_fold(0.0, |total, b| {
@@ -215,11 +223,13 @@ fn sample(branches: &[drill_signals::Signal], draw: f64) -> usize {
         .filter(|sum| *sum > 0.0);
     let mut cumulative = 0.0;
     for (i, b) in branches.iter().enumerate() {
-        let miss_share = (b.misses as f64 + 1.0) / (misses + n);
-        cumulative += match maia {
-            Some(total) if misses == 0.0 => 0.99 * b.maia.unwrap() / total + 0.01 / n,
-            Some(total) => (b.maia.unwrap() / total + miss_share) * 0.5,
-            None => miss_share,
+        let miss_share = misses.map(|total| (b.misses.unwrap() as f64 + 1.0) / (total + n));
+        let maia_share = maia.map(|total| b.maia.unwrap() / total);
+        cumulative += match (maia_share, miss_share) {
+            (Some(p), Some(m)) => (p + m) * 0.5,
+            (Some(p), None) => 0.99 * p + 0.01 / n,
+            (None, Some(m)) => m,
+            (None, None) => 1.0 / n,
         };
         if draw < cumulative {
             return i;
@@ -310,7 +320,7 @@ impl Session {
             if !next.is_empty() {
                 if chess::color_name(self.board.turn()) != self.source.color {
                     let i = read.choose(root, &self.prefix, &next)?;
-                    self.advance(&next[i])?;
+                    self.advance(&next[i].uci)?;
                 }
                 playable = true;
             }
@@ -359,8 +369,8 @@ impl Session {
             let moves = read.moves(root, &self.prefix)?;
             ensure!(!moves.is_empty(), "Drill route unavailable");
             match &action {
-                Action::Reveal => self.view.revealed_uci = Some(moves[0].clone()),
-                Action::Move(m) if moves.contains(m) => {
+                Action::Reveal => self.view.revealed_uci = Some(moves[0].uci.clone()),
+                Action::Move(m) if moves.iter().any(|movement| &movement.uci == m) => {
                     self.view.playback = Some(Playback {
                         before: self.view.fen.clone(),
                         moves: Vec::new(),
@@ -797,13 +807,18 @@ mod tests {
     #[test]
     fn branch_draw_uses_only_complete_available_signals() {
         let pair = |a, b, c, d| [Signal { misses: a, maia: b }, Signal { misses: c, maia: d }];
-        let blend = pair(1, Some(0.8), 5, Some(0.2));
+        let blend = pair(Some(1), Some(0.8), Some(5), Some(0.2));
         assert_eq!(sample(&blend, 0.524), 0);
         assert_eq!(sample(&blend, 0.526), 1);
-        assert_eq!(sample(&pair(0, Some(1.), 0, Some(0.)), 0.998), 1);
+        assert_eq!(
+            sample(&pair(Some(0), Some(1.), Some(0), Some(0.)), 0.998),
+            1
+        );
         for p in [None, Some(f64::NAN), Some(-1.)] {
-            assert_eq!(sample(&pair(1, Some(0.8), 5, p), 0.26), 1);
+            assert_eq!(sample(&pair(Some(1), Some(0.8), Some(5), p), 0.26), 1);
         }
-        assert_eq!(sample(&pair(0, None, 0, None), 0.5001), 1);
+        assert_eq!(sample(&pair(Some(0), None, Some(0), None), 0.5001), 1);
+        assert_eq!(sample(&pair(Some(400), None, None, None), 0.5001), 1);
+        assert_eq!(sample(&pair(Some(400), Some(0.), None, Some(1.)), 0.01), 1);
     }
 }

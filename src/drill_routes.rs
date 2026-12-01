@@ -123,29 +123,35 @@ fn has_prefix(db: &Connection, repertoire: &str, root: &Root, path: &[String]) -
     )
 }
 
+pub(crate) struct Move {
+    pub uci: String,
+    // The introduced learner answer at this move, or after it for an opponent move.
+    pub answer_version: String,
+}
+
 fn replies(
     db: &Connection,
     repertoire: &str,
     root: &Root,
     board: &Chess,
     path: &mut Vec<String>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Move>> {
     let mut introduced = db.prepare_cached(
-        "SELECT c.answers
+        "SELECT c.answers,i.version
         FROM active_cards c JOIN opening_introduction_order i ON i.card=c.id AND i.version=c.answer_version AND i.repertoire=c.repertoire_id
         WHERE c.kind='opening' AND c.repertoire_id=?1 AND c.position_id=?2 AND i.sequence<=?3",
     )?;
-    let answers: Option<String> = introduced
+    let answers: Option<(String, String)> = introduced
         .query_row(
             params![
                 repertoire,
                 chess::position_id(board),
                 root.introduced_through
             ],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(answers) = answers else {
+    let Some((answers, answer_version)) = answers else {
         return Ok(vec![]);
     };
     let mut valid = Vec::new();
@@ -153,7 +159,10 @@ fn replies(
         chess::parse_move(board, &answer)?;
         path.push(answer.clone());
         if has_prefix(db, repertoire, root, path)? {
-            valid.push(answer);
+            valid.push(Move {
+                uci: answer,
+                answer_version: answer_version.clone(),
+            });
         }
         path.pop();
     }
@@ -165,7 +174,7 @@ pub(crate) fn moves(
     repertoire: &str,
     root: &Root,
     prefix: &[String],
-) -> Result<Vec<String>> {
+) -> Result<Vec<Move>> {
     ensure!(prefix.len() <= chess::MAX_PLIES, "invalid drill route");
     let mut path = prefix.to_vec();
     let mut board = chess::position(&root.fen)?;
@@ -183,13 +192,19 @@ pub(crate) fn moves(
         if has_prefix(db, repertoire, root, &path)? {
             let mut after = board.clone();
             after.play_unchecked(mv);
-            if !replies(db, repertoire, root, &after, &mut path)?.is_empty() {
-                eligible.push(movement);
+            if let Some(reply) = replies(db, repertoire, root, &after, &mut path)?
+                .into_iter()
+                .next()
+            {
+                eligible.push(Move {
+                    uci: movement,
+                    answer_version: reply.answer_version,
+                });
             }
         }
         path.pop();
     }
-    eligible.sort();
+    eligible.sort_by(|a, b| a.uci.cmp(&b.uci));
     Ok(eligible)
 }
 
@@ -269,7 +284,13 @@ mod tests {
             DELETE FROM learning WHERE card_id='unowned'",
         )?;
         let issued = root(&db, &repertoire, "black")?.unwrap();
-        assert_eq!(moves(&db, &repertoire, &issued, &[])?, ["e2e4"]);
+        assert_eq!(
+            moves(&db, &repertoire, &issued, &[])?
+                .into_iter()
+                .map(|movement| movement.uci)
+                .collect::<Vec<_>>(),
+            ["e2e4"]
+        );
         let through = ["e2e4".to_owned(), "e7e6".to_owned()];
         assert!(moves(&db, &repertoire, &issued, &through)?.is_empty());
         db.execute(
@@ -279,7 +300,13 @@ mod tests {
         assert!(current(&db, &repertoire, &issued)?);
         assert!(moves(&db, &repertoire, &issued, &through)?.is_empty());
         let fresh = root(&db, &repertoire, "black")?.unwrap();
-        assert_eq!(moves(&db, &repertoire, &fresh, &through)?, ["d2d4"]);
+        assert_eq!(
+            moves(&db, &repertoire, &fresh, &through)?
+                .into_iter()
+                .map(|movement| movement.uci)
+                .collect::<Vec<_>>(),
+            ["d2d4"]
+        );
         db.execute("DELETE FROM learning", [])?;
         assert!(!current(&db, &repertoire, &fresh)?);
         assert!(root(&db, &repertoire, "black")?.is_none());
@@ -324,7 +351,13 @@ mod tests {
         assert_eq!(issued.fen, chess::fen(&Chess::default()));
         for path in [a, b] {
             let through: Vec<_> = path[..5].iter().map(|s| s.to_string()).collect();
-            assert_eq!(moves(&db, "routes", &issued, &through)?, [path[5]]);
+            assert_eq!(
+                moves(&db, "routes", &issued, &through)?
+                    .into_iter()
+                    .map(|movement| movement.uci)
+                    .collect::<Vec<_>>(),
+                [path[5]]
+            );
         }
         Ok(())
     }

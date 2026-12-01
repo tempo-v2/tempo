@@ -62,7 +62,7 @@ async function journey(db, desktop, web, phone) {
     page.on("pageerror", error => faults.push(error.message));
     const local = await browser.newPage({ hasTouch: phone });
     await local.goto(desktop);
-    assert.deepEqual(await local.locator("header nav button").allTextContents(), ["Study", "Openings", "Tactics", "Games", "Settings"]);
+    assert.deepEqual(await local.locator("header nav button").allTextContents(), ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"]);
     const initial = await fetch(desktop + "/api/study").then(response => response.json());
     assert.equal(initial.activity_mode, "single_answer");
     assert.equal(initial.result, null);
@@ -73,7 +73,7 @@ async function journey(db, desktop, web, phone) {
     await page.bringToFront();
     await page.goto(web);
     assert.equal((await (await study).json()).attempt, initial.attempt);
-    assert.deepEqual(await page.locator("header nav button").allTextContents(), ["Study", "Tactics", "Settings"]);
+    assert.deepEqual(await page.locator("header nav button").allTextContents(), ["Study", "Drill", "Tactics", "Settings"]);
     const settingsCalls = [];
     const recordSettingsCall = request => {
       if (new URL(request.url()).pathname.startsWith("/api/settings")) settingsCalls.push(request.url());

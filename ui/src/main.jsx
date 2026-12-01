@@ -50,7 +50,7 @@ function App({ privateAccess }) {
     <header><div className="header-actions"><strong>Tempo</strong>
       <button className="primary" onClick={openCapture}>Capture</button>
     </div><nav aria-label="Main navigation">
-      {(privateAccess ? ["Study", "Tactics", "Settings"] : tabs).map((tab) => <button key={tab} onClick={() => { setPage(tab); setCreateOpening(false); }}
+      {(privateAccess ? ["Study", "Drill", "Tactics", "Settings"] : tabs).map((tab) => <button key={tab} onClick={() => { setPage(tab); setCreateOpening(false); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
