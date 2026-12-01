@@ -2902,6 +2902,49 @@ const cases = [
       assert.deepEqual(writes.map(([, intent]) => intent), intents);
     });
   }]),
+  ...["hide", "remount"].map(suspension => [`tactics_parks_failed_delivery_across_${suspension}`, async (browser, surface) => {
+    const first = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const failed = { ...moveIntent(), play: 100 };
+    const later = { ...failed, play: 101 };
+    const db = "tempo-puzzle-command-journal";
+    const key = intent => ["tactics", dataset, "move", intent.play, 0, "reveal"];
+    let retry = false;
+    const fixture = { card: single(), posts: {
+      "/api/tactics/plays/move": async (route, intent) => {
+        if (intent.play === failed.play && !retry) {
+          first.resolve();
+          await release.promise;
+          return route.fulfill({ status: 503, json: { error: "Saved command failed" } });
+        }
+        return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      for (const intent of [failed, later]) {
+        await writeStudyJournal(page, "pending", key(intent), { kind: "move", intent }, db);
+      }
+      const visibility = hidden => page.evaluate(hidden => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+      await button(page, "Tactics").click();
+      await first.promise;
+      if (suspension === "hide") await visibility(true);
+      else await button(page, "Study").click();
+      release.resolve();
+      if (suspension === "hide") await visibility(false);
+      else await button(page, "Tactics").click();
+      await page.getByText("Saved command failed").waitFor();
+      for (let i = 0; writes.length < 2 && i < 100; i++) await page.waitForTimeout(25);
+      assert.deepEqual(writes.map(([, intent]) => intent), [failed, later]);
+      assert.ok(await readStudyJournal(page, "pending", key(failed), db));
+      retry = true;
+      await button(page, "Retry").click();
+      for (let i = 0; writes.length < 3 && i < 100; i++) await page.waitForTimeout(25);
+      assert.deepEqual(writes.map(([, intent]) => intent), [failed, later, failed]);
+    });
+  }]),
   ["tactics_refreshes_dataset_before_recovery_after_hide", async (browser, surface) => {
     const first = Promise.withResolvers();
     const release = Promise.withResolvers();

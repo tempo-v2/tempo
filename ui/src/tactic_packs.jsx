@@ -32,10 +32,17 @@ function pendingStart(session) {
 // receipt, while each lane keeps its slot until the underlying delivery settles.
 const recoveryLanes = { selected: null, unrelated: null };
 const packDeliveries = new Map();
+// Failed unrelated deliveries require a deliberate retry across Pack mounts.
+const parkedPackCommands = new Map();
+let packFailureNumber = 0;
 const packSettlementObservers = new Map();
 let packDeliveryRevision = 0;
 
 const packPlayKey = (dataset, play) => JSON.stringify(["play", dataset, play]);
+function packCommandKey({ kind, intent: { dataset, play, step, played, request } }) {
+  return kind === "start" ? JSON.stringify([dataset, "start", request]) :
+    JSON.stringify([dataset, "move", play, step, played]);
+}
 
 function observePackSettlement(key, signal) {
   const observers = packSettlementObservers.get(key) ?? new Set();
@@ -79,9 +86,8 @@ function observePackDelivery(record, command, onAccepted, signal) {
 }
 
 async function deliverPackRecovery(lane, command, onAccepted, signal, authorized) {
-  const { dataset, play, step, played, request } = command.intent;
-  const key = command.kind === "start"
-    ? JSON.stringify([dataset, "start", request]) : JSON.stringify([dataset, "move", play, step, played]);
+  const { dataset, play, step } = command.intent;
+  const key = packCommandKey(command);
   let journalPending;
   let checkedRevision;
   while (!signal.aborted && authorized()) {
@@ -90,7 +96,10 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
       observePackDelivery(exact, command, onAccepted, signal);
       return exact.delivery;
     }
-    if (journalPending === false) return null;
+    if (journalPending === false) {
+      parkedPackCommands.delete(key);
+      return null;
+    }
     const busy = recoveryLanes[lane];
     if (busy) {
       await busy.catch(() => {});
@@ -113,6 +122,7 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
       for (const accepted of record.listeners.keys()) accepted(reply, command);
     }).then(reply => {
       record.settled = true;
+      parkedPackCommands.delete(key);
       if (command.kind === "move") notePackSettlement(packPlayKey(dataset, play), step);
       return reply;
     }).finally(() => {
@@ -503,12 +513,14 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     }
 
     let sweep;
+    let retryParked;
     let timer;
     let wasVisible = false;
     let complete = false;
 
     function retryRecovery() {
       if (!visible() || recoveryRequest.current) return;
+      retryParked = { dataset: sweep?.dataset, through: packFailureNumber };
       contextDataset.current = null;
       sweep = undefined;
       complete = false;
@@ -533,21 +545,36 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         const dataset = contextDataset.current ?? await readContext();
         if (signal.aborted) return;
         if (sweep?.dataset !== dataset) {
-          sweep = { dataset, revision: presentationRevision.current, saved: savedPackSession(), page: {} };
+          sweep = { dataset, revision: presentationRevision.current, saved: savedPackSession(), page: {},
+            retryThrough: retryParked?.dataset === dataset ? retryParked.through : 0 };
+          retryParked = undefined;
         }
         const scan = sweep;
         const canPresent = () => !signal.aborted && presentationRevision.current === scan.revision;
-        function skip({ kind, intent }, key) {
-          if (kind === "start") return intent.dataset === scan.saved?.dataset && intent.request === scan.saved.request;
-          if (intent.dataset !== claimedPlay?.dataset || intent.play !== claimedPlay.play) return false;
-          if (claimedPlay.step === undefined && scan.deferredPlay === undefined) {
-            if (scan.deferred?.claim !== claimedPlay) scan.deferred = { claim: claimedPlay, first: key, last: key };
-            else {
-              if (indexedDB.cmp(key, scan.deferred.first) < 0) scan.deferred.first = key;
-              if (indexedDB.cmp(key, scan.deferred.last) > 0) scan.deferred.last = key;
-            }
+        function skip(command, key) {
+          const { kind, intent } = command;
+          if (kind === "start" && intent.dataset === scan.saved?.dataset && intent.request === scan.saved.request) {
+            return true;
           }
-          return claimedPlay.step === undefined || (claimedPlay.step !== null && intent.step >= claimedPlay.step);
+          if (kind === "move" && intent.dataset === claimedPlay?.dataset && intent.play === claimedPlay.play) {
+            if (claimedPlay.step === undefined) {
+              if (scan.deferredPlay === undefined) {
+                if (scan.deferred?.claim !== claimedPlay) scan.deferred = { claim: claimedPlay, first: key, last: key };
+                else {
+                  if (indexedDB.cmp(key, scan.deferred.first) < 0) scan.deferred.first = key;
+                  if (indexedDB.cmp(key, scan.deferred.last) > 0) scan.deferred.last = key;
+                }
+              }
+              return true;
+            }
+            if (claimedPlay.step !== null && intent.step >= claimedPlay.step) return true;
+          }
+          const parked = parkedPackCommands.get(packCommandKey(command));
+          if (parked && parked.number > scan.retryThrough) {
+            scan.failure ??= parked.error;
+            return true;
+          }
+          return false;
         }
         const done = await recoverPuzzleActions("tactics", {
           dataset, skip, signal, page: scan.page, play: scan.deferredPlay,
@@ -556,7 +583,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             scan.multiple ||= Boolean(scan.recovered && scan.recovered.play !== reply.play);
             scan.recovered = reply;
           },
-          onFailure: error => { scan.failure ??= error; },
+          onFailure: (error, command) => {
+            if (command) parkedPackCommands.set(packCommandKey(command), { error, number: ++packFailureNumber });
+            scan.failure ??= error;
+          },
           deliverCommand: async (command, onAccepted) => {
             const reply = await deliverAuthorized("unrelated", command, onAccepted, signal);
             if (!signal.aborted && contextDataset.current !== dataset) {

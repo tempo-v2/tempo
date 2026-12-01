@@ -432,7 +432,7 @@ mod tests {
             let work = next(&database, 0)?.unwrap();
             tactic_worker_socket::start(&path, Writer::start(database, None)?)?;
             let (started, active) = tokio::sync::oneshot::channel();
-            let (release, blocked) = std::sync::mpsc::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
             let occupied = tokio::task::spawn_blocking(move || {
                 let _ = started.send(());
                 let _ = blocked.recv();
