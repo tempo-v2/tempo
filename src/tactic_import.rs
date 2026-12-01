@@ -394,9 +394,11 @@ pub fn parse(input: Input, legacy: bool) -> Result<Parsed> {
     } else {
         detected.format
     });
+    let requires_solver_choice = puzzle.main.moves.len() == 1
+        && (matches!(detected.format, Format::GenericPgn) || matches!(format, Format::GenericPgn));
     let apply_format = legacy
-        || !matches!(format, Format::GenericPgn)
-        || (input.format.is_some() && puzzle.main.moves.len() > 1);
+        || (!requires_solver_choice
+            && (input.format.is_some() || !matches!(detected.format, Format::GenericPgn)));
     let selected = input
         .first_move_is_setup
         .or_else(|| apply_format.then(|| format.first_move_is_setup()));

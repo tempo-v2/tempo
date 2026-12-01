@@ -2103,7 +2103,12 @@ mod preview_tests {
         drop(writes_busy);
         let read = Database::read(&database)?;
         let dataset = db::dataset(&read)?;
-        for format in [None, Some("generic_pgn")] {
+        for format in [
+            None,
+            Some("generic_pgn"),
+            Some("lichess_pgn"),
+            Some("chess_com_puzzle"),
+        ] {
             let refused = post(
                 "tactics/capture",
                 json!({
@@ -2115,7 +2120,11 @@ mod preview_tests {
             .await?;
             let status = refused.status();
             let body: Value = refused.json().await?;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{format:?}: {body}"
+            );
             assert_eq!(body["code"], "capture_inconclusive");
         }
         assert_eq!(engine_calls.load(SeqCst), 0);
@@ -2434,7 +2443,8 @@ mod preview_tests {
             .json::<Value>()
             .await?;
         assert_eq!(capture["id"], id);
-        let solver_first = r#"[FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
+        let solver_first = r#"[ChapterURL "https://lichess.org/study/iu5BCtnV/Es7tMPbS"]
+[FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
 
 1... c1=Q+ *"#;
         post(
@@ -2442,16 +2452,20 @@ mod preview_tests {
             json!({
                 "dataset": command["dataset"],
                 "request":"00000000-0000-4000-8000-000000000013",
-                "input":{"pgn":solver_first,"first_move_is_setup":false}
+                "input":{"pgn":solver_first}
             }),
         )
         .await?
         .error_for_status()?;
-        let clock_conflict = post("tactics/capture", json!({
-            "dataset": command["dataset"],
-            "request":"00000000-0000-4000-8000-000000000014",
-            "input":{"pgn":solver_first.replace("b - - 0 1","b - - 99 1"),"first_move_is_setup":false}
-        })).await?;
+        let clock_conflict = post(
+            "tactics/capture",
+            json!({
+                "dataset": command["dataset"],
+                "request":"00000000-0000-4000-8000-000000000014",
+                "input":{"pgn":solver_first.replace("b - - 0 1","b - - 99 1")}
+            }),
+        )
+        .await?;
         assert_eq!(clock_conflict.status(), StatusCode::CONFLICT);
         assert_eq!(
             clock_conflict.json::<Value>().await?["code"],

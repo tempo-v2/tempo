@@ -104,6 +104,7 @@ async function qualify() {
     const capture = page.locator("header").getByRole("button", { name: "Capture", exact: true });
     const dialog = page.getByRole("dialog", { name: "Capture puzzle" });
     const editor = dialog.getByRole("textbox", { name: "Puzzle PGN or Lichess puzzle ID" });
+    const form = dialog.locator("form");
     const save = dialog.getByRole("button", { name: "Save puzzle" });
     const route = "**/api/tactics/capture";
     const deliveries = [];
@@ -133,7 +134,7 @@ async function qualify() {
     assert.equal(await save.isDisabled(), true, "A single start does not supply the solver's choice");
     const solverFirst = dialog.getByRole("radio", { name: "The solver plays the first move" });
     assert.equal(await solverFirst.isChecked(), false);
-    await dialog.locator("form").evaluate((form) => form.requestSubmit());
+    await form.evaluate((element) => element.requestSubmit());
     await delay(300);
     assert.equal(deliveries.length, 0, "An unconfirmed preview must not submit the engine-checking command");
     const receiptCount = () => Number(execFileSync("python3", ["-c",
@@ -148,6 +149,14 @@ async function qualify() {
     await dialog.getByText("Reading puzzle start…", { exact: true }).waitFor({ state: "hidden" });
     assert.equal(await solverFirst.isChecked(), false, "Editing the PGN clears its prior choice");
     assert.equal(await save.isDisabled(), true);
+    await dialog.getByText("Import options", { exact: true }).click();
+    await dialog.getByLabel("Import format").selectOption("lichess_pgn");
+    assert.equal(await save.isDisabled(), true, "A format override does not supply the solver's choice");
+    assert.equal(await solverFirst.isChecked(), false);
+    await form.evaluate((element) => element.requestSubmit());
+    await delay(300);
+    assert.equal(deliveries.length, 0);
+    assert.equal(receiptCount(), 0);
     await solverFirst.check();
     await dialog.getByText("Black to move", { exact: true }).waitFor();
     const ordinarySaved = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));
@@ -156,6 +165,7 @@ async function qualify() {
     assert.equal(ordinaryReceipt.status(), 200, await ordinaryReceipt.text());
     assert.deepEqual((await ordinaryReceipt.json()).puzzle.route, seeded.route);
     assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].input.format, "lichess_pgn");
     assert.equal(deliveries[0].input.first_move_is_setup, false);
     assert.equal(receiptCount(), 1);
     await dialog.getByText("Puzzle saved", { exact: true }).waitFor();

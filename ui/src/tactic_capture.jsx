@@ -43,12 +43,15 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
 
   const isId = /^[a-zA-Z0-9]{5}$/.test(input.trim());
   const detection = detected?.input === input && detected.url === url ? detected : null;
-  const format = formatChoice ?? detection?.options?.format ?? null;
+  const detectedFormat = detection?.options?.format ?? null;
+  const format = formatChoice ?? detectedFormat;
   const hasPgn = !isId && Boolean(input.trim());
   const tooLarge = React.useMemo(() => hasPgn && new Blob([input]).size > maxPgnBytes, [hasPgn, input]);
   const starts = detection?.options?.starts ?? [];
   const canSetup = starts.some((start) => start.setup);
-  const requiresSolverChoice = format === "generic_pgn" && starts.length === 1 && !canSetup;
+  const requiresSolverChoice = starts.length === 1 && !canSetup
+    && (detectedFormat === "generic_pgn" || format === "generic_pgn");
+  const showsStartChoices = requiresSolverChoice || format === "generic_pgn";
   const setup = setupChoice ?? (format === null || requiresSolverChoice ? null : format === "chess_com_puzzle");
   const solverStart = starts.find((start) => start.setup === setup);
   const needsPreview = hasPgn && !pending && !solverStart;
@@ -296,7 +299,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
                 <option value="">Automatic</option>
                 {Object.entries(importFormats).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select></label>
-              {format && format !== "generic_pgn" && starts.length > 0 &&
+              {format && !showsStartChoices && starts.length > 0 &&
                 <label className="checkbox-label"><input type="checkbox" checked={Boolean(setup)}
                   disabled={!canSetup && !setup} onChange={(event) => {
                     setSetupChoice(event.target.checked); setVerification(null); setError("");
@@ -310,7 +313,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
           <p role="alert">{detection.failure}</p>
           <button type="button" onClick={() => { setDetected(null); setPreviewRetry(value => value + 1); }}>Retry preview</button>
         </div>}
-        {format === "generic_pgn" && starts.length > 0 &&
+        {showsStartChoices && starts.length > 0 &&
           <fieldset className="puzzle-start">
             <legend>Where does the puzzle start?</legend>
             {(canSetup ? [false, true] : [false]).map(choice => <label key={String(choice)} className="checkbox-label">
