@@ -509,8 +509,13 @@ async fn capture_context(State(api): State<application::CaptureContext>) -> View
     api.read().await
 }
 
-async fn application_context(State(api): State<application::ApplicationContext>) -> ViewResult {
-    api.application_context().await
+async fn application_context(
+    State(api): State<application::ApplicationContext>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.application_context().await.into_response(),
+    )
 }
 
 async fn prepare_book_misses(
@@ -716,8 +721,11 @@ async fn save_opening_playback_settings(
     api.save(settings).await
 }
 
-async fn current(State(api): State<application::Current>) -> ViewResult {
-    api.current().await
+async fn current(State(api): State<application::Current>) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.current().await.into_response(),
+    )
 }
 async fn opening_handoff(
     State(api): State<application::OpeningHandoff>,

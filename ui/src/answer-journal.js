@@ -131,8 +131,11 @@ export async function importPredecessorAnswer(dataset, attempt) {
     const previous = metadata.get(predecessorKey);
     previous.onsuccess = () => {
       if (previous.result === raw) return;
-      tx.objectStore("pending").put(intent, key);
-      metadata.put(raw, predecessorKey);
+      const store = tx.objectStore("pending");
+      admitStudyDecision(store, key.slice(0, 2), key, retained => {
+        if (!retained) store.put(intent, key);
+        metadata.put(raw, predecessorKey);
+      });
     };
   });
 }

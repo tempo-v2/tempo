@@ -160,12 +160,12 @@ async function mounted(browser, surface, fixture, test) {
   }
 }
 
-function writeStudyJournal(page, store, key, value) {
-  return page.evaluate(({ store, key, value }) => new Promise((resolve, reject) => {
-    const request = indexedDB.open("tempo-study-answer-journal", 1);
+function writeStudyJournal(page, store, key, value, database = "tempo-study-answer-journal") {
+  return page.evaluate(({ store, key, value, database }) => new Promise((resolve, reject) => {
+    const request = indexedDB.open(database, 1);
     request.onupgradeneeded = () => {
       request.result.createObjectStore("pending");
-      request.result.createObjectStore("metadata");
+      if (database === "tempo-study-answer-journal") request.result.createObjectStore("metadata");
     };
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {
@@ -175,7 +175,7 @@ function writeStudyJournal(page, store, key, value) {
       tx.oncomplete = () => { db.close(); resolve(); };
       tx.onabort = () => reject(tx.error);
     };
-  }), { store, key, value });
+  }), { store, key, value, database });
 }
 
 function openingCard(fen, role = "scheduled") {
@@ -275,6 +275,42 @@ const cases = [
       await feedback(page, nb4, 0);
       const answer = ["/api/study/answer", { dataset, attempt: 7, played: "c2b4" }];
       assert.deepEqual(writes, source === "next" ? [["/api/study/next", { dataset, after: null }], answer] : [answer]);
+    });
+  }]),
+  ...["answer", "puzzle"].map(kind => [`predecessor_${kind}_cannot_replace_a_journaled_decision`, async (browser, surface) => {
+    const held = Promise.withResolvers();
+    const result = kind === "puzzle" ? puzzle(nb4, 0, "Again") : singleResult();
+    const card = kind === "puzzle" ? studyPuzzle(puzzle(nb4)) : single();
+    const endpoint = kind === "puzzle" ? "/api/study/puzzle-move" : "/api/study/answer";
+    const fixture = { card, current: async route => {
+      await held.promise;
+      return route.fulfill({ json: fixture.card });
+    }, posts: {
+      [endpoint]: (route, intent) => {
+        if (intent.played !== null) return route.fulfill({ status: 409, json: { code: "answer_conflict" } });
+        fixture.card = kind === "puzzle" ? studyPuzzle(result) : single(result);
+        return route.fulfill({ json: kind === "puzzle" ? { ...result, before_fen: nb4.fen } : result });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      try {
+        if (kind === "answer") {
+          await writeStudyJournal(page, "pending", [dataset, 7, "reveal"],
+            { version: 1, dataset, attempt: 7, action: { kind: "reveal" } });
+          await page.evaluate(data => localStorage.setItem("tempo.pending-answer.v2", JSON.stringify(data)),
+            { dataset, attempt: 7, played: "c2b4" });
+        } else {
+          await writeStudyJournal(page, "pending", ["study", dataset, "move", 11, 0, "reveal"],
+            { kind: "move", intent: moveIntent() }, "tempo-puzzle-command-journal");
+          await page.evaluate(intent => sessionStorage.setItem("tempo.lichess.v1.study", JSON.stringify({ kind: "move", intent })),
+            moveIntent(0, "c2b4"));
+        }
+      } finally {
+        held.resolve();
+      }
+      await feedback(page, nb4, 0);
+      assert.equal(writes[0][0], endpoint);
+      assert.equal(writes[0][1].played, null, "The previously journaled decision must deliver first");
     });
   }]),
   ["same_opening_action_keeps_the_retained_envelope", async (browser, surface) => {
