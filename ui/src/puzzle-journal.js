@@ -107,17 +107,18 @@ export async function savedPuzzleStart({ dataset, request, revision }) {
   return { command, key };
 }
 
-export function preparePuzzleCommandImport(scope, dataset, decision) {
+export function preparePuzzleCommandImport(scope, dataset, decision, start) {
   const scalar = `tempo.lichess.v1.${scope}`;
   const previous = sessionStorage.getItem(scalar);
   if (!previous) return;
   let command;
   try { command = JSON.parse(previous); }
   catch (error) {
-    if (!decision) throw error;
+    if (!decision && !start) throw error;
     return;
   }
   if (dataset && command?.intent?.dataset !== dataset) return;
+  if (start && (command?.kind !== "start" || command.intent.request !== start.request)) return;
   if (decision && (command.intent.play !== decision.play ||
       (decision.step !== undefined && command.intent.step !== decision.step))) return;
   return {
