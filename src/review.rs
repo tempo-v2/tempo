@@ -1065,12 +1065,14 @@ mod tests {
         replay.store(false, Relaxed);
         db.flush_prepared_statement_cache();
         db.execute("UPDATE study SET active=3", [])?;
-        let predecessor = db.prepare(
-            "SELECT a.card_id,coalesce(a.issued_answers,c.answers) FROM attempts a
+        let predecessor = db
+            .prepare(
+                "SELECT a.card_id,coalesce(a.issued_answers,c.answers) FROM attempts a
              JOIN cards c ON c.id=a.card_id WHERE a.id=?1 AND c.kind='tactic'",
-        );
+            )
+            .err();
         assert!(
-            matches!(predecessor, Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            matches!(predecessor, Some(rusqlite::Error::SqliteFailure(_, Some(message)))
                 if message.contains("cards.answers") && message.contains("prohibited"))
         );
         let retained = serde_json::to_value(answer(&mut db, intent(3, "e2e4"))?)?;
