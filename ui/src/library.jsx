@@ -281,11 +281,14 @@ export function Openings({ fromGame, onSaved, sounds }) {
             onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
             {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}
           </button>}
-          <label>Opening name<input required maxLength={160} value={name} onChange={(e) => setName(e.target.value)} /></label>
+          <label>{saveDestination ? "Line name (required)" : "Opening name (required)"}
+            <input required maxLength={160} value={name} onChange={(e) => setName(e.target.value)} />
+          </label>
           <label>Practice color<select disabled={Boolean(saveDestination)} value={color} onChange={(e) => setColor(e.target.value)}>
             <option value="white">White</option><option value="black">Black</option>
           </select></label>
           {saveDestination && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
+          {draft.moves.length <= draft.start_at && <p>Play a move on the board or use moves from a PGN to start the line.</p>}
           <button className="primary" disabled={busy || !destination || draft.moves.length <= draft.start_at}>
             {saveDestination ? "Add line" : "Save opening"}
           </button>

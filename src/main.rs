@@ -1967,7 +1967,14 @@ mod preview_tests {
                     }
                     wire::EngineMode::QuickRootPair { second_fen, .. } => {
                         let response: wire::QuickRootPairReply = match reply(&request.fen) {
-                            first @ Evaluated { .. } => Ok([first, reply(&second_fen)]),
+                            first @ Evaluated { .. } => {
+                                let second = if mode.load(Ordering::SeqCst) == 5 {
+                                    Incomplete
+                                } else {
+                                    reply(&second_fen)
+                                };
+                                Ok([first, second])
+                            }
                             failure => Err(failure),
                         };
                         let _ = wire::send(&mut stream, &response).await;
@@ -2347,6 +2354,21 @@ mod preview_tests {
             })?
             .wait()
             .await?;
+        engine_behavior.store(5, SeqCst);
+        let audit = tactic_import::audit_route(
+            &chess::Route {
+                fen: "6k1/6p1/5P1p/8/5K2/3Q3P/1rp4n/8 w - - 0 1".into(),
+                moves: vec!["f6g7".into(), "c2c1q".into()],
+            },
+            &[],
+            Some(&opening_engine::Endpoint::new(&database, owner)),
+        )
+        .await?;
+        assert_eq!(audit["verdict"], "inconclusive");
+        assert!(audit["evidence"][0].is_object(), "{audit}");
+        assert!(audit["evidence"][1].is_null(), "{audit}");
+        engine_behavior.store(0, SeqCst);
+
         let calls_after_save = engine_calls.load(SeqCst);
         engine.abort(); // The companion is absent when the accepted delivery is replayed.
         let captured = post(

@@ -715,7 +715,8 @@ impl Parsed {
         deadline: Instant,
     ) -> Result<Verification, Rejection> {
         self.validate_selected()?;
-        let evidence = self.collect_evidence(endpoint, deadline).await?;
+        let (evidence, result) = self.collect_evidence(endpoint, deadline).await;
+        result?;
         self.decide(evidence)
     }
 
@@ -723,20 +724,26 @@ impl Parsed {
         &self,
         endpoint: Option<&opening_engine::Endpoint>,
         deadline: Instant,
-    ) -> Result<[Option<Coverage>; 2], Rejection> {
-        if let Some(second) = &self.h1 {
-            let pair = [self.h0.route.fen.clone(), second.route.fen.clone()];
-            let [first, last] = opening_engine::quick_root_pair(endpoint, pair, deadline)
-                .await
-                .map_err(verification_failure)?;
-            return Ok([
-                Some(coverage(&self.h0, first)?),
-                Some(coverage(second, last)?),
-            ]);
+    ) -> ([Option<Coverage>; 2], Result<(), Rejection>) {
+        let mut evidence = [None, None];
+        let result = async {
+            if let Some(second) = &self.h1 {
+                let pair = [self.h0.route.fen.clone(), second.route.fen.clone()];
+                let [first, last] = opening_engine::quick_root_pair(endpoint, pair, deadline)
+                    .await
+                    .map_err(verification_failure)?;
+                evidence[0] = Some(coverage(&self.h0, first)?);
+                evidence[1] = Some(coverage(second, last)?);
+            } else {
+                let first =
+                    opening_engine::quick_roots(endpoint, self.h0.route.fen.clone(), deadline)
+                        .await;
+                evidence[0] = Some(coverage(&self.h0, first)?);
+            }
+            Ok(())
         }
-        let first =
-            opening_engine::quick_roots(endpoint, self.h0.route.fen.clone(), deadline).await;
-        Ok([Some(coverage(&self.h0, first)?), None])
+        .await;
+        (evidence, result)
     }
 
     pub fn prepared(
@@ -839,21 +846,16 @@ pub async fn audit_route(
         h0,
         h1,
     };
-    let (evidence, decision) = match parsed
+    let (evidence, result) = parsed
         .collect_evidence(endpoint, Instant::now() + VERIFICATION_TIME)
-        .await
-    {
-        Ok(evidence) => (json!(evidence), parsed.decide(evidence)),
-        Err(error) => (json!([null, null]), Err(error)),
-    };
-    let report = json!({
+        .await;
+    let mut report = json!({
         "policy": POLICY, "whole_route_legal": true, "whole_solution_engine_checked": false,
         "current": parsed.h0.start, "current_solver_checkmated": parsed.h0.solver_mated,
         "alternative": parsed.h1.as_ref().map(|start| &start.start),
         "evidence": evidence,
     });
-    let mut report = report;
-    match decision {
+    match result.and_then(|()| parsed.decide(evidence)) {
         Ok(_) => report["verdict"] = json!(Verdict::Verified),
         Err(error) => {
             report["verdict"] = json!(error.verdict);

@@ -1581,6 +1581,38 @@ const cases = [
       assert.equal(writes.length, 1, "A settled retired command cannot be re-delivered or rendered");
     });
   }],
+  ["keyboard_blind_recall", async (browser, surface) => {
+    const card = openingCard(new Chess().fen(), "recall");
+    card.opening.prompts = 1;
+    const route = { fen: card.fen, moves: ["e2e4"] };
+    const played = openingSuccess(card, route);
+    const accepted = { ...played, opening: {
+      ...played.opening, phase: "complete", assessment: 22,
+      feedback: { ...played.opening.feedback, rating: "Good" },
+    } };
+    const fixture = { card, posts: {
+      "/api/study/opening-line": (intercepted, intent) =>
+        intercepted.fulfill({ json: { ...intent, view: intent.action.kind === "leave" ? null : accepted } }),
+      "/api/study/next": intercepted => intercepted.fulfill({ json: null }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.getByText("Your move", { exact: true }).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(await page.getByText("Play e4", { exact: true }).count(), 0);
+      const board = page.getByRole("group", { name: "Interactive chessboard" });
+      await board.focus();
+      for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("Space");
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("Enter");
+      await status(page, "Good").waitFor();
+      assert.deepEqual(writes[0], ["/api/study/opening-line", {
+        dataset, run: 7, revision: 0, action: { kind: "play", movement: "e2e4" },
+      }]);
+    });
+  }],
   ["keyboard_teach_promotion", async (browser, surface) => {
     const fen = "4k3/8/8/8/8/8/p6K/8 b - - 0 1";
     const card = { ...openingCard(fen, "teach"), color: "black" };

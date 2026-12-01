@@ -210,7 +210,7 @@ async fn serve_engine(
                         },
                     )
                     .await
-                    .map(|frames| frames.map(|frame| quick_engine_reply(Ok(frame))))
+                    .map(|frames| frames.map(quick_engine_reply))
                     .map_err(|error| quick_engine_reply(Err(error)))
             } else {
                 Err(wire::QuickRootsReply::Busy)

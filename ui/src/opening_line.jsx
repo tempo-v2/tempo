@@ -350,11 +350,12 @@ export function OpeningLineBoard({
     const boardRegion = openingBoardRegion.current;
     if (locked || !boardRegion || document.hidden) return;
     alignOpeningBoard();
-    // The board can set its initial size after the ready view has committed.
+    // A delayed repertoire label can resize the heading without resizing the board.
     const observer = new ResizeObserver(() => {
       if (!document.hidden) alignOpeningBoard();
     });
     observer.observe(boardRegion);
+    if (openingHeader.current) observer.observe(openingHeader.current);
     return () => observer.disconnect();
   }, [alignOpeningBoard, locked, line.revision]);
 

@@ -16,7 +16,7 @@ pub(super) async fn analyze<const N: usize>(
     positions: [(Chess, Search); N],
     deadline: Instant,
     cancel: impl Future<Output = ()>,
-) -> Result<[Analysis; N], Error> {
+) -> Result<[Result<Analysis, Error>; N], Error> {
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
@@ -27,23 +27,26 @@ pub(super) async fn analyze<const N: usize>(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| Error::EngineUnavailable)?;
+    let mut frames = [const { None }; N];
     let result = tokio::select! {
         biased;
         () = cancel => Err(Error::Cancelled),
-        result = timeout_at(deadline.into(), exchange(&mut child, positions)) => {
+        result = timeout_at(deadline.into(), exchange(&mut child, positions, &mut frames)) => {
             result.unwrap_or(Err(Error::Timeout))
         }
     };
     // Each request owns one engine. Wait for OS acknowledgement even on timeout.
     let _ = child.start_kill();
     child.wait().await.map_err(|_| Error::Protocol)?;
-    result
+    let missing = result.err().unwrap_or(Error::Protocol);
+    Ok(frames.map(|frame| frame.ok_or(missing)))
 }
 
 async fn exchange<const N: usize>(
     child: &mut Child,
     positions: [(Chess, Search); N],
-) -> Result<[Analysis; N], Error> {
+    frames: &mut [Option<Analysis>; N],
+) -> Result<(), Error> {
     let mut input = child.stdin.take().ok_or(Error::Protocol)?;
     let mut output = Output {
         reader: BufReader::new(child.stdout.take().ok_or(Error::Protocol)?),
@@ -72,7 +75,6 @@ async fn exchange<const N: usize>(
         .write_all(b"setoption name Threads value 1\nsetoption name Hash value 16\n")
         .await
         .map_err(|_| Error::Protocol)?;
-    let mut results = Vec::with_capacity(N);
     for (index, (board, search)) in positions.into_iter().enumerate() {
         if index != 0 {
             input
@@ -80,9 +82,10 @@ async fn exchange<const N: usize>(
                 .await
                 .map_err(|_| Error::Protocol)?;
         }
-        results.push(search_position(&mut input, &mut output, &engine, board, search).await?);
+        frames[index] =
+            Some(search_position(&mut input, &mut output, &engine, board, search).await?);
     }
-    results.try_into().map_err(|_| Error::Protocol)
+    Ok(())
 }
 
 async fn search_position(

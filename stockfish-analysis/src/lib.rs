@@ -105,7 +105,7 @@ pub enum Score {
     Mate { winner: Side, moves: u32 },
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Error {
     InvalidRequest { reason: &'static str },
@@ -166,7 +166,7 @@ impl Stockfish {
         deadline: Instant,
         depth_range: std::ops::RangeInclusive<u8>,
         cancel: impl Future<Output = ()>,
-    ) -> Result<[Analysis; 2], Error> {
+    ) -> Result<[Result<Analysis, Error>; 2], Error> {
         let positions = [
             Search::quick(first, &depth_range)?,
             Search::quick(second, &depth_range)?,
@@ -203,7 +203,7 @@ impl Stockfish {
         let [result] = self
             .run_positions([(board, search)], deadline, cancel)
             .await?;
-        Ok(result)
+        result
     }
 
     async fn run_positions<const N: usize>(
@@ -211,7 +211,7 @@ impl Stockfish {
         positions: [(Chess, Search); N],
         deadline: Instant,
         cancel: impl Future<Output = ()>,
-    ) -> Result<[Analysis; N], Error> {
+    ) -> Result<[Result<Analysis, Error>; N], Error> {
         if Instant::now() >= deadline {
             return Err(Error::Timeout);
         }
