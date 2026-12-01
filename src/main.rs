@@ -1106,6 +1106,17 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             None,
         )
     };
+    let departure_refresh = if without_worker {
+        None
+    } else {
+        match book_miss::start_refresh(db.clone(), writer.clone(), shutdown.subscribe()) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                eprintln!("Could not start opening departure refresh: {error:#}");
+                None
+            }
+        }
+    };
     let staging = staging.filter(|_| without_worker || games.is_some());
     let runtime = Runtime::new(db, writer, staging).with_workers(shutdown.clone());
     let runtime = Arc::new(match games {
@@ -1139,13 +1150,13 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         }
     );
     shutdown.send_replace(true);
-    if let Some(worker) = recovery
-        && !matches!(
+    for worker in [recovery, departure_refresh].into_iter().flatten() {
+        if !matches!(
             tokio::task::spawn_blocking(move || worker.join()).await,
             Ok(Ok(()))
-        )
-    {
-        eprintln!("Opening miss recovery stopped unexpectedly");
+        ) {
+            eprintln!("Opening book worker stopped unexpectedly");
+        }
     }
     served.map(|_| ()).map_err(Into::into)
 }

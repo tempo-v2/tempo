@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 42;
+pub(crate) const SCHEMA: i32 = 43;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -71,7 +71,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=41).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=42).contains(&version), "Unsupported test predecessor");
         Self::create(path, version)
     }
 
@@ -142,6 +142,9 @@ impl Database {
         }
         if version >= 42 {
             db.execute_batch(STUDY_ANSWER_ARCHIVE)?;
+        }
+        if version >= 43 {
+            db.execute_batch(include_str!("game_departure_refresh.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -276,7 +279,10 @@ impl Database {
             if version < 41 {
                 crate::game_departure::upgrade(&tx)?;
             }
-            tx.execute_batch(STUDY_ANSWER_ARCHIVE)?;
+            if version < 42 {
+                tx.execute_batch(STUDY_ANSWER_ARCHIVE)?;
+            }
+            tx.execute_batch(include_str!("game_departure_refresh.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -350,6 +356,7 @@ impl Database {
         upgrade_drill(&tx)?;
         crate::game_departure::upgrade(&tx)?;
         tx.execute_batch(STUDY_ANSWER_ARCHIVE)?;
+        tx.execute_batch(include_str!("game_departure_refresh.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
