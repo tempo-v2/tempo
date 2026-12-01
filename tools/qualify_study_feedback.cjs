@@ -227,6 +227,8 @@ const cases = [
     const card = openingCard(route.fen, automatic ? "replay" : "recall");
     if (compact) card.opening.repertoire_label = "W".repeat(160);
     const accepted = openingSuccess(card, route);
+    // A transport extension cannot choose the board's presentation lifecycle.
+    if (mode === "normal") accepted.opening.feedback.reset = true;
     const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
       opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
     const go = Promise.withResolvers();
