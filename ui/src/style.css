@@ -139,3 +139,49 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
 .timing-range { display: flex; align-items: center; gap: .75rem; }
 .timing-range input { width: min(100%, 18rem); min-width: 0; }
 .timing-range output { white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+.repertoire-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+  margin-block: 1rem;
+}
+.repertoire-review-actions label { min-width: 0; }
+.repertoire-review-actions select { max-width: 100%; }
+.repertoire-review-layout {
+  display: grid;
+  grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr);
+  align-items: start;
+  gap: 1rem;
+}
+.repertoire-review-list {
+  display: grid;
+  gap: 0.4rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.repertoire-review-list button {
+  display: grid;
+  width: 100%;
+  gap: 0.25rem;
+  text-align: left;
+}
+.repertoire-review-pair h3 { margin-top: 0; }
+.repertoire-review-boards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+.repertoire-review-boards h4 { margin-block: 0 0.5rem; }
+.repertoire-review-eval {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.25rem 0.5rem;
+}
+.repertoire-review-eval dd { margin: 0; font-variant-numeric: tabular-nums; }
+@media (max-width: 760px) {
+  .repertoire-review-layout { grid-template-columns: minmax(0, 1fr); }
+  .repertoire-review-list { max-height: 12rem; overflow: auto; }
+}

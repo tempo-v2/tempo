@@ -1,0 +1,692 @@
+//! Openings owns the review address, engine interpretation and confirmed edit.
+use crate::{
+    ApiError, ApiResult, ViewResult, application::json_view, catalog, chess, db, gap_pgn,
+    opening_engine, opening_replacement, optional_read, repertoire_similarity as similarity,
+    tactic_worker_protocol as wire, writer,
+};
+use anyhow::{Context as _, Result, ensure};
+use axum::{Json, response::IntoResponse};
+use pgn_reader::shakmaty::{Chess, Position, san::SanPlus};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+
+const READ_TIME: Duration = Duration::from_secs(2);
+const READ_STEPS: u32 = 8_000_000;
+const ANALYSIS_TIME: Duration = Duration::from_secs(9);
+const IMPROVEMENT_CP: i64 = 50;
+const NEAR_BEST_CP: i64 = 30;
+
+#[derive(Debug)]
+pub enum Rejected {
+    Invalid,
+    Stale,
+}
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(match self {
+            Self::Invalid => "This repertoire review request is invalid.",
+            Self::Stale => "The repertoire changed. Scan it again before continuing.",
+        })
+    }
+}
+impl std::error::Error for Rejected {}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    dataset: String,
+    repertoire: String,
+    color: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Basis {
+    selection: Selection,
+    replies: i64,
+    lines: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Address {
+    basis: Basis,
+    positions: [String; 2],
+}
+
+impl Selection {
+    fn validate(&self, connection: &Connection) -> Result<()> {
+        ensure!(
+            !self.dataset.is_empty()
+                && self.dataset.len() <= 256
+                && !self.repertoire.is_empty()
+                && self.repertoire.len() <= 256
+                && matches!(self.color.as_str(), "white" | "black"),
+            Rejected::Invalid
+        );
+        ensure!(db::dataset(connection)? == self.dataset, Rejected::Stale);
+        Ok(())
+    }
+}
+
+impl Basis {
+    fn read(db: &Connection, selection: Selection) -> Result<Self> {
+        selection.validate(db)?;
+        Ok(Self {
+            replies: catalog::authored_reply_revision(db, &selection.repertoire)?,
+            lines: opening_replacement::revision(db, &selection.repertoire)?,
+            selection,
+        })
+    }
+
+    fn check(&self, db: &Connection) -> Result<()> {
+        let current = Self::read(db, self.selection.clone())?;
+        ensure!(
+            current.replies == self.replies && current.lines == self.lines,
+            Rejected::Stale
+        );
+        Ok(())
+    }
+}
+
+fn valid_address(address: &Address) -> Result<()> {
+    ensure!(
+        address.positions[0] < address.positions[1]
+            && address
+                .positions
+                .iter()
+                .all(|position| position.len() == 64
+                    && position.bytes().all(|b| b.is_ascii_hexdigit())),
+        Rejected::Invalid
+    );
+    Ok(())
+}
+
+pub async fn context(database: PathBuf) -> ViewResult {
+    let bytes = optional_read::read(
+        optional_read::Reader::RepertoireReviewContext,
+        database,
+        |db| Ok(json!({ "dataset": db::dataset(db)? })),
+    )
+    .await
+    .map_err(ApiError)?;
+    Ok(json_view(bytes))
+}
+
+#[derive(Serialize)]
+struct Pair {
+    address: Address,
+    distance: u32,
+    replies: [Reply; 2],
+}
+
+#[derive(Serialize)]
+struct Reply {
+    fen: String,
+    san: String,
+    cross_san: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanRequest {
+    selection: Selection,
+    after: Option<ScanPage>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanPage {
+    basis: Basis,
+    cursor: similarity::PairCursor,
+}
+
+#[derive(Serialize)]
+struct Scan {
+    positions: usize,
+    matches: usize,
+    pairs: Vec<Pair>,
+    next: Option<ScanPage>,
+}
+
+pub async fn scan(database: PathBuf, request: ScanRequest) -> ViewResult {
+    let bytes = optional_read::project_before(
+        optional_read::Reader::RepertoireReviewScan,
+        database,
+        Instant::now() + READ_TIME,
+        READ_STEPS,
+        move |db, stopped| scan_repertoire(db, request, stopped),
+        optional_read::encode,
+    )
+    .await
+    .map_err(ApiError)?;
+    Ok(json_view(bytes))
+}
+
+fn scan_repertoire(
+    db: &mut Connection,
+    request: ScanRequest,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Scan> {
+    let tx = db.transaction()?;
+    let basis = Basis::read(&tx, request.selection)?;
+    let cursor = request
+        .after
+        .map(|after| {
+            ensure!(
+                after.basis.selection == basis.selection
+                    && after.basis.replies == basis.replies
+                    && after.basis.lines == basis.lines,
+                Rejected::Stale
+            );
+            Ok(after.cursor)
+        })
+        .transpose()?;
+    let input =
+        similarity::scan_snapshot(&tx, &basis.selection.repertoire, &basis.selection.color)?;
+    tx.commit()?;
+    let result = similarity::close_pairs(input, cursor, stopped)?;
+    let mut pairs = Vec::with_capacity(result.pairs.len());
+    for pair in result.pairs {
+        ensure!(!stopped(), optional_read::Unavailable);
+        let replies = pair.replies.each_ref();
+        let address = Address {
+            basis: basis.clone(),
+            positions: replies.map(|reply| reply.position.clone()),
+        };
+        pairs.push(Pair {
+            address,
+            distance: pair.distance,
+            replies: [
+                describe(replies[0], replies[1])?,
+                describe(replies[1], replies[0])?,
+            ],
+        });
+    }
+    Ok(Scan {
+        positions: result.positions,
+        matches: result.matches,
+        pairs,
+        next: result.next.map(|cursor| ScanPage { basis, cursor }),
+    })
+}
+
+fn describe(reply: &similarity::SimilarReply, other: &similarity::SimilarReply) -> Result<Reply> {
+    let board = chess::position(&reply.fen)?;
+    let own = chess::parse_move(&board, &reply.movement)?;
+    let cross = chess::parse_move(&board, &other.movement).ok();
+    Ok(Reply {
+        fen: reply.fen.clone(),
+        san: SanPlus::from_move(board.clone(), own).to_string(),
+        cross_san: cross.map(|movement| SanPlus::from_move(board, movement).to_string()),
+    })
+}
+
+fn load_pair(db: &Connection, address: &Address) -> Result<[catalog::AuthoredReplyPosition; 2]> {
+    valid_address(address)?;
+    address.basis.check(db)?;
+    let selection = &address.basis.selection;
+    let load = |position: &str| {
+        catalog::authored_reply_position(db, &selection.repertoire, &selection.color, position)?
+            .ok_or_else(|| anyhow::Error::from(Rejected::Stale))
+    };
+    let replies = [load(&address.positions[0])?, load(&address.positions[1])?];
+    ensure!(
+        replies[0].movement != replies[1].movement
+            && similarity::close_enough(&replies[0].fen, &replies[1].fen)?,
+        Rejected::Invalid
+    );
+    Ok(replies)
+}
+
+#[derive(Serialize)]
+struct Routes {
+    lines: [Option<String>; 2],
+    limited: bool,
+}
+
+pub async fn routes(database: PathBuf, address: Address) -> ViewResult {
+    let bytes = optional_read::project_before(
+        optional_read::Reader::RepertoireReviewRoutes,
+        database,
+        Instant::now() + READ_TIME,
+        READ_STEPS,
+        move |db, stopped| {
+            let tx = db.transaction()?;
+            let replies = load_pair(&tx, &address)?;
+            let selection = &address.basis.selection;
+            let check = || {
+                ensure!(!stopped(), optional_read::Unavailable);
+                Ok(())
+            };
+            let wanted = address
+                .positions
+                .iter()
+                .zip(&replies)
+                .map(|(position, reply)| (position.clone(), reply.version.clone()))
+                .collect();
+            let contexts = catalog::reply_contexts_until(
+                &tx,
+                &selection.repertoire,
+                &selection.color,
+                wanted,
+                &check,
+            )?;
+            let line = |i: usize| {
+                contexts
+                    .routes
+                    .get(&address.positions[i])
+                    .map(|route| {
+                        gap_pgn::line_text(route, &address.positions[i], &replies[i].movement)
+                    })
+                    .transpose()
+            };
+            Ok(Routes {
+                lines: [line(0)?, line(1)?],
+                limited: contexts.limited,
+            })
+        },
+        optional_read::encode,
+    )
+    .await
+    .map_err(ApiError)?;
+    Ok(json_view(bytes))
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Evidence {
+    Compared {
+        depth: u8,
+        boards: [BoardEvidence; 2],
+        assessment: Assessment,
+    },
+    DifferentLegalMoves,
+    Busy,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+struct BoardEvidence {
+    saved: Line,
+    alternative: Line,
+    best: wire::Score,
+    best_san: String,
+    gain_cp: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Line {
+    score: wire::Score,
+    variation: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Assessment {
+    Prefer { keep: usize },
+    EachFavorsOwn,
+    Mixed,
+}
+
+fn comparison(
+    board: &Chess,
+    moves: &[String; 2],
+    analysis: wire::ReplyComparison,
+) -> Result<Option<(String, BoardEvidence)>> {
+    let wire::ReplyComparison::Evaluated {
+        engine,
+        depth,
+        best,
+        lines,
+    } = analysis
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        depth == wire::REPLY_COMPARISON_DEPTH && lines.len() == 2,
+        Rejected::Invalid
+    );
+    let side = if board.turn().is_white() {
+        wire::Side::White
+    } else {
+        wire::Side::Black
+    };
+    ensure!(valid_score(best.score), Rejected::Invalid);
+    let best_move = chess::parse_move(board, &best.first_move)?;
+    let best_san = SanPlus::from_move(board.clone(), best_move).to_string();
+    let line = |movement: &String| {
+        let root = lines
+            .iter()
+            .find(|root| &root.first_move == movement)
+            .context("Missing root")?;
+        ensure!(
+            root.variation.first() == Some(movement)
+                && root.variation.len() <= wire::REPLY_COMPARISON_PLIES
+                && valid_score(root.score)
+                && root.score.order(side) <= best.score.order(side)
+                && (root.first_move != best.first_move
+                    || root.score.order(side) == best.score.order(side)),
+            Rejected::Invalid
+        );
+        let (last, prefix) = root.variation.split_last().context("Missing engine line")?;
+        let route = chess::Route {
+            fen: chess::fen(board),
+            moves: prefix.to_vec(),
+        };
+        let position = chess::position_id(&chess::board_at(&route, prefix.len())?);
+        let variation = gap_pgn::line_text(&route, &position, last)?;
+        Ok(Line {
+            score: root.score,
+            variation,
+        })
+    };
+    let saved = line(&moves[0])?;
+    let alternative = line(&moves[1])?;
+    let gain_cp = cp_gain(saved.score, alternative.score, side);
+    Ok(Some((
+        engine,
+        BoardEvidence {
+            saved,
+            alternative,
+            best: best.score,
+            best_san,
+            gain_cp,
+        },
+    )))
+}
+
+fn valid_score(score: wire::Score) -> bool {
+    !matches!(score, wire::Score::Mate { moves: 0, .. })
+}
+
+fn cp_gain(from: wire::Score, to: wire::Score, side: wire::Side) -> Option<i64> {
+    let (from_kind, from_score) = from.order(side);
+    let (to_kind, to_score) = to.order(side);
+    (from_kind == 0 && to_kind == 0).then_some(to_score - from_score)
+}
+
+fn improves(from: wire::Score, to: wire::Score, side: wire::Side) -> bool {
+    cp_gain(from, to, side).map_or_else(
+        || to.order(side).0 > from.order(side).0,
+        |gain| gain >= IMPROVEMENT_CP,
+    )
+}
+
+fn near_best(score: wire::Score, best: wire::Score, side: wire::Side) -> bool {
+    cp_gain(score, best, side).map_or_else(
+        || score.order(side).0 == 1 && best.order(side).0 == 1,
+        |loss| loss <= NEAR_BEST_CP,
+    )
+}
+
+fn assess(boards: &[BoardEvidence; 2], side: wire::Side) -> Assessment {
+    for [keep, change] in [[0, 1], [1, 0]] {
+        let a = &boards[keep];
+        let b = &boards[change];
+        if improves(b.saved.score, b.alternative.score, side)
+            && near_best(a.saved.score, a.best, side)
+            && near_best(b.alternative.score, b.best, side)
+        {
+            return Assessment::Prefer { keep };
+        }
+    }
+    if boards
+        .iter()
+        .all(|board| board.saved.score.order(side) > board.alternative.score.order(side))
+    {
+        return Assessment::EachFavorsOwn;
+    }
+    Assessment::Mixed
+}
+
+pub async fn analyze(
+    database: PathBuf,
+    engine: Option<opening_engine::Endpoint>,
+    address: Address,
+) -> ViewResult {
+    static SLOT: Semaphore = Semaphore::const_new(1);
+    let deadline = tokio::time::Instant::now() + ANALYSIS_TIME;
+    let Ok(_slot) = SLOT.try_acquire() else {
+        return Ok(Json(Evidence::Busy).into_response());
+    };
+    let replies = read_for_analysis(database.clone(), deadline, {
+        let address = address.clone();
+        move |db, _| {
+            let tx = db.transaction()?;
+            load_pair(&tx, &address)
+        }
+    })
+    .await
+    .map_err(ApiError)?;
+    let evidence = compare_pair(engine.as_ref(), replies, deadline)
+        .await
+        .map_err(ApiError)?;
+    read_for_analysis(database, deadline, move |db, _| {
+        let tx = db.transaction()?;
+        address.basis.check(&tx)
+    })
+    .await
+    .map_err(ApiError)?;
+    Ok(Json(evidence).into_response())
+}
+
+async fn read_for_analysis<T: Send + 'static>(
+    database: PathBuf,
+    deadline: tokio::time::Instant,
+    work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    optional_read::project_before(
+        optional_read::Reader::RepertoireReviewPair,
+        database,
+        deadline
+            .into_std()
+            .min(Instant::now() + optional_read::DEADLINE),
+        optional_read::VM_BUDGET,
+        work,
+        |value, _, _| Ok(value),
+    )
+    .await
+}
+
+async fn compare_pair(
+    engine: Option<&opening_engine::Endpoint>,
+    replies: [catalog::AuthoredReplyPosition; 2],
+    deadline: tokio::time::Instant,
+) -> Result<Evidence> {
+    let boards = [
+        chess::position(&replies[0].fen)?,
+        chess::position(&replies[1].fen)?,
+    ];
+    if boards.iter().any(|board| {
+        replies
+            .iter()
+            .any(|reply| chess::parse_move(board, &reply.movement).is_err())
+    }) {
+        return Ok(Evidence::DifferentLegalMoves);
+    }
+    let mut comparisons = Vec::with_capacity(2);
+    for i in 0..2 {
+        let moves = [replies[i].movement.clone(), replies[1 - i].movement.clone()];
+        let reply = opening_engine::compare_replies(
+            engine,
+            replies[i].fen.clone(),
+            moves.clone(),
+            deadline,
+        )
+        .await;
+        if matches!(reply, wire::ReplyComparison::Busy) {
+            return Ok(Evidence::Busy);
+        }
+        match comparison(&boards[i], &moves, reply) {
+            Ok(Some(board)) => comparisons.push(board),
+            _ => return Ok(Evidence::Unavailable),
+        }
+    }
+    let [(engine_a, first), (engine_b, second)]: [_; 2] = comparisons
+        .try_into()
+        .ok()
+        .context("Missing position comparison")?;
+    if engine_a != engine_b {
+        return Ok(Evidence::Unavailable);
+    }
+    let boards_evidence = [first, second];
+    let side = if boards[0].turn().is_white() {
+        wire::Side::White
+    } else {
+        wire::Side::Black
+    };
+    let assessment = assess(&boards_evidence, side);
+    Ok(Evidence::Compared {
+        depth: wire::REPLY_COMPARISON_DEPTH,
+        boards: boards_evidence,
+        assessment,
+    })
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edit {
+    address: Address,
+    keep: usize,
+}
+
+impl Edit {
+    fn identity(&self) -> Result<String> {
+        valid_address(&self.address)?;
+        ensure!(self.keep < 2, Rejected::Invalid);
+        Ok(chess::id(&[
+            "repertoire-review-edit-v1",
+            &serde_json::to_string(self)?,
+        ]))
+    }
+
+    fn prepare(
+        &self,
+        tx: &Connection,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<opening_replacement::Replacement> {
+        let replies = load_pair(tx, &self.address)?;
+        let source = &replies[self.keep];
+        let change = 1 - self.keep;
+        let board = chess::position(&replies[change].fen)?;
+        ensure!(
+            chess::parse_move(&board, &source.movement).is_ok(),
+            Rejected::Invalid
+        );
+        let selection = &self.address.basis.selection;
+        let check = || {
+            ensure!(!stopped(), optional_read::Unavailable);
+            Ok(())
+        };
+        opening_replacement::plan_reply(
+            tx,
+            &selection.repertoire,
+            &selection.color,
+            self.address.positions[change].clone(),
+            source.movement.clone(),
+            opening_replacement::RetainReply {
+                position: &self.address.positions[self.keep],
+                version: &source.version,
+            },
+            &check,
+        )
+    }
+}
+
+pub async fn preview(database: PathBuf, edit: Edit) -> ViewResult {
+    let command = edit.identity().map_err(ApiError)?;
+    let bytes = optional_read::project_before(
+        optional_read::Reader::RepertoireReviewPreview, database,
+        Instant::now() + READ_TIME, READ_STEPS,
+        move |db, stopped| {
+            let tx = db.transaction()?;
+            let replacement = edit.prepare(&tx, stopped)?;
+            Ok(json!({ "command": command, "edit": edit, "impact": replacement.impact, "over_budget": replacement.over_budget }))
+        }, optional_read::encode
+    ).await.map_err(ApiError)?;
+    Ok(json_view(bytes))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Confirm {
+    command: String,
+    edit: Edit,
+}
+
+pub async fn save(database: PathBuf, writer: writer::Writer, input: Confirm) -> ApiResult {
+    ensure_match(&input).map_err(ApiError)?;
+    let on_disk = input.command.clone();
+    let edit = input.edit;
+    let deadline = Instant::now() + READ_TIME;
+    let prepared = optional_read::project_before(
+        optional_read::Reader::RepertoireReviewSave,
+        database,
+        deadline,
+        READ_STEPS,
+        {
+            let edit = edit.clone();
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                edit.address.basis.selection.validate(&tx)?;
+                if let Some(receipt) = opening_replacement::receipt(&tx, &on_disk)? {
+                    return Ok(Err(receipt));
+                }
+                let replacement = edit.prepare(&tx, stopped)?;
+                ensure!(!replacement.over_budget, opening_replacement::OverBudget);
+                Ok(Ok(replacement))
+            }
+        },
+        |prepared, _, _| Ok(prepared),
+    )
+    .await
+    .map_err(ApiError)?;
+    match prepared {
+        Ok(replacement) => writer
+            .foreground(move |db| commit(db, &edit, &input.command, replacement))
+            .await
+            .map(Json)
+            .map_err(ApiError),
+        Err(receipt) => Ok(Json(receipt)),
+    }
+}
+
+fn ensure_match(input: &Confirm) -> Result<()> {
+    ensure!(input.command == input.edit.identity()?, Rejected::Invalid);
+    Ok(())
+}
+
+fn commit(
+    db: &mut Connection,
+    edit: &Edit,
+    command: &str,
+    replacement: opening_replacement::Replacement,
+) -> Result<Value> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    edit.address.basis.selection.validate(&tx)?;
+    if let Some(receipt) = opening_replacement::receipt(&tx, command)? {
+        return Ok(receipt);
+    }
+    edit.address.basis.check(&tx)?;
+    let before = tx.total_changes();
+    let lines =
+        opening_replacement::apply(&tx, &edit.address.basis.selection.repertoire, &replacement)?;
+    let reply = json!({ "command": command, "lines": lines });
+    opening_replacement::record_receipt(&tx, command, &reply)?;
+    ensure!(
+        tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
+        opening_replacement::OverBudget
+    );
+    tx.commit()?;
+    Ok(reply)
+}
+
+#[cfg(test)]
+mod tests;

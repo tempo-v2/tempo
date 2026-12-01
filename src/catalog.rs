@@ -7,6 +7,15 @@ use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug)]
+pub struct Stale;
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The repertoire changed. Rescan and preview again.")
+    }
+}
+impl std::error::Error for Stale {}
+
 #[derive(Debug, Deserialize)]
 pub struct OpeningInput {
     pub name: String,
@@ -177,6 +186,39 @@ pub fn current_opening_reply(
         .optional()?)
 }
 
+pub struct AuthoredReplyPosition {
+    pub fen: String,
+    pub movement: String,
+    pub version: String,
+}
+
+/// The unambiguous authored reply at one canonical position.
+pub fn authored_reply_position(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    position: &str,
+) -> Result<Option<AuthoredReplyPosition>> {
+    let row: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT fen,answers,answer_version FROM cards
+         WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND color=?3
+           AND opening_retired=0 AND quarantined=0",
+            (repertoire, position, color),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(fen, answers, version)| {
+        let [movement] = serde_json::from_str::<[String; 1]>(&answers)?;
+        Ok(AuthoredReplyPosition {
+            fen,
+            movement,
+            version,
+        })
+    })
+    .transpose()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MissTarget {
@@ -255,7 +297,17 @@ pub fn reply_contexts(
     db: &Connection,
     repertoire: &str,
     color: &str,
+    wanted: std::collections::BTreeMap<String, String>,
+) -> Result<ReplyContexts> {
+    reply_contexts_until(db, repertoire, color, wanted, &|| Ok(()))
+}
+
+pub fn reply_contexts_until(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
     mut wanted: std::collections::BTreeMap<String, String>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<ReplyContexts> {
     const LINE_LIMIT: usize = 2000;
     let mut found = ReplyContexts {
@@ -273,6 +325,7 @@ pub fn reply_contexts(
     let mut moves_left = 100_000usize;
     let mut checked = 0;
     while let Some(row) = rows.next()? {
+        check()?;
         if checked == LINE_LIMIT {
             found.limited = true;
             break;
@@ -287,6 +340,7 @@ pub fn reply_contexts(
         moves_left = remaining;
         let mut board = chess::position(&route.fen)?;
         for (ply, played) in route.moves.iter().enumerate() {
+            check()?;
             let movement = chess::parse_move(&board, played)?;
             if ply >= start_at && chess::color_name(board.turn()) == color {
                 let position = chess::position_id(&board);
