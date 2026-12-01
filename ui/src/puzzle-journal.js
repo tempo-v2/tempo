@@ -90,8 +90,8 @@ export function resolvePuzzleCommand(scope, command) {
 
 export async function nextPuzzleCommand(scope, after, dataset, decision) {
   // The array prefix limits recovery to the mounting controller's surface.
-  const prefix = decision ? [scope, dataset, "move", decision.play, decision.step]
-    : dataset ? [scope, dataset] : [scope];
+  const prefix = decision ? [scope, dataset, "move", decision.play] : dataset ? [scope, dataset] : [scope];
+  if (decision?.step !== undefined) prefix.push(decision.step);
   const range = IDBKeyRange.bound(after ?? prefix, [...prefix, []], true, true);
   const [command] = await pending("readonly", (store) => store.getAll(range, 1));
   return command ? { command, key: commandKey(scope, command) } : null;
@@ -118,13 +118,14 @@ export function preparePuzzleCommandImport(scope, dataset, decision) {
     return;
   }
   if (dataset && command?.intent?.dataset !== dataset) return;
-  if (decision && (command.intent.play !== decision.play || command.intent.step !== decision.step)) return;
+  if (decision && (command.intent.play !== decision.play ||
+      (decision.step !== undefined && command.intent.step !== decision.step))) return;
   return {
     key: commandKey(scope, command),
     command,
     matchesMove: view => command.kind === "move" && command.intent.dataset === view.dataset &&
       command.intent.play === view.play && command.intent.step === view.step,
-    save: () => savePuzzleCommand(scope, command, scope === "study"),
+    save: () => savePuzzleCommand(scope, command, command.kind === "move"),
     checkDuplicate: retained => {
       if (retained && command.kind === "start" && !sameStartIntent(retained.intent, command.intent)) {
         throw new Error("Saved puzzle starts disagree for the same request. Retry.");

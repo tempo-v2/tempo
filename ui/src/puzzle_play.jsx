@@ -13,7 +13,7 @@ const endpoint = {
   tactics: "tactics/plays/move",
   study: "study/puzzle-move",
 };
-const terminalErrors = ["stale_attempt", "stale_dataset", "answer_conflict", "illegal_move", "pack_changed"];
+const terminalErrors = ["stale_attempt", "answer_conflict", "illegal_move", "pack_changed"];
 
 export function decodePuzzle(value, scope, intent, issuedFen) {
   const failed = "The puzzle reply was incomplete. Retry.";
@@ -106,18 +106,25 @@ async function sendPuzzleAction(scope, command, onAccepted) {
   return deliverPuzzleCommand(scope, command, onAccepted);
 }
 
-export async function recoverPuzzleActions(scope, { active, start, onAccepted, onFailure, onActiveChecked, onStartChecked, signal }) {
+export async function recoverPuzzleActions(scope, {
+  dataset, active, play, start, skip, onAccepted, onFailure, onStartChecked, signal,
+  deliverCommand = (command, accepted) => deliverPuzzleCommand(scope, command, accepted),
+}) {
   const activeEntry = active && !active.result && await nextPuzzleCommand(scope, undefined, active.dataset, active);
+  const address = play === undefined ? undefined : { play };
   let predecessor;
   let predecessorReadable = true;
-  try { predecessor = preparePuzzleCommandImport(scope); }
+  try { predecessor = preparePuzzleCommandImport(scope, dataset, active ?? address); }
   catch (error) { predecessorReadable = false; onFailure(error); }
   async function deliver(command) {
     try {
-      await deliverPuzzleCommand(scope, command, onAccepted);
+      await deliverCommand(command, onAccepted);
       return true;
     }
-    catch (error) { onFailure(error, command); }
+    catch (error) {
+      if (error.code === "stale_dataset") throw error;
+      onFailure(error, command);
+    }
   }
   function clearPredecessor() {
     try { predecessor.clear(); }
@@ -139,17 +146,12 @@ export async function recoverPuzzleActions(scope, { active, start, onAccepted, o
     clearPredecessor();
     if (!signal.aborted) return deliver(saved);
   }
-  let settledActive = false;
-  let activeKey = activeEntry?.key;
   if (signal.aborted) return;
-  if (activeEntry) {
-    settledActive = await deliverSaved(activeEntry);
-  } else if (active && !active.result && predecessor?.matchesMove(active)) {
-    activeKey = predecessor.key;
-    settledActive = await deliverPredecessor();
+  if (active) {
+    if (activeEntry) return deliverSaved(activeEntry);
+    if (!active.result && predecessor?.matchesMove(active)) return deliverPredecessor();
+    return false;
   }
-  if (signal.aborted) return;
-  await onActiveChecked(settledActive);
   let startKey;
   if (start && !signal.aborted) {
     const entry = await savedPuzzleStart(start);
@@ -172,12 +174,12 @@ export async function recoverPuzzleActions(scope, { active, start, onAccepted, o
     await onStartChecked(settled);
   }
   let entry;
-  while (!signal.aborted && (entry = await nextPuzzleCommand(scope, entry?.key)) && !signal.aborted) {
-    if (activeKey && indexedDB.cmp(activeKey, entry.key) === 0) continue;
+  while (!signal.aborted && (entry = await nextPuzzleCommand(scope, entry?.key, dataset, address)) && !signal.aborted) {
+    if (skip?.(entry.command)) continue;
     if (startKey && indexedDB.cmp(startKey, entry.key) === 0) continue;
     await deliverSaved(entry);
   }
-  if (predecessor && !signal.aborted) await deliverPredecessor();
+  if (predecessor && !signal.aborted && !skip?.(predecessor.command)) await deliverPredecessor();
 }
 
 export function startPuzzle(intent, onAccepted) {
@@ -226,7 +228,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     let saved;
     void run(async operation => {
       if (!saved) {
-        saved = await savePuzzleCommand(scope, { kind: "move", intent, issuedFen: view.fen }, scope === "study");
+        saved = await savePuzzleCommand(scope, { kind: "move", intent, issuedFen: view.fen }, true);
         if (played && isCurrent()) {
           const board = new Chess(view.fen);
           sounds.play(moveCue(play(board, played), board));
