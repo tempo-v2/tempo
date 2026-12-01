@@ -461,15 +461,54 @@ pub fn start(
     shutdown: watch::Receiver<bool>,
     #[cfg(test)] configure_reader: Option<ReaderSetup>,
 ) -> std::io::Result<JoinHandle<()>> {
+    start_worker(
+        path,
+        writer,
+        shutdown,
+        "tempo-book-recovery",
+        recover,
+        #[cfg(test)]
+        configure_reader,
+    )
+}
+
+pub fn start_refresh(
+    path: PathBuf,
+    writer: Writer,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<JoinHandle<()>> {
+    start_worker(
+        path,
+        writer,
+        shutdown,
+        "tempo-book-cues",
+        refresh_departures,
+        #[cfg(test)]
+        None,
+    )
+}
+
+type Work = fn(&Connection, &mut Cache, &Turn<'_>) -> Result<bool>;
+
+fn start_worker(
+    path: PathBuf,
+    writer: Writer,
+    shutdown: watch::Receiver<bool>,
+    name: &'static str,
+    work: Work,
+    #[cfg(test)] configure_reader: Option<ReaderSetup>,
+) -> std::io::Result<JoinHandle<()>> {
     let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
-        .name("tempo-book-recovery".into())
+        .name(name.into())
         .spawn(move || {
             let _runtime = runtime.enter();
             worker(
                 path,
                 writer,
                 shutdown,
+                name,
+                work,
                 #[cfg(test)]
                 configure_reader,
             );
@@ -480,6 +519,8 @@ fn worker(
     path: PathBuf,
     writer: Writer,
     mut shutdown: watch::Receiver<bool>,
+    name: &str,
+    work: Work,
     #[cfg(test)] mut configure_reader: Option<ReaderSetup>,
 ) {
     let runtime = tokio::runtime::Handle::current();
@@ -500,14 +541,14 @@ fn worker(
                 }
                 read = Some(connection);
             }
-            turn.read(read.as_ref().expect("opened recovery reader"), &mut book)
+            turn.read(read.as_ref().expect("opened book reader"), &mut book, work)
         })();
         let delay = match result {
             Ok(true) => continue,
             Ok(false) => IDLE_WAIT,
             Err(_) if *shutdown.borrow() => break,
             Err(error) => {
-                eprintln!("Opening miss recovery: {error:#}");
+                eprintln!("{name}: {error:#}");
                 RETRY_WAIT
             }
         };
@@ -528,13 +569,13 @@ impl Turn<'_> {
         Instant::now() >= self.deadline || *self.shutdown.borrow()
     }
 
-    fn read(&self, db: &Connection, book: &mut Cache) -> Result<bool> {
+    fn read(&self, db: &Connection, book: &mut Cache, work: Work) -> Result<bool> {
         let (deadline, shutdown) = (self.deadline, self.shutdown.clone());
         db.progress_handler(
             1_000,
             Some(move || Instant::now() >= deadline || *shutdown.borrow()),
         );
-        let result = turn(db, book, self);
+        let result = work(db, book, self);
         db.progress_handler(0, None::<fn() -> bool>);
         result
     }
@@ -548,7 +589,7 @@ impl Turn<'_> {
     }
 }
 
-fn turn(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
+fn recover(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
     let tx = db.unchecked_transaction()?;
     let Some(saved) = run(&tx)? else {
         return Ok(false);
@@ -579,6 +620,91 @@ fn turn(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
         }
         _ => Ok(false),
     }
+}
+
+fn refresh_cursor(db: &Connection) -> Result<(i64, i64)> {
+    Ok(db.query_row(
+        "SELECT book,after_row FROM game_departure_refresh WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+fn refresh_departures(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
+    let tx = db.unchecked_transaction()?;
+    let revision = authoring(&tx)?;
+    let cursor = refresh_cursor(&tx)?;
+    let after = if cursor.0 == revision { cursor.1 } else { 0 };
+    // Keep the seek bounded even if many retained rows were excluded from verification.
+    let mut page = tx.prepare(
+        "SELECT rowid,game_id,
+        result NOT IN ('unknown_date','outside_window','indeterminate_activation_day')
+        AND verified_book IS NOT ?2
+        FROM book_miss_item WHERE rowid>?1 ORDER BY rowid LIMIT 12",
+    )?;
+    let rows = page
+        .query_map((after, revision), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(page);
+    let Some(last) = rows.last().map(|entry| entry.0) else {
+        return Ok(false);
+    };
+    let mut updates = Vec::new();
+    for (row, id, needs_check) in rows {
+        if !needs_check {
+            continue;
+        }
+        ensure!(!turn.stopping(), "Opening departure refresh stopped");
+        let origin = games::miss_origin(&tx, &id)?;
+        let departure = if let Some(date) = chronology(&origin) {
+            let game = games::read(&tx, &id)?;
+            match book.current(&tx, revision, &|| turn.stopping())?.evaluate(
+                &game.mainline,
+                game.learner,
+                &|| turn.stopping(),
+            )? {
+                Decision::Miss {
+                    ply,
+                    played,
+                    target,
+                } => Some(VerifiedDeparture {
+                    book: revision,
+                    target,
+                    ply,
+                    played,
+                    source_day: date.source_day.to_string(),
+                }),
+                Decision::NoMiss { .. } => None,
+            }
+        } else {
+            None
+        };
+        updates.push((row, departure));
+    }
+    tx.commit()?;
+    turn.write(move |db| {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        if revision != authoring(&tx)? || cursor != refresh_cursor(&tx)? {
+            return Ok(false);
+        }
+        for (row, departure) in &updates {
+            let result = departure.as_ref();
+            tx.execute("UPDATE book_miss_item SET verified_book=?2,verified_card=?3,verified_position=?4,
+                verified_version=?5,verified_ply=?6,verified_move=?7,verified_source_day=?8 WHERE rowid=?1",
+                params![row,result.map(|d| d.book),result.map(|d| &d.target.card_id),result.map(|d| &d.target.position_id),
+                    result.map(|d| &d.target.answer_version),result.map(|d| d.ply),result.map(|d| &d.played),
+                    result.map(|d| &d.source_day)])?;
+        }
+        tx.execute("UPDATE game_departure_refresh SET book=?1,after_row=?2 WHERE singleton=1",(revision,last))?;
+        tx.commit()?;
+        Ok(true)
+    })
 }
 
 fn prepare_page(

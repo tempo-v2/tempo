@@ -217,6 +217,19 @@ def main(binary):
             wait(lambda: backfill_status(tempo, dataset), lambda x: entry(x, "future", "outside_window") == 1)
             assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(3,)]
             assert sql(database, "SELECT count(*),count(DISTINCT game) FROM verified_game_departure") == [(3, 3)]
+            tempo.request("/api/settings/book-misses", {"dataset": dataset, "enabled": False})
+            history = lambda: [sql(database, "SELECT * FROM " + table) for table in
+                               ("learning", "attempts", "opening_miss_receipts")]
+            before = history()
+            current = lambda: sql(database, """SELECT played FROM verified_game_departure
+                    WHERE book=(SELECT authoring FROM daily_clock) ORDER BY played""")
+            # This introduces another black reply on the path of both ...Nf6
+            # departures. The unrelated Caro-Kann cue must return after refresh.
+            tempo.request("/api/openings", {"name": "Petrov", "color": "black",
+                "route": {"fen": "", "moves": ["e2e4", "e7e5", "g1f3", "g8f6"]}})
+            wait(current, lambda rows: rows == [("g8f6",)])
+            assert history() == before, "Cue refresh wrote Learning, attempts or opening miss receipts"
+
     print("Book-miss CLI, date window, restart, contextual Study introduction, future Again, disable, and duplicate import passed.")
 
 
