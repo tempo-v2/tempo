@@ -166,11 +166,20 @@ async fn serve_engine(
         "Invalid opening analysis frame"
     );
     let request: wire::EngineRequest = serde_json::from_slice(&input)?;
-    let coverage = match request.mode {
+    let coverage = match &request.mode {
         EngineMode::TopFive => Coverage::Top { count: 5 },
         EngineMode::ScoredRoots => Coverage::All {},
+        EngineMode::CompareReplies { moves } => {
+            let deadline = accepted_at + Duration::from_secs(5);
+            let result =
+                compare_replies(engine, admission, request.fen, moves, &mut reader, deadline).await;
+            drop(reader);
+            timeout_at(deadline, wire::send(&mut stream, &result)).await??;
+            return Ok(());
+        }
         EngineMode::QuickRoots { remaining_ms } => {
-            let budget = Duration::from_millis(u64::from(remaining_ms.min(wire::QUICK_MAX_MILLIS)));
+            let budget =
+                Duration::from_millis(u64::from((*remaining_ms).min(wire::QUICK_MAX_MILLIS)));
             let deadline = accepted_at + budget;
             let response = if budget > QUICK_CLEANUP_MARGIN {
                 quick_roots(engine, admission, request.fen, &mut reader, deadline).await
@@ -228,6 +237,76 @@ async fn serve_engine(
     Ok(())
 }
 
+async fn compare_replies(
+    engine: &Stockfish,
+    admission: &Semaphore,
+    fen: String,
+    moves: &[String; 2],
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    deadline: Instant,
+) -> wire::ReplyComparison {
+    use wire::ReplyComparison;
+    if moves[0] == moves[1] {
+        return ReplyComparison::Unavailable;
+    }
+    let Ok(_permit) = admission.try_acquire() else {
+        return ReplyComparison::Busy;
+    };
+    let result = engine
+        .analyze_until(
+            Request {
+                fen,
+                options: Options {
+                    coverage: Coverage::All {},
+                    depth: wire::REPLY_COMPARISON_DEPTH,
+                },
+            },
+            async {
+                let _ = timeout_at(deadline, reader.read_u8()).await;
+            },
+        )
+        .await;
+    match result {
+        Ok(Analysis::Evaluated {
+            engine,
+            depth,
+            lines,
+        }) => {
+            let Some(top) = lines.first() else {
+                return ReplyComparison::Unavailable;
+            };
+            let best = wire::Root {
+                first_move: top.first_move.clone(),
+                score: wire_score(&top.score),
+            };
+            let lines: Vec<_> = lines
+                .into_iter()
+                .filter(|line| moves.contains(&line.first_move))
+                .map(|line| wire::ReplyLine {
+                    first_move: line.first_move,
+                    score: wire_score(&line.score),
+                    variation: line
+                        .variation
+                        .into_iter()
+                        .take(wire::REPLY_COMPARISON_PLIES)
+                        .collect(),
+                })
+                .collect();
+            if lines.len() != moves.len() {
+                return ReplyComparison::Unavailable;
+            }
+            ReplyComparison::Evaluated {
+                engine,
+                depth,
+                best,
+                lines,
+            }
+        }
+        Err(Error::Busy) => ReplyComparison::Busy,
+        _ => ReplyComparison::Unavailable,
+    }
+}
+
 async fn quick_roots(
     engine: &Stockfish,
     admission: &Semaphore,
@@ -271,23 +350,27 @@ async fn quick_roots(
 }
 
 fn wire_roots(lines: Vec<tempo_stockfish_analysis::Line>) -> Vec<wire::Root> {
-    use tempo_stockfish_analysis::{Score, Side};
     lines
         .into_iter()
         .map(|line| wire::Root {
             first_move: line.first_move,
-            score: match line.score {
-                Score::Centipawns { white } => wire::Score::Centipawns { white },
-                Score::Mate { winner, moves } => wire::Score::Mate {
-                    winner: match winner {
-                        Side::White => wire::Side::White,
-                        Side::Black => wire::Side::Black,
-                    },
-                    moves,
-                },
-            },
+            score: wire_score(&line.score),
         })
         .collect()
+}
+
+fn wire_score(score: &tempo_stockfish_analysis::Score) -> wire::Score {
+    use tempo_stockfish_analysis::{Score, Side};
+    match *score {
+        Score::Centipawns { white } => wire::Score::Centipawns { white },
+        Score::Mate { ref winner, moves } => wire::Score::Mate {
+            winner: match winner {
+                Side::White => wire::Side::White,
+                Side::Black => wire::Side::Black,
+            },
+            moves,
+        },
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]

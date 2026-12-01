@@ -243,6 +243,16 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<serde_json::Value>> {
     daily_store::counts(db, now)
 }
 
+/// Maximum Queue row effects of cancelling one addressed target, capped by
+/// the caller's remaining transaction budget.
+pub fn cancellation_write_cost(db: &Connection, card: &str, budget: usize) -> Result<usize> {
+    let mut repeats = db.prepare_cached(
+        "SELECT count(*) FROM (SELECT 1 FROM queue_pending WHERE card_id=?1 UNION ALL SELECT 1 FROM queue_issued WHERE card_id=?1 LIMIT ?2)",
+    )?;
+    // Include the delete and up to two projection effects per reservation.
+    Ok(3 * repeats.query_row(params![card, budget / 3 + 1], |row| row.get::<_, usize>(0))?)
+}
+
 /// Withdraw a target's Queue-owned work when its authoritative content is
 /// removed or reset. Attempt/controller invalidation belongs to its own owner.
 pub fn cancel(db: &Connection, card: &str) -> Result<()> {

@@ -1,3 +1,4 @@
+use crate::catalog::Stale;
 use crate::opening_replacement::receipt;
 use crate::{
     ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, prepare,
@@ -12,15 +13,6 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-
-#[derive(Debug)]
-pub struct Stale;
-impl std::fmt::Display for Stale {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The repertoire changed. Rescan and preview again.")
-    }
-}
-impl std::error::Error for Stale {}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Draft {

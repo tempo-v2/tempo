@@ -233,7 +233,7 @@ fn run(
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
             revision(&tx, &scan.repertoire)? == expected,
-            crate::gap_edit::Stale
+            crate::catalog::Stale
         );
         let before = tx.total_changes();
         if tx.execute(
