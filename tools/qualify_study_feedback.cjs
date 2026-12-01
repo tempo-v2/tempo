@@ -1372,7 +1372,8 @@ const cases = [
         arrival: { fen: new Chess().fen(), moves: ["e2e4"] } },
     }));
     const answers = ["c7c6", "e7e6"];
-    const fixture = { card: repertoires[0], posts: {
+    const fixture = { card: repertoires[0],
+      openingLabel: (route, run) => route.fulfill({ json: repertoires[run - 7].opening.repertoire_label }), posts: {
       "/api/study/next": route => route.fulfill({ json: repertoires[1] }),
       "/api/study/opening-line": (route, intent) => {
         if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
