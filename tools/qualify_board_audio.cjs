@@ -40,6 +40,22 @@ async function heard(page, expected) {
   assert.deepEqual(await page.evaluate(() => window.boardAudio.started), expected);
 }
 
+async function measureGlide(next) {
+  return next.evaluate(button => new Promise(resolve => {
+    const start = performance.now();
+    let animated = false;
+    button.click();
+    function inspect() {
+      const animating = Boolean(document.querySelector("cg-board piece.anim"));
+      animated ||= animating;
+      const elapsed = performance.now() - start;
+      if ((!animating && (animated || elapsed > 80)) || elapsed > 1500) resolve({ animated, elapsed });
+      else requestAnimationFrame(inspect);
+    }
+    requestAnimationFrame(inspect);
+  }));
+}
+
 async function qualify() {
   const browser = await chromium.launch({
     executablePath: process.env.TEMPO_QUALIFY_CHROME,
@@ -92,14 +108,22 @@ async function qualify() {
       };
     });
     let card = ordinary;
-    let playbackSpeed = "normal";
+    let playbackDelay = 100;
+    const playbackSaves = [];
     let cardHeld;
     let correctionReply;
     let answers = 0;
     let responseHeld = Promise.withResolvers();
     await page.route("http://tempo.test/**", async route => {
       const { pathname } = new URL(route.request().url());
-      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { speed: playbackSpeed } });
+      if (pathname === "/api/settings/opening-playback") {
+        if (route.request().method() === "POST") {
+          const { delay_ms } = route.request().postDataJSON();
+          playbackSaves.push(delay_ms);
+          playbackDelay = delay_ms;
+        }
+        return route.fulfill({ json: { delay_ms: playbackDelay } });
+      }
       if (pathname === "/api/study") {
         await cardHeld?.promise;
         return route.fulfill({ json: card });
@@ -216,14 +240,38 @@ async function qualify() {
       opening: { run: 2, revision: 0, phase: "prompt", role: "replay", index: 0, prompts: 2,
         repertoire_label: "Audio repertoire",
         assessment: null, feedback: null } };
-    playbackSpeed = "slow";
+    const glide = page.getByRole("slider", { name: "Piece glide duration" });
+    const wait = page.getByRole("slider", { name: "Opening move pause" });
+    await glide.press("End");
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === "tempo-v2-piece-glide-ms") {
+          Storage.prototype.setItem = original;
+          throw new Error("Storage unavailable");
+        }
+        return original.call(this, key, value);
+      };
+    });
+    const saveGlide = page.getByRole("button", { name: "Save piece glide duration" });
+    await saveGlide.click();
+    await page.getByText("Piece glide applies in this tab. The browser couldn’t save it.").waitFor();
+    await saveGlide.click();
+    await wait.press("Home");
+    for (let step = 0; step < 8; step++) await wait.press("ArrowRight");
+    const pauseSave = page.waitForResponse(response =>
+      response.url().endsWith("/api/settings/opening-playback") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Save opening move pause" }).click();
+    await pauseSave;
+    assert.deepEqual(playbackSaves, [300]);
     cardHeld = Promise.withResolvers();
     await page.reload();
     await prime();
     cardHeld.resolve();
     await heard(page, ["move-self", "move-opponent"]);
+    assert.equal(await page.evaluate(() => localStorage.getItem("tempo-v2-piece-glide-ms")), "500");
     const [firstFrame, secondFrame] = await page.evaluate(() => window.boardAudio.startTimes);
-    assert.ok(secondFrame - firstFrame >= 475, JSON.stringify({ firstFrame, secondFrame }));
+    assert.ok(secondFrame - firstFrame >= 775, JSON.stringify({ firstFrame, secondFrame }));
     await page.getByRole("button", { name: "Reveal answer", exact: true }).and(page.locator(":enabled")).waitFor();
     await page.evaluate(() => {
       window.boardAudio.hold = true;
@@ -266,7 +314,9 @@ async function qualify() {
     // Replay remains a library operation. Finished Study uses immediate feedback.
     const earlierCues = await page.evaluate(() => window.boardAudio.started);
     const next = page.getByRole("button", { name: "Next move", exact: true });
-    await next.click();
+    const glideTime = await measureGlide(next);
+    assert.ok(glideTime.animated && glideTime.elapsed >= 440 && glideTime.elapsed < 1400,
+      JSON.stringify(glideTime));
     await next.click();
     await next.click();
     await heard(page, [...earlierCues, "move-self", "move-opponent", "move-self"]);
@@ -286,6 +336,13 @@ async function qualify() {
       }, destination);
       await page.waitForFunction(() => window.boardAudio.stopped.includes("move-self"));
     }
+    await page.getByRole("button", { name: "Puzzle library", exact: true }).click();
+    await page.getByRole("button", { name: "Audio replay" }).click();
+    const motionChanged = page.evaluate(() => new Promise(resolve =>
+      matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change", () => resolve(), { once: true })));
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await motionChanged;
+    assert.equal((await measureGlide(next)).animated, false);
     assert.deepEqual(faults, []);
     console.log(`Chromium verified all seven recordings, silent retry, opponent replies, fast replay, opening playback, and saved mute. Drop to Web Audio start: Study ${studyDelay.toFixed(1)} ms, puzzle ${puzzleDelay.toFixed(1)} ms.`);
   } finally {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
 import {
@@ -6,10 +6,11 @@ import {
   nextOpeningAction, resolveOpeningAction,
   resolveOpeningLeave, saveOpeningAction,
 } from "./answer-journal.js";
-import { boardMotionMs, ChessBoard, play } from "./board.jsx";
+import { ChessBoard, play } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
-import { openingPlaybackDelay } from "./opening_playback.js";
+import { openingPause } from "./opening_playback.js";
+import { PieceGlideContext } from "./piece_glide.js";
 import { moveCue } from "./sounds.js";
 
 const phases = ["prompt", "accepted", "correction", "complete", "changed"];
@@ -263,7 +264,7 @@ function presentation(card, previous) {
   const viewFen = card.fen;
   if (!previous) {
     return {
-      revision, phase, viewFen, fen: arrival?.fen ?? viewFen, lastMove: null, moving: false,
+      revision, phase, viewFen, fen: arrival?.fen ?? viewFen, lastMove: null, motionDuration: null,
       steps: arrival ? playbackSteps(arrival.fen, arrival.moves, card.color) : [],
     };
   }
@@ -284,13 +285,14 @@ function presentation(card, previous) {
 }
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, refresh, blocked, overlay, nextButton, playbackSpeed, completionPauseMs, children,
+  card, heading, sounds, send, refresh, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, children,
 }) {
   const line = card.opening;
   const label = line.repertoire_label?.trim();
   const [lastVerifiedLabel, setLastVerifiedLabel] = useState(label);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [cursor, setCursor] = useState(() => presentation(card));
+  const pieceGlideMs = useContext(PieceGlideContext);
   const [visible, setVisible] = useState(!document.hidden);
   const auto = useRef(null);
   const submittedCard = useRef(null);
@@ -305,7 +307,11 @@ export function OpeningLineBoard({
   }, []);
   const feedback = line.feedback;
   const held = !visible || overlay;
-  const moving = cursor.moving || cursor.steps.length > 0;
+  const animating = cursor.motionDuration !== null;
+  // The renderer captures the duration when the movement starts. Keep its
+  // input and the settlement timer aligned when settings change mid-move.
+  const motionDuration = cursor.motionDuration ?? pieceGlideMs;
+  const moving = animating || cursor.steps.length > 0;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
   // Changed has no feedback, so a queued step can only restore the board.
@@ -317,7 +323,7 @@ export function OpeningLineBoard({
   if (label && label !== lastVerifiedLabel) setLastVerifiedLabel(label);
   const headingLabel = label || lastVerifiedLabel;
   const locked = held || blocked || moving || !interactive || !label || Boolean(cursor.submitted);
-  const playbackDelay = openingPlaybackDelay(playbackSpeed, 100);
+  const playbackDelay = playbackDelayMs ?? openingPause.min;
 
   useEffect(() => {
     const update = () => setVisible(!document.hidden);
@@ -340,16 +346,16 @@ export function OpeningLineBoard({
   }, [alignOpeningBoard, locked, line.revision]);
 
   useLayoutEffect(() => {
-    if (held || (!cursor.moving && (!canStage || !cursor.steps.length || blocked))) return;
+    if (held || (!animating && (!canStage || !cursor.steps.length || blocked))) return;
     let timer;
     let frame;
-    if (cursor.moving) {
+    if (animating) {
       // The board applies the FEN in a child layout effect. Allow a frame
       // for the renderer before timing the full movement window.
       frame = requestAnimationFrame(() => {
         timer = setTimeout(() => {
-          frame = requestAnimationFrame(() => setCursor({ ...cursor, moving: false }));
-        }, boardMotionMs);
+          frame = requestAnimationFrame(() => setCursor({ ...cursor, motionDuration: null }));
+        }, motionDuration);
       });
     } else {
       timer = setTimeout(() => {
@@ -357,11 +363,11 @@ export function OpeningLineBoard({
         alignOpeningBoard();
         const [step, ...steps] = cursor.steps;
         if (step.cue) sounds.play(step.cue);
-        setCursor({ ...cursor, ...step, steps, moving: true });
+        setCursor({ ...cursor, ...step, steps, motionDuration });
       }, playbackDelay);
     }
     return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
-  }, [alignOpeningBoard, cursor, held, canStage, blocked, playbackDelay, sounds]);
+  }, [alignOpeningBoard, cursor, animating, motionDuration, held, canStage, blocked, playbackDelay, sounds]);
 
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || !label || blocked || held || moving ||
@@ -399,7 +405,7 @@ export function OpeningLineBoard({
     alignOpeningBoard();
     const [step] = playbackSteps(card.fen, [movement], card.color);
     sounds.play(step.cue);
-    setCursor({ ...cursor, ...step, moving: true, submitted: card });
+    setCursor({ ...cursor, ...step, motionDuration, submitted: card });
     send({ kind: "play", movement });
   };
   const shown = line.guide ?? feedback?.shown;
@@ -411,12 +417,13 @@ export function OpeningLineBoard({
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
   const board = <ChessBoard game={game} legal={correction ? [line.guide] : card.legal} orientation={card.color}
     identity={`opening/${card.dataset}/${line.run}`} locked={locked}
+    animationDurationMs={motionDuration}
     lastMove={cursor.lastMove}
     promotionTarget={promotionTarget} shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
   const waitingForLabel = !label && !changed && (!complete || cursor.steps.length > 0);
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
-    disabled={blocked || held || cursor.moving || Boolean(canStage && cursor.steps.length)}
+    disabled={blocked || held || animating || Boolean(canStage && cursor.steps.length)}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
   const openingBoard = <div ref={openingBoardRegion}>
     <div className="opening-board-heading" ref={openingHeader}>

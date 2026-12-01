@@ -107,10 +107,11 @@ async function mounted(browser, surface, fixture, test) {
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   const writes = [], reads = [], faults = [], unexpected = [];
-  await page.addInitScript(session => {
+  await page.addInitScript(({ session, glideMs }) => {
     localStorage.setItem("tempo-v2-board-sounds", "false");
     if (session) sessionStorage.setItem("tempo.tactic-pack-session", JSON.stringify(session));
-  }, fixture.session ?? null);
+    if (glideMs) localStorage.setItem("tempo-v2-piece-glide-ms", String(glideMs));
+  }, { session: fixture.session ?? null, glideMs: fixture.glideMs });
   page.on("pageerror", error => faults.push(error.message));
   await page.route(origin + "/**", async route => {
     const request = route.request();
@@ -130,7 +131,7 @@ async function mounted(browser, surface, fixture, test) {
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
       } });
-      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { speed: fixture.speed ?? "normal" } });
+      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { delay_ms: fixture.delayMs ?? 100 } });
       if (pathname === "/api/tactics/capture-context") return route.fulfill({ json: { dataset } });
       if (pathname === "/api/tactics/packs") return route.fulfill({ json: { dataset, revision: "feedback-v1", themes: [] } });
       if (pathname === "/api/tactics/plays/11" && fixture.pack) return route.fulfill({ json: fixture.pack });
@@ -216,9 +217,10 @@ async function trackOpeningMotion(page, checkViewport = false) {
 }
 
 const cases = [
-  ...["normal", "slow", "automatic", "automatic_long"].map(mode => [`opening_trajectory_${mode}`, async (browser, surface) => {
+  ...["normal", "slow", "automatic", "automatic_long", "automatic_glide_change"].map(mode => [`opening_trajectory_${mode}`, async (browser, surface) => {
     const compact = mode === "automatic_long";
     const automatic = mode.startsWith("automatic");
+    const glideChange = mode === "automatic_glide_change";
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6", "d2d4"] };
     const card = openingCard(route.fen, automatic ? "replay" : "recall");
     if (compact) card.opening.repertoire_label = "W".repeat(160);
@@ -226,13 +228,19 @@ const cases = [
     const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
       opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
     const go = Promise.withResolvers();
-    const fixture = { card, speed: automatic ? "normal" : mode, posts: {
+    let observedPage;
+    const fixture = { card, delayMs: mode === "slow" ? 500 : 100, glideMs: glideChange ? 500 : undefined, posts: {
       "/api/study/opening-line": async (intercepted, intent) => {
         if (intent.action.kind !== "advance") await go.promise;
+        else if (glideChange) {
+          assert.equal(await observedPage.locator("cg-board piece.anim").count(), 0,
+            "A shortened glide setting cannot advance while the current 500 ms move is still animating");
+        }
         return intercepted.fulfill({ json: { ...intent, view: intent.action.kind === "advance" ? next : accepted } });
       },
     } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      observedPage = page;
       await page.locator("cg-board piece").first().waitFor();
       await trackOpeningMotion(page, compact);
       const advanced = page.waitForRequest(request => request.url().endsWith("/api/study/opening-line") &&
@@ -242,6 +250,16 @@ const cases = [
         await move(page, "e2e4");
       }
       go.resolve();
+      if (glideChange) {
+        await page.locator("cg-board piece.black.pawn.anim").waitFor({ state: "attached" });
+        await page.evaluate(() => {
+          const key = "tempo-v2-piece-glide-ms";
+          localStorage.setItem(key, "80");
+          window.dispatchEvent(new StorageEvent("storage", {
+            key, oldValue: "500", newValue: "80", storageArea: localStorage,
+          }));
+        });
+      }
       await advanced;
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await page.waitForFunction(() => Math.abs(window.openingMotion.black.at(-1)?.rank - 2) < .005);
@@ -877,7 +895,7 @@ const cases = [
     const card = openingCard(route.fen);
     const accepted = openingSuccess(card, route);
     const replied = Promise.withResolvers();
-    const fixture = { card, speed: "slow", openTactics: true, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+    const fixture = { card, delayMs: 500, openTactics: true, posts: { "/api/study/opening-line": async (intercepted, intent) => {
       assert.equal(intent.action.kind, "play");
       await intercepted.fulfill({ json: { ...intent, view: accepted } });
       replied.resolve();

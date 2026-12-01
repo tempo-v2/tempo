@@ -1,12 +1,9 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Board } from "@tempo-v2/core-components";
 import { createPortal } from "react-dom";
 import { Chess } from "chess.js";
+import { PieceGlideContext } from "./piece_glide.js";
 import { moveCue } from "./sounds.js";
-
-// Core Components 0.2.2 runs FEN transitions for 180 ms from Board's
-// layout commit. Sequential playback waits for this window after a frame.
-export const boardMotionMs = 180;
 
 const promotions = {
   q: { role: "queen", label: "Queen" },
@@ -25,7 +22,8 @@ export function position(route, ply = route.moves.length) {
   return game;
 }
 
-export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes, promotionTarget, locked = false, retainMoveOnLock = false }) {
+export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes, promotionTarget, locked = false, retainMoveOnLock = false, animationDurationMs }) {
+  const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const ref = useRef(null);
   const fen = game.fen();
@@ -57,7 +55,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
     <button onClick={() => { setPromotion(null); ref.current?.clearInput(); }}>Cancel</button>
   </div>;
   return <div className="board-shell">
-    <Board ref={ref} positionIdentity={key} positionRevision={0} fen={fen}
+    <Board ref={ref} animationDurationMs={animationDurationMs ?? pieceGlideMs} positionIdentity={key} positionRevision={0} fen={fen}
       orientation={orientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
       mode="legal" readOnly={!onMove} locked={locked || Boolean(choices)}
       retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={570}
