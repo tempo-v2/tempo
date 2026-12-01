@@ -106,7 +106,10 @@ async function sendPuzzleAction(scope, command, onAccepted) {
   return deliverPuzzleCommand(scope, command, onAccepted);
 }
 
-export async function recoverPuzzleActions(scope, { active, start, onAccepted, onFailure, onActiveChecked, onStartChecked, signal }) {
+export async function recoverPuzzleActions(scope, {
+  active, start, onAccepted, onFailure, onActiveChecked, onStartChecked, signal, scanRemaining = false,
+  deliverCommand = (command, accepted) => deliverPuzzleCommand(scope, command, accepted),
+}) {
   const activeEntry = active && !active.result && await nextPuzzleCommand(scope, undefined, active.dataset, active);
   let predecessor;
   let predecessorReadable = true;
@@ -114,7 +117,7 @@ export async function recoverPuzzleActions(scope, { active, start, onAccepted, o
   catch (error) { predecessorReadable = false; onFailure(error); }
   async function deliver(command) {
     try {
-      await deliverPuzzleCommand(scope, command, onAccepted);
+      await deliverCommand(command, onAccepted);
       return true;
     }
     catch (error) { onFailure(error, command); }
@@ -150,6 +153,7 @@ export async function recoverPuzzleActions(scope, { active, start, onAccepted, o
   }
   if (signal.aborted) return;
   await onActiveChecked(settledActive);
+  if (!scanRemaining) return;
   let startKey;
   if (start && !signal.aborted) {
     const entry = await savedPuzzleStart(start);
@@ -226,7 +230,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     let saved;
     void run(async operation => {
       if (!saved) {
-        saved = await savePuzzleCommand(scope, { kind: "move", intent, issuedFen: view.fen }, scope === "study");
+        saved = await savePuzzleCommand(scope, { kind: "move", intent, issuedFen: view.fen }, true);
         if (played && isCurrent()) {
           const board = new Chess(view.fen);
           sounds.play(moveCue(play(board, played), board));

@@ -119,7 +119,7 @@ export function preparePuzzleCommandImport(scope, dataset, decision) {
     command,
     matchesMove: view => command.kind === "move" && command.intent.dataset === view.dataset &&
       command.intent.play === view.play && command.intent.step === view.step,
-    save: () => savePuzzleCommand(scope, command, scope === "study"),
+    save: () => savePuzzleCommand(scope, command, command.kind === "move"),
     checkDuplicate: retained => {
       if (retained && command.kind === "start" && !sameStartIntent(retained.intent, command.intent)) {
         throw new Error("Saved puzzle starts disagree for the same request. Retry.");

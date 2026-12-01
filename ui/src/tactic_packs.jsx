@@ -2,7 +2,7 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { api, readView } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
-import { decodePuzzle, PuzzleBoard, recoverPuzzleActions, startPuzzle } from "./puzzle_play.jsx";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, recoverPuzzleActions, startPuzzle } from "./puzzle_play.jsx";
 
 const themeNames = {
   mix: "Healthy mix", mateIn5: "Mate in 5 or more", attackingF2F7: "Attacking f2 or f7",
@@ -20,6 +20,8 @@ const packsUrl = "tactics/packs";
 const playsUrl = "tactics/plays";
 const startingPosition = position({ moves: [] });
 const moveDecision = ({ dataset, play, step }) => JSON.stringify([dataset, play, step]);
+const matchesPlay = (address, view) => address?.dataset === view.dataset && address.play === view.play &&
+  (address.step === undefined || address.step === view.step);
 
 const packSessionKey = "tempo.tactic-pack-session";
 
@@ -83,6 +85,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const running = useRef(false);
   const mounted = useRef(false);
   const recoveryRequest = useRef(null);
+  const activationRequest = useRef(null);
+  const deliveringMoves = useRef(new Map());
   const restoringSelection = useRef(false);
   const catalogBasis = useRef(null);
   const currentView = useRef(view);
@@ -135,6 +139,15 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     catch (error) { if (mounted.current) setIssue(error.message); }
     finally { running.current = false; if (mounted.current) setBusy(false); }
   }
+  function deliverRecovered(command, onAccepted) {
+    if (command.kind !== "move") return deliverPuzzleCommand("tactics", command, onAccepted);
+    const key = JSON.stringify([moveDecision(command.intent), command.intent.played]);
+    const pending = deliveringMoves.current.get(key);
+    if (pending) return pending;
+    const delivery = deliverPuzzleCommand("tactics", command, onAccepted).finally(() => deliveringMoves.current.delete(key));
+    deliveringMoves.current.set(key, delivery);
+    return delivery;
+  }
   async function restoreCatalog(saved, signal, retryOnce = false) {
     const selectedFirstPlay = Number.isSafeInteger(saved?.band) && Boolean(saved.play || saved.request) &&
       currentView.current?.mode !== "practice";
@@ -173,16 +186,15 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     restoringSelection.current = Number.isSafeInteger(initialSession?.band);
     const initialCatalog = restoreCatalog(initialSession, catalogRequest.signal, true);
 
-    async function recover(request) {
+    async function recover(request, saved) {
       let recovered = null;
       let multiple = false;
       let recoveredStart = null;
       let restoredStart = false;
       let failure = null;
-      let unavailable = false;
+      let unavailable = null;
       let checkedActive = false;
       const moves = new Set();
-      const saved = savedPackSession();
       const savedPlay = saved?.dataset && Number.isSafeInteger(saved.play) && saved.play > 0 ? saved : null;
       const start = typeof saved?.dataset === "string" && typeof saved.revision === "string" &&
         typeof saved.request === "string" && /^[a-f0-9-]{36}$/i.test(saved.request) ? saved : null;
@@ -216,7 +228,6 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       function publishRecovery() {
         if (request.signal.aborted) return;
         setRecoveryIssue(failure && { message: failure.message, moves: new Set(moves), unavailable, retry: startRecovery });
-        setCheckingDecision(null);
       }
       const onAccepted = (reply, command) => {
         const basis = catalogBasis.current;
@@ -231,7 +242,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       };
       try {
         await recoverPuzzleActions("tactics", {
-          active, start, onAccepted, signal: request.signal,
+          active, start, onAccepted, signal: request.signal, scanRemaining: true, deliverCommand: deliverRecovered,
           onFailure: (error, command) => {
             failure ??= error;
             if (command?.kind === "move") moves.add(moveDecision(command.intent));
@@ -239,6 +250,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           onActiveChecked: async settled => {
             if (settled) active = showRecoveredPlay(await readPlay(active));
             checkedActive = true;
+            if (!request.signal.aborted) setCheckingDecision(null);
             publishRecovery();
           },
           onStartChecked: async settled => {
@@ -252,7 +264,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         });
       } catch (error) {
         failure ??= error;
-        unavailable = !checkedActive;
+        if (!checkedActive && active) {
+          unavailable = { dataset: active.dataset, play: active.play, step: active.step };
+          if (!request.signal.aborted) setCheckingDecision(null);
+        }
       }
       if (request.signal.aborted) return;
       publishRecovery();
@@ -279,12 +294,14 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     async function startRecovery() {
       if (recoveryRequest.current || !mounted.current) return;
       const request = new AbortController();
+      const saved = savedPackSession();
       recoveryRequest.current = request;
       setRecovering(true);
-      try { await recover(request); }
+      try { await recover(request, saved); }
       catch (error) {
         if (!request.signal.aborted) {
-          setRecoveryIssue(previous => ({ ...previous, message: error.message, unavailable: true, retry: startRecovery }));
+          const unavailable = saved?.play ? { dataset: saved.dataset, play: saved.play } : null;
+          setRecoveryIssue(previous => ({ ...previous, message: error.message, unavailable, retry: startRecovery }));
           setCheckingDecision(null);
         }
       } finally {
@@ -297,6 +314,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       mounted.current = false;
       catalogRequest.abort();
       recoveryRequest.current?.abort();
+      activationRequest.current?.abort();
     };
   }, []);
   useEffect(() => {
@@ -357,6 +375,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   }
   function cancelRecovery() {
     recoveryRequest.current?.abort();
+    activationRequest.current?.abort();
     setCheckingDecision(null);
     setPendingSuccessor(null);
   }
@@ -368,8 +387,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     setMembersIssue("");
     setIssue("");
   }
-  function showView(next) {
-    if (currentView.current?.play !== next.play) remember(next.play);
+  function showView(next, selectedBand = selected) {
+    if (currentView.current?.dataset !== next.dataset || currentView.current.play !== next.play) {
+      remember(next.play, selectedBand);
+    }
+    currentView.current = next;
     setView(next);
     if (next.mode !== "first" || !next.result) return;
     if (members?.some((item) => item.puzzle === next.puzzle && !item.done)) {
@@ -377,6 +399,40 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     }
     setMembers((old) => old && old.map((item) => item.puzzle === next.puzzle ? { ...item, done: true, resume: false } : item));
     setPendingPlays((old) => old.filter((item) => item.play !== next.play));
+  }
+  async function activatePuzzle(view, selectedBand = selected) {
+    activationRequest.current?.abort();
+    const request = new AbortController();
+    activationRequest.current = request;
+    setCheckingDecision(view.result ? null : moveDecision(view));
+    showView(view, selectedBand);
+    let failure;
+    try {
+      await recoverPuzzleActions("tactics", {
+        active: view, signal: request.signal, deliverCommand: deliverRecovered,
+        onFailure: (error, command) => { if (command) failure ??= error; },
+        onActiveChecked: async settled => {
+          const refreshed = settled ? await resume(view.play, view.dataset, request.signal) : null;
+          if (request.signal.aborted || !mounted.current) return;
+          if (refreshed) showView(refreshed);
+          if (!failure) {
+            setCheckingDecision(null);
+            setRecoveryIssue(issue => {
+              const decision = moveDecision(view);
+              const matchedRead = issue && matchesPlay(issue.unavailable, view);
+              if (!matchedRead && !issue?.moves?.has(decision)) return issue;
+              const moves = new Set(issue.moves);
+              moves.delete(decision);
+              const unavailable = matchedRead ? null : issue.unavailable;
+              return unavailable || moves.size ? { ...issue, unavailable, moves } : null;
+            });
+          }
+        },
+      });
+      if (failure && !request.signal.aborted) throw failure;
+    } finally {
+      if (activationRequest.current === request) activationRequest.current = null;
+    }
   }
   async function loadMorePacks() {
     cancelRecovery();
@@ -394,7 +450,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       remember(view?.play ?? null, selected, intent.request);
       const reply = await startPuzzle(intent, rememberAcceptedStart);
       if (!mounted.current) return;
-      if (reply) showView(reply);
+      if (reply) {
+        retry.current = () => resume(reply.play, reply.dataset).then(activatePuzzle);
+        await activatePuzzle(reply);
+      }
       else {
         remember(null);
         setView(null);
@@ -438,13 +497,14 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const commandRecovery = recoveryIssue && <p role="alert">{recoveryIssue.message} <button disabled={recovering || busy}
     onClick={() => void recoveryIssue.retry()}>Retry</button></p>;
   const displayedDecision = view && moveDecision(view);
-  const blocked = view && (checkingDecision === displayedDecision || recoveryIssue?.unavailable ||
+  const savedReadUncertain = view && matchesPlay(recoveryIssue?.unavailable, view);
+  const blocked = view && (checkingDecision === displayedDecision || savedReadUncertain ||
     recoveryIssue?.moves?.has(displayedDecision));
   const nextPackButton = nextPack && <button disabled={busy} onClick={openNextPack}>Open next pack {band(nextPack)}</button>;
   if (view) return <PuzzleBoard key={view.play} view={view} scope="tactics" sounds={sounds} onView={showView}
     onRefresh={async () => {
       const next = await resume(view.play, view.dataset);
-      if (mounted.current && currentView.current === view) showView(next);
+      if (mounted.current && currentView.current === view) await activatePuzzle(next);
     }}
     onSolved={!busy && !issue && !blocked && !successorPending && !awaitingSelectedPack ? continueSolved : undefined}
     blocked={blocked}
@@ -491,13 +551,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             cancelRecovery();
             const resumed = await resume(item.play, index.dataset);
             if (!mounted.current) return;
-            if (members && !members.some(member => member.puzzle === resumed.puzzle)) {
-              choose(null);
-              remember(resumed.play, null);
-              setView(resumed);
-            } else {
-              showView(resumed);
-            }
+            const belongsToPack = !members || members.some(member => member.puzzle === resumed.puzzle);
+            const selectedBand = belongsToPack ? selected : null;
+            if (!belongsToPack) choose(null);
+            retry.current = async () => activatePuzzle(await resume(resumed.play, resumed.dataset), selectedBand);
+            await activatePuzzle(resumed, selectedBand);
           })}>Resume {item.puzzle}</button>
         </li>)}</ul>
         {pendingPlays.length % 50 === 0 && <button disabled={busy} onClick={() => run(() => readPending(pendingPlays.at(-1).play))}>More in-progress puzzles</button>}
