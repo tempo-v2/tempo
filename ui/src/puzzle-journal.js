@@ -71,6 +71,7 @@ export async function savePuzzleCommand(scope, command, guardDecision = false) {
           transaction.abort();
         }
       }
+      if (prior.result) saved = prior.result;
     };
   });
   if (!saved) throw new SavedStudyDecision();
@@ -91,9 +92,9 @@ export async function nextPuzzleCommand(scope, after, dataset, decision) {
   return command ? { command, key: commandKey(scope, command) } : null;
 }
 
-export async function importPuzzleCommand(scope, dataset, decision) {
-  const key = `tempo.lichess.v1.${scope}`;
-  const previous = sessionStorage.getItem(key);
+export function preparePuzzleCommandImport(scope, dataset, decision) {
+  const scalar = `tempo.lichess.v1.${scope}`;
+  const previous = sessionStorage.getItem(scalar);
   if (!previous) return;
   let command;
   try { command = JSON.parse(previous); }
@@ -103,12 +104,25 @@ export async function importPuzzleCommand(scope, dataset, decision) {
   }
   if (dataset && command?.intent?.dataset !== dataset) return;
   if (decision && (command.intent.play !== decision.play || command.intent.step !== decision.step)) return;
-  try { await savePuzzleCommand(scope, command, scope === "study"); }
+  return {
+    key: commandKey(scope, command),
+    command,
+    matchesMove: view => command.kind === "move" && command.intent.dataset === view.dataset &&
+      command.intent.play === view.play && command.intent.step === view.step,
+    save: () => savePuzzleCommand(scope, command, scope === "study"),
+    clear: () => { if (sessionStorage.getItem(scalar) === previous) sessionStorage.removeItem(scalar); },
+  };
+}
+
+export async function importPuzzleCommand(scope, dataset, decision) {
+  const previous = preparePuzzleCommandImport(scope, dataset, decision);
+  if (!previous) return;
+  try { await previous.save(); }
   catch (error) {
     if (error instanceof SavedStudyDecision) return;
     throw error;
   }
-  if (sessionStorage.getItem(key) === previous) sessionStorage.removeItem(key);
+  previous.clear();
 }
 
 export function pendingTacticCapture(dataset) {

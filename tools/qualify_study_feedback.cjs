@@ -1804,6 +1804,77 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays/move", moveIntent()]]);
     });
   }],
+  ...["deliver_saved_move", "restore_saved_play"].map(operation => [`tactics_${operation}_with_bad_predecessor`, async (browser, surface) => {
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, play: 11, revision: "feedback-v1", theme: "mix", band: null }, posts: {
+        "/api/tactics/plays/move": (route, intent) => {
+          assert.deepEqual(intent, moveIntent());
+          fixture.pack = puzzle(nb4, 0, "Again", "first");
+          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await page.evaluate(intent => sessionStorage.setItem("tempo.lichess.v1.tactics", JSON.stringify({ kind: "move", intent })),
+        { ...moveIntent(0, "invalid"), play: 12 });
+      if (operation === "deliver_saved_move") {
+        await writeStudyJournal(page, "pending", ["tactics", dataset, "move", 11, 0, "reveal"],
+          { kind: "move", intent: moveIntent() }, "tempo-puzzle-command-journal");
+      }
+      await button(page, "Tactics").click();
+      if (operation === "restore_saved_play") {
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes, []);
+        await button(page, "Reveal answer").click();
+      }
+      await feedback(page, nb4, 0);
+      assert.equal(reads.filter(read => read === "/api/tactics/plays/11").length,
+        operation === "deliver_saved_move" ? 2 : 1);
+      assert.deepEqual(writes, [["/api/tactics/plays/move", moveIntent()]]);
+    });
+  }]),
+  ...[11, 12].map(play => [`tactics_retry_${play === 11 ? "displayed" : "unrelated"}_saved_move`, async (browser, surface) => {
+    const intent = { ...moveIntent(), play };
+    const deliveryStarted = Promise.withResolvers();
+    const allowFailure = Promise.withResolvers();
+    let deliveries = 0;
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, play: 11, revision: "feedback-v1", theme: "mix", band: null }, posts: {
+        "/api/tactics/plays/move": async (route, posted) => {
+          assert.deepEqual(posted, intent);
+          if (++deliveries === 1) {
+            deliveryStarted.resolve();
+            if (play !== 11) await allowFailure.promise;
+            return route.fulfill({ status: 503, json: { error: "Puzzle move delivery failed" } });
+          }
+          if (play !== 11) return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+          fixture.pack = puzzle(nb4, 0, "Again", "first");
+          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const key = ["tactics", dataset, "move", play, 0, "reveal"];
+      const command = { kind: "move", intent };
+      const database = "tempo-puzzle-command-journal";
+      await writeStudyJournal(page, "pending", key, command, database);
+      await button(page, "Tactics").click();
+      try {
+        await deliveryStarted.promise;
+        await page.getByRole("heading", { name: "Lichess puzzle" }).waitFor();
+        await boardMatches(page, new Chess(nb4.fen));
+        const reveal = button(page, "Reveal answer");
+        await reveal.and(page.locator(play === 11 ? ":disabled" : ":enabled")).waitFor();
+      } finally {
+        allowFailure.resolve();
+      }
+      assert.deepEqual(await readStudyJournal(page, "pending", key, database), command);
+      await button(page, "Retry").click();
+      if (play === 11) await feedback(page, nb4, 0);
+      else await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await button(page, "Retry").waitFor({ state: "hidden" });
+      assert.equal(await readStudyJournal(page, "pending", key, database), undefined);
+      assert.deepEqual(writes, [["/api/tactics/plays/move", intent], ["/api/tactics/plays/move", intent]]);
+    });
+  }]),
   ...["Good", null].map(rating => [`opening_return_to_route_${rating ?? "ungraded"}`, async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
