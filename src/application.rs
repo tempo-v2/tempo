@@ -443,6 +443,14 @@ impl ApplicationContext {
     }
 }
 
+store_capability!(CaptureContext, Query<(), Value>, queries::capture_context, database);
+
+impl CaptureContext {
+    pub(super) async fn read(&self) -> ViewResult {
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(CaptureReceipt, Query<(String, String), Option<Value>>, queries::capture_receipt, database);
 
 impl CaptureReceipt {
