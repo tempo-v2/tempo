@@ -49,16 +49,42 @@ pub struct Key {
     fingerprint: String,
 }
 
+#[derive(Deserialize)]
+pub struct ReceiptQuery {
+    pub dataset: String,
+}
+
+fn check_request(request: &str) -> Result<()> {
+    ensure!(
+        request.len() == 36
+            && request
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'),
+        Rejected::Invalid("Invalid capture request identity.".into())
+    );
+    Ok(())
+}
+
+/// Read an accepted receipt by its opaque command address. This also lets a
+/// predecessor client recover a command larger than the current write limit.
+pub fn recover(connection: &Connection, dataset: &str, request: &str) -> Result<Option<Value>> {
+    check_request(request)?;
+    ensure!(db::dataset(connection)? == dataset, Rejected::Dataset);
+    let reply: Option<String> = connection
+        .query_row(
+            "SELECT reply FROM tactic_capture_receipts WHERE command=?1",
+            [request],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(reply
+        .map(|reply| serde_json::from_str(&reply))
+        .transpose()?)
+}
+
 impl<T: Serialize> Command<T> {
     pub fn key(&self, operation: &str) -> Result<Key> {
-        if self.request.len() != 36
-            || !self
-                .request
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        {
-            return Err(Rejected::Invalid("Invalid capture request identity.".into()).into());
-        }
+        check_request(&self.request)?;
         let mut hash = blake3::Hasher::new();
         hash.update(operation.as_bytes());
         serde_json::to_writer(&mut hash, &self.input)?;
@@ -71,6 +97,10 @@ impl<T: Serialize> Command<T> {
 }
 
 impl Key {
+    pub(crate) fn request(&self) -> &str {
+        &self.request
+    }
+
     pub fn delivered(&self, database: &Path) -> Result<Option<Value>> {
         self.receipt(&db::Database::read(database)?)
     }
@@ -104,7 +134,7 @@ impl Key {
         if let Some(reply) = self.receipt(&tx)? {
             return Ok(reply);
         }
-        let puzzle = prepared.publish(&tx, Some(&self.request))?;
+        let puzzle = prepared.publish(&tx)?;
         bind_solution(&tx, &puzzle)?;
         prioritize(&tx, &puzzle.id)?;
         let reply = json!({"id":puzzle.id,"puzzle":puzzle,"request":self.request});
@@ -173,7 +203,11 @@ struct LichessPuzzle {
     solution: Vec<String>,
 }
 
-fn prepare_lichess(input: &LichessInput, reply: LichessReply) -> Result<tactic_import::Prepared> {
+fn prepare_lichess(
+    input: &LichessInput,
+    reply: LichessReply,
+    capture_request: &str,
+) -> Result<tactic_import::Prepared> {
     let puzzle = reply.puzzle;
     ensure!(
         puzzle.id == input.id,
@@ -215,22 +249,29 @@ fn prepare_lichess(input: &LichessInput, reply: LichessReply) -> Result<tactic_i
         &route,
         &original,
         format!("https://lichess.org/training/{}", input.id),
+        capture_request,
     )
 }
 
 pub const LOOKUP_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_LICHESS_REPLY: usize = 128 * 1024;
 
-pub async fn download_lichess(input: &LichessInput) -> Result<tactic_import::Prepared> {
+pub async fn download_lichess(
+    input: &LichessInput,
+    capture_request: &str,
+) -> Result<tactic_import::Prepared> {
     if !tactic_import::lichess_id(&input.id) {
         return Err(Rejected::Invalid("Enter a five-character Lichess puzzle ID.".into()).into());
     }
-    resolve_lichess(input)
+    resolve_lichess(input, capture_request)
         .await
         .map_err(|error| Rejected::Lookup(error.to_string()).into())
 }
 
-async fn resolve_lichess(input: &LichessInput) -> Result<tactic_import::Prepared> {
+async fn resolve_lichess(
+    input: &LichessInput,
+    capture_request: &str,
+) -> Result<tactic_import::Prepared> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(LOOKUP_DEADLINE)
@@ -260,7 +301,7 @@ async fn resolve_lichess(input: &LichessInput) -> Result<tactic_import::Prepared
         bytes.extend(&chunk);
     }
     let reply = serde_json::from_slice(&bytes).context("Lichess returned invalid puzzle data.")?;
-    prepare_lichess(input, reply)
+    prepare_lichess(input, reply, capture_request)
 }
 
 #[cfg(test)]
@@ -281,7 +322,11 @@ mod tests {
             },
         };
         let key = command.key("capture-lichess-id-v1")?;
-        let prepared = prepare_lichess(&command.input, serde_json::from_str(RESPONSE)?)?;
+        let prepared = prepare_lichess(
+            &command.input,
+            serde_json::from_str(RESPONSE)?,
+            key.request(),
+        )?;
         let reply = key.apply(&mut db, &prepared)?;
         assert_eq!(
             reply["puzzle"]["source_url"],
@@ -300,10 +345,12 @@ mod tests {
             id: "00008".into(),
             name: None,
         };
-        assert!(prepare_lichess(&mismatch, serde_json::from_str(RESPONSE)?).is_err());
+        assert!(
+            prepare_lichess(&mismatch, serde_json::from_str(RESPONSE)?, key.request()).is_err()
+        );
         let mut invalid: LichessReply = serde_json::from_str(RESPONSE)?;
         invalid.puzzle.solution[0] = "a1a8".into();
-        assert!(prepare_lichess(&command.input, invalid).is_err());
+        assert!(prepare_lichess(&command.input, invalid, key.request()).is_err());
         Ok(())
     }
 }

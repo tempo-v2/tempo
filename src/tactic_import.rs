@@ -51,19 +51,19 @@ const POLICY: &str = "authored-start-v1";
 pub struct Prepared {
     plan: catalog::TacticPlan,
     source_url: Option<String>,
-    decision: Value,
+    decision_id: String,
+    decision: String,
 }
 
 impl Prepared {
-    pub fn publish(
-        &self,
-        db: &rusqlite::Transaction<'_>,
+    fn new(
+        plan: catalog::TacticPlan,
+        source_url: Option<String>,
+        mut decision: Value,
         capture_request: Option<&str>,
-    ) -> Result<catalog::Tactic> {
-        let puzzle = catalog::apply_authored_tactic(db, &self.plan, self.source_url.as_deref())?;
-        let mut decision = self.decision.clone();
-        decision["normalized_id"] = json!(puzzle.id);
-        decision["source_url"] = json!(self.source_url);
+    ) -> Result<Self> {
+        decision["normalized_id"] = json!(plan.id());
+        decision["source_url"] = json!(source_url);
         decision["capture_request"] = json!(capture_request);
         let decision = serde_json::to_string(&decision)?;
         ensure!(
@@ -71,10 +71,20 @@ impl Prepared {
             "Import provenance exceeds the 1 MiB publication limit."
         );
         let decision_id = blake3::hash(decision.as_bytes()).to_hex().to_string();
+        Ok(Self {
+            plan,
+            source_url,
+            decision_id,
+            decision,
+        })
+    }
+
+    pub fn publish(&self, db: &rusqlite::Transaction<'_>) -> Result<catalog::Tactic> {
+        let puzzle = catalog::apply_authored_tactic(db, &self.plan, self.source_url.as_deref())?;
         db.execute(
             "INSERT INTO tactic_import_provenance(card_id,decision_id,decision) VALUES (?1,?2,?3)
              ON CONFLICT(card_id,decision_id) DO NOTHING",
-            rusqlite::params![puzzle.id, decision_id, decision],
+            rusqlite::params![puzzle.id, self.decision_id, self.decision],
         )?;
         Ok(puzzle)
     }
@@ -85,7 +95,7 @@ pub(crate) fn apply_authored(
     prepared: &Prepared,
 ) -> Result<catalog::Tactic> {
     let tx = db.transaction()?;
-    let puzzle = prepared.publish(&tx, None)?;
+    let puzzle = prepared.publish(&tx)?;
     tx.commit()?;
     Ok(puzzle)
 }
@@ -681,16 +691,20 @@ impl Parsed {
         (evidence, None)
     }
 
-    pub fn prepared(self, verified: Verification) -> Result<Prepared> {
+    pub fn prepared(
+        self,
+        verified: Verification,
+        capture_request: Option<&str>,
+    ) -> Result<Prepared> {
         let start = self
             .candidate(verified.setup)
             .expect("verified interpretation");
         let plan = prepare_catalog(&self.name, &start.route, &start.answers)?;
         let selected_start = start.start.clone();
-        Ok(Prepared {
+        Prepared::new(
             plan,
-            source_url: self.detected.source_url,
-            decision: json!({
+            self.detected.source_url,
+            json!({
                 "verdict": Verdict::Verified, "policy": POLICY,
                 "original_route": self.source_route, "original_branches": self.branches,
                 "detected_format": self.detected.format, "explicit_format": self.explicit_format,
@@ -701,7 +715,8 @@ impl Parsed {
                 "whole_solution_engine_checked": false,
                 "start": selected_start, "evidence": verified.evidence
             }),
-        })
+            capture_request,
+        )
     }
 }
 
@@ -725,24 +740,26 @@ pub fn prepare_lichess_provider(
     route: &chess::Route,
     original: &chess::Route,
     source_url: String,
+    capture_request: &str,
 ) -> Result<Prepared> {
     ensure!(
         !solver_mated(route)?,
         "The Lichess route checkmates its solver."
     );
-    Ok(Prepared {
-        plan: prepare_catalog(name, route, &route.moves[..1])?,
-        source_url: Some(source_url.clone()),
-        decision: json!({
+    Prepared::new(
+        prepare_catalog(name, route, &route.moves[..1])?,
+        Some(source_url),
+        json!({
             "verdict": Verdict::Verified, "policy": "lichess-provider-start-v1",
-            "detected_format": Format::LichessPgn, "source_url": source_url,
+            "detected_format": Format::LichessPgn,
             "original_route": original, "applied_setup": 1,
             "whole_route_legal": true, "solver_start_verified": true,
             "start": interpretation(route, &[], false)?.context("Missing provider solution")?.start,
             "whole_solution_engine_checked": false,
             "evidence": []
         }),
-    })
+        Some(capture_request),
+    )
 }
 
 pub async fn audit_route(
@@ -801,10 +818,13 @@ pub async fn audit_route(
 #[cfg(test)]
 pub(crate) fn fixture(input: Input) -> Result<Prepared> {
     let parsed = parse(input, false)?;
-    parsed.prepared(Verification {
-        setup: false,
-        evidence: [None, None],
-    })
+    parsed.prepared(
+        Verification {
+            setup: false,
+            evidence: [None, None],
+        },
+        None,
+    )
 }
 
 #[cfg(test)]

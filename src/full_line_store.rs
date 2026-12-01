@@ -162,9 +162,11 @@ pub(crate) struct CardPublication {
 pub(crate) fn card_publication(db: &Connection, card: &str) -> Result<Option<CardPublication>> {
     let row: Option<(String, String, String, String)> = db
         .query_row(
-            "SELECT b.puzzle,b.version,v.fen,v.moves FROM lichess_cards b
-             JOIN lichess_versions v USING(puzzle,version) WHERE b.card=?1",
-            [card],
+            "SELECT b.puzzle,b.version,
+                    CASE WHEN length(v.fen)<=256 THEN v.fen END,
+                    CASE WHEN length(v.moves)<=?2 THEN v.moves END
+             FROM lichess_cards b JOIN lichess_versions v USING(puzzle,version) WHERE b.card=?1",
+            params![card, chess::MAX_PLIES * 10 + 2],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;

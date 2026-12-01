@@ -405,7 +405,10 @@ impl SaveTactic {
             .check(self.engine.as_ref(), deadline)
             .await
             .map_err(|error| ApiError(error.into()))?;
-        let prepared = parsed.prepared(decision).map_err(ApiError)?;
+        let prepared = parsed
+            .prepared(decision, None)
+            .map_err(tactic_import::Rejection::invalid)
+            .map_err(|error| ApiError(error.into()))?;
         command_json(
             self.save
                 .execute_before(prepared, started + tactic_import::DELIVERY_TIME)
@@ -420,6 +423,18 @@ store_capability!(CaptureContext, Query<(), Value>, queries::capture_context, da
 impl CaptureContext {
     pub(super) async fn capture_context(&self) -> ViewResult {
         self.0.execute(()).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(CaptureReceipt, Query<(String, String), Option<Value>>, queries::capture_receipt, database);
+
+impl CaptureReceipt {
+    pub(super) async fn capture_receipt(&self, request: String, dataset: String) -> ViewResult {
+        self.0
+            .execute((request, dataset))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
@@ -465,7 +480,10 @@ impl SavePgnCapture {
             .check(self.engine.as_ref(), deadline)
             .await
             .map_err(|error| ApiError(error.into()))?;
-        let puzzle = parsed.prepared(decision).map_err(ApiError)?;
+        let puzzle = parsed
+            .prepared(decision, Some(key.request()))
+            .map_err(tactic_import::Rejection::invalid)
+            .map_err(|error| ApiError(error.into()))?;
         let capture = commands::Capture {
             key,
             puzzle,
@@ -521,7 +539,7 @@ impl SaveLichessCapture {
         }
         let puzzle = tokio::time::timeout_at(
             deadline.into(),
-            tactic_capture::download_lichess(&command.input),
+            tactic_capture::download_lichess(&command.input, key.request()),
         )
         .await
         .map_err(|_| {

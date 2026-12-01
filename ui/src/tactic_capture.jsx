@@ -162,7 +162,21 @@ export function TacticCapture({ onSaved, onClose }) {
         setPending(command);
       }
       const endpoint = command.input.id === undefined ? "tactics/capture" : "tactics/capture/lichess";
-      const result = await api(endpoint, command, undefined, { requireJson: true });
+      const receiptPath = `tactics/capture-receipts/${encodeURIComponent(command.request)}?dataset=${encodeURIComponent(command.dataset)}`;
+      let result = pending ? await readView(receiptPath) : null;
+      if (result === null) {
+        if (command.input.pgn !== undefined && new Blob([command.input.pgn]).size > 1024 * 1024) {
+          const oversized = new Error("Choose a PGN up to 1 MiB.");
+          oversized.code = "pgn_payload_too_large";
+          throw oversized;
+        }
+        result = await api(endpoint, command, undefined, { requireJson: true }).catch(async (failure) => {
+          if (failure.code !== "pgn_payload_too_large") throw failure;
+          const receipt = await readView(receiptPath);
+          if (receipt === null) throw failure;
+          return receipt;
+        });
+      }
       if (result?.request !== command.request || !result.id || result.puzzle?.id !== result.id) {
         throw new Error("The save response could not be confirmed. Retry the same capture.");
       }

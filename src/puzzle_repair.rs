@@ -281,15 +281,25 @@ pub(crate) fn dry_run(db: &mut Connection) -> Result<Manifest> {
 fn check_retained_repair(db: &Connection, receipt: &RepairReceipt) -> Result<()> {
     let entry = &receipt.entry;
     let mut old = card_basis(db, &entry.old_card)?.context("missing retired original")?;
-    let destination = card_basis(db, &entry.corrected_card)?.context("missing corrected card")?;
+    let mut destination =
+        card_basis(db, &entry.corrected_card)?.context("missing corrected card")?;
     ensure!(
         old.content.retired,
         "the original repair target is active again"
     );
     old.content.retired = false;
     ensure!(
-        old == entry.old && destination.publication.as_ref() == Some(&entry.corrected),
-        "retained repair content or original Learning changed"
+        old == entry.old,
+        "retained original content or Learning changed"
+    );
+    // Normal learning can change after repair. Verify only the destination's
+    // immutable content and its own live Catalog availability.
+    destination.content.capture_order = receipt.destination_after.content.capture_order;
+    ensure!(
+        !destination.content.retired
+            && destination.content == receipt.destination_after.content
+            && destination.publication.as_ref() == Some(&entry.corrected),
+        "corrected content or availability changed"
     );
     Ok(())
 }
@@ -601,8 +611,25 @@ mod tests {
             serde_json::to_value(apply(&mut db, &manifest)?)?,
             serde_json::to_value(&receipts)?
         );
+        assert_eq!(db.total_changes(), before_replay);
         let complete = dry_run(&mut db)?;
         assert!(complete.complete);
+        let original_answers = serde_json::to_string(&receipts[1].entry.corrected_answers)?;
+        db.execute(
+            "UPDATE cards SET answers='[\"b1a3\"]' WHERE id=?1",
+            [&destination],
+        )?;
+        assert!(dry_run(&mut db).is_err());
+        db.execute(
+            "UPDATE cards SET answers=?2 WHERE id=?1",
+            params![destination, original_answers],
+        )?;
+        db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&destination])?;
+        assert!(dry_run(&mut db).is_err());
+        db.execute("UPDATE tactics SET retired=0 WHERE id=?1", [&destination])?;
+        assert!(dry_run(&mut db)?.complete);
+        let before_replay = db.total_changes();
+
         assert_eq!(
             serde_json::to_value(apply(&mut db, &complete)?)?,
             serde_json::to_value(receipts)?

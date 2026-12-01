@@ -123,7 +123,22 @@ async function qualify() {
     const staleKey = ["study", dataset, "move", play, 2, "e8d8"];
     const unrelated = { kind: "move", intent: { dataset, play: play + 1, step: 0, played: null } };
     const unrelatedKey = ["tactics", dataset, "move", play + 1, 0, "reveal"];
-    await journal(page, [[staleKey, stale], [unrelatedKey, unrelated]]);
+    const captureKey = ["capture", dataset];
+    const historicCapture = {
+      dataset, request: "00000000-0000-4000-8000-000000000014",
+      input: {
+        pgn: '[FEN "q3kbnr/6pp/1p6/1Np5/4PPb1/8/PP1P3P/R1B1K1NR b KQk - 0 1"]\n\n'
+          + "1... Bh3 2. Nc7+ Kd8 3. Nxa8 {" + "x".repeat(1600000) + "} *",
+        first_move_is_setup: false,
+      },
+    };
+    const oldCaptureReply = await fetch(`${origin}/api/tactics/capture`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(historicCapture),
+    });
+    assert.equal(oldCaptureReply.status, 200, await oldCaptureReply.clone().text());
+    const oldCaptureReceipt = await oldCaptureReply.json();
+    assert.equal(oldCaptureReceipt.id, oldCapture.split(":")[1]);
+    await journal(page, [[staleKey, stale], [unrelatedKey, unrelated], [captureKey, historicCapture]]);
 
     await stop(server);
     execFileSync(candidate, ["migrate-games", db], { timeout: 15000 });
@@ -157,12 +172,27 @@ async function qualify() {
       { body: accepted.request, status: 200, json: accepted.accepted },
       { body: stale.intent, status: 503 },
     ]);
-    assert.deepEqual(await journal(page), [staleKey, unrelatedKey]);
+    assert.deepEqual(await journal(page), [captureKey, staleKey, unrelatedKey]);
     await page.getByRole("button", { name: "Retry", exact: true }).click();
     await until(async () => recovery.length === 3);
     assert.deepEqual(recovery[2].body, stale.intent);
     assert.equal(recovery[2].status, 409);
     assert.equal(recovery[2].json.code, "stale_attempt");
+    await until(async () => JSON.stringify(await journal(page)) === JSON.stringify([captureKey, unrelatedKey]));
+    const captureDialog = page.getByRole("dialog", { name: "Capture puzzle" });
+    await page.locator("header").getByRole("button", { name: "Capture", exact: true }).click();
+    let resentOversized = false;
+    page.on("request", request => {
+      if (new URL(request.url()).pathname === "/api/tactics/capture") resentOversized = true;
+    });
+    const captured = page.waitForResponse(reply => new URL(reply.url()).pathname.endsWith(
+      `/api/tactics/capture-receipts/${historicCapture.request}`
+    ));
+    await captureDialog.getByRole("button", { name: "Retry save" }).click();
+    assert.deepEqual(await (await captured).json(), oldCaptureReceipt);
+    await captureDialog.getByText("Saved", { exact: true }).waitFor();
+    assert.equal(resentOversized, false);
+    await captureDialog.getByRole("button", { name: "Close", exact: true }).click();
     await until(async () => JSON.stringify(await journal(page)) === JSON.stringify([unrelatedKey]));
 
     let next;
@@ -173,7 +203,7 @@ async function qualify() {
     assert.equal(next.puzzle.color, "white");
     assert.equal(next.puzzle.step, 0);
     assert.notEqual(next.attempt, old.attempt);
-    console.log("Verified mounted Study replay of an old intermediate receipt, transient journal retention, permanent invalidation, and corrected issuance after schema-37 repair.");
+    console.log("Verified mounted Study replay of an old intermediate receipt, transient journal retention, permanent invalidation, oversized predecessor Capture receipt recovery, and corrected issuance after schema-37 repair.");
   } finally {
     await browser?.close();
     await stop(server);

@@ -1,6 +1,7 @@
 //! Explicit batch inspection of authored publication. No writer capability.
-use crate::{chess, db, full_line_store, opening_engine, puzzle_repair, tactic_import};
+use crate::{catalog, chess, db, full_line_store, opening_engine, puzzle_repair, tactic_import};
 use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -11,12 +12,14 @@ const FIELD_LIMIT: usize = 1024 * 1024;
 struct Saved {
     id: String,
     color: String,
+    fen: Option<String>,
     route: Option<String>,
     answers: Option<String>,
     source: Option<String>,
     decision: Option<String>,
     retired: bool,
     publication: Option<full_line_store::CardPublication>,
+    publication_invalid: bool,
     repaired: bool,
 }
 
@@ -47,7 +50,7 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
                 CASE WHEN length(c.answers)<=?2 THEN c.answers END,t.source_url,
                 (SELECT CASE WHEN length(p.decision)<=?2 THEN p.decision END
                  FROM tactic_import_provenance p WHERE p.card_id=t.id ORDER BY p.decision_id LIMIT 1),
-                t.retired
+                t.retired,CASE WHEN length(c.fen)<=256 THEN c.fen END
          FROM tactics t JOIN cards c ON c.id=t.id
          WHERE t.game_id IS NULL AND t.id>?1 ORDER BY t.id LIMIT ?3",
     )?;
@@ -56,12 +59,14 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
             Ok(Saved {
                 id: row.get(0)?,
                 color: row.get(1)?,
+                fen: row.get(7)?,
                 route: row.get(2)?,
                 answers: row.get(3)?,
                 source: row.get(4)?,
                 decision: row.get(5)?,
                 retired: row.get(6)?,
                 publication: None,
+                publication_invalid: false,
                 repaired: false,
             })
         })?
@@ -74,7 +79,19 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
     };
     drop(statement);
     for row in &mut rows {
-        row.publication = full_line_store::card_publication(&tx, &row.id)?;
+        match full_line_store::card_publication(&tx, &row.id) {
+            Ok(publication) => row.publication = publication,
+            Err(error)
+                if error.is::<serde_json::Error>()
+                    || matches!(
+                        error.downcast_ref::<rusqlite::Error>(),
+                        Some(rusqlite::Error::InvalidColumnType(..))
+                    ) =>
+            {
+                row.publication_invalid = true;
+            }
+            Err(error) => return Err(error),
+        }
         if let Some(published) = &row.publication {
             row.repaired = puzzle_repair::confirms_destination(&tx, &row.id, &published.route)?;
         }
@@ -110,6 +127,31 @@ pub async fn evaluate(page: Page, endpoint: Option<&opening_engine::Endpoint>) -
             });
         let (status, detail) = match decoded {
             Some((route, answers)) => {
+                let catalog_matches = chess::position(&route.fen).ok().is_some_and(|board| {
+                    saved.fen.as_deref() == Some(chess::fen(&board).as_str())
+                        && saved.color == chess::color_name(board.turn())
+                }) && catalog::prepare_tactic(catalog::TacticInput {
+                    name: "Audit",
+                    route: &route,
+                    answers: &answers,
+                    source: None,
+                })
+                .is_ok_and(|plan| plan.id() == saved.id);
+                let publication_matches = !saved.publication_invalid
+                    && saved
+                        .publication
+                        .as_ref()
+                        .is_none_or(|entry| entry.route == route);
+                if !catalog_matches || !publication_matches {
+                    counts["suspicious_unresolved"] =
+                        json!(counts["suspicious_unresolved"].as_u64().unwrap_or_default() + 1);
+                    puzzles.push(report_row(saved, provenance.is_some(), "suspicious_unresolved", json!({
+                        "verdict":"invalid_solution", "current":route,
+                        "reason": if !catalog_matches { "The catalog card does not match its legal authored identity." }
+                            else { "The immutable published route is unreadable or differs from the catalog route." },
+                    })));
+                    continue;
+                }
                 let confirmed = saved.publication.as_ref().is_some_and(|published| {
                     published.puzzle == format!("capture:{}", saved.id)
                         && published.version == "1"
@@ -164,12 +206,60 @@ pub async fn evaluate(page: Page, endpoint: Option<&opening_engine::Endpoint>) -
             ),
         };
         counts[status] = json!(counts[status].as_u64().unwrap_or_default() + 1);
-        puzzles.push(json!({
-            "card_id":saved.id, "solver":saved.color, "retired":saved.retired, "status":status,
-            "published":saved.publication.map(|published| json!({"key":published.puzzle,"version":published.version})),
-            "source_url":saved.source, "import_provenance_available":provenance.is_some(),
-            "verification":detail
-        }));
+        puzzles.push(report_row(saved, provenance.is_some(), status, detail));
     }
     json!({"dataset":page.dataset,"schema":page.schema,"next":page.next,"counts":counts,"puzzles":puzzles})
+}
+
+fn report_row(saved: Saved, provenance: bool, status: &str, detail: Value) -> Value {
+    json!({
+        "card_id":saved.id, "solver":saved.color, "retired":saved.retired, "status":status,
+        "published":saved.publication.map(|published| json!({"key":published.puzzle,"version":published.version})),
+        "source_url":saved.source, "import_provenance_available":provenance,
+        "verification":detail
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Database, tactic_capture};
+    use rusqlite::params;
+
+    #[tokio::test]
+    async fn one_unreadable_or_inconsistent_publication_does_not_certify_or_block_its_page()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("audit.sqlite3");
+        let mut db = Database::init(&path)?;
+        let mut imported = Vec::new();
+        for (number, pgn) in [(1, "1. e4 *"), (2, "1. d4 *")] {
+            let command = tactic_capture::Command::<tactic_import::Input> {
+                dataset: db::dataset(&db)?,
+                request: format!("00000000-0000-4000-8000-{number:012}"),
+                input: serde_json::from_value(json!({"pgn":pgn}))?,
+            };
+            let key = command.key("capture-pgn-v1")?;
+            let prepared = tactic_import::fixture(command.input)?;
+            let reply = key.apply(&mut db, &prepared)?;
+            imported.push(reply["id"].as_str().unwrap().to_owned());
+        }
+        for replacement in [r#"["g1f3"]"#, "malformed"] {
+            db.execute(
+                "UPDATE lichess_versions SET moves=?1 WHERE puzzle=?2",
+                params![replacement, format!("capture:{}", imported[0])],
+            )?;
+            let report = evaluate(load(&mut Database::read(&path)?, "")?, None).await;
+            assert_eq!(report["counts"]["verified_solver_first"], 1);
+            assert_eq!(report["counts"]["suspicious_unresolved"], 1);
+            let rows = report["puzzles"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            let damaged = rows
+                .iter()
+                .find(|row| row["card_id"] == imported[0])
+                .unwrap();
+            assert_eq!(damaged["status"], "suspicious_unresolved");
+        }
+        Ok(())
+    }
 }

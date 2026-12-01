@@ -570,6 +570,14 @@ async fn save_pgn_capture(
         .await
 }
 
+async fn capture_receipt(
+    State(api): State<application::CaptureReceipt>,
+    UrlPath(request): UrlPath<String>,
+    Query(query): Query<tactic_capture::ReceiptQuery>,
+) -> ViewResult {
+    api.capture_receipt(request, query.dataset).await
+}
+
 async fn save_lichess_capture(
     State(api): State<application::SaveLichessCapture>,
     Json(command): Json<tactic_capture::Command<tactic_capture::LichessInput>>,
@@ -776,6 +784,31 @@ async fn study_puzzle_move(
 type ViewResult = std::result::Result<Response, ApiError>;
 
 async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next: Next) -> Response {
+    receive_pgn_with_limit(
+        slot,
+        request,
+        next,
+        TACTIC_PGN_BODY_LIMIT,
+        tactic_import::DELIVERY_TIME,
+    )
+    .await
+}
+
+async fn receive_games_pgn(
+    State(slot): State<Arc<Semaphore>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    receive_pgn_with_limit(slot, request, next, PGN_BODY_LIMIT, PGN_DEADLINE).await
+}
+
+async fn receive_pgn_with_limit(
+    slot: Arc<Semaphore>,
+    request: Request,
+    next: Next,
+    limit: usize,
+    duration: Duration,
+) -> Response {
     let Ok(_permit) = slot.try_acquire() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -786,8 +819,8 @@ async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next:
         )
             .into_response();
     };
-    let deadline = Instant::now() + tactic_import::DELIVERY_TIME;
-    match buffer_pgn_with_limit(request, deadline, TACTIC_PGN_BODY_LIMIT).await {
+    let deadline = Instant::now() + duration;
+    match buffer_pgn_with_limit(request, deadline, limit).await {
         Ok(mut request) => {
             request
                 .extensions_mut()
@@ -1153,10 +1186,10 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         .route(
             "/api/games/uploads",
             post(upload_games)
-                .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
                 .layer(middleware::from_fn_with_state(
                     app.games_pgn_receive(),
-                    receive_pgn,
+                    receive_games_pgn,
                 )),
         )
         .route("/api/games/jobs/{id}/retry", post(retry_job))
@@ -1201,6 +1234,10 @@ fn common_routes(app: &App) -> Router<App> {
         )
         .route("/api/tactics", get(tactics))
         .route("/api/tactics/capture-context", get(capture_context))
+        .route(
+            "/api/tactics/capture-receipts/{request}",
+            get(capture_receipt),
+        )
         .route(
             "/api/tactics/capture/lichess",
             post(save_lichess_capture).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -1335,7 +1372,9 @@ async fn main() -> Result<()> {
                     return Err(rejection.into());
                 }
             };
-            let prepared = parsed.prepared(decision)?;
+            let prepared = parsed
+                .prepared(decision, None)
+                .map_err(tactic_import::Rejection::invalid)?;
             let _lock = lock_database(path)?;
             let puzzle = tactic_import::apply_authored(&mut Database::init(path)?, &prepared)?;
             println!("{}", puzzle.id);
@@ -1654,6 +1693,19 @@ mod preview_tests {
         Ok((owner, behavior, calls, server))
     }
 
+    fn deny_import_provenance(
+        context: rusqlite::hooks::AuthContext<'_>,
+    ) -> rusqlite::hooks::Authorization {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        match context.action {
+            AuthAction::Read {
+                table_name: "tactic_import_provenance",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }
+    }
+
     #[tokio::test]
     async fn authored_pgn_import_normalizes_then_uses_the_existing_study_card() -> Result<()> {
         const PGN: &str = include_str!("../tests/fixtures/chesscom-2293026.pgn");
@@ -1718,18 +1770,7 @@ mod preview_tests {
         engine_behavior.store(1, SeqCst);
         app.test_writer()
             .submit(true, |db| {
-                db.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
-                    if matches!(
-                        context.action,
-                        rusqlite::hooks::AuthAction::Read {
-                            table_name: "tactic_import_provenance",
-                            ..
-                        }
-                    ) {
-                        return rusqlite::hooks::Authorization::Deny;
-                    }
-                    rusqlite::hooks::Authorization::Allow
-                }));
+                db.authorizer(Some(deny_import_provenance));
                 Ok(())
             })?
             .wait()
@@ -1937,6 +1978,22 @@ mod preview_tests {
         assert_eq!(mismatch["verification"]["proposed"]["fen"], FEN);
         assert_eq!(mismatch["verification"]["current"]["move_uci"], "h7h5");
 
+        let calls_before_invalid = engine_calls.load(SeqCst);
+        let invalid_pgn = r#"[FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
+
+1... c1=Q+ Kh9 *"#;
+        let invalid = post(
+            "tactics/capture",
+            json!({
+                "dataset":db::dataset(&read)?,
+                "request":"00000000-0000-4000-8000-000000000010",
+                "input":{"pgn":invalid_pgn,"first_move_is_setup":false}
+            }),
+        )
+        .await?;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(invalid.json::<Value>().await?["code"], "capture_invalid");
+        assert_eq!(engine_calls.load(SeqCst), calls_before_invalid);
         let command = json!({
             "dataset": db::dataset(&read)?,
             "request": "00000000-0000-4000-8000-000000000011",
@@ -1973,8 +2030,43 @@ mod preview_tests {
             .json::<Value>()
             .await?;
         assert_eq!(capture["id"], id);
+        let solver_first = r#"[FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
+
+1... c1=Q+ *"#;
+        post(
+            "tactics/capture",
+            json!({
+                "dataset": command["dataset"],
+                "request":"00000000-0000-4000-8000-000000000013",
+                "input":{"pgn":solver_first,"first_move_is_setup":false}
+            }),
+        )
+        .await?
+        .error_for_status()?;
+        app.test_writer()
+            .submit(true, |db| {
+                daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())?;
+                db.authorizer(Some(deny_import_provenance));
+                Ok(())
+            })?
+            .wait()
+            .await?;
         let calls_after_save = engine_calls.load(SeqCst);
         engine.abort(); // The companion is absent when the accepted delivery is replayed.
+        let captured = post(
+            "study/next",
+            json!({"after":attempt["attempt"],"dataset":attempt["dataset"]}),
+        )
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+        assert_eq!(captured["activity_mode"], "full_line", "{captured}");
+        let move_reply = post("study/puzzle-move", json!({
+            "dataset":captured["dataset"],"play":captured["puzzle"]["play"],"step":0,"played":"c2c1q"
+        })).await?.error_for_status()?.json::<Value>().await?;
+        assert_eq!(move_reply["result"]["rating"], "Good");
+        assert_eq!(engine_calls.load(SeqCst), calls_after_save);
         let replay = post("tactics/capture", command.clone())
             .await?
             .error_for_status()?
@@ -1996,8 +2088,28 @@ mod preview_tests {
         assert_eq!(
             read.query_row("SELECT count(*) FROM tactic_capture_receipts", [], |r| r
                 .get::<_, i64>(0))?,
-            1
+            2
         );
+        let oversized = json!({
+            "dataset": command["dataset"], "request": command["request"],
+            "input": {"pgn": format!("{PGN}\n{{{}}}", "x".repeat(2 * 1024 * 1024))}
+        });
+        assert_eq!(
+            post("tactics/capture", oversized).await?.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let receipt = client
+            .get(format!(
+                "{base}/tactics/capture-receipts/{}",
+                command["request"].as_str().unwrap()
+            ))
+            .query(&[("dataset", command["dataset"].as_str().unwrap())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(receipt, capture);
         server.abort();
         Ok(())
     }
@@ -2037,6 +2149,21 @@ mod preview_tests {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .build()?;
+        let large_game = json!({
+            "username":"Learner",
+            "pgn": format!("[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 {{{}}} e5 1-0",
+                "x".repeat(2 * 1024 * 1024))
+        });
+        let large_response = client
+            .post(format!("{origin}/games/uploads"))
+            .json(&large_game)
+            .send()
+            .await?;
+        assert!(
+            large_response.status().is_success(),
+            "{}",
+            large_response.text().await?
+        );
         let tactic = json!({"name":"Puzzle","pgn":"1. d4 d5 1-0"});
         let upload = json!({"username":"Learner",
             "pgn":"[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 e5 1-0"});

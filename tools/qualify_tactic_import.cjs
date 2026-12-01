@@ -121,10 +121,11 @@ async function qualify() {
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await capture.click();
     await retry.waitFor();
-    const replayRequest = page.waitForRequest((req) => req.url().endsWith("/api/tactics/capture"));
-    const replayResponse = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));
+    const receiptPath = `/api/tactics/capture-receipts/${command.request}`;
+    const replayRequest = page.waitForRequest((req) => new URL(req.url()).pathname === receiptPath);
+    const replayResponse = page.waitForResponse((reply) => new URL(reply.url()).pathname === receiptPath);
     await retry.click();
-    assert.deepEqual((await replayRequest).postDataJSON(), command);
+    assert.equal(new URL((await replayRequest).url()).searchParams.get("dataset"), command.dataset);
     const replay = await replayResponse;
     assert.equal(replay.status(), 200);
     assert.deepEqual(await replay.json(), accepted);
