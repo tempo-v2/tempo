@@ -42,6 +42,7 @@ async function heard(page, expected) {
 
 async function qualify() {
   const browser = await chromium.launch({
+    executablePath: process.env.TEMPO_QUALIFY_CHROME,
     args: process.argv.includes("--single-process") ? ["--single-process", "--disable-gpu"] : [],
   });
   try {
@@ -109,7 +110,7 @@ async function qualify() {
         }
         await responseHeld.promise;
         const { played } = route.request().postDataJSON();
-        return route.fulfill({ json: { rating: "Good", answers: [played], repeat_after: null } });
+        return route.fulfill({ json: { rating: "Good", answers: [played], display_move: played, repeat_after: null } });
       }
       if (pathname === "/api/study/next") return route.fulfill({
         json: { ...card, attempt: 3, lead_in: undefined, introduction_move: "g1f3" },
@@ -155,7 +156,7 @@ async function qualify() {
     responseHeld = Promise.withResolvers();
     await page.reload();
     await prime();
-    await page.getByRole("button", { name: "Reveal solution" }).waitFor();
+    await page.getByRole("button", { name: "Reveal answer" }).waitFor();
     await move(page, "e2", "e4");
     await heard(page, ["move-self"]);
     const puzzleDelay = await page.evaluate(() => window.boardAudio.lastStart - window.boardAudio.lastInput);
@@ -164,21 +165,15 @@ async function qualify() {
     responseHeld.resolve();
     await heard(page, ["move-self", "move-opponent"]);
     await move(page, "g1", "f3");
-    await page.getByText("Solved", { exact: true }).waitFor();
+    await page.getByText("Good", { exact: true }).waitFor();
     await heard(page, ["move-self", "move-opponent", "move-self"]);
 
-    await page.getByRole("button", { name: "Show solution" }).click();
-    await page.getByRole("button", { name: "First position" }).click();
-    const next = page.getByRole("button", { name: "Next move", exact: true });
-    await next.click();
-    await next.click();
-    await next.click();
-    await heard(page, ["move-self", "move-opponent", "move-self", "move-self", "move-opponent", "move-self"]);
+    assert.equal(await page.getByRole("button", { name: "Show solution", exact: true }).count(), 0);
     await page.getByRole("button", { name: "Settings" }).click();
     await page.getByRole("checkbox", { name: "Board sounds" }).uncheck();
     assert.equal(await page.evaluate(() => localStorage.getItem("tempo-v2-board-sounds")), "false");
     await page.reload();
-    await page.getByRole("button", { name: "Reveal solution" }).waitFor();
+    await page.getByRole("button", { name: "Reveal answer" }).waitFor();
     await move(page, "e2", "e4");
     await page.waitForFunction(() => [...document.querySelectorAll("cg-board piece")]
       .some(piece => piece.cgKey === "e5" && piece.cgPiece === "black pawn"));
@@ -223,6 +218,14 @@ async function qualify() {
     await page.getByRole("button", { name: "Tactics", exact: true }).click();
     await page.getByRole("button", { name: "Puzzle library", exact: true }).click();
     await page.getByRole("button", { name: "Audio replay" }).click();
+    // Replay remains a library operation. Finished Study uses immediate feedback.
+    const earlierCues = await page.evaluate(() => window.boardAudio.started);
+    const next = page.getByRole("button", { name: "Next move", exact: true });
+    await next.click();
+    await next.click();
+    await next.click();
+    await heard(page, [...earlierCues, "move-self", "move-opponent", "move-self"]);
+    await page.getByRole("button", { name: "First position" }).click();
     for (const destination of ["Audio replay", "Packs"]) {
       // Wait until the forward ply is committed, then navigate while its
       // recording is still playing.

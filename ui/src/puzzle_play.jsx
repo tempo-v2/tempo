@@ -2,8 +2,9 @@ import { useSuccessContinuation } from "./success_continuation.js";
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
+import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { api } from "./api.js";
-import { ChessBoard, Replay, play, position } from "./board.jsx";
+import { ChessBoard, play, position } from "./board.jsx";
 import { isMove, validRepeat } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
 import { importPuzzleCommand, nextPuzzleCommand, resolvePuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
@@ -115,12 +116,10 @@ export function startPuzzle(intent, onAccepted) {
   return sendPuzzleAction("tactics", { kind: "start", intent }, onAccepted);
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, holdContinuation, continuationPending, onSolutionVisibilityChange }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, holdContinuation }) {
   const [pending, setPending] = useState(false);
   const [issue, setIssue] = useState("");
-  const [replay, setReplay] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
-  const [replayTarget, setReplayTarget] = useState(null);
   const busy = useRef(false);
   const retry = useRef(null);
   const mounted = useRef(false);
@@ -163,7 +162,8 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
           current.step !== intent.step || current.result !== null) return;
       if (next) {
         if (next.result?.rating === "Again") {
-          if (played) sounds.play("illegal");
+          const corrected = new Chess(next.fen);
+          sounds.play(moveCue(play(corrected, next.solution.moves[next.step]), corrected));
         } else if (next.step === intent.step + 2) {
           // The reply carries the opponent move only after accepting this step.
           const afterPlayer = new Chess(view.fen);
@@ -181,35 +181,37 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
   const finished = view.result !== null;
   const solved = onSolved && view.result?.rating === "Good";
   useSuccessContinuation(solved ? JSON.stringify([view.dataset, view.play, view.step]) : null,
-    pending || Boolean(issue) || replay !== null || holdContinuation, onSolved);
+    pending || Boolean(issue) || holdContinuation, onSolved);
+  // The receipt remains at the failed decision. Only its presentation applies
+  // the shown answer; rendering or resuming this result never submits a move.
+  const failed = view.result?.rating === "Again";
+  const answerIndex = finished ? (failed ? view.step : 2 * Math.floor((view.step - 1) / 2)) : null;
+  const answerFen = finished ? (failed ? view.fen : position(view.solution, answerIndex).fen()) : null;
+  const answers = finished ? [view.solution.moves[answerIndex]] : [];
+  const presentation = finished ? answerPresentation(answerFen, answers) : null;
   const lastMove = view.last_move ? [view.last_move.slice(0, 2), view.last_move.slice(2, 4)] : undefined;
-  const board = replay === null
-    ? <ChessBoard game={new Chess(view.fen)} orientation={view.color}
-        legal={view.legal} identity={`${scope}/${view.dataset}/${view.play}/${view.step}`}
-        lastMove={lastMove} promotionTarget={promotionTarget}
-        onRejectedMove={() => sounds.play("illegal")}
-        onMove={finished ? undefined : move} locked={pending || Boolean(issue)} retainMoveOnLock={pending} />
-    : <Replay route={view.solution} color={view.color} ply={replay} onPly={setReplay} sounds={sounds}
-        controlsTarget={replayTarget} />;
+  // A solved route can end with an opponent reply. Keep that final board while
+  // identifying the learner's accepted answer in the shared feedback.
+  const board = <ChessBoard game={failed ? presentation.game : new Chess(view.fen)} orientation={view.color}
+    legal={view.legal} identity={`${scope}/${view.dataset}/${view.play}/${view.step}`}
+    lastMove={failed ? presentation.lastMove : lastMove} shapes={presentation?.shapes} promotionTarget={promotionTarget}
+    onRejectedMove={() => sounds.play("illegal")}
+    onMove={finished ? undefined : move} locked={pending || Boolean(issue)} retainMoveOnLock={pending} />;
+  const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
+    onClick={() => run(retry.current)}>Retry</button></span>;
   return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board}>
     {heading}
+    {!finished && <h2>{view.color === "white" ? "White to move" : "Black to move"}</h2>}
     <div ref={setPromotionTarget} />
-    <div className="controls">
-      {finished ? <>
-        <strong role="status">{view.result.rating === "Good" ? "Solved" : "Again"}</strong>
-        {view.result.due_day && <span>First Study review {view.result.due_day}</span>}
-        {view.result.repeat === "Deferred" && <span>Repeat saved for Study</span>}
-        {view.result.repeat?.Placed !== undefined && <span>Repeat after {view.result.repeat.Placed} cards</span>}
-        <button disabled={continuationPending} onClick={() => {
-          sounds.cancel();
-          onSolutionVisibilityChange?.(replay === null);
-          setReplay(replay === null ? view.step : null);
-        }}>{replay === null ? "Show solution" : "Back to result"}</button>
+    {finished
+      ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>
         {continuation}
-      </> : <button disabled={pending || Boolean(issue)} onClick={() => move(null)}>Reveal solution</button>}
-      {issue && <span role="alert">{issue} <button disabled={pending} onClick={() => run(retry.current)}>Retry</button></span>}
-    </div>
-    <div ref={setReplayTarget} />
+        {retryControl}
+      </ExerciseFeedback>
+      : <div className="controls">
+        <button disabled={pending || Boolean(issue)} onClick={() => move(null)}>Reveal answer</button>
+        {retryControl}
+      </div>}
     {children}
   </ExerciseLayout>;
 }

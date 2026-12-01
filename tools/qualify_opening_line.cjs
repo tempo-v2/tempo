@@ -77,7 +77,7 @@ function pieceAt(page, square, piece) {
 
 async function alternateStopsAtTarget(page, base) {
   await page.goto(base);
-  await button(page, "Reveal move").waitFor();
+  await button(page, "Reveal answer").waitFor();
   const issued = await page.evaluate(() => fetch("/api/study").then(response => response.json()));
   assert.equal(issued.opening.prompts, 1);
   assert.equal(issued.opening.full_route, undefined);
@@ -123,7 +123,7 @@ async function retainedFullRouteStops(page, base) {
   const issued = await (await start).json();
   assert.equal(issued.opening.full_route, true);
   assert.equal(issued.opening.prompts, 3);
-  await button(page, "Reveal move").waitFor();
+  await button(page, "Reveal answer").waitFor();
 
   let lost;
   await page.route(path, async route => {
@@ -159,7 +159,7 @@ async function retainedFullRouteStops(page, base) {
   await page.getByText("Opening work changed. Return to Study to continue.", { exact: true }).waitFor();
   await pieceAt(page, "e4", "white pawn");
   await pieceAt(page, "e5", "black pawn");
-  assert.equal(await button(page, "Reveal move").count(), 0);
+  assert.equal(await button(page, "Reveal answer").count(), 0);
   assert.equal(sql("SELECT count(*) FROM opening_line_receipt"), 2);
   const next = button(page, "Next card");
   await (phone ? next.tap() : next.click());
@@ -350,7 +350,7 @@ async function openingPlayback(page, base, desktop) {
   if (fallback) assert.equal(reply.status(), 503);
   else assert.deepEqual(await reply.json(), { speed });
 
-  await button(page, "Reveal move").waitFor();
+  await button(page, "Reveal answer").waitFor();
   const issued = await page.evaluate(() => fetch("/api/study").then(reply => reply.json()));
   const { dataset, opening: { run, revision } } = issued;
   const commands = [];
@@ -416,7 +416,7 @@ async function finalCorrection(page, base) {
   const { dataset, opening: { run, revision } } = issued;
   assert.equal(issued.title, title || undefined);
   if (!phone) await button(page, "Review after line").click();
-  const reveal = button(page, "Reveal move");
+  const reveal = button(page, "Reveal answer");
   await (phone ? reveal.tap() : reveal.click());
   await page.getByText("Play Nf3", { exact: true }).waitFor();
   await noProgress(page);
@@ -999,7 +999,7 @@ async function journey(base) {
     }
     const playable = async () => {
       await page.waitForFunction(() => Array.from(document.querySelectorAll("button"))
-        .some(button => button.textContent === "Reveal move" && !button.disabled));
+        .some(button => button.textContent === "Reveal answer" && !button.disabled));
       await noProgress(page);
       assert.equal(await button(page, "Leave line").count(), 1);
     };

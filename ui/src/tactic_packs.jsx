@@ -55,7 +55,6 @@ function nextUnfinished(members, exclude = null) {
 export function TacticPacks({ sounds, overlayOpen = false }) {
   const [index, setIndex] = useState(null);
   const [indexIssue, setIndexIssue] = useState(null);
-  const [restoringIndex, setRestoringIndex] = useState(false);
   const [theme, setTheme] = useState("hangingPiece");
   const [packs, setPacks] = useState(null);
   const [restoredPack, setRestoredPack] = useState(null);
@@ -121,7 +120,6 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   async function restoreCatalog(saved, resumed, signal, retryOnce = false) {
     const selectedFirstPlay = resumed?.mode === "first" && saved?.dataset === resumed.dataset &&
       Number.isSafeInteger(saved.band);
-    if (resumed) setRestoringIndex(true);
     let basis;
     try {
       basis = await readView(packsUrl, signal);
@@ -137,8 +135,6 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         });
       }
       return;
-    } finally {
-      if (mounted.current) setRestoringIndex(false);
     }
     if (!mounted.current) return;
     const sameDataset = saved && saved.dataset === basis.dataset;
@@ -339,7 +335,6 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     }}
     onSolved={!busy && !issue && !awaitingSelectedPack ? continueSolved : undefined}
     holdContinuation={overlayOpen}
-    continuationPending={busy && !restoringIndex}
     heading={<>
       <button disabled={busy} onClick={returnToPacks}>{selected !== null ? "Back to pack" : "Back to packs"}</button>
       <h2>Lichess puzzle</h2>

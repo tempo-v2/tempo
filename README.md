@@ -128,6 +128,11 @@ runs the Coverage, daily forecast and pack-builder Python tests on locked Python
 The native Stockfish test is opt-in as described in
 [Stockfish analysis](stockfish-analysis/README.md).
 
+The shared [Study feedback contract](docs/study-feedback.md) is checked separately
+in CI by `node tools/qualify_study_feedback.cjs` against the built production UI.
+This browser regression checks immediate corrections and removed feedback paths
+without starting a server or mutating Learning.
+
 For mounted Chromium qualification, install the locked harness and its browser.
 On a new Linux host, add `-- --with-deps` to the browser install command if its
 system libraries are missing. The harness also uses the `sqlite3` CLI.

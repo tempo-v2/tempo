@@ -48,28 +48,30 @@ function fixture(path) {
   `);
 }
 
-async function clickSquare(page, color, square) {
-  const board = await page.locator("cg-board").boundingBox();
+async function clickSquare(page, color, square, touch) {
+  const element = page.locator("cg-board");
+  await element.scrollIntoViewIfNeeded();
+  const board = await element.boundingBox();
   const file = square.charCodeAt(0) - 97;
   const rank = Number(square[1]) - 1;
-  await page.mouse.click(
-    board.x + (0.5 + (color === "white" ? file : 7 - file)) * board.width / 8,
-    board.y + (0.5 + (color === "white" ? 7 - rank : rank)) * board.height / 8,
-  );
+  const x = board.x + (0.5 + (color === "white" ? file : 7 - file)) * board.width / 8;
+  const y = board.y + (0.5 + (color === "white" ? 7 - rank : rank)) * board.height / 8;
+  if (touch) await page.touchscreen.tap(x, y);
+  else await page.mouse.click(x, y);
 }
 
-async function solve(page, play) {
-  await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+async function solve(page, play, touch, press) {
+  await page.locator("button:enabled").filter({ hasText: /^Reveal answer$/ }).waitFor();
   const intermediate = page.waitForResponse(movePath);
-  await clickSquare(page, play.color, "d6");
-  await clickSquare(page, play.color, "b8");
+  await clickSquare(page, play.color, "d6", touch);
+  await clickSquare(page, play.color, "b8", touch);
   assert.equal((await (await intermediate).json()).result, null);
   await page.waitForFunction(() =>
-    [...document.querySelectorAll("button")].some(button => button.textContent === "Reveal solution" && !button.disabled));
+    [...document.querySelectorAll("button")].some(button => button.textContent === "Reveal answer" && !button.disabled));
   const terminal = page.waitForResponse(movePath);
-  await clickSquare(page, play.color, "a7");
-  await clickSquare(page, play.color, "b8");
-  await button(page, "Queen").click();
+  await clickSquare(page, play.color, "a7", touch);
+  await clickSquare(page, play.color, "b8", touch);
+  await press(button(page, "Queen"));
   assert.equal((await (await terminal).json()).result.rating, "Good");
 }
 
@@ -109,6 +111,8 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       await api("tactics/plays/move", { dataset, play: play.play, step: play.step, played: null });
     }
 
+    const touch = options.hasTouch === true;
+    const press = locator => touch ? locator.tap() : locator.click();
     browser = await browserType.launch();
     const page = await browser.newPage(options);
     await page.addInitScript(() => {
@@ -135,14 +139,14 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       }
     });
     await page.goto(origin);
-    await button(page, "Tactics").click();
+    await press(button(page, "Tactics"));
     await page.getByLabel("Theme").selectOption("mix");
     const deepBand = band === bands.at(-1);
-    if (deepBand) await button(page, "More packs").click();
+    if (deepBand) await press(button(page, "More packs"));
     const packHeader = page.getByRole("button", { name: new RegExp(`^${band}–${band + 100}`) });
-    await packHeader.click();
+    await press(packHeader);
     const first = page.waitForResponse(startPath);
-    await button(page, "Play next puzzle").click();
+    await press(button(page, "Play next puzzle"));
     const firstPlay = await (await first).json();
     assert.equal(firstPlay.puzzle, keys[0]);
     if (refreshedPack) {
@@ -152,17 +156,17 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       const releaseMembers = Promise.withResolvers();
       try {
         await secondary.goto(origin);
-        await button(secondary, "Tactics").click();
+        await press(button(secondary, "Tactics"));
         await secondary.getByLabel("Theme").selectOption("mix");
         await secondary.route(`**/api/tactics/packs/mix/${band}`, async route => {
           await releaseMembers.promise;
           await route.continue().catch(() => {});
         }, { times: 1 });
-        await secondary.getByRole("button", { name: new RegExp(`^${band}–${band + 100}`) }).click();
-        await secondary.getByText("In progress", { exact: true }).click();
-        await button(secondary, `Resume ${firstPlay.puzzle}`).click();
+        await press(secondary.getByRole("button", { name: new RegExp(`^${band}–${band + 100}`) }));
+        await press(secondary.getByText("In progress", { exact: true }));
+        await press(button(secondary, `Resume ${firstPlay.puzzle}`));
         await button(secondary, "Back to pack").waitFor();
-        await button(secondary, "Reveal solution").waitFor();
+        await button(secondary, "Reveal answer").waitFor();
       } finally {
         releaseMembers.resolve();
         await secondary.close();
@@ -171,17 +175,16 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
         route.fulfill({ status: 503, json: { error: "First pack index unavailable" } }), { times: 2 });
       const restored = page.waitForResponse(`**/api/tactics/plays/${firstPlay.play}`);
       await page.reload();
-      await button(page, "Tactics").click();
+      await press(button(page, "Tactics"));
       assert.deepEqual(await (await restored).json(), firstPlay);
       await page.getByRole("alert").filter({ hasText: "First pack index unavailable" }).waitFor();
     }
-    await solve(page, firstPlay);
+    await solve(page, firstPlay, touch, press);
 
-    await button(page, "Show solution").click();
-    await pause(1000);
-    assert.equal(starts.length, 1);
-    await button(page, "Back to result").click();
-    await page.locator(".header-actions").getByRole("button", { name: "Capture" }).click();
+    assert.equal(await button(page, "Show solution").count(), 0);
+    assert.equal(await button(page, "Back to result").count(), 0);
+    assert.equal(await page.getByText(/^Repeat after \d+ cards$/).count(), 0);
+    await press(page.locator(".header-actions").getByRole("button", { name: "Capture" }));
     await pause(1000);
     assert.equal(starts.length, 1);
     // Commit the automatic Start but lose the response, then reload.
@@ -194,22 +197,24 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       await loseResponse.promise;
       await route.abort();
     }, { times: 1 });
-    await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+    await press(page.getByRole("dialog").getByRole("button", { name: "Close" }));
     if (refreshedPack) {
       assert.equal(moves.length, 2);
       await page.route(`**/api/tactics/packs/mix/${band}`, route =>
         route.fulfill({ status: 503, json: { error: "Pack members unavailable" } }), { times: 1 });
-      await button(page, "Retry").click();
+      await press(button(page, "Retry"));
       await page.getByRole("alert").filter({ hasText: "Pack members unavailable" }).waitFor();
-      await page.getByRole("status").filter({ hasText: "Solved" }).waitFor();
+      await page.getByRole("status").filter({ hasText: "Good" }).waitFor();
       assert.equal(starts.length, 1);
       assert.equal(moves.length, 2);
-      await button(page, "Retry").click();
+      await press(button(page, "Retry"));
     }
     const second = await accepted.promise;
     assert.equal(moves.length, 2);
     try {
-      assert.equal(await button(page, "Show solution").isDisabled(), true);
+      assert.equal(await button(page, "Reveal answer").count(), 0);
+      assert.equal(await page.getByRole("status").filter({ hasText: "Good" }).count(), 1);
+      assert.equal(moves.length, 2, "Starting the next puzzle must not submit another move");
     } finally {
       loseResponse.resolve();
     }
@@ -228,13 +233,13 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     }, { times: 1 });
     const retried = page.waitForResponse(startPath);
     await page.reload();
-    await button(page, "Tactics").click();
+    await press(button(page, "Tactics"));
     assert.deepEqual(await (await retried).json(), second);
     assert.deepEqual(starts[1], starts[2]);
     await page.waitForFunction(play => window.packPlayBeforeCleanup === play, second.play);
     try {
-      await solve(page, second);
-      await page.getByRole("status").filter({ hasText: "Solved" }).waitFor();
+      await solve(page, second, touch, press);
+      await page.getByRole("status").filter({ hasText: "Good" }).waitFor();
       assert.equal(starts.length, 3);
     } finally {
       allowIndex.resolve();
@@ -249,10 +254,10 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     assert.equal(sql(db, "SELECT count(*) FROM lichess_plays WHERE mode='first' AND result IS NOT NULL", "-readonly"), "20");
 
     const practice = page.waitForResponse(startPath);
-    await page.getByRole("button", { name: /^Puzzle 1 .*Practice$/ }).click();
+    await press(page.getByRole("button", { name: /^Puzzle 1 .*Practice$/ }));
     const practicePlay = await (await practice).json();
     assert.equal(practicePlay.mode, "practice");
-    await solve(page, practicePlay);
+    await solve(page, practicePlay, touch, press);
     await packHeader.filter({ hasText: "20/20" }).waitFor();
     assert.equal(await packHeader.getAttribute("aria-expanded"), "true");
     assert.equal(starts.length, 4);
@@ -260,7 +265,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       const intervening = page.getByRole("button", { name: /^6000–6100/ });
       assert.equal(await intervening.count(), 0);
       assert.deepEqual(packPages, [5900, band - 1, band - 1]);
-      await button(page, "More packs").click();
+      await press(button(page, "More packs"));
       await intervening.waitFor();
       assert.equal(await packHeader.count(), 1);
       assert.deepEqual(packPages, [5900, band - 1, band - 1, 5900]);
@@ -277,7 +282,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
         pinned.resolve(await reply.json());
         await route.abort();
       }, { times: 1 });
-      await page.getByRole("button", { name: /^Puzzle 1 .*Practice$/ }).click();
+      await press(page.getByRole("button", { name: /^Puzzle 1 .*Practice$/ }));
       const pinnedPlay = await pinned.promise;
       await button(page, "Retry").waitFor();
       const exactStart = starts.at(-1);
@@ -291,10 +296,10 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       const selectedReads = memberReads.length;
       const restoredStart = page.waitForResponse(startPath);
       await page.reload();
-      await button(page, "Tactics").click();
+      await press(button(page, "Tactics"));
       assert.deepEqual(await (await restoredStart).json(), pinnedPlay);
       assert.deepEqual(starts.at(-1), exactStart);
-      await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+      await page.locator("button:enabled").filter({ hasText: /^Reveal answer$/ }).waitFor();
       await button(page, "Back to packs").waitFor();
       assert.equal(memberReads.length, selectedReads);
 
@@ -306,18 +311,18 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       }, { times: 1 });
       const restoredPlay = page.waitForResponse(`**/api/tactics/plays/${pinnedPlay.play}`);
       await page.reload();
-      await button(page, "Tactics").click();
+      await press(button(page, "Tactics"));
       assert.deepEqual(await (await restoredPlay).json(), pinnedPlay);
       try {
-        await page.locator("button:enabled").filter({ hasText: /^Reveal solution$/ }).waitFor();
+        await page.locator("button:enabled").filter({ hasText: /^Reveal answer$/ }).waitFor();
       } finally {
         failIndex.resolve();
       }
-      await solve(page, pinnedPlay);
+      await solve(page, pinnedPlay, touch, press);
       await page.getByRole("alert").filter({ hasText: "Pack index unavailable" }).waitFor();
       assert.equal(starts.length, countAfterReplay);
       assert.equal(memberReads.length, selectedReads);
-      await button(page, "Retry").click();
+      await press(button(page, "Retry"));
       await page.getByLabel("Theme").waitFor();
       assert.equal(starts.length, countAfterReplay);
       assert.equal(memberReads.length, selectedReads);
@@ -329,9 +334,9 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
       await page.route(`**/api/tactics/plays/${pinnedPlay.play}`, route =>
         route.fulfill({ json: { ...pinnedPlay, dataset: "different-dataset" } }), { times: 1 });
       await page.reload();
-      await button(page, "Tactics").click();
+      await press(button(page, "Tactics"));
       await page.getByLabel("Theme").waitFor();
-      assert.equal(await button(page, "Reveal solution").count(), 0);
+      assert.equal(await button(page, "Reveal answer").count(), 0);
       assert.equal(await page.evaluate(() => sessionStorage.getItem("tempo.tactic-pack-session")), null);
       assert.equal(starts.length, countAfterReplay);
     }
@@ -351,7 +356,7 @@ async function exercise(browserType, options, db, pack, band, refreshedPack) {
     sql(updated, `UPDATE metadata SET value='${"1".repeat(64)}' WHERE key='source_sha256'`);
     await exercise(chromium, {}, join(root, "chromium.db"), pack, bands[0], updated);
     await exercise(webkit, devices["iPhone 13"], join(root, "webkit.db"), pack, bands.at(-1));
-    console.log("Chromium and mobile WebKit passed pack continuation, review and Capture holds, exact Start recovery across a catalog update, independent catalog reads, pack completion, practice return and deep-band pagination.");
+    console.log("Chromium and mobile WebKit passed pack continuation, shared feedback and Capture holds, exact Start recovery across a catalog update, independent catalog reads, pack completion, practice return and deep-band pagination.");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

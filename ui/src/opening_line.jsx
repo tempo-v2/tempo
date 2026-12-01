@@ -7,6 +7,7 @@ import {
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
+import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { openingPlaybackDelay } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
 import { StudyMoveReview } from "./study_move_review.jsx";
@@ -290,7 +291,7 @@ const roleLabels = {
   scheduled: "Scheduled review",
   recall: "Recall · a miss schedules a review",
   rehearsal: "Practice · ungraded",
-  replay: "Reviewing the moves you played today",
+  replay: "Reviewing the moves already covered today",
 };
 
 export function OpeningLineBoard({
@@ -447,14 +448,14 @@ export function OpeningLineBoard({
   const shown = line.guide ?? feedback?.shown;
   const directed = line.role === "teach" || line.phase === "correction";
   const roleLabel = line.role === "teach" ? "Guided move" : roleLabels[line.role];
-  const instruction = directed
+  const instruction = line.phase === "correction" ? null : directed
     ? `Play ${play(new Chess(card.fen), shown).san}`
     : roleLabel;
   useLayoutEffect(() => {
     if (line.phase === "prompt" || line.phase === "correction") setLastRoleLabel(roleLabel);
   }, [line.phase, roleLabel]);
   const shapes = shown && !arrival && (line.phase === "correction" || line.role === "teach")
-    ? [{ orig: shown.slice(0, 2), dest: shown.slice(2, 4), brush: line.role === "teach" ? "yellow" : "green" }] : [];
+    ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
   const editCard = editing?.assessment;
   function closeReview() {
     setEditing(null);
@@ -462,14 +463,16 @@ export function OpeningLineBoard({
   }
   const board = editCard
     ? <ChessBoard game={new Chess(editPosition?.fen ?? editCard.fen)} orientation={card.color}
-        identity={`opening-review/${editCard.attempt}`} shapes={editPosition?.move
-          ? [{ orig: editPosition.move.slice(0, 2), dest: editPosition.move.slice(2, 4), brush: "green" }] : []} />
+        identity={`opening-review/${editCard.attempt}`} shapes={moveShapes(editPosition?.move)} />
     : <ChessBoard game={game} legal={correction ? [line.guide] : card.legal} orientation={card.color}
         identity={`opening/${card.dataset}/${line.run}`} locked={locked}
         lastMove={submitted ? [submitted.movement.slice(0, 2), submitted.movement.slice(2, 4)] : lastMove.current}
         promotionTarget={promotionTarget} shapes={shapes}
         onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
   const changed = line.phase === "changed";
+  const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
+    disabled={blocked || held || Boolean(displayedAnimation)}
+    onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
   return <ExerciseLayout label="Study" board={board}>
     {heading}
     <h2>{line.practice ? "Practice this line" : "Opening line"}</h2>
@@ -486,24 +489,26 @@ export function OpeningLineBoard({
       <span role="status">Review is unavailable for the marked move.</span>
       <button onClick={closeReview}>Close review</button>
     </div>}
-    {!complete && <div className="controls">
-      {line.phase === "prompt" && !replay && <>
-        <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal move</button>
-        {canEdit && ["scheduled", "teach"].includes(line.role) && <button disabled={locked} aria-pressed={marked === line.index}
-          onClick={() => setMarked(marked === line.index ? null : line.index)}>Review after line</button>}
-      </>}
-      {line.phase === "correction" && <>
-        <strong role="status">{feedback.return_to_route ? "Accepted reply. Play the saved move to continue." :
-          feedback.rating ?? "Try this move"}</strong>
+    {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&
+      <ExerciseFeedback fen={feedback.before} answers={[feedback.moves[0]]} rating={feedback.rating} />}
+    {!complete && (line.phase === "correction"
+      ? <ExerciseFeedback fen={card.fen} answers={[shown]} guide
+        rating={feedback.rating ?? (feedback.return_to_route ? "Accepted reply" : "Try this move")}>
+        {feedback.return_to_route && <span>Play the saved move to continue.</span>}
         <button ref={nextButton} aria-keyshortcuts="Space" disabled={correction ? locked : blocked || held}
           onClick={() => correction ? acceptMove(shown) : send({ kind: "advance" })}>
           {correction ? "Play shown move" : "Continue"}
         </button>
+        {leave}
+      </ExerciseFeedback>
+      : <div className="controls">
+      {line.phase === "prompt" && !replay && <>
+        <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal answer</button>
+        {canEdit && ["scheduled", "teach"].includes(line.role) && <button disabled={locked} aria-pressed={marked === line.index}
+          onClick={() => setMarked(marked === line.index ? null : line.index)}>Review after line</button>}
       </>}
       {changed && <span role="status">Opening work changed. Return to Study to continue.</span>}
-      <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
-        disabled={blocked || held || Boolean(displayedAnimation)}
-        onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>
-    </div>}
+      {leave}
+    </div>)}
   </ExerciseLayout>;
 }
