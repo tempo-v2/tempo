@@ -164,8 +164,6 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     finally { if (addressedDelivery.current === delivery) addressedDelivery.current = null; }
   }
   async function restoreCatalog(saved, signal, retryOnce = false) {
-    const selectedFirstPlay = Number.isSafeInteger(saved?.band) && Boolean(saved.play || saved.request) &&
-      currentView.current?.mode !== "practice";
     let basis;
     try {
       basis = await readView(packsUrl, signal);
@@ -175,6 +173,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       }
     } catch (error) {
       if (signal.aborted) return;
+      const selectedFirstPlay = Number.isSafeInteger(saved?.band) && Boolean(saved.play || saved.request) &&
+        currentView.current?.mode !== "practice";
       if (selectedFirstPlay && retryOnce) {
         return restoreCatalog(saved, signal);
       } else {
