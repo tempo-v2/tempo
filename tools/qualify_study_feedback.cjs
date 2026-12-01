@@ -648,7 +648,7 @@ const cases = [
         leave.resolve();
         await page.locator("cg-board").waitFor({ state: "detached" });
         background.resolve();
-        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.equal(await button(page, "Reveal answer").count(), 0);
       } finally {
         leave.resolve();
         background.resolve();
@@ -657,6 +657,7 @@ const cases = [
           document.dispatchEvent(new Event("visibilitychange"));
         });
       }
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       const previous = await page.evaluate(dataset => new Promise((resolve, reject) => {
         const request = indexedDB.open("tempo-study-answer-journal", 1);
         request.onerror = () => reject(request.error);
@@ -917,7 +918,7 @@ const cases = [
     card.opening.arrival = { fen: start.fen(), moves: ["e2e4"] };
     const labelStarted = Promise.withResolvers();
     const releaseLabel = Promise.withResolvers();
-    const correction = { ...card, opening: { ...card.opening, revision: 1, phase: "correction",
+    const correction = { ...card, opening: { ...card.opening, arrival: undefined, revision: 1, phase: "correction",
       role: null, guide: "c7c6", assessment: 22,
       feedback: { before: card.fen, correct: false, moves: [], shown: "c7c6", rating: "Again" } } };
     const fixture = { card, delayMs: 100, glideMs: 100,
@@ -962,12 +963,15 @@ const cases = [
     const correction = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
       guide: movement, assessment: 22,
       feedback: { before: card.fen, correct: false, moves: [], shown: movement, rating: "Again" } } };
-    const accepted = { ...correction, fen: play(start, movement).after, legal: [],
+    play(start, movement);
+    const opponent = start.moves({ verbose: true }).find(move => !move.captured).lan;
+    play(start, opponent);
+    const accepted = { ...correction, fen: start.fen(), legal: [],
       opening: { ...correction.opening, guide: undefined, repertoire_label: undefined, revision: 2, phase: "accepted",
-        feedback: { ...correction.opening.feedback, moves: [movement] } } };
+        feedback: { ...correction.opening.feedback, moves: [movement, opponent] } } };
     const next = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: undefined } };
     const prompt = { ...accepted, legal: legal(accepted.fen),
-      opening: { ...accepted.opening, revision: 3, phase: "prompt", index: 1, role: "scheduled", feedback: null } };
+      opening: { ...accepted.opening, revision: 3, phase: "prompt", index: 1, role: "scheduled", assessment: null, feedback: null } };
     const fixture = { card: viewport ? card : correction,
       openingLabel: (route, run) => route.fulfill({ json: run === 7 ? label : null }), posts: {
       "/api/study/next": route => route.fulfill({ json: next }),
@@ -1261,23 +1265,38 @@ const cases = [
     const card = openingCard(route.fen);
     const accepted = openingSuccess(card, route);
     const replied = Promise.withResolvers();
-    const fixture = { card, delayMs: 500, openTactics: true, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+    const firstLabel = Promise.withResolvers();
+    const releaseLabel = Promise.withResolvers();
+    const fixture = { card, delayMs: 500, openTactics: true, openingLabel: async (request, run) => {
+      if (run === 7) {
+        firstLabel.resolve();
+        await releaseLabel.promise;
+        return request.fulfill({ json: "Old repertoire" }).catch(() => {});
+      }
+      return request.fulfill({ json: "Replacement" });
+    }, posts: { "/api/study/opening-line": async (intercepted, intent) => {
       assert.equal(intent.action.kind, "play");
       await intercepted.fulfill({ json: { ...intent, view: accepted } });
       replied.resolve();
     } } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      await move(page, "e2e4");
-      await replied.promise;
-      await page.getByText("Playing the line", { exact: true }).waitFor();
-      fixture.card = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: "Replacement" } };
-      await button(page, "Tactics").click();
-      await button(page, "Study").click();
-      await page.getByRole("heading", { name: "Replacement · White" }).waitFor();
+      await firstLabel.promise;
+      try {
+        await move(page, "e2e4");
+        await replied.promise;
+        await page.getByText("Playing the line", { exact: true }).waitFor();
+        fixture.card = { ...card, attempt: 8, opening: { ...card.opening, run: 8 } };
+        await button(page, "Tactics").click();
+        await button(page, "Study").click();
+        await page.getByRole("heading", { name: "Replacement · White" }).waitFor();
+      } finally {
+        releaseLabel.resolve();
+      }
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await page.waitForTimeout(800);
       await boardMatches(page, new Chess());
+      assert.equal(await page.getByRole("heading", { name: "Old repertoire · White" }).count(), 0);
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play"]);
     });
   }],

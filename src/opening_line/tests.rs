@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog;
 use rusqlite::{
     TransactionBehavior::Immediate,
     hooks::{AuthAction, AuthContext, Authorization},

@@ -5,7 +5,7 @@
 //! `opening_session`, which cannot read storage. The application transaction
 //! accepts assessment intents and settles the returned ticket effect.
 use crate::{
-    catalog, chess, db,
+    chess, db,
     learning::{self, Rating},
     opening_session::{self as session, Action, Phase, Role},
     study::{self, Activity, AnswerAction, Conflict, Review},
