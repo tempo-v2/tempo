@@ -542,20 +542,28 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     try {
       const recover = async (kind, read, applies, deliver, prepare) => {
         if (!canDeliver()) return;
+        let restart;
         try {
           if (prepare) await prepare();
         } catch (error) { failure ??= error; }
         try {
           for (let count = 0; count < recoveryPage && canDeliver(); count += 1) {
-            const entry = await read(cursors[kind]);
+            const after = cursors[kind];
+            const entry = await read(after);
             if (!canDeliver()) return;
             cursors[kind] = entry;
             if (!entry) return;
             if (applies(entry)) continue;
             try { await deliver(entry); }
-            catch (error) { failure ??= error; }
+            catch (error) {
+              failure ??= error;
+              restart ??= { after };
+            }
           }
         } catch (error) { failure ??= error; }
+        finally {
+          if (restart) cursors[kind] = restart.after;
+        }
       };
       await recover("answer", after => nextSavedAnswer(dataset, after),
         entry => answerDecision(shownCard.current, entry),
@@ -588,10 +596,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       else failure ??= error;
     } finally {
       recoveryPass.current = false;
-      if (mounted.current && recoveryBasis.current === dataset) setRecoveryError(failure);
+      const sameDataset = recoveryBasis.current === dataset;
+      if (mounted.current && sameDataset) setRecoveryError(failure);
       if (mounted.current && recoveryRequested.current) {
         recoveryRequested.current = false;
-        queueMicrotask(() => { void recoverOtherCommands(); });
+        // A wakeup queued before this result cannot acknowledge or retry it.
+        if (!failure || !sameDataset) queueMicrotask(() => { void recoverOtherCommands(); });
       }
     }
   });
