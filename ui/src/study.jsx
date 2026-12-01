@@ -464,8 +464,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     try {
       await finishOpeningHandoff(leave);
     } catch (failure) {
-      if (mounted.current && recoveryBasis.current === leave.dataset) setRecoveryError(failure);
+      parkRecovery(leave.dataset, failure);
     }
+  }
+  function parkRecovery(dataset, failure) {
+    if (!mounted.current || recoveryBasis.current !== dataset) return;
+    recoveryCursors.current.failed = true;
+    setRecoveryError(failure);
   }
   function next(after = null) {
     const payload = { after, dataset: card?.dataset ?? recoveryDataset };
@@ -537,7 +542,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     const dataset = recoveryDataset;
     const canDeliver = () => mounted.current && recoveryBasis.current === dataset && staleBasis.current?.dataset !== dataset &&
       !waiting.current && !document.hidden && !covered.current;
-    if (!dataset || !canDeliver()) return;
+    if (!dataset || !canDeliver() || recoveryCursors.current.failed) return;
     if (recoveryPass.current) {
       recoveryRequested.current = true;
       return;
@@ -595,7 +600,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       else failure ??= error;
     } finally {
       recoveryPass.current = false;
-      if (mounted.current && recoveryBasis.current === dataset) setRecoveryError(failure);
+      if (cursors === recoveryCursors.current) {
+        if (failure) parkRecovery(dataset, failure);
+        else if (!cursors.failed && canDeliver()) setRecoveryError(null);
+      }
       if (mounted.current && recoveryRequested.current) {
         recoveryRequested.current = false;
         queueMicrotask(() => { void recoverOtherCommands(); });
@@ -687,7 +695,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     </div>
     {recoveryError && <div role="status">
       A saved Study command is still pending.{" "}
-      <button onClick={() => { recoveryCursors.current = {}; void recoverOtherCommands(); }}>Retry saved command</button>
+      <button disabled={pending || overlayOpen || Boolean(staleDataset)}
+        onClick={() => { recoveryCursors.current = {}; void recoverOtherCommands(); }}>Retry saved command</button>
     </div>}
   </>;
   const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;
