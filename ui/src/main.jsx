@@ -46,7 +46,7 @@ function App({ privateAccess }) {
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
-      {page === "Drill" && <Drill overlayOpen={Boolean(captureOpener)} />}
+      {page === "Drill" && <Drill overlayOpen={Boolean(captureOpener)} playbackDelayMs={openingPlayback.delay} />}
       {page === "Study" && <Study
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />}
       {page === "Openings" && <nav aria-label="Openings">{["Library","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}
