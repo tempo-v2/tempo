@@ -2126,6 +2126,52 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays", start], ["/api/tactics/plays/move", moved]]);
     });
   }]),
+  ...[false, true].map(churn => [`tactics_${churn ? "bounds_activated_move_chain" : "checks_redirected_move_decision"}`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const route = churn ? { ...longer, moves: [...longer.moves, "a7a6", "b5a4", "g8f6"] } : longer;
+    const steps = churn ? [0, 2, 4, 6] : [0, 2];
+    const intents = steps.map((step, index) => moveIntent(step, index === steps.length - 1 ? null : route.moves[step]));
+    const revealing = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const fixture = { card: single(singleResult()), pack: puzzle(route, 0, null, "first"),
+      session: { dataset, revision, play: 11, theme: "mix", band: null }, posts: {
+        "/api/tactics/plays/move": async (intercepted, intent) => {
+          assert.deepEqual(intent, intents[steps.indexOf(intent.step)]);
+          if (intent.played === null) {
+            revealing.resolve();
+            await finish.promise;
+            fixture.pack = puzzle(route, intent.step, "Again", "first");
+          } else {
+            fixture.pack = puzzle(route, intent.step + 2, null, "first");
+          }
+          return intercepted.fulfill({ json: { ...fixture.pack, before_fen: position(route, intent.step).fen() } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const database = "tempo-puzzle-command-journal";
+      const key = intent => ["tactics", dataset, "move", 11, intent.step, intent.played ?? "reveal"];
+      const expected = intents.map(intent => ["/api/tactics/plays/move", intent]);
+      for (const intent of intents) await writeStudyJournal(page, "pending", key(intent), { kind: "move", intent }, database);
+      await button(page, "Tactics").click();
+      try {
+        if (churn) {
+          await page.getByRole("alert").filter({ hasText: "The puzzle kept changing" }).waitFor();
+          assert.deepEqual(writes, expected.slice(0, -1));
+          const retained = intents.at(-1);
+          assert.deepEqual(await readStudyJournal(page, "pending", key(retained), database), { kind: "move", intent: retained });
+          await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+          await button(page, "Retry").click();
+        }
+        await revealing.promise;
+        await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+        assert.deepEqual(writes, expected);
+      } finally {
+        finish.resolve();
+      }
+      await feedback(page, route, steps.at(-1));
+      assert.deepEqual(writes, expected);
+    });
+  }]),
   ...["Good", "Again"].map(rating => [`tactics_holds_exact_pending_successor_after_${rating.toLowerCase()}`, async (browser, surface) => {
     const revision = "feedback-v1";
     const started = Promise.withResolvers();

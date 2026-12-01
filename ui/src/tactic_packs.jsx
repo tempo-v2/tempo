@@ -19,6 +19,7 @@ const band = (pack) => pack.ceiling === null ? `${pack.band}+` : `${pack.band}â€
 const packsUrl = "tactics/packs";
 const playsUrl = "tactics/plays";
 const startingPosition = position({ moves: [] });
+const maxActivationDecisions = 3;
 const moveDecision = ({ dataset, play, step }) => JSON.stringify([dataset, play, step]);
 const moveEnvelope = ({ dataset, play, step, played }) => JSON.stringify([dataset, play, step, played]);
 const matchesPlay = (address, view) => address?.dataset === view.dataset && address.play === view.play &&
@@ -193,6 +194,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       let recoveredStart = null;
       let restoredStart = false;
       let failure = null;
+      let activationFailed = false;
       const moves = new Set();
       const attemptedMoves = new Map();
       const savedPlay = saved?.dataset && Number.isSafeInteger(saved.play) && saved.play > 0 ? saved : null;
@@ -234,7 +236,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           return currentView.current;
         } catch (error) {
           failure ??= error;
-          if (!play.result) moves.add(moveDecision(play));
+          activationFailed = true;
+          const address = { dataset: play.dataset, play: play.play };
+          const displayed = currentView.current;
+          if (displayed && matchesPlay(address, displayed) && !displayed.result) moves.add(moveDecision(displayed));
           return currentView.current;
         }
       }
@@ -242,6 +247,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       if (request.signal.aborted) return;
       if (savedPlay) {
         const displayed = await activateRecovered(active);
+        if (activationFailed) { publishRecovery(); return; }
         if (!request.signal.aborted && !displayed && !saved.request) {
           savePackSession(Number.isSafeInteger(saved.band) ? { ...saved, play: null } : null);
         }
@@ -274,6 +280,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
               restoredStart = true;
             }
             if (!request.signal.aborted && settled) setPendingSuccessor(null);
+            if (activationFailed) throw failure;
             publishRecovery();
           },
         });
@@ -422,32 +429,45 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     const request = new AbortController();
     const signal = owner ? AbortSignal.any([owner, request.signal]) : request.signal;
     activationRequest.current = request;
-    setCheckingDecision(view.result ? null : moveDecision(view));
-    publish(view, selectedBand);
-    let failure;
+    let active = view;
     try {
-      await recoverPuzzleActions("tactics", {
-        active: view, signal, deliverCommand,
-        onFailure: (error, command) => { if (command) failure ??= error; },
-        onActiveChecked: async settled => {
-          const refreshed = settled ? await resume(view.play, view.dataset, signal) : null;
-          if (signal.aborted || !mounted.current) return;
-          if (refreshed) publish(refreshed, selectedBand);
-          if (!failure) {
-            setCheckingDecision(null);
-            setRecoveryIssue(issue => {
-              const decision = moveDecision(view);
-              const matchedRead = issue && matchesPlay(issue.unavailable, view);
-              if (!matchedRead && !issue?.moves?.has(decision)) return issue;
-              const moves = new Set(issue.moves);
-              moves.delete(decision);
-              const unavailable = matchedRead ? null : issue.unavailable;
-              return unavailable || moves.size ? { ...issue, unavailable, moves } : null;
-            });
-          }
-        },
-      });
-      if (failure && !signal.aborted) throw failure;
+      for (let checked = 0; checked < maxActivationDecisions; checked += 1) {
+        const decision = moveDecision(active);
+        setCheckingDecision(active.result ? null : decision);
+        publish(active, selectedBand);
+        let failure;
+        let refreshed;
+        if (!active.result) {
+          await recoverPuzzleActions("tactics", {
+            active, signal, deliverCommand,
+            onFailure: (error, command) => { if (command) failure ??= error; },
+            onActiveChecked: async settled => {
+              if (settled) refreshed = await resume(active.play, active.dataset, signal);
+            },
+          });
+        }
+        if (signal.aborted || !mounted.current) return;
+        if (failure) throw failure;
+        const checkedView = active;
+        setRecoveryIssue(issue => {
+          const matchedRead = issue && matchesPlay(issue.unavailable, checkedView);
+          if (!matchedRead && !issue?.moves?.has(decision)) return issue;
+          const moves = new Set(issue.moves);
+          moves.delete(decision);
+          const unavailable = matchedRead ? null : issue.unavailable;
+          return unavailable || moves.size ? { ...issue, unavailable, moves } : null;
+        });
+        if (refreshed && !refreshed.result && moveDecision(refreshed) !== decision) {
+          active = refreshed;
+          continue;
+        }
+        if (refreshed) publish(refreshed, selectedBand);
+        setCheckingDecision(null);
+        return;
+      }
+      setCheckingDecision(moveDecision(active));
+      publish(active, selectedBand);
+      throw new Error("The puzzle kept changing while its saved moves were recovering. Retry.");
     } finally {
       if (activationRequest.current === request) activationRequest.current = null;
     }
