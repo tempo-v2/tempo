@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "@tempo-v2/core-components/styles.css";
 import "./style.css";
 import { Study } from "./study.jsx";
+import { Drill } from "./drill.jsx";
 import { Openings, Tactics } from "./library.jsx";
 import { Games } from "./games.jsx";
 import { Settings } from "./settings.jsx";
@@ -13,7 +14,7 @@ import { useOpeningPlayback } from "./opening_playback.js";
 
 import { Gaps } from "./gaps.jsx";
 
-const tabs = ["Study", "Openings", "Tactics", "Games", "Settings"];
+const tabs = ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"];
 
 function App({ privateAccess }) {
   const [sounds] = useState(createBoardSounds);
@@ -44,6 +45,7 @@ function App({ privateAccess }) {
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
+      {page === "Drill" && <Drill overlayOpen={Boolean(captureOpener)} />}
       {page === "Study" && <Study
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />}
       {page === "Openings" && <nav aria-label="Openings">{["Library","Gaps"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}

@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 40;
+pub(crate) const SCHEMA: i32 = 41;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
 const OPENING_PLAYBACK: &str = include_str!("opening_playback.sql");
@@ -16,6 +16,11 @@ const DAILY_GAME_SYNC: &str = include_str!("daily_game_sync.sql");
 const TACTIC_SOURCE_UPGRADE: &str = "ALTER TABLE tactics ADD COLUMN source_url TEXT;";
 const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind TEXT
     NOT NULL DEFAULT 'review' CHECK(assessment_kind IN ('review','external_opening_miss'));";
+
+fn upgrade_drill(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("drill_routes.sql"))?;
+    crate::games::miss_counts::upgrade(db)
+}
 
 pub struct Database;
 
@@ -65,7 +70,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=39).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=40).contains(&version), "Unsupported test predecessor");
         Self::create(path, version)
     }
 
@@ -129,6 +134,9 @@ impl Database {
             db.execute_batch(OPENING_PLAYBACK_DELAY)?;
         }
         if version >= 40 {
+            upgrade_drill(&db)?;
+        }
+        if version >= 41 {
             crate::game_departure::upgrade(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -258,6 +266,9 @@ impl Database {
             if version < 39 {
                 tx.execute_batch(OPENING_PLAYBACK_DELAY)?;
             }
+            if version < 40 {
+                upgrade_drill(&tx)?;
+            }
             crate::game_departure::upgrade(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -329,6 +340,7 @@ impl Database {
         upgrade_study_boundary(&tx)?;
         upgrade_captured_tactic_retirement(&tx)?;
         tx.execute_batch(OPENING_PLAYBACK_DELAY)?;
+        upgrade_drill(&tx)?;
         crate::game_departure::upgrade(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;

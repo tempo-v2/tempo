@@ -4,9 +4,16 @@ use serde_json::json;
 
 #[test]
 fn migration_uses_each_verified_games_basis_and_the_latest_compatible_date() -> Result<()> {
+    for version in [39, 40] {
+        check_predecessor(version)?;
+    }
+    Ok(())
+}
+
+fn check_predecessor(version: i32) -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("predecessor.sqlite3");
-    let db = Database::predecessor(&path, 39)?;
+    let db = Database::predecessor(&path, version)?;
     db.execute("INSERT INTO book_miss_preparations VALUES ('old-run')", [])?;
     let book = opening_book::revision(&db)?;
     let target = json!({"card_id":"card","repertoire_id":"rep","position_id":"position",

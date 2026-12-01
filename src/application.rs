@@ -23,6 +23,7 @@ static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
 pub(super) type App = Arc<Runtime>;
 pub(super) struct Runtime {
     database: PathBuf,
+    pub(super) drill: crate::drill::Service,
     opening_engine: Option<opening_engine::Endpoint>,
     shutdown: tokio::sync::watch::Sender<bool>,
     writer: writer::Writer,
@@ -41,6 +42,7 @@ impl Runtime {
         staging: Option<uploads::Staging>,
     ) -> Self {
         Self {
+            drill: crate::drill::Service::new(database.clone()),
             database,
             opening_engine: None,
             shutdown: tokio::sync::watch::channel(false).0,

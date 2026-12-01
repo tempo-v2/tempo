@@ -147,7 +147,9 @@ if __name__ == "__main__":
     if request["profile"] != PROFILE:
         raise ValueError("Incompatible daily forecast profile")
     with tools.model_slot(root), contextlib.redirect_stdout(sys.stderr):
-        scores = forecast(request, tools.maia(root))
+        policy = (json.loads(sys.argv[3]) if len(sys.argv) > 3 else
+                  json.loads(pathlib.Path(__file__).with_name("saved_maia_policy.json").read_text()))
+        scores = forecast(request, tools.maia(root, policy))
     print(json.dumps({"profile": PROFILE, "basis": request["basis"],
                       "succeeded": True, "scores": scores},
                      allow_nan=False))

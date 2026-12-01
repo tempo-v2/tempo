@@ -15,8 +15,6 @@ import sys
 import chess
 
 MODEL = "maia3-5m-1500-history-v1"
-WEIGHTS_SHA256 = "ba14208b2992d85502f5fb501934abf6aaaeb355e9f3fdf90e326911f562524f"
-RATING = 1500
 
 
 @contextlib.contextmanager
@@ -47,27 +45,33 @@ def recent_positions(board, count):
     return positions[::-1]
 
 
-def maia(root):
+def maia(root, policy=None):
+    # Direct source runs use the same contract embedded by the service.
+    if policy is None:
+        policy = json.loads(pathlib.Path(__file__).with_name("saved_maia_policy.json").read_text())
+
     import torch
     from maia3.dataset import get_historical_tokens, tokenize_board
     from maia3.uci import load_model, parse_args
     from maia3.utils import get_all_possible_moves, mirror_move
 
     weights = root / "weights" / "maia3-5m.pt"
-    if hashlib.sha256(weights.read_bytes()).hexdigest() != WEIGHTS_SHA256:
+    if hashlib.sha256(weights.read_bytes()).hexdigest() != policy["weights_sha256"]:
         raise ValueError("Maia-3 5M weights failed verification")
     torch.set_num_threads(2)
     cfg = parse_args(["--model", "5m", "--device", "cpu", "--checkpoint-path", str(weights)])
     network = load_model(cfg)
-    ratings = torch.tensor([RATING])
+    if cfg.history != policy["history"]:
+        raise ValueError("Incompatible saved-policy history length")
+    ratings = torch.tensor([policy["rating"]])
     indices = {move: index for index, move in enumerate(get_all_possible_moves())}
-    cache = sqlite3.connect(root / f"coverage-5m-{RATING}-{WEIGHTS_SHA256}-v1.sqlite3")
-    cache.execute("create table if not exists prediction(history text primary key, moves text not null)")
+    cache = sqlite3.connect(root / policy["cache"])
+    cache.execute(policy["schema"])
 
     def predict(board):
         positions = recent_positions(board, cfg.history)
         history = "|".join(key(position) for position in positions)
-        row = cache.execute("select moves from prediction where history=?", (history,)).fetchone()
+        row = cache.execute(policy["lookup"], (history,)).fetchone()
         if row:
             return json.loads(row[0])
         moves = sorted(move.uci() for move in board.legal_moves)
@@ -77,7 +81,7 @@ def maia(root):
             logits, _, _ = network(tokens.unsqueeze(0), ratings, ratings)
             probabilities = torch.softmax(logits[0, legal].double(), dim=0).tolist()
         distribution = dict(zip(moves, probabilities))
-        cache.execute("insert or replace into prediction values (?,?)", (history, json.dumps(distribution)))
+        cache.execute(policy["publish"], (history, json.dumps(distribution)))
         cache.commit()
         return distribution
     return predict
@@ -143,6 +147,6 @@ if __name__ == "__main__":
     root = pathlib.Path(sys.argv[1])
     request = json.load(sys.stdin)
     with model_slot(root), contextlib.redirect_stdout(sys.stderr):
-        report = forecast(request, maia(root))
+        report = forecast(request, maia(root, json.loads(sys.argv[2]) if len(sys.argv) > 2 else None))
     report["model"] = MODEL
     print(json.dumps(report, allow_nan=False))

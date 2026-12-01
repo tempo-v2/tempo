@@ -51,7 +51,7 @@ read `GET /api/study/game-departure?dataset=…&run=…&revision=…`. Study aut
 the active issued step and the verifier supplies at most one dated move for its
 card, position, answer version and current whole-book revision. The verifier
 publishes its first unambiguous learner departure in its ordinary result write.
-The offline schema-40 migration reads retained verifier records in 24-row pages.
+The offline schema-41 migration reads retained verifier records in 24-row pages.
 
 The read uses one dedicated optional slot, the 250 ms server deadline and one
 indexed latest occurrence. It orders and displays the archived source date.
