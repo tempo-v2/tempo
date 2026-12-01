@@ -596,7 +596,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         const successor = await readView("study/opening-handoff?" + new URLSearchParams({ dataset, run: leave.run, revision: leave.revision }));
         if (!canDeliver()) return;
         if (typeof successor !== "boolean") throw new Error("Opening handoff status was incomplete.");
-        if (successor) await finishOpeningHandoff(leave);
+        if (successor) await cleanHandoff(leave);
         else setQueuedNext({ leave });
       }
     } catch (error) {

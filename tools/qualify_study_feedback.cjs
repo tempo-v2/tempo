@@ -580,6 +580,53 @@ const cases = [
         ["/api/study/answer", "/api/study/opening-line", "/api/study/answer"]);
     });
   }],
+  ["failed_handoff_cleanup_stays_available_for_explicit_retry", async (browser, surface) => {
+    const key = ["opening-line-next-v1", dataset];
+    const leave = { dataset, run: 15, revision: 4 };
+    const fixture = { card: single(), handoff: route => route.fulfill({ json: true }) };
+    await mounted(browser, surface, fixture, async ({ page, reads, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.evaluate(key => {
+        const matches = candidate => JSON.stringify(candidate) === JSON.stringify(key);
+        const remove = IDBObjectStore.prototype.delete;
+        IDBObjectStore.prototype.delete = function (candidate) {
+          const request = remove.call(this, candidate);
+          if (matches(candidate)) {
+            IDBObjectStore.prototype.delete = remove;
+            this.transaction.abort();
+          }
+          return request;
+        };
+        const get = IDBObjectStore.prototype.get;
+        window.handoffChecks = 0;
+        IDBObjectStore.prototype.get = function (candidate) {
+          const request = get.call(this, candidate);
+          if (matches(candidate) && this.transaction.mode === "readonly") {
+            this.transaction.addEventListener("complete", () => { window.handoffChecks++; });
+          }
+          return request;
+        };
+      }, key);
+      await writeStudyJournal(page, "metadata", key, leave);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      const checks = await page.evaluate(() => {
+        const previous = window.handoffChecks;
+        window.dispatchEvent(new Event("focus"));
+        return previous;
+      });
+      await page.waitForFunction(checks => window.handoffChecks > checks, checks);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(reads.filter(path => path === "/api/study/opening-handoff").length, 1);
+      assert.ok(await retry.isVisible());
+      await retry.click();
+      await waitForJournalAcknowledgement(page, "metadata", key);
+      await retry.waitFor({ state: "hidden" });
+      assert.equal(reads.filter(path => path === "/api/study/opening-handoff").length, 2);
+      assert.deepEqual(writes, []);
+    });
+  }],
   ["background_handoff_keeps_current_reader_available", async (browser, surface) => {
     const held = Promise.withResolvers();
     const pending = Promise.withResolvers();
