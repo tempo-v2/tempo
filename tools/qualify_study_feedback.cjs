@@ -178,17 +178,17 @@ function writeStudyJournal(page, store, key, value, database = "tempo-study-answ
   }), { store, key, value, database });
 }
 
-function readStudyMetadata(page, key) {
-  return page.evaluate(key => new Promise((resolve, reject) => {
-    const request = indexedDB.open("tempo-study-answer-journal", 1);
+function readStudyJournal(page, store, key, database = "tempo-study-answer-journal") {
+  return page.evaluate(({ database, store, key }) => new Promise((resolve, reject) => {
+    const request = indexedDB.open(database, 1);
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {
       const db = request.result;
-      const read = db.transaction("metadata").objectStore("metadata").get(key);
+      const read = db.transaction(store).objectStore(store).get(key);
       read.onerror = () => { db.close(); reject(read.error); };
       read.onsuccess = () => { db.close(); resolve(read.result); };
     };
-  }), key);
+  }), { database, store, key });
 }
 
 function openingCard(fen, role = "scheduled") {
@@ -367,16 +367,36 @@ const cases = [
     });
   }],
   ...[
-    ["answer", "/api/study/answer", single()],
-    ["puzzle", "/api/study/puzzle-move", studyPuzzle(puzzle(nb4))],
-    ["opening", "/api/study/opening-line", openingCard(new Chess().fen())],
-  ].map(([kind, endpoint, card]) => [`stale_${kind}_refreshes_an_empty_current`, async (browser, surface) => {
+    ["answer", "/api/study/answer", single(), "pending", [dataset, 7, "reveal"]],
+    ["puzzle", "/api/study/puzzle-move", studyPuzzle(puzzle(nb4)),
+      "pending", ["study", dataset, "move", 11, 0, "reveal"], "tempo-puzzle-command-journal"],
+    ["opening", "/api/study/opening-line", openingCard(new Chess().fen()),
+      "metadata", ["opening-line-v1", dataset, 7, 0, "reveal", ""]],
+  ].map(([kind, endpoint, card, store, entryKey, database]) => [`stale_${kind}_refreshes_an_empty_current`, async (browser, surface) => {
     const replacement = "replacement-dataset";
+    const held = Promise.withResolvers();
+    const stale = route => route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+    let issued;
+    async function original(route, intent) {
+      if (issued) {
+        assert.deepEqual(intent, issued);
+        return route.fulfill({ status: 409, json: { code: "stale_attempt", error: "This attempt ended" } });
+      }
+      issued = intent;
+      await held.promise;
+      fixture.card = null;
+      fixture.contextDataset = replacement;
+      return stale(route);
+    }
     const fixture = { card, posts: {
-      [endpoint]: route => {
-        fixture.card = null;
-        fixture.contextDataset = replacement;
-        return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+      [endpoint]: original,
+      "/api/study/answer": (route, intent) => {
+        if (intent.dataset === replacement) {
+          fixture.card = card;
+          return stale(route);
+        }
+        assert.equal(kind, "answer");
+        return original(route, intent);
       },
       "/api/study/next": (route, intent) => {
         assert.equal(intent.dataset, replacement);
@@ -385,10 +405,26 @@ const cases = [
       },
     } };
     await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
-      await button(page, "Reveal answer").click();
+      const first = page.waitForRequest(request => request.url().endsWith(endpoint));
+      let envelope;
+      try {
+        await button(page, "Reveal answer").click();
+        await first;
+        envelope = await readStudyJournal(page, store, entryKey, database);
+        assert.ok(envelope);
+      } finally {
+        held.resolve();
+      }
       await button(page, "Check deck").click();
-      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      assert.deepEqual(writes.map(([route]) => route), [endpoint, "/api/study/next"]);
+      const reveal = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await reveal.waitFor();
+      assert.deepEqual(await readStudyJournal(page, store, entryKey, database), envelope);
+      const replay = page.waitForResponse(response => response.url().endsWith(endpoint) &&
+        response.request().postDataJSON().dataset === dataset && response.status() === 409);
+      await reveal.click();
+      assert.deepEqual((await replay).request().postDataJSON(), issued);
+      await reveal.waitFor();
+      assert.deepEqual(writes.map(([route]) => route), [endpoint, "/api/study/next", "/api/study/answer", endpoint]);
       assert.equal(reads.filter(route => route === "/api/context").length, 1);
     });
   }]),
@@ -560,7 +596,7 @@ const cases = [
           document.dispatchEvent(new Event("visibilitychange"));
         });
       }
-      const previous = await readStudyMetadata(page, ["opening-line-next-v1", dataset]);
+      const previous = await readStudyJournal(page, "metadata", ["opening-line-next-v1", dataset]);
       assert.equal(previous.dataset, dataset);
       assert.deepEqual(writes.map(([path]) => path), ["/api/study/answer", "/api/study/opening-line"]);
     });
@@ -594,8 +630,8 @@ const cases = [
       await button(page, "Leave line").click();
       await button(page, "Retry").click();
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      assert.deepEqual(await readStudyMetadata(page, leaveKey), { dataset, run, revision });
-      assert.equal(await readStudyMetadata(page, ["opening-line-settled-v1", dataset]), undefined);
+      assert.deepEqual(await readStudyJournal(page, "metadata", leaveKey), { dataset, run, revision });
+      assert.equal(await readStudyJournal(page, "metadata", ["opening-line-settled-v1", dataset]), undefined);
       const probed = page.waitForResponse(response => response.url().includes("/api/study/opening-handoff?"));
       await button(page, "Reveal answer").click();
       assert.equal((await probed).status(), 200);

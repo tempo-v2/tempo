@@ -206,8 +206,11 @@ async function deliverAnswer(intent, fen, onStaleDataset) {
       await resolveAnswer(intent);
       return null;
     }
-    if (!["stale_dataset", "stale_attempt", "answer_conflict"].includes(error.code)) throw error;
-    if (error.code === "stale_dataset") onStaleDataset?.(intent.dataset);
+    if (error.code === "stale_dataset") {
+      onStaleDataset?.(intent.dataset);
+      return null;
+    }
+    if (!["stale_attempt", "answer_conflict"].includes(error.code)) throw error;
   }
   // A failed journal cleanup can cause an exact replay. Acceptance stays authoritative.
   void resolveAnswer(intent).catch(() => {});
@@ -559,7 +562,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       if (mounted.current && recoveryBasis.current === dataset) setRecoveryError(failure);
       if (mounted.current && recoveryRequested.current) {
         recoveryRequested.current = false;
-        queueMicrotask(() => { void recoverOtherCommands(); });
+        if (!failure || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });
       }
     }
   });

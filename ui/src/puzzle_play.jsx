@@ -89,8 +89,11 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
     const body = await api(url, command.intent, undefined, { requireJson: true });
     reply = decodePuzzle(body, scope, command.intent, command.issuedFen);
   } catch (error) {
+    if (error.code === "stale_dataset" && scope === "study") {
+      onStaleDataset?.(command.intent.dataset);
+      return null;
+    }
     if (!terminalErrors.includes(error.code)) throw error;
-    if (error.code === "stale_dataset") onStaleDataset?.(command.intent.dataset);
   }
   if (reply) onAccepted?.(reply, command);
   // A cleanup failure can cause another exact replay. It cannot undo settlement.
