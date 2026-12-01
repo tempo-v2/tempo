@@ -3,7 +3,7 @@ import { readView } from "./api.js";
 
 export const repertoireKey = ({ id, color }) => id + "/" + color;
 
-export function useRepertoirePages(reload) {
+export function useRepertoirePages(reload, enabled = true) {
   const [rows, setRows] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [more, setMore] = useState(false);
@@ -13,6 +13,7 @@ export function useRepertoirePages(reload) {
   const load = useCallback((append = false) => controller.current?.(append), []);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let request;
     let refresh = true;
@@ -64,7 +65,7 @@ export function useRepertoirePages(reload) {
       request?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [reload]);
+  }, [reload, enabled]);
 
   return { rows, loaded, more, busy, error, load };
 }

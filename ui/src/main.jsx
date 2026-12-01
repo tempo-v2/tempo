@@ -27,6 +27,7 @@ function App({ privateAccess }) {
   const [captured, setCaptured] = useState(null);
   const [libraryJump, setLibraryJump] = useState(null);
   const [game, setGame] = useState(null);
+  const [createOpening, setCreateOpening] = useState(false);
   const [draft, setDraft] = useState(null);
   useEffect(() => sounds.watchSavedPreference(), [sounds]);
   useEffect(() => { sounds.preload(); }, [sounds]);
@@ -43,13 +44,13 @@ function App({ privateAccess }) {
     setCaptureOpener(null);
     setPage("Tactics");
   }
-  function addOpening(route) { setOpeningTab("Library"); setDraft(route); setPage("Openings"); }
+  function addOpening(route) { setCreateOpening(true); setOpeningTab("Library"); setDraft(route); setPage("Openings"); }
   return <PieceGlideContext value={pieceGlide.duration}>
   <div onPointerDownCapture={sounds.unlock} onPointerUpCapture={sounds.unlock} onKeyDownCapture={sounds.unlock}>
     <header><div className="header-actions"><strong>Tempo</strong>
       <button className="primary" onClick={openCapture}>Capture</button>
     </div><nav aria-label="Main navigation">
-      {(privateAccess ? ["Study", "Tactics", "Settings"] : tabs).map((tab) => <button key={tab} onClick={() => setPage(tab)}
+      {(privateAccess ? ["Study", "Tactics", "Settings"] : tabs).map((tab) => <button key={tab} onClick={() => { setPage(tab); setCreateOpening(false); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
@@ -61,7 +62,7 @@ function App({ privateAccess }) {
       {page === "Openings" && <nav aria-label="Openings">{["Library","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
-      {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} fromGame={draft} onSaved={() => setDraft(null)} />}
+      {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
         openGame={privateAccess ? undefined : openGame} openCapture={openCapture} captured={captured}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump} />}
