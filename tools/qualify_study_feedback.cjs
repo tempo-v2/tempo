@@ -13,7 +13,7 @@ for (let i = 2; i < process.argv.length; i += 2) {
   options[process.argv[i]] = process.argv[i + 1];
 }
 const dist = path.resolve(options["--dist"] ?? path.join(__dirname, "../ui/dist"));
-const origin = "http://tempo.test";
+const origin = "https://tempo.test";
 const dataset = "shared-study-feedback";
 const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".mp3": "audio/mpeg" };
 const button = (page, name) => page.getByRole("button", { name, exact: true });
@@ -157,6 +157,8 @@ async function mounted(browser, surface, fixture, test) {
   });
   try {
     await page.goto(origin);
+    assert.ok(await page.evaluate(() => window.isSecureContext && typeof crypto.randomUUID === "function"),
+      "The mounted origin must support secure-context Web Crypto");
     await test({ page, writes, reads });
     assert.deepEqual(unexpected, []);
     assert.equal(reads.some(path => /^\/api\/study\/\d+\/(context|opponent-move)$/.test(path) ||
@@ -1264,7 +1266,13 @@ const cases = [
       await page.getByText("0 new · 0 reviews", { exact: true }).waitFor();
       await button(page, "Add more").click();
       await page.getByLabel("Extra cards today").fill("1");
-      await button(page, "Add cards").click();
+      const [receipt] = await Promise.all([
+        page.waitForResponse(response => response.url() === origin + "/api/study/add-new" &&
+          response.request().method() === "POST"),
+        button(page, "Add cards").click(),
+      ]);
+      assert.equal(receipt.status(), 200);
+      assert.deepEqual(await receipt.json(), { status: "added", added: 1 });
       await page.getByText("Added 1 opening move.", { exact: true }).waitFor();
       await page.getByText("1 new · 0 reviews", { exact: true }).waitFor();
       await page.getByText("Check whether study cards are ready.", { exact: true }).waitFor();
@@ -2936,10 +2944,7 @@ const cases = [
   const singleProcess = Boolean(process.env.TEMPO_QUALIFY_SINGLE_PROCESS);
   const launch = () => chromium.launch({
     executablePath: options["--browser-path"],
-    // The fixture origin is intercepted, but its durable commands still need
-    // the secure-context Web Crypto API used on loopback and private HTTPS.
-    args: [`--unsafely-treat-insecure-origin-as-secure=${origin}`,
-      ...(singleProcess ? ["--single-process", "--disable-gpu"] : [])],
+    args: singleProcess ? ["--single-process", "--disable-gpu"] : [],
   });
   const shared = singleProcess ? null : await launch();
   let passed = 0;
