@@ -560,6 +560,52 @@ const cases = [
       assert.deepEqual(writes.map(([path]) => path), ["/api/study/answer", "/api/study/opening-line"]);
     });
   }],
+  ["single_answer_keeps_the_drop_while_journal_admits", async (browser, surface) => {
+    const fixture = { card: single(), posts: {
+      "/api/study/answer": (route, intent) => {
+        assert.deepEqual(intent, { dataset, attempt: 7, played: "c2b4" });
+        return route.fulfill({ json: singleResult() });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.evaluate(() => {
+        const open = indexedDB.open.bind(indexedDB);
+        const hold = new Promise(resolve => { window.releaseStudyJournal = resolve; });
+        indexedDB.open = (...args) => {
+          const request = open(...args);
+          Object.defineProperty(request, "onsuccess", { set(listener) {
+            request.addEventListener("success", event => { hold.then(() => listener(event)); });
+          } });
+          return request;
+        };
+      });
+      try {
+        await move(page, "c2b4");
+        await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+        await boardMatches(page, position(nb4));
+        assert.equal(writes.length, 0, "Delivery must wait for the journal commit");
+      } finally {
+        await page.evaluate(() => window.releaseStudyJournal());
+      }
+      await feedback(page, nb4, 0);
+      assert.equal(writes.length, 1);
+    });
+  }],
+  ["already_settled_leave_refreshes_the_successor", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const fixture = { card };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Leave line").and(page.locator(":enabled")).waitFor();
+      const { run, revision } = card.opening;
+      await writeStudyJournal(page, "metadata", ["opening-line-settled-v1", dataset], { dataset, run, revision });
+      fixture.card = single();
+      await button(page, "Leave line").click();
+      await page.getByText("White to move", { exact: true }).waitFor();
+      assert.deepEqual(writes, []);
+      assert.equal(reads.filter(route => route === "/api/study").length, 2);
+    });
+  }],
   ["leave_ack_is_newer_than_an_empty_next", async (browser, surface) => {
     let next = 0;
     const fixture = { card: null, posts: {

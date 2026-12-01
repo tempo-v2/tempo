@@ -979,10 +979,10 @@ mod tests {
                             "answers":["e2e4"],"played_in_game":"g1f3"});
         old.execute(
             "INSERT INTO attempts(id,card_id,submission,result)
-             VALUES (1,'a',NULL,?1),(2,'a','\"e2e4\"',?2)",
+             VALUES (1,'a',NULL,?1),(2,'a','\"e2e4\"',?2),(3,'a',NULL,NULL),(4,'a',NULL,NULL)",
             (v1, legacy.to_string()),
         )?;
-        old.execute("UPDATE study SET active=1", [])?;
+        old.execute("UPDATE study SET active=3", [])?;
         old.execute("UPDATE opening_playback SET delay_ms=350", [])?;
         drop(old);
 
@@ -999,16 +999,31 @@ mod tests {
                 .get::<_, i64>(0))?,
             1
         );
-        db.execute("UPDATE cards SET played_move='c2c4' WHERE id='a'", [])?;
+        assert_eq!(study_store::state(&db)?, Some(3));
+        assert_eq!(
+            db.query_row(
+                "SELECT id,issued_answers FROM attempts WHERE issued_answers IS NOT NULL",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )?,
+            (3, "[\"e2e4\"]".into())
+        );
+        db.execute(
+            "UPDATE cards SET played_move='c2c4',answers='[\"d2d4\"]' WHERE id='a'",
+            [],
+        )?;
+        db.execute("UPDATE study SET active=1", [])?;
         db.flush_prepared_statement_cache();
         let replay = Arc::new(AtomicBool::new(true));
         let replay_guard = Arc::clone(&replay);
+        let issuing = Arc::new(AtomicBool::new(false));
+        let issuing_guard = Arc::clone(&issuing);
         db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
             AuthAction::Read {
                 table_name: "cards",
                 column_name: "answers",
-            }
-            | AuthAction::Read {
+            } if !issuing_guard.load(Relaxed) => Authorization::Deny,
+            AuthAction::Read {
                 table_name: "attempts",
                 column_name: "issued_answers",
             } if replay_guard.load(Relaxed) => Authorization::Deny,
@@ -1049,16 +1064,38 @@ mod tests {
         assert_eq!(db.total_changes(), changes);
         replay.store(false, Relaxed);
         db.flush_prepared_statement_cache();
+        db.execute("UPDATE study SET active=3", [])?;
+        let predecessor = db.prepare(
+            "SELECT a.card_id,coalesce(a.issued_answers,c.answers) FROM attempts a
+             JOIN cards c ON c.id=a.card_id WHERE a.id=?1 AND c.kind='tactic'",
+        );
+        assert!(
+            matches!(predecessor, Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+                if message.contains("cards.answers") && message.contains("prohibited"))
+        );
+        let retained = serde_json::to_value(answer(&mut db, intent(3, "e2e4"))?)?;
+        assert_eq!(retained["rating"], "Good");
+        assert_eq!(retained["played_in_game"], serde_json::Value::Null);
+        db.execute("UPDATE study SET active=4", [])?;
+        let changes = db.total_changes();
+        assert!(
+            matches!(answer(&mut db, intent(4,"d2d4")), Err(error) if matches!(error.downcast_ref::<Conflict>(), Some(Conflict::Attempt)))
+        );
+        assert_eq!(db.total_changes(), changes);
+        issuing.store(true, Relaxed);
+        db.flush_prepared_statement_cache();
         study_store::issue(&db, Some(("a", "tactic")))?;
+        issuing.store(false, Relaxed);
+        db.flush_prepared_statement_cache();
         let active = study_store::state(&db)?.unwrap();
-        let fresh = serde_json::to_value(answer(&mut db, intent(active, "e2e4"))?)?;
+        let fresh = serde_json::to_value(answer(&mut db, intent(active, "d2d4"))?)?;
         assert_eq!(fresh["rating"], "Good");
         assert_eq!(fresh["played_in_game"], serde_json::Value::Null);
         replay.store(true, Relaxed);
         db.flush_prepared_statement_cache();
         let changes = db.total_changes();
         assert_eq!(
-            serde_json::to_value(answer(&mut db, intent(active, "e2e4"))?)?,
+            serde_json::to_value(answer(&mut db, intent(active, "d2d4"))?)?,
             fresh
         );
         assert_eq!(db.total_changes(), changes);

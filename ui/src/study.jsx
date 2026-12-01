@@ -613,11 +613,16 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     let saved;
     run(async () => {
       if (!saved) {
-        saved = await saveAnswer(intent);
+        if (played) setSubmitted({ key: attemptKey, move: played });
+        try {
+          saved = await saveAnswer(intent);
+        } catch (error) {
+          setSubmitted(current => current?.key === attemptKey ? null : current);
+          throw error;
+        }
         if (played) {
           const board = new Chess(card.fen);
           sounds.play(moveCue(play(board, played), board));
-          setSubmitted({ key: attemptKey, move: played });
         }
       }
       const result = await deliverAnswer(saved, card.fen, invalidateDataset);
@@ -668,11 +673,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
           showCard(null);
           setLoaded(false);
           setQueuedNext({ leave: intent });
-        } else if (view === undefined) {
+        } else if (view === undefined || view === settledOpeningLeave) {
           retry.current = () => refreshOpening(studyDecision(card));
           await retry.current();
         } else {
-          await adoptView(view === settledOpeningLeave ? null : view);
+          await adoptView(view);
         }
       });
     }}>
@@ -702,6 +707,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color}
     identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
     lastMove={lastMove} shapes={feedback?.shapes ?? []} promotionTarget={promotionTarget}
+    retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
   return <ExerciseLayout label="Study" board={board}>
