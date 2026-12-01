@@ -419,7 +419,10 @@ const cases = [
       assert.deepEqual(writes, source === "next" ? [["/api/study/next", { dataset, after: null }], answer] : [answer]);
     });
   }]),
-  ...["answer", "puzzle"].map(kind => [`predecessor_${kind}_cannot_replace_a_journaled_decision`, async (browser, surface) => {
+  ...[
+    ["answer", false], ["puzzle", false], ["answer", true], ["puzzle", true],
+  ].map(([kind, malformed]) => [
+    `predecessor_${kind}_cannot_${malformed ? "block" : "replace"}_a_journaled_decision`, async (browser, surface) => {
     const held = Promise.withResolvers();
     const result = kind === "puzzle" ? puzzle(nb4, 0, "Again") : singleResult();
     const card = kind === "puzzle" ? studyPuzzle(puzzle(nb4)) : single();
@@ -440,19 +443,20 @@ const cases = [
           await writeStudyJournal(page, "pending", [dataset, 7, "reveal"],
             { version: 1, dataset, attempt: 7, action: { kind: "reveal" } });
           await page.evaluate(data => localStorage.setItem("tempo.pending-answer.v2", JSON.stringify(data)),
-            { dataset, attempt: 7, played: "c2b4" });
+            { dataset, attempt: 7, played: malformed ? "invalid" : "c2b4" });
         } else {
           await writeStudyJournal(page, "pending", ["study", dataset, "move", 11, 0, "reveal"],
             { kind: "move", intent: moveIntent() }, "tempo-puzzle-command-journal");
           await page.evaluate(intent => sessionStorage.setItem("tempo.lichess.v1.study", JSON.stringify({ kind: "move", intent })),
-            moveIntent(0, "c2b4"));
+            moveIntent(0, malformed ? "invalid" : "c2b4"));
         }
       } finally {
         held.resolve();
       }
       await feedback(page, nb4, 0);
-      assert.equal(writes[0][0], endpoint);
-      assert.equal(writes[0][1].played, null, "The previously journaled decision must deliver first");
+      const expected = [endpoint, kind === "puzzle" ? moveIntent() : { dataset, attempt: 7, played: null }];
+      assert.deepEqual(writes[0], expected, "The previously journaled decision must deliver first");
+      if (malformed) assert.deepEqual(writes, [expected], "Malformed predecessor data must never be delivered");
     });
   }]),
   ["same_opening_action_keeps_the_retained_envelope", async (browser, surface) => {
