@@ -320,7 +320,14 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if self.0.is::<catalog::OpeningConflict>() || self.0.is::<gap_edit::Conflicts>() {
+        if let Some(conflict) = self.0.downcast_ref::<catalog::OpeningConflict>() {
+            let mut reply = json!({"code":"opening_reply_conflict","error":conflict.to_string()});
+            if let Some(replies) = &conflict.replies {
+                reply["replies"] = json!(replies);
+            }
+            return (StatusCode::CONFLICT, Json(reply)).into_response();
+        }
+        if self.0.is::<gap_edit::Conflicts>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"opening_reply_conflict","error":self.0.to_string()})),
@@ -491,20 +498,23 @@ async fn puzzle_import_options(
     };
     let runtime = tokio::runtime::Handle::current();
     let reply = run_preview(permit, deadline, move || {
-        let Json(input) = match runtime.block_on(Json::<tactic_import::OptionsInput>::from_request(
+        let Json(input) = match runtime.block_on(Json::<tactic_import::PreviewInput>::from_request(
             request,
             &(),
         )) {
             Ok(input) => input,
             Err(error) => return Ok(error.into_response()),
         };
-        tactic_import::ensure_pgn_size(&input.pgn)?;
+        tactic_import::ensure_pgn_size(&input.source.pgn)?;
+        if input.include_starts {
+            return Ok(Json(tactic_import::start_options(&input.source, deadline)?).into_response());
+        }
         let options = tactic_import::options(
             PreviewInput {
-                bytes: input.pgn.as_bytes(),
+                bytes: input.source.pgn.as_bytes(),
                 deadline,
             },
-            input.puzzle_url.as_deref(),
+            input.source.puzzle_url.as_deref(),
         )?;
         Ok(Json(options).into_response())
     })

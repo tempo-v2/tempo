@@ -9,6 +9,8 @@ header strong { font-size: 1.3rem; }
 .tactic-capture-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .tactic-capture details > .puzzle-import-fields { margin-top: .5rem; }
 .tactic-capture textarea { resize: vertical; }
+.puzzle-start { display: grid; gap: .45rem; border: 1px solid #c9d0c5; border-radius: .4rem; margin: 0; }
+.puzzle-start-summary { display: grid; gap: .2rem; margin: 0; padding: .6rem; border-radius: .4rem; background: #edf3ea; }
 @media (max-width: 460px) {
   header { flex-wrap: wrap; gap: .35rem; }
 }

@@ -398,11 +398,20 @@ pub fn existing_repertoire(db: &Connection, id: &str, color: &str) -> Result<()>
 }
 
 #[derive(Debug)]
-pub struct OpeningConflict(String);
+pub struct OpeningConflict {
+    message: String,
+    pub replies: Option<ConflictingReplies>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConflictingReplies {
+    saved: String,
+    proposed: String,
+}
 
 impl std::fmt::Display for OpeningConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -468,6 +477,19 @@ pub(crate) struct OpeningCard {
     pub(crate) fen: String,
     pub(crate) answers: String,
     pub(crate) context: String,
+}
+
+fn conflicting_replies(card: &OpeningCard, saved: &str) -> Option<ConflictingReplies> {
+    fn reply(fen: &str, answers: &str) -> Option<String> {
+        let [movement]: [String; 1] = serde_json::from_str(answers).ok()?;
+        let board = chess::position(fen).ok()?;
+        let movement = chess::parse_move(&board, &movement).ok()?;
+        Some(pgn_reader::SanPlus::from_move(board, movement).to_string())
+    }
+    Some(ConflictingReplies {
+        saved: reply(&card.fen, saved)?,
+        proposed: reply(&card.fen, &card.answers)?,
+    })
 }
 
 fn canonical_opening_route(
@@ -693,26 +715,35 @@ fn apply_opening_cards(
             &card.version,
         ]);
         let prior = db.query_row(
-            "SELECT id,quarantined FROM cards WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND opening_retired=0
+            "SELECT id,quarantined,answers FROM cards WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND opening_retired=0
              ORDER BY quarantined LIMIT 1",
             params![repertoire,card.position],
-            |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?)),
+            |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?,row.get::<_,String>(2)?)),
         ).optional()?;
-        if prior.as_ref().is_some_and(|(_, quarantined)| *quarantined) {
-            return Err(OpeningConflict(format!(
-                "Move {}: this repertoire has conflicting replies at this position awaiting resolution.", card.ply
-            )).into());
+        if prior
+            .as_ref()
+            .is_some_and(|(_, quarantined, _)| *quarantined)
+        {
+            return Err(OpeningConflict {
+                message: format!("Move {}: this repertoire has conflicting replies at this position awaiting resolution.", card.ply),
+                replies: None,
+            }.into());
         }
         let earlier = prior
             .as_ref()
-            .map(|(id, _)| id)
+            .map(|(id, _, _)| id)
             .or_else(|| pending.get(&card.position).map(|(id, _)| id));
         if let Some(earlier) = earlier {
             if earlier != &card_id {
-                return Err(OpeningConflict(format!(
-                    "Move {}: this repertoire already has a different reply at this position.",
-                    card.ply
-                ))
+                return Err(OpeningConflict {
+                    message: format!(
+                        "Move {}: this repertoire already has a different reply at this position.",
+                        card.ply
+                    ),
+                    replies: prior
+                        .as_ref()
+                        .and_then(|(_, _, saved)| conflicting_replies(card, saved)),
+                }
                 .into());
             }
         } else {

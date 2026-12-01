@@ -1,7 +1,7 @@
 //! Authored puzzle intake. Source links select import defaults and are catalog metadata.
 use crate::{catalog, chess, opening_engine, tactic_worker_protocol as wire};
 use anyhow::{Context, Result, ensure};
-use pgn_reader::shakmaty::Position;
+use pgn_reader::{SanPlus, shakmaty::Position};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,6 +28,14 @@ pub struct OptionsInput {
     pub puzzle_url: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct PreviewInput {
+    #[serde(flatten)]
+    pub source: OptionsInput,
+    #[serde(default)]
+    pub include_starts: bool,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Input {
     #[serde(flatten)]
@@ -41,6 +49,21 @@ pub struct Input {
 pub struct Options {
     pub format: Format,
     pub source_url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct StartOptions {
+    #[serde(flatten)]
+    options: Options,
+    starts: Vec<PreviewStart>,
+}
+
+#[derive(Serialize)]
+struct PreviewStart {
+    setup: bool,
+    fen: String,
+    solver: &'static str,
+    setup_san: Option<String>,
 }
 
 pub const MAX_PGN: usize = 1024 * 1024;
@@ -272,6 +295,31 @@ pub fn options(pgn: impl Read, puzzle_url: Option<&str>) -> Result<Options> {
     Ok(resolve(&chess::read_pgn_tags(pgn)?, puzzle_url))
 }
 
+pub fn start_options(input: &OptionsInput, deadline: std::time::Instant) -> Result<StartOptions> {
+    let puzzle = chess::parse_tactic_pgn_before(&input.pgn, Some(deadline))?;
+    let options = resolve(&puzzle.tags, input.puzzle_url.as_deref());
+    let mut starts = Vec::with_capacity(2);
+    for setup in [false, true] {
+        let Some(start) = solver_start(&puzzle.main, setup)? else {
+            continue;
+        };
+        let setup_san = if setup {
+            let before = chess::position(&puzzle.main.fen)?;
+            let movement = chess::parse_move(&before, &puzzle.main.moves[0])?;
+            Some(SanPlus::from_move(before, movement).to_string())
+        } else {
+            None
+        };
+        starts.push(PreviewStart {
+            setup,
+            fen: start.fen,
+            solver: start.solver,
+            setup_san,
+        });
+    }
+    Ok(StartOptions { options, starts })
+}
+
 pub fn ensure_pgn_size(pgn: &str) -> Result<()> {
     ensure!(pgn.len() <= MAX_PGN, "PGN exceeds 1 MiB");
     Ok(())
@@ -283,17 +331,30 @@ fn solver_mated(route: &chess::Route) -> Result<bool> {
     Ok(final_position.turn() == solver && final_position.is_checkmate())
 }
 
+fn solver_start(main: &chess::Route, setup: bool) -> Result<Option<Start>> {
+    let skip = usize::from(setup);
+    let Some(movement) = main.moves.get(skip) else {
+        return Ok(None);
+    };
+    let board = chess::board_at(main, skip)?;
+    Ok(Some(Start {
+        setup,
+        fen: chess::fen(&board),
+        solver: chess::color_name(board.turn()),
+        move_uci: movement.clone(),
+    }))
+}
+
 fn interpretation(
     main: &chess::Route,
     branches: &[chess::Route],
     setup: bool,
 ) -> Result<Option<Interpretation>> {
-    let skip = usize::from(setup);
-    if main.moves.len() <= skip {
+    let Some(start) = solver_start(main, setup)? else {
         return Ok(None);
-    }
-    let board = chess::board_at(main, skip)?;
-    let fen = chess::fen(&board);
+    };
+    let skip = usize::from(setup);
+    let fen = start.fen.clone();
     let route = chess::Route {
         fen: fen.clone(),
         moves: main.moves[skip..].to_vec(),
@@ -315,12 +376,7 @@ fn interpretation(
     answers.sort();
     answers.dedup();
     Ok(Some(Interpretation {
-        start: Start {
-            setup,
-            fen,
-            solver: chess::color_name(board.turn()),
-            move_uci: route.moves[0].clone(),
-        },
+        start,
         route,
         answers,
         solver_mated: mated,

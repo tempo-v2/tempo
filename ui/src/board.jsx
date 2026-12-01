@@ -26,6 +26,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const ref = useRef(null);
+  const firstPromotion = useRef(null);
   const fen = game.fen();
   const destinations = useMemo(() => {
     const result = new Map();
@@ -42,22 +43,29 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   useLayoutEffect(() => {
     if (locked || !onMove) setPromotion(null);
   }, [locked, Boolean(onMove)]);
+  useLayoutEffect(() => {
+    if (choices) firstPromotion.current?.focus();
+  }, [choices]);
   const turn = game.turn() === "w" ? "white" : "black";
   const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to">
-    {choices.map((move) => {
+    {choices.map((move, index) => {
       const { role, label } = promotions[move[4]];
-      return <button key={move} onClick={() => {
+      return <button key={move} ref={index === 0 ? firstPromotion : undefined} onClick={() => {
         ref.current?.previewPromotion(move.slice(2, 4), role);
         setPromotion(null);
         onMove(move);
       }}>{label}</button>;
     })}
-    <button onClick={() => { setPromotion(null); ref.current?.clearInput(); }}>Cancel</button>
+    <button onClick={() => {
+      setPromotion(null);
+      ref.current?.clearInput();
+      ref.current?.focus();
+    }}>Cancel</button>
   </div>;
   return <div className="board-shell">
     <Board ref={ref} animationDurationMs={animationDurationMs ?? pieceGlideMs} positionIdentity={key} positionRevision={0} fen={fen}
       orientation={orientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
-      mode="legal" readOnly={!onMove} locked={locked || Boolean(choices)}
+      mode="legal" keyboardMoves={Boolean(onMove)} readOnly={!onMove} locked={locked || Boolean(choices)}
       retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={570}
       destinations={destinations}
       onRejectedMove={onRejectedMove}

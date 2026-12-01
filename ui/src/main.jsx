@@ -25,6 +25,7 @@ function App({ privateAccess }) {
   const [openingTab,setOpeningTab] = useState("Library");
   const [captureOpener, setCaptureOpener] = useState(null);
   const [captured, setCaptured] = useState(null);
+  const [libraryJump, setLibraryJump] = useState(null);
   const [game, setGame] = useState(null);
   const [draft, setDraft] = useState(null);
   useEffect(() => sounds.watchSavedPreference(), [sounds]);
@@ -35,6 +36,12 @@ function App({ privateAccess }) {
   function closeCapture() {
     setCaptureOpener(null);
     requestAnimationFrame(() => captureOpener?.focus({ preventScroll: true }));
+  }
+  function viewCaptured(puzzle) {
+    setCaptured(puzzle);
+    setLibraryJump(puzzle.id);
+    setCaptureOpener(null);
+    setPage("Tactics");
   }
   function addOpening(route) { setOpeningTab("Library"); setDraft(route); setPage("Openings"); }
   return <PieceGlideContext value={pieceGlide.duration}>
@@ -53,11 +60,13 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} fromGame={draft} onSaved={() => setDraft(null)} />}
-      {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)} openGame={privateAccess ? undefined : openGame} openCapture={openCapture} captured={captured} />}
+      {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
+        openGame={privateAccess ? undefined : openGame} openCapture={openCapture} captured={captured}
+        libraryJump={libraryJump} onLibraryJump={setLibraryJump} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening} settings={() => setPage("Settings")} />}
       {page === "Settings" && <Settings sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback} privateAccess={privateAccess} />}
     </main>
-    {captureOpener && <TacticCapture onSaved={setCaptured} onClose={closeCapture} />}
+    {captureOpener && <TacticCapture onSaved={setCaptured} onViewSaved={viewCaptured} onClose={closeCapture} />}
   </div>
   </PieceGlideContext>;
 }

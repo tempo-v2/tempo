@@ -14,6 +14,7 @@ export async function api(path, data, signal, { requireJson = data === undefined
     const error = new Error(body?.error ?? `Request failed (${response.status}).`);
     error.code = body?.code;
     error.verification = body?.verification;
+    if (error.code === "opening_reply_conflict") error.replies = body.replies;
     throw error;
   }
   return body;

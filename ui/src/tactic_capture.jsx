@@ -14,13 +14,12 @@ const importFormats = {
   lichess_pgn: "Lichess PGN",
 };
 
-export function TacticCapture({ onSaved, onClose }) {
+export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   const dialog = useRef(null);
   const editor = useRef(null);
   const optionsPanel = useRef(null);
   const fileRead = useRef(null);
   const preview = useRef(null);
-  const previewRunning = useRef(null);
   const sending = useRef(false);
   const retainsDraft = useRef(false);
   const [dataset, setDataset] = useState(null);
@@ -32,13 +31,12 @@ export function TacticCapture({ onSaved, onClose }) {
   const [formatChoice, setFormatChoice] = useState(null);
   const [setupChoice, setSetupChoice] = useState(null);
   const [detected, setDetected] = useState(null);
-  const [optionsOpen, setOptionsOpen] = useState(false);
-  const [checking, setChecking] = useState(false);
+  const [previewRetry, setPreviewRetry] = useState(0);
   const [pending, setPending] = useState(null);
   const [busy, setBusy] = useState(false);
   const [reading, setReading] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [saved, setSaved] = useState(null);
   const [verification, setVerification] = useState(null);
   const [focus, setFocus] = useState(0);
 
@@ -46,7 +44,11 @@ export function TacticCapture({ onSaved, onClose }) {
   const detection = detected?.input === input && detected.url === url ? detected : null;
   const format = formatChoice ?? detection?.options?.format ?? null;
   const setup = setupChoice ?? (format === null ? null : format === "chess_com_puzzle");
-  const waitingForOptions = optionsOpen && !isId && !pending && format === null;
+  const hasPgn = !isId && Boolean(input.trim());
+  const starts = detection?.options?.starts ?? [];
+  const solverStart = starts.find((start) => start.setup === setup);
+  const canSetup = starts.some((start) => start.setup);
+  const needsPreview = hasPgn && !pending && !solverStart;
   const settingsLocked = busy || Boolean(pending);
 
   useLayoutEffect(() => {
@@ -93,23 +95,23 @@ export function TacticCapture({ onSaved, onClose }) {
   }, [loadRetry]);
 
   useEffect(() => {
-    if (!optionsOpen || settingsLocked || isId || (!input.trim() && !url.trim())) return;
+    if (settingsLocked || !hasPgn) return;
     const controller = new AbortController();
     preview.current = controller;
     const timer = setTimeout(async () => {
-      previewRunning.current = controller;
-      setChecking(true);
       try {
-        const options = await api("tactics/import-options", { pgn: input, puzzle_url: url }, controller.signal, { requireJson: true });
-        if (!Object.hasOwn(importFormats, options?.format)) throw new Error("Unknown import format");
-        setDetected({ input, url, options });
-      } catch {
-        if (!controller.signal.aborted) setDetected({ input, url, failed: true });
-      } finally {
-        if (previewRunning.current === controller) {
-          previewRunning.current = null;
-          setChecking(false);
+        const options = await api("tactics/import-options", { pgn: input, puzzle_url: url, include_starts: true },
+          controller.signal, { requireJson: true });
+        if (!Object.hasOwn(importFormats, options?.format) || !Array.isArray(options.starts)
+            || options.starts.length < 1 || options.starts.length > 2
+            || options.starts.some(start => !start || typeof start.setup !== "boolean" || !start.fen
+              || !["white", "black"].includes(start.solver) || (start.setup && !start.setup_san))
+            || new Set(options.starts.map(start => start.setup)).size !== options.starts.length) {
+          throw new Error("The puzzle start could not be previewed.");
         }
+        setDetected({ input, url, options });
+      } catch (failure) {
+        if (!controller.signal.aborted) setDetected({ input, url, failure: failure.message });
       }
     }, 200);
     return () => {
@@ -117,7 +119,7 @@ export function TacticCapture({ onSaved, onClose }) {
       controller.abort();
       if (preview.current === controller) preview.current = null;
     };
-  }, [input, url, isId, settingsLocked, optionsOpen]);
+  }, [input, url, hasPgn, settingsLocked, previewRetry]);
 
   useEffect(() => () => fileRead.current?.abort(), []);
 
@@ -127,7 +129,7 @@ export function TacticCapture({ onSaved, onClose }) {
     setInput(value);
     setVerification(null);
     setError("");
-    setNotice("");
+    setSaved(null);
   }
 
   async function upload(event) {
@@ -138,7 +140,7 @@ export function TacticCapture({ onSaved, onClose }) {
     setReading(true);
     setVerification(null);
     setError("");
-    setNotice("");
+    setSaved(null);
     const read = fileText(event, setInput, setError, current.signal, 1);
     event.target.value = "";
     try { await read; }
@@ -178,7 +180,7 @@ export function TacticCapture({ onSaved, onClose }) {
 
   async function save(event) {
     event.preventDefault();
-    if (sending.current || previewRunning.current || waitingForOptions || reading || !dataset || !input.trim()) return;
+    if (sending.current || needsPreview || reading || !dataset || !input.trim()) return;
     sending.current = true;
     setBusy(true);
     setVerification(null);
@@ -212,7 +214,7 @@ export function TacticCapture({ onSaved, onClose }) {
       if (result?.request !== command.request || !result.id || result.puzzle?.id !== result.id) {
         throw new Error("The save response could not be confirmed. Retry the same capture.");
       }
-      setNotice("Saved");
+      setSaved(result.puzzle);
       onSaved(result.puzzle);
       await resolveTacticCapture(command);
       retainsDraft.current = false;
@@ -244,7 +246,7 @@ export function TacticCapture({ onSaved, onClose }) {
           return;
         }
       }
-      setError(failure.message);
+      setError(failure.code ? failure.message : "The save could not be confirmed. Retry the same draft.");
     } finally {
       sending.current = false;
       setBusy(false);
@@ -265,28 +267,53 @@ export function TacticCapture({ onSaved, onClose }) {
         <textarea id="capture-paste" ref={editor} required rows={5} value={input} spellCheck={false}
           onChange={(event) => changeInput(event.target.value)} />
         <label>Upload puzzle PGN<input type="file" accept=".pgn,text/plain" onChange={upload} /></label>
-        <details ref={optionsPanel} onToggle={(event) => setOptionsOpen(event.currentTarget.open)}>
+        <details ref={optionsPanel}>
           <summary>Import options</summary>
           <div className="puzzle-import-fields">
             <label>Puzzle name (optional)<input value={name} maxLength={160} onChange={(event) => setName(event.target.value)} /></label>
             {!isId && <>
-              <label>Puzzle URL (optional)<input value={url} inputMode="url" maxLength={2048} onChange={(event) => setUrl(event.target.value)} /></label>
-              <label>Import format<select value={format ?? ""} onChange={(event) => setFormatChoice(event.target.value || null)}>
+              <label>Puzzle URL (optional)<input value={url} inputMode="url" maxLength={2048} onChange={(event) => {
+                setUrl(event.target.value); setVerification(null); setError("");
+              }} /></label>
+              <label>Import format<select value={formatChoice ?? ""} onChange={(event) => {
+                setFormatChoice(event.target.value || null); setVerification(null); setError("");
+              }}>
                 <option value="">Automatic</option>
                 {Object.entries(importFormats).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select></label>
-              {format === null && (input.trim() || url.trim()) && !pending && <p role="status">
-                {detection?.failed ? "Could not detect the import format. Choose a format to continue." : "Checking the import format…"}
-              </p>}
-              {setup !== null && <label className="checkbox-label"><input type="checkbox" checked={setup}
-                onChange={(event) => setSetupChoice(event.target.checked)} /> First move is setup</label>}
-              {verification?.verdict === "inconclusive" && setupChoice === null && <button type="button"
-                onClick={() => { setSetupChoice(false); setVerification(null); setError(""); }}>
-                Confirm solver moves first
-              </button>}
+              {format && format !== "generic_pgn" && starts.length > 0 &&
+                <label className="checkbox-label"><input type="checkbox" checked={Boolean(setup)}
+                  disabled={!canSetup && !setup} onChange={(event) => {
+                    setSetupChoice(event.target.checked); setVerification(null); setError("");
+                  }} /> First move is setup</label>}
             </>}
           </div>
         </details>
+        {hasPgn && !pending && !detection && <p role="status">Reading puzzle start…</p>}
+        {hasPgn && !pending && detection?.failure && <div>
+          <p role="alert">{detection.failure}</p>
+          <button type="button" onClick={() => { setDetected(null); setPreviewRetry(value => value + 1); }}>Retry preview</button>
+        </div>}
+        {format === "generic_pgn" && (canSetup || (starts.length > 0 && !solverStart)) &&
+          <fieldset className="puzzle-start">
+            <legend>Where does the puzzle start?</legend>
+            {[false, true].map(choice => <label key={String(choice)} className="checkbox-label">
+              <input type="radio" name="puzzle-start" checked={setup === choice}
+                disabled={choice && !canSetup}
+                onChange={() => { setSetupChoice(choice); setVerification(null); setError(""); }} />
+              {choice ? "The first move sets up the puzzle" : "The solver plays the first move"}
+            </label>)}
+            <small>Choose setup if the PGN starts with the opponent’s move. The solver plays second.</small>
+          </fieldset>}
+        {format === "generic_pgn" && verification?.verdict === "inconclusive" && setupChoice === null &&
+          <button type="button" onClick={() => { setSetupChoice(false); setVerification(null); setError(""); }}>
+            Confirm solver moves first
+          </button>}
+        {solverStart && <p className="puzzle-start-summary" role="status">
+          <strong>{solverStart.solver === "black" ? "Black to move" : "White to move"}</strong>
+          {solverStart.setup_san && <span>The setup move was {solverStart.setup_san}.</span>}
+        </p>}
+        {starts.length > 0 && !solverStart && <p role="status">No solver move follows the setup. Choose solver-first to continue.</p>}
       </fieldset>
       {loadError && <p className="error" role="alert">{loadError}{" "}
         <button type="button" onClick={() => setLoadRetry((value) => value + 1)}>Retry opening Capture</button>
@@ -302,10 +329,11 @@ export function TacticCapture({ onSaved, onClose }) {
         }}>Use proposed start</button>
       </div>}
       <div className="controls">
-        <button className="primary" disabled={busy || checking || waitingForOptions || reading || !dataset || !input.trim()}>
-          {busy ? "Saving…" : pending ? "Retry save" : "Save puzzle"}
+        <button className="primary" disabled={busy || needsPreview || reading || !dataset || !input.trim()}>
+          {busy ? "Verifying puzzle…" : pending ? "Retry save" : "Save puzzle"}
         </button>
-        {notice && <span role="status">{notice}</span>}
+        {saved && <><span role="status">Puzzle saved</span>
+          <button type="button" disabled={busy} onClick={() => onViewSaved(saved)}>View in Puzzle library</button></>}
       </div>
     </form>
   </dialog>;

@@ -101,7 +101,7 @@ async function qualify() {
 
     browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
     const page = await browser.newPage();
-    const capture = page.getByRole("button", { name: "Capture", exact: true });
+    const capture = page.locator("header").getByRole("button", { name: "Capture", exact: true });
     const dialog = page.getByRole("dialog", { name: "Capture puzzle" });
     const editor = dialog.getByRole("textbox", { name: "Puzzle PGN or Lichess puzzle ID" });
     const save = dialog.getByRole("button", { name: "Save puzzle" });
@@ -117,7 +117,16 @@ async function qualify() {
     const beforeSpace = mountedNext;
     await page.keyboard.press("Space");
     assert.equal(mountedNext, beforeSpace, "Capture overlays must suspend Study's Space shortcut");
+    await editor.fill(`[FEN "${correctedFen}"]\n\n1... c1=Q+ *`);
+    await dialog.getByText("Black to move", { exact: true }).waitFor();
+    const ordinarySaved = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));
+    await save.click();
+    const ordinaryReceipt = await ordinarySaved;
+    assert.equal(ordinaryReceipt.status(), 200, await ordinaryReceipt.clone().text());
+    assert.deepEqual((await ordinaryReceipt.json()).puzzle.route, seeded.route);
+    await dialog.getByText("Puzzle saved", { exact: true }).waitFor();
     await editor.fill(original);
+    await dialog.getByText("White to move", { exact: true }).waitFor();
     const rejected = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));
     await save.click();
     const refusal = await rejected;
@@ -133,6 +142,8 @@ async function qualify() {
     assert.equal(await editor.inputValue(), original);
     assert.equal(await editor.isEditable(), true);
     await dialog.getByRole("button", { name: "Use proposed start" }).click();
+    await dialog.getByText("Black to move", { exact: true }).waitFor();
+    await dialog.getByText("The setup move was fxg7.", { exact: true }).waitFor();
 
     let command;
     let accepted;
@@ -165,7 +176,12 @@ async function qualify() {
     const replay = await replayResponse;
     assert.equal(replay.status(), 200);
     assert.deepEqual(await replay.json(), accepted);
-    await dialog.getByText("Saved", { exact: true }).waitFor();
+    await dialog.getByText("Puzzle saved", { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "View in Puzzle library" }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.getByRole("heading", { name: accepted.puzzle.name, exact: true }).waitFor();
+    await page.locator(".tempo-board[data-orientation=black]").waitFor();
+    assert.equal(await page.locator(".tempo-board[data-orientation=black]").getAttribute("data-fen"), correctedFen);
 
     let issued;
     await waitFor(async () => {
@@ -180,6 +196,7 @@ async function qualify() {
     });
     assert.equal(graded.status, 200, await graded.clone().text());
     assert.equal((await graded.json()).result.rating, "Good");
+    await capture.click();
     await editor.fill("00008");
     await page.route("**/api/tactics/capture/lichess", route => route.abort(), { times: 1 });
     await save.click();
@@ -199,10 +216,13 @@ async function qualify() {
       await dialog.getByText("Import options", { exact: true }).click();
     }
     await editor.fill(original);
-    await dialog.getByText("Could not detect the import format. Choose a format to continue.").waitFor();
+    await dialog.getByText("Fixture preview is unavailable.").waitFor();
     assert.equal(await save.isDisabled(), true);
     await dialog.getByLabel("Import format").selectOption("generic_pgn");
-    assert.equal(await save.isEnabled(), true);
+    assert.equal(await save.isDisabled(), true);
+    await dialog.getByRole("button", { name: "Retry preview" }).click();
+    await dialog.getByText("White to move", { exact: true }).waitFor();
+    assert.equal(await save.isEnabled(), true, "Mechanical preview works while Stockfish is stopped");
 
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await page.locator("header button:focus").filter({ hasText: "Capture" }).waitFor();
