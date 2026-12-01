@@ -276,6 +276,27 @@ async function journey(browser, name, mobile) {
         await page.getByText("Line complete", { exact: true }).waitFor();
         await button(page, "Stop").click();
         await page.getByRole("button", {name: /Context qualification.*white/}).waitFor();
+        // Leave while the server has started a session but its view is in transit.
+        let releaseStart, receivedStart;
+        const release = new Promise(resolve => { releaseStart = resolve; });
+        const received = new Promise(resolve => { receivedStart = resolve; });
+        await page.route("**/api/drill/start", async intercepted => {
+          const response = await intercepted.fetch();
+          receivedStart(await response.json());
+          await release;
+          await intercepted.fulfill({ response });
+        }, { times: 1 });
+        await page.getByRole("button", {name: /Context qualification.*white/}).click();
+        const delayed = await received;
+        const closed = page.waitForResponse(response => response.url().endsWith("/api/drill/stop")
+          && response.request().postDataJSON().session_id === delayed.session_id);
+        await button(page, "Stop").click();
+        releaseStart();
+        const closeResponse = await closed;
+        assert.equal(closeResponse.status(), 200);
+        assert.deepEqual(closeResponse.request().postDataJSON(), {
+          session_id: delayed.session_id, incarnation: delayed.incarnation, revision: delayed.revision,
+        });
         assert.deepEqual(faults, []);
         return;
       }

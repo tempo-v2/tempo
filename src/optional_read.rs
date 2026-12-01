@@ -11,7 +11,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(crate) const DEADLINE: Duration = Duration::from_millis(250);
 pub(crate) const VM_BUDGET: u32 = 2_000_000;
@@ -142,33 +142,62 @@ pub(crate) async fn project_before<T: 'static, U: Send + 'static>(
     work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
     project: impl FnOnce(T, Instant, Arc<AtomicBool>) -> Result<U> + Send + 'static,
 ) -> Result<U> {
-    run_before(reader.slot(), deadline, move |deadline, cancelled| {
-        let mut db =
-            Database::read_with_busy_timeout(&database, Duration::ZERO).map_err(|_| Unavailable)?;
-        limit_query(&db, deadline, sql_steps, cancelled.clone());
-        let stopped = || Instant::now() >= deadline || cancelled.load(Ordering::Relaxed);
-        let value = work(&mut db, &stopped).map_err(|error| {
-            let wrong_surface = matches!(
-                error.downcast_ref::<crate::study::Conflict>(),
-                Some(crate::study::Conflict::ExternalAssessment)
-            );
-            if (reader.hides_read_errors() && !wrong_surface)
-                || error.chain().any(|cause| {
-                    matches!(cause.downcast_ref::<rusqlite::Error>(),
+    let admission = Admission::new(reader, deadline)?;
+    admission.project(database, sql_steps, work, project).await
+}
+
+pub(crate) struct Admission {
+    reader: Reader,
+    permit: SemaphorePermit<'static>,
+    deadline: Instant,
+}
+
+impl Admission {
+    pub fn new(reader: Reader, deadline: Instant) -> Result<Self> {
+        let permit = reader.slot().try_acquire().map_err(|_| Unavailable)?;
+        Ok(Self {
+            reader,
+            permit,
+            deadline,
+        })
+    }
+
+    pub async fn project<T: 'static, U: Send + 'static>(
+        self,
+        database: PathBuf,
+        sql_steps: u32,
+        work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+        project: impl FnOnce(T, Instant, Arc<AtomicBool>) -> Result<U> + Send + 'static,
+    ) -> Result<U> {
+        let reader = self.reader;
+        run_before(self.permit, self.deadline, move |deadline, cancelled| {
+            let mut db = Database::read_with_busy_timeout(&database, Duration::ZERO)
+                .map_err(|_| Unavailable)?;
+            limit_query(&db, deadline, sql_steps, cancelled.clone());
+            let stopped = || Instant::now() >= deadline || cancelled.load(Ordering::Relaxed);
+            let value = work(&mut db, &stopped).map_err(|error| {
+                let wrong_surface = matches!(
+                    error.downcast_ref::<crate::study::Conflict>(),
+                    Some(crate::study::Conflict::ExternalAssessment)
+                );
+                if (reader.hides_read_errors() && !wrong_surface)
+                    || error.chain().any(|cause| {
+                        matches!(cause.downcast_ref::<rusqlite::Error>(),
                     Some(rusqlite::Error::SqliteFailure(detail, _)) if matches!(
                         detail.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked |
                         ErrorCode::OperationInterrupted))
-                })
-            {
-                Unavailable.into()
-            } else {
-                error
-            }
-        })?;
-        ensure!(!stopped(), Unavailable);
-        project(value, deadline, cancelled)
-    })
-    .await
+                    })
+                {
+                    Unavailable.into()
+                } else {
+                    error
+                }
+            })?;
+            ensure!(!stopped(), Unavailable);
+            project(value, deadline, cancelled)
+        })
+        .await
+    }
 }
 
 struct JsonBody {
@@ -211,16 +240,20 @@ async fn run<T: Send + 'static>(
     timeout: Duration,
     work: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    run_before(slot, Instant::now() + timeout, work).await
+    run_before(
+        slot.try_acquire().map_err(|_| Unavailable)?,
+        Instant::now() + timeout,
+        work,
+    )
+    .await
 }
 
 async fn run_before<T: Send + 'static>(
-    slot: &'static Semaphore,
+    permit: SemaphorePermit<'static>,
     deadline: Instant,
     work: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     ensure!(Instant::now() < deadline, Unavailable);
-    let permit = slot.try_acquire().map_err(|_| Unavailable)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
     let mut task = tokio::task::spawn_blocking(move || {

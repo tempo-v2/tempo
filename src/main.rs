@@ -2190,6 +2190,95 @@ mod preview_tests {
     }
 
     #[tokio::test]
+    async fn drill_commands_share_ingress_deadline_and_fence_session_replacement() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fixture.sqlite3");
+        let db = Database::init(&database)?;
+        let app = Arc::new(Runtime::new(
+            database,
+            writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(Path::new("."), port, app)).into_future());
+        let origin = format!("http://127.0.0.1:{port}/api");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let post = |path, body: &Value| {
+            client
+                .post(format!("{origin}/drill/{path}"))
+                .json(body)
+                .send()
+        };
+        let start = json!({"session_id":"11223344556677881122334455667788","color":"white","repertoire_id":"example"});
+
+        // Hold one incomplete request. The slot spans body reception for all
+        // commands, including stop, while the health route remains available.
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        stream.write_all(format!("POST /api/drill/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{").as_bytes()).await?;
+        let lane = optional_read::Reader::Drill.slot();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while lane.available_permits() == 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("Drill must acquire its slot before reading the whole body")?;
+        assert_eq!(
+            post("start", &start).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        client
+            .get(format!("{origin}/health"))
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut reply = String::new();
+        tokio::time::timeout(Duration::from_secs(1), stream.read_to_string(&mut reply)).await??;
+        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+
+        let first: Value = post("start", &start)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut old = json!({"session_id":first["session_id"],"incarnation":first["incarnation"],"revision":first["revision"]});
+        let advanced: Value = post("restart", &old)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(post("stop", &old).await?.status(), StatusCode::CONFLICT);
+        old["revision"] = advanced["revision"].clone();
+        post("stop", &old).await?.error_for_status()?;
+        post("stop", &old).await?.error_for_status()?;
+        let replacement: Value = post("start", &start)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_ne!(replacement["incarnation"], first["incarnation"]);
+        old["revision"] = replacement["revision"].clone();
+        for op in ["restart", "stop"] {
+            let response = post(op, &old).await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.json::<Value>().await?["code"],
+                "drill_session_expired"
+            );
+        }
+        assert_eq!(
+            post("start", &start).await?.json::<Value>().await?,
+            replacement
+        );
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn incomplete_pgn_receive_uses_only_its_route_slot() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("fixture.sqlite3");

@@ -5,7 +5,8 @@ use crate::{
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRef, State},
+    extract::{DefaultBodyLimit, FromRef, FromRequest, Request, State},
+    response::{IntoResponse, Response},
     routing::post,
 };
 use pgn_reader::shakmaty::{Chess, Position};
@@ -109,6 +110,7 @@ struct Start {
 }
 #[derive(Deserialize)]
 struct Cursor {
+    incarnation: String,
     session_id: String,
     revision: u64,
 }
@@ -117,10 +119,6 @@ struct Move {
     #[serde(flatten)]
     cursor: Cursor,
     uci: String,
-}
-#[derive(Deserialize)]
-struct Stop {
-    session_id: String,
 }
 #[derive(Clone, PartialEq)]
 enum Action {
@@ -131,6 +129,7 @@ enum Action {
 }
 #[derive(Clone, Serialize)]
 struct View {
+    incarnation: String,
     session_id: String,
     revision: u64,
     fen: String,
@@ -227,6 +226,7 @@ impl Session {
             preparing: None,
             prefix: Vec::new(),
             view: View {
+                incarnation: format!("{:032x}", rand::random::<u128>()),
                 session_id: id,
                 revision: 0,
                 fen: String::new(),
@@ -356,105 +356,178 @@ impl Session {
     }
 }
 
+// Acquire before the first body frame. SQL operations transfer the same permit
+// to their physical worker, which retains it after caller cancellation.
+struct Command<T> {
+    input: T,
+    admission: optional_read::Admission,
+    deadline: Instant,
+}
+
+impl<T: serde::de::DeserializeOwned + Send, S: Send + Sync> FromRequest<S> for Command<T> {
+    type Rejection = Response;
+    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        let deadline = Instant::now() + optional_read::DEADLINE;
+        let admission = optional_read::Admission::new(optional_read::Reader::Drill, deadline)
+            .map_err(|e| ApiError(e).into_response())?;
+        let Json(input) =
+            tokio::time::timeout_at(deadline.into(), Json::from_request(request, state))
+                .await
+                .map_err(|_| ApiError(optional_read::Unavailable.into()).into_response())?
+                .map_err(IntoResponse::into_response)?;
+        Ok(Self {
+            input,
+            admission,
+            deadline,
+        })
+    }
+}
+
+fn publish(state: &mut Option<Session>, next: Session, stopped: &dyn Fn() -> bool) -> Result<View> {
+    let view = next.view.clone();
+    ensure!(!stopped(), optional_read::Unavailable);
+    *state = Some(next);
+    Ok(view)
+}
+
 async fn start(
     State(service): State<Service>,
-    Json(source): Json<Start>,
-) -> Result<Json<View>, ApiError> {
+    Command {
+        input: source,
+        admission,
+        ..
+    }: Command<Start>,
+) -> Result<Response, ApiError> {
     if !matches!(source.color.as_str(), "white" | "black") || source.repertoire_id.is_empty() {
         return Err(ApiError(anyhow::anyhow!("Invalid repertoire")));
     }
     let slot = service.slot(&source.session_id, true).map_err(ApiError)?;
-    optional_read::read_value(
-        optional_read::Reader::Drill,
-        service.database,
-        move |db, _| {
-            let mut saved = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
-            let tx = db.transaction()?;
-            let rep = source.repertoire_id.clone();
-            let color = source.color.clone();
-            let read = Read {
-                draw: rand::random,
-                db: &tx,
-                repertoire: &rep,
-                color: &color,
-            };
-            if let Some(existing) = saved.as_mut() {
-                ensure!(
-                    existing.source.repertoire_id == rep && existing.source.color == source.color,
-                    Conflict::Revision
-                );
-                if let Some(root) = &existing.root {
-                    if !read.current(root)? {
-                        let mut next = existing.clone();
-                        next.reset(&read)?;
-                        next.view.revision += 1;
-                        next.last_action = None;
-                        *existing = next;
+    admission
+        .project(
+            service.database,
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let mut saved = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
+                let tx = db.transaction()?;
+                let rep = source.repertoire_id.clone();
+                let color = source.color.clone();
+                let read = Read {
+                    draw: rand::random,
+                    db: &tx,
+                    repertoire: &rep,
+                    color: &color,
+                };
+                if let Some(existing) = saved.as_mut() {
+                    ensure!(
+                        existing.source.repertoire_id == rep
+                            && existing.source.color == source.color,
+                        Conflict::Revision
+                    );
+                    if let Some(root) = &existing.root {
+                        if !read.current(root)? {
+                            let mut next = existing.clone();
+                            next.reset(&read)?;
+                            next.view.revision += 1;
+                            next.last_action = None;
+                            return publish(&mut saved, next, stopped);
+                        }
                     }
+                    return Ok(existing.view.clone());
                 }
-                return Ok(existing.view.clone());
-            }
-            let id = source.session_id.clone();
-            let session = Session::new(&read, source, id.clone())?;
-            let view = session.view.clone();
-            *saved = Some(session);
-            Ok(view)
-        },
-    )
-    .await
-    .map(Json)
-    .map_err(ApiError)
+                let id = source.session_id.clone();
+                publish(&mut saved, Session::new(&read, source, id)?, stopped)
+            },
+            optional_read::encode,
+        )
+        .await
+        .map(crate::application::json_view)
+        .map_err(ApiError)
 }
-async fn run(service: Service, cursor: Cursor, action: Action) -> Result<Json<View>, ApiError> {
+async fn run(
+    service: Service,
+    admission: optional_read::Admission,
+    cursor: Cursor,
+    action: Action,
+) -> Result<Response, ApiError> {
     let slot = service.slot(&cursor.session_id, false).map_err(ApiError)?;
-    optional_read::read_value(
-        optional_read::Reader::Drill,
-        service.database,
-        move |db, _| {
-            let mut state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
-            let saved = state.as_mut().ok_or(Conflict::Expired)?;
-            let mut next = saved.clone();
-            let tx = db.transaction()?;
-            let read = Read {
-                draw: rand::random,
-                db: &tx,
-                repertoire: &saved.source.repertoire_id,
-                color: &saved.source.color,
-            };
-            next.execute(&read, cursor.revision, action)?;
+    admission
+        .project(
+            service.database,
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let mut state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
+                let saved = state.as_mut().ok_or(Conflict::Expired)?;
+                ensure!(
+                    saved.view.incarnation == cursor.incarnation,
+                    Conflict::Expired
+                );
+                let mut next = saved.clone();
+                let tx = db.transaction()?;
+                let read = Read {
+                    draw: rand::random,
+                    db: &tx,
+                    repertoire: &saved.source.repertoire_id,
+                    color: &saved.source.color,
+                };
+                next.execute(&read, cursor.revision, action)?;
 
-            let view = next.view.clone();
-            *saved = next;
-            Ok(view)
-        },
+                publish(&mut state, next, stopped)
+            },
+            optional_read::encode,
+        )
+        .await
+        .map(crate::application::json_view)
+        .map_err(ApiError)
+}
+async fn play(State(s): State<Service>, cmd: Command<Move>) -> Result<Response, ApiError> {
+    run(
+        s,
+        cmd.admission,
+        cmd.input.cursor,
+        Action::Move(cmd.input.uci),
     )
     .await
-    .map(Json)
-    .map_err(ApiError)
 }
-async fn play(State(s): State<Service>, Json(m): Json<Move>) -> Result<Json<View>, ApiError> {
-    run(s, m.cursor, Action::Move(m.uci)).await
+async fn reveal(State(s): State<Service>, cmd: Command<Cursor>) -> Result<Response, ApiError> {
+    run(s, cmd.admission, cmd.input, Action::Reveal).await
 }
-async fn reveal(State(s): State<Service>, Json(c): Json<Cursor>) -> Result<Json<View>, ApiError> {
-    run(s, c, Action::Reveal).await
-}
-async fn restart(State(s): State<Service>, Json(c): Json<Cursor>) -> Result<Json<View>, ApiError> {
-    run(s, c, Action::Restart).await
+async fn restart(State(s): State<Service>, cmd: Command<Cursor>) -> Result<Response, ApiError> {
+    run(s, cmd.admission, cmd.input, Action::Restart).await
 }
 async fn continue_page(
     State(s): State<Service>,
-    Json(c): Json<Cursor>,
-) -> Result<Json<View>, ApiError> {
-    run(s, c, Action::Continue).await
+    cmd: Command<Cursor>,
+) -> Result<Response, ApiError> {
+    run(s, cmd.admission, cmd.input, Action::Continue).await
 }
 async fn stop(
     State(s): State<Service>,
-    Json(cmd): Json<Stop>,
+    cmd: Command<Cursor>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.sessions
+    let mut slots = s
+        .sessions
         .try_lock()
-        .map_err(|_| ApiError(optional_read::Unavailable.into()))?
-        .remove(&cmd.session_id);
+        .map_err(|_| ApiError(optional_read::Unavailable.into()))?;
+    let cursor = &cmd.input;
+    if let Some(slot) = slots.get(&cursor.session_id) {
+        let state = slot
+            .state
+            .try_lock()
+            .map_err(|_| ApiError(optional_read::Unavailable.into()))?;
+        let session = state
+            .as_ref()
+            .ok_or_else(|| ApiError(Conflict::Expired.into()))?;
+        if session.view.incarnation != cursor.incarnation {
+            return Err(ApiError(Conflict::Expired.into()));
+        }
+        if session.view.revision != cursor.revision {
+            return Err(ApiError(Conflict::Revision.into()));
+        }
+    }
+    if Instant::now() >= cmd.deadline {
+        return Err(ApiError(optional_read::Unavailable.into()));
+    }
+    slots.remove(&cursor.session_id);
     Ok(Json(serde_json::json!({"stopped":true})))
 }
 
@@ -519,6 +592,11 @@ mod tests {
         s.execute(&read, 2, Action::Reveal)?;
         assert_eq!(s.view.revealed_uci.as_deref(), Some("e2e4"));
         let play = Action::Move("e2e4".into());
+        let mut late = s.clone();
+        late.execute(&read, 3, play.clone())?;
+        let mut issued = Some(s.clone());
+        assert!(publish(&mut issued, late, &|| true).is_err());
+        assert_eq!(issued.unwrap().view.revision, 3);
         s.execute(&read, 3, play.clone())?;
         let first = serde_json::to_value(&s.view)?;
         assert!(matches!(s.view.last_move.as_deref(), Some("e7e5" | "c7c5")));
