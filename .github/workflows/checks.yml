@@ -66,6 +66,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: '1.98.1'
       - run: node tools/qualify_tactic_import.cjs target/debug/tempo target/debug/tempo-tactic-worker /usr/games/stockfish
+      - run: node tools/qualify_repertoire_consistency.cjs target/debug/tempo target/debug/tempo-tactic-worker /usr/games/stockfish
       - name: Check out the schema-37 repair predecessor
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

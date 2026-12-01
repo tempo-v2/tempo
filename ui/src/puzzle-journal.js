@@ -103,7 +103,11 @@ export async function importPuzzleCommand(scope, dataset, decision) {
   }
   if (dataset && command?.intent?.dataset !== dataset) return;
   if (decision && (command.intent.play !== decision.play || command.intent.step !== decision.step)) return;
-  await savePuzzleCommand(scope, command);
+  try { await savePuzzleCommand(scope, command, scope === "study"); }
+  catch (error) {
+    if (error instanceof SavedStudyDecision) return;
+    throw error;
+  }
   if (sessionStorage.getItem(key) === previous) sessionStorage.removeItem(key);
 }
 

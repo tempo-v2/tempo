@@ -43,6 +43,7 @@ mod providers;
 mod puzzle_repair;
 mod queue;
 mod queue_store;
+mod repertoire_consistency;
 mod repertoire_similarity;
 mod review;
 mod scanner;
@@ -196,7 +197,15 @@ impl IntoResponse for ApiError {
             return (status, Json(json!({"code":error,"error":message}))).into_response();
         }
 
-        if self.0.is::<gap_edit::Stale>() {
+        if let Some(error) = self.0.downcast_ref::<repertoire_consistency::Rejected>() {
+            use repertoire_consistency::Rejected::*;
+            let (status, code) = match error {
+                Invalid => (StatusCode::BAD_REQUEST, "invalid_repertoire_review"),
+                Stale => (StatusCode::CONFLICT, "stale_repertoire_review"),
+            };
+            return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
+        }
+        if self.0.is::<catalog::Stale>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"stale_gap","error":self.0.to_string()})),
@@ -234,6 +243,13 @@ impl IntoResponse for ApiError {
                     "code":"replacement_preview_unavailable", "reason":error.reason(), "error":error.to_string()
                 })),
             ).into_response();
+        }
+        if self.0.is::<opening_replacement::SourceWouldDisappear>() {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"code":"review_source_would_disappear","error":self.0.to_string()})),
+            )
+                .into_response();
         }
         if self.0.is::<opening_replacement::OverBudget>() {
             return (
@@ -509,8 +525,13 @@ async fn capture_context(State(api): State<application::CaptureContext>) -> View
     api.read().await
 }
 
-async fn application_context(State(api): State<application::ApplicationContext>) -> ViewResult {
-    api.application_context().await
+async fn application_context(
+    State(api): State<application::ApplicationContext>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.application_context().await.into_response(),
+    )
 }
 
 async fn prepare_book_misses(
@@ -716,8 +737,11 @@ async fn save_opening_playback_settings(
     api.save(settings).await
 }
 
-async fn current(State(api): State<application::Current>) -> ViewResult {
-    api.current().await
+async fn current(State(api): State<application::Current>) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.current().await.into_response(),
+    )
 }
 async fn opening_handoff(
     State(api): State<application::OpeningHandoff>,
@@ -1177,6 +1201,30 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             get(http_analysis::gap_save_progress),
         )
         .route("/api/openings", get(openings).post(save_opening))
+        .route(
+            "/api/openings/consistency/context",
+            get(http_analysis::repertoire_review_context),
+        )
+        .route(
+            "/api/openings/consistency/scan",
+            post(http_analysis::repertoire_review_scan).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/routes",
+            post(http_analysis::repertoire_review_routes).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/engine",
+            post(http_analysis::repertoire_review_engine).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/preview",
+            post(http_analysis::repertoire_review_preview).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/save",
+            post(http_analysis::repertoire_review_save).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/api/openings/repertoires", get(repertoires))
         .route("/api/openings/repertoires/{id}/{color}", get(repertoire))
         .route(

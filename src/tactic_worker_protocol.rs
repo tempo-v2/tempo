@@ -150,12 +150,15 @@ pub struct EngineRequest {
     pub mode: EngineMode,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineMode {
     #[default]
     TopFive,
     ScoredRoots,
+    CompareReplies {
+        moves: [String; 2],
+    },
     QuickRoots {
         remaining_ms: u16,
     },
@@ -164,6 +167,29 @@ impl EngineMode {
     fn is_default(&self) -> bool {
         matches!(self, Self::TopFive)
     }
+}
+
+pub const REPLY_COMPARISON_DEPTH: u8 = 8;
+pub const REPLY_COMPARISON_PLIES: usize = 5;
+
+#[derive(Deserialize, Serialize)]
+pub struct ReplyLine {
+    pub first_move: String,
+    pub score: Score,
+    pub variation: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReplyComparison {
+    Evaluated {
+        engine: String,
+        depth: u8,
+        best: Root,
+        lines: Vec<ReplyLine>,
+    },
+    Busy,
+    Unavailable,
 }
 
 #[derive(Deserialize, Serialize)]

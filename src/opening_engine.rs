@@ -120,6 +120,28 @@ pub async fn evaluate(
         })
 }
 
+/// Evaluate both authored replies with the best legal root as a baseline.
+pub async fn compare_replies(
+    endpoint: Option<&Endpoint>,
+    fen: String,
+    moves: [String; 2],
+    deadline: Instant,
+) -> wire::ReplyComparison {
+    forward(
+        endpoint,
+        wire::EngineRequest {
+            fen,
+            mode: wire::EngineMode::CompareReplies { moves },
+        },
+        deadline.min(Instant::now() + Duration::from_secs(5)),
+    )
+    .await
+    .unwrap_or_else(|failure| match failure {
+        wire::QuickRootsReply::Busy => wire::ReplyComparison::Busy,
+        _ => wire::ReplyComparison::Unavailable,
+    })
+}
+
 /// Request scoped quick evidence using the caller's original operation deadline.
 pub async fn quick_roots(
     endpoint: Option<&Endpoint>,

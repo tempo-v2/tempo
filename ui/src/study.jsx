@@ -302,10 +302,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       document.removeEventListener("visibilitychange", schedule);
     };
   }, [error, preparationIdentity, pending, overlayOpen]);
-  function invalidateDataset(dataset) {
-    if (!mounted.current || recoveryBasis.current !== dataset || staleBasis.current?.dataset === dataset) return;
-    staleBasis.current = { dataset };
-    setStaleDataset(dataset);
+  function invalidateDataset(dataset, autoRefresh = false) {
+    if (!mounted.current || recoveryBasis.current !== dataset) return;
+    const known = staleBasis.current;
+    if (known?.dataset === dataset && (!autoRefresh || known.autoRefresh)) return;
+    const stale = { dataset, autoRefresh };
+    staleBasis.current = stale;
+    setStaleDataset(stale);
   }
   function clearStaleDataset() {
     staleBasis.current = null;
@@ -498,6 +501,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     }
     recoveryPass.current = true;
     const cursors = recoveryCursors.current;
+    const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
     let failure = null;
     try {
       const recover = async (kind, read, applies, deliver, prepare) => {
@@ -519,14 +523,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       };
       await recover("answer", after => nextSavedAnswer(dataset, after),
         entry => answerDecision(shownCard.current, entry),
-        entry => deliverAnswer(entry, undefined, invalidateDataset), () => importPredecessorAnswer(dataset));
+        entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery), () => importPredecessorAnswer(dataset));
       await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset),
         entry => puzzleDecision(shownCard.current, entry.command.intent),
-        entry => deliverPuzzleCommand("study", entry.command, undefined, invalidateDataset),
+        entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
         () => importPuzzleCommand("study", dataset));
       await recover("opening", after => nextOpeningAction(dataset, after),
         entry => openingDecision(shownCard.current, entry.intent),
-        entry => deliverOpeningAction(entry, true, invalidateDataset));
+        entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery));
       if (canDeliver()) {
         const leave = await savedOpeningLeave(dataset);
         if (!leave || !canDeliver()) return;
@@ -544,7 +548,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
         else setQueuedNext({ leave });
       }
     } catch (error) {
-      if (error.code === "stale_dataset") invalidateDataset(dataset);
+      if (error.code === "stale_dataset") refreshDatasetAfterRecovery(dataset);
       else failure ??= error;
     } finally {
       recoveryPass.current = false;
@@ -578,7 +582,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   useEffect(() => { void run(resumeStudy); }, []);
   const refreshStaleDataset = useEffectEvent(() => { void run(resumeStudy); });
   useEffect(() => {
-    if (staleDataset && !pending && !error) refreshStaleDataset();
+    if (staleDataset?.autoRefresh && !pending && !error) refreshStaleDataset();
   }, [staleDataset, pending, error]);
   const correctSingle = card?.result?.rating === "Good";
   useSuccessContinuation(correctSingle ? attemptKey : null, pending || overlayOpen || Boolean(error || staleDataset),
