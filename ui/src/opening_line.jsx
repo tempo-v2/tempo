@@ -320,8 +320,8 @@ export function OpeningLineBoard({
     if (held) sounds.cancel();
   }, [held, sounds]);
   useLayoutEffect(() => {
-    if (correction && !held) openingHeader.current?.scrollIntoView({ block: "nearest" });
-  }, [correction, held, line.revision]);
+    if (!locked && !document.hidden) openingHeader.current?.scrollIntoView({ block: "nearest" });
+  }, [locked, line.revision]);
 
   useLayoutEffect(() => {
     if (held || (!cursor.moving && (!canStage || !cursor.steps.length || blocked))) return;
@@ -338,6 +338,7 @@ export function OpeningLineBoard({
     } else {
       timer = setTimeout(() => {
         if (document.hidden) return;
+        openingHeader.current?.scrollIntoView({ block: "nearest" });
         const [step, ...steps] = cursor.steps;
         if (step.cue) sounds.play(step.cue);
         setCursor({ ...cursor, ...step, steps, moving: true });
@@ -379,7 +380,7 @@ export function OpeningLineBoard({
   const acceptMove = movement => {
     if (locked || submittedCard.current === card || (correction && movement !== line.guide)) return;
     submittedCard.current = card;
-    if (correction) openingHeader.current?.scrollIntoView({ block: "nearest" });
+    openingHeader.current?.scrollIntoView({ block: "nearest" });
     const [step] = playbackSteps(card.fen, [movement], card.color);
     sounds.play(step.cue);
     setCursor({ ...cursor, ...step, moving: true, submitted: card });

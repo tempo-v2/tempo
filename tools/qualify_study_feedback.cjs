@@ -126,7 +126,7 @@ async function mounted(browser, surface, fixture, test) {
       if (handler) return handler(route, intent);
     } else {
       reads.push(pathname);
-      if (pathname === "/api/study") return route.fulfill({ json: fixture.card });
+      if (pathname === "/api/study") return fixture.current ? fixture.current(route) : route.fulfill({ json: fixture.card });
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
       } });
@@ -387,31 +387,157 @@ const cases = [
       assert.equal(writes.length, 1, "A committed acknowledgement survives reload");
     });
   }]),
-  ["opening_unlabelled_arrival", async (browser, surface) => {
+  ...[
+    ["opening_unlabelled_arrival", true],
+    ["opening_compact_refresh_arrival", true, { width: 320, height: 568 }],
+    ["opening_compact_refresh_prompt", false, { width: 320, height: 568 }],
+  ].map(([name, arrival, viewport]) => [name, async (browser, surface) => {
     const start = new Chess();
     const arrive = new Chess();
     play(arrive, "e2e4");
     const card = openingCard(arrive.fen());
     card.color = "black";
-    Object.assign(card.opening, { repertoire_label: undefined, arrival: { fen: start.fen(), moves: ["e2e4"] } });
+    card.opening.repertoire_label = undefined;
+    if (arrival) card.opening.arrival = { fen: start.fen(), moves: ["e2e4"] };
     const fixture = { card };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      await button(page, "Refresh exercise").waitFor();
-      await page.waitForTimeout(350);
-      assert.ok(await page.locator("cg-board").evaluate(board =>
-        Array.from(board.querySelectorAll("piece")).some(node => node.cgKey === "e2" && node.cgPiece === "white pawn")),
-      "The board must hold the unlabelled arrival at its starting position");
+      const refresh = button(page, "Refresh exercise");
+      await refresh.waitFor();
+      if (arrival) {
+        await page.waitForTimeout(350);
+        await boardMatches(page, start);
+      } else {
+        await boardMatches(page, arrive);
+        await page.waitForFunction(() => {
+          const board = document.querySelector("cg-board");
+          const pawn = Array.from(board.querySelectorAll("piece"))
+            .find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
+          const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
+          return Math.abs(distance - 3) < .005;
+        });
+      }
       assert.ok(await button(page, "Reveal answer").isDisabled());
       assert.ok(await button(page, "Leave line").isEnabled());
       assert.equal(writes.length, 0);
       fixture.card = { ...card, opening: { ...card.opening, repertoire_label: "Test repertoire" } };
-      await button(page, "Refresh exercise").click();
-      await page.getByRole("heading", { name: "Test repertoire · Black", exact: true }).waitFor();
+      if (viewport) {
+        await refresh.scrollIntoViewIfNeeded();
+        assert.ok(await page.evaluate(() => document.querySelector(".opening-board-heading").getBoundingClientRect().top < 0),
+          "The real below-board Refresh control has scrolled the heading offscreen");
+        await page.evaluate(() => {
+          window.openingArrivalFrames = [];
+          const sample = () => {
+            const board = document.querySelector("cg-board");
+            const pawn = Array.from(board.querySelectorAll("piece")).find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
+            if (pawn) {
+              const boardWidth = board.getBoundingClientRect().width;
+              const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (boardWidth / 8);
+              if (distance > 1.01 && distance < 2.99) {
+                const heading = document.querySelector(".opening-repertoire-heading");
+                const headingBox = heading.getBoundingClientRect();
+                const pawnBox = pawn.getBoundingClientRect();
+                window.openingArrivalFrames.push({
+                  label: heading.textContent,
+                  headingVisible: headingBox.top >= 0 && headingBox.bottom <= visualViewport.height,
+                  pawnVisible: pawnBox.top >= 0 && pawnBox.bottom <= visualViewport.height,
+                });
+              }
+            }
+            window.openingArrivalFrame = requestAnimationFrame(sample);
+          };
+          sample();
+        });
+        await refresh.tap();
+      } else {
+        await refresh.click();
+      }
+      const heading = page.getByRole("heading", { name: "Test repertoire · Black", exact: true });
+      await heading.waitFor();
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await boardMatches(page, arrive);
+      if (viewport) {
+        const frames = await page.evaluate(() => {
+          cancelAnimationFrame(window.openingArrivalFrame);
+          return window.openingArrivalFrames;
+        });
+        if (arrival) {
+          assert.ok(frames.length, "Observe the actual intermediate arrival frames");
+          assert.ok(frames.every(({ label, headingVisible, pawnVisible }) =>
+            label === "Test repertoire · Black" && headingVisible && pawnVisible), JSON.stringify(frames));
+        } else {
+          assert.deepEqual(frames, [], "Refreshing the label of a settled prompt does not move the board");
+        }
+        const headingBox = await heading.boundingBox();
+        assert.ok(headingBox.y >= 0 && headingBox.y + headingBox.height <= viewport.height,
+          "The full repertoire heading is in the initial answerable viewport");
+      }
       assert.equal(writes.length, 0);
     });
-  }],
+  }, viewport]),
+  ...["manual", "receipt"].map(source => [`opening_failed_${source}_label_refresh`, async (browser, surface) => {
+    const manual = source === "manual";
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen, "recall");
+    const accepted = openingSuccess(card, route);
+    const legacy = { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } };
+    const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
+      opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
+    const refreshStarted = Promise.withResolvers();
+    const finishRefresh = Promise.withResolvers();
+    let reads = 0;
+    const fixture = {
+      card: manual ? { ...card, opening: { ...card.opening, repertoire_label: undefined } } : card,
+      current: async route => {
+        if (++reads === 2) {
+          refreshStarted.resolve();
+          await finishRefresh.promise;
+          return route.fulfill({ status: 503, json: { error: "Catalog temporarily unavailable" } });
+        }
+        return route.fulfill({ json: fixture.card });
+      },
+      posts: {
+        "/api/study/next": route => route.fulfill({ json: single() }),
+        "/api/study/opening-line": (route, intent) => {
+          if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
+          if (intent.action.kind === "advance") return route.fulfill({ json: { ...intent, view: next } });
+          assert.deepEqual(intent.action, { kind: "play", movement: "e2e4" });
+          fixture.card = accepted;
+          return route.fulfill({ json: { ...intent, view: legacy } });
+        },
+      },
+    };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const leave = button(page, "Leave line");
+      const reveal = button(page, "Reveal answer");
+      try {
+        if (manual) await button(page, "Refresh exercise").click();
+        else {
+          await reveal.and(page.locator(":enabled")).waitFor();
+          await move(page, "e2e4");
+        }
+        await refreshStarted.promise;
+        assert.ok(await leave.isDisabled(), "The in-flight read holds exit until it settles");
+      } finally {
+        finishRefresh.resolve();
+      }
+      await page.getByRole("alert").waitFor();
+      assert.ok(await reveal.isDisabled(), "A failed read cannot make the board interactive");
+      if (manual) {
+        assert.ok(await leave.isEnabled(), "A failed manual label refresh leaves exit available");
+        assert.ok(await button(page, "Refresh exercise").isEnabled());
+        await leave.click();
+        await reveal.and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), ["leave", "/api/study/next"]);
+      } else {
+        assert.ok(await leave.isDisabled(), "Current recovery after an accepted command holds exit");
+        await button(page, "Retry").click();
+        await reveal.and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play", "advance"],
+          "Recover using a read and the next action, with exactly one submission");
+      }
+      assert.equal(reads, manual ? 2 : 3);
+    });
+  }]),
   ...[
     ["opening_label_lost_during_motion", [], "e2e4"],
     ["opening_compact_correction_heading", [], "e2e4", { width: 320, height: 568 }],
