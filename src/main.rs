@@ -1189,7 +1189,6 @@ async fn wait_for_shutdown(mut signal: tokio::sync::watch::Receiver<bool>) {
 
 fn router(path: &Path, port: u16, app: App) -> Router {
     common_routes(&app)
-        .merge(drill::routes())
         .route("/api/coverage", post(http_analysis::start_coverage))
         .route("/api/coverage/{id}", get(http_analysis::coverage_report))
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
@@ -1247,7 +1246,6 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             "/api/openings/consistency/save",
             post(http_analysis::repertoire_review_save).layer(DefaultBodyLimit::max(2048)),
         )
-        .route("/api/openings/repertoires", get(repertoires))
         .route("/api/openings/repertoires/{id}/{color}", get(repertoire))
         .route(
             "/api/openings/similar-moves",
@@ -1346,6 +1344,8 @@ fn private_router(path: &Path, access: private_web::Access, app: App) -> Router 
 
 fn common_routes(app: &App) -> Router<App> {
     Router::new()
+        .merge(drill::routes())
+        .route("/api/openings/repertoires", get(repertoires))
         .route(
             "/api/settings/opening-playback",
             get(opening_playback_settings),

@@ -20,7 +20,7 @@ const piano = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "
 const knights = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5", "e1g1", "d7d6", "b1c3"];
 const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6", "c1e3"];
 const exercisePath = "**/api/study/opening-line";
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill"];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games"];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -251,7 +251,7 @@ async function journey(browser, name, mobile) {
     await page.addInitScript(drill => {
       localStorage.setItem("tempo-v2-board-sounds", "false");
       if (drill) localStorage.setItem("tempo-v2-piece-glide-ms", "500");
-    }, name === "drill");
+    }, name === "drill" || name === "drill-without-games");
     const commands = [], forbidden = [], faults = [], wrongViews = [];
     page.on("pageerror", error => faults.push(error.message));
     page.on("request", request => {
@@ -380,20 +380,72 @@ async function journey(browser, name, mobile) {
       }
       await page.goto(origin);
       await page.getByRole("heading", { name: "Context qualification", exact: true }).waitFor();
+      if (name === "drill-without-games") {
+        const rep = await api("openings/repertoires").then(rows => rows[0].id);
+        await api("openings", {
+          name: "Second opponent reply", color: "white", source_opening: rep,
+          route: { fen: "", moves: ["e2e4", "c7c5", "g1f3"] },
+        });
+        sqlite(database, `con.execute("INSERT OR IGNORE INTO learning SELECT id,1,1,1,2 FROM active_cards WHERE kind='opening'")
+con.execute("DROP TABLE drill_game_misses")
+print('null')`);
+        const before = snapshot(database);
+        const press = locator => mobile ? locator.tap() : locator.click();
+        await press(button(page, "Drill"));
+        await press(page.getByRole("button", { name: /Context qualification.*white/ }));
+        await page.getByText("Your move.", { exact: true }).waitFor();
+        const accepted = page.waitForResponse(response => response.url().endsWith("/api/drill/move"));
+        await move(page, "e2e4", mobile);
+        const response = await accepted;
+        assert.equal(response.status(), 200, await response.text());
+        const view = await response.json();
+        assert.equal(view.status, "playing");
+        assert.deepEqual(view.playback.moves, ["e2e4", view.last_move]);
+        assert.ok(["e7e5", "c7c5"].includes(view.last_move));
+        await sameBoard(page, position(view.playback.moves));
+        await button(page, "Show move").and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(snapshot(database), before);
+        assert.deepEqual(faults, []);
+        return;
+      }
       if (name === "drill") {
         await api("settings/opening-playback", { delay_ms: 500 });
         const pauseReads = [];
         page.on("response", response => {
           if (response.url().endsWith("/api/settings/opening-playback") && response.ok()) pauseReads.push(response);
         });
-        await button(page, "Drill").click();
-        await page.getByRole("button", {name: /Context qualification.*white/}).click();
+        const press = locator => mobile ? locator.tap() : locator.click();
+        const select = name => press(page.getByRole("button", { name }));
+        const drillCalls = [];
+        const nav = page.getByRole("navigation", { name: "Main navigation" });
+        if (mobile) {
+          assert.deepEqual(await nav.getByRole("button").allTextContents(), ["Study", "Drill", "Tactics", "Settings"]);
+          const unauthorized = await page.request.post(origin + "/api/drill/start", { data: {} });
+          assert.equal(unauthorized.status(), 403);
+        }
+        const recordDrillCall = request => {
+          const endpoint = new URL(request.url()).pathname;
+          if (endpoint.startsWith("/api/")) drillCalls.push(request.method() + " " + endpoint);
+        };
+        const pauseRead = page.waitForResponse(response => response.url().endsWith("/api/settings/opening-playback"));
+        page.on("request", recordDrillCall);
+        await press(button(nav, "Drill"));
+        assert.equal((await (await pauseRead).json()).delay_ms, 500);
+        assert.equal(await button(nav, "Drill").getAttribute("aria-current"), "page");
+        await select(/Context qualification.*white/);
         await page.getByText("Your move.", { exact: true }).waitFor();
+        if (mobile) {
+          await page.setViewportSize({ width: 320, height: 640 });
+          const board = await page.locator("cg-board").boundingBox();
+          assert.ok(board.x >= 0 && board.x + board.width <= 320);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+          await page.setViewportSize({ width: 390, height: 844 });
+        }
         const before = snapshot(database);
-        await move(page, "d2d4", false);
+        await move(page, "d2d4", mobile);
         await page.getByText("Try again.", { exact: true }).waitFor();
         await sameBoard(page, new Chess());
-        await button(page, "Show move").click();
+        await press(button(page, "Show move"));
         await page.getByText("Play e4", { exact: true }).waitFor();
         const previews = [["e2", "e4"], ["e7", "e5"]];
         await trackDrillMotion(page, previews);
@@ -406,7 +458,7 @@ async function journey(browser, name, mobile) {
           await releaseMove.promise;
           await intercepted.abort();
         }, { times: 1 });
-        await move(page, route[0], false);
+        await move(page, route[0], mobile);
         const lost = await accepted.promise;
         // A network response is still withheld after the server has accepted
         // the move. The real board must keep the learner's committed drop.
@@ -420,7 +472,7 @@ async function journey(browser, name, mobile) {
         await button(page, "Retry").waitFor();
         await sameBoard(page, position(route, 1));
         const replayed = page.waitForResponse(response => response.url().endsWith("/api/drill/move"));
-        await button(page, "Retry").click();
+        await press(button(page, "Retry"));
         const recovered = await replayed;
         assert.deepEqual(recovered.request().postDataJSON(), lost.command);
         assert.deepEqual(await recovered.json(), lost.view);
@@ -451,7 +503,7 @@ async function journey(browser, name, mobile) {
         for (const ply of [2, 4, 6]) {
           await sameBoard(page, position(route, ply));
           await button(page, "Show move").and(page.locator(":enabled")).waitFor();
-          await move(page, route[ply], false);
+          await move(page, route[ply], mobile);
         }
         await page.getByText("Line complete", { exact: true }).waitFor();
         const completed = Date.now();
@@ -462,15 +514,15 @@ async function journey(browser, name, mobile) {
         assert.deepEqual(snapshot(database), before);
         // A queued but unintroduced root cuts off even introduced descendants.
         sqlite(database, "con.execute('DELETE FROM learning WHERE card_id=?',(v[0],))\nprint('null')", [seed.prefix[0]]);
-        await button(page, "Restart line").click();
+        await press(button(page, "Restart line"));
         await page.getByText("Introduce an opening move in Study to start drilling this repertoire.").waitFor();
         const black = await api("openings", { name: "Black drill", color: "black", route: { fen: "", moves: ["e2e4","c7c5"] } });
         await api("openings", { name: "Queen pawn", color: "black", source_opening: black.id, route: { fen: "", moves: ["d2d4","d7d5"] } });
         sqlite(database, "con.execute(\"INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE color='black' AND kind='opening'\")\nprint('null')");
-        await button(page, "Stop").click();
+        await press(button(page, "Stop"));
         await trackDrillMotion(page, [["d2", "d4"], ["e2", "e4"]]);
         const blackStart = page.waitForResponse(r => r.url().endsWith("/api/drill/start"));
-        await page.getByRole("button", {name: /\(black\)/}).click();
+        await select(/\(black\)/);
         const blackView = await (await blackStart).json();
         assert.equal(blackView.color, "black");
         assert.ok(["d2d4","e2e4"].includes(blackView.last_move));
@@ -485,7 +537,7 @@ async function journey(browser, name, mobile) {
         });
         assertMonotonePly(arrival.map(frame => frame.ranks[Number(blackView.last_move === "e2e4")]), 1, 3);
         assert.ok(arrival.filter(frame => frame.animating).every(frame => frame.locked));
-        await move(page, blackView.last_move === "d2d4" ? "d7d5" : "c7c5", false, true);
+        await move(page, blackView.last_move === "d2d4" ? "d7d5" : "c7c5", mobile, true);
         await page.getByText("Line complete", { exact: true }).waitFor();
         const promotionFen = "1r5k/P7/8/8/8/8/8/7K w - - 0 1";
         const promotion = await api("openings", {
@@ -493,8 +545,8 @@ async function journey(browser, name, mobile) {
         });
         sqlite(database, `con.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM active_cards WHERE repertoire_id=?",(v,))
 print('null')`, promotion.id);
-        await button(page, "Stop").click();
-        await page.getByRole("button", {name: /Promotion drill.*white/}).click();
+        await press(button(page, "Stop"));
+        await select(/Promotion drill.*white/);
         await button(page, "Show move").and(page.locator(":enabled")).waitFor();
         const promotionReceived = Promise.withResolvers();
         const releasePromotion = Promise.withResolvers();
@@ -505,8 +557,8 @@ print('null')`, promotion.id);
           await intercepted.fulfill({ response });
         }, { times: 1 });
         try {
-          await move(page, "a7b8", false);
-          await button(page, "Knight").click();
+          await move(page, "a7b8", mobile);
+          await press(button(page, "Knight"));
           assert.equal((await promotionReceived.promise).status, "complete");
           const promoted = new Chess(promotionFen);
           promoted.move({ from: "a7", to: "b8", promotion: "n" });
@@ -518,7 +570,7 @@ print('null')`, promotion.id);
           releasePromotion.resolve();
         }
         await page.getByText("Line complete", { exact: true }).waitFor();
-        await button(page, "Stop").click();
+        await press(button(page, "Stop"));
         // Leave while the server has started a session but its view is in transit.
         let releaseStart, receivedStart;
         const release = new Promise(resolve => { releaseStart = resolve; });
@@ -529,11 +581,13 @@ print('null')`, promotion.id);
           await release;
           await intercepted.fulfill({ response });
         }, { times: 1 });
-        await page.getByRole("button", {name: /Context qualification.*white/}).click();
+        await select(/Context qualification.*white/);
         const delayed = await received;
         const closed = page.waitForResponse(response => response.url().endsWith("/api/drill/stop")
           && response.request().postDataJSON().session_id === delayed.session_id);
-        await button(page, "Stop").click();
+        page.off("request", recordDrillCall);
+        assert.deepEqual(drillCalls.filter(call => !/^(GET \/api\/(openings\/repertoires|settings\/opening-playback)|POST \/api\/drill\/(start|move|reveal|restart|continue|stop))$/.test(call)), []);
+        await press(button(nav, "Study"));
         releaseStart();
         const closeResponse = await closed;
         assert.equal(closeResponse.status(), 200);
@@ -646,7 +700,6 @@ print('null')`, promotion.id);
   let passed = 0;
   try {
     for (const mobile of [false, true]) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
-      if (name === "drill" && mobile) continue;
       await journey(browser, name, mobile);
       passed++;
       console.log(`PASS ${mobile ? "private-mobile" : "desktop"}: ${name}`);
