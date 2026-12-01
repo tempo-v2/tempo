@@ -234,7 +234,11 @@ mod tests {
         db.execute_batch(
             "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id)
             VALUES ('legacy','opening','Retained','black','initial','legacy','[]','legacy');
-            INSERT INTO learning VALUES ('legacy',1,1,1,2)",
+            INSERT INTO learning VALUES ('legacy',1,1,1,2);
+            INSERT INTO cards(id,kind,title,color,fen,position_id,answers,answer_version,repertoire_id)
+            VALUES ('unowned','opening','Retained','black','initial','unowned','[]','v1','old');
+            UPDATE cards SET repertoire_id=NULL WHERE id='unowned';
+            INSERT INTO learning VALUES ('unowned',1,1,1,2)",
         )?;
         drop(db);
         Database::migrate_games(&path)?;
@@ -258,6 +262,11 @@ mod tests {
         db.execute_batch(
             "DELETE FROM learning WHERE card_id='legacy';
             INSERT INTO learning VALUES ('legacy',1,1,1,2)",
+        )?;
+        db.execute_batch(
+            "DELETE FROM learning WHERE card_id='unowned';
+            INSERT INTO learning VALUES ('unowned',1,1,1,2);
+            DELETE FROM learning WHERE card_id='unowned'",
         )?;
         let issued = root(&db, &repertoire, "black")?.unwrap();
         assert_eq!(moves(&db, &repertoire, &issued, &[])?, ["e2e4"]);
