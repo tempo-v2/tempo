@@ -2950,6 +2950,42 @@ const cases = [
       assert.deepEqual(writes.map(([, intent]) => intent), [failed, later, failed]);
     });
   }]),
+  ["tactics_restarts_a_completed_scan_to_discover_earlier_keys", async (browser, surface) => {
+    const first = { ...moveIntent(), play: 200 };
+    const laterSaved = { ...moveIntent(), play: 100 };
+    const db = "tempo-puzzle-command-journal";
+    const key = intent => ["tactics", dataset, "move", intent.play, 0, "reveal"];
+    const fixture = { card: single(), posts: {
+      "/api/tactics/plays/move": route => route.fulfill({ status: 409, json: { code: "stale_attempt" } }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const save = intent => writeStudyJournal(page, "pending", key(intent), { kind: "move", intent }, db);
+      await save(first);
+      await page.evaluate(dataset => {
+        const getAll = IDBObjectStore.prototype.getAll;
+        IDBObjectStore.prototype.getAll = function(range, limit) {
+          const request = getAll.call(this, range, limit);
+          if (range?.lower?.[0] === "tactics" && range.lower[1] === dataset) {
+            request.addEventListener("success", () => {
+              if (request.result.length === 0) window.packAuditExhausted = true;
+            });
+          }
+          return request;
+        };
+      }, dataset);
+      await button(page, "Tactics").click();
+      await page.waitForFunction(() => window.packAuditExhausted);
+      const visibility = hidden => page.evaluate(hidden => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+      await visibility(true);
+      await save(laterSaved);
+      await visibility(false);
+      await waitForJournalAcknowledgement(page, "pending", key(laterSaved), db);
+      assert.deepEqual(writes.map(([, intent]) => intent), [first, laterSaved]);
+    });
+  }],
   ["tactics_refreshes_dataset_before_recovery_after_hide", async (browser, surface) => {
     const first = Promise.withResolvers();
     const release = Promise.withResolvers();

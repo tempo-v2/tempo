@@ -643,6 +643,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         startRequest.current = null;
         return;
       }
+      // A completed pass is a snapshot of the work it saw. Other tabs may
+      // have since added an earlier journal key.
+      if (complete) sweep = undefined;
       complete = false;
       const saved = savedPackSession();
       const address = currentView.current ?? saved;
