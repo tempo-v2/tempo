@@ -2465,6 +2465,47 @@ const cases = [
       assert.deepEqual(writes, [[moving ? "/api/tactics/plays/move" : "/api/tactics/plays", initial]]);
     });
   }]),
+  ["tactics_detaches_receipt_observers_after_settlement", async (browser, surface) => {
+    const fixture = { card: single(singleResult()), posts: {
+      "/api/tactics/plays/move": route => route.fulfill({ status: 409, json: { code: "stale_attempt" } }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const database = "tempo-puzzle-command-journal";
+      const keys = [];
+      await page.evaluate(() => {
+        const originalAdd = AbortSignal.prototype.addEventListener;
+        const originalRemove = AbortSignal.prototype.removeEventListener;
+        const live = new Set();
+        window.packObserverProbe = { live, added: 0 };
+        AbortSignal.prototype.addEventListener = function(type, listener, options) {
+          if (type === "abort") {
+            live.add(listener);
+            window.packObserverProbe.added += 1;
+          }
+          return originalAdd.call(this, type, listener, options);
+        };
+        AbortSignal.prototype.removeEventListener = function(type, listener, options) {
+          if (type === "abort") live.delete(listener);
+          return originalRemove.call(this, type, listener, options);
+        };
+      });
+      for (let play = 12; play < 24; play += 1) {
+        const key = ["tactics", dataset, "move", play, 0, "reveal"];
+        keys.push(key);
+        await writeStudyJournal(page, "pending", key, { kind: "move", intent: { ...moveIntent(), play } }, database);
+      }
+      await button(page, "Tactics").click();
+      for (const key of keys) await waitForJournalAcknowledgement(page, "pending", key, database);
+      await page.waitForTimeout(100);
+      const { added, live } = await page.evaluate(() => ({
+        added: window.packObserverProbe.added,
+        live: window.packObserverProbe.live.size,
+      }));
+      assert.deepEqual(writes, keys.map(key => ["/api/tactics/plays/move", { ...moveIntent(), play: key[3] }]));
+      assert.ok(added >= keys.length);
+      assert.equal(live, 0, "Settled Pack replies must detach their abort observers while Pack stays mounted");
+    });
+  }],
   ["tactics_leaving_cancels_disposable_pack_paging", async (browser, surface) => {
     const revision = "r1";
     const entered = Promise.withResolvers();
