@@ -506,6 +506,60 @@ const cases = [
       assert.equal(reads.filter(route => route === "/api/context").length, 1);
     });
   }],
+  ["queued_leave_keeps_its_dataset_after_replacement", async (browser, surface) => {
+    const background = Promise.withResolvers();
+    const leave = Promise.withResolvers();
+    const fixture = { card: openingCard(new Chess().fen()), posts: {
+      "/api/study/answer": async route => {
+        await background.promise;
+        fixture.card = { ...single(), dataset: "replacement-dataset" };
+        return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+      },
+      "/api/study/opening-line": async (route, intent) => {
+        await leave.promise;
+        return route.fulfill({ json: { ...intent, view: null } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Leave line").and(page.locator(":enabled")).waitFor();
+      const pending = page.waitForRequest(request => request.url().endsWith("/api/study/answer"));
+      await writeStudyJournal(page, "pending", [dataset, 4, "reveal"],
+        { version: 1, dataset, attempt: 4, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await pending;
+        const leaving = page.waitForRequest(request => request.url().endsWith("/api/study/opening-line"));
+        await button(page, "Leave line").click();
+        await leaving;
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { value: true, configurable: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        leave.resolve();
+        await page.locator("cg-board").waitFor({ state: "detached" });
+        background.resolve();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      } finally {
+        leave.resolve();
+        background.resolve();
+        await page.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+      }
+      const previous = await page.evaluate(dataset => new Promise((resolve, reject) => {
+        const request = indexedDB.open("tempo-study-answer-journal", 1);
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const read = db.transaction("metadata").objectStore("metadata").get(["opening-line-next-v1", dataset]);
+          read.onsuccess = () => { resolve(read.result); db.close(); };
+        };
+      }), dataset);
+      assert.equal(previous.dataset, dataset);
+      assert.deepEqual(writes.map(([path]) => path), ["/api/study/answer", "/api/study/opening-line"]);
+    });
+  }],
   ["leave_ack_is_newer_than_an_empty_next", async (browser, surface) => {
     let next = 0;
     const fixture = { card: null, posts: {
