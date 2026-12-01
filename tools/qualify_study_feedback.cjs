@@ -525,9 +525,53 @@ const cases = [
         response.url().endsWith("/api/study/answer") && response.status() === 409);
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
       await settled;
+      await page.waitForFunction(({ dataset, last }) => new Promise(resolve => {
+        const request = indexedDB.open("tempo-study-answer-journal", 1);
+        request.onsuccess = () => {
+          const db = request.result;
+          const read = db.transaction("pending").objectStore("pending").get([dataset, last, "reveal"]);
+          read.onsuccess = () => { db.close(); resolve(read.result === undefined); };
+        };
+      }), { dataset, last });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       assert.deepEqual(attempts, [101, 102, 103, 104, 105, 106, 107, 108, 109]);
       assert.ok(await retry.isVisible());
       assert.ok(await button(page, "Reveal answer").isEnabled());
+    });
+  }],
+  ["background_recovery_interruption_preserves_retry", async (browser, surface) => {
+    const attempt = 101;
+    let deliveries = 0;
+    const fixture = { card: single(), posts: { "/api/study/answer": route => {
+      deliveries += 1;
+      return route.fulfill({ status: 503, json: { error: "Test unavailable" } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "pending", [dataset, attempt, "reveal"],
+        { version: 1, dataset, attempt, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      await page.evaluate(dataset => {
+        const getAll = IDBObjectStore.prototype.getAll;
+        IDBObjectStore.prototype.getAll = function (range, count) {
+          const request = getAll.call(this, range, count);
+          if (this.name === "pending" && range?.lower?.[0] === dataset) {
+            IDBObjectStore.prototype.getAll = getAll;
+            Object.defineProperty(document, "hidden", { configurable: true, value: true });
+            document.dispatchEvent(new Event("visibilitychange"));
+            request.addEventListener("success", () => {
+              requestAnimationFrame(() => requestAnimationFrame(() => { window.backgroundScanInterrupted = true; }));
+            });
+          }
+          return request;
+        };
+      }, dataset);
+      await retry.click();
+      await page.waitForFunction(() => window.backgroundScanInterrupted);
+      assert.equal(deliveries, 1, "The interrupted pass never delivered the saved Answer");
+      assert.ok(await retry.isVisible());
     });
   }],
   ["background_handoff_keeps_current_reader_available", async (browser, surface) => {

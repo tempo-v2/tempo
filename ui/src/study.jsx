@@ -540,6 +540,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     const startedAtBeginning = Object.values(cursors).every(cursor => !cursor);
     const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
     let failure = null;
+    let journalComplete = false;
     try {
       const recover = async (kind, read, applies, deliver, prepare) => {
         if (!canDeliver()) return;
@@ -551,23 +552,24 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
             const entry = await read(cursors[kind]);
             if (!canDeliver()) return;
             cursors[kind] = entry;
-            if (!entry) return;
+            if (!entry) return true;
             if (applies(entry)) continue;
             try { await deliver(entry); }
             catch (error) { failure ??= error; }
           }
         } catch (error) { failure ??= error; }
       };
-      await recover("answer", after => nextSavedAnswer(dataset, after),
+      const answerComplete = await recover("answer", after => nextSavedAnswer(dataset, after),
         entry => answerDecision(shownCard.current, entry),
         entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery), () => importPredecessorAnswer(dataset));
-      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset),
+      const puzzleComplete = await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset),
         entry => puzzleDecision(shownCard.current, entry.command.intent),
         entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
         () => importPuzzleCommand("study", dataset));
-      await recover("opening", after => nextOpeningAction(dataset, after),
+      const openingComplete = await recover("opening", after => nextOpeningAction(dataset, after),
         entry => openingDecision(shownCard.current, entry.intent),
         entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery));
+      journalComplete = answerComplete && puzzleComplete && openingComplete;
       if (canDeliver()) {
         const leave = await savedOpeningLeave(dataset);
         if (!leave || !canDeliver()) return;
@@ -590,8 +592,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     } finally {
       recoveryPass.current = false;
       const sameDataset = recoveryBasis.current === dataset;
-      // A later page cannot clear an unresolved failure from an earlier page.
-      if (mounted.current && sameDataset && (failure || startedAtBeginning)) setRecoveryError(failure);
+      // A partial scan cannot clear a previously reported failure.
+      if (mounted.current && sameDataset && (failure || startedAtBeginning && journalComplete && canDeliver())) {
+        setRecoveryError(failure);
+      }
       if (mounted.current && recoveryRequested.current) {
         recoveryRequested.current = false;
         // A wakeup queued before this result cannot acknowledge or retry it.
