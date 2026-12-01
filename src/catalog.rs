@@ -397,6 +397,45 @@ pub fn reply_contexts_until(
     Ok(found)
 }
 
+/// Visit the current canonical lines of one selected repertoire for Games.
+/// False means the scan could not cover the whole repertoire within its bounds.
+pub fn visit_game_review_routes(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    stopped: &dyn Fn() -> bool,
+    mut visit: impl FnMut(Route) -> Result<()>,
+) -> Result<bool> {
+    const LINE_LIMIT: usize = 2_000;
+    existing_repertoire(db, repertoire, color)?;
+    let mut query = db.prepare(
+        "SELECT CASE WHEN length(CAST(route AS BLOB))<=16384 THEN route END
+         FROM authored_openings WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
+    )?;
+    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
+    let mut moves_left = 100_000usize;
+    let mut bytes_left = 4 * 1024 * 1024usize;
+    for line in 0..=LINE_LIMIT {
+        let Some(row) = rows.next()? else {
+            return Ok(true);
+        };
+        let Ok(route) = row.get_ref(0)?.as_str() else {
+            return Ok(false);
+        };
+        if stopped() || line == LINE_LIMIT || route.len() > bytes_left {
+            return Ok(false);
+        }
+        bytes_left -= route.len();
+        let route: Route = serde_json::from_str(route)?;
+        let Some(remaining) = moves_left.checked_sub(route.moves.len()) else {
+            return Ok(false);
+        };
+        moves_left = remaining;
+        visit(route)?;
+    }
+    Ok(false)
+}
+
 pub fn authored_reply_revision(c: &Connection, rep: &str) -> Result<i64> {
     Ok(c.query_row(
         "SELECT COALESCE((SELECT revision FROM coverage_revision WHERE repertoire=?1),0)",

@@ -8,7 +8,7 @@ const stateLabels = {
   failed: "Comparison failed.",
 };
 const unassessedLabels = {
-  no_reply: "No repertoire reply at this position.",
+  no_reply: "No move was prepared for you here.",
   conflict: "The repertoire has an unresolved reply at this position.",
   unusable: "The saved repertoire reply is unusable at this position.",
 };
@@ -90,8 +90,67 @@ export function GameFeedback({ game, ply, onPly, retained, onSelect }) {
     {error && <p className="error" role="alert">{error}{" "}
       <button onClick={() => setQuery({ ...query })}>Retry repertoires</button></p>}
     {!available.length && !error && <p>{loading ? "Loading repertoires…" : "No repertoire for this side."}</p>}
-    {selected && <FeedbackResult key={selected.id} game={game} repertoire={selected.id} ply={ply} onPly={onPly} />}
+    {selected && <React.Fragment key={selected.id}>
+      <OpeningReview game={game} repertoire={selected.id} ply={ply} onPly={onPly} />
+      <PositionComparison game={game} repertoire={selected.id} ply={ply} onPly={onPly} />
+    </React.Fragment>}
   </section>;
+}
+
+function PositionComparison(props) {
+  const [open, setOpen] = useState(false);
+  return <details className="game-comparison" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>Your move comparison</summary>
+    {open && <FeedbackResult {...props} />}
+  </details>;
+}
+
+function OpeningReview({ game, repertoire, ply, onPly }) {
+  const [view, setView] = useState(null);
+  const [error, setError] = useState(false);
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => visibleRead(async (signal) => {
+    setError(false);
+    try {
+      const reply = await readView(gamePath(game) + "/opening-review/" + encodeURIComponent(repertoire), signal);
+      if (signal.aborted) return;
+      if (reply?.game !== game.id || reply.repertoire !== repertoire ||
+          !["no_matching_line", "followed", "departure"].includes(reply.outcome) ||
+          (reply.outcome === "departure" && (
+            !Number.isInteger(reply.ply) || reply.ply < 0 || reply.ply >= game.route.moves.length ||
+            !Number.isInteger(reply.move_number) || reply.move_number < 1 ||
+            !["white", "black"].includes(reply.color) || typeof reply.played !== "string" ||
+            !Array.isArray(reply.prepared) || !reply.prepared.length ||
+            !reply.prepared.every(move => typeof move === "string")
+          ))) throw new Error(feedbackError);
+      setView(reply);
+    } catch (failure) {
+      if (!signal.aborted) setError(true);
+    }
+  }), [game, repertoire, retry]);
+
+  if (error) return <p role="status">Opening review unavailable.{" "}
+    <button onClick={() => setRetry(value => value + 1)}>Retry opening review</button></p>;
+  if (!view) return <p role="status">Checking the opening…</p>;
+  if (view.outcome === "no_matching_line") return <p>No saved line starts from this game's initial position.</p>;
+  if (view.outcome === "followed") return <p>Played the repertoire through the saved line or end of the game.</p>;
+
+  const learner = view.color === game.learner_color;
+  const played = moveNumber(view, view.color) + " " + view.played;
+  const target = learner ? view.ply : view.ply + 1;
+  return <div className="opening-game-review" aria-live="polite">
+    <h3>{learner ? "You missed a repertoire move" : "Opponent played an uncovered reply"}</h3>
+    <p>{learner ? "You played " : "Opponent played "}<strong>{played}</strong>.
+      {" "}{learner ? "Prepared" : "Covered replies"}: {view.prepared.join(", ")}.</p>
+    {!learner && view.ply > 0 && <p>Your moves followed the repertoire up to this reply.</p>}
+    <button className="primary" onClick={() => onPly(target)}>
+      {learner ? "Review missed move" : "Review uncovered reply"}
+    </button>
+    {ply === target && <p className="game-review-position">
+      {learner ? "Board before your move." : "Board after the opponent’s reply."}
+    </p>}
+  </div>;
 }
 
 function readReport(reply, game, repertoire, cached) {
@@ -239,14 +298,14 @@ function FeedbackResult({ game, repertoire, ply, onPly }) {
       <p>{report.differed} {report.differed === 1 ? "mismatch" : "mismatches"}.{" "}
         {report.unassessed} unassessed {report.unassessed === 1 ? "learner move" : "learner moves"}.</p>
       <p>{basisText(status, report)}</p>
-      {position && <p className="feedback-position"><strong>At this position</strong>{" "}
+      {position && <p className="feedback-position"><strong>Your move from this position</strong>{" "}
         <DecisionLabel row={position} color={game.learner_color} /></p>}
       <div className="controls feedback-controls">
         {first && <button onClick={() => onPly(first.ply)}>First repertoire mismatch</button>}
         {filters.map(([value, label]) => <button key={value} aria-pressed={filter === value}
           onClick={() => setFilter(value)}>{label}</button>)}
       </div>
-      {rows.length === 0 && filter === "differed" && assessed > 0 && <p>No repertoire mismatches.</p>}
+      {rows.length === 0 && filter === "differed" && assessed > 0 && <p>None of your assessed moves differed from the repertoire.</p>}
       <ol className="items feedback-decisions" aria-label="Repertoire decisions">
         {rows.map(row => <li key={row.ply}>
           <DecisionLabel row={row} color={game.learner_color} />

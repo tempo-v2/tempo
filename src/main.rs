@@ -17,6 +17,7 @@ mod full_line_store;
 mod game_departure;
 mod game_feedback;
 mod game_ir;
+mod game_opening_review;
 mod game_pipeline;
 mod games;
 mod gap_edit;
@@ -679,6 +680,12 @@ async fn feedback_repertoires(
 ) -> ViewResult {
     api.feedback_repertoires(game, query).await
 }
+async fn game_opening_review(
+    State(api): State<application::GameOpeningReview>,
+    UrlPath((game, repertoire)): UrlPath<(String, String)>,
+) -> ViewResult {
+    api.read(game, repertoire).await
+}
 async fn feedback_view(
     State(api): State<application::FeedbackView>,
     UrlPath((game, repertoire)): UrlPath<(String, String)>,
@@ -1328,6 +1335,10 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         .route(
             "/api/games/archive/{id}/feedback/{repertoire}",
             get(feedback_view).post(request_feedback),
+        )
+        .route(
+            "/api/games/archive/{id}/opening-review/{repertoire}",
+            get(game_opening_review),
         )
         .route("/api/games/jobs", get(job_views).post(start_job))
         .route(
