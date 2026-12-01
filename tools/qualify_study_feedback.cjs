@@ -184,9 +184,9 @@ function writeStudyJournal(page, store, key, value, database = "tempo-study-answ
   }), { store, key, value, database });
 }
 
-async function waitForJournalAcknowledgement(page, store, key) {
-  const settled = await page.evaluate(async ({ store, key }) => {
-    const open = indexedDB.open("tempo-study-answer-journal", 1);
+async function waitForJournalAcknowledgement(page, store, key, database = "tempo-study-answer-journal") {
+  const settled = await page.evaluate(async ({ store, key, database }) => {
+    const open = indexedDB.open(database, 1);
     const db = await new Promise((resolve, reject) => {
       open.onsuccess = () => resolve(open.result);
       open.onerror = () => reject(open.error);
@@ -207,7 +207,7 @@ async function waitForJournalAcknowledgement(page, store, key) {
     } finally {
       db.close();
     }
-  }, { store, key });
+  }, { store, key, database });
   assert.ok(settled, `The exact journal entry remains pending: ${JSON.stringify(key)}`);
 }
 
@@ -725,14 +725,13 @@ const cases = [
         await writeStudyJournal(page, "pending", key(attempt),
           { version: 1, dataset, attempt, action: { kind: "reveal" } });
       }
-      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-      const retry = button(page, "Retry saved command");
-      await retry.waitFor();
       const ninth = page.waitForResponse(response => response.url().endsWith("/api/study/answer") &&
         response.request().postDataJSON().attempt === 28);
       const handoff = ["opening-line-next-v1", dataset];
       await writeStudyJournal(page, "metadata", handoff, { dataset, run: 15, revision: 4 });
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
       await ninth;
       await waitForJournalAcknowledgement(page, "metadata", handoff);
 
@@ -794,6 +793,68 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }],
+  ["background_pages_complete_all_families_on_one_wakeup", async (browser, surface) => {
+    const answerEndpoint = "/api/study/answer";
+    const puzzleEndpoint = "/api/study/puzzle-move";
+    const openingEndpoint = "/api/study/opening-line";
+    const answers = Array.from({ length: 9 }, (_, i) => 20 + i);
+    const puzzles = Array.from({ length: 17 }, (_, i) => 100 + i);
+    const answerKey = attempt => [dataset, attempt, "reveal"];
+    const puzzleKey = play => ["study", dataset, "move", play, 0, "reveal"];
+    const openingKey = ["opening-line-v1", dataset, 40, 0, "reveal", ""];
+    const puzzleDatabase = "tempo-puzzle-command-journal";
+    const expired = route => route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+    const fixture = { card: single(), posts: {
+      [answerEndpoint]: expired, [puzzleEndpoint]: expired, [openingEndpoint]: expired,
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.evaluate(() => { Object.defineProperty(document, "hidden", { value: true, configurable: true }); });
+      for (const attempt of answers) {
+        await writeStudyJournal(page, "pending", answerKey(attempt),
+          { version: 1, dataset, attempt, action: { kind: "reveal" } });
+      }
+      for (const play of puzzles) {
+        await writeStudyJournal(page, "pending", puzzleKey(play),
+          { kind: "move", intent: { dataset, play, step: 0, played: null }, issuedFen: nb4.fen }, puzzleDatabase);
+      }
+      await writeStudyJournal(page, "metadata", openingKey,
+        { version: 1, intent: { dataset, run: 40, revision: 0, action: { kind: "reveal" } } });
+      await page.evaluate(dataset => {
+        const original = IDBObjectStore.prototype.getAll;
+        window.studyJournalReads = { answer: 0, puzzle: 0, opening: 0 };
+        IDBObjectStore.prototype.getAll = function (range, count) {
+          const lower = range?.lower;
+          if (this.transaction.db.name === "tempo-puzzle-command-journal" && lower?.[0] === "study" && lower[1] === dataset) {
+            window.studyJournalReads.puzzle++;
+          } else if (this.name === "pending" && lower?.[0] === dataset) {
+            window.studyJournalReads.answer++;
+          } else if (this.name === "metadata" && lower?.[0] === "opening-line-v1" && lower[1] === dataset) {
+            window.studyJournalReads.opening++;
+          }
+          return original.call(this, range, count);
+        };
+        delete document.hidden;
+        window.dispatchEvent(new Event("focus"));
+      }, dataset);
+      await waitForJournalAcknowledgement(page, "pending", answerKey(28));
+      await waitForJournalAcknowledgement(page, "pending", puzzleKey(116), puzzleDatabase);
+      await waitForJournalAcknowledgement(page, "metadata", openingKey);
+      await page.waitForFunction(() => window.studyJournalReads.puzzle >= 18);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual(await page.evaluate(() => window.studyJournalReads),
+        { answer: 10, puzzle: 18, opening: 2 }, "A completed family is not scanned on later pages");
+      assert.deepEqual(writes.map(([path, intent]) => [path, intent.attempt ?? intent.play ?? intent.run]), [
+        ...answers.slice(0, 8).map(id => [answerEndpoint, id]),
+        ...puzzles.slice(0, 8).map(id => [puzzleEndpoint, id]),
+        [openingEndpoint, 40],
+        [answerEndpoint, 28],
+        ...puzzles.slice(8).map(id => [puzzleEndpoint, id]),
+      ]);
+      assert.equal(await button(page, "Retry saved command").count(), 0);
+      assert.ok(await button(page, "Reveal answer").isEnabled());
+    });
+  }],
   ["background_recovery_reaches_later_entries_after_failures", async (browser, surface) => {
     const first = 101;
     const last = 109;
@@ -809,13 +870,11 @@ const cases = [
         await writeStudyJournal(page, "pending", [dataset, attempt, "reveal"],
           { version: 1, dataset, attempt, action: { kind: "reveal" } });
       }
-      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-      const retry = button(page, "Retry saved command");
-      await retry.waitFor();
-      assert.deepEqual(attempts, [101, 102, 103, 104, 105, 106, 107, 108]);
       const settled = page.waitForResponse(response =>
         response.url().endsWith("/api/study/answer") && response.status() === 409);
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
       await settled;
       await waitForJournalAcknowledgement(page, "pending", [dataset, last, "reveal"]);
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

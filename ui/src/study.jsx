@@ -552,9 +552,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     recoveryPass.current = true;
     const cursors = recoveryCursors.current;
     const parked = cursors.parked ??= new Map();
+    const completed = cursors.completed ??= new Set();
     const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
     let failure = null;
     let scanComplete = false;
+    let moreCommands = false;
     async function visitParked(position, check) {
       const limit = Math.min(recoveryPage, parked.size);
       for (let count = 0; count < limit && canDeliver(); count += 1) {
@@ -584,16 +586,23 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         });
       }
       const recover = async (kind, read, { keyFor, applies, deliver, pending, prepare }) => {
-        if (!canDeliver()) return;
+        if (!canDeliver() || completed.has(kind)) return;
+        let prepared = true;
         try {
           if (prepare) await prepare();
-        } catch (error) { failure ??= error; }
+        } catch (error) {
+          failure ??= error;
+          prepared = false;
+        }
         try {
           for (let count = 0; count < recoveryPage && canDeliver(); count += 1) {
             const entry = await read(cursors[kind]);
             if (!canDeliver()) return;
             cursors[kind] = entry;
-            if (!entry) return true;
+            if (!entry) {
+              if (prepared) completed.add(kind);
+              return;
+            }
             if (applies(entry)) continue;
             const key = JSON.stringify([kind, keyFor(entry)]);
             if (parked.has(key)) continue;
@@ -606,23 +615,24 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
               });
             }
           }
+          if (canDeliver()) moreCommands = true;
         } catch (error) { failure ??= error; }
       };
-      const answerComplete = await recover("answer", after => nextSavedAnswer(dataset, after), {
+      await recover("answer", after => nextSavedAnswer(dataset, after), {
         keyFor: answerKey,
         applies: entry => answerDecision(shownCard.current, entry),
         deliver: entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery),
         pending: hasPendingAnswer,
         prepare: () => importPredecessorAnswer(dataset),
       });
-      const puzzleComplete = await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
+      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
         keyFor: entry => entry.key,
         applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
         deliver: entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
         pending: entry => hasPendingPuzzleCommand("study", entry.command),
         prepare: () => importPuzzleCommand("study", dataset),
       });
-      const openingComplete = await recover("opening", after => nextOpeningAction(dataset, after), {
+      await recover("opening", after => nextOpeningAction(dataset, after), {
         keyFor: entry => openingKey(entry.intent),
         applies: entry => openingDecision(shownCard.current, entry.intent),
         deliver: entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery),
@@ -631,7 +641,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (canDeliver()) {
         const leave = await savedOpeningLeave(dataset);
         if (!canDeliver()) return;
-        scanComplete = answerComplete && puzzleComplete && openingComplete;
+        scanComplete = completed.size === 3;
         if (leave && sameHandoff(cursors.failedLeave, leave) && !retryRequested) return;
         cursors.failedLeave = undefined;
         if (!leave) return;
@@ -661,9 +671,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         cursors.scanFailed = Boolean(failure || cursors.scanFailed && !(scanComplete && canDeliver()));
         setRecoveryError(Boolean(cursors.scanFailed || parked.size || cursors.failedLeave));
       }
-      if (mounted.current && recoveryRequested.current) {
-        recoveryRequested.current = false;
-        if (!failure || cursors.retryRequested || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });
+      if (moreCommands && canDeliver()) {
+        queueMicrotask(() => { void recoverOtherCommands(); });
+      } else {
+        completed.clear();
+        if (mounted.current && recoveryRequested.current) {
+          recoveryRequested.current = false;
+          if (!failure || cursors.retryRequested || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });
+        }
       }
     }
   });
