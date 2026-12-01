@@ -13,15 +13,16 @@ export async function api(path, data, signal, { requireJson = data === undefined
   if (!response.ok) {
     const error = new Error(body?.error ?? `Request failed (${response.status}).`);
     error.code = body?.code;
+    error.verification = body?.verification;
     throw error;
   }
   return body;
 }
 
-export function fileText(event, setter, setError, signal) {
+export function fileText(event, setter, setError, signal, maxMiB = 64) {
   const file = event.target.files?.[0];
   if (!file) return;
-  if (file.size > 64 * 1024 * 1024) { setError("Choose a PGN up to 64 MiB."); return; }
+  if (file.size > maxMiB * 1024 * 1024) { setError(`Choose a PGN up to ${maxMiB} MiB.`); return; }
   return file.text().then((text) => {
     if (!signal?.aborted) setter(text);
   }, (error) => {

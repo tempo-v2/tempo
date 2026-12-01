@@ -1533,6 +1533,7 @@ dependencies = [
  "fs2",
  "fsrs",
  "http-body-util",
+ "libc",
  "opening-study",
  "pgn-reader",
  "rand 0.9.5",

@@ -164,3 +164,11 @@ query!(
     OpeningPlaybackSettings,
     |db, ()| opening_playback::read(db)
 );
+
+query!(
+    capture_receipt,
+    (String, String),
+    Option<Value>,
+    CaptureReceipt,
+    |db, (request, dataset)| crate::tactic_capture::recover(db, &dataset, &request)
+);

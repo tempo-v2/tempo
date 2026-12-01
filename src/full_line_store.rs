@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub struct Play {
     pub puzzle: String,
@@ -150,6 +150,37 @@ pub fn issue_review(db: &Connection, card: &str, review: i64) -> Result<()> {
     db.execute("INSERT INTO lichess_plays(puzzle,version,mode,review) SELECT puzzle,version,'study',?2 FROM lichess_cards WHERE card=?1",
         params![card,review])?;
     Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CardPublication {
+    pub puzzle: String,
+    pub version: String,
+    pub route: Route,
+}
+
+pub(crate) fn card_publication(db: &Connection, card: &str) -> Result<Option<CardPublication>> {
+    let row: Option<(String, String, String, String)> = db
+        .query_row(
+            "SELECT b.puzzle,b.version,
+                    CASE WHEN length(v.fen)<=256 THEN v.fen END,
+                    CASE WHEN length(v.moves)<=?2 THEN v.moves END
+             FROM lichess_cards b JOIN lichess_versions v USING(puzzle,version) WHERE b.card=?1",
+            params![card, chess::MAX_PLIES * 10 + 2],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    row.map(|(puzzle, version, fen, moves)| {
+        Ok(CardPublication {
+            puzzle,
+            version,
+            route: Route {
+                fen,
+                moves: serde_json::from_str(&moves)?,
+            },
+        })
+    })
+    .transpose()
 }
 
 pub fn replay_start(

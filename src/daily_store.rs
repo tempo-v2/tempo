@@ -3045,7 +3045,7 @@ mod tests {
                 input: serde_json::from_value(json!({"pgn":pgn}))?,
             };
             let key = command.key("capture-pgn-v1")?;
-            let plan = tactic_import::prepare(command.input)?;
+            let plan = tactic_import::fixture(command.input)?;
             let accepted = key.apply(db, &plan)?;
             assert_eq!(key.apply(db, &plan)?, accepted);
             Ok(accepted["id"].as_str().unwrap().to_owned())

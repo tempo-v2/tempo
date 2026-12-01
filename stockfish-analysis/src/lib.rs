@@ -145,6 +145,43 @@ impl Stockfish {
     ) -> Result<Analysis, Error> {
         let deadline = Instant::now() + DEADLINE;
         let (board, search) = Search::validate(request)?;
+        self.run(board, search, deadline, cancel).await
+    }
+
+    /// Quick all-root analysis under a deadline received from the operation owner.
+    pub async fn quick_roots_until(
+        &self,
+        fen: String,
+        deadline: Instant,
+        depth_range: std::ops::RangeInclusive<u8>,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Analysis, Error> {
+        let (board, mut search) = Search::validate(Request {
+            fen,
+            options: Options {
+                coverage: Coverage::All {},
+                depth: *depth_range.end(),
+            },
+        })?;
+        if *depth_range.start() == 0 || depth_range.is_empty() {
+            return Err(Error::InvalidRequest {
+                reason: "invalid quick depth range",
+            });
+        }
+        search.quick_min_depth = Some(*depth_range.start());
+        self.run(board, search, deadline, cancel).await
+    }
+
+    async fn run(
+        &self,
+        board: Chess,
+        search: Search,
+        deadline: Instant,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Analysis, Error> {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
         if search.lines == 0 {
             return Ok(Analysis::Terminal {
                 outcome: if board.is_check() {
@@ -201,6 +238,7 @@ struct Search {
     lines: usize,
     roots: HashSet<UciMove>,
     restricted: bool,
+    quick_min_depth: Option<u8>,
 }
 
 impl Search {
@@ -289,12 +327,16 @@ impl Search {
                 lines,
                 roots,
                 restricted,
+                quick_min_depth: None,
             },
         ))
     }
 
     fn command(&self) -> String {
         let mut command = format!("go depth {}", self.depth);
+        if self.quick_min_depth.is_some() {
+            command.push_str(" movetime 200 nodes 200000");
+        }
         if self.restricted {
             let mut roots: Vec<_> = self.roots.iter().map(ToString::to_string).collect();
             roots.sort_unstable();

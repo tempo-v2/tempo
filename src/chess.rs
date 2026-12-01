@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, io::Read, ops::ControlFlow};
 pub const MAX_PLIES: usize = 1024;
 const MODE: CastlingMode = CastlingMode::Standard;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Route {
     pub fen: String,
     pub moves: Vec<String>,
@@ -22,6 +22,7 @@ pub struct Pgn {
     pub variations: Vec<Route>,
     pub finished: bool,
     pub terminal_outcome: Option<pgn_reader::Outcome>,
+    moves_read: usize,
 }
 
 pub fn position(fen: &str) -> Result<Chess> {
@@ -404,6 +405,7 @@ impl Visitor for Parser {
             variations: text.variations,
             finished,
             terminal_outcome: text.terminal_outcome,
+            moves_read: text.moves_read,
         })
     }
 }
@@ -496,11 +498,122 @@ impl std::fmt::Display for ExpandedPgn {
 impl std::error::Error for ExpandedPgn {}
 
 pub fn parse_gap_pgn(text: &str) -> Result<Pgn> {
+    single_authored_pgn(text, 8_000_000)
+}
+
+pub fn parse_tactic_pgn(text: &str) -> Result<Pgn> {
+    let mut reader = Reader::new(std::io::Cursor::new(text.as_bytes()));
+    reader
+        .read_game(&mut TagsOnly)?
+        .context("PGN has no games")?;
+    let start = reader.get_ref().position() as usize - reader.buffer().len();
+    let tokens = tactic_move_tokens(&text.as_bytes()[start..])?;
+    let game = single_authored_pgn(text, 2_000_000)?;
+    ensure!(
+        tokens == game.moves_read,
+        "The PGN reader did not account for every authored move."
+    );
+    Ok(game)
+}
+
+// pgn-reader deliberately skips malformed SAN. Check the bounded movetext
+// tokens before legal replay so a discarded token cannot shorten a solution.
+fn tactic_move_tokens(mut rest: &[u8]) -> Result<usize> {
+    let mut count = 0;
+    let mut depth = 0;
+    let mut ended = false;
+    let mut at_line_start = true;
+    while let Some((&first, tail)) = rest.split_first() {
+        match first {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                at_line_start |= first == b'\n';
+                rest = tail;
+                continue;
+            }
+            b'{' => {
+                let close = tail
+                    .iter()
+                    .position(|&byte| byte == b'}')
+                    .context("Unterminated PGN comment.")?;
+                rest = &tail[close + 1..];
+                at_line_start = false;
+                continue;
+            }
+            b';' | b'%' if first == b';' || at_line_start => {
+                rest = &tail[tail
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .unwrap_or(tail.len())..];
+                continue;
+            }
+            _ => {}
+        }
+        ensure!(!ended, "PGN has movetext after its result.");
+        at_line_start = false;
+        match first {
+            b'(' => {
+                depth += 1;
+                rest = tail;
+            }
+            b')' => {
+                ensure!(depth > 0, "PGN has an unmatched variation close.");
+                depth -= 1;
+                rest = tail;
+            }
+            b'}' => bail!("PGN has an unmatched comment close."),
+            b'!' | b'?' => rest = tail,
+            b'$' => {
+                let digits = tail.iter().take_while(|byte| byte.is_ascii_digit()).count();
+                ensure!((1..=3).contains(&digits), "Invalid numeric PGN annotation.");
+                rest = &tail[digits..];
+            }
+            b'*' => {
+                ended = depth == 0;
+                rest = tail;
+            }
+            _ => {
+                let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+                if digits > 0 && rest.get(digits) == Some(&b'.') {
+                    let dots = rest[digits..]
+                        .iter()
+                        .take_while(|&&byte| byte == b'.')
+                        .count();
+                    ensure!(dots == 1 || dots == 3, "Invalid PGN move number.");
+                    rest = &rest[digits + dots..];
+                    continue;
+                }
+                let end = rest
+                    .iter()
+                    .position(|byte| byte.is_ascii_whitespace() || b"(){}$*;!?".contains(byte))
+                    .unwrap_or(rest.len());
+                let token = &rest[..end];
+                if matches!(token, b"1-0" | b"0-1" | b"1/2-1/2") || token == "½-½".as_bytes() {
+                    ended = depth == 0;
+                } else {
+                    let castle = matches!(
+                        token,
+                        b"0-0" | b"0-0+" | b"0-0#" | b"0-0-0" | b"0-0-0+" | b"0-0-0#"
+                    );
+                    ensure!(
+                        castle || SanPlus::from_ascii(token).is_ok(),
+                        "Invalid SAN token in authored puzzle."
+                    );
+                    count += 1;
+                }
+                rest = &rest[end..];
+            }
+        }
+    }
+    ensure!(depth == 0, "Unclosed PGN variation.");
+    Ok(count)
+}
+
+fn single_authored_pgn(text: &str, max_expanded_work: usize) -> Result<Pgn> {
     let mut reader = Reader::new(text.as_bytes());
     let mut parser = Parser {
         branches: true,
         // Conservatively bounds both expanded route storage and card contexts.
-        max_expanded_work: Some(8_000_000),
+        max_expanded_work: Some(max_expanded_work),
     };
     let game = reader
         .read_game(&mut parser)?
