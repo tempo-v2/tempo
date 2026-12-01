@@ -102,15 +102,16 @@ async function move(page, movement, color = "white") {
 
 async function mounted(browser, surface, fixture, test) {
   const context = await browser.newContext(surface.mobile
-    ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }
+    ? { viewport: surface.viewport ?? { width: 390, height: 844 }, isMobile: true, hasTouch: true }
     : { viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   const writes = [], reads = [], faults = [], unexpected = [];
-  await page.addInitScript(session => {
+  await page.addInitScript(({ session, glideMs }) => {
     localStorage.setItem("tempo-v2-board-sounds", "false");
     if (session) sessionStorage.setItem("tempo.tactic-pack-session", JSON.stringify(session));
-  }, fixture.session ?? null);
+    if (glideMs) localStorage.setItem("tempo-v2-piece-glide-ms", String(glideMs));
+  }, { session: fixture.session ?? null, glideMs: fixture.glideMs });
   page.on("pageerror", error => faults.push(error.message));
   await page.route(origin + "/**", async route => {
     const request = route.request();
@@ -128,14 +129,15 @@ async function mounted(browser, surface, fixture, test) {
       reads.push(pathname);
       if (pathname === "/api/study/game-departure" && fixture.card?.activity_mode === "opening_line")
         return fixture.departure ? fixture.departure(route) : route.fulfill({ body: "null", contentType: "application/json" });
-      if (pathname === "/api/study") return route.fulfill({ json: fixture.card });
+      if (pathname === "/api/study") return fixture.current ? fixture.current(route) : route.fulfill({ json: fixture.card });
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
       } });
-      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { delay_ms: 100 } });
+      if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { delay_ms: fixture.delayMs ?? 100 } });
       if (pathname === "/api/tactics/capture-context") return route.fulfill({ json: { dataset } });
       if (pathname === "/api/tactics/packs") return route.fulfill({ json: { dataset, revision: "feedback-v1", themes: [] } });
       if (pathname === "/api/tactics/plays/11" && fixture.pack) return route.fulfill({ json: fixture.pack });
+      if (pathname === "/api/tactics/packs/hangingPiece" && fixture.openTactics) return route.fulfill({ json: null });
       if (pathname === "/api/tactics/plays") return route.fulfill({ json: [] });
     }
     unexpected.push([request.method(), pathname]);
@@ -153,7 +155,801 @@ async function mounted(browser, surface, fixture, test) {
   }
 }
 
+function openingCard(fen, role = "scheduled") {
+  return { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Authored line title",
+    color: "white", fen, legal: role === "replay" ? [] : legal(fen), result: null,
+    opening: { run: 7, repertoire_label: "Test repertoire", revision: 0, phase: "prompt", index: 0, prompts: 2,
+      role, assessment: null, feedback: null } };
+}
+
+function openingSuccess(card, route) {
+  return { ...card, fen: position(route, 2).fen(), legal: [],
+    opening: { ...card.opening, revision: 1, phase: "accepted", role: null,
+      feedback: { before: route.fen, correct: true, moves: route.moves.slice(0, 2), shown: null, rating: null } } };
+}
+
+async function trackOpeningMotion(page, checkViewport = false) {
+  await page.evaluate(checkViewport => {
+    const board = document.querySelector("cg-board");
+    const trace = window.openingMotion = { board, white: [], black: [], visibleFrames: [], unlockedBeforeSettle: false };
+    const width = board.getBoundingClientRect().width / 8;
+    // Capture synchronous renderer writes too. The erroneous layout-effect
+    // ordering can reach the destination and restage within a single frame.
+    const record = (piece, style) => {
+      const [, x, y] = style?.match(/translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/) ?? [];
+      if (piece.tagName !== "PIECE" || y === undefined) return;
+      const file = Math.round(Number(x) / width);
+      const at = performance.now();
+      const rank = Number(y) / width;
+      if (piece.cgPiece === "black pawn" && file === 2) trace.black.push({ at, rank });
+      if (piece.cgPiece === "white pawn" && file === 4) trace.white.push({ at, rank });
+    };
+    new MutationObserver(records => {
+      const targets = new Set();
+      for (const { target, oldValue } of records) {
+        record(target, oldValue);
+        targets.add(target);
+      }
+      for (const target of targets) record(target, target.getAttribute("style"));
+    }).observe(board, { attributes: true, attributeFilter: ["style"], attributeOldValue: true, subtree: true });
+    const check = () => {
+      const reveal = [...document.querySelectorAll("button")].find(button => button.textContent === "Reveal answer");
+      const rank = trace.black.at(-1)?.rank;
+      if (reveal && !reveal.disabled && rank > 1.005 && rank < 1.995) trace.unlockedBeforeSettle = true;
+      if (checkViewport) {
+        const heading = document.querySelector(".opening-repertoire-heading").getBoundingClientRect();
+        const pawns = Array.from(board.querySelectorAll("piece"));
+        for (const [square, color, low, high] of [["e4", "white", 4, 6], ["c6", "black", 1, 2]]) {
+          const pawn = pawns.find(piece => piece.cgKey === square && piece.cgPiece === `${color} pawn`);
+          if (!pawn) continue;
+          const offset = new DOMMatrix(getComputedStyle(pawn).transform).m42 / width;
+          if (offset <= low + .01 || offset >= high - .01) continue;
+          const piece = pawn.getBoundingClientRect();
+          trace.visibleFrames.push({
+            color,
+            headingVisible: heading.top >= 0 && heading.bottom <= visualViewport.height,
+            pawnVisible: piece.top >= 0 && piece.bottom <= visualViewport.height,
+          });
+        }
+      }
+      requestAnimationFrame(check);
+    };
+    requestAnimationFrame(check);
+  }, checkViewport);
+}
+
 const cases = [
+  ...["normal", "slow", "automatic", "automatic_long", "automatic_glide_change"].map(mode => [`opening_trajectory_${mode}`, async (browser, surface) => {
+    const compact = mode === "automatic_long";
+    const automatic = mode.startsWith("automatic");
+    const glideChange = mode === "automatic_glide_change";
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6", "d2d4"] };
+    const card = openingCard(route.fen, automatic ? "replay" : "recall");
+    if (compact) card.opening.repertoire_label = "W".repeat(160);
+    const accepted = openingSuccess(card, route);
+    const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
+      opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
+    const go = Promise.withResolvers();
+    let observedPage;
+    const fixture = { card, delayMs: mode === "slow" ? 500 : 100, glideMs: glideChange ? 500 : undefined, posts: {
+      "/api/study/opening-line": async (intercepted, intent) => {
+        if (intent.action.kind !== "advance") await go.promise;
+        else if (glideChange) {
+          assert.equal(await observedPage.locator("cg-board piece.anim").count(), 0,
+            "A shortened glide setting cannot advance while the current 500 ms move is still animating");
+        }
+        return intercepted.fulfill({ json: { ...intent, view: intent.action.kind === "advance" ? next : accepted } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      observedPage = page;
+      await page.locator("cg-board piece").first().waitFor();
+      await trackOpeningMotion(page, compact);
+      const advanced = page.waitForRequest(request => request.url().endsWith("/api/study/opening-line") &&
+        request.postDataJSON().action.kind === "advance");
+      if (!automatic) {
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await move(page, "e2e4");
+      }
+      go.resolve();
+      if (glideChange) {
+        await page.locator("cg-board piece.black.pawn.anim").waitFor({ state: "attached" });
+        await page.evaluate(() => {
+          const key = "tempo-v2-piece-glide-ms";
+          localStorage.setItem(key, "80");
+          window.dispatchEvent(new StorageEvent("storage", {
+            key, oldValue: "500", newValue: "80", storageArea: localStorage,
+          }));
+        });
+      }
+      await advanced;
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.waitForFunction(() => Math.abs(window.openingMotion.black.at(-1)?.rank - 2) < .005);
+      const { black, white, visibleFrames, unlockedBeforeSettle, boardReplaced } = await page.evaluate(() => ({
+        ...window.openingMotion, boardReplaced: document.querySelector("cg-board") !== window.openingMotion.board,
+      }));
+      const offsets = black.map(({ rank }) => rank);
+      assert.ok(offsets.some(rank => rank > 1.03 && rank < 1.97), JSON.stringify(offsets));
+      assert.ok(offsets.every((rank, i) => !i || rank >= offsets[i - 1] - .005),
+        `c7–c6 must move forward once at ${mode}: ${JSON.stringify(offsets)}`);
+      assert.ok(Math.abs(offsets.at(-1) - 2) < .005);
+      assert.equal(boardReplaced, false, "One board must render the full segment");
+      assert.equal(unlockedBeforeSettle, false, "Input must wait for visible movement to settle");
+      if (automatic) {
+        const firstReplyFrame = black.find(({ rank }) => rank > 1.01).at;
+        assert.ok(white.some(({ rank }) => rank < 5.9 && rank > 4.1), JSON.stringify(white));
+        assert.ok(white.find(({ rank }) => rank <= 4.005).at < firstReplyFrame,
+          "The learner move must settle before the opponent moves");
+      }
+      if (compact) {
+        assert.deepEqual([...new Set(visibleFrames.map(({ color }) => color))], ["white", "black"]);
+        assert.ok(visibleFrames.every(({ headingVisible, pawnVisible }) => headingVisible && pawnVisible),
+          JSON.stringify(visibleFrames));
+      }
+      await page.getByRole("heading", { name: `${card.opening.repertoire_label} · White`, exact: true }).waitFor();
+      await page.getByText("Your move", { exact: true }).waitFor();
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), [automatic ? "replay" : "play", "advance"]);
+      await noRetiredControls(page);
+    });
+  }, mode === "automatic_long" ? { width: 320, height: 568 } : undefined]),
+  ["opening_repeated_move_text", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6"] };
+    const card = openingCard(route.fen, "replay");
+    card.opening.prompts = 4;
+    const endpoints = [];
+    let page;
+    const fixture = { card, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      const replay = intent.action.kind === "replay";
+      const index = Math.floor(intent.revision / 2);
+      const after = position(route, (index + 1) * 2);
+      if (!replay) {
+        // Advance cannot precede the displayed reply. The final FEN alone
+        // would miss playback of identical moves at revisions 1 and 5.
+        await boardMatches(page, after);
+        endpoints.push(intent.revision);
+      }
+      const playable = !replay && index === 2;
+      const view = { ...card, fen: after.fen(), legal: playable ? legal(after.fen()) : [],
+        opening: { ...card.opening, revision: intent.revision + 1, index: index + Number(!replay),
+          phase: replay ? "accepted" : "prompt", role: replay ? null : playable ? "scheduled" : "replay",
+          feedback: replay ? { before: position(route, index * 2).fen(), moves: route.moves.slice(index * 2, index * 2 + 2),
+            correct: true, shown: null, rating: null } : null } };
+      await intercepted.fulfill({ json: { ...intent, view } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page: mountedPage, writes }) => {
+      page = mountedPage;
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes.map(([, intent]) => [intent.revision, intent.action.kind]),
+        [[0, "replay"], [1, "advance"], [2, "replay"], [3, "advance"], [4, "replay"], [5, "advance"]]);
+      assert.deepEqual(endpoints, [1, 3, 5]);
+    });
+  }],
+  ["opening_legacy_label_recovery", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen);
+    const accepted = openingSuccess(card, route);
+    const legacy = { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } };
+    const next = { ...legacy, fen: accepted.fen, legal: legal(accepted.fen),
+      opening: { ...legacy.opening, revision: 2, index: 1, role: "scheduled", phase: "prompt", feedback: null } };
+    let lost = false;
+    const fixture = { card, posts: { "/api/study/opening-line": (intercepted, intent) => {
+      const view = intent.action.kind === "play" ? legacy : next;
+      fixture.card = intent.action.kind === "play" ? accepted : view;
+      if (!lost) {
+        lost = true;
+        return intercepted.abort();
+      }
+      return intercepted.fulfill({ json: { ...intent, view } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await move(page, "e2e4");
+      await button(page, "Retry").click();
+      await button(page, "Refresh exercise").waitFor();
+      assert.ok(await button(page, "Reveal answer").isDisabled());
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play", "play", "advance"]);
+      assert.deepEqual(writes[0], writes[1], "An uncertain delivery retries the exact command");
+      assert.equal(reads.filter(url => url === "/api/study").length, 3);
+      await page.reload();
+      await button(page, "Refresh exercise").waitFor();
+      assert.equal(writes.length, 3, "Reload must not redeliver an accepted command");
+      fixture.card = { ...next, opening: { ...next.opening, repertoire_label: "Test repertoire" } };
+      await button(page, "Refresh exercise").click();
+      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 3);
+    });
+  }],
+  ...["retry", "remount", "in-flight"].map(recovery => [`opening_journal_${recovery}`, async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const receipt = { ...card, opening: { ...card.opening, repertoire_label: undefined, revision: 1,
+      phase: "correction", role: null, guide: "e2e4", assessment: 22,
+      feedback: { before: card.fen, correct: false, moves: [], shown: "e2e4", rating: "Again" } } };
+    const current = { ...receipt, opening: { ...receipt.opening, repertoire_label: "Test repertoire" } };
+    const gate = Promise.withResolvers();
+    const received = Promise.withResolvers();
+    const fixture = { card, openTactics: true, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      assert.equal(intent.action.kind, "reveal");
+      received.resolve();
+      if (recovery === "in-flight") await gate.promise;
+      fixture.card = current;
+      await intercepted.fulfill({ json: { ...intent, view: receipt } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      if (recovery === "in-flight") {
+        await page.evaluate(() => {
+          const getAll = IDBObjectStore.prototype.getAll;
+          IDBObjectStore.prototype.getAll = function (range, count) {
+            const request = getAll.call(this, range, count);
+            if (range?.lower?.[0] === "opening-line-v1") {
+              request.addEventListener("success", () => { window.openingRecoveryRead = request.result.length > 0; });
+            }
+            return request;
+          };
+        });
+      } else {
+        await page.evaluate(() => {
+          const remove = IDBObjectStore.prototype.delete;
+          IDBObjectStore.prototype.delete = function (key) {
+            const request = remove.call(this, key);
+            if (Array.isArray(key) && key[0] === "opening-line-v1") {
+              IDBObjectStore.prototype.delete = remove;
+              this.transaction.abort();
+            }
+            return request;
+          };
+        });
+      }
+      await button(page, "Reveal answer").click();
+      await received.promise;
+      try {
+        if (recovery !== "in-flight") {
+          await page.getByRole("alert").filter({ hasText: "Tempo received the opening response" }).waitFor();
+          assert.ok(await button(page, "Reveal answer").isDisabled());
+          assert.equal(reads.filter(url => url === "/api/study").length, 1, "Hold Current until acknowledgement commits");
+        }
+        if (recovery === "retry") {
+          await button(page, "Retry").click();
+        } else {
+          await button(page, "Tactics").click();
+          await button(page, "Study").click();
+          if (recovery === "in-flight") {
+            await page.waitForFunction(() => window.openingRecoveryRead);
+            assert.equal(writes.length, 1);
+          }
+        }
+      } finally {
+        gate.resolve();
+      }
+      await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 1, "Recovery settles the known receipt without posting it again");
+      await page.reload();
+      await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 1, "A committed acknowledgement survives reload");
+    });
+  }]),
+  ...[
+    ["opening_unlabelled_arrival", true],
+    ["opening_compact_refresh_arrival", true, { width: 320, height: 568 }],
+    ["opening_compact_refresh_prompt", false, { width: 320, height: 568 }],
+    ["opening_compact_refresh_long_arrival", true, { width: 320, height: 568 }, "W".repeat(160)],
+  ].map(([name, arrival, viewport, label = "Test repertoire"]) => [name, async (browser, surface) => {
+    const start = new Chess();
+    const arrive = new Chess();
+    play(arrive, "e2e4");
+    const card = openingCard(arrive.fen());
+    card.color = "black";
+    card.opening.repertoire_label = undefined;
+    if (arrival) card.opening.arrival = { fen: start.fen(), moves: ["e2e4"] };
+    const fixture = { card };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const refresh = button(page, "Refresh exercise");
+      await refresh.waitFor();
+      if (arrival) {
+        await page.waitForTimeout(350);
+        await boardMatches(page, start);
+      } else {
+        await boardMatches(page, arrive);
+        await page.waitForFunction(() => {
+          const board = document.querySelector("cg-board");
+          const pawn = Array.from(board.querySelectorAll("piece"))
+            .find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
+          const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
+          return Math.abs(distance - 3) < .005;
+        });
+      }
+      assert.ok(await button(page, "Reveal answer").isDisabled());
+      assert.ok(await button(page, "Leave line").isEnabled());
+      assert.equal(writes.length, 0);
+      fixture.card = { ...card, opening: { ...card.opening, repertoire_label: label } };
+      if (viewport) {
+        await refresh.scrollIntoViewIfNeeded();
+        assert.ok(await page.evaluate(() => document.querySelector(".opening-board-heading").getBoundingClientRect().top < 0),
+          "The real below-board Refresh control has scrolled the heading offscreen");
+        await page.evaluate(() => {
+          window.openingArrivalFrames = [];
+          const sample = () => {
+            const board = document.querySelector("cg-board");
+            const pawn = Array.from(board.querySelectorAll("piece")).find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
+            if (pawn) {
+              const boardWidth = board.getBoundingClientRect().width;
+              const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (boardWidth / 8);
+              if (distance > 1.01 && distance < 2.99) {
+                const heading = document.querySelector(".opening-repertoire-heading");
+                const headingBox = heading.getBoundingClientRect();
+                const pawnBox = pawn.getBoundingClientRect();
+                window.openingArrivalFrames.push({
+                  label: heading.textContent,
+                  headingVisible: headingBox.top >= 0 && headingBox.bottom <= visualViewport.height,
+                  pawnVisible: pawnBox.top >= 0 && pawnBox.bottom <= visualViewport.height,
+                });
+              }
+            }
+            window.openingArrivalFrame = requestAnimationFrame(sample);
+          };
+          sample();
+        });
+        await refresh.tap();
+      } else {
+        await refresh.click();
+      }
+      const heading = page.getByRole("heading", { name: `${label} · Black`, exact: true });
+      await heading.waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await boardMatches(page, arrive);
+      if (viewport) {
+        const frames = await page.evaluate(() => {
+          cancelAnimationFrame(window.openingArrivalFrame);
+          return window.openingArrivalFrames;
+        });
+        if (arrival) {
+          assert.ok(frames.length, "Observe the actual intermediate arrival frames");
+          assert.ok(frames.every(({ label: shownLabel, headingVisible, pawnVisible }) =>
+            shownLabel === `${label} · Black` && headingVisible && pawnVisible), JSON.stringify(frames));
+        } else {
+          assert.deepEqual(frames, [], "Refreshing the label of a settled prompt does not move the board");
+        }
+        const headingBox = await heading.boundingBox();
+        assert.ok(headingBox.y >= 0 && headingBox.y + headingBox.height <= viewport.height,
+          "The full repertoire heading is in the initial answerable viewport");
+      }
+      assert.equal(writes.length, 0);
+    });
+  }, viewport]),
+  ...["manual", "receipt"].map(source => [`opening_failed_${source}_label_refresh`, async (browser, surface) => {
+    const manual = source === "manual";
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen, "recall");
+    const accepted = openingSuccess(card, route);
+    const legacy = { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } };
+    const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
+      opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
+    const refreshStarted = Promise.withResolvers();
+    const finishRefresh = Promise.withResolvers();
+    let reads = 0;
+    const fixture = {
+      card: manual ? { ...card, opening: { ...card.opening, repertoire_label: undefined } } : card,
+      current: async route => {
+        if (++reads === 2) {
+          refreshStarted.resolve();
+          await finishRefresh.promise;
+          return route.fulfill({ status: 503, json: { error: "Catalog temporarily unavailable" } });
+        }
+        return route.fulfill({ json: fixture.card });
+      },
+      posts: {
+        "/api/study/next": route => route.fulfill({ json: single() }),
+        "/api/study/opening-line": (route, intent) => {
+          if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
+          if (intent.action.kind === "advance") return route.fulfill({ json: { ...intent, view: next } });
+          assert.deepEqual(intent.action, { kind: "play", movement: "e2e4" });
+          fixture.card = accepted;
+          return route.fulfill({ json: { ...intent, view: legacy } });
+        },
+      },
+    };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const leave = button(page, "Leave line");
+      const reveal = button(page, "Reveal answer");
+      try {
+        if (manual) await button(page, "Refresh exercise").click();
+        else {
+          await reveal.and(page.locator(":enabled")).waitFor();
+          await move(page, "e2e4");
+        }
+        await refreshStarted.promise;
+        assert.ok(await leave.isDisabled(), "The in-flight read holds exit until it settles");
+      } finally {
+        finishRefresh.resolve();
+      }
+      await page.getByRole("alert").waitFor();
+      assert.ok(await reveal.isDisabled(), "A failed read cannot make the board interactive");
+      if (manual) {
+        assert.ok(await leave.isEnabled(), "A failed manual label refresh leaves exit available");
+        assert.ok(await button(page, "Refresh exercise").isEnabled());
+        await leave.click();
+        await reveal.and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), ["leave", "/api/study/next"]);
+      } else {
+        assert.ok(await leave.isDisabled(), "Current recovery after an accepted command holds exit");
+        await button(page, "Retry").click();
+        await reveal.and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play", "advance"],
+          "Recover using a read and the next action, with exactly one submission");
+      }
+      assert.equal(reads, manual ? 2 : 3);
+    });
+  }]),
+  ...[
+    ["opening_label_lost_during_motion", [], "e2e4"],
+    ["opening_compact_correction_heading", [], "e2e4", { width: 320, height: 568 }],
+    ["opening_compact_advanced_pawn_heading", ["e2e4", "d7d5", "e4e5", "b7b6"], "e5e6", { width: 320, height: 568 }],
+    ["opening_compact_long_correction_heading", ["e2e4", "d7d5", "e4e5", "b7b6"], "e5e6", { width: 320, height: 568 },
+      "W".repeat(160)],
+  ].map(([name, lead, movement, viewport, label = "Test repertoire"]) => [name, async (browser, surface) => {
+    const start = position({ fen: new Chess().fen(), moves: lead });
+    const card = openingCard(start.fen());
+    card.opening.repertoire_label = label;
+    const correction = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
+      guide: movement, assessment: 22,
+      feedback: { before: card.fen, correct: false, moves: [], shown: movement, rating: "Again" } } };
+    const accepted = { ...correction, fen: play(start, movement).after, legal: [],
+      opening: { ...correction.opening, guide: undefined, repertoire_label: undefined, revision: 2, phase: "accepted",
+        feedback: { ...correction.opening.feedback, moves: [movement] } } };
+    const next = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: undefined } };
+    const fixture = { card: viewport ? card : correction, posts: {
+      "/api/study/next": route => route.fulfill({ json: next }),
+      "/api/study/opening-line": (route, intent) => {
+        if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
+        if (intent.action.kind === "reveal") {
+          fixture.card = correction;
+          return route.fulfill({ json: { ...intent, view: correction } });
+        }
+        assert.deepEqual(intent.action, { kind: "play", movement });
+        fixture.card = accepted;
+        return route.fulfill({ json: { ...intent, view: accepted } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      if (viewport) await button(page, "Reveal answer").click();
+      const heading = page.getByRole("heading", { name: `${label} · White`, exact: true });
+      const shown = button(page, "Play shown move").and(page.locator(":enabled"));
+      await heading.waitFor();
+      await shown.waitFor();
+      const [control, board] = await Promise.all([shown.boundingBox(), page.locator("cg-board").boundingBox()]);
+      const from = movement.slice(0, 2);
+      const to = movement.slice(2, 4);
+      await page.evaluate(({ from, to }) => {
+        window.openingFrames = [];
+        const startRank = 8 - Number(from[1]);
+        const endRank = 8 - Number(to[1]);
+        const sample = () => {
+          const board = document.querySelector("cg-board");
+          const pawn = Array.from(board.querySelectorAll("piece")).find(piece => piece.cgPiece === "white pawn" && piece.cgKey === to);
+          if (pawn) {
+            const boardBounds = board.getBoundingClientRect();
+            const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (boardBounds.width / 8);
+            if (distance > Math.min(startRank, endRank) + .01 && distance < Math.max(startRank, endRank) - .01) {
+              const heading = document.querySelector("h2");
+              const bounds = heading.getBoundingClientRect();
+              const pawnBounds = pawn.getBoundingClientRect();
+              const headingHit = document.elementFromPoint((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2);
+              window.openingFrames.push({
+                label: heading.textContent,
+                visible: bounds.top >= 0 && bounds.bottom <= visualViewport.height && heading.contains(headingHit),
+                pawnVisible: pawnBounds.top >= 0 && pawnBounds.bottom <= visualViewport.height,
+                clearOfSquares: bounds.bottom <= boardBounds.top,
+                clearOfPawn: bounds.bottom <= pawnBounds.top || bounds.top >= pawnBounds.bottom,
+                boardTop: boardBounds.top + scrollY,
+              });
+            }
+          }
+          window.openingFrame = requestAnimationFrame(sample);
+        };
+        sample();
+      }, { from, to });
+      await shown.click();
+      await button(page, "Refresh exercise").waitFor();
+      await button(page, "Leave line").and(page.locator(":enabled")).waitFor();
+      const frames = await page.evaluate(() => {
+        cancelAnimationFrame(window.openingFrame);
+        return window.openingFrames;
+      });
+      assert.ok(frames.length, `Observe the pawn between ${from} and ${to}`);
+      assert.ok(frames.every(({ label: shownLabel }) => shownLabel === `${label} · White`), JSON.stringify(frames));
+      if (viewport) {
+        assert.ok(frames.every(({ visible, pawnVisible, clearOfPawn }) => visible && pawnVisible && clearOfPawn), JSON.stringify(frames));
+        assert.ok(frames.every(({ clearOfSquares }) => clearOfSquares), "The heading stays above the board");
+        assert.ok(frames.every(({ boardTop }) => boardTop === frames[0].boardTop), "The receipt does not move the board");
+        assert.ok(control.y >= 0 && control.y + control.height <= board.y, "The correction button is above the board");
+      }
+      assert.ok(await heading.isVisible());
+      const commands = viewport ? ["reveal", "play"] : ["play"];
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "The prior heading cannot authorize Advance");
+      await button(page, "Leave line").click();
+      await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+      assert.equal(await heading.count(), 0, "A new run cannot inherit the last run's label");
+      assert.ok(await button(page, "Reveal answer").isDisabled());
+      assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), [...commands, "leave", "/api/study/next"]);
+    });
+  }, viewport]),
+  ...[
+    ["opening_heading_portrait_320", { width: 320, height: 568 }, "Caro-Kann"],
+    ["opening_heading_portrait_360", { width: 360, height: 640 }, "Caro-Kann"],
+    ["opening_long_heading_portrait", { width: 320, height: 568 },
+      "Caro-Kann Advance Variation with the early h-pawn, queenside knight setup and the main line following the bishop trade"],
+    ["opening_maximum_heading_portrait", { width: 320, height: 568 }, "W".repeat(160)],
+  ].map(([name, viewport, label]) => [
+    name,
+    async (browser, surface) => {
+      const board = new Chess();
+      play(board, "e2e4");
+      const card = { ...openingCard(board.fen()), color: "black" };
+      card.opening.repertoire_label = label;
+      card.opening.prompts = 1;
+      const movement = "c7c6";
+      const reply = { ...card, fen: play(board, movement).after, legal: [],
+        opening: { ...card.opening, revision: 1, phase: "complete", role: null, assessment: 22,
+          feedback: { before: card.fen, correct: true, moves: [movement], shown: null, rating: "Good" } } };
+      const fixture = { card, posts: {
+        "/api/study/next": route => route.fulfill({ json: null }),
+        "/api/study/opening-line": (route, intent) => {
+          if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
+          assert.deepEqual(intent.action, { kind: "play", movement });
+          return route.fulfill({ json: { ...intent, view: reply } });
+        },
+      } };
+      await mounted(browser, surface, fixture, async ({ page, writes }) => {
+        const heading = page.getByRole("heading", { name: `${label} · Black`, exact: true });
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await heading.waitFor();
+        await boardMatches(page, new Chess(card.fen));
+        const [headingBox, boardBox, view] = await Promise.all([
+          heading.boundingBox(), page.locator("cg-board").boundingBox(),
+          page.evaluate(() => ({ width: visualViewport.width, height: visualViewport.height, scrollY })),
+        ]);
+        const withinView = box => box && box.x >= 0 && box.y >= 0 &&
+          box.x + box.width <= view.width && box.y + box.height <= view.height;
+        if (label === "Caro-Kann") assert.equal(view.scrollY, 0, "A standard heading fits the top of the page");
+        assert.ok(withinView(boardBox), JSON.stringify({ boardBox, view }));
+        assert.ok(withinView(headingBox), JSON.stringify({ headingBox, view }));
+        assert.ok(headingBox.y + headingBox.height <= boardBox.y, "The single repertoire heading precedes its board");
+        assert.equal(await heading.count(), 1);
+        // Tap c7 and c6 in the measured viewport without Playwright auto-scrolling.
+        const x = boardBox.x + 5.5 * boardBox.width / 8;
+        await page.touchscreen.tap(x, boardBox.y + 6.5 * boardBox.height / 8);
+        await page.touchscreen.tap(x, boardBox.y + 5.5 * boardBox.height / 8);
+        await status(page, "Good").waitFor();
+        assert.equal(writes[0]?.[1]?.action?.movement, movement);
+        assert.equal(await page.evaluate(() => scrollY), view.scrollY, "The ready board accepts a move without additional scrolling");
+      });
+    },
+    viewport,
+  ]),
+  ...["play", "advance", "current", "current_unlabelled"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen, "recall");
+    const accepted = openingSuccess(card, route);
+    const changed = { ...card, legal: [],
+      opening: { ...card.opening, revision: expiry === "advance" ? 2 : 1, phase: "changed", role: null } };
+    const unlabelled = expiry === "current_unlabelled";
+    if (unlabelled) delete changed.opening.repertoire_label;
+    const passive = expiry === "current" || unlabelled;
+    const playInMotion = Promise.withResolvers();
+    const initial = passive ? { ...accepted, opening: { ...accepted.opening, repertoire_label: undefined } } : card;
+    const fixture = { card: initial, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      if (expiry === "play") await playInMotion.promise;
+      const view = expiry === "advance" && intent.action.kind === "play" ? accepted : changed;
+      fixture.card = view;
+      return intercepted.fulfill({ json: { ...intent, view } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      if (passive) {
+        await button(page, "Refresh exercise").and(page.locator(":enabled")).waitFor();
+        await boardMatches(page, position(route));
+      } else {
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      }
+      await page.evaluate(() => {
+        window.openingRestoration = [];
+        const sample = () => {
+          const board = document.querySelector("cg-board");
+          const pawn = board && Array.from(board.querySelectorAll("piece"))
+            .find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e2");
+          const next = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Next card");
+          if (pawn && next) {
+            const y = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
+            if (y > 4.01 && y < 5.99) window.openingRestoration.push(next.disabled);
+          }
+          window.openingFrame = requestAnimationFrame(sample);
+        };
+        sample();
+      });
+      if (passive) {
+        fixture.card = changed;
+        await button(page, "Refresh exercise").click();
+      } else {
+        await move(page, "e2e4");
+      }
+      if (expiry === "play") {
+        try {
+          await page.waitForFunction(() => {
+            const board = document.querySelector("cg-board");
+            const pawn = Array.from(board.querySelectorAll("piece"))
+              .find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
+            if (!pawn) return false;
+            const y = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
+            return y > 4.01 && y < 5.99;
+          });
+        } finally {
+          playInMotion.resolve();
+        }
+      }
+      await page.getByText("Opening work changed. Return to Study to continue.", { exact: true }).waitFor();
+      await page.waitForFunction(() => window.openingRestoration.length > 0);
+      await button(page, "Next card").and(page.locator(":enabled")).waitFor();
+      const restoration = await page.evaluate(() => {
+        cancelAnimationFrame(window.openingFrame);
+        return window.openingRestoration;
+      });
+      assert.ok(restoration.length, "Observe the restoration to e2");
+      assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
+      await boardMatches(page, new Chess(route.fen));
+      if (unlabelled) {
+        assert.equal(await page.getByRole("heading", { name: "Opening line", exact: true }).count(), 1);
+        assert.equal(await button(page, "Reveal answer").count(), 0);
+      }
+      const commands = passive ? [] : expiry === "play" ? ["play"] : ["play", "advance"];
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands);
+      await page.reload();
+      await button(page, "Next card").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Reload keeps the Changed receipt settled");
+    });
+  }]),
+  ["opening_changed_rejects_feedback", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const accepted = openingSuccess(openingCard(route.fen, "recall"), route);
+    const card = { ...accepted, opening: { ...accepted.opening, phase: "changed", repertoire_label: undefined } };
+    await mounted(browser, surface, { card }, async ({ page, writes }) => {
+      await page.getByRole("alert").filter({ hasText: "The opening exercise reply was incomplete" }).waitFor();
+      assert.equal(await page.locator("cg-board").count(), 0);
+      assert.deepEqual(writes, []);
+    });
+  }],
+  ["opening_hidden_and_overlay", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen, "replay");
+    const accepted = openingSuccess(card, route);
+    const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
+      opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
+    const go = Promise.withResolvers();
+    const delivered = Promise.withResolvers();
+    const fixture = { card, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      if (intent.action.kind === "advance") return intercepted.fulfill({ json: { ...intent, view: next } });
+      await go.promise;
+      await intercepted.fulfill({ json: { ...intent, view: accepted } });
+      delivered.resolve();
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
+      await button(page, "Capture").click();
+      await page.getByRole("dialog").waitFor();
+      go.resolve();
+      await delivered.promise;
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await button(page, "Close").click();
+      await page.waitForTimeout(350);
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["replay"]);
+      await boardMatches(page, new Chess());
+      await page.evaluate(() => {
+        delete document.hidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await boardMatches(page, position(route));
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["replay", "advance"]);
+    });
+  }],
+  ["opening_two_black_repertoires", async (browser, surface) => {
+    const starting = new Chess();
+    const fen = play(starting, "e2e4").after;
+    const repertoires = ["Caro-Kann", "E45"].map((label, index) => ({
+      ...openingCard(fen), color: "black", attempt: 7 + index,
+      opening: { ...openingCard(fen).opening, run: 7 + index, prompts: 1, repertoire_label: label,
+        arrival: { fen: new Chess().fen(), moves: ["e2e4"] } },
+    }));
+    const answers = ["c7c6", "e7e6"];
+    const fixture = { card: repertoires[0], posts: {
+      "/api/study/next": route => route.fulfill({ json: repertoires[1] }),
+      "/api/study/opening-line": (route, intent) => {
+        if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
+        const index = intent.run - 7;
+        const card = repertoires[index];
+        assert.deepEqual(intent.action, { kind: "play", movement: answers[index] });
+        const view = { ...card, legal: [], fen: play(new Chess(fen), answers[index]).after,
+          opening: { ...card.opening, arrival: undefined, revision: 1, phase: "complete", role: null, assessment: 22 + index,
+            feedback: { before: fen, correct: true, moves: [answers[index]], shown: null, rating: "Good" } } };
+        return route.fulfill({ json: { ...intent, view } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      for (const [index, card] of repertoires.entries()) {
+        const heading = page.getByRole("heading", { name: card.opening.repertoire_label + " · Black", exact: true });
+        await heading.waitFor();
+        assert.equal(await page.getByRole("heading", { name: "Authored line title" }).count(), 0);
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await boardMatches(page, new Chess(fen));
+        await move(page, answers[index], "black");
+        await status(page, "Good").waitFor();
+        assert.ok(await heading.isVisible());
+      }
+      assert.deepEqual(writes.filter(([, intent]) => intent.action?.kind === "play")
+        .map(([, intent]) => [intent.run, intent.action.movement]), [[7, "c7c6"], [8, "e7e6"]]);
+    });
+  }],
+  ["opening_run_replacement", async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen);
+    const accepted = openingSuccess(card, route);
+    const replied = Promise.withResolvers();
+    const fixture = { card, delayMs: 500, openTactics: true, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      assert.equal(intent.action.kind, "play");
+      await intercepted.fulfill({ json: { ...intent, view: accepted } });
+      replied.resolve();
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await move(page, "e2e4");
+      await replied.promise;
+      await page.getByText("Playing the line", { exact: true }).waitFor();
+      fixture.card = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: "Replacement" } };
+      await button(page, "Tactics").click();
+      await button(page, "Study").click();
+      await page.getByRole("heading", { name: "Replacement · White" }).waitFor();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.waitForTimeout(800);
+      await boardMatches(page, new Chess());
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play"]);
+    });
+  }],
+  ["opening_terminal_leave", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const fixture = { card, posts: { "/api/study/opening-line": (route, intent) => {
+      assert.equal(intent.action.kind, "leave");
+      return route.fulfill({ status: 409, json: { code: "stale_attempt", error: "Stale opening run" } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const current = page.waitForResponse(response => response.url().endsWith("/api/study") && response.request().method() === "GET");
+      await button(page, "Leave line").click();
+      await current;
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 1);
+      await page.reload();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(writes.length, 1, "A rejected Leave clears its pending command without creating a handoff");
+    });
+  }],
+  ["opening_terminal_same_revision", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const fixture = { card, posts: { "/api/study/opening-line": route =>
+      route.fulfill({ status: 409, json: { code: "illegal_move", error: "Illegal move" } }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      const refreshed = page.waitForRequest(request => request.url().endsWith("/api/study") && request.method() === "GET");
+      await move(page, "e2e4");
+      await refreshed;
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await boardMatches(page, new Chess());
+      assert.equal(writes.length, 1);
+      assert.equal(reads.filter(url => url === "/api/study").length, 2);
+    });
+  }],
   ["resumed_nb4", async (browser, surface) => {
     // The original screenshot fails here on the baseline: it leaves the knight
     // on c2 and hides the answer behind its optional solution viewer.
@@ -339,7 +1135,7 @@ const cases = [
   ...["Good", null].map(rating => [`opening_return_to_route_${rating ?? "ungraded"}`, async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
-      opening: { run: 7, revision: 1, phase: "correction", index: 0, prompts: 2,
+      opening: { run: 7, repertoire_label: "Test repertoire", revision: 1, phase: "correction", index: 0, prompts: 2,
         role: null, guide: "c2b4", assessment: rating ? 23 : null,
         feedback: { before: nb4.fen, correct: true, moves: [], shown: "c2b4", rating } } };
     await mounted(browser, surface, { card }, async ({ page, writes }) => {
@@ -396,7 +1192,7 @@ const cases = [
     const fen = "4k3/8/8/1r2r3/8/8/8/K7 b - - 0 1";
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Rooks",
       color: "black", fen, legal: legal(fen), result: null,
-      opening: { run: 7, revision: 0, phase: "prompt", index: 0, prompts: 1,
+      opening: { run: 7, repertoire_label: "Rooks", revision: 0, phase: "prompt", index: 0, prompts: 1,
         role: "teach", guide: "b5d5", assessment: null, feedback: null } };
     let reads = 0;
     await mounted(browser, surface, { card, departure: route => ++reads === 1
@@ -415,7 +1211,7 @@ const cases = [
   ["opening_guided_correction", async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
-      opening: { run: 7, revision: 0, phase: "prompt", index: 0, prompts: 1,
+      opening: { run: 7, repertoire_label: "Test repertoire", revision: 0, phase: "prompt", index: 0, prompts: 1,
         role: "scheduled", assessment: null, feedback: null } };
     const corrected = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
       guide: "c2b4", assessment: 23,
@@ -446,20 +1242,31 @@ const cases = [
 ];
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: options["--browser-path"] });
+  const singleProcess = Boolean(process.env.TEMPO_QUALIFY_SINGLE_PROCESS);
+  const launch = () => chromium.launch({
+    executablePath: options["--browser-path"],
+    args: singleProcess ? ["--single-process", "--disable-gpu"] : [],
+  });
+  const shared = singleProcess ? null : await launch();
   let passed = 0;
   try {
     const selected = cases.filter(([name]) => !options["--case"] || name === options["--case"]);
     assert.ok(selected.length, "Unknown --case");
     for (const surface of [{ name: "desktop", mobile: false }, { name: "private-mobile", mobile: true }]) {
-      for (const [name, run] of selected) {
-        await run(browser, surface);
-        passed += 1;
-        console.log(`PASS ${surface.name}: ${name}`);
+      for (const [name, run, viewport] of selected) {
+        if (viewport && !surface.mobile) continue;
+        const browser = shared ?? await launch();
+        try {
+          await run(browser, viewport ? { ...surface, viewport } : surface);
+          passed += 1;
+          console.log(`PASS ${surface.name}: ${name}`);
+        } finally {
+          if (!shared) await browser.close();
+        }
       }
     }
   } finally {
-    await browser.close();
+    await shared?.close();
   }
   console.log(`${passed} mounted feedback journeys passed in Chromium using the built production client.`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

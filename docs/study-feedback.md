@@ -67,7 +67,8 @@ source-game navigation button or opponent-context fetch. Their components, calle
 the explicit Openings and Games pages remain separate operations.
 
 The opening wire has one run model: `run`, `revision`, `phase`, `role`, `index`,
-`prompts`, `feedback`, `assessment`, and optional `guide`/`arrival`. It has no
+`prompts`, `feedback`, `assessment`, and optional `guide`, `arrival`, and
+`repertoire_label`. It has no
 rooted/full-route modes, Practice mode, Repeat command, claim windows or remaining
 review counts. Opening Advance does not wait for Queue preparation or replenish
 claims. Queue readiness is considered only when requesting the next exercise.

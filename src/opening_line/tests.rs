@@ -53,6 +53,9 @@ impl Fixture {
             CREATE VIEW active_cards AS SELECT * FROM cards WHERE active=1;
             CREATE TABLE learning(card_id TEXT PRIMARY KEY REFERENCES cards(id),stability REAL NOT NULL,
                 difficulty REAL NOT NULL,last_at INTEGER NOT NULL,due_at INTEGER NOT NULL) STRICT;
+            CREATE TABLE repertoire_choices(repertoire_id TEXT,color TEXT,example_line TEXT NOT NULL,
+                PRIMARY KEY(repertoire_id,color)) WITHOUT ROWID, STRICT;
+            INSERT INTO repertoire_choices VALUES('italian','white','Italian repertoire');
             CREATE TABLE attempts(id INTEGER PRIMARY KEY,card_id TEXT NOT NULL REFERENCES cards(id),
                 issued_answers TEXT,submission TEXT,result TEXT) STRICT;
             CREATE TABLE opening_line_run(id INTEGER PRIMARY KEY) STRICT;
@@ -384,6 +387,53 @@ fn prefix_content_version_change_ends_run_without_grading_and_releases_ticket() 
 }
 
 #[test]
+fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Result<()> {
+    for expired in [false, true] {
+        let mut f = Fixture::new()?;
+        let cards = f.route(&GP)?;
+        let first = f.start(&cards[3])?;
+        let accepted = f.play(&first, "e2e4")?;
+        assert_eq!(
+            accepted["opening"]["feedback"]["moves"],
+            json!(["e2e4", "e7e5"])
+        );
+        assert_ne!(accepted["fen"], first["fen"]);
+
+        let schedules = f.schedules()?;
+        let coverage = f.count("opening_session_coverage")?;
+        let command = f.input(&accepted, json!({"kind":"advance"}));
+        if expired {
+            f.now += 86_400;
+        } else {
+            f.db.execute(
+                "UPDATE cards SET answer_version='changed' WHERE id=?1",
+                [&cards[1]],
+            )?;
+        }
+        let changed = f.command(command.clone())?;
+        let view = &changed.reply["view"];
+        assert_eq!(changed.finished, Some((1, false)));
+        assert_eq!(view["opening"]["phase"], "changed");
+        assert_eq!(view["opening"]["index"], accepted["opening"]["index"]);
+        assert_eq!(view["opening"]["revision"], 2);
+        assert_eq!(view["fen"], first["fen"]);
+        assert!(view["opening"]["feedback"].is_null());
+        assert!(view["opening"]["assessment"].is_null());
+        assert_eq!(view["legal"], json!([]));
+        assert_eq!(f.assessments()?, 0);
+        assert_eq!(f.schedules()?, schedules);
+        assert_eq!(f.count("opening_session_coverage")?, coverage);
+
+        let writes = f.db.total_changes();
+        let replay = f.command(command)?;
+        assert_eq!(replay.reply, changed.reply);
+        assert_eq!(replay.finished, None);
+        assert_eq!(f.db.total_changes(), writes);
+    }
+    Ok(())
+}
+
+#[test]
 fn exact_content_version_is_part_of_daily_coverage() -> Result<()> {
     let mut f = Fixture::new()?;
     let cards = f.route(&GP)?;
@@ -527,6 +577,7 @@ fn adapter_commands_are_independent_of_selection_and_generation_storage() -> Res
         _ => Authorization::Allow,
     }));
     let first = f.start(&cards[3])?;
+    assert_eq!(first["opening"]["repertoire_label"], "Italian repertoire");
     let target = f.prefix(first, false)?;
     let complete = f.play(&target, "c2c3")?;
     assert_eq!(complete["opening"]["phase"], "complete");
@@ -586,5 +637,62 @@ fn departure_disclosure_requires_the_current_revealed_revision() -> Result<()> {
     let next = f.advance(&accepted)?;
     assert!(disclosed_step(&f.db, query(&accepted))?.is_none());
     assert!(disclosed_step(&f.db, query(&next))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let mut board = chess::position("")?;
+    let context = serde_json::to_string(&chess::Route {
+        fen: chess::fen(&board),
+        moves: vec!["e2e4".into()],
+    })?;
+    board.play_unchecked(chess::parse_move(&board, "e2e4")?);
+    let fen = chess::fen(&board);
+    let position = chess::position_id(&board);
+    for (id, label, movement) in [("caro", "Caro-Kann", "c7c6"), ("e45", "E45", "e7e6")] {
+        f.db.execute(
+            "INSERT INTO repertoire_choices VALUES(?1,'black',?2), (?1,'white','Wrong color')",
+            (id, label),
+        )?;
+        f.db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,repertoire_id,answer_version,answers,context)
+             VALUES(?1,'opening','Authored line title','black',?2,?3,?1,'v1',?4,?5)",
+            (id, &fen, &position, serde_json::to_string(&[movement])?, &context),
+        )?;
+        f.db.execute(
+            "INSERT INTO learning VALUES(?1,3,5,?2,?3)",
+            (id, f.now - 172_800, f.now - 86_400),
+        )?;
+        let issued = f.start(id)?;
+        assert_eq!(issued["opening"]["repertoire_label"], label);
+        assert_eq!(issued["opening"]["arrival"]["moves"], json!(["e2e4"]));
+        let command = f.input(&issued, json!({"kind":"play","movement":movement}));
+        // Model an accepted schema-37 receipt without the optional field.
+        // A failed display read must not interrupt acceptance or Learning.
+        f.db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "repertoire_choices",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let accepted = f.command(command.clone())?.reply;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+        assert!(
+            accepted["view"]["opening"]
+                .get("repertoire_label")
+                .is_none()
+        );
+        f.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let writes = f.db.total_changes();
+        let current = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+        assert_eq!(current["opening"]["repertoire_label"], label);
+        assert_eq!(f.command(command)?.reply, accepted);
+        assert_eq!(f.db.total_changes(), writes);
+        f.send(&current, json!({"kind":"leave"}))?;
+    }
+    assert_eq!(f.assessments()?, 2);
     Ok(())
 }
