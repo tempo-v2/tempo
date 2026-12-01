@@ -43,7 +43,7 @@ impl Pass {
         published: Option<Vec<Proof>>,
         published_through: i64,
     ) -> Self {
-        let (pinned, _) = input.checked_commitments();
+        let pinned = input.pinned.clone();
         Self {
             basis,
             input,
@@ -221,11 +221,7 @@ fn same_opening_slots(
     introduced: &HashSet<String>,
     deadline: Instant,
 ) -> Result<bool> {
-    if day.opening_head == 0
-        || !day.openings_ready(clock)
-        || draft.source != day.source
-        || !draft.revoked_openings.is_empty()
-    {
+    if day.opening_head == 0 || !day.openings_ready(clock) || draft.source != day.source {
         return Ok(false);
     }
     let mut query = db.prepare_cached(

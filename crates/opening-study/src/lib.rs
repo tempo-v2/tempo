@@ -1,0 +1,231 @@
+//! Opening exercise progression. This module receives values only.
+//!
+//! An exercise has one target, its final decision. Every preceding decision is
+//! contextual recall or an explicitly shown move. Selection and persistence are
+//! intentionally absent from this module.
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Scheduled,
+    Teach,
+    Recall,
+    Replay,
+    Show,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Prompt,
+    Accepted,
+    Correction,
+    Complete,
+    Changed,
+    Closed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Play { movement: String },
+    Reveal,
+    Advance,
+    Replay,
+    Leave,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Step {
+    pub fen: String,
+    pub movement: String,
+    pub opponent: Option<String>,
+    pub answers: Vec<String>,
+    pub introduced: bool,
+    pub target: bool,
+}
+
+impl Step {
+    pub fn role(&self, covered: bool) -> Role {
+        if self.target {
+            if self.introduced {
+                Role::Scheduled
+            } else {
+                Role::Teach
+            }
+        } else if self.introduced && self.answers.contains(&self.movement) {
+            if covered { Role::Replay } else { Role::Recall }
+        } else {
+            Role::Show
+        }
+    }
+
+    fn route_moves(&self) -> Vec<String> {
+        std::iter::once(self.movement.clone())
+            .chain(self.opponent.clone())
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Feedback {
+    pub before: String,
+    pub moves: Vec<String>,
+    pub correct: bool,
+    pub shown: Option<String>,
+    /// Some(true) means Good; Some(false) means Again. None is ungraded.
+    pub assessment: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct State {
+    pub index: usize,
+    pub revision: i64,
+    pub phase: Phase,
+    pub role: Option<Role>,
+    pub feedback: Option<Feedback>,
+}
+
+#[derive(Debug, Default)]
+pub struct Effects {
+    /// Only the selected target or an incorrect introduced contextual decision.
+    pub assessment: Option<bool>,
+    /// Exact moves actually recalled, explicitly revealed, or corrected.
+    pub covered: Vec<String>,
+    pub target_answered: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Invalid {
+    Action,
+    Correction,
+}
+
+impl State {
+    pub fn new(first: &Step, covered: bool) -> Self {
+        Self {
+            index: 0,
+            revision: 0,
+            phase: Phase::Prompt,
+            role: Some(first.role(covered)),
+            feedback: None,
+        }
+    }
+
+    pub fn changed(&mut self) {
+        self.revision += 1;
+        self.phase = Phase::Changed;
+        self.role = None;
+        self.feedback = None;
+    }
+
+    /// The adapter validates legal moves before calling this function. The only
+    /// additional fact needed by Advance is coverage for the next decision.
+    pub fn apply(
+        &mut self,
+        steps: &[Step],
+        action: &Action,
+        next_covered: bool,
+    ) -> Result<Effects, Invalid> {
+        let step = steps.get(self.index).ok_or(Invalid::Action)?;
+        let mut effects = Effects::default();
+        match action {
+            Action::Leave if self.phase != Phase::Closed => {
+                self.phase = Phase::Closed;
+                self.role = None;
+                self.feedback = None;
+            }
+            Action::Advance if self.phase == Phase::Accepted => {
+                let next = steps.get(self.index + 1).ok_or(Invalid::Action)?;
+                self.index += 1;
+                self.phase = Phase::Prompt;
+                self.role = Some(next.role(next_covered));
+                self.feedback = None;
+            }
+            Action::Replay
+                if self.phase == Phase::Prompt
+                    && matches!(self.role, Some(Role::Replay | Role::Show)) =>
+            {
+                // Showing unknown context never creates recall coverage or a
+                // Learning assessment, and it never turns into a new target.
+                self.feedback = Some(Feedback {
+                    before: step.fen.clone(),
+                    moves: step.route_moves(),
+                    correct: true,
+                    shown: None,
+                    assessment: None,
+                });
+                self.phase = Phase::Accepted;
+                self.role = None;
+            }
+            Action::Play { movement } if self.phase == Phase::Correction => {
+                if movement != &step.movement {
+                    return Err(Invalid::Correction);
+                }
+                let feedback = self.feedback.as_mut().ok_or(Invalid::Action)?;
+                feedback.moves = step.route_moves();
+                self.phase = if step.target {
+                    Phase::Complete
+                } else {
+                    Phase::Accepted
+                };
+                // The displayed correction was actually performed. This does
+                // not accept a second assessment.
+                effects.covered.push(movement.clone());
+            }
+            Action::Play { .. } | Action::Reveal
+                if self.phase == Phase::Prompt
+                    && matches!(
+                        self.role,
+                        Some(Role::Scheduled | Role::Teach | Role::Recall)
+                    ) =>
+            {
+                let played = match action {
+                    Action::Play { movement } => Some(movement),
+                    _ => None,
+                };
+                let correct = played.is_some_and(|movement| step.answers.contains(movement));
+                let assessment = (step.target || !correct).then_some(correct);
+                let alternate = correct && played != Some(&step.movement);
+                let restore = alternate && !step.target;
+                let moves = if correct && !restore {
+                    if alternate {
+                        vec![played.expect("correct answer").clone()]
+                    } else {
+                        step.route_moves()
+                    }
+                } else {
+                    Vec::new()
+                };
+                self.feedback = Some(Feedback {
+                    before: step.fen.clone(),
+                    moves,
+                    correct,
+                    shown: (!correct || restore).then(|| step.movement.clone()),
+                    assessment,
+                });
+                self.phase = if !correct || restore {
+                    Phase::Correction
+                } else if step.target {
+                    Phase::Complete
+                } else {
+                    Phase::Accepted
+                };
+                self.role = None;
+                effects.assessment = assessment;
+                effects.target_answered = step.target;
+                // A correct alternate covers that answer only. The authored
+                // route answer is covered after its guided correction.
+                effects.covered.push(if correct {
+                    played.expect("correct answer").clone()
+                } else {
+                    step.movement.clone()
+                });
+            }
+            _ => return Err(Invalid::Action),
+        }
+        self.revision += 1;
+        Ok(effects)
+    }
+}

@@ -11,12 +11,12 @@ const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css
 const board = new Chess();
 const fen = board.fen();
 const legal = () => board.moves({ verbose: true }).map(move => move.lan);
-const opening = {
-  dataset: "audio", attempt: 1, kind: "opening", activity_mode: "single_answer",
-  color: "white", fen, legal: legal(), title: "Opening", result: null,
+const ordinary = {
+  dataset: "audio", attempt: 1, kind: "tactic", activity_mode: "single_answer",
+  color: "white", fen, legal: legal(), title: "Tactic", result: null,
 };
 const puzzle = {
-  dataset: opening.dataset, play: 1, puzzle: "audio-line", step: 0, mode: "study",
+  dataset: ordinary.dataset, play: 1, puzzle: "audio-line", step: 0, mode: "study",
   color: "white", fen, legal: legal(), last_move: null, result: null, solution: null,
 };
 board.move("e4");
@@ -91,7 +91,7 @@ async function qualify() {
         observations.stopped.push(clips.get(this.buffer));
       };
     });
-    let card = opening;
+    let card = ordinary;
     let playbackSpeed = "normal";
     let cardHeld;
     let answers = 0;
@@ -113,8 +113,30 @@ async function qualify() {
         return route.fulfill({ json: { rating: "Good", answers: [played], display_move: played, repeat_after: null } });
       }
       if (pathname === "/api/study/next") return route.fulfill({
-        json: { ...card, attempt: 3, lead_in: undefined, introduction_move: "g1f3" },
+        json: { ...ordinary, attempt: 3, fen: afterReply.fen, legal: afterReply.legal },
       });
+      if (pathname === "/api/study/opening-line") {
+        const intent = route.request().postDataJSON();
+        const line = card.opening;
+        let view = null;
+        if (intent.action.kind === "replay") view = {
+          ...card, fen: afterReply.fen,
+          opening: { ...line, revision: 1, phase: "accepted", role: null,
+            feedback: { before: fen, moves: ["e2e4", "e7e5"], correct: true, shown: null, rating: null } },
+        };
+        else if (intent.action.kind === "advance") view = {
+          ...card, legal: afterReply.legal,
+          opening: { ...line, revision: 2, phase: "prompt", role: "scheduled", index: 1, feedback: null },
+        };
+        else if (intent.action.kind === "play") view = {
+          ...card, fen: solved.fen, legal: [],
+          opening: { ...line, revision: 3, phase: "complete", role: null, assessment: 7,
+            feedback: { before: afterReply.fen, moves: ["g1f3"], correct: true, shown: null, rating: "Good" } },
+        };
+        else assert.equal(intent.action.kind, "leave");
+        if (view) card = view;
+        return route.fulfill({ json: { ...intent, view } });
+      }
       if (pathname === "/api/study/puzzle-move") {
         const { step } = route.request().postDataJSON();
         if (step === 0) await responseHeld.promise;
@@ -152,7 +174,7 @@ async function qualify() {
     await heard(page, ["move-self"]);
     assert.equal(answers, 2);
 
-    card = { ...opening, kind: "tactic", activity_mode: "full_line", puzzle };
+    card = { ...ordinary, activity_mode: "full_line", puzzle };
     responseHeld = Promise.withResolvers();
     await page.reload();
     await prime();
@@ -179,11 +201,12 @@ async function qualify() {
       .some(piece => piece.cgKey === "e5" && piece.cgPiece === "black pawn"));
     assert.deepEqual(await page.evaluate(() => [window.boardAudio.decoded, window.boardAudio.started]), [[], []]);
 
-    // Load an opening lead-in only after enabling and priming audio in this tab.
+    // Replay covered context through the same opening controller after priming audio.
     await page.getByRole("button", { name: "Settings" }).click();
     await page.getByRole("checkbox", { name: "Board sounds" }).check();
-    card = { ...opening, attempt: 2, fen: afterReply.fen, legal: afterReply.legal,
-      lead_in: { fen, moves: ["e2e4", "e7e5"] } };
+    card = { ...ordinary, attempt: 2, kind: "opening", activity_mode: "opening_line", legal: [],
+      opening: { run: 2, revision: 0, phase: "prompt", role: "replay", index: 0, prompts: 2,
+        assessment: null, feedback: null } };
     playbackSpeed = "slow";
     cardHeld = Promise.withResolvers();
     await page.reload();
@@ -192,18 +215,13 @@ async function qualify() {
     await heard(page, ["move-self", "move-opponent"]);
     const [firstFrame, secondFrame] = await page.evaluate(() => window.boardAudio.startTimes);
     assert.ok(secondFrame - firstFrame >= 475, JSON.stringify({ firstFrame, secondFrame }));
-    await page.getByRole("heading", { name: "White to move" }).waitFor();
+    await page.getByText("Scheduled review", { exact: true }).waitFor();
     await page.evaluate(() => {
       window.boardAudio.hold = true;
       window.boardAudio.stopped.length = 0;
-      const nextCard = new MutationObserver(() => {
-        const button = document.querySelector('button[aria-keyshortcuts="Space"]:not(:disabled)');
-        if (button) { nextCard.disconnect(); button.click(); }
-      });
-      nextCard.observe(document.querySelector("main"), { childList: true, subtree: true, attributes: true });
     });
     await move(page, "g1", "f3");
-    await page.getByRole("heading", { name: "Play Nf3" }).waitFor();
+    await page.getByRole("heading", { name: "White to move" }).waitFor();
     await page.waitForFunction(() => window.boardAudio.stopped.includes("move-self"));
 
     await page.getByRole("button", { name: "Openings", exact: true }).click();

@@ -11,14 +11,13 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
+use rusqlite::{Connection, TransactionBehavior::Immediate};
 
 pub use crate::daily_store::Preparing;
 
 pub fn counts(db: &mut Connection) -> Result<Option<serde_json::Value>> {
     let snapshot = db.transaction()?;
-    let unanswered = study_store::ordinary_unanswered_card(&snapshot)?;
-    daily_store::counts(&snapshot, Utc::now().timestamp(), unanswered.as_deref())
+    queue_store::counts(&snapshot, Utc::now().timestamp())
 }
 
 pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView> {
@@ -33,32 +32,8 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
         Rating::Again
     };
     let now = Utc::now().timestamp();
-    let (repeat, _) = record_rating(
-        &tx,
-        &issued.card,
-        input.attempt,
-        issued.previous_kind.as_deref(),
-        rating,
-        now,
-        None,
-    )?;
-    if let Some(availability) = tx
-        .query_row(
-            "SELECT s.availability FROM cards c LEFT JOIN study_opening_setup s ON s.attempt=?2
-         WHERE c.id=?1 AND c.kind='opening'",
-            (&issued.card, input.attempt),
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()?
-    {
-        crate::opening_review_store::mark_direct_result(
-            &tx,
-            &daily_store::day_at(now)?,
-            &issued.card,
-            availability,
-            &issued.answers,
-        )?;
-    }
+    let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now, None)?;
+    finish_attempt(&tx, input.attempt, now)?;
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
     tx.commit()?;
     Ok(accepted)
@@ -101,7 +76,7 @@ pub fn move_full_line(
         Conflict::Attempt
     );
     if matches!(surface, FullLineSurface::Study) {
-        let (active, _) = study_store::state(&tx)?;
+        let active = study_store::state(&tx)?;
         anyhow::ensure!(issued.review == active, Conflict::Attempt);
     }
     let before_fen = chess::fen(&chess::board_at(&issued.route, issued.ply)?);
@@ -130,20 +105,11 @@ pub fn move_full_line(
             } else {
                 None
             };
-            let previous = if matches!(rating, Rating::Again) {
-                study_store::state(&tx)?.1
-            } else {
-                None
-            };
-            (outcome.repeat, outcome.due_day) = record_rating(
-                &tx,
-                &card,
-                attempt,
-                previous.as_deref(),
-                rating,
-                now,
-                first_due,
-            )?;
+            (outcome.repeat, outcome.due_day) =
+                record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
+            if matches!(surface, FullLineSurface::Study) {
+                finish_attempt(&tx, attempt, now)?;
+            }
             reviewed = Some(attempt);
         }
         Some(outcome)
@@ -155,7 +121,7 @@ pub fn move_full_line(
     Ok(full_line::MoveReply { view, before_fen })
 }
 
-/// Apply an authoritative assessment from either first play or Study.
+/// The application coordinates Learning and Queue; neither owner calls Study.
 pub fn record_rating(
     db: &Connection,
     card: &str,
@@ -165,32 +131,16 @@ pub fn record_rating(
     now: i64,
     first_due: Option<(i64, String)>,
 ) -> Result<(RepeatDisposition, Option<String>)> {
-    let (repeat, day) = apply_rating(
-        db, card, attempt, previous, rating, now, first_due, None, true,
-    )?;
-    Ok((repeat.study(), day))
+    let (repeat, day) = apply_rating(db, card, attempt, previous, rating, now, first_due, None)?;
+    Ok((repeat_view(repeat), day))
 }
 
-pub fn record_grouped_rating(
-    db: &Connection,
-    card: &str,
-    attempt: i64,
-    rating: Rating,
-    now: i64,
-    budget: u64,
-) -> Result<RepeatDisposition> {
-    let (repeat, _) = apply_rating(
-        db,
-        card,
-        attempt,
-        Some("opening"),
-        rating,
-        now,
-        None,
-        Some(budget),
-        true,
-    )?;
-    Ok(repeat.study())
+fn repeat_view(repeat: queue_store::RepeatOutcome) -> RepeatDisposition {
+    match repeat {
+        queue_store::RepeatOutcome::None => RepeatDisposition::None,
+        queue_store::RepeatOutcome::Deferred { .. }
+        | queue_store::RepeatOutcome::AlreadyPending { .. } => RepeatDisposition::Deferred,
+    }
 }
 
 pub fn external_again(
@@ -210,7 +160,6 @@ pub fn external_again(
         now,
         None,
         Some(write_budget),
-        false,
     )?
     .0)
 }
@@ -220,12 +169,11 @@ fn apply_rating(
     db: &Connection,
     card: &str,
     attempt: i64,
-    previous: Option<&str>,
+    _previous: Option<&str>,
     rating: Rating,
     now: i64,
     first_due: Option<(i64, String)>,
-    write_budget: Option<u64>,
-    study: bool,
+    _write_budget: Option<u64>,
 ) -> Result<(queue_store::RepeatOutcome, Option<String>)> {
     let prior = db::prior_review(db, card)?;
     let first_review = prior.is_none();
@@ -238,140 +186,131 @@ fn apply_rating(
         schedule.due_at = due;
         day
     });
-    let due = schedule.due_at;
     db::save_review(db, card, now, schedule)?;
-    if let Some(availability) = db
-        .query_row(
-            "SELECT availability_version FROM prepared_queue WHERE card_id=?1 AND kind='opening'",
-            [card],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-    {
-        let issuance = if study {
-            db.query_row(
-                "SELECT availability,issued_day FROM study_opening_setup WHERE attempt=?1",
-                [attempt],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<i64>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                    ))
-                },
-            )
-            .optional()?
-            .unwrap_or_default()
-        } else {
-            (None, None)
-        };
-        let study = study && issuance.0.is_none_or(|issued| issued == availability);
-        let today = daily_store::day_at(now)?;
-        apply_opening_due_day(
-            db,
-            card,
-            availability,
-            rating,
-            study,
-            now,
-            due,
-            issuance.1.as_deref().unwrap_or(&today),
-        )?;
-    }
     if first_review {
         daily_store::refresh_parent(db, card, now)?;
     }
     let repeat = if matches!(rating, Rating::Again) {
-        queue_store::admit_repeat(db, card, attempt, previous, now, write_budget)?
+        queue_store::admit_repeat(db, card, attempt, now)?
     } else {
         queue_store::RepeatOutcome::None
     };
     Ok((repeat, day))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_opening_due_day(
+fn finish_attempt(db: &Connection, attempt: i64, now: i64) -> Result<()> {
+    if let Some(work) = study_store::work(db, attempt)? {
+        queue_store::finish(db, work, true, now)?;
+    }
+    Ok(())
+}
+
+fn opening_assessment(
     db: &Connection,
-    card: &str,
-    availability: i64,
-    rating: Rating,
-    study: bool,
+    assessment: opening_line::Assessment,
     now: i64,
-    fsrs_due: i64,
-    issued_day: &str,
 ) -> Result<()> {
-    if study {
-        match rating {
-            Rating::Again => {
-                let (due, day) = learning::next_study_day(now)?;
-                db.execute(
-                    "INSERT INTO opening_next_study_day VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(card) DO UPDATE SET availability=excluded.availability,
-                        due_day=excluded.due_day,due_at=excluded.due_at",
-                    (card, availability, day, due),
-                )?;
-            }
-            Rating::Good => {
-                db.execute(
-                    "DELETE FROM opening_next_study_day WHERE card=?1 AND availability=?2 AND due_day<=?3",
-                    (card, availability, issued_day),
-                )?;
-            }
+    use crate::study::{AnswerReceipt, AnswerResultV1};
+    anyhow::ensure!(
+        db.query_row(
+            "SELECT answer_version=?2 FROM cards WHERE id=?1",
+            (&assessment.card, &assessment.version),
+            |row| row.get::<_, bool>(0),
+        )?,
+        Conflict::Attempt
+    );
+    let (repeat, _) = record_rating(
+        db,
+        &assessment.card,
+        assessment.attempt,
+        Some("opening"),
+        assessment.rating,
+        now,
+        None,
+    )?;
+    match assessment.rating {
+        Rating::Again => {
+            let (due, day) = learning::next_study_day(now)?;
+            db.execute(
+                "INSERT INTO opening_next_study_day(card,version,due_day,due_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(card) DO UPDATE SET version=excluded.version,due_day=excluded.due_day,due_at=excluded.due_at",
+                (&assessment.card,&assessment.version,day,due),
+            )?;
+        }
+        Rating::Good => {
+            db.execute(
+                "DELETE FROM opening_next_study_day WHERE card=?1 AND version=?2 AND due_day<=?3",
+                (&assessment.card, &assessment.version, &assessment.day),
+            )?;
         }
     }
+    let receipt = AnswerReceipt::Versioned {
+        v1: AnswerResultV1 {
+            action: assessment.action,
+            rating: assessment.rating,
+            repeat,
+            answers: assessment.answers,
+        },
+    };
     db.execute(
-        "UPDATE prepared_queue SET due_at=(SELECT min(?2,o.due_at) FROM opening_next_study_day o
-            WHERE o.card=?1 AND o.availability=prepared_queue.availability_version)
-         WHERE card_id=?1 AND EXISTS(SELECT 1 FROM opening_next_study_day o
-            WHERE o.card=?1 AND o.availability=prepared_queue.availability_version AND o.due_at<?2)",
-        (card, fsrs_due),
+        "UPDATE attempts SET result=?2 WHERE id=?1 AND result IS NULL",
+        (assessment.attempt, serde_json::to_string(&receipt)?),
     )?;
     Ok(())
 }
 
+pub fn opening_command(
+    db: &mut Connection,
+    input: opening_line::Command,
+) -> Result<serde_json::Value> {
+    opening_command_at(db, input, Utc::now().timestamp())
+}
+
+pub fn opening_command_at(
+    db: &mut Connection,
+    input: opening_line::Command,
+    now: i64,
+) -> Result<serde_json::Value> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let applied = opening_line::apply(&tx, input, now, opening_assessment)?;
+    if let Some((work, completed)) = applied.finished {
+        queue_store::finish(&tx, work, completed, now)?;
+    }
+    tx.commit()?;
+    Ok(applied.reply)
+}
+
 pub fn next(db: &mut Connection, input: Next) -> Result<Option<Review>> {
+    next_at(db, input, Utc::now().timestamp())
+}
+
+pub fn next_at(db: &mut Connection, input: Next, now: i64) -> Result<Option<Review>> {
     let tx = db.transaction_with_behavior(Immediate)?;
     if opening_line::has_current(&tx)? {
         if input.after.is_some() || input.dataset.is_some() {
             crate::study::check_dataset(input.dataset.as_deref(), &db::dataset(&tx)?)?;
         }
-        return opening_line::current(&tx);
+        return opening_line::current_at(&tx, now);
     }
-    let NextState::Select { previous_kind } = study_store::begin_next(&tx, &input)? else {
+    let NextState::Select = study_store::begin_next(&tx, &input)? else {
         return study_store::current(&tx);
     };
-    let now = Utc::now().timestamp();
-    let prepared = queue_store::prepared(&tx)?;
-    if prepared {
-        queue_store::place_deferred(&tx, now)?;
-    }
-    let selected = if let Some((id, kind)) = queue_store::committed_head(&tx, now)? {
-        daily_store::commit_slot(&tx, &id, now)?;
-        Some((id, kind))
-    } else {
-        anyhow::ensure!(prepared, Preparing);
-        if let Some(choice) = daily_store::fresh_choice(&tx, previous_kind.as_deref(), now)? {
-            if choice.kind == "opening" && opening_line::start(&tx, &choice, now)? {
-                let view = opening_line::current(&tx)?;
-                tx.commit()?;
-                return Ok(view);
-            }
-            daily_store::commit_fresh(&tx, &choice, now)?;
-            Some((choice.card, choice.kind))
-        } else {
+    let selected = queue_store::select(&tx, now)?;
+    let view = match selected {
+        Some(target) if target.kind == "opening" => {
+            study_store::issue_at(&tx, None, now)?;
+            Some(opening_line::start(&tx, &target.card, target.work, now)?)
+        }
+        Some(target) => {
+            study_store::issue_at(&tx, Some((&target.card, &target.kind)), now)?;
+            study_store::bind_work(&tx, target.work)?;
+            study_store::current(&tx)?
+        }
+        None => {
+            study_store::issue_at(&tx, None, now)?;
             None
         }
     };
-    study_store::issue_at(
-        &tx,
-        selected
-            .as_ref()
-            .map(|(id, kind)| (id.as_str(), kind.as_str())),
-        now,
-    )?;
-    if let Some((id, _)) = selected {
-        queue_store::consume(&tx, &id)?;
-    }
-    let view = study_store::current(&tx)?;
     tx.commit()?;
     Ok(view)
 }
@@ -385,10 +324,18 @@ mod tests {
         daily_store::prepare_test_day(db, Utc::now().timestamp())
     }
 
+    fn pending(db: &Connection, card: &str, order: i64) -> Result<()> {
+        db.execute(
+            "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+             SELECT card_id,kind,availability_version,0,?2,NULL FROM prepared_queue WHERE card_id=?1",
+            (card,order),
+        )?;
+        Ok(())
+    }
+
     #[test]
     fn full_line_and_ordinary_publication_keep_distinct_cards_in_both_orders() -> Result<()> {
         use crate::catalog::{self, TacticInput};
-        use rusqlite::params;
 
         for full_line_first in [false, true] {
             let files = tempfile::tempdir()?;
@@ -428,7 +375,7 @@ mod tests {
                 })?,
             )?;
             test_day(&mut db)?;
-            db.execute("INSERT INTO deck(slot,card_id) VALUES (1,?1)", [&ordinary])?;
+            pending(&db, &ordinary, 0)?;
             let issued = next(
                 &mut db,
                 Next {
@@ -493,10 +440,8 @@ mod tests {
             assert_eq!(serde_json::to_value(answer(&mut db, intent())?)?, accepted);
             assert_eq!(db.total_changes(), changes);
 
-            db.execute(
-                "INSERT INTO deck(slot,card_id) VALUES (1,?1)",
-                params![card],
-            )?;
+            test_day(&mut db)?;
+            pending(&db, &card, 0)?;
             let full = next(
                 &mut db,
                 Next {
@@ -637,7 +582,7 @@ mod tests {
             ));
             assert!(matches!(
                 finish.view.result.as_ref().unwrap().repeat,
-                RepeatDisposition::Placed(_)
+                RepeatDisposition::Deferred
             ));
             let next_issued = next(
                 &mut db,
@@ -667,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_next_and_again_work_stays_bounded_as_catalog_grows() -> Result<()> {
+    fn pending_next_and_again_work_stays_bounded_as_catalog_grows() -> Result<()> {
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering::Relaxed},
@@ -688,14 +633,11 @@ mod tests {
             db.execute_batch(
                 "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,quarantined,repertoire_id)
                  VALUES ('quarantined','opening','','white','unused','unused','[]',1,'fixture');
-                 INSERT INTO deck VALUES (1,'quarantined');
                  UPDATE prepared_queue_state SET ready=1;",
             )?;
-            db.execute(
-                "INSERT INTO deck VALUES (2,?1),(3,?2)",
-                (first, if first == "a" { "b" } else { "a" }),
-            )?;
             test_day(&mut db)?;
+            pending(&db, first, 0)?;
+            pending(&db, if first == "a" { "b" } else { "a" }, 1)?;
             db.execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 WHERE ?1>0 UNION ALL SELECT i+1 FROM n WHERE i<?1)
                  INSERT INTO cards(id,kind,title,color,fen,position_id,answers,quarantined,repertoire_id)
@@ -854,9 +796,11 @@ mod tests {
         };
         let accepted = serde_json::to_value(deliver(&mut db)?.view.result)?;
         assert_eq!(accepted["rating"], "Again");
-        let (card, draw) = db.query_row("SELECT card_id,draw FROM repeat_obligation", [], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, u8>(1)?))
-        })?;
+        let (card, draw) = db.query_row(
+            "SELECT card_id,available_after-(SELECT selected FROM queue_state) FROM queue_pending",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, u8>(1)?)),
+        )?;
         assert_eq!(card, "direct");
         assert!((5..=20).contains(&draw));
         let changes = db.total_changes();
@@ -871,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_order_survives_issue_before_the_daily_builder_claims() -> Result<()> {
+    fn pending_order_resumes_one_issued_target_and_survives_daily_rebuild() -> Result<()> {
         let files = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&files.path().join("tempo.sqlite3"))?;
         let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -881,22 +825,28 @@ mod tests {
                ('b','tactic','Second','white',?1,'b','["e2e4"]')"#,
             [fen],
         )?;
-        db.execute_batch("INSERT INTO deck VALUES(1,'a'),(2,'b')")?;
+        test_day(&mut db)?;
+        pending(&db, "a", 0)?;
+        pending(&db, "b", 1)?;
         let open = || Next {
             after: None,
             dataset: None,
         };
-        let first = next(&mut db, open())?.expect("committed attempt");
+        let first = next(&mut db, open())?.expect("pending target");
         assert_eq!(first.title, "First");
         assert_eq!(next(&mut db, open())?.unwrap().attempt, first.attempt);
         assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM daily_new WHERE committed=1",
-                [],
-                |r| r.get::<_, u32>(0)
-            )?,
-            2
+            db.query_row("SELECT count(*) FROM queue_issued", [], |r| r
+                .get::<_, i64>(0))?,
+            1
         );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        test_day(&mut db)?;
+        assert_eq!(next(&mut db, open())?.unwrap().attempt, first.attempt);
         answer(
             &mut db,
             AnswerIntentV1 {
@@ -912,15 +862,12 @@ mod tests {
                 dataset: Some(first.dataset),
             },
         )?
-        .expect("second committed attempt");
+        .expect("second pending target");
         assert_eq!(second.title, "Second");
         assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM daily_new WHERE committed=1",
-                [],
-                |r| r.get::<_, u32>(0)
-            )?,
-            2
+            db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
+                .get::<_, i64>(0))?,
+            0
         );
         Ok(())
     }
@@ -952,7 +899,11 @@ mod tests {
         };
         let first = serde_json::to_value(answer(&mut db, answer_command())?)?;
         assert_eq!(first["rating"], "Again");
-        let draw: u8 = db.query_row("SELECT draw FROM repeat_obligation", [], |row| row.get(0))?;
+        let draw: u8 = db.query_row(
+            "SELECT available_after-(SELECT selected FROM queue_state) FROM queue_pending",
+            [],
+            |row| row.get(0),
+        )?;
         let continuation = || Next {
             after: Some(review.attempt),
             dataset: Some("fixture".into()),
@@ -963,8 +914,11 @@ mod tests {
             first
         );
         assert_eq!(
-            db.query_row("SELECT draw FROM repeat_obligation", [], |row| row
-                .get::<_, u8>(0))?,
+            db.query_row(
+                "SELECT available_after-(SELECT selected FROM queue_state) FROM queue_pending",
+                [],
+                |row| row.get::<_, u8>(0)
+            )?,
             draw
         );
         test_day(&mut db)?;
@@ -975,13 +929,389 @@ mod tests {
             next_attempt
         );
         assert_eq!(
-            db.query_row("SELECT count(*) FROM repeat_obligation", [], |row| row
+            db.query_row("SELECT count(*) FROM queue_pending", [], |row| row
                 .get::<_, u32>(0))?,
             0
         );
         assert_eq!(
             serde_json::to_value(answer(&mut db, answer_command())?)?,
             first
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn next_uses_the_same_contextual_exercise_for_fresh_retained_and_retry_targets() -> Result<()> {
+        use crate::catalog;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use serde_json::{Value, json};
+        for source in ["fresh", "retained", "retry"] {
+            let files = tempfile::tempdir()?;
+            let mut db = db::Database::init(&files.path().join("origin.sqlite3"))?;
+            let now = Utc::now().timestamp();
+            let route = chess::Route {
+                fen: String::new(),
+                moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            };
+            let repertoire = catalog::apply_opening(
+                &db,
+                &catalog::prepare_opening(&catalog::OpeningInput {
+                    name: "Giuoco Piano".into(),
+                    color: "white".into(),
+                    start_at: 0,
+                    route: route.clone(),
+                })?,
+                None,
+                false,
+            )?;
+            let mut cards = Vec::new();
+            for ply in [0, 2, 4, 6] {
+                let position = chess::position_id(&chess::board_at(&route, ply)?);
+                let card: String = db.query_row(
+                    "SELECT id FROM cards WHERE repertoire_id=?1 AND position_id=?2",
+                    (&repertoire, position),
+                    |r| r.get(0),
+                )?;
+                db.execute(
+                    "INSERT INTO learning VALUES(?1,3.0,5.0,?2,?3)",
+                    (
+                        &card,
+                        now - 172_800,
+                        if ply == 6 { now - 60 } else { now + 86_400 },
+                    ),
+                )?;
+                cards.push(card);
+            }
+            test_day(&mut db)?;
+            match source {
+                "retained" => pending(&db, &cards[3], 0)?,
+                "retry" => {
+                    db.execute(
+                        "INSERT INTO attempts(card_id,result) VALUES(?1,?2)",
+                        (&cards[3], r#"{"rating":"Again","answers":["c2c3"]}"#),
+                    )?;
+                    queue_store::admit_repeat(
+                        &db,
+                        &cards[3],
+                        db.last_insert_rowid(),
+                        now - 86_400,
+                    )?;
+                }
+                _ => (),
+            }
+            let mut view = serde_json::to_value(
+                next_at(
+                    &mut db,
+                    Next {
+                        after: None,
+                        dataset: None,
+                    },
+                    now,
+                )?
+                .unwrap(),
+            )?;
+            assert_eq!(view["activity_mode"], "opening_line", "{source}");
+            assert_eq!(view["opening"]["prompts"], 4, "{source}");
+            assert_eq!(view["opening"]["role"], "recall", "{source}");
+            assert_eq!(view["fen"], chess::fen(&chess::position("")?), "{source}");
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM opening_session_coverage", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))?,
+                0
+            );
+            let initial_updates: Vec<(String, i64, i64)> = db
+                .prepare("SELECT card_id,last_at,due_at FROM learning ORDER BY card_id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let command = |view: &Value, action: Value| -> Result<opening_line::Command> {
+                Ok(serde_json::from_value(
+                    json!({"dataset":view["dataset"],"run":view["opening"]["run"],
+                    "revision":view["opening"]["revision"],"action":action}),
+                )?)
+            };
+            // After selection, correct context progression has no permission to
+            // read any selection/generation table through the real application.
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read { table_name, .. }
+                    if table_name.starts_with("daily_")
+                        || table_name.starts_with("prepared_")
+                        || table_name.starts_with("queue_")
+                        || table_name.starts_with("repeat_")
+                        || table_name == "deck" =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }));
+            for movement in ["e2e4", "g1f3", "f1c4"] {
+                assert_eq!(view["opening"]["role"], "recall", "{source}");
+                let accepted = opening_command_at(
+                    &mut db,
+                    command(&view, json!({"kind":"play","movement":movement}))?,
+                    now,
+                )?;
+                assert!(accepted["view"]["opening"]["assessment"].is_null());
+                assert!(accepted["view"]["opening"]["feedback"]["rating"].is_null());
+                view = opening_command_at(
+                    &mut db,
+                    command(&accepted["view"], json!({"kind":"advance"}))?,
+                    now,
+                )?["view"]
+                    .clone();
+            }
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            assert_eq!(view["opening"]["role"], "scheduled", "{source}");
+            let unchanged: Vec<(String, i64, i64)> = db
+                .prepare("SELECT card_id,last_at,due_at FROM learning ORDER BY card_id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                initial_updates, unchanged,
+                "context success has no schedule effect ({source})"
+            );
+            let complete = opening_command_at(
+                &mut db,
+                command(&view, json!({"kind":"play","movement":"c2c3"}))?,
+                now,
+            )?;
+            assert_eq!(complete["view"]["opening"]["phase"], "complete");
+            assert_eq!(
+                complete["view"]["opening"]["feedback"]["moves"],
+                json!(["c2c3"])
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM queue_issued", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+            let changes = db.total_changes();
+            let repeated = opening_command_at(
+                &mut db,
+                command(&view, json!({"kind":"play","movement":"c2c3"}))?,
+                now,
+            )?;
+            assert_eq!(repeated, complete);
+            assert_eq!(changes, db.total_changes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tactic_then_opening_leave_selects_new_work_without_reviving_the_old_tactic() -> Result<()> {
+        use crate::catalog;
+        use serde_json::{Value, json};
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("handoff.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        db.execute(
+            r#"INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES
+            ('first','tactic','First tactic','white',?1,'first','["e2e4"]'),
+            ('last','tactic','Last tactic','white',?1,'last','["d2d4"]')"#,
+            [fen],
+        )?;
+        let repertoire = catalog::apply_opening(
+            &db,
+            &catalog::prepare_opening(&catalog::OpeningInput {
+                name: "Opening".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into()],
+                },
+            })?,
+            None,
+            false,
+        )?;
+        let opening: String = db.query_row(
+            "SELECT id FROM cards WHERE repertoire_id=?1",
+            [repertoire],
+            |r| r.get(0),
+        )?;
+        test_day(&mut db)?;
+        pending(&db, "first", 0)?;
+        pending(&db, &opening, 1)?;
+        pending(&db, "last", 2)?;
+        let first = next_at(
+            &mut db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            now,
+        )?
+        .unwrap();
+        assert_eq!(first.title, "First tactic");
+        let answer_intent = || AnswerIntentV1 {
+            attempt: first.attempt,
+            dataset: first.dataset.clone(),
+            action: AnswerAction::Play("e2e4".into()),
+        };
+        let accepted = serde_json::to_value(answer(&mut db, answer_intent())?)?;
+        let opening = serde_json::to_value(
+            next_at(
+                &mut db,
+                Next {
+                    after: Some(first.attempt),
+                    dataset: Some(first.dataset.clone()),
+                },
+                now,
+            )?
+            .unwrap(),
+        )?;
+        assert_eq!(opening["activity_mode"], "opening_line");
+        let command = |view: &Value, action: Value| -> Result<opening_line::Command> {
+            Ok(serde_json::from_value(
+                json!({"dataset":view["dataset"],"run":view["opening"]["run"],
+                "revision":view["opening"]["revision"],"action":action}),
+            )?)
+        };
+        let complete = opening_command_at(
+            &mut db,
+            command(&opening, json!({"kind":"play","movement":"e2e4"}))?,
+            now,
+        )?;
+        assert_eq!(complete["view"]["opening"]["phase"], "complete");
+        let left = opening_command_at(
+            &mut db,
+            command(&complete["view"], json!({"kind":"leave"}))?,
+            now,
+        )?;
+        assert!(left["view"].is_null());
+        let last = next_at(
+            &mut db,
+            Next {
+                after: None,
+                dataset: Some(first.dataset.clone()),
+            },
+            now,
+        )?
+        .unwrap();
+        assert_eq!(last.title, "Last tactic");
+        assert_ne!(last.attempt, first.attempt);
+        let writes = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(answer(&mut db, answer_intent())?)?,
+            accepted
+        );
+        assert_eq!(writes, db.total_changes());
+        assert_eq!(study_store::current(&db)?.unwrap().attempt, last.attempt);
+        Ok(())
+    }
+
+    #[test]
+    fn same_day_opening_success_keeps_tomorrow_obligation_until_a_later_day() -> Result<()> {
+        use serde_json::{Value, json};
+        fn command(db: &mut Connection, view: &Value, action: Value, now: i64) -> Result<Value> {
+            Ok(opening_command_at(
+                db,
+                serde_json::from_value(json!({
+                    "dataset":view["dataset"],"run":view["opening"]["run"],
+                    "revision":view["opening"]["revision"],"action":action
+                }))?,
+                now,
+            )?["view"]
+                .clone())
+        }
+        fn open(db: &mut Connection, now: i64) -> Result<Value> {
+            Ok(serde_json::to_value(
+                next_at(
+                    db,
+                    Next {
+                        after: None,
+                        dataset: None,
+                    },
+                    now,
+                )?
+                .unwrap(),
+            )?)
+        }
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("next-day.sqlite3"))?;
+        let route = chess::parse_gap_pgn("1. e4 *")?.main;
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Next day".into(),
+                color: "white".into(),
+                route,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let now = Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?2 FROM cards",
+            (now - 86400, now - 1),
+        )?;
+        test_day(&mut db)?;
+        let first = open(&mut db, now)?;
+        let correction = command(&mut db, &first, json!({"kind":"reveal"}), now)?;
+        assert_eq!(correction["opening"]["feedback"]["rating"], "Again");
+        let obligation: (String, i64) = db.query_row(
+            "SELECT due_day,due_at FROM opening_next_study_day",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let complete = command(
+            &mut db,
+            &correction,
+            json!({"kind":"play","movement":"e2e4"}),
+            now,
+        )?;
+        command(&mut db, &complete, json!({"kind":"leave"}), now)?;
+        let retry = open(&mut db, now)?;
+        let success = command(
+            &mut db,
+            &retry,
+            json!({"kind":"play","movement":"e2e4"}),
+            now,
+        )?;
+        assert_eq!(success["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(
+            db.query_row(
+                "SELECT due_day,due_at FROM opening_next_study_day",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?))
+            )?,
+            obligation
+        );
+        command(&mut db, &success, json!({"kind":"leave"}), now)?;
+        let tomorrow = obligation.1 + 3600;
+        daily_store::prepare_test_day(&mut db, tomorrow)?;
+        let next_day = open(&mut db, tomorrow)?;
+        assert_eq!(next_day["opening"]["role"], "scheduled");
+        let accepted = command(
+            &mut db,
+            &next_day,
+            json!({"kind":"play","movement":"e2e4"}),
+            tomorrow,
+        )?;
+        assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM opening_next_study_day", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        let changes = db.total_changes();
+        command(&mut db, &first, json!({"kind":"reveal"}), tomorrow)?;
+        assert_eq!(db.total_changes(), changes);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM opening_next_study_day", [], |r| r
+                .get::<_, i64>(0))?,
+            0
         );
         Ok(())
     }

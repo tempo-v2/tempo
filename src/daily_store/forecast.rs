@@ -323,9 +323,6 @@ pub fn submit(
     let Some(mut draft) = draft else {
         return Ok(Delivery::Busy);
     };
-    if !draft.revoked_openings.is_empty() {
-        return Ok(Delivery::Busy);
-    }
     super::replace_with_staging_if_needed(
         super::Preparation::Forecast,
         writer,

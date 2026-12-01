@@ -86,34 +86,6 @@ pub(super) async fn gap_save_progress(
     app.call(command).await
 }
 
-pub(super) async fn study_move_review(
-    State(app): State<application::StudyMoveReview>,
-    Json(address): Json<crate::study_move_review::Address>,
-) -> ApiResult {
-    app.call(address).await
-}
-
-pub(super) async fn study_move_evidence(
-    State(app): State<application::StudyMoveEvidence>,
-    Json(input): Json<crate::study_move_review::Evidence>,
-) -> ApiResult {
-    app.call(input).await
-}
-
-pub(super) async fn preview_study_move_edit(
-    State(app): State<application::PreviewStudyMoveEdit>,
-    Json(edit): Json<crate::study_move_review::Edit>,
-) -> ApiResult {
-    app.call(edit).await
-}
-
-pub(super) async fn apply_study_move_edit(
-    State(app): State<application::ApplyStudyMoveEdit>,
-    Json(input): Json<crate::study_move_review::Confirm>,
-) -> ApiResult {
-    app.call(input).await
-}
-
 pub(super) async fn browse_engine_moves(
     State(app): State<application::BrowseEngineMoves>,
     Json(request): Json<crate::opening_engine::BrowseRequest>,
@@ -126,25 +98,4 @@ pub(super) async fn browse_similar_moves(
     axum::Json(request): axum::Json<crate::repertoire_similarity::BrowseRequest>,
 ) -> crate::ViewResult {
     app.call(request).await
-}
-
-pub(super) async fn approved_edit_page(
-    State(app): State<application::ApprovedEditPage>,
-    Json(input): Json<crate::study_move_review::approved::Page>,
-) -> ApiResult {
-    app.call(input).await
-}
-
-pub(super) async fn submit_approved_edit(
-    State(app): State<application::SubmitApprovedEdit>,
-    Json(input): Json<crate::study_move_review::approved::Approval>,
-) -> ApiResult {
-    app.call(input).await
-}
-
-pub(super) async fn approved_edit_status(
-    State(app): State<application::ApprovedEditStatus>,
-    Json(input): Json<crate::study_move_review::approved::Status>,
-) -> ApiResult {
-    app.call(input).await
 }

@@ -391,7 +391,7 @@ mod tests {
         assert!(catalog::tactics(&db, "")?.is_empty());
         assert!(!crate::queue_store::can_repeat(&db, &id)?);
         assert_eq!(db.query_row(
-            "SELECT active,(SELECT count(*) FROM deck),(SELECT count(*) FROM repeat_obligation) FROM prepared_queue WHERE card_id=?1",
+            "SELECT active,(SELECT count(*) FROM queue_issued),(SELECT count(*) FROM queue_pending) FROM prepared_queue WHERE card_id=?1",
             [&id], |r| Ok((r.get::<_,u8>(0)?,r.get::<_,u8>(1)?,r.get::<_,u8>(2)?)))?, (0,0,0));
         assert_eq!(
             serde_json::to_value(review::answer(&mut db, answer())?)?,

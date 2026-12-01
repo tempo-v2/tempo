@@ -1,68 +1,110 @@
-# Shared exercise feedback
+# Study exercise contract
 
-Study has one answer-feedback presentation for single-answer cards, contextual
-opening exercises and published tactical solutions. Tactics pack play uses the
-same presentation. Sharing only the chessboard or page layout is insufficient.
+Study renders a published exercise selected by Queue. The exercise controller
+cannot inspect the selection reason, retry placement, remaining daily claims,
+provider history or engine output. Queue order can change which target arrives;
+it cannot change how that target is practised.
+
+## Supported exercises
+
+Every opening target uses the contextual opening controller. It starts at the
+first learner decision on its published route and stops after the selected
+target. Introduced prefix decisions are recalled on their first encounter that
+day. Exact position/version/move context already covered that day replays;
+unintroduced prefix moves are shown without assessment or recall coverage.
+An incorrect qualifying recall receives Again. Correct incidental recall does
+not advance its schedule. The backend supplies the authoritative assessment.
+
+Ordinary single-answer Study accepts tactics only. Published full-line tactics
+use the same puzzle controller as Tactics pack play. An opening-shaped ordinary
+card is an invalid reply: it cannot open a position-only exercise, autoplay a
+lead-in, or enter a guided introduction fallback.
+
+Study has one answer-feedback presentation for single answers, contextual
+openings and tactical solutions. Sharing only a chessboard or page layout is
+insufficient.
 
 ## Visible behavior
 
-- A missed or revealed answer is visible immediately on the existing board,
-  marked in green and named in chess notation. A finished single-answer or
-  tactical exercise demonstrates the answer. A continuing opening exercise
-  guides its correction with `Play <move>` and the existing correction action.
+- A missed or revealed answer appears immediately on the existing board, marked
+  in green and named in chess notation. A completed single answer or tactic
+  demonstrates the answer. A continuing opening guides its correction with
+  `Play <move>` and **Play shown move** on the same board.
 - `ExerciseFeedback` owns result status and answer notation; `moveShapes` owns
-  the answer arrow and destination ring. `answerPresentation` demonstrates a
-  validated issued answer without submitting another move.
-- All exercise prompts use **Reveal answer**. Completed Study cards use
-  **Next card**. Opening continuation and Tactics pack navigation retain their
-  activity-specific purpose. Correct scheduled results show **Good**; ungraded
-  context and automatic replay must never acquire a Good label or assessment.
-- Repeat-placement hints and a solution-browser toggle are absent. Correct
-  results retain their existing automatic continuation and visibility, overlay,
-  pending-command and failure holds.
-- New replies and resumed accepted results use the same rendering path.
+  the answer arrow and destination ring. `answerPresentation` demonstrates an
+  issued answer without submitting another move.
+- Prompts use **Reveal answer**. Completed ordinary Study cards use **Next card**.
+  Opening progression automatically continues after the opponent animation and
+  leaves after the selected target. It never asks for a later route suffix.
+- Correct scheduled results show **Good**. Ungraded context and automatic replay
+  have no Good label or assessment. A valid alternate prefix reply may require
+  returning to the route's shown continuation; that correction does not invent
+  a failed assessment.
+- Correct results retain automatic continuation and visibility, overlay,
+  pending-command and failure holds. Space activates the available correction
+  or Next action. New and resumed results use the same presentation.
 
-## Removed production path
+## Deleted paths
 
-`PuzzleBoard` no longer imports or mounts `Replay`. Its solution cursor,
-solution-controls portal, Show solution / Back to result toggle, repeat-result
-annotations and solution-visibility callbacks are deleted. Study's associated
-review state and the unused Tactics restoration flag are deleted as well.
-There is no preference, feature flag, retained-session branch or error fallback
-that can reopen this interaction.
+Study has no repertoire editor, engine review panel, source-game reader,
+source-game navigation button, opponent-context fetch or automatic provenance
+read. Their components, callers and state are removed. Editing and browsing in
+the explicit Openings and Games pages remain separate operations.
 
-The generic `Replay` component remains for explicit browsing in Games and
-Library. Automatic playback of already-covered opening context is also a
-supported activity. Neither is an alternative answer-feedback path.
+The opening wire has one run model: `run`, `revision`, `phase`, `role`, `index`,
+`prompts`, `feedback`, `assessment`, and optional `guide`/`arrival`. It has no
+rooted/full-route modes, Practice mode, Repeat command, claim windows or remaining
+review counts. Opening Advance does not wait for Queue preparation or replenish
+claims. Queue readiness is considered only when requesting the next exercise.
 
-## Ownership and recovery contract
+`PuzzleBoard` has no solution cursor, solution-controls portal, **Show solution**
+/ **Back to result** toggle or repeat-placement hint. The generic Replay
+component remains for explicit Games and Library browsing; it is not an answer
+feedback fallback. No preference, flag or error branch restores retired paths.
 
-The UI consumes the validated immutable activity reply. It can read that
-exercise's position, answer moves and accepted result; it does no catalog,
-provider, engine or database work. Presentation writes only local rendering
-state. Showing or restoring a correction sends zero grading or progression
-commands. Existing decoders, durable command journals and server receipts
-remain the authority for acceptance and retry.
+## Sources, identity and recovery
 
-For a missed tactical decision, the source is the failed position and
-`solution.moves[step]`. For a solved tactic, the answer is the final learner
-move; an optional final opponent reply remains on the authoritative final
-board. Single-answer feedback requires an explicit `display_move` belonging
-to the issued answers. An incomplete reply stays retryable; the UI does not
-guess another answer or switch to a retired controller.
+The Study page reads the current exercise and Queue counts. Count polling is
+visible-only, every 15 seconds, refreshed on focus and accepted commands; reads
+are aborted on unmount. **Add more** is a separate Queue command with its own
+request receipt. The application reads the saved playback speed. These page
+controls do not supply exercise content or grading facts.
 
-Opening position grades, whole-tactic grades, exact command replay and queue
-repeat placement keep their existing owners. This change introduces no schema,
-new API, scheduler, answer source or live Learning migration.
+Exercise commands are limited to ordinary `study/answer`, tactical
+`study/puzzle-move`, contextual `study/opening-line`, and `study/next` at handoff.
+Opening actions are Play, Reveal, Advance, Replay and Leave. There are zero
+optional Games, provider, analysis or authoring API calls while practising.
+
+The UI validates dataset/attempt or run/revision identity, command identity and
+renderable positions/moves. It accepts the backend's assessment; it does not
+reimplement FSRS, derive grades from roles, inspect retry spacing, or validate a
+Queue claim window. An incomplete receipt remains retryable. Single-answer
+feedback requires an explicit `display_move` belonging to its issued answers.
+
+Durable journals preserve the original immutable command through lost replies,
+reloads and navigation. New opening envelopes have local format version 2.
+An exact accepted receipt for a retained predecessor envelope settles that
+command and refreshes Current, without interpreting its retired view. A typed
+terminal stale response also settles the obsolete command. This finite receipt
+handling does not retain an old exercise interpreter.
+
+Opening Leave retains its acknowledged handoff until Next resolves. Receipt
+replay must cause no additional server effect. Showing or restoring feedback
+sends no additional grading command; the user's guided correction is an explicit
+progression command against the existing run revision.
 
 ## Verification
 
-`node tools/qualify_study_feedback.cjs` mounts the production client with
-controlled HTTP responses. It checks correction visibility and absence of the
-removed controls through the actual consumer, including fresh and restored
-results, later-step misses, malformed-response recovery and command counts.
-It is a UI contract test, not a substitute for real SQLite grading tests.
+`node tools/qualify_study_feedback.cjs` mounts the built production client with
+controlled HTTP responses on desktop and private mobile layouts. It checks
+immediate answers, restored results, later-step misses, malformed-response
+recovery, immutable command replay, opening corrections, rejection of ordinary
+opening payloads and zero optional context reads. Its retired-command case
+returns an intentionally unrenderable old view and verifies settlement followed
+by Current, without a second delivery.
 
-Existing server-backed qualification continues to exercise the unchanged
-durable progression and recovery protocols. No test should retain an obsolete
-production path solely to preserve historical controls or assertions.
+`node tools/qualify_board_audio.cjs` checks ordinary and tactical feedback,
+contextual opening replay timing, audio cancellation and explicit Library replay.
+The server-backed opening qualification exercises real contextual progression
+and Learning effects. These browser checks do not substitute for SQLite receipt,
+selection independence, migration and race tests.

@@ -891,6 +891,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opening-study"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1526,6 +1533,7 @@ dependencies = [
  "fs2",
  "fsrs",
  "http-body-util",
+ "opening-study",
  "pgn-reader",
  "rand 0.9.5",
  "reqwest",

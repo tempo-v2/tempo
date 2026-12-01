@@ -27,13 +27,12 @@ mod lichess_play;
 mod opening_book;
 mod opening_engine;
 mod opening_line;
+use opening_study as opening_session;
 mod opening_miss;
 mod opening_playback;
 mod opening_priority;
 mod opening_rank;
 mod opening_replacement;
-mod opening_review_plan;
-mod opening_review_store;
 mod optional_read;
 mod private_web;
 mod providers;
@@ -41,10 +40,8 @@ mod queue;
 mod queue_store;
 mod repertoire_similarity;
 mod review;
-mod rooted_opening;
 mod scanner;
 mod study;
-mod study_move_review;
 mod study_store;
 mod tactic_capture;
 mod tactic_import;
@@ -86,6 +83,15 @@ type ApiResult = std::result::Result<Json<Value>, ApiError>;
 struct ApiError(anyhow::Error);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.0.is::<opening_line::ContextUnavailable>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code":"opening_context_unavailable", "error":self.0.to_string()
+                })),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<book_miss::Conflict>() {
             return (
                 StatusCode::CONFLICT,
@@ -145,36 +151,6 @@ impl IntoResponse for ApiError {
             return (status, Json(json!({"code":error,"error":message}))).into_response();
         }
 
-        if self.0.is::<study_move_review::approved::RequiresPreview>() {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"code":"approved_edit_preview_required","error":self.0.to_string()})),
-            )
-                .into_response();
-        }
-        if self
-            .0
-            .is::<study_move_review::approved::WorkerUnavailable>()
-        {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"code":"approved_edit_worker_unavailable","error":self.0.to_string()})),
-            )
-                .into_response();
-        }
-        if self.0.is::<study_move_review::approved::Deadline>() {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"code":"approved_edit_preparation_unavailable","error":"Opening edit preparation is busy. Try again."})),
-            ).into_response();
-        }
-        if self.0.is::<study_move_review::Stale>() {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"code":"stale_study_move","error":self.0.to_string()})),
-            )
-                .into_response();
-        }
         if self.0.is::<gap_edit::Stale>() {
             return (
                 StatusCode::CONFLICT,
@@ -767,17 +743,6 @@ async fn study_puzzle_move(
 }
 type ViewResult = std::result::Result<Response, ApiError>;
 
-async fn context(State(api): State<application::Context>, UrlPath(id): UrlPath<i64>) -> ViewResult {
-    api.context(id).await
-}
-
-async fn opponent_move(
-    State(api): State<application::OpponentMove>,
-    UrlPath(id): UrlPath<i64>,
-) -> ViewResult {
-    api.opponent_move(id).await
-}
-
 async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next: Next) -> Response {
     let Ok(_permit) = slot.try_acquire() else {
         return (
@@ -986,17 +951,6 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             daily_store::run(&plan_db, plan_writer, plan_shutdown);
         })?;
     daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe());
-    let approved_edits_available = match study_move_review::approved::start(
-        db.clone(),
-        writer.clone(),
-        shutdown.subscribe(),
-    ) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("Approved opening edit worker unavailable: {error:#}");
-            false
-        }
-    };
     let staging = match uploads::Staging::start(&db) {
         Ok(staging) => Some(staging),
         Err(error) => {
@@ -1018,9 +972,7 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         )
     };
     let staging = staging.filter(|_| without_worker || games.is_some());
-    let runtime = Runtime::new(db, writer, staging)
-        .with_workers(shutdown.clone())
-        .with_approved_edits(approved_edits_available);
+    let runtime = Runtime::new(db, writer, staging).with_workers(shutdown.clone());
     let runtime = Arc::new(match games {
         Some(RunningGames {
             ready,
@@ -1108,34 +1060,6 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         .route(
             "/api/openings/similar-moves",
             post(http_analysis::browse_similar_moves),
-        )
-        .route(
-            "/api/openings/study-review",
-            post(http_analysis::study_move_review).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/api/openings/study-review/evidence",
-            post(http_analysis::study_move_evidence).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/api/openings/study-review/preview",
-            post(http_analysis::preview_study_move_edit).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/api/openings/study-review/apply",
-            post(http_analysis::apply_study_move_edit).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/api/openings/study-review/impact",
-            post(http_analysis::approved_edit_page).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/api/openings/study-review/approve",
-            post(http_analysis::submit_approved_edit).layer(DefaultBodyLimit::max(256 * 1024)),
-        )
-        .route(
-            "/api/openings/study-review/approval-status",
-            post(http_analysis::approved_edit_status).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/openings/engine-moves",
@@ -1271,8 +1195,6 @@ fn common_routes(app: &App) -> Router<App> {
         .route("/api/study/next", post(next_review))
         .route("/api/study/answer", post(answer))
         .route("/api/study/opening-line", post(opening_line_command))
-        .route("/api/study/{id}/context", get(context))
-        .route("/api/study/{id}/opponent-move", get(opponent_move))
 }
 
 fn print_similarity(result: Result<impl Serialize, repertoire_similarity::Error>) -> Result<()> {
@@ -1492,160 +1414,6 @@ mod preview_tests {
                 get(route).await?.error_for_status()?;
             }
             assert_eq!(jobs()?, 2);
-            Ok(())
-        }
-        .await;
-        server.abort();
-        result
-    }
-
-    #[tokio::test]
-    async fn study_context_survives_busy_and_failed_games_enrichment() -> Result<()> {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-
-        let root = tempfile::tempdir()?;
-        let database = root.path().join("context.sqlite3");
-        let mut db = Database::init(&database)?;
-        let opening = serde_json::from_value(json!({
-            "name": "Context",
-            "color": "black",
-            "route": {"fen":chess::fen(&chess::position("")?), "moves":["e2e4","e7e5","g1f3","b8c6"]}
-        }))?;
-        catalog::save_opening(&db, &opening, None)?;
-        while !crate::queue_store::seed_batch(&mut db)? {}
-        daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
-        let committed: String = db.query_row(
-            "SELECT id FROM cards WHERE answers=json_array('e7e5')",
-            [],
-            |row| row.get(0),
-        )?;
-        daily_store::commit_slot(&db, &committed, chrono::Utc::now().timestamp())?;
-        db.execute("INSERT INTO deck VALUES(1,?1)", [&committed])?;
-        db.execute_batch(
-            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-                 VALUES ('fixture','White','Black','black',zeroblob(8),'{}','*');
-             INSERT INTO mismatches(game_id,ply,position_id,repertoire_id,answer_version,played_move,detector_version)
-                 SELECT 'fixture',1,position_id,repertoire_id,answer_version,'c7c5',1
-                 FROM cards WHERE kind='opening';",
-        )?;
-        db.authorizer(Some(|call: AuthContext<'_>| match call.action {
-            AuthAction::Read {
-                table_name: "games" | "mismatches" | "jobs",
-                ..
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }));
-        let application = Arc::new(Runtime::new(
-            database.clone(),
-            writer::Writer::start(db, None)?,
-            Some(uploads::Staging::start(&database)?),
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let server = tokio::spawn(
-            axum::serve(listener, router(root.path(), port, application)).into_future(),
-        );
-        let result = async {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
-                .build()?;
-            let base = format!("http://127.0.0.1:{port}/api/study");
-            let post = |path: &str, input: Value| {
-                client.post(format!("{base}/{path}")).json(&input).send()
-            };
-            let first: Value = post("next", json!({"after":null}))
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let context = format!("{base}/{}/context", first["attempt"]);
-            assert!(!client.get(&context).send().await?.status().is_success());
-            let command =
-                json!({"dataset":first["dataset"],"attempt":first["attempt"],"played":"e7e5"});
-            let accepted: Value = post("answer", command.clone())
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            assert_eq!(accepted["rating"], "Good");
-            let read = || async {
-                Ok::<Value, anyhow::Error>(
-                    client
-                        .get(&context)
-                        .send()
-                        .await?
-                        .error_for_status()?
-                        .json()
-                        .await?,
-                )
-            };
-            let enriched = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    let view = read().await?;
-                    if view["game_id"] == "fixture" {
-                        return Ok::<_, anyhow::Error>(view);
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await??;
-            assert_eq!(enriched["lead_in"]["moves"], json!(["e2e4"]));
-            assert_eq!(enriched["game_id"], "fixture");
-            assert_eq!(enriched["played"], "c7c5");
-
-            let busy = optional_read::Reader::StudyGameContext
-                .slot()
-                .acquire()
-                .await?;
-            let base_context = read().await?;
-            assert_eq!(base_context["lead_in"], enriched["lead_in"]);
-            assert!(base_context["game_id"].is_null());
-            drop(busy);
-
-            // A bad optional partition must give the same successful response
-            // as temporary admission pressure, with the normal command effects.
-            let fault = Connection::open(&database)?;
-            fault.execute_batch("DROP TABLE mismatches")?;
-            assert_eq!(read().await?, base_context);
-            let next: Value = post(
-                "next",
-                json!({"after":first["attempt"],"dataset":first["dataset"]}),
-            )
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-            assert_eq!(next["activity_mode"], "opening_line");
-            assert_eq!(next["opening"]["role"], "replay");
-            let send = |view: &Value, action: Value| {
-                post(
-                    "opening-line",
-                    json!({"dataset":view["dataset"],"run":view["opening"]["run"],
-                    "revision":view["opening"]["revision"],"action":action}),
-                )
-            };
-            let played: Value = send(&next, json!({"kind":"replay"}))
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let child: Value = send(&played["view"], json!({"kind":"advance"}))
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            assert_eq!(child["view"]["opening"]["guide"], "b8c6");
-            let replay: Value = post("answer", command)
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            assert_eq!(replay, accepted);
-            assert_eq!(
-                fault.query_row("SELECT count(*) FROM learning", [], |row| row
-                    .get::<_, i64>(0))?,
-                1
-            );
             Ok(())
         }
         .await;

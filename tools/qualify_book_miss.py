@@ -89,6 +89,42 @@ def cli(address, *args):
     return json.loads(run.stdout)
 
 
+def finish_opening(tempo, issued, known_moves, expected_target):
+    """Complete one contextual fixture through its public progression protocol."""
+    view = issued
+    for _ in range(4 * len(known_moves) + 2):
+        assert view["kind"] == "opening" and view["activity_mode"] == "opening_line", view
+        line = view["opening"]
+        phase = line["phase"]
+        if phase == "prompt":
+            role = line["role"]
+            if role in ("replay", "show"):
+                action = {"kind": "replay"}
+            else:
+                assert role in ("teach", "scheduled", "recall"), line
+                movement = line["guide"] if role == "teach" else known_moves[line["index"]]
+                if line["index"] + 1 == line["prompts"]:
+                    assert movement == expected_target, view
+                action = {"kind": "play", "movement": movement}
+        elif phase == "accepted":
+            action = {"kind": "advance"}
+        elif phase == "complete":
+            assert line["feedback"]["rating"] == "Good", view
+            assert line["feedback"]["moves"] == [expected_target], view
+            action = {"kind": "leave"}
+        else:
+            raise AssertionError(f"Unexpected fixture progression: {view}")
+        command = {"dataset": view["dataset"], "run": line["run"],
+                   "revision": line["revision"], "action": action}
+        receipt = tempo.request("/api/study/opening-line", command)
+        assert all(receipt[key] == value for key, value in command.items()), receipt
+        if phase == "complete":
+            assert receipt["view"] is None, receipt
+            return view
+        view = receipt["view"]
+    raise AssertionError("Contextual fixture did not complete within its route budget")
+
+
 def main(binary):
     with tempfile.TemporaryDirectory(prefix="tempo-book-miss-") as folder:
         database = Path(folder) / "trial.sqlite3"
@@ -131,14 +167,10 @@ def main(binary):
             assert cli(address, "prepare")["run"] == run
             assert cli(address, "apply", run)["state"] == "done"
 
-            next_input = {"after": None}
-            for move in ("e7e5", "b8c6"):
-                issued = wait(lambda: tempo.request("/api/study/next", next_input), bool)
-                assert issued["introduction_move"] == move, issued
-                reply = tempo.request("/api/study/answer",
-                                      {"dataset": dataset, "attempt": issued["attempt"], "played": move})
-                assert reply.get("rating") == "Good", reply
-                next_input = {"after": issued["attempt"], "dataset": dataset}
+            known_moves = ("e7e5", "b8c6")
+            for move in known_moves:
+                issued = wait(lambda: tempo.request("/api/study/next", {"after": None, "dataset": dataset}), bool)
+                finish_opening(tempo, issued, known_moves, move)
 
             tempo.request("/api/settings/book-misses", {"dataset": dataset, "enabled": False})
             pgn = upload(tempo, database, "WhilePaused", date(0), "1. e4 e5 2. Nf3 Nf6", precision=True)
@@ -158,7 +190,7 @@ def main(binary):
             upload(tempo, database, "LaterOld", date(10), "1. e4 e5 2. Nf3 Nf6")
             wait(lambda: backfill_status(tempo, dataset), lambda x: entry(x, "future", "outside_window") == 1)
             assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(3,)]
-    print("Book-miss CLI, date window, restart, Study introduction, future Again, disable, and duplicate import passed.")
+    print("Book-miss CLI, date window, restart, contextual Study introduction, future Again, disable, and duplicate import passed.")
 
 
 if __name__ == "__main__":

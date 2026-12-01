@@ -230,10 +230,6 @@ pub(super) fn turn(db: &Connection, writer: &Writer, now: i64) -> Result<bool> {
     tx.commit()?;
     let mut prepared_overlay = None;
     if added != 0 {
-        if !draft.revoked_openings.is_empty() {
-            // Ordinary route maintenance owns revocation of reserved fillers.
-            return Ok(false);
-        }
         stage_new(Preparation::Required, writer, &day, &mut draft, deadline)?;
         if let Some((prefix, through, basis, updates)) = overlay {
             prepared_overlay = Some((

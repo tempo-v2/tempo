@@ -70,7 +70,7 @@ async function arrowShows(page, movement) {
   assert.ok(hashes[0].includes(`,${movement.slice(0, 2)},${movement.slice(2, 4)},green`), hashes[0]);
 }
 async function noRetiredControls(page) {
-  for (const label of ["Show solution", "Back to result", "Reveal solution", "Reveal move", "First position", "Previous move", "Next move", "Last position"]) {
+  for (const label of ["Show solution", "Back to result", "Reveal solution", "Reveal move", "First position", "Previous move", "Next move", "Last position", "Review move", "Review after answer", "Review after line", "View source game", "Repeat this line", "Skip to your move"]) {
     assert.equal(await button(page, label).count(), 0, `Retired exercise control: ${label}`);
   }
   assert.equal(await page.getByText(/^(Repeat after \d+ cards|Repeat saved for Study|First Study review .+|Position \d+ of \d+)$/).count(), 0);
@@ -132,7 +132,6 @@ async function mounted(browser, surface, fixture, test) {
       } });
       if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { speed: "normal" } });
       if (pathname === "/api/tactics/capture-context") return route.fulfill({ json: { dataset } });
-      if (/^\/api\/study\/\d+\/(context|opponent-move)$/.test(pathname)) return route.fulfill({ json: null });
       if (pathname === "/api/tactics/packs") return route.fulfill({ json: { dataset, revision: "feedback-v1", themes: [] } });
       if (pathname === "/api/tactics/plays/11" && fixture.pack) return route.fulfill({ json: fixture.pack });
       if (pathname === "/api/tactics/plays") return route.fulfill({ json: [] });
@@ -144,6 +143,8 @@ async function mounted(browser, surface, fixture, test) {
     await page.goto(origin);
     await test({ page, writes, reads });
     assert.deepEqual(unexpected, []);
+    assert.equal(reads.some(path => /^\/api\/study\/\d+\/(context|opponent-move)$/.test(path) ||
+      path.startsWith("/api/openings/study-review")), false, "Study must not read optional Games or engine context");
     assert.deepEqual(faults, []);
   } finally {
     await context.close();
@@ -334,13 +335,11 @@ const cases = [
     });
   }],
   ...["Good", null].map(rating => [`opening_return_to_route_${rating ?? "ungraded"}`, async (browser, surface) => {
-    const alternate = "c2d4";
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
-      opening: { run: 7, revision: 1, phase: "correction", index: 0, prompts: 2, practice: false,
-        rooted: true, full_route: true, role: null, guide: "c2b4", reviews_remaining: 1, assessment: rating ? 23 : null,
-        feedback: { before: nb4.fen, correct: true, moves: [alternate], shown: null, rating,
-          repeat: rating ? "None" : null, review_move: null, return_to_route: true } } };
+      opening: { run: 7, revision: 1, phase: "correction", index: 0, prompts: 2,
+        role: null, guide: "c2b4", assessment: rating ? 23 : null,
+        feedback: { before: nb4.fen, correct: true, moves: [], shown: "c2b4", rating } } };
     await mounted(browser, surface, { card }, async ({ page, writes }) => {
       await status(page, rating ?? "Accepted reply").waitFor();
       await page.getByText("Play the saved move to continue.", { exact: true }).waitFor();
@@ -351,15 +350,54 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }]),
+  ["reject_direct_opening", async (browser, surface) => {
+    const card = { ...single(), kind: "opening", lead_in: longer, introduction_move: "c2b4" };
+    await mounted(browser, surface, { card }, async ({ page, writes }) => {
+      await page.getByRole("alert").filter({ hasText: "The Study reply was incomplete. Retry." }).waitFor();
+      assert.equal(await page.locator("cg-board").count(), 0);
+      assert.equal(await button(page, "Reveal answer").count(), 0);
+      await noRetiredControls(page);
+      assert.deepEqual(writes, [], "An invalid opening cannot fall back to ordinary Study");
+    });
+  }],
+  ["settle_retired_receipt", async (browser, surface) => {
+    const intent = { dataset, run: 41, revision: 2, action: { kind: "repeat" } };
+    const fixture = { card: single(singleResult()), posts: {
+      "/api/study/opening-line": (route, received) => {
+        assert.deepEqual(received, intent);
+        return route.fulfill({ json: { ...intent, view: { retired: "deliberately not renderable" } } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await feedback(page, nb4, 0);
+      await page.evaluate(intent => new Promise((resolve, reject) => {
+        const request = indexedDB.open("tempo-study-answer-journal", 1);
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const tx = db.transaction("metadata", "readwrite");
+          tx.objectStore("metadata").put({ intent, issued: { retired: true } },
+            ["opening-line-v1", intent.dataset, intent.run, intent.revision, intent.action.kind, ""]);
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onabort = () => reject(tx.error);
+        };
+      }), intent);
+      await page.reload();
+      await feedback(page, nb4, 0);
+      assert.deepEqual(writes, [["/api/study/opening-line", intent]]);
+      await page.reload();
+      await feedback(page, nb4, 0);
+      assert.equal(writes.length, 1, "A settled retired command cannot be re-delivered or rendered");
+    });
+  }],
   ["opening_guided_correction", async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
-      opening: { run: 7, revision: 0, phase: "prompt", index: 0, prompts: 1, practice: false,
-        rooted: true, role: "scheduled", reviews_remaining: 1, assessment: null, feedback: null } };
+      opening: { run: 7, revision: 0, phase: "prompt", index: 0, prompts: 1,
+        role: "scheduled", assessment: null, feedback: null } };
     const corrected = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
-      guide: "c2b4", reviews_remaining: 0, assessment: 23,
-      feedback: { before: nb4.fen, correct: false, moves: [], shown: "c2b4", rating: "Again",
-        repeat: { Placed: 18 }, review_move: "c2b4" } } };
+      guide: "c2b4", assessment: 23,
+      feedback: { before: nb4.fen, correct: false, moves: [], shown: "c2b4", rating: "Again" } } };
     await mounted(browser, surface, { card, posts: {
       "/api/study/opening-line": (route, intent) => route.fulfill({ json: { ...intent, view: corrected } }),
     } }, async ({ page, writes }) => {

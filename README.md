@@ -83,9 +83,11 @@ Saved puzzles with a recognized URL offer a backlink. At the next tactic
 order rebuild, unseen captures get first use of available new-tactic slots,
 oldest capture first.
 
-Opening reviews replay the saved lead-in from its first position, then
-stop at the scheduled response. Playback is ungraded, and **Skip to
-your move** starts the issued decision immediately.
+Opening reviews recall the introduced moves leading to the selected response
+and stop after that response. Shared position-and-move context already covered
+that day replays automatically; unintroduced prefix moves are shown ungraded.
+A correct contextual recall leaves its schedule unchanged, while a qualifying
+miss receives Again. Every opening selection uses this same study interface.
 
 ### Daily Study queue
 
@@ -130,8 +132,22 @@ The native Stockfish test is opt-in as described in
 
 The shared [Study feedback contract](docs/study-feedback.md) is checked separately
 in CI by `node tools/qualify_study_feedback.cjs` against the built production UI.
-This browser regression checks immediate corrections and removed feedback paths
-without starting a server or mutating Learning.
+This browser regression checks immediate corrections, invalid direct-opening
+payloads, retained-command recovery and zero optional Study reads without
+starting a server or mutating Learning.
+
+CI also runs `node tools/qualify_opening_line.cjs target/debug/tempo` after the
+workspace checks. This starts real servers with disposable databases and tests
+both desktop and private mobile surfaces. It covers Giuoco Piano/Two Knights
+shared recall, the reported Caro-Kann position's full context, unintroduced
+prefix display, recall Again/correction and lost-response recovery. The first
+Italian target uses a Queue reservation and the second uses the prepared daily
+selector; both must use the same contextual controller and stop at move four.
+Fixture setup uses Python's SQLite module; it never opens a retained database.
+The current `qualify_study_assessment.py` check also runs in CI: it rejects
+external assessment IDs at Study's Answer endpoint and verifies contextual
+acceptance plus exact receipt replay with the optional miss-receipt relation
+unavailable.
 
 For mounted Chromium qualification, install the locked harness and its browser.
 On a new Linux host, add `-- --with-deps` to the browser install command if its
@@ -143,39 +159,28 @@ npm --prefix tools run browser:install
 npm --prefix ui ci
 npm --prefix ui run build
 cargo build --locked --release --bin tempo
+node tools/qualify_opening_line.cjs target/release/tempo
+python3 tools/qualify_study_assessment.py target/release/tempo
 node tools/qualify_gap_resolution.cjs --candidate-only target/release/tempo
-node tools/qualify_answer_ir.cjs --candidate-only target/release/tempo /path/to/lichess-packs.sqlite3
 node tools/qualify_game_feedback.cjs target/release/tempo
 ```
 
-For the opening introduction guide and its Answer recovery checks, use the
-installed schema-20 predecessor binary and a readable retained database. The
-harness copies the database before running either delivery-loss scenario.
-
-```sh
-node tools/qualify_answer_ir.cjs --opening-introduction target/release/tempo /path/to/predecessor/tempo /path/to/retained.sqlite3
-```
-
-Use the qualified pack artifact containing puzzle `03N75` and its pack,
-identified in the Lean assembly manifest. Each Tempo binary must have the
-matching built `ui/dist` in the checkout path used to compile it. Set
+Each Tempo binary must have the matching built `ui/dist` in the checkout path
+used to compile it. Set
 `TEMPO_QUALIFY_CHROME` only to exercise an explicitly chosen Chrome binary.
 To include native gap review, build the sibling worker with
 `cargo build --locked --release -p tempo-stockfish-analysis --bin tempo-tactic-worker`.
 Then set `TEMPO_QUALIFY_STOCKFISH` to a Stockfish 19 binary for the Gaps suite.
 
-Run installed-predecessor replay separately. Use the actual previous
-installation's binary and assets and take a read-only SQLite backup of its
-database. The harness copies the schema-18 snapshot before starting either
-server, and uses temporary databases and loopback ports. It derives a small
-pack under unused test identities from the supplied artifact and imports it
-with the predecessor into a copy. It also selects a dedicated single-answer
-fixture, independent of the learner’s active review.
-
-```sh
-tools/qualify-predecessor.sh /path/to/candidate/tempo /path/to/predecessor/tempo \
-  /path/to/predecessor-snapshot.sqlite3 /path/to/lichess-packs.sqlite3
-```
+The monolithic `qualify_answer_ir` harness and its predecessor wrapper are
+retired. Their old opening-introduction controller, schema-18/19/20 tab and
+journal interpreters, historical puzzle/pack modes, and direct deck/retry table
+fixture mutations are not supported qualification paths. This also retires
+that harness's combined browser matrix for title invariance, competing tabs,
+and Games/Openings browsing; it is not claimed as current passing coverage.
+Current ordinary and full-line tactic grading/receipts remain covered by Rust
+checks, while shared feedback, reload/retry behavior and audio are checked by
+the focused production-client harnesses above.
 
 Pass the predecessor and snapshot to exercise migration, sealed comparison
 recovery, and a retained imported game in the Games screen.
@@ -185,10 +190,7 @@ node tools/qualify_game_feedback.cjs /path/to/candidate/tempo /path/to/predecess
   /path/to/predecessor-snapshot.sqlite3
 ```
 
-For historical qualification, `tools/qualify_answer_ir.cjs --legacy-puzzle
-CANDIDATE PREDECESSOR SNAPSHOT PACK` targets the old per-tab puzzle journal.
-`--legacy-packs CANDIDATE PREDECESSOR SNAPSHOT PACK LEGACY_STUDY_CLIENT`
-targets the older pack and receipt contracts. Keep the schema-18
+Keep the schema-18
 `tools/qualify_opening_batch_upgrade.py` migration check with its schema-17
 predecessor and the `tools/qualify_game_ir.py` checks with their schema-8
 candidate.

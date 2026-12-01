@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+opening-study = { path = "crates/opening-study" }
 anyhow = "1"
 axum = "0.8"
 blake3 = "1"
@@ -23,7 +24,7 @@ tower-http = { version = "0.6", features = ["fs"] }
 tempfile = "3.27.0"
 
 [workspace]
-members = ["stockfish-analysis"]
+members = ["stockfish-analysis", "crates/opening-study"]
 
 [dev-dependencies]
 chrono-tz = "0.10.4"

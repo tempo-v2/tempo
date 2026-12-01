@@ -29,7 +29,6 @@ pub(super) struct Runtime {
     staging: Option<uploads::Staging>,
     game_jobs: jobs::Admission,
     content_preparation: Arc<Semaphore>,
-    approved_edits_available: bool,
     games_upload_staging: Arc<Semaphore>,
     games_pgn_receive: Arc<Semaphore>,
     tactics_pgn_receive: Arc<Semaphore>,
@@ -53,7 +52,6 @@ impl Runtime {
             },
             staging,
             content_preparation: Arc::new(Semaphore::new(2)),
-            approved_edits_available: false,
             games_upload_staging: Arc::new(Semaphore::new(2)),
             games_pgn_receive: Arc::new(Semaphore::new(1)),
             tactics_pgn_receive: Arc::new(Semaphore::new(1)),
@@ -62,11 +60,6 @@ impl Runtime {
 
     pub(super) fn with_games_worker(mut self, ready: tokio::sync::watch::Receiver<bool>) -> Self {
         self.game_jobs = jobs::Admission::Worker(ready);
-        self
-    }
-
-    pub(super) fn with_approved_edits(mut self, available: bool) -> Self {
-        self.approved_edits_available = available;
         self
     }
 
@@ -941,27 +934,6 @@ impl StudyPuzzleMove {
     }
 }
 
-store_capability!(
-    Context,
-    study_storage::Context,
-    study_storage::context,
-    database
-);
-
-impl Context {
-    pub(super) async fn context(&self, id: i64) -> ViewResult {
-        self.0.execute(id).await.map(json_view).map_err(ApiError)
-    }
-}
-
-store_capability!(OpponentMove, study_storage::Query<i64, Option<String>>, study_storage::opponent_move, database);
-
-impl OpponentMove {
-    pub(super) async fn opponent_move(&self, id: i64) -> ViewResult {
-        self.0.execute(id).await.map(json_view).map_err(ApiError)
-    }
-}
-
 owned_operation!(CoverageReport { database: PathBuf }, crate::coverage::read, (id: String, page: crate::coverage::Page) -> ViewResult);
 owned_operation!(CoverageGaps { database: PathBuf }, crate::coverage::gaps, (id: String, page: crate::coverage::Page) -> ViewResult);
 owned_operation!(CoverageStudied { database: PathBuf }, crate::coverage::studied, (id: String) -> ViewResult);
@@ -994,13 +966,5 @@ owned_operation!(ReplaceGap { database: PathBuf, writer: writer::Writer, content
 owned_operation!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::gap_edit::correct, (input: crate::gap_edit::Correct) -> ApiResult);
 owned_operation!(SaveGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::save, (input: crate::gap_edit::Save) -> ApiResult);
 owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
-owned_operation!(StudyMoveReview { database: PathBuf }, crate::study_move_review::read, (address: crate::study_move_review::Address) -> ApiResult);
-owned_operation!(StudyMoveEvidence { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::study_move_review::evidence, (input: crate::study_move_review::Evidence) -> ApiResult);
-owned_operation!(PreviewStudyMoveEdit { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::study_move_review::preview, (edit: crate::study_move_review::Edit) -> ApiResult);
-owned_operation!(ApplyStudyMoveEdit { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::study_move_review::apply, (input: crate::study_move_review::Confirm) -> ApiResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
 owned_operation!(BrowseSimilarMoves { database: PathBuf }, crate::repertoire_similarity::browse, (request: crate::repertoire_similarity::BrowseRequest) -> crate::ViewResult);
-
-owned_operation!(ApprovedEditPage { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::study_move_review::approved::page, (request: crate::study_move_review::approved::Page) -> ApiResult);
-owned_operation!(SubmitApprovedEdit { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore>, approved_edits_available: bool }, crate::study_move_review::approved::submit, (request: crate::study_move_review::approved::Approval) -> ApiResult);
-owned_operation!(ApprovedEditStatus { database: PathBuf }, crate::study_move_review::approved::status, (request: crate::study_move_review::approved::Status) -> ApiResult);

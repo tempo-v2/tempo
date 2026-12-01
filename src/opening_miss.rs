@@ -694,13 +694,12 @@ impl Apply {
             let prior = memory(tx, &target.card_id)?;
             let assessment =
                 study_store::record_external_opening_miss_assessment(tx, &target.card_id)?;
-            let (_, previous) = study_store::state(tx)?;
             // Keep 12 trigger-inclusive writes for deferral, goal, generation and receipt.
             let repeat = review::external_again(
                 tx,
                 &target.card_id,
                 assessment,
-                previous.as_deref(),
+                None,
                 now,
                 before + WRITE_LIMIT - 12,
             )?;
@@ -882,15 +881,23 @@ mod tests {
         let prior = db::prior_review(&db, &card)?;
         let first = manual(&mut db, &card, 1, 1)?;
         let second = manual(&mut db, &card, 2, 2)?;
+        let route = crate::chess::Route {
+            fen: crate::chess::fen(&crate::chess::position("")?),
+            moves: vec!["d2d4".into()],
+        };
+        let tactic = crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: "Independent tactic",
+            route: &route,
+            answers: &route.moves,
+            source: None,
+        })?;
+        let tactic = crate::catalog::apply_tactic(&db, &tactic)?;
         let other: i64 = db.query_row(
-            "INSERT INTO attempts(card_id) SELECT id FROM cards WHERE id<>?1 RETURNING id",
-            [&card],
+            "INSERT INTO attempts(card_id) VALUES(?1) RETURNING id",
+            [&tactic],
             |r| r.get(0),
         )?;
-        db.execute(
-            "UPDATE study SET active=?1,last_kind='opening' WHERE singleton=1",
-            [other],
-        )?;
+        db.execute("UPDATE study SET active=?1 WHERE singleton=1", [other])?;
         let active = study_store::state(&db)?;
         let r1 = submit(&mut db, &first)?["receipt"].clone();
         let accepted = r1["accepted_at"].as_i64().unwrap();
@@ -914,7 +921,7 @@ mod tests {
         assert_eq!(r2["repeat"]["kind"], "already_pending");
         assert_eq!(r2["repeat"]["obligation"], obligation);
         assert_eq!(r2["priority"]["goal_id"], r1["priority"]["goal_id"]);
-        assert_eq!(count(&db, "repeat_obligation")?, 1);
+        assert_eq!(count(&db, "queue_pending")?, 1);
         assert_eq!(count(&db, "opening_miss_receipts")?, 2);
         assert_eq!(study_store::state(&db)?, active);
         db.flush_prepared_statement_cache();
@@ -939,13 +946,6 @@ mod tests {
                 .downcast_ref(),
             Some(study::Conflict::ExternalAssessment)
         ));
-        assert!(matches!(
-            study_store::context_source(&db, external_attempt)
-                .err()
-                .unwrap()
-                .downcast_ref(),
-            Some(study::Conflict::ExternalAssessment)
-        ));
         let intent = || study::AnswerIntentV1 {
             attempt: other,
             dataset: dataset.clone(),
@@ -953,7 +953,6 @@ mod tests {
         };
         let accepted = serde_json::to_value(review::answer(&mut db, intent())?)?;
         assert_eq!(accepted["rating"], "Good");
-        study_store::context_source(&db, other)?;
         let before_replay = db.total_changes();
         assert_eq!(
             serde_json::to_value(review::answer(&mut db, intent())?)?,
@@ -1032,8 +1031,8 @@ mod tests {
         assert_eq!(serde_json::to_value(memory(&db, &card)?)?, prior);
         for table in [
             "attempts",
-            "repeat_obligation",
-            "deck",
+            "queue_pending",
+            "queue_issued",
             "opening_priority",
             "opening_miss_receipts",
         ] {

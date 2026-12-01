@@ -41,7 +41,7 @@ function App({ privateAccess }) {
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
-      {page === "Study" && <Study openGame={privateAccess ? undefined : openGame} allowOpeningEdits={!privateAccess}
+      {page === "Study" && <Study
         sounds={sounds} playbackSpeed={openingPlayback.speed} overlayOpen={Boolean(captureOpener)} />}
       {page === "Openings" && <nav aria-label="Openings">{["Library","Gaps"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
