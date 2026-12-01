@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::{
     net::{UnixListener, UnixStream},
-    time::timeout,
+    time::timeout_at,
 };
 
 const IO_DEADLINE: Duration = Duration::from_secs(2);
@@ -81,10 +81,19 @@ async fn handle(
         .await??;
         return Ok(());
     }
-    let read_only = matches!(request, Request::Status | Request::Next);
-    let reply =
-        tokio::task::spawn_blocking(move || dispatch(request, &database, &writer, deadline))
-            .await?;
+    let mut task =
+        tokio::task::spawn_blocking(move || dispatch(request, &database, &writer, deadline));
+    let reply = match timeout_at(deadline.into(), &mut task).await {
+        Ok(reply) => reply?,
+        Err(_) => {
+            // Close the delivery on time and keep this listener's slot until the
+            // physical task has stopped, including a commit already in progress.
+            drop(stream);
+            task.abort();
+            let _ = task.await;
+            return Err(crate::writer::Unavailable.into());
+        }
+    };
     let response = match reply {
         Ok(reply) => reply,
         Err(error) if error.is::<capture_publication::InvalidEvidence>() => {
@@ -108,11 +117,8 @@ async fn handle(
             json!({"status":"error"})
         }
     };
-    if read_only {
-        tokio::time::timeout_at(deadline.into(), wire::send(&mut stream, &response)).await??;
-    } else {
-        timeout(IO_DEADLINE, wire::send(&mut stream, &response)).await??;
-    }
+    ensure!(Instant::now() < deadline, crate::writer::Unavailable);
+    timeout_at(deadline.into(), wire::send(&mut stream, &response)).await??;
     Ok(())
 }
 
@@ -140,17 +146,19 @@ fn dispatch(
             let Ok(evidence) = serde_json::from_value(evidence) else {
                 return Ok(serde_json::to_value(wire::SubmitReply::InvalidEvidence)?);
             };
-            let outcome = writer.background_until(deadline, move |db| {
-                capture_publication::submit(db, &work, &evidence)
+            let admission = writer.submit_before(true, deadline, None, move |db| {
+                capture_publication::submit(db, &work, &evidence, deadline)
             })?;
+            let outcome = tokio::runtime::Handle::current().block_on(admission.wait())?;
             Ok(serde_json::to_value(wire::SubmitReply::Ok {
                 outcome: serde_json::from_value(json!(outcome))?,
             })?)
         }
         Request::Retry { work, error } => {
-            writer.background_until(deadline, move |db| {
-                capture_publication::retry(db, &work, error, now)
+            let admission = writer.submit_before(true, deadline, None, move |db| {
+                capture_publication::retry(db, &work, error, now, deadline)
             })?;
+            tokio::runtime::Handle::current().block_on(admission.wait())?;
             Ok(json!({"status":"ok"}))
         }
     }
