@@ -58,7 +58,7 @@ function nextUnfinished(members, exclude = null) {
 }
 
 function restoredSelection(saved, catalog) {
-  if (catalog && saved?.dataset === catalog.dataset && saved.revision === catalog.revision &&
+  if (saved && catalog && saved.dataset === catalog.dataset && saved.revision === catalog.revision &&
       catalog.themes.some(({ key }) => key === saved.theme)) {
     return { theme: saved.theme, band: Number.isSafeInteger(saved.band) ? saved.band : null };
   }
