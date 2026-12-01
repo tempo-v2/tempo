@@ -179,6 +179,8 @@ async function deliverAnswer(intent, fen) {
   return result;
 }
 
+class OpeningLabelRefreshError extends Error {}
+
 export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const [card, setCard] = useState(null);
   const [counts, invalidateCounts] = useStudyCounts(card?.dataset);
@@ -251,6 +253,17 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     setCard(view);
     setLoaded(true);
     invalidateCounts.current?.();
+  }
+  async function refreshOpening() {
+    const current = await loadCurrent();
+    if (mounted.current) showCard(current);
+  }
+  async function refreshOpeningLabel() {
+    try {
+      await refreshOpening();
+    } catch (cause) {
+      throw new OpeningLabelRefreshError(cause.message, { cause });
+    }
   }
   async function requestNext(payload) {
     try {
@@ -420,8 +433,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
-    card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
-    overlay={overlayOpen} nextButton={nextButton}
+    card={card} heading={heading} sounds={sounds}
+    blocked={pending || Boolean(error && !(error instanceof OpeningLabelRefreshError))}
+    overlay={overlayOpen} nextButton={nextButton} refresh={() => run(refreshOpeningLabel)}
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
@@ -435,12 +449,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
           invalidateCounts.current?.();
           setQueuedNext({ leave: intent });
         } else if (view === undefined) {
-          const refresh = async () => {
-            const current = await loadCurrent();
-            if (mounted.current) showCard(current);
-          };
-          retry.current = refresh;
-          await refresh();
+          retry.current = refreshOpening;
+          await refreshOpening();
         } else {
           showCard(view === settledOpeningLeave ? null : view);
         }
