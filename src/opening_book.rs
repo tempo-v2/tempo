@@ -5,6 +5,10 @@ use pgn_reader::shakmaty::{Color, Position};
 use rusqlite::Connection;
 use std::collections::HashMap;
 
+pub fn revision(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("SELECT authoring FROM daily_clock", [], |r| r.get(0))?)
+}
+
 const CAPTURE_LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]

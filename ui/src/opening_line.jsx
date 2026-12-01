@@ -1,6 +1,6 @@
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api } from "./api.js";
+import { api, readView } from "./api.js";
 import {
   acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningLeave, isMove, nextOpeningAction, resolveOpeningAction,
   resolveOpeningLeave, saveOpeningAction,
@@ -233,6 +233,40 @@ const roleLabels = {
   replay: "Reviewing the moves already covered today",
 };
 
+const gameDay = new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeZone: "UTC" });
+
+function useGameDeparture(card, visible) {
+  const { run, revision, feedback } = card.opening;
+  const before = feedback?.before ?? card.fen;
+  const query = visible ? new URLSearchParams({ dataset: card.dataset, run, revision }).toString() : null;
+  const [result, setResult] = useState(null);
+  useEffect(() => {
+    if (!query) { setResult(null); return; }
+    const controller = new AbortController();
+    let expiry;
+    async function refresh() {
+      setResult(null);
+      try {
+        const cue = await readView("study/game-departure?" + query, controller.signal);
+        if (!cue || !isMove(cue.movement) || !/^\d{4}-\d{2}-\d{2}$/.test(cue.day)) return;
+        const date = new Date(cue.day + "T00:00:00Z");
+        if (date.toISOString().slice(0, 10) !== cue.day) return;
+        const { san } = play(new Chess(before), cue.movement);
+        if (controller.signal.aborted) return;
+        setResult({ query, before, movement: cue.movement,
+          note: `On ${gameDay.format(date)}, you played ${san} here.` });
+        expiry = setTimeout(refresh, 5000);
+      } catch {
+        // A missing or expired observation has no effect on the exercise.
+      }
+    }
+    void refresh();
+    return () => { controller.abort(); clearTimeout(expiry); };
+
+  }, [query, before]);
+  return query && result?.query === query && result.before === before ? result : null;
+}
+
 export function OpeningLineBoard({
   card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, children,
 }) {
@@ -361,8 +395,15 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     if (line.phase === "prompt" || line.phase === "correction") setLastRoleLabel(roleLabel);
   }, [line.phase, roleLabel]);
-  const shapes = shown && !arrival && (line.phase === "correction" || line.role === "teach")
+  const departure = useGameDeparture(card, !held && !arrival && !submitted &&
+    (directed || line.phase === "accepted" || line.phase === "complete"));
+  const drawDeparture = departure && !displayedAnimation && game.fen() === new Chess(feedback?.before ?? card.fen).fen();
+  const guideShapes = shown && !arrival && (line.phase === "correction" || line.role === "teach")
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
+  const shapes = drawDeparture
+    ? [...moveShapes(departure.movement, "red"), ...guideShapes.filter(shape =>
+      shape.dest || shape.orig !== departure.movement.slice(2, 4))]
+    : guideShapes;
   const board = <ChessBoard game={game} legal={correction ? [line.guide] : card.legal} orientation={card.color}
     identity={`opening/${card.dataset}/${line.run}`} locked={locked}
     lastMove={submitted ? [submitted.movement.slice(0, 2), submitted.movement.slice(2, 4)] : lastMove.current}
@@ -399,5 +440,6 @@ export function OpeningLineBoard({
       {changed && <span role="status">Opening work changed. Return to Study to continue.</span>}
       {leave}
     </div>)}
+    {departure && <p>{departure.note}</p>}
   </ExerciseLayout>;
 }

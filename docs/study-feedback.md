@@ -44,11 +44,26 @@ insufficient.
   pending-command and failure holds. Space activates the available correction
   or Next action. New and resumed results use the same presentation.
 
+## Verified game departures
+
+For an opening in Teach, correction or answered feedback, the visible board may
+read `GET /api/study/game-departure?dataset=…&run=…&revision=…`. Study authorizes
+the active issued step and the verifier supplies at most one dated move for its
+card, position, answer version and current whole-book revision. The verifier
+publishes its first unambiguous learner departure in its ordinary result write.
+The offline schema-40 migration reads retained verifier records in 24-row pages.
+
+The read uses one dedicated optional slot, the 250 ms server deadline and one
+indexed latest occurrence. Same-day ties use game identity then ply. A null,
+failed or late read has zero Study effects. Only a displayed cue refreshes,
+after five seconds. Leaving the step, hiding the page or opening an overlay
+cancels its read. A red arrow and destination ring appear on the pre-move board.
+The dated sentence uses the historical move's legal SAN.
+
 ## Deleted paths
 
 Study has no repertoire editor, engine review panel, source-game reader,
-source-game navigation button, opponent-context fetch or automatic provenance
-read. Their components, callers and state are removed. Editing and browsing in
+source-game navigation button or opponent-context fetch. Their components, callers and state are removed. Editing and browsing in
 the explicit Openings and Games pages remain separate operations.
 
 The opening wire has one run model: `run`, `revision`, `phase`, `role`, `index`,
@@ -99,7 +114,7 @@ progression command against the existing run revision.
 controlled HTTP responses on desktop and private mobile layouts. It checks
 immediate answers, restored results, later-step misses, malformed-response
 recovery, immutable command replay, opening corrections, rejection of ordinary
-opening payloads and zero optional context reads. Its retired-command case
+opening payloads, and disclosure and expiration of verified game cues. Its retired-command case
 returns an intentionally unrenderable old view and verifies settlement followed
 by Current, without a second delivery.
 

@@ -55,6 +55,22 @@ pub(crate) fn current(database: PathBuf) -> Query<(), Option<Review>> {
     }
 }
 
+pub(crate) fn game_departure(
+    database: PathBuf,
+) -> Query<crate::opening_line::StepQuery, Option<crate::game_departure::Cue>> {
+    Query {
+        database,
+        slot: optional_read::Reader::GameDeparture,
+        read: |db, step| {
+            let tx = db.transaction()?;
+            let Some((card, position, version)) = opening_line::disclosed_step(&tx, step)? else {
+                return Ok(None);
+            };
+            crate::game_departure::latest(&tx, &card, &position, &version)
+        },
+    }
+}
+
 pub(crate) fn counts(database: PathBuf) -> Query<(), Option<Value>> {
     Query {
         database,

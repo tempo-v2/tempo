@@ -126,6 +126,8 @@ async function mounted(browser, surface, fixture, test) {
       if (handler) return handler(route, intent);
     } else {
       reads.push(pathname);
+      if (pathname === "/api/study/game-departure" && fixture.card?.activity_mode === "opening_line")
+        return fixture.departure ? fixture.departure(route) : route.fulfill({ body: "null", contentType: "application/json" });
       if (pathname === "/api/study") return route.fulfill({ json: fixture.card });
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
@@ -390,6 +392,26 @@ const cases = [
       assert.equal(writes.length, 1, "A settled retired command cannot be re-delivered or rendered");
     });
   }],
+  ["black_departure_same_destination", async (browser, surface) => {
+    const fen = "4k3/8/8/1r2r3/8/8/8/K7 b - - 0 1";
+    const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Rooks",
+      color: "black", fen, legal: legal(fen), result: null,
+      opening: { run: 7, revision: 0, phase: "prompt", index: 0, prompts: 1,
+        role: "teach", guide: "b5d5", assessment: null, feedback: null } };
+    let reads = 0;
+    await mounted(browser, surface, { card, departure: route => ++reads === 1
+      ? route.fulfill({ json: { day: "2026-11-24", movement: "e5d5" } })
+      : route.fulfill({ status: 503, json: { error: "Unavailable" } }) }, async ({ page, writes }) => {
+      await page.getByText("Play Rbd5", { exact: true }).waitFor();
+      const note = page.getByText("On November 24, 2026, you played Red5 here.");
+      await note.waitFor();
+      for (const [shape, element] of [["b5,d5,yellow","line"], ["e5,d5,red","line"], ["d5,red","circle"]])
+        await page.locator(`svg.cg-shapes g[cgHash*="${shape}"] ${element}`).waitFor({ state: "attached" });
+      await note.waitFor({ state: "hidden", timeout: 8000 });
+      await page.getByText("Play Rbd5", { exact: true }).waitFor();
+      assert.deepEqual(writes, []);
+    });
+  }],
   ["opening_guided_correction", async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
@@ -398,10 +420,20 @@ const cases = [
     const corrected = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
       guide: "c2b4", assessment: 23,
       feedback: { before: nb4.fen, correct: false, moves: [], shown: "c2b4", rating: "Again" } } };
-    await mounted(browser, surface, { card, posts: {
+    let cueReads = 0;
+    await mounted(browser, surface, { card, departure: route => {
+      cueReads++;
+      assert.equal(new URL(route.request().url()).searchParams.get("revision"), "1");
+      return route.fulfill({ json: { day: "2026-11-24", movement: "c2e3" } });
+    }, posts: {
       "/api/study/opening-line": (route, intent) => route.fulfill({ json: { ...intent, view: corrected } }),
     } }, async ({ page, writes }) => {
+      await button(page, "Reveal answer").waitFor();
+      assert.equal(cueReads, 0);
       await button(page, "Reveal answer").click();
+      await page.getByText("On November 24, 2026, you played Ne3 here.").waitFor();
+      await page.locator('svg.cg-shapes g[cgHash*="c2,e3,red"] line').waitFor({ state: "attached" });
+      await page.locator('svg.cg-shapes g[cgHash*="e3,red"] circle').waitFor({ state: "attached" });
       await status(page, "Again").waitFor();
       await page.getByText("Play Nb4", { exact: true }).waitFor();
       await arrowShows(page, "c2b4");

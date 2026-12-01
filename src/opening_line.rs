@@ -401,6 +401,45 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
     })
 }
 
+#[derive(Deserialize)]
+pub struct StepQuery {
+    pub dataset: String,
+    pub run: i64,
+    pub revision: i64,
+}
+
+pub fn disclosed_step(
+    db: &Connection,
+    step: StepQuery,
+) -> Result<Option<(String, String, String)>> {
+    if step.dataset.len() > 128 || db::dataset(db)? != step.dataset {
+        return Ok(None);
+    }
+    let Some(run) = load(db)? else {
+        return Ok(None);
+    };
+    let state = &run.state;
+    let visible = matches!(
+        state.phase,
+        Phase::Correction | Phase::Accepted | Phase::Complete
+    ) || state.phase == Phase::Prompt && state.role == Some(Role::Teach);
+    if run.id != step.run
+        || state.revision != step.revision
+        || !visible
+        || run.day != learning::day_at(chrono::Utc::now().timestamp())?
+        || !content_current(db, &run, state.index)?
+    {
+        return Ok(None);
+    }
+    Ok(run.exercise.content[state.index].as_ref().map(|fact| {
+        (
+            fact.card.clone(),
+            fact.position.clone(),
+            fact.version.clone(),
+        )
+    }))
+}
+
 pub fn current(db: &Connection) -> Result<Option<Review>> {
     current_at(db, chrono::Utc::now().timestamp())
 }

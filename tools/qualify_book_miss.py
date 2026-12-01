@@ -89,13 +89,34 @@ def cli(address, *args):
     return json.loads(run.stdout)
 
 
-def finish_opening(tempo, issued, known_moves, expected_target):
+def finish_opening(tempo, issued, known_moves, expected_target, cue_day=None, database=None):
     """Complete one contextual fixture through its public progression protocol."""
     view = issued
     for _ in range(4 * len(known_moves) + 2):
         assert view["kind"] == "opening" and view["activity_mode"] == "opening_line", view
         line = view["opening"]
         phase = line["phase"]
+        if cue_day:
+            from urllib.parse import urlencode
+            from urllib.request import urlopen
+            step = urlencode(dict(dataset=view["dataset"], run=line["run"], revision=line["revision"]))
+            def read_cue():
+                with urlopen(tempo.base + "/api/study/game-departure?" + step, timeout=3) as response:
+                    return json.load(response)
+            cue = read_cue()
+            disclosed = line["role"] == "teach" or phase in ("complete", "accepted", "correction")
+            expected = {"day": cue_day, "movement": "g8f6"} if disclosed and line["index"] == 1 else None
+            assert cue == expected, (line, cue, expected)
+            if expected and phase == "prompt":
+                # Poison only the disposable evidence basis. A current card and
+                # unchanged move must never authorize a stale whole-book verdict.
+                with closing(sqlite3.connect(database)) as db:
+                    db.execute("UPDATE book_miss_item SET verified_book=-verified_book-1 WHERE verified_book IS NOT NULL")
+                    db.commit()
+                    assert read_cue() is None, "stale book evidence disclosed"
+                    db.execute("UPDATE book_miss_item SET verified_book=-verified_book-1 WHERE verified_book<0")
+                    db.commit()
+                assert read_cue() == expected
         if phase == "prompt":
             role = line["role"]
             if role in ("replay", "show"):
@@ -170,7 +191,7 @@ def main(binary):
             known_moves = ("e7e5", "b8c6")
             for move in known_moves:
                 issued = wait(lambda: tempo.request("/api/study/next", {"after": None, "dataset": dataset}), bool)
-                finish_opening(tempo, issued, known_moves, move)
+                finish_opening(tempo, issued, known_moves, move, date(29).replace(".", "-"), database)
 
             tempo.request("/api/settings/book-misses", {"dataset": dataset, "enabled": False})
             pgn = upload(tempo, database, "WhilePaused", date(0), "1. e4 e5 2. Nf3 Nf6", precision=True)
@@ -190,6 +211,7 @@ def main(binary):
             upload(tempo, database, "LaterOld", date(10), "1. e4 e5 2. Nf3 Nf6")
             wait(lambda: backfill_status(tempo, dataset), lambda x: entry(x, "future", "outside_window") == 1)
             assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(3,)]
+            assert sql(database, "SELECT count(*),count(DISTINCT game) FROM verified_game_departure") == [(3, 3)]
     print("Book-miss CLI, date window, restart, contextual Study introduction, future Again, disable, and duplicate import passed.")
 
 

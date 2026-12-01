@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 39;
+pub(crate) const SCHEMA: i32 = 40;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
 const OPENING_PLAYBACK: &str = include_str!("opening_playback.sql");
@@ -65,7 +65,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=38).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=39).contains(&version), "Unsupported test predecessor");
         Self::create(path, version)
     }
 
@@ -127,6 +127,9 @@ impl Database {
         }
         if version >= 39 {
             db.execute_batch(OPENING_PLAYBACK_DELAY)?;
+        }
+        if version >= 40 {
+            crate::game_departure::upgrade(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -252,7 +255,10 @@ impl Database {
             if version < 38 {
                 upgrade_captured_tactic_retirement(&tx)?;
             }
-            tx.execute_batch(OPENING_PLAYBACK_DELAY)?;
+            if version < 39 {
+                tx.execute_batch(OPENING_PLAYBACK_DELAY)?;
+            }
+            crate::game_departure::upgrade(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -323,6 +329,7 @@ impl Database {
         upgrade_study_boundary(&tx)?;
         upgrade_captured_tactic_retirement(&tx)?;
         tx.execute_batch(OPENING_PLAYBACK_DELAY)?;
+        crate::game_departure::upgrade(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -564,7 +571,8 @@ mod tests {
             assert_eq!(Database::version(&db)?, SCHEMA);
             assert_eq!(super::dataset(&db)?, dataset);
             assert_eq!(
-                db.query_row("SELECT delay_ms FROM opening_playback", [], |r| r.get::<_, u16>(0))?,
+                db.query_row("SELECT delay_ms FROM opening_playback", [], |r| r
+                    .get::<_, u16>(0))?,
                 500
             );
             assert_eq!(db.query_row("SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id='retry'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?, learning);
