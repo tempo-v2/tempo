@@ -150,12 +150,14 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
   function move(played) {
     if (blocked || busy.current) return;
     const intent = { dataset: view.dataset, play: view.play, step: view.step, played };
+    let saved;
     void run(async () => {
-      const command = { kind: "move", intent, issuedFen: view.fen };
-      const saved = await savePuzzleCommand(scope, command, scope === "study");
-      if (played) {
-        const board = new Chess(view.fen);
-        sounds.play(moveCue(play(board, played), board));
+      if (!saved) {
+        saved = await savePuzzleCommand(scope, { kind: "move", intent, issuedFen: view.fen }, scope === "study");
+        if (played) {
+          const board = new Chess(view.fen);
+          sounds.play(moveCue(play(board, played), board));
+        }
       }
       const next = await deliverPuzzleCommand(scope, saved);
       const current = currentView.current;

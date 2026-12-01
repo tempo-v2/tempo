@@ -317,8 +317,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       await retry.current();
     }
   }
+  async function refreshDataset() {
+    const dataset = await studyDataset();
+    if (mounted.current) setDataset(dataset);
+    return dataset;
+  }
   async function refreshOpening(resolvedDecision) {
-    await adoptView(await loadCurrent(), resolvedDecision);
+    const view = await loadCurrent();
+    await adoptView(view, resolvedDecision);
+    if (view === null && mounted.current) await refreshDataset();
   }
   async function refreshOpeningLabel() {
     let current;
@@ -328,6 +335,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       throw new OpeningLabelRefreshError(cause.message, { cause });
     }
     await adoptView(current);
+    if (current === null && mounted.current) await refreshDataset();
   }
   async function requestNext(payload) {
     try {
@@ -441,9 +449,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       return;
     }
     showCard(null);
-    const dataset = await studyDataset();
+    const dataset = await refreshDataset();
     if (!mounted.current) return;
-    setDataset(dataset);
     // The accepted Leave handoff uses this same dataset-fenced Next envelope.
     // Current can be empty even while a local journal transaction is unavailable.
     setQueuedNext({ after: null, dataset });
@@ -552,12 +559,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   function answer(played) {
     if (waiting.current) return;
     const intent = answerIntent({ attempt: card.attempt, dataset: card.dataset, played });
+    let saved;
     run(async () => {
-      const saved = await saveAnswer(intent);
-      if (played) {
-        const board = new Chess(card.fen);
-        sounds.play(moveCue(play(board, played), board));
-        setSubmitted({ key: attemptKey, move: played });
+      if (!saved) {
+        saved = await saveAnswer(intent);
+        if (played) {
+          const board = new Chess(card.fen);
+          sounds.play(moveCue(play(board, played), board));
+          setSubmitted({ key: attemptKey, move: played });
+        }
       }
       const result = await deliverAnswer(saved, card.fen);
       if (!mounted.current) return;

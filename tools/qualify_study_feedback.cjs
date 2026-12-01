@@ -314,6 +314,32 @@ const cases = [
       assert.equal(reads.filter(path => path === "/api/context").length, 2);
     });
   }],
+  ...[
+    ["answer", "/api/study/answer", single()],
+    ["puzzle", "/api/study/puzzle-move", studyPuzzle(puzzle(nb4))],
+    ["opening", "/api/study/opening-line", openingCard(new Chess().fen())],
+  ].map(([kind, endpoint, card]) => [`stale_${kind}_refreshes_an_empty_current`, async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const fixture = { card, posts: {
+      [endpoint]: route => {
+        fixture.card = null;
+        fixture.contextDataset = replacement;
+        return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+      },
+      "/api/study/next": (route, intent) => {
+        assert.equal(intent.dataset, replacement);
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Reveal answer").click();
+      await button(page, "Check deck").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes.map(([route]) => route), [endpoint, "/api/study/next"]);
+      assert.equal(reads.filter(route => route === "/api/context").length, 1);
+    });
+  }]),
   ["leave_ack_is_newer_than_an_empty_next", async (browser, surface) => {
     let next = 0;
     const fixture = { card: null, posts: {
