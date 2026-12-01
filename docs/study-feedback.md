@@ -136,9 +136,12 @@ Tactics checks a restored play's exact dataset, play and step in the journal
 before enabling input. If a replay's fresh play read advances to a different
 unfinished step, activation checks that step as well. An activation checks up
 to three addressed decisions. It makes a bounded initial play read and at
-most one exact replay and one bounded read per checked decision. If the initial
-read overlapped settlement of a Move for that same play and step, its
-per-decision read refreshes the snapshot without resending a settled command.
+most one exact replay and one bounded read per checked decision. A play read
+observes settlements for its addressed play throughout the request. A foreground
+Start can resume an existing play, so it observes accepted moves for its
+requested puzzle while awaiting the receipt. If an observed settlement could
+stale the returned position, the per-decision read refreshes the snapshot
+without resending a settled command.
 If the play advances again after the third decision, the latest board stays
 visible with input held and an explicit Retry. Catalog and unrelated recovery
 stay available independently. Leaving cancels further addressed reads and
