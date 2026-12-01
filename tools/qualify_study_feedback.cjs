@@ -333,6 +333,24 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays/move", moveIntent()]]);
     });
   }],
+  ...["Good", null].map(rating => [`opening_return_to_route_${rating ?? "ungraded"}`, async (browser, surface) => {
+    const alternate = "c2d4";
+    const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line",
+      color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
+      opening: { run: 7, revision: 1, phase: "correction", index: 0, prompts: 2, practice: false,
+        rooted: true, full_route: true, role: null, guide: "c2b4", reviews_remaining: 1, assessment: rating ? 23 : null,
+        feedback: { before: nb4.fen, correct: true, moves: [alternate], shown: null, rating,
+          repeat: rating ? "None" : null, review_move: null, return_to_route: true } } };
+    await mounted(browser, surface, { card }, async ({ page, writes }) => {
+      await status(page, rating ?? "Accepted reply").waitFor();
+      await page.getByText("Play the saved move to continue.", { exact: true }).waitFor();
+      await page.getByText("Play Nb4", { exact: true }).waitFor();
+      await arrowShows(page, "c2b4");
+      await button(page, "Play shown move").waitFor();
+      await noRetiredControls(page);
+      assert.deepEqual(writes, []);
+    });
+  }]),
   ["opening_guided_correction", async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,

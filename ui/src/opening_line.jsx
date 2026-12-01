@@ -493,8 +493,8 @@ export function OpeningLineBoard({
       <ExerciseFeedback fen={feedback.before} answers={[feedback.moves[0]]} rating={feedback.rating} />}
     {!complete && (line.phase === "correction"
       ? <ExerciseFeedback fen={card.fen} answers={[shown]} guide
-        rating={feedback.return_to_route ? "Accepted reply. Play the saved move to continue." :
-          feedback.rating ?? "Try this move"}>
+        rating={feedback.rating ?? (feedback.return_to_route ? "Accepted reply" : "Try this move")}>
+        {feedback.return_to_route && <span>Play the saved move to continue.</span>}
         <button ref={nextButton} aria-keyshortcuts="Space" disabled={correction ? locked : blocked || held}
           onClick={() => correction ? acceptMove(shown) : send({ kind: "advance" })}>
           {correction ? "Play shown move" : "Continue"}
