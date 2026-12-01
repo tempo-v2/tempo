@@ -3562,6 +3562,66 @@ const cases = [
       assert.deepEqual(writes.map(([, intent]) => intent.request).sort(), [first.request, second.request]);
     });
   }]),
+  ["tactics_recovers_deselected_start_after_a_band_change", async (browser, surface) => {
+    const revision = "feedback-v1";
+    const database = "tempo-puzzle-command-journal";
+    const intent = { dataset, revision, puzzle: "feedback-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789016" };
+    const key = ["tactics", dataset, "start", intent.request];
+    const fixture = { card: single(), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, revision, theme: "hangingPiece", band: 900, request: intent.request },
+      gets: {
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
+          packs: [{ band: 900, ceiling: 1000, done: 0 }, { band: 1000, ceiling: 1100, done: 0 }] } }),
+        "/api/tactics/packs/hangingPiece/900": route => route.fulfill({ json: { revision,
+          puzzles: [{ puzzle: intent.puzzle, rating: 900, done: false, resume: false }] } }),
+        "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision,
+          puzzles: [{ puzzle: "other-puzzle", rating: 1000, done: false, resume: false }] } }),
+      }, posts: { "/api/tactics/plays": route => route.fulfill({ json: fixture.pack }) } };
+    await mounted(browser, surface, fixture, async ({ page, reads, writes }) => {
+      await writeStudyJournal(page, "pending", key, { kind: "start", intent }, database);
+      await page.evaluate(key => {
+        const get = IDBObjectStore.prototype.get;
+        const held = Promise.withResolvers();
+        window.finishStartRead = held.resolve;
+        IDBObjectStore.prototype.get = function(address) {
+          const request = get.call(this, address);
+          if (!window.startReadHeld && this.transaction.mode === "readonly" && indexedDB.cmp(address, key) === 0) {
+            window.startReadHeld = true;
+            return { get result() { return held.promise.then(() => request.result); } };
+          }
+          return request;
+        };
+        const getAll = IDBObjectStore.prototype.getAll;
+        IDBObjectStore.prototype.getAll = function(range, limit) {
+          const request = getAll.call(this, range, limit);
+          if (range?.lower?.length === key.length && indexedDB.cmp(range.lower, key) === 0) {
+            request.addEventListener("success", () => {
+              if (request.result.length === 0) window.startSweepFinished = true;
+            });
+          }
+          return request;
+        };
+      }, key);
+      await button(page, "Tactics").click();
+      await page.waitForFunction(() => window.startReadHeld && window.startSweepFinished);
+      assert.deepEqual(writes, []);
+      const newBand = page.getByRole("button", { name: /^1000–1100/ });
+      await newBand.click();
+      await button(page, "Play next puzzle").and(page.locator(":enabled")).waitFor();
+      try {
+        // The abandoned addressed read remains held while unrelated replay takes ownership.
+        await waitForJournalAcknowledgement(page, "pending", key, database);
+      } finally {
+        await page.evaluate(() => window.finishStartRead());
+      }
+      assert.equal(await newBand.getAttribute("aria-expanded"), "true");
+      assert.equal(await page.getByRole("heading", { name: "Lichess puzzle" }).count(), 0);
+      assert.equal(reads.filter(read => read === "/api/tactics/plays/11").length, 0);
+      assert.deepEqual(writes, [["/api/tactics/plays", intent]]);
+    });
+  }],
   ["tactics_keeps_conflicting_predecessor_start", async (browser, surface) => {
     const intent = { dataset, revision: "feedback-v1", puzzle: "feedback-puzzle", practice: false,
       request: "12345678-1234-1234-1234-123456789012" };

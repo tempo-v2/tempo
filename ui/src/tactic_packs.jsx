@@ -223,7 +223,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const startRequest = useRef(null);
   const manualResume = useRef(null);
   const restoreAddressedPlay = useRef(null);
-  const releasePlayClaim = useRef(null);
+  const releaseRecoveryClaims = useRef(null);
   const foregroundDelivery = useRef(null);
   const restoreRecoveredSelection = useRef(true);
   const restoringSelection = useRef(false);
@@ -558,6 +558,27 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     let timer;
     let wasVisible = false;
     let complete = false;
+    const settlingDeselected = new Set();
+
+    function rescanRecovery() {
+      if (!mounted.current) return;
+      if (sweep) retryParked = { dataset: sweep.dataset, through: sweep.retryThrough };
+      sweep = undefined;
+      complete = false;
+      recoveryRequest.current?.abort();
+      scheduleRecovery();
+    }
+
+    function recoverAfterSettlement(command, operation) {
+      const key = packCommandKey(command);
+      if (settlingDeselected.has(key)) return;
+      settlingDeselected.add(key);
+      function settled() {
+        settlingDeselected.delete(key);
+        rescanRecovery();
+      }
+      void operation.then(settled, settled);
+    }
 
     function retryRecovery() {
       if (!visible() || recoveryRequest.current) return;
@@ -607,8 +628,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         function skip(command, key) {
           const { kind, intent } = command;
-          if (kind === "start" && intent.dataset === scan.saved?.dataset && intent.request === scan.saved.request) {
-            return true;
+          const commandKey = packCommandKey(command);
+          if (settlingDeselected.has(commandKey)) return true;
+          if (kind === "start") {
+            const selected = pendingStart(savedPackSession());
+            if (intent.dataset === selected?.dataset && intent.request === selected.request) return true;
           }
           if (kind === "move" && intent.dataset === claimedPlay?.dataset && intent.play === claimedPlay.play) {
             if (claimedPlay.step === undefined) {
@@ -623,7 +647,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             }
             if (claimedPlay.step !== null && intent.step >= claimedPlay.step) return true;
           }
-          const parked = parkedPackCommands.get(packCommandKey(command));
+          const parked = parkedPackCommands.get(commandKey);
           if (parked && parked.number > scan.retryThrough) {
             scan.failure ??= parked.error;
             return true;
@@ -712,12 +736,25 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       void restoreStart(saved);
       scheduleRecovery();
     }
-    releasePlayClaim.current = () => {
+    releaseRecoveryClaims.current = (start, view) => {
+      const play = claimedPlay;
       claimedPlay = undefined;
-      if (sweep?.waitingForPlay) {
-        sweep.waitingForPlay = false;
-        complete = false;
-        scheduleRecovery();
+      if (start) {
+        const command = { kind: "start", intent: start };
+        const key = packCommandKey(command);
+        const settling = packDeliveries.get(key)?.delivery ?? packAdmissions.get(key);
+        if (settling) recoverAfterSettlement(command, settling);
+        else rescanRecovery();
+      }
+      if (play) {
+        for (const { command, delivery } of packMoveDeliveries(play.dataset, play.play)) {
+          if (delivery === recoveryLanes.selected) recoverAfterSettlement(command, delivery);
+        }
+        rescanRecovery();
+      }
+      const admission = view && packAdmissions.get(moveDecision(view));
+      if (admission) {
+        void admission.then(rescanRecovery, rescanRecovery);
       }
     };
     recoveryVisibility.current = visibilityChanged;
@@ -733,7 +770,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       startRequest.current?.abort();
       playRequest.current?.abort();
       restoreAddressedPlay.current = null;
-      releasePlayClaim.current = null;
+      releaseRecoveryClaims.current = null;
       foregroundDelivery.current = null;
       recoveryRequest.current?.abort();
     };
@@ -803,7 +840,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     startRequest.current?.abort();
     startRequest.current = null;
     playRequest.current = null;
-    releasePlayClaim.current?.();
+    const abandonedStart = !keepStart && pendingStart(savedPackSession());
+    if (abandonedStart) savePackSession({ ...abandonedStart, request: null });
+    releaseRecoveryClaims.current?.(abandonedStart, currentView.current);
     setStartIssue(null);
     setPlayIssue(null);
     setCheckingDecision(null);
