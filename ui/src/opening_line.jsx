@@ -323,7 +323,8 @@ export function OpeningLineBoard({
   const motion = useBoardPlayback({
     identity: `opening/${card.dataset}/${line.run}`, revision: line.revision,
     version: line.phase, source: card, fen: card.fen,
-    playback: arrival ? { before: arrival.fen, moves: arrival.moves, reset: true } : feedback,
+    playback: arrival ? { before: arrival.fen, moves: arrival.moves, reset: true }
+      : feedback ? { before: feedback.before, moves: feedback.moves, reset: false } : null,
   }, {
     pauseMs: playbackDelayMs ?? openingPause.min, overlay, blocked, canStage,
     onStep: step => {
