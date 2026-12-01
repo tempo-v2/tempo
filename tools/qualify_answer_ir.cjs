@@ -26,7 +26,8 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const answerPattern = "**/api/study/answer";
 const nextPattern = "**/api/study/next";
 const reveal = page => page.getByRole("button", { name: "Reveal answer" });
-const next = page => page.getByRole("button", { name: "Next card" });
+const next = page => page.getByRole("button", { name: "Next card", exact: true });
+const retryNext = page => page.getByRole("button", { name: "Retry next card", exact: true });
 const retry = page => page.getByRole("button", { name: "Retry", exact: true });
 
 async function expectEmptyNext(page, reply) {
@@ -361,11 +362,10 @@ async function explicitActivityAndReopenedPuzzle(browser, db) {
       page.on("request", request => { if (request.method() === "POST") calls.push(request.url()); });
       await page.route(nextPattern, route => route.abort(), { times: 1 });
       await page.getByRole("button", { name: "Next card", exact: true }).click();
-      const retryNext = page.getByRole("button", { name: "Retry next card", exact: true });
-      await retryNext.waitFor();
+      await retryNext(page).waitFor();
       await page.getByRole("status").filter({ hasText: "Again" }).waitFor();
-      await retryNext.click();
-      await retryNext.waitFor({ state: "hidden" });
+      await retryNext(page).click();
+      await retryNext(page).waitFor({ state: "hidden" });
       assert.deepEqual(calls, [origin + "/api/study/next", origin + "/api/study/next"]);
       assert.equal(puzzleCommandCount(db, intent), 1);
     } finally {
@@ -593,11 +593,10 @@ async function fullLineRecovery(browser, db) {
       assert.equal(await page.getByRole("button", { name: "Show solution", exact: true }).count(), 0);
       assert.equal(await page.getByRole("button", { name: "Back to result", exact: true }).count(), 0);
       assert.equal(await page.getByRole("button", { name: "Next card", exact: true }).count(), 0);
-      const retryNext = page.getByRole("button", { name: "Retry next card", exact: true });
-      await retryNext.waitFor();
+      await retryNext(page).waitFor();
       assert.equal(await page.getByRole("status").filter({ hasText: "Good" }).count(), 1);
-      await retryNext.click();
-      await retryNext.waitFor({ state: "hidden" });
+      await retryNext(page).click();
+      await retryNext(page).waitFor({ state: "hidden" });
       const expectedNext = ["/api/study/next", { after: current.attempt, dataset: current.dataset }];
       assert.deepEqual(commands, [expectedNext, expectedNext]);
       assert.equal(grades(db), 3);
@@ -902,9 +901,9 @@ async function twoTabs(browser, db) {
       });
       await newer.route("**/api/study/next", route => route.abort(), { times: 1 });
       await next(newer).click();
-      await retry(newer).waitFor();
+      await retryNext(newer).waitFor();
       await newer.getByRole("status").filter({ hasText: "Again" }).waitFor();
-      await retry(newer).click();
+      await retryNext(newer).click();
       await reveal(newer).waitFor();
       assert.deepEqual(commands, ["next", "next"]);
       assert.equal(grades(db), 2);
@@ -1118,12 +1117,12 @@ async function openingIntroduction(browser, root) {
             await page.mouse.click(board.x + (column + 0.5) * board.width / 8,
               board.y + (row + 0.5) * board.height / 8);
           }
-          await retry(page).waitFor();
+          await retryNext(page).waitFor();
           assert.equal(await arrow(page).count(), 0);
           await page.getByRole("status").filter({ hasText: "Good" }).waitFor();
           assert.equal((await api("study")).introduction_move, undefined);
           execFileSync("sqlite3", [db, `INSERT INTO deck VALUES(1,${quotedSql(card)})`]);
-          await retry(page).click();
+          await retryNext(page).click();
           await reveal(page).waitFor();
           const review = await api("study");
           assert.notEqual(review.attempt, issued.attempt);
@@ -1405,12 +1404,12 @@ async function incompleteNextReply(browser, db, failure) {
         await reveal(page).click();
         await next(page).click();
       }
-      await retry(page).waitFor();
+      await retryNext(page).waitFor();
       await page.getByRole("status").getByText(rating, { exact: true }).waitFor();
       assert.equal(await page.getByText(/^No cards are ready\b/).count(), 0);
       assert.equal((await api("study")).attempt, issued.attempt);
       const replayed = page.waitForResponse(response => response.url().endsWith("/api/study/next"));
-      await retry(page).click();
+      await retryNext(page).click();
       assert.equal((await (await replayed).json()).attempt, issued.attempt);
       await reveal(page).waitFor();
       assert.deepEqual(commands.map(([command]) => command), ["answer", "next", "next"]);
