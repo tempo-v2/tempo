@@ -49,6 +49,10 @@ function commandKey(scope, command) {
   throw new Error("The saved puzzle command is invalid.");
 }
 
+function sameStartIntent(left, right) {
+  return left.puzzle === right.puzzle && left.revision === right.revision && left.practice === right.practice;
+}
+
 export async function savePuzzleCommand(scope, command, guardDecision = false) {
   const key = commandKey(scope, command);
   let saved = guardDecision ? undefined : command;
@@ -64,12 +68,8 @@ export async function savePuzzleCommand(scope, command, guardDecision = false) {
     prior.onsuccess = () => {
       if (!prior.result) {
         store.add(command, key);
-      } else if (command.kind === "start") {
-        const { puzzle, revision, practice } = prior.result.intent;
-        const intent = command.intent;
-        if (intent.puzzle !== puzzle || intent.revision !== revision || intent.practice !== practice) {
-          transaction.abort();
-        }
+      } else if (command.kind === "start" && !sameStartIntent(prior.result.intent, command.intent)) {
+        transaction.abort();
       }
       if (prior.result) saved = prior.result;
     };
@@ -115,6 +115,11 @@ export function preparePuzzleCommandImport(scope, dataset, decision) {
     matchesMove: view => command.kind === "move" && command.intent.dataset === view.dataset &&
       command.intent.play === view.play && command.intent.step === view.step,
     save: () => savePuzzleCommand(scope, command, scope === "study"),
+    checkDuplicate: retained => {
+      if (retained && command.kind === "start" && !sameStartIntent(retained.intent, command.intent)) {
+        throw new Error("Saved puzzle starts disagree for the same request. Retry.");
+      }
+    },
     clear: () => { if (sessionStorage.getItem(scalar) === previous) sessionStorage.removeItem(scalar); },
   };
 }

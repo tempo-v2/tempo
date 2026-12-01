@@ -123,6 +123,14 @@ export async function recoverPuzzleActions(scope, { active, onAccepted, onFailur
     catch (error) { onFailure(error); }
     predecessor = null;
   }
+  async function deliverSaved(entry) {
+    if (predecessor && indexedDB.cmp(predecessor.key, entry.key) === 0) {
+      try { predecessor.checkDuplicate(entry.command); }
+      catch (error) { onFailure(error, entry.command); predecessor = null; return; }
+      clearPredecessor();
+    }
+    return deliver(entry.command);
+  }
   async function deliverPredecessor() {
     let saved;
     try { saved = await predecessor.save(); }
@@ -134,8 +142,7 @@ export async function recoverPuzzleActions(scope, { active, onAccepted, onFailur
   let activeKey = activeEntry?.key;
   if (signal.aborted) return;
   if (activeEntry) {
-    settledActive = await deliver(activeEntry.command);
-    if (predecessor && indexedDB.cmp(predecessor.key, activeEntry.key) === 0) clearPredecessor();
+    settledActive = await deliverSaved(activeEntry);
   } else if (active && !active.result && predecessor?.matchesMove(active)) {
     activeKey = predecessor.key;
     settledActive = await deliverPredecessor();
@@ -144,8 +151,7 @@ export async function recoverPuzzleActions(scope, { active, onAccepted, onFailur
   await onActiveChecked(settledActive);
   let entry;
   while (!signal.aborted && (entry = await nextPuzzleCommand(scope, entry?.key)) && !signal.aborted) {
-    if (!activeKey || indexedDB.cmp(activeKey, entry.key) !== 0) await deliver(entry.command);
-    if (predecessor && indexedDB.cmp(predecessor.key, entry.key) === 0) clearPredecessor();
+    if (!activeKey || indexedDB.cmp(activeKey, entry.key) !== 0) await deliverSaved(entry);
   }
   if (predecessor && !signal.aborted) await deliverPredecessor();
 }

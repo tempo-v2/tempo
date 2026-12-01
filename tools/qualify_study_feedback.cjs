@@ -127,6 +127,7 @@ async function mounted(browser, surface, fixture, test) {
       if (handler) return handler(route, intent);
     } else {
       reads.push(pathname);
+      if (fixture.gets?.[pathname]) return fixture.gets[pathname](route);
       if (pathname === "/api/study/game-departure" && fixture.card?.activity_mode === "opening_line")
         return fixture.departure ? fixture.departure(route) : route.fulfill({ body: "null", contentType: "application/json" });
       if (pathname === "/api/study") return fixture.current ? fixture.current(route) : route.fulfill({ json: fixture.card });
@@ -2234,6 +2235,71 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays/move", intent], ["/api/tactics/plays/move", intent]]);
     });
   }]),
+  ...[false, true].map(hasPlay => [`tactics_browse_while_saved_start_is_held_${hasPlay ? "with_play" : "without_play"}`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const first = { dataset, revision, puzzle: "feedback-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789010" };
+    const second = { ...first, request: "12345678-1234-1234-1234-123456789011" };
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, revision, play: hasPlay ? 11 : null, theme: "hangingPiece", band: null, request: first.request },
+      gets: {
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision, packs: [{ band: 1000, ceiling: 1100, done: 0 }] } }),
+        "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision,
+          puzzles: [{ puzzle: "feedback-puzzle", rating: 1000, done: false, resume: false }] } }),
+      }, posts: { "/api/tactics/plays": async (route, intent) => {
+        assert.deepEqual(intent, first);
+        started.resolve();
+        await finish.promise;
+        return route.fulfill({ json: fixture.pack });
+      } } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      const database = "tempo-puzzle-command-journal";
+      const key = intent => ["tactics", dataset, "start", intent.request];
+      for (const intent of [first, second]) await writeStudyJournal(page, "pending", key(intent), { kind: "start", intent }, database);
+      await button(page, "Tactics").click();
+      try {
+        await started.promise;
+        if (hasPlay) await button(page, "Back to packs").click();
+        await page.getByLabel("Theme").waitFor();
+        await page.getByRole("button", { name: /^1000–1100/ }).click();
+        await button(page, "Play next puzzle").and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes, [["/api/tactics/plays", first]]);
+      } finally {
+        finish.resolve();
+      }
+      await page.waitForFunction(studyJournalEntry, { database, store: "pending", key: key(first), removed: true });
+      assert.deepEqual(await readStudyJournal(page, "pending", key(second), database), { kind: "start", intent: second });
+      assert.equal(await page.getByRole("heading", { name: "Lichess puzzle" }).count(), 0);
+      const session = await page.evaluate(() => JSON.parse(sessionStorage.getItem("tempo.tactic-pack-session")));
+      assert.deepEqual(session, { dataset, revision, play: null, theme: "hangingPiece", band: 1000, request: null });
+      assert.equal(reads.filter(read => read === "/api/tactics/plays/11").length, hasPlay ? 1 : 0);
+      assert.deepEqual(writes, [["/api/tactics/plays", first]]);
+    });
+  }]),
+  ["tactics_keeps_conflicting_predecessor_start", async (browser, surface) => {
+    const intent = { dataset, revision: "feedback-v1", puzzle: "feedback-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789012" };
+    const retained = { kind: "start", intent };
+    const predecessor = { kind: "start", intent: { ...intent, puzzle: "other-puzzle", practice: true } };
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, 0, null, "first"), gets: {
+      "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision: intent.revision, packs: [] } }),
+    },
+      posts: { "/api/tactics/plays": route => route.fulfill({ json: fixture.pack }) } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const database = "tempo-puzzle-command-journal";
+      const key = ["tactics", dataset, "start", intent.request];
+      await writeStudyJournal(page, "pending", key, retained, database);
+      await page.evaluate(command => sessionStorage.setItem("tempo.lichess.v1.tactics", JSON.stringify(command)), predecessor);
+      await button(page, "Tactics").click();
+      await page.getByRole("alert").filter({ hasText: "Saved puzzle starts disagree" }).waitFor();
+      assert.deepEqual(await readStudyJournal(page, "pending", key, database), retained);
+      assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem("tempo.lichess.v1.tactics"))), predecessor);
+      assert.deepEqual(writes, []);
+    });
+  }],
   ...["Good", null].map(rating => [`opening_return_to_route_${rating ?? "ungraded"}`, async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,

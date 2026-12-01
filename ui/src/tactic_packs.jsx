@@ -53,6 +53,14 @@ function nextUnfinished(members, exclude = null) {
   return members?.find(member => available(member) && member.resume) ?? members?.find(available);
 }
 
+function restoredSelection(saved, catalog) {
+  if (catalog && saved?.dataset === catalog.dataset && saved.revision === catalog.revision &&
+      catalog.themes.some(({ key }) => key === saved.theme)) {
+    return { theme: saved.theme, band: Number.isSafeInteger(saved.band) ? saved.band : null };
+  }
+  return null;
+}
+
 export function TacticPacks({ sounds, overlayOpen = false }) {
   const [index, setIndex] = useState(null);
   const [indexIssue, setIndexIssue] = useState(null);
@@ -66,12 +74,17 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const [view, setView] = useState(null);
   const [issue, setIssue] = useState("");
   const [recoveryIssue, setRecoveryIssue] = useState(null);
+  const [recovering, setRecovering] = useState(false);
+  const [loadingSavedPlay, setLoadingSavedPlay] = useState(false);
   const [checkingDecision, setCheckingDecision] = useState(null);
   const [packsIssue, setPacksIssue] = useState("");
   const [membersIssue, setMembersIssue] = useState("");
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
   const mounted = useRef(false);
+  const recoveryRequest = useRef(null);
+  const restoringSelection = useRef(false);
+  const catalogBasis = useRef(null);
   const currentView = useRef(view);
   currentView.current = view;
   const retry = useRef(null);
@@ -93,6 +106,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       if (currentView.current && currentView.current.dataset !== next.dataset) setView(null);
       setSelected(null); setPacks(null); setRestoredPack(null); setMorePacks(false); setMembers(null);
     }
+    catalogBasis.current = next;
     setIndex(next);
     return next;
   }
@@ -120,45 +134,45 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     catch (error) { if (mounted.current) setIssue(error.message); }
     finally { running.current = false; if (mounted.current) setBusy(false); }
   }
-  async function restoreCatalog(saved, resumed, signal, { retryOnce = false, preserveSession = false } = {}) {
-    const selectedFirstPlay = resumed?.mode === "first" && saved?.dataset === resumed.dataset &&
-      Number.isSafeInteger(saved.band);
+  async function restoreCatalog(saved, signal, retryOnce = false) {
+    const selectedFirstPlay = Number.isSafeInteger(saved?.band) && Boolean(saved.play || saved.request) &&
+      currentView.current?.mode !== "practice";
     let basis;
     try {
       basis = await readView(packsUrl, signal);
     } catch (error) {
-      if (!mounted.current) return;
+      if (signal.aborted) return;
       if (selectedFirstPlay && retryOnce) {
-        await restoreCatalog(saved, resumed, signal, { preserveSession });
+        return restoreCatalog(saved, signal);
       } else {
         setIndexIssue({
           message: error.message,
           selectedFirstPlay,
-          retry: () => restoreCatalog(saved, currentView.current, signal, { preserveSession }),
+          retry: () => restoreCatalog(savedPackSession(), signal),
         });
       }
       return;
     }
-    if (!mounted.current) return;
-    const sameDataset = saved && saved.dataset === basis.dataset;
-    const selectedTheme = sameDataset && saved.revision === basis.revision &&
-      basis.themes.some(({ key }) => key === saved.theme);
-    const band = selectedTheme && Number.isSafeInteger(saved.band) ? saved.band : null;
-    const play = resumed?.dataset === basis.dataset ? resumed.play : null;
-    if (resumed && play === null) setView(null);
+    if (signal.aborted) return;
+    catalogBasis.current = basis;
+    const selection = restoredSelection(savedPackSession(), basis);
+    if (currentView.current && currentView.current.dataset !== basis.dataset) {
+      currentView.current = null;
+      setView(null);
+    }
     setIndex(basis);
     setIndexIssue(null);
-    if (selectedTheme) setTheme(saved.theme);
-    setSelected(band);
-    if (!preserveSession) savePackSession((band !== null || play !== null) ? {
-      dataset: basis.dataset, revision: basis.revision, theme: selectedTheme ? saved.theme : theme,
-      band, play,
-    } : null);
+    if (selection) setTheme(selection.theme);
+    setSelected(selection?.band ?? null);
   }
   useEffect(() => {
     mounted.current = true;
-    const request = new AbortController();
-    async function recover() {
+    const initialSession = savedPackSession();
+    const catalogRequest = new AbortController();
+    restoringSelection.current = Number.isSafeInteger(initialSession?.band);
+    const initialCatalog = restoreCatalog(initialSession, catalogRequest.signal, true);
+
+    async function recover(request) {
       let recovered = null;
       let multiple = false;
       let recoveredStart = null;
@@ -175,18 +189,37 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           return null;
         }
       }
-      let active = await readPlay(savedPlay);
+      function showRecoveredPlay(play) {
+        const basis = catalogBasis.current;
+        const displayed = play && (!basis || basis.dataset === play.dataset) ? play : null;
+        if (!request.signal.aborted) {
+          currentView.current = displayed;
+          setView(displayed);
+        }
+        return displayed;
+      }
+      let active;
+      if (savedPlay) {
+        setLoadingSavedPlay(true);
+        try { active = await readPlay(savedPlay); }
+        finally { if (!request.signal.aborted) setLoadingSavedPlay(false); }
+      }
       if (request.signal.aborted) return;
       if (savedPlay) {
+        active = showRecoveredPlay(active);
         setCheckingDecision(active && !active.result ? moveDecision(active) : null);
-        setView(active);
+        if (!active && !saved.request) {
+          savePackSession(Number.isSafeInteger(saved.band) ? { ...saved, play: null } : null);
+        }
       }
       function publishRecovery() {
         if (request.signal.aborted) return;
-        setRecoveryIssue(failure && { message: failure.message, moves: new Set(moves), unavailable, retry: recover });
+        setRecoveryIssue(failure && { message: failure.message, moves: new Set(moves), unavailable, retry: startRecovery });
         setCheckingDecision(null);
       }
       const onAccepted = (reply, command) => {
+        const basis = catalogBasis.current;
+        if (request.signal.aborted || (basis && basis.dataset !== reply.dataset)) return;
         if (command.kind === "start" && command.intent.request === saved?.request &&
             command.intent.dataset === saved.dataset && command.intent.revision === saved.revision) {
           rememberAcceptedStart(reply, command);
@@ -203,10 +236,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             if (command?.kind === "move") moves.add(moveDecision(command.intent));
           },
           onActiveChecked: async settled => {
-            if (settled) {
-              active = await readPlay(active);
-              if (!request.signal.aborted) setView(active);
-            }
+            if (settled) active = showRecoveredPlay(await readPlay(active));
             publishRecovery();
           },
         });
@@ -218,30 +248,49 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       publishRecovery();
 
       const preserveSession = Boolean(failure && saved?.request && !recoveredStart);
-      async function readAfterRecovery() {
-        const nextAddress = recoveredStart ?? (!saved && !multiple ? recovered : null);
-        const resumed = nextAddress ? await readPlay(nextAddress) : currentView.current ?? active;
-        if (request.signal.aborted) return;
-        if (resumed) {
-          if (nextAddress) setView(resumed);
-          if (!preserveSession) savePackSession({
-            dataset: resumed.dataset, revision: saved?.revision ?? null, theme: saved?.theme ?? theme,
-            band: saved?.band ?? null, play: resumed.play,
-          });
-        }
-        await restoreCatalog(saved, resumed, request.signal, { retryOnce: true, preserveSession });
+      const nextAddress = recoveredStart ?? (!saved && !multiple ? recovered : null);
+      if (nextAddress) showRecoveredPlay(await readPlay(nextAddress));
+      await initialCatalog;
+      if (request.signal.aborted || preserveSession) return;
+      const resumed = currentView.current;
+      const basis = catalogBasis.current;
+      if (basis) {
+        const selection = restoredSelection(saved, basis);
+        savePackSession((selection?.band != null || resumed) ? {
+          dataset: basis.dataset, revision: basis.revision, theme: selection?.theme ?? theme,
+          band: selection?.band ?? null, play: resumed?.play ?? null,
+        } : null);
+      } else if (resumed) {
+        savePackSession({ dataset: resumed.dataset, revision: saved?.revision ?? null, theme: saved?.theme ?? theme,
+          band: saved?.band ?? null, play: resumed.play });
       }
-      retry.current = readAfterRecovery;
-      await readAfterRecovery();
     }
-    void run(recover);
+
+    async function startRecovery() {
+      if (recoveryRequest.current || !mounted.current) return;
+      const request = new AbortController();
+      recoveryRequest.current = request;
+      setRecovering(true);
+      try { await recover(request); }
+      catch (error) {
+        if (!request.signal.aborted) {
+          setRecoveryIssue(previous => ({ ...previous, message: error.message, unavailable: true, retry: startRecovery }));
+          setCheckingDecision(null);
+        }
+      } finally {
+        recoveryRequest.current = null;
+        if (mounted.current) setRecovering(false);
+      }
+    }
+    void startRecovery();
     return () => {
       mounted.current = false;
-      request.abort();
+      catalogRequest.abort();
+      recoveryRequest.current?.abort();
     };
   }, []);
   useEffect(() => {
-    if (!index?.revision || playing) return;
+    if (!index?.revision || playing || loadingSavedPlay) return;
     const request = new AbortController();
     setPacksIssue("");
     async function load() {
@@ -265,7 +314,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       if (!request.signal.aborted) setPacksIssue(error.message);
     });
     return () => request.abort();
-  }, [index, theme, refresh, retryPacks, playing]);
+  }, [index, theme, refresh, retryPacks, playing, loadingSavedPlay]);
   useEffect(() => {
     if (selected === null || (playing && members) || !index?.revision) return;
     const request = new AbortController();
@@ -296,7 +345,13 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       dataset: index.dataset, revision: index.revision, theme, band: selectedBand, play, request,
     } : null);
   }
+  function cancelRecovery() {
+    recoveryRequest.current?.abort();
+    setCheckingDecision(null);
+    setLoadingSavedPlay(false);
+  }
   function choose(band) {
+    cancelRecovery();
     remember(null, band);
     setSelected(band);
     setMembers(null);
@@ -314,12 +369,14 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     setPendingPlays((old) => old.filter((item) => item.play !== next.play));
   }
   async function loadMorePacks() {
+    cancelRecovery();
     const next = await api(`${packsUrl}/${encodeURIComponent(theme)}?after=${packs.at(-1).band}`);
     if (next.revision !== index.revision) { await readIndex(); return; }
     setPacks((old) => [...old, ...next.packs]);
     setMorePacks(next.packs.length === 50);
   }
   function tryPuzzle(member) {
+    cancelRecovery();
     const intent = { puzzle: member.puzzle, practice: member.done, request: crypto.randomUUID(),
       dataset: index.dataset, revision: index.revision };
     void run(async () => {
@@ -347,8 +404,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const selectedPack = visiblePacks?.find((pack) => pack.band === selected);
   const nextPack = selectedPack && packs?.find((pack) => pack.band > selected && pack.done < 20);
   function returnToPacks() {
+    cancelRecovery();
     remember(null);
     returnFocus.current = true;
+    currentView.current = null;
     setView(null);
     setRefresh((value) => value + 1);
   }
@@ -362,14 +421,14 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     else returnToPacks();
   }
   const awaitingSelectedPack = view?.mode === "first" &&
-    (indexIssue?.selectedFirstPlay || (selected !== null && !members));
+    (indexIssue?.selectedFirstPlay || (!index && restoringSelection.current) || (selected !== null && !members));
   const indexRecovery = indexIssue && <p role="alert">{indexIssue.message} <button disabled={busy}
     onClick={() => run(indexIssue.retry)}>Retry</button></p>;
-  const commandRecovery = recoveryIssue && <p role="alert">{recoveryIssue.message} <button disabled={busy}
-    onClick={() => run(recoveryIssue.retry)}>Retry</button></p>;
+  const commandRecovery = recoveryIssue && <p role="alert">{recoveryIssue.message} <button disabled={recovering || busy}
+    onClick={() => void recoveryIssue.retry()}>Retry</button></p>;
   const displayedDecision = view && moveDecision(view);
   const blocked = view && (checkingDecision === displayedDecision || recoveryIssue?.unavailable ||
-    recoveryIssue?.moves.has(displayedDecision));
+    recoveryIssue?.moves?.has(displayedDecision));
   const nextPackButton = nextPack && <button disabled={busy} onClick={openNextPack}>Open next pack {band(nextPack)}</button>;
   if (view) return <PuzzleBoard key={view.play} view={view} scope="tactics" sounds={sounds} onView={showView}
     onRefresh={async () => {
@@ -418,6 +477,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         <summary>In progress</summary>
         <ul className="items">{pendingPlays.map((item) => <li key={item.play}>
           <button disabled={busy} onClick={() => run(async () => {
+            cancelRecovery();
             const resumed = await resume(item.play, index.dataset);
             if (!mounted.current) return;
             if (members && !members.some(member => member.puzzle === resumed.puzzle)) {
