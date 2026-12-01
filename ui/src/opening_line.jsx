@@ -284,6 +284,18 @@ function presentation(card, previous) {
   return { ...previous, revision, phase, viewFen, steps, submitted: null };
 }
 
+function departureShapes(guideShapes, movement) {
+  const [played, ring] = moveShapes(movement, "red");
+  const guide = guideShapes[0];
+  if (guide?.orig === played.orig && guide.dest === played.dest) {
+    // Alternative promotions share the entire path. The wider prepared
+    // arrow outlines the historical move, including its arrowhead.
+    return [{ ...guide, modifiers: { lineWidth: 14 } },
+      { ...played, modifiers: { lineWidth: 6 } }, ring];
+  }
+  return [played, ring, ...guideShapes.filter(shape => shape.dest || shape.orig !== played.dest)];
+}
+
 const gameDay = new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeZone: "UTC" });
 
 function useGameDeparture(card, visible) {
@@ -456,10 +468,7 @@ export function OpeningLineBoard({
   const drawDeparture = departure && !moving && sameBoard(cursor.fen, feedback?.before ?? card.fen);
   const guideShapes = shown && !moving && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
-  const shapes = drawDeparture
-    ? [...moveShapes(departure.movement, "red"), ...guideShapes.filter(shape =>
-      shape.dest || shape.orig !== departure.movement.slice(2, 4))]
-    : guideShapes;
+  const shapes = drawDeparture ? departureShapes(guideShapes, departure.movement) : guideShapes;
   const board = <ChessBoard game={game} legal={correction ? [line.guide] : card.legal} orientation={card.color}
     identity={`opening/${card.dataset}/${line.run}`} locked={locked}
     animationDurationMs={motionDuration}

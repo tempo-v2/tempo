@@ -60,7 +60,8 @@ checks the Play receipt for the immediately preceding run revision. Same-day tie
 failed or late read has zero Study effects. Only a displayed cue refreshes,
 after five seconds. Leaving the step, hiding the page or opening an overlay
 cancels its read. A red arrow and destination ring appear on the pre-move board.
-The dated sentence uses the historical move's legal SAN.
+When promotions share both squares, the prepared color outlines the narrower
+red arrow. The dated sentence uses the historical move's legal SAN.
 
 ## Deleted paths
 

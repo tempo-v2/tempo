@@ -1189,6 +1189,33 @@ const cases = [
       assert.equal(writes.length, 1, "A settled retired command cannot be re-delivered or rendered");
     });
   }],
+  ...["teach", "correction"].map(mode => [`departure_promotion_${mode}`, async (browser, surface) => {
+    const fen = "4k3/8/8/8/8/8/p6K/8 b - - 0 1";
+    const guided = mode === "teach";
+    const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Promotions",
+      color: "black", fen, legal: legal(fen), result: null,
+      opening: { run: 7, repertoire_label: "Promotions", revision: guided ? 0 : 1,
+        index: 0, prompts: 1, phase: guided ? "prompt" : "correction",
+        role: guided ? "teach" : null, guide: "a2a1q", assessment: guided ? null : 23,
+        feedback: guided ? null : { before: fen, correct: false, moves: [], shown: "a2a1q", rating: "Again" } } };
+    await mounted(browser, surface, { card, departure: route =>
+      route.fulfill({ json: { day: "2026-11-24", movement: "a2a1n" } }) }, async ({ page, writes }) => {
+      await page.getByText("Play a1=Q", { exact: true }).waitFor();
+      await page.getByText("On November 24, 2026, you played a1=N here.").waitFor();
+      await page.locator('svg.cg-shapes g[cgHash*="a1,red"] circle').waitFor({ state: "attached" });
+      const lines = await page.locator('svg.cg-shapes g[cgHash*="a2,a1,"] line').evaluateAll(elements =>
+        elements.map(line => ({
+          stroke: line.getAttribute("stroke"), width: Number(line.getAttribute("stroke-width")),
+          endpoints: ["x1","y1","x2","y2"].map(attr => line.getAttribute(attr)),
+        })));
+      assert.deepEqual(lines.map(l => l.stroke), [guided ? "#d0a83f" : "#4f8a59", "#b45f50"],
+        "The prepared stroke must paint behind the historical stroke");
+      assert.deepEqual(lines[0].endpoints, lines[1].endpoints);
+      assert.ok(lines[1].width > 0 && lines[1].width <= lines[0].width * 0.6,
+        "Both colors must remain visible along the shared arrow");
+      assert.deepEqual(writes, []);
+    });
+  }]),
   ["black_departure_same_destination", async (browser, surface) => {
     const fen = "4k3/8/8/1r2r3/8/8/8/K7 b - - 0 1";
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Rooks",
