@@ -632,7 +632,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           if (settlingDeselected.has(commandKey)) return true;
           if (kind === "start") {
             const selected = pendingStart(savedPackSession());
-            if (intent.dataset === selected?.dataset && intent.request === selected.request) return true;
+            if (intent.dataset === selected?.dataset && intent.request === selected.request) {
+              scan.skippedStart = commandKey;
+              return true;
+            }
           }
           if (kind === "move" && intent.dataset === claimedPlay?.dataset && intent.play === claimedPlay.play) {
             if (claimedPlay.step === undefined) {
@@ -645,7 +648,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
               }
               return true;
             }
-            if (claimedPlay.step !== null && intent.step >= claimedPlay.step) return true;
+            if (claimedPlay.step !== null && intent.step >= claimedPlay.step) {
+              scan.skippedPlay = intent.play;
+              return true;
+            }
           }
           const parked = parkedPackCommands.get(commandKey);
           if (parked && parked.number > scan.retryThrough) {
@@ -739,19 +745,22 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     releaseRecoveryClaims.current = (start, view) => {
       const play = claimedPlay;
       claimedPlay = undefined;
+      const scan = sweep;
+      let rescan = Boolean(play && scan?.dataset === play.dataset &&
+        (scan.skippedPlay === play.play || scan.deferred?.play === play.play));
       if (start) {
         const command = { kind: "start", intent: start };
         const key = packCommandKey(command);
         const settling = packDeliveries.get(key)?.delivery ?? packAdmissions.get(key);
         if (settling) recoverAfterSettlement(command, settling);
-        else rescanRecovery();
+        else rescan ||= scan?.skippedStart === key;
       }
       if (play) {
         for (const { command, delivery } of packMoveDeliveries(play.dataset, play.play)) {
           if (delivery === recoveryLanes.selected) recoverAfterSettlement(command, delivery);
         }
-        rescanRecovery();
       }
+      if (rescan) rescanRecovery();
       const admission = view && packAdmissions.get(moveDecision(view));
       if (admission) {
         void admission.then(rescanRecovery, rescanRecovery);
