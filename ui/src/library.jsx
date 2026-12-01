@@ -79,8 +79,12 @@ export function More({ list }) {
 
 function LinePreview({ route }) {
   const preview = React.useMemo(() => {
-    const first = position(route, 6).history().join(" ");
-    return route.moves.length > 6 ? first + " …" : first;
+    try {
+      const first = position(route, 6).history().join(" ");
+      return route.moves.length > 6 ? first + " …" : first;
+    } catch {
+      return "Move preview unavailable";
+    }
   }, [route]);
   return <small>{preview}</small>;
 }

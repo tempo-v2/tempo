@@ -267,8 +267,16 @@ async function journey(browser, name, mobile) {
     });
     try {
       if (name === "edit-line") {
+        // A failed optional preview for a sibling must leave this line editable.
+        await page.route("**/api/openings", async intercepted => {
+          const response = await intercepted.fetch();
+          const rows = await response.json();
+          await intercepted.fulfill({ json: [...rows, { ...rows[0], id: "other", name: "Other line",
+            route: { fen: "invalid preview", moves: [] } }] });
+        });
         await page.goto(origin);
         await button(page, "Openings").click();
+        await page.getByText("Move preview unavailable").waitFor();
         await button(page, "Edit line Context qualification").click();
         const notation = page.getByLabel("Line moves");
         const before = await notation.inputValue();
