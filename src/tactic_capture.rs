@@ -104,15 +104,9 @@ impl Key {
         if let Some(reply) = self.receipt(&tx)? {
             return Ok(reply);
         }
-        let puzzle =
-            catalog::apply_authored_tactic(&tx, &prepared.plan, prepared.source_url.as_deref())?;
+        let puzzle = prepared.publish(&tx, Some(&self.request))?;
         bind_solution(&tx, &puzzle)?;
-        tx.execute(
-            "UPDATE cards SET capture_order=(SELECT sequence+1 FROM daily_clock)
-             WHERE id=?1 AND capture_order IS NULL AND quarantined=0 AND retired=0
-               AND NOT EXISTS(SELECT 1 FROM learning WHERE card_id=?1)",
-            [&puzzle.id],
-        )?;
+        prioritize(&tx, &puzzle.id)?;
         let reply = json!({"id":puzzle.id,"puzzle":puzzle,"request":self.request});
         tx.execute(
             "INSERT INTO tactic_capture_receipts(command,fingerprint,card_id,reply) VALUES (?1,?2,?3,?4)",
@@ -123,7 +117,10 @@ impl Key {
     }
 }
 
-fn bind_solution(tx: &rusqlite::Transaction<'_>, puzzle: &catalog::Tactic) -> Result<()> {
+pub(crate) fn bind_solution(
+    tx: &rusqlite::Transaction<'_>,
+    puzzle: &catalog::Tactic,
+) -> Result<()> {
     let exercise = PublishedExercise::from_source(
         "capture",
         &puzzle.id,
@@ -131,6 +128,16 @@ fn bind_solution(tx: &rusqlite::Transaction<'_>, puzzle: &catalog::Tactic) -> Re
         puzzle.route.clone(),
     )?;
     full_line_store::bind_existing_card(tx, &exercise, &puzzle.id)
+}
+
+pub(crate) fn prioritize(tx: &rusqlite::Transaction<'_>, card: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE cards SET capture_order=(SELECT sequence+1 FROM daily_clock)
+         WHERE id=?1 AND capture_order IS NULL AND quarantined=0 AND retired=0
+           AND NOT EXISTS(SELECT 1 FROM learning WHERE card_id=?1)",
+        [card],
+    )?;
+    Ok(())
 }
 
 /// Upgrade accepted captures only. Already-issued attempts retain their original mode.
@@ -193,12 +200,21 @@ fn prepare_lichess(input: &LichessInput, reply: LichessReply) -> Result<tactic_i
         fen: chess::fen(&board),
         moves: puzzle.solution,
     })?;
-    tactic_import::prepare_route(
-        input.name.as_deref(),
-        &format!("Lichess puzzle {}", input.id),
+    let mut moves = vec![game.main.moves[plies - 1].clone()];
+    moves.extend(route.moves.iter().cloned());
+    let original = chess::Route {
+        fen: chess::fen(&chess::board_at(&game.main, plies - 1)?),
+        moves,
+    };
+    tactic_import::prepare_lichess_provider(
+        input
+            .name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&format!("Lichess puzzle {}", input.id)),
         &route,
-        &route.moves[..1],
-        Some(format!("https://lichess.org/training/{}", input.id)),
+        &original,
+        format!("https://lichess.org/training/{}", input.id),
     )
 }
 

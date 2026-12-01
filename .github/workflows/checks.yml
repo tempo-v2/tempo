@@ -34,7 +34,7 @@ jobs:
         with:
           version: '0.13.4'
       - run: rustup toolchain install 1.98.1 --profile minimal
-      - run: sudo apt-get update && sudo apt-get install -y zstd
+      - run: sudo apt-get update && sudo apt-get install -y zstd stockfish
       - run: tools/check.sh
         env:
           RUSTUP_TOOLCHAIN: '1.98.1'
@@ -42,3 +42,7 @@ jobs:
       - run: node tools/node_modules/playwright-core/cli.js install --with-deps chromium
       - run: node tools/qualify_opening_line.cjs target/debug/tempo
       - run: python3 tools/qualify_study_assessment.py target/debug/tempo
+      - run: cargo build --locked --workspace --bins
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.1'
+      - run: node tools/qualify_tactic_import.cjs target/debug/tempo target/debug/tempo-tactic-worker /usr/games/stockfish

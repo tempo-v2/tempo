@@ -1,11 +1,14 @@
 //! Authored puzzle intake. Source links select import defaults and are catalog metadata.
-use crate::{catalog, chess};
+use crate::{catalog, chess, opening_engine, tactic_worker_protocol as wire};
 use anyhow::{Context, Result, ensure};
+use pgn_reader::shakmaty::Position;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Read};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, io::Read, time::Duration};
+use tokio::time::Instant;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
     GenericPgn,
@@ -40,9 +43,41 @@ pub struct Options {
     pub source_url: Option<String>,
 }
 
+pub const MAX_PGN: usize = 1024 * 1024;
+pub const VERIFICATION_TIME: Duration = Duration::from_millis(1500);
+pub const DELIVERY_TIME: Duration = Duration::from_secs(2);
+const POLICY: &str = "authored-start-v1";
+
 pub struct Prepared {
-    pub plan: catalog::TacticPlan,
-    pub source_url: Option<String>,
+    plan: catalog::TacticPlan,
+    source_url: Option<String>,
+    decision: Value,
+}
+
+impl Prepared {
+    pub fn publish(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        capture_request: Option<&str>,
+    ) -> Result<catalog::Tactic> {
+        let puzzle = catalog::apply_authored_tactic(db, &self.plan, self.source_url.as_deref())?;
+        let mut decision = self.decision.clone();
+        decision["normalized_id"] = json!(puzzle.id);
+        decision["source_url"] = json!(self.source_url);
+        decision["capture_request"] = json!(capture_request);
+        let decision = serde_json::to_string(&decision)?;
+        ensure!(
+            decision.len() <= MAX_PGN,
+            "Import provenance exceeds the 1 MiB publication limit."
+        );
+        let decision_id = blake3::hash(decision.as_bytes()).to_hex().to_string();
+        db.execute(
+            "INSERT INTO tactic_import_provenance(card_id,decision_id,decision) VALUES (?1,?2,?3)
+             ON CONFLICT(card_id,decision_id) DO NOTHING",
+            rusqlite::params![puzzle.id, decision_id, decision],
+        )?;
+        Ok(puzzle)
+    }
 }
 
 pub(crate) fn apply_authored(
@@ -50,10 +85,114 @@ pub(crate) fn apply_authored(
     prepared: &Prepared,
 ) -> Result<catalog::Tactic> {
     let tx = db.transaction()?;
-    let puzzle =
-        catalog::apply_authored_tactic(&tx, &prepared.plan, prepared.source_url.as_deref())?;
+    let puzzle = prepared.publish(&tx, None)?;
     tx.commit()?;
     Ok(puzzle)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Verified,
+    SetupMismatch,
+    InvalidSolution,
+    Inconclusive,
+    Unavailable,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Rejection {
+    pub verdict: Verdict,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed: Option<Start>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<Start>,
+}
+
+impl Rejection {
+    fn new(verdict: Verdict, reason: impl Into<String>) -> Self {
+        Self {
+            verdict,
+            reason: reason.into(),
+            proposed: None,
+            current: None,
+        }
+    }
+
+    pub fn invalid(error: anyhow::Error) -> Self {
+        Self::new(Verdict::InvalidSolution, error.to_string())
+    }
+
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self::new(Verdict::Unavailable, reason)
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self.verdict {
+            Verdict::SetupMismatch => "capture_setup_mismatch",
+            Verdict::InvalidSolution => "capture_invalid",
+            Verdict::Inconclusive => "capture_inconclusive",
+            Verdict::Unavailable => "capture_verification_unavailable",
+            Verdict::Verified => unreachable!("verified is not a rejection"),
+        }
+    }
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Rejection {}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Start {
+    pub setup: bool,
+    pub fen: String,
+    pub solver: &'static str,
+    pub move_uci: String,
+}
+
+struct Interpretation {
+    start: Start,
+    route: chess::Route,
+    answers: Vec<String>,
+    solver_mated: bool,
+}
+
+pub struct Parsed {
+    name: String,
+    detected: Options,
+    explicit_format: Option<Format>,
+    explicit_setup: Option<bool>,
+    selected: Option<bool>,
+    link_default: bool,
+    source_route: chess::Route,
+    branches: Vec<chess::Route>,
+    h0: Interpretation,
+    h1: Option<Interpretation>,
+}
+
+pub struct Verification {
+    setup: bool,
+    evidence: [Option<Coverage>; 2],
+}
+
+#[derive(Debug, Serialize)]
+struct Coverage {
+    engine: String,
+    depth: u8,
+    roots: usize,
+    best: wire::Root,
+    authored: Vec<wire::Root>,
+}
+
+enum Quality {
+    Near,
+    DecisiveLoss,
+    Unclear,
 }
 
 pub fn lichess_id(text: &str) -> bool {
@@ -124,48 +263,88 @@ pub fn options(pgn: impl Read, puzzle_url: Option<&str>) -> Result<Options> {
 }
 
 pub fn ensure_pgn_size(pgn: &str) -> Result<()> {
-    ensure!(pgn.len() <= crate::jobs::MAX_PGN, "PGN exceeds 64 MiB");
+    ensure!(pgn.len() <= MAX_PGN, "PGN exceeds 1 MiB");
     Ok(())
 }
 
-/// The existing HTTP authoring and CLI operations accept solver-first PGNs.
-pub fn prepare_authored(mut input: Input) -> Result<Prepared> {
-    catalog::name(input.name.as_deref().context("enter a puzzle name")?)?;
-    if input.format.is_none() {
-        input.format = Some(Format::GenericPgn);
-    }
-    prepare(input)
+fn solver_mated(route: &chess::Route) -> Result<bool> {
+    let solver = chess::position(&route.fen)?.turn();
+    let final_position = chess::board_at(route, route.moves.len())?;
+    Ok(final_position.turn() == solver && final_position.is_checkmate())
 }
 
-pub fn prepare(input: Input) -> Result<Prepared> {
-    ensure_pgn_size(&input.source.pgn)?;
-    let mut puzzle = chess::parse_pgn(&input.source.pgn, true, 1)?.remove(0)?;
-    let detected = resolve(&puzzle.tags, input.source.puzzle_url.as_deref());
-    let format = input.format.unwrap_or(detected.format);
-    let setup = input
-        .first_move_is_setup
-        .unwrap_or_else(|| format.first_move_is_setup());
-    let setup_move = if setup {
-        ensure!(
-            puzzle.main.moves.len() > 1,
-            "a puzzle needs a solution move after setup"
-        );
-        puzzle.main.fen = chess::fen(&chess::board_at(&puzzle.main, 1)?);
-        Some(puzzle.main.moves.remove(0))
-    } else {
-        None
-    };
-
-    let mut answers = vec![puzzle.main.moves[0].clone()];
-    if !matches!(format, Format::LichessPgn) {
-        answers.extend(
-            puzzle
-                .variations
-                .iter()
-                .filter_map(|branch| branch.moves.strip_prefix(setup_move.as_slice()))
-                .filter_map(|moves| moves.first().cloned()),
-        );
+fn interpretation(
+    main: &chess::Route,
+    branches: &[chess::Route],
+    setup: bool,
+) -> Result<Option<Interpretation>> {
+    let skip = usize::from(setup);
+    if main.moves.len() <= skip {
+        return Ok(None);
     }
+    let board = chess::board_at(main, skip)?;
+    let fen = chess::fen(&board);
+    let route = chess::Route {
+        fen: fen.clone(),
+        moves: main.moves[skip..].to_vec(),
+    };
+    let mut answers = vec![route.moves[0].clone()];
+    let mut mated = solver_mated(&route)?;
+    for branch in branches {
+        let Some(moves) = branch.moves.strip_prefix(&main.moves[..skip]) else {
+            continue;
+        };
+        if let Some(first) = moves.first() {
+            answers.push(first.clone());
+            mated |= solver_mated(&chess::Route {
+                fen: fen.clone(),
+                moves: moves.to_vec(),
+            })?;
+        }
+    }
+    answers.sort();
+    answers.dedup();
+    Ok(Some(Interpretation {
+        start: Start {
+            setup,
+            fen,
+            solver: chess::color_name(board.turn()),
+            move_uci: route.moves[0].clone(),
+        },
+        route,
+        answers,
+        solver_mated: mated,
+    }))
+}
+
+/// The legacy HTTP authoring and CLI inputs default to solver-first. A detected
+/// link remains provenance and a backlink on those surfaces.
+pub fn parse(input: Input, legacy: bool) -> Result<Parsed> {
+    ensure_pgn_size(&input.source.pgn)?;
+    let puzzle = chess::parse_tactic_pgn(&input.source.pgn)?;
+    let detected = resolve(&puzzle.tags, input.source.puzzle_url.as_deref());
+    let selected = input.first_move_is_setup.or_else(|| {
+        input.format.map(Format::first_move_is_setup).or_else(|| {
+            if legacy {
+                Some(false)
+            } else if matches!(detected.format, Format::GenericPgn) {
+                None
+            } else {
+                Some(detected.format.first_move_is_setup())
+            }
+        })
+    });
+    // A PGN backlink can be retained on an already trimmed export. Use the
+    // detected convention as a proposal unless the score evidence separates it.
+    let link_default = !legacy
+        && input.first_move_is_setup.is_none()
+        && input.format.is_none()
+        && !matches!(detected.format, Format::GenericPgn);
+    let format = input.format.unwrap_or(if legacy {
+        Format::GenericPgn
+    } else {
+        detected.format
+    });
     let default_name = match detected.source_url.as_deref() {
         Some(url) if matches!(detected.format, Format::ChessComPuzzle) => {
             format!(
@@ -186,29 +365,624 @@ pub fn prepare(input: Input) -> Result<Prepared> {
             .unwrap_or("Captured puzzle")
             .to_owned(),
     };
-    prepare_route(
-        input.name.as_deref(),
-        &default_name,
-        &puzzle.main,
-        &answers,
-        detected.source_url,
-    )
+    let name = match input.name.as_deref().filter(|name| !name.trim().is_empty()) {
+        Some(name) => catalog::name(name)?.to_owned(),
+        None if legacy => anyhow::bail!("Enter a puzzle name."),
+        None => default_name,
+    };
+    let solver_branches = if matches!(format, Format::LichessPgn) {
+        &[][..]
+    } else {
+        &puzzle.variations
+    };
+    let h0 = interpretation(&puzzle.main, solver_branches, false)?
+        .context("A puzzle needs a solution move.")?;
+    let h1 = interpretation(&puzzle.main, solver_branches, true)?;
+    Ok(Parsed {
+        name,
+        detected,
+        explicit_format: input.format,
+        explicit_setup: input.first_move_is_setup,
+        selected,
+        link_default,
+        source_route: puzzle.main,
+        branches: puzzle.variations,
+        h0,
+        h1,
+    })
 }
 
-pub fn prepare_route(
-    name: Option<&str>,
-    default_name: &str,
+fn compare(best: wire::Score, candidate: wire::Score, side: wire::Side) -> Quality {
+    use wire::Score::{Centipawns, Mate};
+    match (best, candidate) {
+        (Centipawns { .. }, Centipawns { .. }) => {
+            let loss = best.order(side).1 - candidate.order(side).1;
+            if loss <= 30 {
+                Quality::Near
+            } else if loss >= 300 {
+                Quality::DecisiveLoss
+            } else {
+                Quality::Unclear
+            }
+        }
+        (
+            Mate {
+                winner: best_winner,
+                ..
+            },
+            Mate {
+                winner: candidate_winner,
+                ..
+            },
+        ) if best_winner == candidate_winner => {
+            if best.order(side).1 - candidate.order(side).1 <= 2 {
+                Quality::Near
+            } else {
+                Quality::Unclear
+            }
+        }
+        (best, Mate { winner, .. }) if winner != side && best.order(side).0 >= 0 => {
+            Quality::DecisiveLoss
+        }
+        _ => Quality::Unclear,
+    }
+}
+
+fn coverage(start: &Interpretation, reply: wire::QuickRootsReply) -> Result<Coverage, Rejection> {
+    use wire::QuickRootsReply::*;
+    let (engine, depth, lines) = match reply {
+        Evaluated {
+            engine,
+            depth,
+            lines,
+        } => (engine, depth, lines),
+        Busy => {
+            return Err(Rejection::unavailable(
+                "Puzzle verification is busy. Retry the same draft.",
+            ));
+        }
+        TimedOut => {
+            return Err(Rejection::unavailable(
+                "Puzzle verification timed out. Retry the same draft.",
+            ));
+        }
+        Incomplete | Malformed | Invalid => {
+            return Err(Rejection::new(
+                Verdict::Inconclusive,
+                "Stockfish did not return complete, comparable evidence. Review the start or retry.",
+            ));
+        }
+        Unavailable => {
+            return Err(Rejection::unavailable(
+                "Stockfish verification is unavailable. Retry the same draft.",
+            ));
+        }
+    };
+    let invalid = || {
+        Rejection::new(
+            Verdict::Inconclusive,
+            "Stockfish did not return a complete, exact root comparison.",
+        )
+    };
+    if !(wire::QUICK_MIN_DEPTH..=wire::QUICK_MAX_DEPTH).contains(&depth)
+        || engine.is_empty()
+        || engine.len() > 128
+    {
+        return Err(invalid());
+    }
+    let board = chess::position(&start.route.fen).map_err(Rejection::invalid)?;
+    let mut lines = opening_engine::rank_roots(&board, lines).map_err(|_| invalid())?;
+    let roots = lines.len();
+    let best = lines.remove(0);
+    let mut authored = Vec::new();
+    if start.answers.contains(&best.first_move) {
+        authored.push(wire::Root {
+            first_move: best.first_move.clone(),
+            score: best.score,
+        });
+    }
+    authored.extend(
+        lines
+            .into_iter()
+            .filter(|root| start.answers.contains(&root.first_move)),
+    );
+    if authored.len() != start.answers.len() {
+        return Err(invalid());
+    }
+    Ok(Coverage {
+        engine,
+        depth,
+        roots,
+        best,
+        authored,
+    })
+}
+
+fn quality(start: &Interpretation, evidence: &Coverage, all: bool) -> Quality {
+    let side = if start.start.solver == "white" {
+        wire::Side::White
+    } else {
+        wire::Side::Black
+    };
+    let mut roots = evidence
+        .authored
+        .iter()
+        .filter(|root| all || root.first_move == start.start.move_uci);
+    if roots.clone().all(|root| {
+        matches!(
+            compare(evidence.best.score, root.score, side),
+            Quality::Near
+        )
+    }) {
+        Quality::Near
+    } else if roots.any(|root| {
+        matches!(
+            compare(evidence.best.score, root.score, side),
+            Quality::DecisiveLoss
+        )
+    }) {
+        Quality::DecisiveLoss
+    } else {
+        Quality::Unclear
+    }
+}
+
+impl Parsed {
+    fn candidate(&self, setup: bool) -> Option<&Interpretation> {
+        if setup {
+            self.h1.as_ref()
+        } else {
+            Some(&self.h0)
+        }
+    }
+
+    fn validate_selected(&self) -> Result<(), Rejection> {
+        if self.selected.is_none() && self.h0.solver_mated {
+            let proposed = self.h1.as_ref().filter(|other| !other.solver_mated);
+            let mut rejection = if proposed.is_some() {
+                Rejection::new(
+                    Verdict::SetupMismatch,
+                    "The original start ends by checkmating its solver. Review the proposed setup move.",
+                )
+            } else {
+                Rejection::new(
+                    Verdict::InvalidSolution,
+                    "The authored route checkmates its solver.",
+                )
+            };
+            rejection.current = Some(self.h0.start.clone());
+            rejection.proposed = proposed.map(|other| other.start.clone());
+            return Err(rejection);
+        }
+        if let Some(setup) = self.selected {
+            let Some(start) = self.candidate(setup) else {
+                let mut rejection = if self.link_default {
+                    Rejection::new(
+                        Verdict::SetupMismatch,
+                        "The linked format expects a setup move, but this PGN has only one move. Review the solver-first start.",
+                    )
+                } else {
+                    Rejection::new(
+                        Verdict::InvalidSolution,
+                        "A puzzle needs a solver move after setup.",
+                    )
+                };
+                if self.link_default {
+                    rejection.proposed = Some(self.h0.start.clone());
+                }
+                return Err(rejection);
+            };
+            if start.solver_mated {
+                let mut rejection = Rejection::new(
+                    Verdict::InvalidSolution,
+                    "The authored route ends by checkmating the selected solver.",
+                );
+                rejection.current = Some(start.start.clone());
+                rejection.proposed = self
+                    .candidate(!setup)
+                    .filter(|other| !other.solver_mated)
+                    .map(|other| other.start.clone());
+                return Err(rejection);
+            }
+        }
+        Ok(())
+    }
+
+    fn decide(&self, evidence: [Option<Coverage>; 2]) -> Result<Verification, Rejection> {
+        let near = |setup| {
+            self.candidate(setup)
+                .zip(evidence[usize::from(setup)].as_ref())
+                .is_some_and(|(start, result)| {
+                    !start.solver_mated && matches!(quality(start, result, true), Quality::Near)
+                })
+        };
+        let losing = |setup| {
+            self.candidate(setup)
+                .zip(evidence[usize::from(setup)].as_ref())
+                .is_some_and(|(start, result)| {
+                    start.solver_mated
+                        || matches!(quality(start, result, false), Quality::DecisiveLoss)
+                })
+        };
+        if self.h0.solver_mated && self.h1.is_none() {
+            return Err(Rejection::new(
+                Verdict::InvalidSolution,
+                "The authored route checkmates its solver.",
+            ));
+        }
+        let mismatch = |setup| {
+            let start = self.candidate(setup).expect("compared alternate start");
+            Rejection {
+                verdict: Verdict::SetupMismatch,
+                reason: format!(
+                    "The other start has stronger evidence. {} would solve with {}. Review the setup choice.",
+                    start.start.solver, start.start.move_uci
+                ),
+                proposed: Some(start.start.clone()),
+                current: self.candidate(!setup).map(|other| other.start.clone()),
+            }
+        };
+        let setup = match self.selected {
+            Some(setup)
+                if near(setup)
+                    && (!self.link_default
+                        || self.candidate(!setup).is_none()
+                        || losing(!setup)) =>
+            {
+                setup
+            }
+            Some(setup) if losing(setup) && near(!setup) => return Err(mismatch(!setup)),
+            None if losing(false) && near(true) => return Err(mismatch(true)),
+            None if near(false)
+                && losing(true)
+                && evidence[0].as_ref().is_some_and(|row| row.roots > 1) =>
+            {
+                false
+            }
+            _ => {
+                return Err(Rejection::new(
+                    Verdict::Inconclusive,
+                    "The solver start could not be verified. Review the setup choice or supply a clearer solution.",
+                ));
+            }
+        };
+        Ok(Verification { setup, evidence })
+    }
+
+    pub async fn check(
+        &self,
+        endpoint: Option<&opening_engine::Endpoint>,
+        deadline: Instant,
+    ) -> Result<Verification, Rejection> {
+        self.validate_selected()?;
+        let (evidence, failure) = self.collect_evidence(endpoint, deadline).await;
+        match failure {
+            Some(rejection) => Err(rejection),
+            None => self.decide(evidence),
+        }
+    }
+
+    async fn collect_evidence(
+        &self,
+        endpoint: Option<&opening_engine::Endpoint>,
+        deadline: Instant,
+    ) -> ([Option<Coverage>; 2], Option<Rejection>) {
+        let mut evidence = [None, None];
+        for (setup, slot) in [false, true].into_iter().zip(&mut evidence) {
+            if let Some(start) = self.candidate(setup) {
+                let reply =
+                    opening_engine::quick_roots(endpoint, start.route.fen.clone(), deadline).await;
+                match coverage(start, reply) {
+                    Ok(result) => *slot = Some(result),
+                    Err(error) => return (evidence, Some(error)),
+                }
+            }
+        }
+        (evidence, None)
+    }
+
+    pub fn prepared(self, verified: Verification) -> Result<Prepared> {
+        let start = self
+            .candidate(verified.setup)
+            .expect("verified interpretation");
+        let plan = prepare_catalog(&self.name, &start.route, &start.answers)?;
+        let selected_start = start.start.clone();
+        Ok(Prepared {
+            plan,
+            source_url: self.detected.source_url,
+            decision: json!({
+                "verdict": Verdict::Verified, "policy": POLICY,
+                "original_route": self.source_route, "original_branches": self.branches,
+                "detected_format": self.detected.format, "explicit_format": self.explicit_format,
+                "explicit_setup": self.explicit_setup, "selected_setup": self.selected,
+                "link_default": self.link_default,
+                "applied_setup": usize::from(verified.setup),
+                "whole_route_legal": true, "solver_start_verified": true,
+                "whole_solution_engine_checked": false,
+                "start": selected_start, "evidence": verified.evidence
+            }),
+        })
+    }
+}
+
+fn prepare_catalog(
+    name: &str,
     route: &chess::Route,
     answers: &[String],
-    source_url: Option<String>,
-) -> Result<Prepared> {
-    let plan = catalog::prepare_tactic(catalog::TacticInput {
-        name: name
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or(default_name),
+) -> Result<catalog::TacticPlan> {
+    catalog::prepare_tactic(catalog::TacticInput {
+        name,
         route,
         answers,
         source: None,
-    })?;
-    Ok(Prepared { plan, source_url })
+    })
+}
+
+/// The official structured provider supplies a checked setup ply and the complete
+/// solver route. Its verification claim is structural and has zero engine coverage.
+pub fn prepare_lichess_provider(
+    name: &str,
+    route: &chess::Route,
+    original: &chess::Route,
+    source_url: String,
+) -> Result<Prepared> {
+    ensure!(
+        !solver_mated(route)?,
+        "The Lichess route checkmates its solver."
+    );
+    Ok(Prepared {
+        plan: prepare_catalog(name, route, &route.moves[..1])?,
+        source_url: Some(source_url.clone()),
+        decision: json!({
+            "verdict": Verdict::Verified, "policy": "lichess-provider-start-v1",
+            "detected_format": Format::LichessPgn, "source_url": source_url,
+            "original_route": original, "applied_setup": 1,
+            "whole_route_legal": true, "solver_start_verified": true,
+            "start": interpretation(route, &[], false)?.context("Missing provider solution")?.start,
+            "whole_solution_engine_checked": false,
+            "evidence": []
+        }),
+    })
+}
+
+pub async fn audit_route(
+    route: &chess::Route,
+    answers: &[String],
+    endpoint: Option<&opening_engine::Endpoint>,
+) -> Result<Value> {
+    let mut h0 = interpretation(route, &[], false)?.context("Missing original solution")?;
+    for answer in answers {
+        let board = chess::position(&h0.route.fen)?;
+        let answer = chess::uci(chess::parse_move(&board, answer)?);
+        if !h0.answers.contains(&answer) {
+            h0.answers.push(answer);
+        }
+    }
+    let h1 = interpretation(route, &[], true)?;
+    let parsed = Parsed {
+        name: String::new(),
+        detected: Options {
+            format: Format::GenericPgn,
+            source_url: None,
+        },
+        explicit_format: None,
+        explicit_setup: None,
+        selected: None,
+        link_default: false,
+        source_route: route.clone(),
+        branches: vec![],
+        h0,
+        h1,
+    };
+    let (evidence, failure) = parsed
+        .collect_evidence(endpoint, Instant::now() + VERIFICATION_TIME)
+        .await;
+    let report = json!({
+        "policy": POLICY, "whole_route_legal": true, "whole_solution_engine_checked": false,
+        "current": parsed.h0.start, "current_solver_checkmated": parsed.h0.solver_mated,
+        "alternative": parsed.h1.as_ref().map(|start| &start.start),
+        "evidence": evidence,
+    });
+    let decision = match failure {
+        Some(error) => Err(error),
+        None => parsed.decide(evidence),
+    };
+    let mut report = report;
+    match decision {
+        Ok(_) => report["verdict"] = json!(Verdict::Verified),
+        Err(error) => {
+            report["verdict"] = json!(error.verdict);
+            report["reason"] = json!(error.reason);
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(input: Input) -> Result<Prepared> {
+    let parsed = parse(input, false)?;
+    parsed.prepared(Verification {
+        setup: false,
+        evidence: [None, None],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire::{Score, Side};
+
+    fn input(pgn: &str, choice: Option<bool>) -> Input {
+        Input {
+            source: OptionsInput {
+                pgn: pgn.to_owned(),
+                puzzle_url: None,
+            },
+            name: Some("Exercise".into()),
+            format: None,
+            first_move_is_setup: choice,
+        }
+    }
+
+    fn complete(start: &Interpretation, white: impl Fn(&str) -> i32) -> Result<Coverage> {
+        let board = chess::position(&start.route.fen)?;
+        let lines = chess::legal(&board)
+            .into_iter()
+            .map(|first_move| {
+                let score = Score::Centipawns {
+                    white: white(&first_move),
+                };
+                wire::Root { first_move, score }
+            })
+            .collect();
+        Ok(coverage(
+            start,
+            wire::QuickRootsReply::Evaluated {
+                engine: "Stockfish fixture".into(),
+                depth: 9,
+                lines,
+            },
+        )?)
+    }
+
+    #[test]
+    fn decision_requires_evidence_for_orientation_and_accepts_equivalent_answers() -> Result<()> {
+        let pgn = "1. e4 (1. d4) e5 2. Nf3 *";
+        let auto = parse(input(pgn, None), false)?;
+        let alternatives = || -> Result<[Option<Coverage>; 2]> {
+            Ok([
+                Some(complete(&auto.h0, |root| match root {
+                    "e2e4" => 12,
+                    "d2d4" => 9,
+                    _ => -18,
+                })?),
+                Some(complete(auto.h1.as_ref().unwrap(), |_| 0)?),
+            ])
+        };
+        assert!(matches!(
+            auto.decide(alternatives()?),
+            Err(Rejection {
+                verdict: Verdict::Inconclusive,
+                ..
+            })
+        ));
+        let explicit = parse(input(pgn, Some(false)), false)?;
+        assert!(!explicit.decide(alternatives()?)?.setup);
+        let setup = parse(input(pgn, Some(true)), false)?;
+        assert!(setup.decide(alternatives()?)?.setup);
+        assert_eq!(setup.h1.unwrap().route.moves, ["e7e5", "g1f3"]);
+        assert_eq!(explicit.h0.route.moves, ["e2e4", "e7e5", "g1f3"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_backlink_cannot_turn_an_ambiguous_trimmed_route_into_a_setup_route() -> Result<()> {
+        let pgn = r#"[Link "https://www.chess.com/puzzles/problem/42"]
+
+1. e4 e5 2. Nf3 *"#;
+        let automatic = parse(input(pgn, None), false)?;
+        assert_eq!(automatic.selected, Some(true));
+        let alternatives = || -> Result<[Option<Coverage>; 2]> {
+            Ok([
+                Some(complete(&automatic.h0, |_| 0)?),
+                Some(complete(automatic.h1.as_ref().unwrap(), |_| 0)?),
+            ])
+        };
+        assert!(matches!(
+            automatic.decide(alternatives()?),
+            Err(Rejection {
+                verdict: Verdict::Inconclusive,
+                ..
+            })
+        ));
+        let explicit = parse(input(pgn, Some(false)), false)?;
+        assert!(!explicit.decide(alternatives()?)?.setup);
+        Ok(())
+    }
+
+    #[test]
+    fn a_legal_sacrifice_and_a_final_opponent_reply_do_not_invalidate_orientation() -> Result<()> {
+        let sacrifice = chess::parse_tactic_pgn(
+            "1. e4 e5 2. Nf3 Nc6 3. Bc4 d6 4. Nc3 Bg4 5. Nxe5 Bxd1 6. Bxf7+ Ke7 7. Nd5# *",
+        )?;
+        let fen = chess::fen(&chess::board_at(&sacrifice.main, 8)?);
+        let parsed = parse(
+            input(
+                &format!("[FEN \"{fen}\"]\n\n5. Nxe5 Bxd1 6. Bxf7+ Ke7 7. Nd5# *"),
+                Some(false),
+            ),
+            false,
+        )?;
+        parsed.validate_selected()?;
+        assert_eq!(parsed.h0.start.move_uci, "f3e5");
+        assert!(!parsed.h0.solver_mated);
+        let ordinary = parse(input("1. e4 e5 *", Some(false)), false)?;
+        ordinary.validate_selected()?;
+        assert_eq!(ordinary.h0.route.moves.last().unwrap(), "e7e5");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_mate_against_chosen_solver_fails_with_no_engine() -> Result<()> {
+        let pgn = "[FEN \"rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1\"]\n\n1... Kh8 2. Bd4+ Rf6 3. Bxf6+ Qxf6 4. Rg8# *";
+        let parsed = parse(input(pgn, Some(false)), false)?;
+        let verdict = parsed
+            .check(None, Instant::now() + VERIFICATION_TIME)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(verdict.verdict, Verdict::InvalidSolution);
+        assert_eq!(verdict.current.unwrap().solver, "black");
+        assert_eq!(verdict.proposed.unwrap().move_uci, "e3d4");
+        assert!(!parsed.h1.unwrap().solver_mated);
+        Ok(())
+    }
+
+    #[test]
+    fn score_comparison_respects_mover_perspective_and_mate_distance() {
+        let cp = |white| Score::Centipawns { white };
+        let mate = |winner, moves| Score::Mate { winner, moves };
+        assert!(matches!(
+            compare(cp(-60), cp(250), Side::Black),
+            Quality::DecisiveLoss
+        ));
+        assert!(matches!(
+            compare(cp(0), cp(-20), Side::White),
+            Quality::Near
+        ));
+        assert!(matches!(
+            compare(cp(0), mate(Side::Black, 3), Side::White),
+            Quality::DecisiveLoss
+        ));
+        assert!(matches!(
+            compare(mate(Side::Black, 6), mate(Side::Black, 4), Side::White),
+            Quality::Near
+        ));
+        assert!(matches!(
+            compare(mate(Side::White, 3), cp(200), Side::White),
+            Quality::Unclear
+        ));
+    }
+
+    #[test]
+    fn no_incomplete_or_shallow_frame_can_verify() -> Result<()> {
+        let parsed = parse(input("1. e4 *", Some(false)), false)?;
+        let board = chess::position(&parsed.h0.route.fen)?;
+        for (depth, count) in [(5, 20), (9, 19)] {
+            let reply = wire::QuickRootsReply::Evaluated {
+                engine: "Stockfish fixture".into(),
+                depth,
+                lines: chess::legal(&board)
+                    .into_iter()
+                    .take(count)
+                    .map(|first_move| wire::Root {
+                        first_move,
+                        score: Score::Centipawns { white: 0 },
+                    })
+                    .collect(),
+            };
+            assert!(coverage(&parsed.h0, reply).is_err());
+        }
+        Ok(())
+    }
 }

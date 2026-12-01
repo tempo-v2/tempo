@@ -780,6 +780,16 @@ pub fn apply_authored_tactic(
     plan: &TacticPlan,
     source_url: Option<&str>,
 ) -> Result<Tactic> {
+    let retired = db
+        .query_row(
+            "SELECT retired FROM tactics WHERE id=?1 AND game_id IS NULL",
+            [&plan.id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    if retired == Some(true) {
+        return Err(RetiredTactic.into());
+    }
     let id = apply_tactic(db, plan)?;
     if let Some(source_url) = source_url {
         db.execute(
@@ -788,6 +798,73 @@ pub fn apply_authored_tactic(
         )?;
     }
     authored_tactic(db, &id)
+}
+
+#[derive(Debug)]
+pub struct RetiredTactic;
+
+impl std::fmt::Display for RetiredTactic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This puzzle was retired after its starting position was corrected.")
+    }
+}
+
+impl std::error::Error for RetiredTactic {}
+
+/// Immutable authored content and its catalog-owned availability, by exact ID.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AuthoredTacticRevision {
+    pub route: Route,
+    pub fen: String,
+    pub color: String,
+    pub position: String,
+    pub answers: Vec<String>,
+    pub retired: bool,
+    pub capture_order: Option<i64>,
+}
+
+pub(crate) fn authored_tactic_revision(
+    db: &Connection,
+    id: &str,
+) -> Result<Option<AuthoredTacticRevision>> {
+    let row: Option<(String, String, String, String, String, bool, bool, Option<i64>)> = db
+        .query_row(
+            "SELECT t.route,c.fen,c.color,c.position_id,c.answers,t.retired,c.retired,c.capture_order
+             FROM tactics t JOIN cards c ON c.id=t.id WHERE t.id=?1 AND t.game_id IS NULL
+             AND t.game_ply IS NULL AND c.kind='tactic' AND c.source_game_id IS NULL AND c.source_ply IS NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )
+        .optional()?;
+    row.map(
+        |(route, fen, color, position, answers, retired, projected, capture_order)| {
+            ensure!(
+                retired == projected,
+                "Disagreeing tactic retirement for {id}"
+            );
+            Ok(AuthoredTacticRevision {
+                route: serde_json::from_str(&route)?,
+                fen,
+                color,
+                position,
+                answers: serde_json::from_str(&answers)?,
+                retired,
+                capture_order,
+            })
+        },
+    )
+    .transpose()
+}
+
+pub(crate) fn retire_authored_tactic(db: &Connection, id: &str) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE tactics SET retired=1 WHERE id=?1 AND game_id IS NULL AND retired=0",
+            [id],
+        )? == 1,
+        "Expected an active authored tactic to retire"
+    );
+    Ok(())
 }
 
 pub fn authored_tactic(db: &Connection, id: &str) -> Result<Tactic> {
@@ -814,6 +891,21 @@ pub struct TacticPlan {
     position: String,
     answers: String,
     source: Option<(String, usize, String)>,
+}
+
+impl TacticPlan {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn matches_authored(&self, saved: &AuthoredTacticRevision) -> Result<bool> {
+        Ok(self.source.is_none()
+            && serde_json::from_str::<Route>(&self.route)? == saved.route
+            && self.fen == saved.fen
+            && self.color == saved.color
+            && self.position == saved.position
+            && serde_json::from_str::<Vec<String>>(&self.answers)? == saved.answers)
+    }
 }
 
 pub fn prepare_tactic(input: TacticInput<'_>) -> Result<TacticPlan> {
@@ -898,8 +990,21 @@ pub fn apply_tactic(db: &Connection, plan: &TacticPlan) -> Result<String> {
     Ok(plan.id.clone())
 }
 
-/// Apply an already qualified answer or retire the game occurrence. The caller
-/// commits this with its qualification receipt under the same writer transaction.
+pub enum GameTacticQualification {
+    Absent,
+    Published,
+    Kept,
+    Narrowed {
+        card: String,
+        previous_answers: Vec<String>,
+    },
+    Removed {
+        card: String,
+    },
+}
+
+/// Apply already-qualified catalog content. The caller routes any addressed
+/// lifecycle effects through their owners before accepting the qualification.
 pub fn qualify_game_tactic(
     db: &Connection,
     game: &str,
@@ -907,7 +1012,7 @@ pub fn qualify_game_tactic(
     fen: &str,
     played: &str,
     answer: Option<&str>,
-) -> Result<&'static str> {
+) -> Result<GameTacticQualification> {
     let existing = db
         .query_row(
             "SELECT t.id,c.fen,c.played_move,c.answers FROM tactics t JOIN cards c ON c.id=t.id
@@ -936,9 +1041,9 @@ pub fn qualify_game_tactic(
                 source: Some((game, ply, played)),
             })?;
             apply_tactic(db, &plan)?;
-            return Ok("published");
+            return Ok(GameTacticQualification::Published);
         }
-        return Ok("absent");
+        return Ok(GameTacticQualification::Absent);
     };
     ensure!(
         fen == saved_fen && played == saved_played,
@@ -946,8 +1051,7 @@ pub fn qualify_game_tactic(
     );
     let Some(answer) = answer else {
         db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&id])?;
-        crate::queue_store::cancel(db, &id)?;
-        return Ok("removed");
+        return Ok(GameTacticQualification::Removed { card: id });
     };
     let original: Vec<String> = serde_json::from_str(&saved_answers)?;
     ensure!(
@@ -955,13 +1059,8 @@ pub fn qualify_game_tactic(
         "Published tactic candidates changed"
     );
     if original.len() == 1 {
-        return Ok("kept");
+        return Ok(GameTacticQualification::Kept);
     }
-    db.execute(
-        "UPDATE attempts SET issued_answers=?2
-         WHERE id=(SELECT active FROM study) AND card_id=?1 AND result IS NULL AND issued_answers IS NULL",
-        params![id,saved_answers],
-    )?;
     let route = Route {
         fen: saved_fen,
         moves: vec![answer.to_owned()],
@@ -974,7 +1073,10 @@ pub fn qualify_game_tactic(
         "UPDATE cards SET answers=?2 WHERE id=?1",
         params![id, serde_json::to_string(&route.moves)?],
     )?;
-    Ok("narrowed")
+    Ok(GameTacticQualification::Narrowed {
+        card: id,
+        previous_answers: original,
+    })
 }
 
 /// Interpret the existing single-active-reply policy for Games. Missing or

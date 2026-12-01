@@ -161,7 +161,7 @@ impl Writer {
         self.submit(false, apply)?.wait().await
     }
 
-    fn submit_before<T: Send + 'static>(
+    pub(crate) fn submit_before<T: Send + 'static>(
         &self,
         background: bool,
         deadline: Instant,

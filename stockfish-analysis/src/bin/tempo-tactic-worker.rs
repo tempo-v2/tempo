@@ -19,6 +19,9 @@ use tokio::{
 };
 use wire::{Failure, Request as Message, Work};
 
+const ENGINE_HANDSHAKE: Duration = Duration::from_millis(250);
+const QUICK_CLEANUP_MARGIN: Duration = Duration::from_millis(50);
+
 async fn request(path: &Path, message: &Message) -> Result<Value> {
     let deadline = if matches!(message, Message::Status) {
         Duration::from_millis(250)
@@ -144,23 +147,42 @@ async fn serve_engine(
     mut stream: UnixStream,
     engine: &Stockfish,
     admission: &Semaphore,
+    accepted_at: Instant,
 ) -> Result<()> {
     use wire::{EngineMode, EngineReply};
-    let deadline = Instant::now() + Duration::from_secs(5);
     let mut reader = BufReader::new(&mut stream);
     let mut input = Vec::new();
     // The request is one line. The client keeps its write side open so EOF
     // during search signals abandonment, including an HTTP disconnect.
     timeout_at(
-        deadline,
-        (&mut reader).take(1025).read_until(b'\n', &mut input),
+        accepted_at + ENGINE_HANDSHAKE,
+        (&mut reader)
+            .take((wire::ENGINE_REQUEST_BYTES + 1) as u64)
+            .read_until(b'\n', &mut input),
     )
     .await??;
     ensure!(
-        input.len() <= 1024 && input.last() == Some(&b'\n'),
+        input.len() <= wire::ENGINE_REQUEST_BYTES && input.last() == Some(&b'\n'),
         "Invalid opening analysis frame"
     );
     let request: wire::EngineRequest = serde_json::from_slice(&input)?;
+    let coverage = match request.mode {
+        EngineMode::TopFive => Coverage::Top { count: 5 },
+        EngineMode::ScoredRoots => Coverage::All {},
+        EngineMode::QuickRoots { remaining_ms } => {
+            let budget = Duration::from_millis(u64::from(remaining_ms.min(wire::QUICK_MAX_MILLIS)));
+            let deadline = accepted_at + budget;
+            let response = if budget > QUICK_CLEANUP_MARGIN {
+                quick_roots(engine, admission, request.fen, &mut reader, deadline).await
+            } else {
+                wire::QuickRootsReply::TimedOut
+            };
+            drop(reader);
+            timeout_at(deadline, wire::send(&mut stream, &response)).await??;
+            return Ok(());
+        }
+    };
+    let deadline = accepted_at + Duration::from_secs(5);
     let reply = match admission.try_acquire() {
         Err(_) => EngineReply::Busy,
         Ok(_permit) => {
@@ -169,10 +191,7 @@ async fn serve_engine(
                     Request {
                         fen: request.fen,
                         options: Options {
-                            coverage: match request.mode {
-                                EngineMode::TopFive => Coverage::Top { count: 5 },
-                                EngineMode::ScoredRoots => Coverage::All {},
-                            },
+                            coverage,
                             ..Options::default()
                         },
                     },
@@ -186,39 +205,19 @@ async fn serve_engine(
                     engine,
                     depth,
                     lines,
-                }) => match request.mode {
-                    EngineMode::TopFive => EngineReply::Ranked {
-                        first_moves: lines.into_iter().map(|line| line.first_move).collect(),
-                    },
-                    EngineMode::ScoredRoots => EngineReply::Evaluated {
-                        engine,
-                        depth,
-                        lines: lines
-                            .into_iter()
-                            .map(|line| wire::Root {
-                                first_move: line.first_move,
-                                score: match line.score {
-                                    tempo_stockfish_analysis::Score::Centipawns { white } => {
-                                        wire::Score::Centipawns { white }
-                                    }
-                                    tempo_stockfish_analysis::Score::Mate { winner, moves } => {
-                                        wire::Score::Mate {
-                                            winner: match winner {
-                                                tempo_stockfish_analysis::Side::White => {
-                                                    wire::Side::White
-                                                }
-                                                tempo_stockfish_analysis::Side::Black => {
-                                                    wire::Side::Black
-                                                }
-                                            },
-                                            moves,
-                                        }
-                                    }
-                                },
-                            })
-                            .collect(),
-                    },
-                },
+                }) => {
+                    if matches!(request.mode, EngineMode::TopFive) {
+                        EngineReply::Ranked {
+                            first_moves: lines.into_iter().map(|line| line.first_move).collect(),
+                        }
+                    } else {
+                        EngineReply::Evaluated {
+                            engine,
+                            depth,
+                            lines: wire_roots(lines),
+                        }
+                    }
+                }
                 Ok(Analysis::Terminal { .. }) => EngineReply::Terminal,
                 Err(Error::Busy) => EngineReply::Busy,
                 Err(_) => EngineReply::Unavailable,
@@ -227,6 +226,68 @@ async fn serve_engine(
     };
     timeout_at(deadline, wire::send(&mut stream, &reply)).await??;
     Ok(())
+}
+
+async fn quick_roots(
+    engine: &Stockfish,
+    admission: &Semaphore,
+    fen: String,
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    deadline: Instant,
+) -> wire::QuickRootsReply {
+    use wire::QuickRootsReply;
+    let Ok(_permit) = admission.try_acquire() else {
+        return QuickRootsReply::Busy;
+    };
+    let result = engine
+        .quick_roots_until(
+            fen,
+            (deadline - QUICK_CLEANUP_MARGIN).into_std(),
+            wire::QUICK_MIN_DEPTH..=wire::QUICK_MAX_DEPTH,
+            async {
+                let _ = reader.read_u8().await;
+            },
+        )
+        .await;
+    match result {
+        Ok(Analysis::Evaluated {
+            engine,
+            depth,
+            lines,
+        }) => QuickRootsReply::Evaluated {
+            engine,
+            depth,
+            lines: wire_roots(lines),
+        },
+        Ok(Analysis::Terminal { .. }) | Err(Error::InvalidRequest { .. }) => {
+            QuickRootsReply::Invalid
+        }
+        Err(Error::Busy) => QuickRootsReply::Busy,
+        Err(Error::EngineUnavailable | Error::Cancelled) => QuickRootsReply::Unavailable,
+        Err(Error::Timeout) => QuickRootsReply::TimedOut,
+        Err(Error::Protocol) => QuickRootsReply::Malformed,
+        Err(Error::Incomplete) => QuickRootsReply::Incomplete,
+    }
+}
+
+fn wire_roots(lines: Vec<tempo_stockfish_analysis::Line>) -> Vec<wire::Root> {
+    use tempo_stockfish_analysis::{Score, Side};
+    lines
+        .into_iter()
+        .map(|line| wire::Root {
+            first_move: line.first_move,
+            score: match line.score {
+                Score::Centipawns { white } => wire::Score::Centipawns { white },
+                Score::Mate { winner, moves } => wire::Score::Mate {
+                    winner: match winner {
+                        Side::White => wire::Side::White,
+                        Side::Black => wire::Side::Black,
+                    },
+                    moves,
+                },
+            },
+        })
+        .collect()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -263,8 +324,22 @@ async fn main() -> Result<()> {
                 let engine = engine.clone();
                 let admission = admission.clone();
                 tokio::spawn(async move {
+                    // One running request and one bounded handshake can coexist.
+                    // A new caller never waits behind search or physical cancellation.
+                    let connections = std::sync::Arc::new(Semaphore::new(2));
                     while let Ok((stream, _)) = listener.accept().await {
-                        let _ = serve_engine(stream, &engine, &admission).await;
+                        let accepted_at = Instant::now();
+                        let Ok(connection) = connections.clone().try_acquire_owned() else {
+                            // Both private analysis protocols share this typed outcome.
+                            let _ = stream.try_write(br#"{"status":"busy"}"#);
+                            continue;
+                        };
+                        let engine = engine.clone();
+                        let admission = admission.clone();
+                        tokio::spawn(async move {
+                            let _connection = connection;
+                            let _ = serve_engine(stream, &engine, &admission, accepted_at).await;
+                        });
                     }
                 });
             }
@@ -281,6 +356,163 @@ async fn main() -> Result<()> {
                 eprintln!("{err:#}");
                 sleep(Duration::from_secs(30)).await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn request_quick(
+        engine: &Stockfish,
+        admission: &Semaphore,
+        fen: &str,
+    ) -> wire::QuickRootsReply {
+        use tokio::io::AsyncWriteExt;
+        let accepted_at = Instant::now();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let request = wire::EngineRequest {
+            fen: fen.into(),
+            mode: wire::EngineMode::QuickRoots {
+                remaining_ms: wire::QUICK_MAX_MILLIS,
+            },
+        };
+        let mut frame = serde_json::to_vec(&request).unwrap();
+        frame.push(b'\n');
+        let (serving, reply) = tokio::join!(
+            serve_engine(server, engine, admission, accepted_at),
+            async {
+                // Leave the writer open as the real forwarding client does.
+                client.write_all(&frame).await.unwrap();
+                wire::read(&mut client).await.unwrap()
+            }
+        );
+        serving.unwrap();
+        reply
+    }
+
+    #[tokio::test]
+    async fn quick_request_shares_worker_admission() {
+        let engine = Stockfish::new("/nonexistent/stockfish".into());
+        let admission = Semaphore::new(1);
+        let fen = "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1";
+        let hold = admission.try_acquire().unwrap();
+        assert!(matches!(
+            request_quick(&engine, &admission, fen).await,
+            wire::QuickRootsReply::Busy
+        ));
+        drop(hold);
+        assert!(matches!(
+            request_quick(&engine, &admission, fen).await,
+            wire::QuickRootsReply::Unavailable
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a host-provisioned Stockfish 19 binary"]
+    async fn native_quick_roots_cover_the_eight_captured_start_positions() {
+        let path = std::env::var_os("TEMPO_TEST_STOCKFISH").expect("set TEMPO_TEST_STOCKFISH");
+        let engine = Stockfish::new(path.into());
+        let admission = Semaphore::new(1);
+        for (fen, move_played, expected_roots, setup) in [
+            (
+                "q3kbnr/6pp/1p6/1Np5/4PPb1/8/PP1P3P/R1B1K1NR b KQk - 0 1",
+                "g4h3",
+                36,
+                true,
+            ),
+            (
+                "q3kbnr/6pp/1p6/1Np5/4PP2/7b/PP1P3P/R1B1K1NR w KQk - 1 2",
+                "b5c7",
+                21,
+                false,
+            ),
+            (
+                "6k1/6p1/5P1p/8/5K2/3Q3P/1rp4n/8 w - - 0 1",
+                "f6g7",
+                31,
+                true,
+            ),
+            (
+                "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1",
+                "c2c1q",
+                18,
+                false,
+            ),
+            (
+                "3k2r1/1pp2Qp1/p4n2/n7/4PpB1/2q4P/P4P2/1K5R b - - 0 1",
+                "f6g4",
+                39,
+                true,
+            ),
+            (
+                "3k2r1/1pp2Qp1/p7/n7/4Ppn1/2q4P/P4P2/1K5R w - - 0 2",
+                "h1d1",
+                28,
+                false,
+            ),
+            (
+                "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1",
+                "g7h8",
+                3,
+                true,
+            ),
+            (
+                "rnbq1r1k/1ppp3p/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 w Q - 1 2",
+                "e3d4",
+                44,
+                false,
+            ),
+        ] {
+            let reply = request_quick(&engine, &admission, fen).await;
+            let wire::QuickRootsReply::Evaluated {
+                engine,
+                depth,
+                lines,
+            } = reply
+            else {
+                panic!(
+                    "no complete quick evidence for {move_played}: {:?}",
+                    serde_json::to_string(&reply)
+                );
+            };
+            assert_eq!(engine, "Stockfish 19");
+            assert!((wire::QUICK_MIN_DEPTH..=wire::QUICK_MAX_DEPTH).contains(&depth));
+            assert_eq!(lines.len(), expected_roots);
+            let candidate = lines
+                .iter()
+                .find(|line| line.first_move == move_played)
+                .unwrap();
+            if setup {
+                let mover = if fen.split_whitespace().nth(1) == Some("w") {
+                    wire::Side::White
+                } else {
+                    wire::Side::Black
+                };
+                assert!(
+                    match (lines[0].score, candidate.score) {
+                        (
+                            wire::Score::Centipawns { white: best },
+                            wire::Score::Centipawns { white: actual },
+                        ) => {
+                            let loss = if mover == wire::Side::White {
+                                best - actual
+                            } else {
+                                actual - best
+                            };
+                            loss >= 300
+                        }
+                        (wire::Score::Centipawns { .. }, wire::Score::Mate { winner, .. }) =>
+                            winner != mover,
+                        _ => false,
+                    },
+                    "{move_played} did not show decisive loss at depth {depth}"
+                );
+            } else {
+                assert_eq!(lines[0].first_move, move_played);
+            }
+            eprintln!("{move_played}: depth {depth}, {expected_roots} exact roots");
         }
     }
 }

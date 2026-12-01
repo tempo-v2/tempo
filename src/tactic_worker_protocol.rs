@@ -8,6 +8,10 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const LIMIT: usize = 64 * 1024;
+pub const ENGINE_REQUEST_BYTES: usize = 1024;
+pub const QUICK_MIN_DEPTH: u8 = 6;
+pub const QUICK_MAX_DEPTH: u8 = 12;
+pub const QUICK_MAX_MILLIS: u16 = 1500;
 
 pub fn socket_path(database: &Path) -> PathBuf {
     database.with_extension("tq").join("io")
@@ -152,6 +156,9 @@ pub enum EngineMode {
     #[default]
     TopFive,
     ScoredRoots,
+    QuickRoots {
+        remaining_ms: u16,
+    },
 }
 impl EngineMode {
     fn is_default(&self) -> bool {
@@ -173,4 +180,20 @@ pub enum EngineReply {
     Terminal,
     Busy,
     Unavailable,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuickRootsReply {
+    Evaluated {
+        engine: String,
+        depth: u8,
+        lines: Vec<Root>,
+    },
+    Busy,
+    Unavailable,
+    Incomplete,
+    Malformed,
+    TimedOut,
+    Invalid,
 }

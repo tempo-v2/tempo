@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, io::Read, ops::ControlFlow};
 pub const MAX_PLIES: usize = 1024;
 const MODE: CastlingMode = CastlingMode::Standard;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Route {
     pub fen: String,
     pub moves: Vec<String>,
@@ -496,11 +496,19 @@ impl std::fmt::Display for ExpandedPgn {
 impl std::error::Error for ExpandedPgn {}
 
 pub fn parse_gap_pgn(text: &str) -> Result<Pgn> {
+    single_authored_pgn(text, 8_000_000)
+}
+
+pub fn parse_tactic_pgn(text: &str) -> Result<Pgn> {
+    single_authored_pgn(text, 2_000_000)
+}
+
+fn single_authored_pgn(text: &str, max_expanded_work: usize) -> Result<Pgn> {
     let mut reader = Reader::new(text.as_bytes());
     let mut parser = Parser {
         branches: true,
         // Conservatively bounds both expanded route storage and card contexts.
-        max_expanded_work: Some(8_000_000),
+        max_expanded_work: Some(max_expanded_work),
     };
     let game = reader
         .read_game(&mut parser)?

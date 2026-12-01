@@ -1,0 +1,187 @@
+// Exercise the mounted Study journal across a real stopped database repair.
+const assert = require("node:assert/strict");
+const { execFileSync, spawn } = require("node:child_process");
+const { once } = require("node:events");
+const { mkdtemp, rm, writeFile } = require("node:fs/promises");
+const path = require("node:path");
+const { createInterface } = require("node:readline");
+const { setTimeout: delay } = require("node:timers/promises");
+const { chromium } = require("playwright-core");
+
+const oldCapture = "capture:d857423940ea0ceaba453ed99e0747893d1bfe38334bbae8ddf5aa817a6e9541";
+const moveRoute = "**/api/study/puzzle-move";
+
+async function stop(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  child.kill("SIGTERM");
+  await exited;
+}
+
+async function until(check) {
+  for (let attempt = 0; attempt < 80; attempt++) {
+    if (await check()) return;
+    await delay(100);
+  }
+  throw new Error("The expected Study or journal state did not arrive.");
+}
+
+async function move(page, squares, color) {
+  const board = page.locator("cg-board");
+  await board.scrollIntoViewIfNeeded();
+  const bounds = await board.boundingBox();
+  for (const square of squares) {
+    const file = square.charCodeAt(0) - 97;
+    const rank = Number(square[1]) - 1;
+    const x = bounds.x + (color === "white" ? file + 0.5 : 7.5 - file) * bounds.width / 8;
+    const y = bounds.y + (color === "white" ? 7.5 - rank : rank + 0.5) * bounds.height / 8;
+    await page.mouse.click(x, y);
+  }
+}
+
+function journal(page, writes = []) {
+  return page.evaluate(async (writes) => {
+    return new Promise((resolve, reject) => {
+      const opened = indexedDB.open("tempo-puzzle-command-journal", 1);
+      opened.onerror = () => reject(opened.error);
+      opened.onsuccess = () => {
+        const db = opened.result;
+        const tx = db.transaction("pending", writes.length ? "readwrite" : "readonly");
+        const store = tx.objectStore("pending");
+        for (const [key, value] of writes) store.add(value, key);
+        const keys = store.getAllKeys();
+        tx.oncomplete = () => { db.close(); resolve(keys.result); };
+        tx.onabort = () => { db.close(); reject(tx.error); };
+      };
+    });
+  }, writes);
+}
+
+async function qualify() {
+  const [predecessor, candidate, candidateTests] = process.argv.slice(2);
+  assert.ok(predecessor && candidate && candidateTests,
+    "Usage: qualify_puzzle_repair.cjs SCHEMA37_TEMPO CANDIDATE_TEMPO CANDIDATE_TEST_BINARY");
+  const arena = await mkdtemp("/tmp/tpr-");
+  const db = path.join(arena, "repair.sqlite3");
+  const manifestPath = path.join(arena, "manifest.json");
+  let server;
+  let browser;
+
+  async function serve(binary, port) {
+    const env = { ...process.env };
+    delete env.TEMPO_LEAN_WEB_ORIGIN;
+    delete env.TEMPO_LEAN_WEB_TAILSCALE_LOGIN;
+    server = spawn(binary, ["serve", db, port], { env });
+    server.stderr.pipe(process.stderr);
+    const output = createInterface({ input: server.stdout });
+    const [line] = await Promise.race([
+      once(output, "line", { signal: AbortSignal.timeout(10000) }),
+      once(server, "exit").then(([code]) => { throw new Error(`Tempo exited with ${code}`); }),
+    ]);
+    return line.match(/http:\/\/127\.0\.0\.1:\d+$/)[0];
+  }
+
+  try {
+    execFileSync(candidateTests, ["puzzle_repair::tests::browser_repair_predecessor_fixture", "--exact"], {
+      env: { ...process.env, TEMPO_REPAIR_BROWSER_FIXTURE: db },
+      stdio: "inherit",
+      timeout: 15000,
+    });
+    const origin = await serve(predecessor, "0");
+    async function readStudy() {
+      const response = await fetch(`${origin}/api/study`);
+      if (!response.ok) throw new Error(await response.text());
+      return response.json();
+    }
+    const old = await readStudy();
+    assert.equal(old.puzzle.puzzle, oldCapture);
+    assert.equal(old.puzzle.color, "black");
+
+    browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
+    const page = await browser.newPage();
+    await page.goto(origin);
+    let loseDelivery;
+    const acceptedWithoutDelivery = new Promise(resolve => { loseDelivery = resolve; });
+    await page.route(moveRoute, async (route) => {
+      const request = route.request().postDataJSON();
+      const response = await route.fetch();
+      const accepted = await response.json();
+      await route.abort();
+      loseDelivery({ request, accepted, status: response.status() });
+    }, { times: 1 });
+    await move(page, ["g4", "h3"], "black");
+    const accepted = await acceptedWithoutDelivery;
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.accepted));
+    assert.equal(accepted.accepted.step, 2);
+    const { dataset, play } = accepted.request;
+    const acceptedKey = ["study", dataset, "move", play, 0, "g4h3"];
+    await until(async () => (await journal(page)).some(key => JSON.stringify(key) === JSON.stringify(acceptedKey)));
+
+    // Seed a persisted predecessor command that never reached the writer, and
+    // another controller's command that this Study mount has no authority over.
+    const stale = { kind: "move", intent: { dataset, play, step: 2, played: "e8d8" }, issuedFen: accepted.accepted.fen };
+    const staleKey = ["study", dataset, "move", play, 2, "e8d8"];
+    const unrelated = { kind: "move", intent: { dataset, play: play + 1, step: 0, played: null } };
+    const unrelatedKey = ["tactics", dataset, "move", play + 1, 0, "reveal"];
+    await journal(page, [[staleKey, stale], [unrelatedKey, unrelated]]);
+
+    await stop(server);
+    execFileSync(candidate, ["migrate-games", db], { timeout: 15000 });
+    const dryRun = execFileSync(candidate, ["repair-captured-puzzles", db, "dry-run"], { timeout: 15000 });
+    const manifest = JSON.parse(dryRun);
+    assert.equal(manifest.complete, false);
+    assert.equal(manifest.entries[0].active.step, 2);
+    await writeFile(manifestPath, dryRun);
+    const repair = JSON.parse(execFileSync(candidate, ["repair-captured-puzzles", db, "apply", manifestPath], { timeout: 15000 }));
+    assert.equal(repair.length, 4);
+    const corrected = manifest.entries.map(entry => entry.corrected);
+    assert.equal(await serve(candidate, new URL(origin).port), origin);
+    assert.equal(await readStudy(), null);
+
+    const recovery = [];
+    let staleTransient = true;
+    await page.route(moveRoute, async (route) => {
+      const body = route.request().postDataJSON();
+      if (body.step === 2 && staleTransient) {
+        staleTransient = false;
+        recovery.push({ body, status: 503 });
+        return route.fulfill({ status: 503, json: { error: "Temporary repair-test delivery failure" } });
+      }
+      const response = await route.fetch();
+      recovery.push({ body, status: response.status(), json: await response.json() });
+      await route.fulfill({ response });
+    });
+    await page.reload();
+    await page.getByText("Temporary repair-test delivery failure").waitFor();
+    assert.deepEqual(recovery, [
+      { body: accepted.request, status: 200, json: accepted.accepted },
+      { body: stale.intent, status: 503 },
+    ]);
+    assert.deepEqual(await journal(page), [staleKey, unrelatedKey]);
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await until(async () => recovery.length === 3);
+    assert.deepEqual(recovery[2].body, stale.intent);
+    assert.equal(recovery[2].status, 409);
+    assert.equal(recovery[2].json.code, "stale_attempt");
+    await until(async () => JSON.stringify(await journal(page)) === JSON.stringify([unrelatedKey]));
+
+    let next;
+    await until(async () => (next = await readStudy()) !== null);
+    assert.ok(corrected.some(item => item.puzzle === next.puzzle.puzzle));
+    assert.equal(next.puzzle.puzzle, corrected[0].puzzle);
+    assert.equal(next.puzzle.fen, corrected[0].route.fen);
+    assert.equal(next.puzzle.color, "white");
+    assert.equal(next.puzzle.step, 0);
+    assert.notEqual(next.attempt, old.attempt);
+    console.log("Verified mounted Study replay of an old intermediate receipt, transient journal retention, permanent invalidation, and corrected issuance after schema-37 repair.");
+  } finally {
+    await browser?.close();
+    await stop(server);
+    await rm(arena, { recursive: true, force: true });
+  }
+}
+
+qualify().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

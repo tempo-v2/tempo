@@ -2,7 +2,10 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, fileText, readView } from "./api.js";
 import { pendingTacticCapture, resolveTacticCapture, saveTacticCapture } from "./puzzle-journal.js";
 
-const rejectedDraft = new Set(["capture_invalid", "capture_lookup_failed", "pgn_payload_too_large"]);
+const rejectedDraft = new Set([
+  "capture_invalid", "capture_lookup_failed", "capture_setup_mismatch",
+  "capture_inconclusive", "capture_retired", "pgn_payload_too_large",
+]);
 const importFormats = {
   generic_pgn: "Generic PGN",
   chess_com_puzzle: "Chess.com puzzle",
@@ -12,6 +15,7 @@ const importFormats = {
 export function TacticCapture({ onSaved, onClose }) {
   const dialog = useRef(null);
   const editor = useRef(null);
+  const optionsPanel = useRef(null);
   const fileRead = useRef(null);
   const preview = useRef(null);
   const previewRunning = useRef(null);
@@ -32,6 +36,7 @@ export function TacticCapture({ onSaved, onClose }) {
   const [reading, setReading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [verification, setVerification] = useState(null);
   const [focus, setFocus] = useState(0);
 
   const isId = /^[a-zA-Z0-9]{5}$/.test(input.trim());
@@ -110,6 +115,7 @@ export function TacticCapture({ onSaved, onClose }) {
     fileRead.current?.abort();
     setReading(false);
     setInput(value);
+    setVerification(null);
     setError("");
     setNotice("");
   }
@@ -120,9 +126,10 @@ export function TacticCapture({ onSaved, onClose }) {
     const current = new AbortController();
     fileRead.current = current;
     setReading(true);
+    setVerification(null);
     setError("");
     setNotice("");
-    const read = fileText(event, setInput, setError, current.signal);
+    const read = fileText(event, setInput, setError, current.signal, 1);
     event.target.value = "";
     try { await read; }
     finally {
@@ -138,14 +145,15 @@ export function TacticCapture({ onSaved, onClose }) {
     if (sending.current || previewRunning.current || waitingForOptions || reading || !dataset || !input.trim()) return;
     sending.current = true;
     setBusy(true);
+    setVerification(null);
     setError("");
     preview.current?.abort();
     const command = pending ?? {
       dataset, request: crypto.randomUUID(),
       input: isId ? { id: input.trim(), name } : {
         pgn: input, name, puzzle_url: url,
-        format: optionsOpen ? format : formatChoice,
-        first_move_is_setup: optionsOpen ? setup : setupChoice,
+        format: formatChoice,
+        first_move_is_setup: setupChoice,
       },
     };
     try {
@@ -176,6 +184,10 @@ export function TacticCapture({ onSaved, onClose }) {
           await resolveTacticCapture(command);
           setPending(null);
           if (failure.code === "capture_dataset_changed") setDataset(null);
+          if (failure.verification) {
+            setVerification(failure.verification);
+            optionsPanel.current.open = true;
+          }
         } catch (journalFailure) {
           setError(journalFailure.message);
           return;
@@ -202,14 +214,14 @@ export function TacticCapture({ onSaved, onClose }) {
         <textarea id="capture-paste" ref={editor} required rows={5} value={input} spellCheck={false}
           onChange={(event) => changeInput(event.target.value)} />
         <label>Upload puzzle PGN<input type="file" accept=".pgn,text/plain" onChange={upload} /></label>
-        <details onToggle={(event) => setOptionsOpen(event.currentTarget.open)}>
+        <details ref={optionsPanel} onToggle={(event) => setOptionsOpen(event.currentTarget.open)}>
           <summary>Import options</summary>
           <div className="puzzle-import-fields">
             <label>Puzzle name (optional)<input value={name} maxLength={160} onChange={(event) => setName(event.target.value)} /></label>
             {!isId && <>
               <label>Puzzle URL (optional)<input value={url} inputMode="url" maxLength={2048} onChange={(event) => setUrl(event.target.value)} /></label>
-              <label>Import format<select value={format ?? ""} onChange={(event) => setFormatChoice(event.target.value)}>
-                <option value="" disabled>Automatic</option>
+              <label>Import format<select value={format ?? ""} onChange={(event) => setFormatChoice(event.target.value || null)}>
+                <option value="">Automatic</option>
                 {Object.entries(importFormats).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select></label>
               {format === null && (input.trim() || url.trim()) && !pending && <p role="status">
@@ -217,6 +229,10 @@ export function TacticCapture({ onSaved, onClose }) {
               </p>}
               {setup !== null && <label className="checkbox-label"><input type="checkbox" checked={setup}
                 onChange={(event) => setSetupChoice(event.target.checked)} /> First move is setup</label>}
+              {verification?.verdict === "inconclusive" && setupChoice === null && <button type="button"
+                onClick={() => { setSetupChoice(false); setVerification(null); setError(""); }}>
+                Confirm solver moves first
+              </button>}
             </>}
           </div>
         </details>
@@ -225,6 +241,15 @@ export function TacticCapture({ onSaved, onClose }) {
         <button type="button" onClick={() => setLoadRetry((value) => value + 1)}>Retry opening Capture</button>
       </p>}
       {error && <p className="error" role="alert">{error}</p>}
+      {verification?.proposed && <div className="puzzle-import-fields">
+        {verification.current && <p>Submitted start: {verification.current.solver} to play {verification.current.move_uci}</p>}
+        <p>Proposed start: {verification.proposed.solver} to play {verification.proposed.move_uci}</p>
+        <button type="button" disabled={settingsLocked} onClick={() => {
+          setSetupChoice(verification.proposed.setup);
+          setVerification(null);
+          setError("");
+        }}>Use proposed start</button>
+      </div>}
       <div className="controls">
         <button className="primary" disabled={busy || checking || waitingForOptions || reading || !dataset || !input.trim()}>
           {busy ? "Saving…" : pending ? "Retry save" : "Save puzzle"}
