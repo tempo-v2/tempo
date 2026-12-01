@@ -139,7 +139,7 @@ export async function recoverPuzzleActions(scope, {
     try { saved = await predecessor.save(); }
     catch (error) { onFailure(error, predecessor.command); predecessor = null; return; }
     clearPredecessor();
-    if (!signal.aborted) return deliver(saved);
+    if (!signal.aborted) return saved ? deliver(saved) : true;
   }
   if (signal.aborted) return;
   if (active) {
