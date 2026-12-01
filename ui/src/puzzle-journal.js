@@ -51,12 +51,12 @@ function commandKey(scope, command) {
 
 export async function savePuzzleCommand(scope, command, guardDecision = false) {
   const key = commandKey(scope, command);
-  let admitted = !guardDecision;
+  let saved = guardDecision ? undefined : command;
   await pending("readwrite", (store, transaction) => {
     if (guardDecision) {
-      admitStudyDecision(store, key.slice(0, 5), key, () => {
-        store.put(command, key);
-        admitted = true;
+      admitStudyDecision(store, key.slice(0, 5), key, retained => {
+        if (!retained) store.put(command, key);
+        saved = retained ?? command;
       });
       return;
     }
@@ -73,7 +73,8 @@ export async function savePuzzleCommand(scope, command, guardDecision = false) {
       }
     };
   });
-  if (!admitted) throw new SavedStudyDecision();
+  if (!saved) throw new SavedStudyDecision();
+  return saved;
 }
 
 export function resolvePuzzleCommand(scope, command) {

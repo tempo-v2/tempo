@@ -339,7 +339,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     }
   }
   async function loadNext(payload) {
-    await adoptView(await requestNext(payload));
+    let view;
+    try {
+      view = await requestNext(payload);
+    } catch (error) {
+      if (error.code === "stale_dataset") retry.current = resumeStudy;
+      throw error;
+    }
+    await adoptView(view);
   }
   async function loadOpeningNext(leave) {
     retry.current = () => loadOpeningNext(leave);
@@ -546,13 +553,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     if (waiting.current) return;
     const intent = answerIntent({ attempt: card.attempt, dataset: card.dataset, played });
     run(async () => {
-      await saveAnswer(intent);
+      const saved = await saveAnswer(intent);
       if (played) {
         const board = new Chess(card.fen);
         sounds.play(moveCue(play(board, played), board));
         setSubmitted({ key: attemptKey, move: played });
       }
-      const result = await deliverAnswer(intent, card.fen);
+      const result = await deliverAnswer(saved, card.fen);
       if (!mounted.current) return;
       if (!result) {
         setSubmitted(null);

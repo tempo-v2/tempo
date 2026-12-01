@@ -152,12 +152,12 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     const intent = { dataset: view.dataset, play: view.play, step: view.step, played };
     void run(async () => {
       const command = { kind: "move", intent, issuedFen: view.fen };
-      await savePuzzleCommand(scope, command, scope === "study");
+      const saved = await savePuzzleCommand(scope, command, scope === "study");
       if (played) {
         const board = new Chess(view.fen);
         sounds.play(moveCue(play(board, played), board));
       }
-      const next = await deliverPuzzleCommand(scope, command);
+      const next = await deliverPuzzleCommand(scope, saved);
       const current = currentView.current;
       if (!mounted.current || current.dataset !== intent.dataset || current.play !== intent.play ||
           current.step !== intent.step || current.result !== null) return;

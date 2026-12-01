@@ -217,13 +217,15 @@ export function deliverOpeningAction(entry, recovering = false) {
 
 export function openingActionDelivery(intent, card) {
   const { index, phase, prompts, role, guide } = card.opening;
-  const entry = { version: 2, intent, issued: {
+  let entry = { version: 2, intent, issued: {
     index, phase, prompts, role, guide, fen: card.fen,
   } };
   let saved = false;
   return async () => {
     if (!saved) {
-      const status = await saveOpeningAction(entry);
+      const result = await saveOpeningAction(entry);
+      entry = result.saved;
+      const { status } = result;
       if (status === "settled") return settledOpeningLeave;
       if (status === "handoff") return null;
       saved = true;

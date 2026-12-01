@@ -74,21 +74,27 @@ export function admitStudyDecision(store, prefix, key, admit) {
   const match = store.getAllKeys(journalRange(prefix), 1);
   match.onsuccess = () => {
     const [existing] = match.result;
-    if (!existing || indexedDB.cmp(existing, key) === 0) admit();
+    if (!existing) {
+      admit();
+    } else if (indexedDB.cmp(existing, key) === 0) {
+      const retained = store.get(existing);
+      retained.onsuccess = () => admit(retained.result);
+    }
   };
 }
 
 export async function saveAnswer(intent) {
   const key = identity(intent);
-  let admitted = false;
+  let saved;
   await journal(["pending"], "readwrite", tx => {
     const store = tx.objectStore("pending");
-    admitStudyDecision(store, key.slice(0, 2), key, () => {
-      store.put(intent, key);
-      admitted = true;
+    admitStudyDecision(store, key.slice(0, 2), key, retained => {
+      if (!retained) store.put(intent, key);
+      saved = retained ?? intent;
     });
   });
-  if (!admitted) throw new SavedStudyDecision();
+  if (!saved) throw new SavedStudyDecision();
+  return saved;
 }
 
 export function resolveAnswer(intent) {
@@ -159,10 +165,12 @@ export async function saveOpeningAction(entry) {
   }
   const prefix = key.slice(0, 4);
   let status;
+  let saved = entry;
   await journal(["metadata"], "readwrite", tx => {
     const store = tx.objectStore("metadata");
-    const save = () => admitStudyDecision(store, prefix, key, () => {
-      store.put(entry, key);
+    const save = () => admitStudyDecision(store, prefix, key, retained => {
+      if (!retained) store.put(entry, key);
+      saved = retained ?? entry;
       status = "pending";
     });
     if (intent.action.kind !== "leave") {
@@ -185,7 +193,7 @@ export async function saveOpeningAction(entry) {
     };
   });
   if (!status) throw new SavedStudyDecision();
-  return status;
+  return { status, saved };
 }
 
 export function hasPendingOpeningAction(intent) {
