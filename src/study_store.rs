@@ -13,7 +13,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
     }
     let row = db
         .query_row(
-            "SELECT a.id,c.kind,c.title,c.color,c.fen,a.result,a.submission,c.played_move
+            "SELECT a.id,c.kind,c.title,c.color,c.fen,a.result,a.submission
          FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id",
             [],
             |r| {
@@ -25,46 +25,45 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
                 ))
             },
         )
         .optional()?;
-    row.map(
-        |(attempt, kind, title, color, fen, result, submission, played_in_game)| {
-            // Openings have exactly one consumer: the contextual opening exercise.
-            ensure!(kind == "tactic", Conflict::Attempt);
-            let activity = if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
-                Activity::FullLine {
-                    result: (),
-                    puzzle: crate::full_line_store::resume(db, play)?,
-                }
-            } else {
-                Activity::SingleAnswer {
-                    result: result
-                        .as_deref()
-                        .map(|saved| {
-                            serde_json::from_str::<AnswerReceipt>(saved)?.view(
-                                &fen,
-                                submission.as_deref(),
-                                played_in_game,
-                            )
-                        })
-                        .transpose()?,
-                }
-            };
-            Ok(Review {
-                attempt,
-                dataset: crate::db::dataset(db)?,
-                kind,
-                title,
-                color,
-                legal: chess::legal(&chess::position(&fen)?),
-                fen,
-                activity,
-            })
-        },
-    )
+    row.map(|(attempt, kind, title, color, fen, result, submission)| {
+        // Openings have exactly one consumer: the contextual opening exercise.
+        ensure!(kind == "tactic", Conflict::Attempt);
+        let activity = if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
+            Activity::FullLine {
+                result: (),
+                puzzle: crate::full_line_store::resume(db, play)?,
+            }
+        } else {
+            Activity::SingleAnswer {
+                result: result
+                    .as_deref()
+                    .map(|saved| {
+                        accepted_view(
+                            db,
+                            attempt,
+                            serde_json::from_str(saved)?,
+                            &fen,
+                            submission.as_deref(),
+                        )
+                    })
+                    .transpose()?,
+            }
+        };
+        Ok(Review {
+            attempt,
+            dataset: crate::db::dataset(db)?,
+            kind,
+            title,
+            color,
+            legal: chess::legal(&chess::position(&fen)?),
+            fen,
+            activity,
+        })
+    })
     .transpose()
 }
 
@@ -243,58 +242,42 @@ pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerSta
         return Err(Conflict::FullSolution.into());
     }
     reject_external_assessment(db, input.attempt)?;
-    type IssuedRow = (
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        Option<String>,
-    );
-    let (card, submission, accepted, fen, answers, played_in_game): IssuedRow = db
+    let (submission, accepted, fen): (Option<String>, Option<String>, String) = db
         .query_row(
-            "SELECT a.card_id,a.submission,a.result,c.fen,coalesce(a.issued_answers,c.answers),c.played_move
+            "SELECT a.submission,a.result,c.fen
              FROM attempts a JOIN cards c ON c.id=a.card_id WHERE a.id=?1",
             [input.attempt],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
         .ok_or(Conflict::Attempt)?;
     if let Some(saved) = accepted {
         let receipt: AnswerReceipt = serde_json::from_str(&saved)?;
         receipt.verify(&fen, submission.as_deref(), &input.action)?;
-        return Ok(AnswerState::Replayed(receipt.view(
+        return Ok(AnswerState::Replayed(accepted_view(
+            db,
+            input.attempt,
+            receipt,
             &fen,
             submission.as_deref(),
-            played_in_game,
         )?));
     }
-    ensure!(
-        db.query_row(
-            "SELECT kind='tactic' FROM cards WHERE id=?1",
-            [&card],
-            |r| r.get::<_, bool>(0)
-        )?,
-        Conflict::Attempt
-    );
-    let active = state(db)?;
-    ensure!(active == Some(input.attempt), Conflict::Attempt);
+    ensure!(state(db)? == Some(input.attempt), Conflict::Attempt);
     let action = input.action.canonical(&fen)?;
+    let (card, answers): (String, String) = db
+        .query_row(
+            "SELECT a.card_id,coalesce(a.issued_answers,c.answers) FROM attempts a
+             JOIN cards c ON c.id=a.card_id WHERE a.id=?1 AND c.kind='tactic'",
+            [input.attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Conflict::Attempt)?;
     let answers: Vec<String> = serde_json::from_str(&answers)?;
     Ok(AnswerState::Pending(IssuedAnswer {
         card,
         fen,
         answers,
-        played_in_game,
         action,
     }))
 }
@@ -318,5 +301,25 @@ pub fn accept_answer(
         "UPDATE attempts SET result=?1 WHERE id=?2",
         params![serde_json::to_string(&receipt)?, input.attempt],
     )?;
-    receipt.view(&issued.fen, None, issued.played_in_game)
+    receipt.view(&issued.fen, None, None)
+}
+
+fn accepted_view(
+    db: &Connection,
+    attempt: i64,
+    receipt: AnswerReceipt,
+    fen: &str,
+    submission: Option<&str>,
+) -> Result<AcceptedView> {
+    let archived = if matches!(receipt, AnswerReceipt::Versioned { .. }) {
+        db.query_row(
+            "SELECT played_in_game FROM study_answer_archive WHERE attempt=?1",
+            [attempt],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    receipt.view(fen, submission, archived)
 }

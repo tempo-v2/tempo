@@ -20,7 +20,7 @@ const piano = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "
 const knights = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5", "e1g1", "d7d6", "b1c3"];
 const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6", "c1e3"];
 const exercisePath = "**/api/study/opening-line";
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "drill"];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "drill"];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -225,6 +225,76 @@ async function journey(browser, name, mobile) {
       if (view?.kind === "opening" && view.activity_mode !== "opening_line") wrongViews.push(view);
     });
     try {
+      if (name === "recovery-isolation") {
+        const issued = await api("study/next", { after: null });
+        const foreign = "another-dataset";
+        const pending = [
+          { version: 1, dataset: foreign, attempt: 990000, action: { kind: "reveal" } },
+          { version: 1, dataset: issued.dataset, attempt: 990001, action: { kind: "reveal" } },
+        ];
+        const journal = intents => page.evaluate(intents => new Promise((resolve, reject) => {
+          const request = indexedDB.open("tempo-study-answer-journal", 1);
+          request.onupgradeneeded = () => {
+            request.result.createObjectStore("pending");
+            request.result.createObjectStore("metadata");
+          };
+          request.onerror = () => reject(request.error);
+          request.onsuccess = () => {
+            const db = request.result;
+            const tx = db.transaction("pending", intents ? "readwrite" : "readonly");
+            const store = tx.objectStore("pending");
+            const read = intents ? null : store.getAll();
+            for (const intent of intents ?? []) store.put(intent, [intent.dataset, intent.attempt, "reveal"]);
+            tx.oncomplete = () => { db.close(); resolve(read?.result); };
+            tx.onabort = () => reject(tx.error);
+          };
+        }), intents);
+        await page.route("**/journal-fixture", intercepted => intercepted.fulfill({ body: "<html>Fixture</html>", contentType: "text/html" }));
+        await page.goto(origin + "/journal-fixture");
+        await journal(pending);
+        const delivered = [];
+        let releaseFailure, observedDelivery;
+        const held = new Promise(resolve => { releaseFailure = resolve; });
+        const starting = new Promise(resolve => { observedDelivery = resolve; });
+        await page.route("**/api/study/answer", async intercepted => {
+          delivered.push(intercepted.request().postDataJSON());
+          observedDelivery();
+          if (delivered.length === 1) {
+            await held;
+            return intercepted.fulfill({ status: 503, json: { error: "Test delivery unavailable" } });
+          }
+          return intercepted.continue();
+        });
+        try {
+          await page.goto(origin);
+          const startDeadline = AbortSignal.timeout(5000);
+          await Promise.race([starting, new Promise((_, reject) => {
+            startDeadline.addEventListener("abort", () => reject(new Error("Scoped background recovery did not start")));
+          })]);
+          await ready(page, "Your move");
+          await playPrefix(page, route[0], mobile);
+          await ready(page, "Your move");
+          await sameBoard(page, position(route, 2));
+          assert.deepEqual(delivered, [{ dataset: issued.dataset, attempt: 990001, played: null }]);
+          assert.equal(snapshot(database).grades, initial.grades);
+          assert.equal(snapshot(database).coverage, initial.coverage + 1);
+        } finally {
+          releaseFailure();
+        }
+        await button(page, "Retry saved command").waitFor();
+        assert.deepEqual((await journal()).sort((a, b) => a.attempt - b.attempt), pending);
+        await sameBoard(page, position(route, 2));
+        const terminal = page.waitForResponse(response => response.url().endsWith("/api/study/answer") && response.status() === 409);
+        await button(page, "Retry saved command").click();
+        await terminal;
+        await button(page, "Retry saved command").waitFor({ state: "hidden" });
+        assert.deepEqual(await journal(), [pending[0]]);
+        assert.deepEqual(delivered, Array(2).fill({ dataset: issued.dataset, attempt: 990001, played: null }));
+        assert.equal(snapshot(database).grades, initial.grades);
+        assert.deepEqual(forbidden, []);
+        assert.deepEqual(faults, []);
+        return;
+      }
       await page.goto(origin);
       await page.getByRole("heading", { name: "Context qualification · White", exact: true }).waitFor();
       if (name === "drill") {

@@ -74,9 +74,13 @@ query!(
     Tactics,
     |db, after| catalog::tactics(db, &after)
 );
-query!(capture_context, (), Value, CaptureContext, |db, ()| Ok(
-    json!({"dataset":db::dataset(db)?})
-));
+query!(
+    application_context,
+    (),
+    Value,
+    ApplicationContext,
+    |db, ()| Ok(json!({"dataset":db::dataset(db)?}))
+);
 query!(
     pack_index,
     (),

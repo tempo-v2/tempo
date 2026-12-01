@@ -130,11 +130,16 @@ async function mounted(browser, surface, fixture, test) {
       if (pathname === "/api/study/game-departure" && fixture.card?.activity_mode === "opening_line")
         return fixture.departure ? fixture.departure(route) : route.fulfill({ body: "null", contentType: "application/json" });
       if (pathname === "/api/study") return fixture.current ? fixture.current(route) : route.fulfill({ json: fixture.card });
+      if (pathname === "/api/study/opening-handoff") {
+        return fixture.handoff ? fixture.handoff(route) : route.fulfill({ json: Boolean(fixture.card) });
+      }
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
       } });
       if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { delay_ms: fixture.delayMs ?? 100 } });
-      if (pathname === "/api/tactics/capture-context") return route.fulfill({ json: { dataset } });
+      if (["/api/context", "/api/tactics/capture-context"].includes(pathname)) {
+        return route.fulfill({ json: { dataset: fixture.contextDataset ?? dataset } });
+      }
       if (pathname === "/api/tactics/packs") return route.fulfill({ json: { dataset, revision: "feedback-v1", themes: [] } });
       if (pathname === "/api/tactics/plays/11" && fixture.pack) return route.fulfill({ json: fixture.pack });
       if (pathname === "/api/tactics/packs/hangingPiece" && fixture.openTactics) return route.fulfill({ json: null });
@@ -153,6 +158,24 @@ async function mounted(browser, surface, fixture, test) {
   } finally {
     await context.close();
   }
+}
+
+function writeStudyJournal(page, store, key, value) {
+  return page.evaluate(({ store, key, value }) => new Promise((resolve, reject) => {
+    const request = indexedDB.open("tempo-study-answer-journal", 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("pending");
+      request.result.createObjectStore("metadata");
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction(store, "readwrite");
+      tx.objectStore(store).put(value, key);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => reject(tx.error);
+    };
+  }), { store, key, value });
 }
 
 function openingCard(fen, role = "scheduled") {
@@ -219,6 +242,164 @@ async function trackOpeningMotion(page, checkViewport = false) {
 }
 
 const cases = [
+  ...["next", "another_tab"].map(source => [`matching_answer_after_${source}`, async (browser, surface) => {
+    const held = Promise.withResolvers();
+    const fixture = { card: source === "next" ? null : single(), posts: {
+      "/api/study/next": async route => {
+        await held.promise;
+        fixture.card = single();
+        return route.fulfill({ json: fixture.card });
+      },
+      "/api/study/answer": (route, intent) => {
+        assert.deepEqual(intent, { dataset, attempt: 7, played: "c2b4" });
+        fixture.card = single(singleResult());
+        return route.fulfill({ json: fixture.card.result });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      if (source === "next") await page.waitForFunction(() => [...document.querySelectorAll("button")]
+        .some(button => button.textContent === "Check deck"));
+      else await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      try {
+        await writeStudyJournal(page, "pending", [dataset, 7, "c2b4"],
+          { version: 1, dataset, attempt: 7, action: { kind: "play", move: "c2b4" } });
+      } finally {
+        held.resolve();
+      }
+      if (source === "another_tab") {
+        await button(page, "Reveal answer").click();
+        await page.getByText("A command for this Study decision is already saved.", { exact: false }).waitFor();
+        assert.equal(writes.length, 0, "A competing command must be rejected by journal admission");
+        await button(page, "Retry").click();
+      }
+      await feedback(page, nb4, 0);
+      const answer = ["/api/study/answer", { dataset, attempt: 7, played: "c2b4" }];
+      assert.deepEqual(writes, source === "next" ? [["/api/study/next", { dataset, after: null }], answer] : [answer]);
+    });
+  }]),
+  ["same_opening_action_keeps_the_retained_envelope", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const intent = { dataset, run: card.opening.run, revision: card.opening.revision, action: { kind: "reveal" } };
+    const fixture = { card, posts: {
+      "/api/study/opening-line": (route, posted) => {
+        assert.deepEqual(posted, intent);
+        fixture.card = single(singleResult());
+        return route.fulfill({ json: { ...intent, view: { historical: true } } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "metadata", ["opening-line-v1", dataset, intent.run, intent.revision, "reveal", ""],
+        { version: 1, intent });
+      await button(page, "Reveal answer").click();
+      await feedback(page, nb4, 0);
+      assert.deepEqual(writes, [["/api/study/opening-line", intent]]);
+    });
+  }],
+  ["next_refreshes_context_after_dataset_change", async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const fixture = { card: null, posts: {
+      "/api/study/next": (route, intent) => {
+        if (intent.dataset === dataset) {
+          fixture.contextDataset = replacement;
+          return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+        }
+        assert.equal(intent.dataset, replacement);
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Retry").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes, [["/api/study/next", { dataset, after: null }],
+        ["/api/study/next", { dataset: replacement, after: null }]]);
+      assert.equal(reads.filter(path => path === "/api/context").length, 2);
+    });
+  }],
+  ...[
+    ["answer", "/api/study/answer", single()],
+    ["puzzle", "/api/study/puzzle-move", studyPuzzle(puzzle(nb4))],
+    ["opening", "/api/study/opening-line", openingCard(new Chess().fen())],
+  ].map(([kind, endpoint, card]) => [`stale_${kind}_refreshes_an_empty_current`, async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const fixture = { card, posts: {
+      [endpoint]: route => {
+        fixture.card = null;
+        fixture.contextDataset = replacement;
+        return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+      },
+      "/api/study/next": (route, intent) => {
+        assert.equal(intent.dataset, replacement);
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Reveal answer").click();
+      await button(page, "Check deck").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes.map(([route]) => route), [endpoint, "/api/study/next"]);
+      assert.equal(reads.filter(route => route === "/api/context").length, 1);
+    });
+  }]),
+  ["background_handoff_keeps_current_reader_available", async (browser, surface) => {
+    const held = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const fixture = { card: single(), openTactics: true, handoff: async route => {
+      pending.resolve();
+      await held.promise;
+      return route.fulfill({ json: true }).catch(() => {});
+    } };
+    await mounted(browser, surface, fixture, async ({ page, reads }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const deadline = AbortSignal.timeout(4000);
+      try {
+        await Promise.race([pending.promise, new Promise((_, reject) => {
+          deadline.addEventListener("abort", () => reject(new Error("The addressed handoff read did not start")));
+        })]);
+        await button(page, "Tactics").click();
+        await button(page, "Study").click();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.equal(reads.filter(path => path === "/api/study").length, 2);
+      } finally {
+        held.resolve();
+      }
+    });
+  }],
+  ["leave_ack_is_newer_than_an_empty_next", async (browser, surface) => {
+    let next = 0;
+    const fixture = { card: null, posts: {
+      "/api/study/next": route => {
+        next += 1;
+        if (next === 1) return route.fulfill({ json: null });
+        if (next === 2) return route.abort();
+        fixture.card = single();
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Check deck").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
+      await page.evaluate(() => {
+        const remove = IDBObjectStore.prototype.delete;
+        IDBObjectStore.prototype.delete = function (key) {
+          const request = remove.call(this, key);
+          if (Array.isArray(key) && key[0] === "opening-line-next-v1") this.transaction.abort();
+          return request;
+        };
+        window.dispatchEvent(new Event("focus"));
+      });
+      await page.getByRole("alert").waitFor();
+      assert.equal(writes.length, 2, "The new Leave needs a Next of its own");
+      await button(page, "Retry").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes, Array(3).fill(["/api/study/next", { dataset, after: null }]));
+    });
+  }],
+
   ...["normal", "slow", "automatic", "automatic_long", "automatic_glide_change"].map(mode => [`opening_trajectory_${mode}`, async (browser, surface) => {
     const compact = mode === "automatic_long";
     const automatic = mode.startsWith("automatic");

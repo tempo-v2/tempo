@@ -548,6 +548,24 @@ fn replay(db: &Connection, input: &Command) -> Result<Option<Value>> {
     .transpose()
 }
 
+pub(crate) fn require_accepted_leave(db: &Connection, step: StepQuery) -> Result<()> {
+    ensure!(step.run > 0 && step.revision >= 0, Conflict::Attempt);
+    ensure!(step.dataset.len() <= 128, Conflict::Dataset);
+    study::check_dataset(Some(&step.dataset), &db::dataset(db)?)?;
+    let command = Command {
+        dataset: step.dataset,
+        run: step.run,
+        revision: step.revision,
+        action: serde_json::json!({"kind": "leave"}),
+    };
+    ensure!(
+        replay(db, &command)?
+            .is_some_and(|receipt| receipt.get("view").is_some_and(Value::is_null)),
+        Conflict::Attempt
+    );
+    Ok(())
+}
+
 pub fn apply(
     db: &Connection,
     input: Command,

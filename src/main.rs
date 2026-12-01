@@ -505,8 +505,8 @@ async fn save_tactic(
         .await
 }
 
-async fn capture_context(State(api): State<application::CaptureContext>) -> ViewResult {
-    api.capture_context().await
+async fn application_context(State(api): State<application::ApplicationContext>) -> ViewResult {
+    api.application_context().await
 }
 
 async fn prepare_book_misses(
@@ -714,6 +714,15 @@ async fn save_opening_playback_settings(
 
 async fn current(State(api): State<application::Current>) -> ViewResult {
     api.current().await
+}
+async fn opening_handoff(
+    State(api): State<application::OpeningHandoff>,
+    Query(step): Query<opening_line::StepQuery>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(step).await.into_response(),
+    )
 }
 async fn game_departure(
     State(api): State<application::GameDeparture>,
@@ -1272,7 +1281,8 @@ fn common_routes(app: &App) -> Router<App> {
             get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),
         )
         .route("/api/tactics", get(tactics))
-        .route("/api/tactics/capture-context", get(capture_context))
+        .route("/api/context", get(application_context))
+        .route("/api/tactics/capture-context", get(application_context))
         .route(
             "/api/tactics/capture-receipts/{request}",
             get(capture_receipt),
@@ -1299,6 +1309,7 @@ fn common_routes(app: &App) -> Router<App> {
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
+        .route("/api/study/opening-handoff", get(opening_handoff))
         .route("/api/study/game-departure", get(game_departure))
         .route("/api/study/counts", get(study_counts))
         .route(

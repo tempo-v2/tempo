@@ -5,7 +5,7 @@ import { ExerciseLayout } from "./exercise_layout.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { api } from "./api.js";
 import { ChessBoard, play, position } from "./board.jsx";
-import { isMove } from "./answer-journal.js";
+import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
 import { importPuzzleCommand, nextPuzzleCommand, resolvePuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 
@@ -82,7 +82,7 @@ function matchesMoveReply(value, { step, played }, afterFen, issuedFen) {
     position(solution, step).fen() === beforeFen;
 }
 
-async function deliver(scope, command, onAccepted) {
+export async function deliverPuzzleCommand(scope, command, onAccepted) {
   let reply = null;
   try {
     const url = command.kind === "start" ? "tactics/plays" : endpoint[scope];
@@ -99,14 +99,14 @@ async function deliver(scope, command, onAccepted) {
 
 async function sendPuzzleAction(scope, command, onAccepted) {
   await savePuzzleCommand(scope, command);
-  return deliver(scope, command, onAccepted);
+  return deliverPuzzleCommand(scope, command, onAccepted);
 }
 
 export async function recoverPuzzleActions(scope, onAccepted) {
   await importPuzzleCommand(scope);
   let entry;
   while ((entry = await nextPuzzleCommand(scope, entry?.key))) {
-    await deliver(scope, entry.command, onAccepted);
+    await deliverPuzzleCommand(scope, entry.command, onAccepted);
   }
 }
 
@@ -114,7 +114,7 @@ export function startPuzzle(intent, onAccepted) {
   return sendPuzzleAction("tactics", { kind: "start", intent }, onAccepted);
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, holdContinuation }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, blocked = false, holdContinuation }) {
   const [pending, setPending] = useState(false);
   const [issue, setIssue] = useState("");
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -140,6 +140,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
       await work();
       retry.current = null;
     } catch (error) {
+      if (error instanceof SavedStudyDecision) retry.current = onRefresh;
       if (mounted.current) setIssue(error.message);
     } finally {
       busy.current = false;
@@ -147,14 +148,18 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     }
   }
   function move(played) {
-    if (busy.current) return;
+    if (blocked || busy.current) return;
     const intent = { dataset: view.dataset, play: view.play, step: view.step, played };
-    if (played) {
-      const board = new Chess(view.fen);
-      sounds.play(moveCue(play(board, played), board));
-    }
+    let saved;
     void run(async () => {
-      const next = await sendPuzzleAction(scope, { kind: "move", intent, issuedFen: view.fen });
+      if (!saved) {
+        saved = await savePuzzleCommand(scope, { kind: "move", intent, issuedFen: view.fen }, scope === "study");
+        if (played) {
+          const board = new Chess(view.fen);
+          sounds.play(moveCue(play(board, played), board));
+        }
+      }
+      const next = await deliverPuzzleCommand(scope, saved);
       const current = currentView.current;
       if (!mounted.current || current.dataset !== intent.dataset || current.play !== intent.play ||
           current.step !== intent.step || current.result !== null) return;
@@ -179,7 +184,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
   const finished = view.result !== null;
   const solved = onSolved && view.result?.rating === "Good";
   useSuccessContinuation(solved ? JSON.stringify([view.dataset, view.play, view.step]) : null,
-    pending || Boolean(issue) || holdContinuation, onSolved);
+    blocked || pending || Boolean(issue) || holdContinuation, onSolved);
   // The receipt remains at the failed decision. Only its presentation applies
   // the shown answer; rendering or resuming this result never submits a move.
   const failed = view.result?.rating === "Again";
@@ -194,7 +199,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     legal={view.legal} identity={`${scope}/${view.dataset}/${view.play}/${view.step}`}
     lastMove={failed ? presentation.lastMove : lastMove} shapes={presentation?.shapes} promotionTarget={promotionTarget}
     onRejectedMove={() => sounds.play("illegal")}
-    onMove={finished ? undefined : move} locked={pending || Boolean(issue)} retainMoveOnLock={pending} />;
+    onMove={finished ? undefined : move} locked={blocked || pending || Boolean(issue)} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
     onClick={() => run(retry.current)}>Retry</button></span>;
   return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board}>
@@ -207,7 +212,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
         {retryControl}
       </ExerciseFeedback>
       : <div className="controls">
-        <button disabled={pending || Boolean(issue)} onClick={() => move(null)}>Reveal answer</button>
+        <button disabled={blocked || pending || Boolean(issue)} onClick={() => move(null)}>Reveal answer</button>
         {retryControl}
       </div>}
     {children}

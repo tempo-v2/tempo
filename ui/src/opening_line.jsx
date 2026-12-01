@@ -3,7 +3,7 @@ import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
   acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningAction, hasPendingOpeningLeave, isMove,
-  nextOpeningAction, resolveOpeningAction,
+  resolveOpeningAction,
   resolveOpeningLeave, saveOpeningAction,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
@@ -203,7 +203,7 @@ async function settleOpeningAction(entry, key, recovering) {
   return view?.opening.repertoire_label?.trim() ? view : undefined;
 }
 
-function deliverOpeningAction(entry, recovering = false) {
+export function deliverOpeningAction(entry, recovering = false) {
   const { dataset, run, revision, action } = entry.intent;
   const key = JSON.stringify([dataset, run, revision, action.kind, action.movement ?? ""]);
   let delivery = openingDeliveries.get(key);
@@ -215,31 +215,17 @@ function deliverOpeningAction(entry, recovering = false) {
   return delivery;
 }
 
-export async function recoverOpeningLeaveAcknowledgements() {
-  const hadAcceptedLeave = acceptedOpeningLeaves.size > 0;
-  for (const { intent } of acceptedOpeningLeaves.values()) await settleOpeningLeave(intent);
-  return hadAcceptedLeave;
-}
-
-export async function recoverOpeningActions() {
-  let handledLeave = false;
-  let entry;
-  while ((entry = await nextOpeningAction(entry))) {
-    const result = await deliverOpeningAction(entry, true);
-    if (result === null || result === settledOpeningLeave) handledLeave = true;
-  }
-  return handledLeave;
-}
-
 export function openingActionDelivery(intent, card) {
   const { index, phase, prompts, role, guide } = card.opening;
-  const entry = { version: 2, intent, issued: {
+  let entry = { version: 2, intent, issued: {
     index, phase, prompts, role, guide, fen: card.fen,
   } };
   let saved = false;
   return async () => {
     if (!saved) {
-      const status = await saveOpeningAction(entry);
+      const result = await saveOpeningAction(entry);
+      entry = result.saved;
+      const { status } = result;
       if (status === "settled") return settledOpeningLeave;
       if (status === "handoff") return null;
       saved = true;

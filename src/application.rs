@@ -435,10 +435,10 @@ impl SaveTactic {
     }
 }
 
-store_capability!(CaptureContext, Query<(), Value>, queries::capture_context, database);
+store_capability!(ApplicationContext, Query<(), Value>, queries::application_context, database);
 
-impl CaptureContext {
-    pub(super) async fn capture_context(&self) -> ViewResult {
+impl ApplicationContext {
+    pub(super) async fn application_context(&self) -> ViewResult {
         self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
@@ -945,6 +945,14 @@ store_capability!(Current, study_storage::Query<(), Option<study::Review>>, stud
 impl Current {
     pub(super) async fn current(&self) -> ViewResult {
         self.0.execute(()).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(OpeningHandoff, study_storage::Query<crate::opening_line::StepQuery, bool>, study_storage::opening_handoff, database);
+
+impl OpeningHandoff {
+    pub(super) async fn read(&self, step: crate::opening_line::StepQuery) -> ViewResult {
+        self.0.execute(step).await.map(json_view).map_err(ApiError)
     }
 }
 
