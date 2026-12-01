@@ -20,6 +20,7 @@ const packsUrl = "tactics/packs";
 const playsUrl = "tactics/plays";
 const startingPosition = position({ moves: [] });
 const moveDecision = ({ dataset, play, step }) => JSON.stringify([dataset, play, step]);
+const moveEnvelope = ({ dataset, play, step, played }) => JSON.stringify([dataset, play, step, played]);
 const matchesPlay = (address, view) => address?.dataset === view.dataset && address.play === view.play &&
   (address.step === undefined || address.step === view.step);
 
@@ -141,7 +142,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   }
   function deliverRecovered(command, onAccepted) {
     if (command.kind !== "move") return deliverPuzzleCommand("tactics", command, onAccepted);
-    const key = JSON.stringify([moveDecision(command.intent), command.intent.played]);
+    const key = moveEnvelope(command.intent);
     const pending = deliveringMoves.current.get(key);
     if (pending) return pending;
     const delivery = deliverPuzzleCommand("tactics", command, onAccepted).finally(() => deliveringMoves.current.delete(key));
@@ -192,9 +193,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       let recoveredStart = null;
       let restoredStart = false;
       let failure = null;
-      let unavailable = null;
-      let checkedActive = false;
       const moves = new Set();
+      const attemptedMoves = new Map();
       const savedPlay = saved?.dataset && Number.isSafeInteger(saved.play) && saved.play > 0 ? saved : null;
       const start = typeof saved?.dataset === "string" && typeof saved.revision === "string" &&
         typeof saved.request === "string" && /^[a-f0-9-]{36}$/i.test(saved.request) ? saved : null;
@@ -216,18 +216,39 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         return displayed;
       }
-      let active = await readPlay(savedPlay);
+      function deliverThisPass(command, onAccepted) {
+        if (command.kind !== "move") return deliverRecovered(command, onAccepted);
+        const key = moveEnvelope(command.intent);
+        const attempted = attemptedMoves.get(key);
+        if (attempted) return attempted;
+        const delivery = deliverRecovered(command, onAccepted);
+        attemptedMoves.set(key, delivery);
+        return delivery;
+      }
+      async function activateRecovered(play) {
+        if (request.signal.aborted) return;
+        const basis = catalogBasis.current;
+        if (!play || (basis && basis.dataset !== play.dataset)) return showRecoveredPlay(null);
+        try {
+          await activatePuzzle(play, { signal: request.signal, publish: showRecoveredPlay, deliverCommand: deliverThisPass });
+          return currentView.current;
+        } catch (error) {
+          failure ??= error;
+          if (!play.result) moves.add(moveDecision(play));
+          return currentView.current;
+        }
+      }
+      const active = await readPlay(savedPlay);
       if (request.signal.aborted) return;
       if (savedPlay) {
-        active = showRecoveredPlay(active);
-        setCheckingDecision(active && !active.result ? moveDecision(active) : null);
-        if (!active && !saved.request) {
+        const displayed = await activateRecovered(active);
+        if (!request.signal.aborted && !displayed && !saved.request) {
           savePackSession(Number.isSafeInteger(saved.band) ? { ...saved, play: null } : null);
         }
       }
       function publishRecovery() {
         if (request.signal.aborted) return;
-        setRecoveryIssue(failure && { message: failure.message, moves: new Set(moves), unavailable, retry: startRecovery });
+        setRecoveryIssue(failure && { message: failure.message, moves: new Set(moves), retry: startRecovery });
       }
       const onAccepted = (reply, command) => {
         const basis = catalogBasis.current;
@@ -242,20 +263,14 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       };
       try {
         await recoverPuzzleActions("tactics", {
-          active, start, onAccepted, signal: request.signal, scanRemaining: true, deliverCommand: deliverRecovered,
+          start, onAccepted, signal: request.signal, scanRemaining: true, deliverCommand: deliverThisPass,
           onFailure: (error, command) => {
             failure ??= error;
             if (command?.kind === "move") moves.add(moveDecision(command.intent));
           },
-          onActiveChecked: async settled => {
-            if (settled) active = showRecoveredPlay(await readPlay(active));
-            checkedActive = true;
-            if (!request.signal.aborted) setCheckingDecision(null);
-            publishRecovery();
-          },
           onStartChecked: async settled => {
             if (recoveredStart) {
-              showRecoveredPlay(await readPlay(recoveredStart));
+              await activateRecovered(await readPlay(recoveredStart));
               restoredStart = true;
             }
             if (!request.signal.aborted && settled) setPendingSuccessor(null);
@@ -264,17 +279,16 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         });
       } catch (error) {
         failure ??= error;
-        if (!checkedActive && active) {
-          unavailable = { dataset: active.dataset, play: active.play, step: active.step };
-          if (!request.signal.aborted) setCheckingDecision(null);
-        }
       }
       if (request.signal.aborted) return;
       publishRecovery();
 
       const preserveSession = Boolean(failure && saved?.request && !recoveredStart);
       const nextAddress = restoredStart ? null : recoveredStart ?? (!saved && !multiple ? recovered : null);
-      if (nextAddress) showRecoveredPlay(await readPlay(nextAddress));
+      if (nextAddress) {
+        await activateRecovered(await readPlay(nextAddress));
+        publishRecovery();
+      }
       await initialCatalog;
       if (request.signal.aborted || preserveSession) return;
       const resumed = currentView.current;
@@ -400,21 +414,25 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     setMembers((old) => old && old.map((item) => item.puzzle === next.puzzle ? { ...item, done: true, resume: false } : item));
     setPendingPlays((old) => old.filter((item) => item.play !== next.play));
   }
-  async function activatePuzzle(view, selectedBand = selected) {
+  async function activatePuzzle(view, {
+    selectedBand = selected, signal: owner, publish = showView, deliverCommand = deliverRecovered,
+  } = {}) {
+    if (owner?.aborted || !mounted.current) return;
     activationRequest.current?.abort();
     const request = new AbortController();
+    const signal = owner ? AbortSignal.any([owner, request.signal]) : request.signal;
     activationRequest.current = request;
     setCheckingDecision(view.result ? null : moveDecision(view));
-    showView(view, selectedBand);
+    publish(view, selectedBand);
     let failure;
     try {
       await recoverPuzzleActions("tactics", {
-        active: view, signal: request.signal, deliverCommand: deliverRecovered,
+        active: view, signal, deliverCommand,
         onFailure: (error, command) => { if (command) failure ??= error; },
         onActiveChecked: async settled => {
-          const refreshed = settled ? await resume(view.play, view.dataset, request.signal) : null;
-          if (request.signal.aborted || !mounted.current) return;
-          if (refreshed) showView(refreshed);
+          const refreshed = settled ? await resume(view.play, view.dataset, signal) : null;
+          if (signal.aborted || !mounted.current) return;
+          if (refreshed) publish(refreshed, selectedBand);
           if (!failure) {
             setCheckingDecision(null);
             setRecoveryIssue(issue => {
@@ -429,7 +447,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           }
         },
       });
-      if (failure && !request.signal.aborted) throw failure;
+      if (failure && !signal.aborted) throw failure;
     } finally {
       if (activationRequest.current === request) activationRequest.current = null;
     }
@@ -554,8 +572,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             const belongsToPack = !members || members.some(member => member.puzzle === resumed.puzzle);
             const selectedBand = belongsToPack ? selected : null;
             if (!belongsToPack) choose(null);
-            retry.current = async () => activatePuzzle(await resume(resumed.play, resumed.dataset), selectedBand);
-            await activatePuzzle(resumed, selectedBand);
+            retry.current = async () => activatePuzzle(await resume(resumed.play, resumed.dataset), { selectedBand });
+            await activatePuzzle(resumed, { selectedBand });
           })}>Resume {item.puzzle}</button>
         </li>)}</ul>
         {pendingPlays.length % 50 === 0 && <button disabled={busy} onClick={() => run(() => readPending(pendingPlays.at(-1).play))}>More in-progress puzzles</button>}

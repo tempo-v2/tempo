@@ -140,7 +140,7 @@ export async function recoverPuzzleActions(scope, {
     try { saved = await predecessor.save(); }
     catch (error) { onFailure(error, predecessor.command); predecessor = null; return; }
     clearPredecessor();
-    if (!signal.aborted) return deliver(saved);
+    if (saved && !signal.aborted) return deliver(saved);
   }
   let settledActive = false;
   let activeKey = activeEntry?.key;
@@ -152,7 +152,7 @@ export async function recoverPuzzleActions(scope, {
     settledActive = await deliverPredecessor();
   }
   if (signal.aborted) return;
-  await onActiveChecked(settledActive);
+  await onActiveChecked?.(settledActive);
   if (!scanRemaining) return;
   let startKey;
   if (start && !signal.aborted) {

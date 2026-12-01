@@ -2077,6 +2077,55 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays/move", intent]]);
     });
   }],
+  ...["request", "legacy", "sweep"].map(source => [`tactics_checks_play_discovered_by_${source}_recovery`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const running = Promise.withResolvers();
+    const finishStart = Promise.withResolvers();
+    const moving = Promise.withResolvers();
+    const finishMove = Promise.withResolvers();
+    const start = { dataset, revision, puzzle: "feedback-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789016" };
+    const moved = { ...moveIntent(), play: 12 };
+    const command = { kind: "move", intent: moved };
+    const fixture = { card: single(singleResult()), pack: { ...puzzle(nb4, 0, null, "first"), play: moved.play },
+      session: source === "sweep" ? null : { dataset, revision, play: null, theme: "mix", band: null, request: start.request },
+      gets: { "/api/tactics/plays/12": route => route.fulfill({ json: fixture.pack }) }, posts: {
+        "/api/tactics/plays": async (route, intent) => {
+          assert.deepEqual(intent, start);
+          running.resolve();
+          await finishStart.promise;
+          return route.fulfill({ json: fixture.pack });
+        },
+        "/api/tactics/plays/move": async (route, intent) => {
+          assert.deepEqual(intent, moved);
+          moving.resolve();
+          await finishMove.promise;
+          fixture.pack = { ...puzzle(nb4, 0, "Again", "first"), play: moved.play };
+          return route.fulfill({ json: { ...fixture.pack, before_fen: nb4.fen } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const database = "tempo-puzzle-command-journal";
+      const key = ["tactics", dataset, "move", moved.play, 0, "reveal"];
+      await writeStudyJournal(page, "pending", ["tactics", dataset, "start", start.request], { kind: "start", intent: start }, database);
+      if (source === "request") await writeStudyJournal(page, "pending", key, command, database);
+      if (source === "legacy") await page.evaluate(value => sessionStorage.setItem("tempo.lichess.v1.tactics", JSON.stringify(value)), command);
+      await button(page, "Tactics").click();
+      try {
+        await running.promise;
+        if (source === "sweep") await writeStudyJournal(page, "pending", key, command, database);
+        finishStart.resolve();
+        await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+        await moving.promise;
+        assert.deepEqual(writes, [["/api/tactics/plays", start], ["/api/tactics/plays/move", moved]]);
+      } finally {
+        finishStart.resolve();
+        finishMove.resolve();
+      }
+      await feedback(page, nb4, 0);
+      assert.deepEqual(writes, [["/api/tactics/plays", start], ["/api/tactics/plays/move", moved]]);
+    });
+  }]),
   ...["Good", "Again"].map(rating => [`tactics_holds_exact_pending_successor_after_${rating.toLowerCase()}`, async (browser, surface) => {
     const revision = "feedback-v1";
     const started = Promise.withResolvers();
