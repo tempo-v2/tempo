@@ -48,8 +48,7 @@ impl Edit {
         ensure!(db::dataset(db)? == self.dataset, Rejected::Stale);
         let (repertoire, name, color, route, start_at) = db
             .query_row(
-                "SELECT repertoire_id,name,color,coalesce(canonical_route,route),start_at
-             FROM openings WHERE id=?1 AND alias_of IS NULL",
+                "SELECT repertoire_id,name,color,route,start_at FROM saved_opening_versions WHERE id=?1",
                 [&self.line_id],
                 |row| {
                     Ok((
@@ -134,19 +133,15 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     );
     let target = tx
         .query_row(
-            "SELECT archived,name FROM openings WHERE id=?1",
+            "SELECT archived,name FROM saved_opening_versions WHERE id=?1",
             [&destination],
             |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
         )
         .optional()?;
-    if let Some((archived, name)) = target {
+    if let Some((archived, name)) = &target {
         ensure!(
-            archived,
+            *archived,
             "Those moves already belong to the saved line “{name}”."
-        );
-        ensure!(
-            name == edit.next.name,
-            "Those moves belong to the archived line “{name}”."
         );
     }
     let before = tx.total_changes();
@@ -178,10 +173,17 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     }
     let used = (tx.total_changes() - before) as usize;
     let remaining = catalog::ONLINE_WRITE_LIMIT
-        .checked_sub(used + 1)
+        .checked_sub(used + 1 + usize::from(target.is_some()))
         .ok_or(Rejected::OverBudget)?;
     let id = catalog::apply_edited_line(&tx, &edit.next, &edit.repertoire, remaining)?;
-    let receipt = json!({"id":id,"revision":opening_replacement::revision(&tx,&edit.repertoire)?});
+    let revision = opening_replacement::revision(&tx, &edit.repertoire)?;
+    if target.is_some() {
+        tx.execute(
+            "INSERT INTO opening_line_label(line,revision,name) VALUES(?1,?2,?3)",
+            (&id, revision, &edit.next.name),
+        )?;
+    }
+    let receipt = json!({"id":id,"revision":revision});
     opening_replacement::record_receipt(&tx, &edit.command, &receipt)?;
     catalog::check_opening_write_budget(&tx, before)?;
     tx.commit()?;
@@ -215,6 +217,52 @@ mod tests {
             moves: moves.split_whitespace().map(str::to_string).collect(),
         }
         .prepare(db)
+    }
+
+    #[test]
+    fn reactivating_an_archived_route_preserves_the_editing_lines_label() -> Result<()> {
+        for sibling_name in ["Alpha", "Beta"] {
+            let dir = tempfile::tempdir()?;
+            let mut db = db::Database::init(&dir.path().join("labels.db"))?;
+            let root = authored(&db, "Alpha", "e2e4 e7e5", None)?;
+            let sibling = authored(&db, sibling_name, "e2e4 c7c5", Some(&root))?;
+            let revision = opening_replacement::revision(&db, &root)?;
+            let first = command(&db, &root, revision, "e2e4 e7e5 g1f3")?;
+            apply(&mut db, first)?;
+            let revision = opening_replacement::revision(&db, &root)?;
+            let second = command(&db, &sibling, revision, "e2e4 e7e5")?;
+            let receipt = apply(&mut db, second)?;
+            assert_eq!(receipt["id"], root);
+            let seen = db.total_changes();
+            let replay = command(&db, &sibling, revision, "e2e4 e7e5")?;
+            assert_eq!(apply(&mut db, replay)?, receipt);
+            assert_eq!(db.total_changes(), seen);
+            let active = catalog::openings(&db, "")?;
+            assert_eq!(
+                active.iter().find(|row| row.id == root).unwrap().name,
+                sibling_name
+            );
+            assert_eq!(
+                db.query_row("SELECT name FROM openings WHERE id=?1", [&root], |r| r
+                    .get::<_, String>(
+                    0
+                ))?,
+                "Alpha"
+            );
+            let revision = opening_replacement::revision(&db, &root)?;
+            let next = command(&db, &root, revision, "e2e4 e7e5 g1f3 b8c6")?;
+            let next_id = apply(&mut db, next)?;
+            let active = catalog::openings(&db, "")?;
+            assert_eq!(
+                active
+                    .iter()
+                    .find(|row| row.id == next_id["id"])
+                    .unwrap()
+                    .name,
+                sibling_name
+            );
+        }
+        Ok(())
     }
 
     #[test]

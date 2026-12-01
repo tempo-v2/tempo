@@ -51,3 +51,10 @@ receipt. The Library scopes pending saves using application context and retries
 the identical payload after a lost response or browser restart. Showing or editing
 a draft creates no practice evidence. Schema 44 indexes line membership during
 stopped migration and resumes partial gap imports from their retained progress.
+
+When an edited route matches an archived route in the same repertoire, its
+canonical route ID is reused. The published label follows the selected line.
+The original creation name and prior labels remain recoverable, including for
+a repertoire root. Active duplicate routes continue to reject the edit.
+Gaps budgets reactivation of retained replies, including Queue projection
+effects, when previewing a save and when choosing its next batch prefix.

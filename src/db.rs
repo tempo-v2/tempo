@@ -155,6 +155,7 @@ impl Database {
         }
         if version >= 44 {
             db.execute_batch(include_str!("opening_membership.sql"))?;
+            db.execute_batch(include_str!("opening_line_label.sql"))?;
             db.execute_batch(crate::catalog::GAP_MEMBERSHIP_CURSOR)?;
         }
         db.pragma_update(None, "user_version", version)?;

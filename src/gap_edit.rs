@@ -121,12 +121,20 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
     let mut pending_conflicts = Vec::new();
     let mut wanted_contexts = BTreeMap::new();
     let mut new_responses = 0;
+    let mut reply_writes = 0;
     for (position, cards) in responses {
         let prior = catalog::current_opening_reply(c, &scan.repertoire, &position)?;
         let unanimous = cards.iter().all(|card| card.version == cards[0].version);
         let status = match &prior {
             None if unanimous => {
                 new_responses += 1;
+                if reply_writes <= catalog::ONLINE_WRITE_LIMIT {
+                    reply_writes += catalog::publication_writes(
+                        c,
+                        &cards[0].id(&scan.repertoire),
+                        catalog::ONLINE_WRITE_LIMIT - reply_writes,
+                    )?;
+                }
                 "new"
             }
             Some(prior) if !prior.quarantined && unanimous && prior.version == cards[0].version => {
@@ -171,7 +179,7 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
     let batched = 1
         + catalog::OPENING_LINE_WRITES * plans.len()
         + plans.iter().map(|plan| plan.cards.len()).sum::<usize>()
-        + catalog::OPENING_REPLY_WRITES * new_responses
+        + reply_writes
         > catalog::ONLINE_WRITE_LIMIT
         || has_checkpoint(c, &command)?;
     let preview = json!({
@@ -1311,6 +1319,69 @@ mod tests {
         let result = test_checkpoints(&path);
         std::fs::remove_dir_all(directory)?;
         result
+    }
+
+    #[test]
+    fn preview_batches_restored_replies_and_resumes_after_checkpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("restore.db");
+        let mut db = Database::init(&path)?;
+        let pgn = "1. Nf3 d5 2. Ng5 Nd7 3. a3 f5 4. Ra2 Ngf6 5. h4 e6 6. Rh3 e5 7. a4 h5 8. Ne4 Ke7 9. g3 Ng4 10. Nd6 f4 11. d4 a5 12. Ra1 e4 13. b4 Rh7 14. Ne8 b6 15. Ba3 g5 *";
+        let line = catalog::OpeningInput {
+            name: "Saved opening".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::parse_gap_pgn(pgn)?.main,
+        };
+        let repertoire = catalog::save_opening(&db, &line, None)?;
+        // A previously replaced route with fifteen retained, retired replies.
+        db.execute("UPDATE openings SET archived=1 WHERE id=?1", [&repertoire])?;
+        assert_eq!(
+            db.execute(
+                "UPDATE cards SET opening_retired=1 WHERE repertoire_id=?1",
+                [&repertoire]
+            )?,
+            15
+        );
+        let fen = chess::fen(&chess::position("")?);
+        let scan = json!({"repertoire":repertoire,"color":"white","route":{"fen":fen,"moves":[]},"through":1});
+        let forecast = json!({"model":"maia3-5m-1500-history-v1","gaps":[{"fen":fen,"moves":[],"probability":1.0}],"reach":{},"paths":[],"ended":0.0,"conflict":0.0,"unresolved":0.0});
+        db.execute(
+            "INSERT INTO coverage_report VALUES('scan',?1,?2,?3,?4)",
+            (
+                &repertoire,
+                coverage::revision(&db, &repertoire)?,
+                scan.to_string(),
+                forecast.to_string(),
+            ),
+        )?;
+        coverage::backfill_views(&db)?;
+        let draft = Draft {
+            report: "scan".into(),
+            gap: 0,
+            pgn: pgn.into(),
+            anchor: None,
+        };
+        let edit = build(&db, draft.clone())?;
+        assert!(
+            edit.batched,
+            "Restoration must enter the bounded batch path"
+        );
+        let before = db.total_changes();
+        assert!(batch_turn(&mut db, &edit, &[])?.is_none());
+        assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+        let checkpoint = checkpoint(&db, &edit, &[])?.unwrap();
+        assert!((1..15).contains(&checkpoint.card));
+        drop(db);
+        let mut db = Database::init(&path)?;
+        let resumed = build(&db, draft)?;
+        let before = db.total_changes();
+        let receipt = batch_turn(&mut db, &resumed, &[])?.unwrap();
+        assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+        let before = db.total_changes();
+        assert_eq!(batch_turn(&mut db, &resumed, &[])?, Some(receipt));
+        assert_eq!(db.total_changes(), before);
+        Ok(())
     }
 
     #[test]

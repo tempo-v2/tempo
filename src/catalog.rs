@@ -681,6 +681,7 @@ fn membership(db: &Connection, line: &str, repertoire: &str, cards: &[OpeningCar
 /// they own. Archived lines acquire their references on reactivation.
 pub fn migrate_opening_membership(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("opening_membership.sql"))?;
+    db.execute_batch(include_str!("opening_line_label.sql"))?;
     db.execute_batch(GAP_MEMBERSHIP_CURSOR)?;
     let mut scan =
         db.prepare("SELECT id,repertoire_id,color,route,start_at FROM authored_openings")?;
@@ -701,13 +702,30 @@ pub fn migrate_opening_membership(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn opening_card_id(repertoire: &str, position: &str, version: &str) -> String {
+pub(super) fn opening_card_id(repertoire: &str, position: &str, version: &str) -> String {
     chess::id(&["opening-card-v1", repertoire, position, version])
 }
 
 impl OpeningCard {
     pub(super) fn id(&self, repertoire: &str) -> String {
         opening_card_id(repertoire, &self.position, &self.version)
+    }
+}
+
+/// Maximum projection writes to publish this reply, including any retained
+/// Queue work released by a reactivation. Existing active replies cost zero.
+pub(super) fn publication_writes(db: &Connection, card: &str, budget: usize) -> Result<usize> {
+    let retired = db
+        .query_row(
+            "SELECT opening_retired FROM cards WHERE id=?1",
+            [card],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    match retired {
+        None => Ok(OPENING_REPLY_WRITES),
+        Some(false) => Ok(0),
+        Some(true) => Ok(9 + crate::queue_store::cancellation_write_cost(db, card, budget)?),
     }
 }
 
@@ -730,7 +748,17 @@ pub fn apply_opening_batch(
     // final receipt and deletion of its predecessor's checkpoint.
     const RESPONSES_PER_TURN: usize =
         (ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 1 - 2) / (OPENING_REPLY_WRITES + 1);
-    let end = (offset + RESPONSES_PER_TURN).min(plan.cards.len());
+    let mut remaining = ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 2;
+    let mut end = offset;
+    for card in plan.cards[offset..].iter().take(RESPONSES_PER_TURN) {
+        let writes = 1 + publication_writes(db, &card.id(repertoire), remaining)?;
+        if writes > remaining {
+            break;
+        }
+        remaining -= writes;
+        end += 1;
+    }
+    ensure!(end > offset, OverBudget);
     let next = (end < plan.cards.len()).then_some(end);
     let id = apply_opening_cards(
         db,
@@ -905,22 +933,7 @@ fn apply_opening_cards(
         )?;
         let mut writes = usize::from(finish_line) * OPENING_LINE_WRITES + usize::from(new_choice);
         for (id, _) in pending.values() {
-            // Reactivation updates availability and can remove materialized due
-            // rows and Queue reservations. A genuinely new card has five writes.
-            let restored = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND opening_retired=1)",
-                [id],
-                |row| row.get::<_, bool>(0),
-            )?;
-            writes += if restored {
-                9 + crate::queue_store::cancellation_write_cost(
-                    db,
-                    id,
-                    limit.saturating_sub(writes),
-                )?
-            } else {
-                OPENING_REPLY_WRITES
-            };
+            writes += publication_writes(db, id, limit.saturating_sub(writes))?;
             ensure!(writes <= limit, OverBudget);
         }
         for card in cards

@@ -504,7 +504,11 @@ fn plan_changes(
     for (position, version) in installed {
         check()?;
         if !active(&position)?.is_some_and(|current| current.version == version) {
-            writes += catalog::OPENING_REPLY_WRITES;
+            writes += catalog::publication_writes(
+                db,
+                &catalog::opening_card_id(repertoire, &position, &version),
+                catalog::ONLINE_WRITE_LIMIT.saturating_sub(writes),
+            )?;
         }
     }
     let retired = retired.into_iter().collect::<Vec<_>>();
