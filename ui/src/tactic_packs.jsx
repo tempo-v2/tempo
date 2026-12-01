@@ -223,6 +223,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const startRequest = useRef(null);
   const manualResume = useRef(null);
   const restoreAddressedPlay = useRef(null);
+  const releasePlayClaim = useRef(null);
   const foregroundDelivery = useRef(null);
   const presentationRevision = useRef(0);
   const restoringSelection = useRef(false);
@@ -711,6 +712,14 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       void restoreStart(saved);
       scheduleRecovery();
     }
+    releasePlayClaim.current = () => {
+      claimedPlay = undefined;
+      if (sweep?.waitingForPlay) {
+        sweep.waitingForPlay = false;
+        complete = false;
+        scheduleRecovery();
+      }
+    };
     recoveryVisibility.current = visibilityChanged;
     document.addEventListener("visibilitychange", visibilityChanged);
     visibilityChanged();
@@ -724,6 +733,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       startRequest.current?.abort();
       playRequest.current?.abort();
       restoreAddressedPlay.current = null;
+      releasePlayClaim.current = null;
       foregroundDelivery.current = null;
       recoveryRequest.current?.abort();
     };
@@ -793,6 +803,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     startRequest.current?.abort();
     startRequest.current = null;
     playRequest.current = null;
+    releasePlayClaim.current?.();
     setStartIssue(null);
     setPlayIssue(null);
     setCheckingDecision(null);

@@ -3014,6 +3014,32 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays", { puzzle: playView.puzzle, practice: false, request, dataset, revision }]]);
     });
   }]),
+  ["tactics_deselected_play_can_recover_in_an_unrelated_sweep", async (browser, surface) => {
+    const revision = "feedback-v1";
+    const database = "tempo-puzzle-command-journal";
+    const key = ["tactics", dataset, "move", 11, 0, "reveal"];
+    const fixture = { card: single(), pack: puzzle(nb4, 0, null, "first"),
+      session: { dataset, play: 11, revision, theme: "hangingPiece" }, posts: {
+        "/api/tactics/plays/move": route => route.fulfill({
+          json: { ...puzzle(nb4, 0, "Again", "first"), before_fen: nb4.fen },
+        }),
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const hidden = value => page.evaluate(value => {
+        Object.defineProperty(document, "hidden", { configurable: true, value });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, value);
+      await button(page, "Tactics").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "pending", key, { kind: "move", intent: moveIntent() }, database);
+      await button(page, "Back to packs").click();
+      await hidden(true);
+      await hidden(false);
+      await waitForJournalAcknowledgement(page, "pending", key, database);
+      assert.equal(await page.getByRole("heading", { name: "Lichess puzzle" }).count(), 0);
+      assert.deepEqual(writes, [["/api/tactics/plays/move", moveIntent()]]);
+    });
+  }],
   ["tactics_preserves_move_during_journal_admission_remount", async (browser, surface) => {
     const revision = "feedback-v1";
     const database = "tempo-puzzle-command-journal";
