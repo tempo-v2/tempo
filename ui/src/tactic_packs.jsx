@@ -472,6 +472,15 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       if (activationRequest.current === request) activationRequest.current = null;
     }
   }
+  function refreshPuzzle(view) {
+    const address = { dataset: view.dataset, play: view.play };
+    return run(async () => {
+      const displayed = currentView.current;
+      if (!displayed || !matchesPlay(address, displayed)) return;
+      const next = await resume(address.play, address.dataset);
+      if (mounted.current && currentView.current === displayed) await activatePuzzle(next);
+    });
+  }
   async function loadMorePacks() {
     cancelRecovery();
     const next = await api(`${packsUrl}/${encodeURIComponent(theme)}?after=${packs.at(-1).band}`);
@@ -540,10 +549,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     recoveryIssue?.moves?.has(displayedDecision));
   const nextPackButton = nextPack && <button disabled={busy} onClick={openNextPack}>Open next pack {band(nextPack)}</button>;
   if (view) return <PuzzleBoard key={view.play} view={view} scope="tactics" sounds={sounds} onView={showView}
-    onRefresh={async () => {
-      const next = await resume(view.play, view.dataset);
-      if (mounted.current && currentView.current === view) await activatePuzzle(next);
-    }}
+    onRefresh={() => refreshPuzzle(view)}
     onSolved={!busy && !issue && !blocked && !successorPending && !awaitingSelectedPack ? continueSolved : undefined}
     blocked={blocked}
     holdContinuation={overlayOpen}

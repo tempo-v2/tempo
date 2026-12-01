@@ -2172,6 +2172,50 @@ const cases = [
       assert.deepEqual(writes, expected);
     });
   }]),
+  ["tactics_retries_failed_redirected_activation", async (browser, surface) => {
+    const oldIntent = moveIntent();
+    const redirected = moveIntent(2);
+    const oldDelivery = Promise.withResolvers();
+    const finishOld = Promise.withResolvers();
+    let redirectedDeliveries = 0;
+    const fixture = { card: single(singleResult()), pack: puzzle(longer, 0, null, "first"),
+      session: { dataset, play: 11, revision: "feedback-v1", theme: "mix", band: null }, posts: {
+        "/api/tactics/plays/move": async (route, intent) => {
+          if (intent.step === oldIntent.step) {
+            assert.deepEqual(intent, oldIntent);
+            oldDelivery.resolve();
+            await finishOld.promise;
+            fixture.pack = puzzle(longer, redirected.step, null, "first");
+            return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+          }
+          assert.deepEqual(intent, redirected);
+          if (++redirectedDeliveries === 1) {
+            return route.fulfill({ status: 503, json: { error: "Redirected move delivery failed" } });
+          }
+          fixture.pack = puzzle(longer, redirected.step, "Again", "first");
+          return route.fulfill({ json: { ...fixture.pack, before_fen: position(longer, redirected.step).fen() } });
+        },
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Tactics").click();
+      await button(page, "Reveal answer").click();
+      try {
+        await oldDelivery.promise;
+        await writeStudyJournal(page, "pending", ["tactics", dataset, "move", 11, redirected.step, "reveal"],
+          { kind: "move", intent: redirected }, "tempo-puzzle-command-journal");
+      } finally {
+        finishOld.resolve();
+      }
+      await page.getByRole("alert").filter({ hasText: "Redirected move delivery failed" }).waitFor();
+      await boardMatches(page, position(longer, redirected.step));
+      await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+      const deliveries = [oldIntent, redirected].map(intent => ["/api/tactics/plays/move", intent]);
+      assert.deepEqual(writes, deliveries);
+      await button(page, "Retry").click();
+      await feedback(page, longer, redirected.step);
+      assert.deepEqual(writes, [...deliveries, deliveries[1]]);
+    });
+  }],
   ...["Good", "Again"].map(rating => [`tactics_holds_exact_pending_successor_after_${rating.toLowerCase()}`, async (browser, surface) => {
     const revision = "feedback-v1";
     const started = Promise.withResolvers();
