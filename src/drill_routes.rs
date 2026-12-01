@@ -132,7 +132,7 @@ fn replies(
 ) -> Result<Vec<String>> {
     let mut introduced = db.prepare_cached(
         "SELECT c.answers
-        FROM active_cards c JOIN opening_introduction_order i ON i.card=c.id AND i.version=c.answer_version
+        FROM active_cards c JOIN opening_introduction_order i ON i.card=c.id AND i.version=c.answer_version AND i.repertoire=c.repertoire_id
         WHERE c.kind='opening' AND c.repertoire_id=?1 AND c.position_id=?2 AND i.sequence<=?3",
     )?;
     let answers: Option<String> = introduced
