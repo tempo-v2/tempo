@@ -184,7 +184,7 @@ async fn serve_engine(
             let response = if budget > QUICK_CLEANUP_MARGIN {
                 quick_roots(engine, admission, request.fen, &mut reader, deadline).await
             } else {
-                wire::QuickRootsReply::TimedOut
+                wire::QuickRootsReply::TimedOut {}
             };
             drop(reader);
             timeout_at(deadline, wire::send(&mut stream, &response)).await??;
@@ -199,7 +199,7 @@ async fn serve_engine(
             let deadline = accepted_at + budget;
             use wire::QuickRootPairReply::{Compared, Failure};
             let response = if budget <= QUICK_CLEANUP_MARGIN {
-                Failure(wire::QuickRootsReply::TimedOut)
+                Failure(wire::QuickRootsReply::TimedOut {})
             } else if let Ok(_permit) = admission.try_acquire() {
                 let result = engine
                     .quick_root_pair_until(
@@ -218,7 +218,7 @@ async fn serve_engine(
                     Err(error) => Failure(quick_engine_reply(Err(error))),
                 }
             } else {
-                Failure(wire::QuickRootsReply::Busy)
+                Failure(wire::QuickRootsReply::Busy {})
             };
             drop(reader);
             timeout_at(deadline, wire::send(&mut stream, &response)).await??;
@@ -350,7 +350,7 @@ async fn quick_roots(
 ) -> wire::QuickRootsReply {
     use wire::QuickRootsReply;
     let Ok(_permit) = admission.try_acquire() else {
-        return QuickRootsReply::Busy;
+        return QuickRootsReply::Busy {};
     };
     let result = engine
         .quick_roots_until(
@@ -378,13 +378,13 @@ fn quick_engine_reply(result: Result<Analysis, Error>) -> wire::QuickRootsReply 
             lines: wire_roots(lines),
         },
         Ok(Analysis::Terminal { .. }) | Err(Error::InvalidRequest { .. }) => {
-            QuickRootsReply::Invalid
+            QuickRootsReply::Invalid {}
         }
-        Err(Error::Busy) => QuickRootsReply::Busy,
-        Err(Error::EngineUnavailable | Error::Cancelled) => QuickRootsReply::Unavailable,
-        Err(Error::Timeout) => QuickRootsReply::TimedOut,
-        Err(Error::Protocol) => QuickRootsReply::Malformed,
-        Err(Error::Incomplete) => QuickRootsReply::Incomplete,
+        Err(Error::Busy) => QuickRootsReply::Busy {},
+        Err(Error::EngineUnavailable | Error::Cancelled) => QuickRootsReply::Unavailable {},
+        Err(Error::Timeout) => QuickRootsReply::TimedOut {},
+        Err(Error::Protocol) => QuickRootsReply::Malformed {},
+        Err(Error::Incomplete) => QuickRootsReply::Incomplete {},
     }
 }
 
@@ -522,12 +522,12 @@ mod tests {
         let hold = admission.try_acquire().unwrap();
         assert!(matches!(
             request_quick(&engine, &admission, fen).await,
-            wire::QuickRootsReply::Busy
+            wire::QuickRootsReply::Busy {}
         ));
         drop(hold);
         assert!(matches!(
             request_quick(&engine, &admission, fen).await,
-            wire::QuickRootsReply::Unavailable
+            wire::QuickRootsReply::Unavailable {}
         ));
     }
 

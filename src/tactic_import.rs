@@ -389,28 +389,23 @@ pub fn parse(input: Input, legacy: bool) -> Result<Parsed> {
     ensure_pgn_size(&input.source.pgn)?;
     let puzzle = chess::parse_tactic_pgn(&input.source.pgn)?;
     let detected = resolve(&puzzle.tags, input.source.puzzle_url.as_deref());
-    let selected = input.first_move_is_setup.or_else(|| {
-        input.format.map(Format::first_move_is_setup).or_else(|| {
-            if legacy {
-                Some(false)
-            } else if matches!(detected.format, Format::GenericPgn) {
-                None
-            } else {
-                Some(detected.format.first_move_is_setup())
-            }
-        })
+    let format = input.format.unwrap_or(if legacy {
+        Format::GenericPgn
+    } else {
+        detected.format
     });
+    let apply_format = legacy
+        || !matches!(format, Format::GenericPgn)
+        || (input.format.is_some() && puzzle.main.moves.len() > 1);
+    let selected = input
+        .first_move_is_setup
+        .or_else(|| apply_format.then(|| format.first_move_is_setup()));
     // A PGN backlink can be retained on an already trimmed export. Use the
     // detected convention as a proposal unless the score evidence separates it.
     let link_default = !legacy
         && input.first_move_is_setup.is_none()
         && input.format.is_none()
         && !matches!(detected.format, Format::GenericPgn);
-    let format = input.format.unwrap_or(if legacy {
-        Format::GenericPgn
-    } else {
-        detected.format
-    });
     let default_name = match detected.source_url.as_deref() {
         Some(url) if matches!(detected.format, Format::ChessComPuzzle) => {
             format!(
@@ -497,12 +492,14 @@ fn compare(best: wire::Score, candidate: wire::Score, side: wire::Side) -> Quali
 fn verification_failure(reply: wire::QuickRootsReply) -> Rejection {
     use wire::QuickRootsReply::*;
     match reply {
-        Busy => Rejection::unavailable("Puzzle verification is busy. Retry the same draft."),
-        TimedOut => Rejection::unavailable("Puzzle verification timed out. Retry the same draft."),
-        Unavailable => {
+        Busy {} => Rejection::unavailable("Puzzle verification is busy. Retry the same draft."),
+        TimedOut {} => {
+            Rejection::unavailable("Puzzle verification timed out. Retry the same draft.")
+        }
+        Unavailable {} => {
             Rejection::unavailable("Stockfish verification is unavailable. Retry the same draft.")
         }
-        Incomplete | Malformed | Invalid | Evaluated { .. } => Rejection::new(
+        Incomplete {} | Malformed {} | Invalid {} | Evaluated { .. } => Rejection::new(
             Verdict::Inconclusive,
             "Stockfish did not return complete, comparable evidence. Review the start or retry.",
         ),
@@ -613,6 +610,12 @@ impl Parsed {
             rejection.current = Some(self.h0.start.clone());
             rejection.proposed = proposed.map(|other| other.start.clone());
             return Err(rejection);
+        }
+        if self.selected.is_none() && self.h1.is_none() {
+            return Err(Rejection::new(
+                Verdict::Inconclusive,
+                "Confirm that the solver plays the first move.",
+            ));
         }
         if let Some(setup) = self.selected {
             let Some(start) = self.candidate(setup) else {

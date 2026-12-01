@@ -106,6 +106,12 @@ async function qualify() {
     const editor = dialog.getByRole("textbox", { name: "Puzzle PGN or Lichess puzzle ID" });
     const save = dialog.getByRole("button", { name: "Save puzzle" });
     const route = "**/api/tactics/capture";
+    const deliveries = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/api/tactics/capture")) {
+        deliveries.push(request.postDataJSON());
+      }
+    });
     // Keep the CLI card unissued until the real Capture binds its solution.
     let mountedNext = 0;
     await page.route("**/api/study/next", (route) => {
@@ -117,13 +123,41 @@ async function qualify() {
     const beforeSpace = mountedNext;
     await page.keyboard.press("Space");
     assert.equal(mountedNext, beforeSpace, "Capture overlays must suspend Study's Space shortcut");
-    await editor.fill(`[FEN "${correctedFen}"]\n\n1... c1=Q+ *`);
+    const oneMove = `[FEN "${correctedFen}"]\n\n1... c1=Q+ *`;
+    const previewed = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/import-options"));
+    await editor.fill(oneMove);
+    const options = await (await previewed).json();
+    assert.equal(options.format, "generic_pgn");
+    assert.deepEqual(options.starts.map(({ setup }) => setup), [false]);
+    await dialog.getByText("Reading puzzle start…", { exact: true }).waitFor({ state: "hidden" });
+    assert.equal(await save.isDisabled(), true, "A single start does not supply the solver's choice");
+    const solverFirst = dialog.getByRole("radio", { name: "The solver plays the first move" });
+    assert.equal(await solverFirst.isChecked(), false);
+    await dialog.locator("form").evaluate((form) => form.requestSubmit());
+    await delay(300);
+    assert.equal(deliveries.length, 0, "An unconfirmed preview must not submit the engine-checking command");
+    const receiptCount = () => Number(execFileSync("python3", ["-c",
+      "import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT count(*) FROM tactic_capture_receipts').fetchone()[0])",
+      db,
+    ], { encoding: "utf8" }));
+    assert.equal(receiptCount(), 0);
+    await solverFirst.check();
+    const editedPreview = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/import-options"));
+    await editor.fill(oneMove.replace("c1=Q+", "c1=Q+ {Updated draft}"));
+    await editedPreview;
+    await dialog.getByText("Reading puzzle start…", { exact: true }).waitFor({ state: "hidden" });
+    assert.equal(await solverFirst.isChecked(), false, "Editing the PGN clears its prior choice");
+    assert.equal(await save.isDisabled(), true);
+    await solverFirst.check();
     await dialog.getByText("Black to move", { exact: true }).waitFor();
     const ordinarySaved = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));
     await save.click();
     const ordinaryReceipt = await ordinarySaved;
     assert.equal(ordinaryReceipt.status(), 200, await ordinaryReceipt.text());
     assert.deepEqual((await ordinaryReceipt.json()).puzzle.route, seeded.route);
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].input.first_move_is_setup, false);
+    assert.equal(receiptCount(), 1);
     await dialog.getByText("Puzzle saved", { exact: true }).waitFor();
     await editor.fill(original);
     await dialog.getByText("White to move", { exact: true }).waitFor();

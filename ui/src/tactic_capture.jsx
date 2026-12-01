@@ -44,12 +44,13 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   const isId = /^[a-zA-Z0-9]{5}$/.test(input.trim());
   const detection = detected?.input === input && detected.url === url ? detected : null;
   const format = formatChoice ?? detection?.options?.format ?? null;
-  const setup = setupChoice ?? (format === null ? null : format === "chess_com_puzzle");
   const hasPgn = !isId && Boolean(input.trim());
   const tooLarge = React.useMemo(() => hasPgn && new Blob([input]).size > maxPgnBytes, [hasPgn, input]);
   const starts = detection?.options?.starts ?? [];
-  const solverStart = starts.find((start) => start.setup === setup);
   const canSetup = starts.some((start) => start.setup);
+  const requiresSolverChoice = format === "generic_pgn" && starts.length === 1 && !canSetup;
+  const setup = setupChoice ?? (format === null || requiresSolverChoice ? null : format === "chess_com_puzzle");
+  const solverStart = starts.find((start) => start.setup === setup);
   const needsPreview = hasPgn && !pending && !solverStart;
   const settingsLocked = busy || Boolean(pending);
 
@@ -131,6 +132,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
     fileRead.current?.abort();
     setReading(false);
     setInput(value);
+    setSetupChoice(null);
     setVerification(null);
     setError("");
     setSaved(null);
@@ -145,7 +147,10 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
     setVerification(null);
     setError("");
     setSaved(null);
-    const read = fileText(event, setInput, setError, current.signal, 1);
+    const read = fileText(event, (value) => {
+      setInput(value);
+      setSetupChoice(null);
+    }, setError, current.signal, 1);
     event.target.value = "";
     try { await read; }
     finally {
@@ -159,7 +164,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   function draftInput() {
     return isId ? { id: input.trim(), name } : {
       pgn: input, name, puzzle_url: url, format: formatChoice,
-      first_move_is_setup: setupChoice ?? (format === "generic_pgn" && starts.length === 1 ? false : null),
+      first_move_is_setup: setupChoice,
     };
   }
 
@@ -305,18 +310,17 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
           <p role="alert">{detection.failure}</p>
           <button type="button" onClick={() => { setDetected(null); setPreviewRetry(value => value + 1); }}>Retry preview</button>
         </div>}
-        {format === "generic_pgn" && (canSetup || (starts.length > 0 && !solverStart)) &&
+        {format === "generic_pgn" && starts.length > 0 &&
           <fieldset className="puzzle-start">
             <legend>Where does the puzzle start?</legend>
-            {[false, true].map(choice => <label key={String(choice)} className="checkbox-label">
+            {(canSetup ? [false, true] : [false]).map(choice => <label key={String(choice)} className="checkbox-label">
               <input type="radio" name="puzzle-start" checked={setup === choice}
-                disabled={choice && !canSetup}
                 onChange={() => { setSetupChoice(choice); setVerification(null); setError(""); }} />
               {choice ? "The first move sets up the puzzle" : "The solver plays the first move"}
             </label>)}
-            <small>Choose setup if the PGN starts with the opponent’s move. The solver plays second.</small>
+            {canSetup && <small>Choose setup if the PGN starts with the opponent’s move. The solver plays second.</small>}
           </fieldset>}
-        {format === "generic_pgn" && verification?.verdict === "inconclusive" && setupChoice === null &&
+        {format === "generic_pgn" && !requiresSolverChoice && verification?.verdict === "inconclusive" && setupChoice === null &&
           <button type="button" onClick={() => { setSetupChoice(false); setVerification(null); setError(""); }}>
             Confirm solver moves first
           </button>}
@@ -324,7 +328,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
           <strong>{solverStart.solver === "black" ? "Black to move" : "White to move"}</strong>
           {solverStart.setup_san && <span>The setup move was {solverStart.setup_san}.</span>}
         </p>}
-        {starts.length > 0 && !solverStart && <p role="status">No solver move follows the setup. Choose solver-first to continue.</p>}
+        {starts.length > 0 && setup === true && !solverStart && <p role="status">No solver move follows the setup. Choose solver-first to continue.</p>}
       </fieldset>
       {loadError && <p className="error" role="alert">{loadError}{" "}
         <button type="button" onClick={() => setLoadRetry((value) => value + 1)}>Retry opening Capture</button>
