@@ -2902,6 +2902,43 @@ const cases = [
       assert.deepEqual(writes.map(([, intent]) => intent), intents);
     });
   }]),
+  ["tactics_refreshes_dataset_before_recovery_after_hide", async (browser, surface) => {
+    const first = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const replacement = "replacement-pack-dataset";
+    const firstIntent = { ...moveIntent(), play: 100 };
+    const old = { ...firstIntent, play: 101 };
+    const current = { ...firstIntent, play: 200, dataset: replacement };
+    const db = "tempo-puzzle-command-journal";
+    const key = intent => ["tactics", intent.dataset, "move", intent.play, 0, "reveal"];
+    const fixture = { card: single(), posts: {
+      "/api/tactics/plays/move": async (route, intent) => {
+        if (intent.play === firstIntent.play) {
+          first.resolve();
+          await release.promise;
+        }
+        return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      for (const intent of [firstIntent, old, current]) {
+        await writeStudyJournal(page, "pending", key(intent), { kind: "move", intent }, db);
+      }
+      const visibility = hidden => page.evaluate(hidden => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+      await button(page, "Tactics").click();
+      await first.promise;
+      await visibility(true);
+      fixture.contextDataset = replacement;
+      release.resolve();
+      await visibility(false);
+      for (let i = 0; writes.length < 2 && i < 100; i++) await page.waitForTimeout(25);
+      assert.deepEqual(writes.map(([, intent]) => intent), [firstIntent, current]);
+      assert.ok(await readStudyJournal(page, "pending", key(old), db));
+    });
+  }],
   ["tactics_recovery_yields_after_eight_journal_entries", async (browser, surface) => {
     const db = "tempo-puzzle-command-journal";
     const first = { ...moveIntent(), play: 100 };

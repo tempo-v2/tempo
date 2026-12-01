@@ -509,6 +509,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
 
     function retryRecovery() {
       if (!visible() || recoveryRequest.current) return;
+      contextDataset.current = null;
       sweep = undefined;
       complete = false;
       scheduleRecovery();
@@ -536,10 +537,16 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         const scan = sweep;
         const canPresent = () => !signal.aborted && presentationRevision.current === scan.revision;
-        function skip({ kind, intent }) {
+        function skip({ kind, intent }, key) {
           if (kind === "start") return intent.dataset === scan.saved?.dataset && intent.request === scan.saved.request;
           if (intent.dataset !== claimedPlay?.dataset || intent.play !== claimedPlay.play) return false;
-          if (claimedPlay.step === undefined) scan.deferred = claimedPlay;
+          if (claimedPlay.step === undefined && scan.deferredPlay === undefined) {
+            if (scan.deferred?.claim !== claimedPlay) scan.deferred = { claim: claimedPlay, first: key, last: key };
+            else {
+              if (indexedDB.cmp(key, scan.deferred.first) < 0) scan.deferred.first = key;
+              if (indexedDB.cmp(key, scan.deferred.last) > 0) scan.deferred.last = key;
+            }
+          }
           return claimedPlay.step === undefined || (claimedPlay.step !== null && intent.step >= claimedPlay.step);
         }
         const done = await recoverPuzzleActions("tactics", {
@@ -565,10 +572,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         if (!done) return;
         // Revisit only the addressed play after its read has determined the active step.
         if (scan.deferred && scan.deferredPlay === undefined) {
-          await scan.deferred.ready;
+          const { claim, first, last } = scan.deferred;
+          await claim.ready;
           if (signal.aborted) return;
-          scan.deferredPlay = scan.deferred.play;
-          scan.page = {};
+          scan.deferredPlay = claim.play;
+          scan.page = { first, last };
           return;
         }
         complete = true;
@@ -580,6 +588,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             play: scan.recovered.play,
           });
           void restorePlay(scan.recovered);
+          scan.recovered = null;
         }
       } catch (error) {
         if (!signal.aborted) {
@@ -604,12 +613,14 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         contextRequest.abort();
         contextRequest = new AbortController();
         contextRead = null;
+        contextDataset.current = null;
         playRequest.current?.abort();
         playRequest.current = null;
         startRequest.current?.abort();
         startRequest.current = null;
         return;
       }
+      complete = false;
       const saved = savedPackSession();
       const address = currentView.current ?? saved;
       if (address?.dataset && Number.isSafeInteger(address.play) && address.play > 0) {

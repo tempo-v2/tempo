@@ -415,6 +415,50 @@ mod tests {
     }
 
     #[test]
+    fn tactic_socket_closes_on_deadline_when_dispatch_cannot_start() -> Result<()> {
+        use crate::{tactic_worker_protocol as wire, tactic_worker_socket, writer::Writer};
+        use tokio::{io::AsyncReadExt, net::UnixStream, time::timeout};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let dir = tempfile::tempdir_in("/tmp")?;
+            let path = dir.path().join("db");
+            let database = Database::init(&path)?;
+            existing(&database, Some(FEN))?;
+            let work = next(&database, 0)?.unwrap();
+            tactic_worker_socket::start(&path, Writer::start(database, None)?)?;
+            let (started, active) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = blocked.recv();
+            });
+            active.await?;
+            let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
+            wire::send(
+                &mut stream,
+                &wire::Request::Retry {
+                    work,
+                    error: Failure::Timeout,
+                },
+            )
+            .await?;
+            let mut bytes = Vec::new();
+            let reply = timeout(Duration::from_secs(3), stream.read_to_end(&mut bytes)).await;
+            drop(release);
+            occupied.await?;
+            assert_eq!(reply??, 0, "An expired socket must close without a reply");
+            let database = Database::open(&path)?;
+            assert_eq!(status(&database)?["retrying"], 0);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn claimed_qualification_rolls_back_if_its_deadline_expires_before_commit() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut database = Database::init(&dir.path().join("db"))?;

@@ -165,13 +165,15 @@ export async function recoverPuzzleActions(scope, {
     return settled;
   }
   for (let examined = 0; examined < 8 && !signal.aborted; examined += 1) {
-    const entry = await nextPuzzleCommand(scope, page.after, dataset, address);
+    const entry = await nextPuzzleCommand(scope, page.after, dataset, address, page);
     if (signal.aborted) return false;
     if (!entry) {
-      if (predecessor && !skip?.(predecessor.command)) await deliverPredecessor();
+      const withinRange = !page.first || (predecessor &&
+        indexedDB.cmp(predecessor.key, page.first) >= 0 && indexedDB.cmp(predecessor.key, page.last) <= 0);
+      if (predecessor && withinRange && !skip?.(predecessor.command, predecessor.key)) await deliverPredecessor();
       return !signal.aborted;
     }
-    if (!skip?.(entry.command)) await deliverSaved(entry);
+    if (!skip?.(entry.command, entry.key)) await deliverSaved(entry);
     if (signal.aborted) return false;
     page.after = entry.key;
   }

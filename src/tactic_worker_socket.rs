@@ -81,9 +81,19 @@ async fn handle(
         .await??;
         return Ok(());
     }
-    let reply =
-        tokio::task::spawn_blocking(move || dispatch(request, &database, &writer, deadline))
-            .await?;
+    let mut task =
+        tokio::task::spawn_blocking(move || dispatch(request, &database, &writer, deadline));
+    let reply = match timeout_at(deadline.into(), &mut task).await {
+        Ok(reply) => reply?,
+        Err(_) => {
+            // Close the delivery on time and keep this listener's slot until the
+            // physical task has stopped, including a commit already in progress.
+            drop(stream);
+            task.abort();
+            let _ = task.await;
+            return Err(crate::writer::Unavailable.into());
+        }
+    };
     let response = match reply {
         Ok(reply) => reply,
         Err(error) if error.is::<capture_publication::InvalidEvidence>() => {
