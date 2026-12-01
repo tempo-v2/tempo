@@ -321,6 +321,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     recoveryCursors.current = {};
     setRecoveryDataset(dataset);
     setRecoveryError(null);
+    setQueuedNext(queued => (queued?.leave?.dataset ?? queued?.dataset) === dataset ? queued : null);
   }
   function confirmDataset(dataset, staleAtStart) {
     if (staleAtStart && staleBasis.current === staleAtStart) clearStaleDataset();
@@ -372,8 +373,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       throw error;
     }
   }
+  function hasCurrentDataset(dataset) {
+    return dataset === recoveryBasis.current && staleBasis.current?.dataset !== dataset;
+  }
   async function loadNext(payload) {
-    if (staleBasis.current?.dataset && staleBasis.current.dataset === payload.dataset) {
+    if (!hasCurrentDataset(payload.dataset)) {
       await resumeStudy();
       return;
     }
@@ -390,7 +394,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     retry.current = () => loadOpeningNext(leave);
     const stillPending = await hasOpeningLeave(leave);
     if (!mounted.current) return;
-    if (staleBasis.current?.dataset === leave.dataset) {
+    if (!hasCurrentDataset(leave.dataset)) {
       await resumeStudy();
       return;
     }
