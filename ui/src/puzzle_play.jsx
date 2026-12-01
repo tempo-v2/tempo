@@ -7,7 +7,7 @@ import { api } from "./api.js";
 import { ChessBoard, play, position } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
-import { nextPuzzleCommand, preparePuzzleCommandImport, resolvePuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
+import { nextPuzzleCommand, preparePuzzleCommandImport, resolvePuzzleCommand, savedPuzzleStart, savePuzzleCommand } from "./puzzle-journal.js";
 
 const endpoint = {
   tactics: "tactics/plays/move",
@@ -106,11 +106,12 @@ async function sendPuzzleAction(scope, command, onAccepted) {
   return deliverPuzzleCommand(scope, command, onAccepted);
 }
 
-export async function recoverPuzzleActions(scope, { active, onAccepted, onFailure, onActiveChecked, signal }) {
+export async function recoverPuzzleActions(scope, { active, start, onAccepted, onFailure, onActiveChecked, onStartChecked, signal }) {
   const activeEntry = active && !active.result && await nextPuzzleCommand(scope, undefined, active.dataset, active);
   let predecessor;
+  let predecessorReadable = true;
   try { predecessor = preparePuzzleCommandImport(scope); }
-  catch (error) { onFailure(error); }
+  catch (error) { predecessorReadable = false; onFailure(error); }
   async function deliver(command) {
     try {
       await deliverPuzzleCommand(scope, command, onAccepted);
@@ -149,9 +150,32 @@ export async function recoverPuzzleActions(scope, { active, onAccepted, onFailur
   }
   if (signal.aborted) return;
   await onActiveChecked(settledActive);
+  let startKey;
+  if (start && !signal.aborted) {
+    const entry = await savedPuzzleStart(start);
+    let settled = predecessorReadable;
+    if (entry) {
+      startKey = entry.key;
+      if (!signal.aborted) settled = await deliverSaved(entry);
+    } else if (predecessor?.command.kind === "start" && predecessor.command.intent.dataset === start.dataset &&
+        predecessor.command.intent.request === start.request) {
+      startKey = predecessor.key;
+      if (predecessor.command.intent.revision === start.revision) {
+        if (!signal.aborted) settled = await deliverPredecessor();
+      } else {
+        onFailure(new Error("The saved puzzle start does not match this request. Retry."), predecessor.command);
+        predecessor = null;
+        settled = false;
+      }
+    }
+    if (signal.aborted) return;
+    await onStartChecked(settled);
+  }
   let entry;
   while (!signal.aborted && (entry = await nextPuzzleCommand(scope, entry?.key)) && !signal.aborted) {
-    if (!activeKey || indexedDB.cmp(activeKey, entry.key) !== 0) await deliverSaved(entry);
+    if (activeKey && indexedDB.cmp(activeKey, entry.key) === 0) continue;
+    if (startKey && indexedDB.cmp(startKey, entry.key) === 0) continue;
+    await deliverSaved(entry);
   }
   if (predecessor && !signal.aborted) await deliverPredecessor();
 }

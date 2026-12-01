@@ -2300,6 +2300,85 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }],
+  ["tactics_browse_while_saved_play_read_is_held", async (browser, surface) => {
+    const revision = "feedback-v1";
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const fixture = { card: single(singleResult()),
+      session: { dataset, revision, play: 11, theme: "hangingPiece", band: null }, gets: {
+        "/api/tactics/plays/11": async route => {
+          started.resolve();
+          await finish.promise;
+          return route.fulfill({ json: puzzle(nb4, 0, null, "first") });
+        },
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
+          packs: [{ band: 1000, ceiling: 1100, done: 0 }] } }),
+        "/api/tactics/packs/hangingPiece/1000": route => route.fulfill({ json: { revision, puzzles: [] } }),
+      } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Tactics").click();
+      try {
+        await started.promise;
+        const band = page.getByRole("button", { name: /^1000–1100/ });
+        await band.and(page.locator(":enabled")).waitFor({ timeout: 800 });
+        assert.equal(await page.getByRole("heading", { name: "Lichess puzzle" }).count(), 0);
+        await band.click();
+        assert.equal(await band.getAttribute("aria-expanded"), "true");
+      } finally {
+        finish.resolve();
+      }
+      assert.deepEqual(writes, []);
+    });
+  }],
+  ...["Good", "Again"].map(rating => [`tactics_holds_exact_pending_successor_after_${rating.toLowerCase()}`, async (browser, surface) => {
+    const revision = "feedback-v1";
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const members = Promise.withResolvers();
+    const intent = { dataset, revision, puzzle: "next-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789013" };
+    const successor = { ...puzzle(nb4, 0, null, "first"), play: 12, puzzle: intent.puzzle };
+    const fixture = { card: single(singleResult()), pack: puzzle(nb4, rating === "Good" ? 1 : 0, rating, "first"),
+      session: { dataset, revision, play: 11, theme: "hangingPiece", band: 1000, request: intent.request }, gets: {
+        "/api/tactics/plays/12": route => route.fulfill({ json: successor }),
+        "/api/tactics/packs": route => route.fulfill({ json: { dataset, revision, themes: [{ key: "hangingPiece" }] } }),
+        "/api/tactics/packs/hangingPiece": route => route.fulfill({ json: { revision,
+          packs: [{ band: 1000, ceiling: 1100, done: 1 }] } }),
+        "/api/tactics/packs/hangingPiece/1000": async route => {
+          await route.fulfill({ json: { revision, puzzles: [
+            { puzzle: "feedback-puzzle", rating: 1000, done: true, resume: false },
+            { puzzle: intent.puzzle, rating: 1010, done: false, resume: false },
+          ] } });
+          members.resolve();
+        },
+      }, posts: { "/api/tactics/plays": async (route, posted) => {
+        if (posted.request !== intent.request) return route.fulfill({ status: 503, json: { error: "Competing Start" } });
+        assert.deepEqual(posted, intent);
+        started.resolve();
+        await finish.promise;
+        return route.fulfill({ json: successor });
+      } } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await writeStudyJournal(page, "pending", ["tactics", dataset, "start", intent.request],
+        { kind: "start", intent }, "tempo-puzzle-command-journal");
+      await button(page, "Tactics").click();
+      try {
+        await started.promise;
+        await status(page, rating).waitFor();
+        await members.promise;
+        await button(page, "Back to pack").and(page.locator(":enabled")).waitFor();
+        if (rating === "Good") await page.waitForTimeout(1050);
+        else await button(page, "Next puzzle").and(page.locator(":disabled")).waitFor();
+        assert.deepEqual(writes, [["/api/tactics/plays", intent]]);
+      } finally {
+        finish.resolve();
+      }
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.equal(reads.filter(read => read === "/api/tactics/plays/12").length, 1);
+      assert.deepEqual(writes, [["/api/tactics/plays", intent]]);
+    });
+  }]),
   ...["Good", null].map(rating => [`opening_return_to_route_${rating ?? "ungraded"}`, async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
