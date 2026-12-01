@@ -371,8 +371,13 @@ const cases = [
   }],
   ["stale_background_recovery_fences_next", async (browser, surface) => {
     const replacement = "replacement-dataset";
+    const held = Promise.withResolvers();
     const fixture = { card: single(singleResult()), posts: {
-      "/api/study/answer": (route, intent) => {
+      "/api/study/answer": async (route, intent) => {
+        if (intent.attempt === 9) {
+          await held.promise;
+          return route.fulfill({ json: singleResult() });
+        }
         assert.deepEqual(intent, { dataset, attempt: 4, played: null });
         fixture.card = null;
         fixture.contextDataset = replacement;
@@ -386,12 +391,45 @@ const cases = [
     } };
     await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
       await button(page, "Next card").and(page.locator(":enabled")).waitFor();
-      await writeStudyJournal(page, "pending", [dataset, 4, "reveal"],
-        { version: 1, dataset, attempt: 4, action: { kind: "reveal" } });
+      const delivering = page.waitForRequest(request => request.url().endsWith("/api/study/answer") &&
+        request.postDataJSON().attempt === 9);
+      await writeStudyJournal(page, "pending", [dataset, 9, "reveal"],
+        { version: 1, dataset, attempt: 9, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await delivering;
+        await writeStudyJournal(page, "pending", [dataset, 4, "reveal"],
+          { version: 1, dataset, attempt: 4, action: { kind: "reveal" } });
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      } finally {
+        held.resolve();
+      }
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes.map(([route]) => route), ["/api/study/answer", "/api/study/answer", "/api/study/next"]);
+      assert.equal(reads.filter(route => route === "/api/study").length, 2);
+      assert.equal(reads.filter(route => route === "/api/context").length, 1);
+    });
+  }],
+  ["stale_handoff_status_fences_next", async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const fixture = { card: single(singleResult()), handoff: route => {
+      fixture.card = null;
+      fixture.contextDataset = replacement;
+      return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+    }, posts: {
+      "/api/study/next": (route, intent) => {
+        assert.deepEqual(intent, { dataset: replacement, after: null });
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Next card").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      assert.deepEqual(writes.map(([route]) => route), ["/api/study/answer", "/api/study/next"]);
-      assert.equal(reads.filter(route => route === "/api/study").length, 2);
+      assert.deepEqual(writes, [["/api/study/next", { dataset: replacement, after: null }]]);
+      assert.equal(reads.filter(route => route === "/api/study/opening-handoff").length, 1);
       assert.equal(reads.filter(route => route === "/api/context").length, 1);
     });
   }],
