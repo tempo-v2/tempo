@@ -418,6 +418,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     async function restorePlay(address, pending = null, onResumed, hydrated) {
       if (!address || !visible()) return;
       playRequest.current?.abort();
+      if (claimedPlay && (claimedPlay.dataset !== address.dataset || claimedPlay.play !== address.play)) {
+        releaseClaims(null, currentView.current);
+      }
       const request = new AbortController();
       playRequest.current = request;
       const { signal } = request;
@@ -742,7 +745,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       void restoreStart(saved);
       scheduleRecovery();
     }
-    releaseRecoveryClaims.current = (start, view) => {
+    function releaseClaims(start, view) {
       const play = claimedPlay;
       claimedPlay = undefined;
       const scan = sweep;
@@ -765,7 +768,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       if (admission) {
         void admission.then(rescanRecovery, rescanRecovery);
       }
-    };
+    }
+    releaseRecoveryClaims.current = releaseClaims;
     recoveryVisibility.current = visibilityChanged;
     document.addEventListener("visibilitychange", visibilityChanged);
     visibilityChanged();

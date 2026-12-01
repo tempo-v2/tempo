@@ -3622,6 +3622,57 @@ const cases = [
       assert.deepEqual(writes, [["/api/tactics/plays", intent]]);
     });
   }],
+  ["tactics_recovers_old_play_receipt_after_a_retained_successor", async (browser, surface) => {
+    const revision = "feedback-v1";
+    const database = "tempo-puzzle-command-journal";
+    const intent = { dataset, revision, puzzle: "successor-puzzle", practice: false,
+      request: "12345678-1234-1234-1234-123456789017" };
+    const start = ["tactics", dataset, "start", intent.request];
+    const move = ["tactics", dataset, "move", 11, 0, "reveal"];
+    const successor = { ...puzzle(longer, 0, null, "first"), play: 12, puzzle: intent.puzzle };
+    const finishStart = Promise.withResolvers();
+    const fixture = { card: single(), session: { dataset, revision, theme: "hangingPiece", band: null,
+      play: 11, request: intent.request }, gets: {
+      "/api/tactics/plays/11": route => route.fulfill({ status: 503, json: { error: "Previous puzzle unavailable" } }),
+      "/api/tactics/plays/12": route => route.fulfill({ json: successor }),
+    }, posts: {
+      "/api/tactics/plays": async route => {
+        await finishStart.promise;
+        return route.fulfill({ json: successor });
+      },
+      "/api/tactics/plays/move": route => route.fulfill({
+        json: { ...puzzle(nb4, 0, "Again", "first"), before_fen: nb4.fen },
+      }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      // A peer tab can retain an exact earlier Move while this tab remembers a successor.
+      await writeStudyJournal(page, "pending", move, { kind: "move", intent: moveIntent() }, database);
+      await writeStudyJournal(page, "pending", start, { kind: "start", intent }, database);
+      await page.evaluate(start => {
+        const getAll = IDBObjectStore.prototype.getAll;
+        IDBObjectStore.prototype.getAll = function(range, limit) {
+          const request = getAll.call(this, range, limit);
+          if (range?.lower?.length === start.length && indexedDB.cmp(range.lower, start) === 0) {
+            request.addEventListener("success", () => {
+              if (request.result.length === 0) window.successorSweepFinished = true;
+            });
+          }
+          return request;
+        };
+      }, start);
+      await button(page, "Tactics").click();
+      try {
+        await page.getByRole("alert").filter({ hasText: "Previous puzzle unavailable" }).waitFor();
+        await page.waitForFunction(() => window.successorSweepFinished);
+      } finally {
+        finishStart.resolve();
+      }
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await waitForJournalAcknowledgement(page, "pending", move, database);
+      await boardMatches(page, new Chess(successor.fen));
+      assert.deepEqual(writes, [["/api/tactics/plays", intent], ["/api/tactics/plays/move", moveIntent()]]);
+    });
+  }],
   ["tactics_keeps_conflicting_predecessor_start", async (browser, surface) => {
     const intent = { dataset, revision: "feedback-v1", puzzle: "feedback-puzzle", practice: false,
       request: "12345678-1234-1234-1234-123456789012" };
