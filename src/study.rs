@@ -120,13 +120,6 @@ pub enum AnswerReceipt {
 }
 
 impl AnswerReceipt {
-    pub(crate) fn answers(&self) -> &[String] {
-        match self {
-            Self::Versioned { v1 } => &v1.answers,
-            Self::Legacy(result) => &result.answers,
-        }
-    }
-
     pub fn view(
         self,
         fen: &str,
@@ -187,8 +180,6 @@ pub struct Review {
     pub color: String,
     pub fen: String,
     pub legal: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lead_in: Option<chess::Route>,
     #[serde(flatten)]
     pub activity: Activity,
 }
@@ -198,9 +189,6 @@ pub struct Review {
 pub enum Activity {
     SingleAnswer {
         result: Option<AcceptedView>,
-        /// Authorized authored move for an unanswered first opening exposure.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        introduction_move: Option<String>,
     },
     OpeningLine {
         result: (),
@@ -246,17 +234,9 @@ pub(crate) fn accepted_view(result: Accepted, fen: &str, played: Option<&str>) -
     }
 }
 
-#[derive(Serialize)]
-pub struct CardContext {
-    pub game_id: Option<String>,
-    pub ply: Option<usize>,
-    pub played: Option<String>,
-    pub lead_in: Option<chess::Route>,
-}
-
 pub enum NextState {
     Current,
-    Select { previous_kind: Option<String> },
+    Select,
 }
 
 pub struct IssuedAnswer {
@@ -264,26 +244,12 @@ pub struct IssuedAnswer {
     pub fen: String,
     pub answers: Vec<String>,
     pub played_in_game: Option<String>,
-    pub previous_kind: Option<String>,
     pub action: AnswerAction,
 }
 
 pub enum AnswerState {
     Replayed(AcceptedView),
     Pending(IssuedAnswer),
-}
-
-pub struct GameAnchor {
-    pub game_id: String,
-    pub ply: usize,
-    pub fen: String,
-}
-
-pub struct ContextSource {
-    pub position_id: String,
-    pub repertoire_id: Option<String>,
-    pub answer_version: Option<String>,
-    pub context: CardContext,
 }
 
 pub(crate) fn check_dataset(provided: Option<&str>, stored: &str) -> Result<(), Conflict> {

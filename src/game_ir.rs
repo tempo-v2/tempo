@@ -41,10 +41,6 @@ impl Mainline {
         &self.start
     }
 
-    pub fn plies(&self) -> usize {
-        self.moves.len()
-    }
-
     pub fn moves(&self) -> impl Iterator<Item = String> + '_ {
         self.moves.iter().map(|&code| {
             let square = |n| [b'a' + (n % 8) as u8, b'1' + (n / 8) as u8];

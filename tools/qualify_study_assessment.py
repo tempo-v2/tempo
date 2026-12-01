@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify Study surface ownership across the schema-27 cutover."""
+"""Check current Study assessment ownership using a disposable opening fixture."""
 
 from contextlib import closing
 import json
@@ -11,11 +11,7 @@ import tempfile
 import uuid
 
 from opening_miss import ReplyError
-from qualify_book_miss import server, sql, wait
-
-
-def run(*args):
-    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=30)
+from qualify_book_miss import finish_opening, server, sql, wait
 
 
 def assessment(tempo, dataset, card):
@@ -30,12 +26,6 @@ def assessment(tempo, dataset, card):
     return receipt["assessment_id"]
 
 
-def answer_for(database, issued):
-    [(answers,)] = sql(database, """SELECT coalesce(a.issued_answers,c.answers)
-        FROM attempts a JOIN cards c ON c.id=a.card_id WHERE a.id=?""", (issued["attempt"],))
-    return {"dataset": issued["dataset"], "attempt": issued["attempt"], "played": json.loads(answers)[0]}
-
-
 def wrong_surface(request):
     try:
         request()
@@ -46,24 +36,19 @@ def wrong_surface(request):
 
 
 def study_state(database):
-    return [sql(database, f"SELECT * FROM {table} ORDER BY 1")
-            for table in ("attempts", "learning", "repeat_obligation", "deck")]
+    return [sql(database, f"SELECT * FROM {table} ORDER BY 1") for table in (
+        "attempts", "learning", "queue_pending", "queue_issued", "opening_session_run",
+        "opening_session_receipt", "opening_session_current", "opening_session_coverage",
+    )]
 
 
-def refuse_mismatch(candidate, source, dest, mutation):
-    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
-        with closing(sqlite3.connect(dest)) as copy:
-            db.backup(copy)
-            copy.execute(mutation)
-            copy.commit()
-    result = subprocess.run([candidate, "migrate-games", dest], timeout=30, capture_output=True, text=True)
-    assert result.returncode != 0, result
-    assert "Retained opening-miss receipt and attempt disagree" in result.stderr, result.stderr
-    assert sql(dest, "PRAGMA user_version") == [(27,)]
-    assert "assessment_kind" not in [column[1] for column in sql(dest, "PRAGMA table_info(attempts)")]
+def opening_command(view, action):
+    line = view["opening"]
+    return {"dataset": view["dataset"], "run": line["run"],
+            "revision": line["revision"], "action": action}
 
 
-def main(candidate, predecessor):
+def main(candidate):
     with tempfile.TemporaryDirectory(prefix="tempo-assessment-") as directory:
         root = Path(directory)
         database = root / "trial.sqlite3"
@@ -73,61 +58,55 @@ def main(candidate, predecessor):
             "color": "black",
             "route": {"fen": "", "moves": ["e2e4", "e7e5", "g1f3", "b8c6"]},
         }))
-        run(predecessor, "import-content", database, "opening", opening)
-        with server(predecessor, database) as (tempo, _):
-            first = wait(lambda: tempo.request("/api/study/next", {"after": None}), bool)
-            dataset = first["dataset"]
-            first_answer = answer_for(database, first)
-            accepted = tempo.request("/api/study/answer", first_answer)
-            assert accepted["rating"] == "Good", accepted
-            [(card,)] = sql(database, "SELECT card_id FROM attempts WHERE id=?", (first["attempt"],))
-            migrated = assessment(tempo, dataset, card)
-
-        assert sql(database, "PRAGMA user_version") == [(27,)]
-        refuse_mismatch(candidate, database, root / "missing-marker.sqlite3",
-                        "UPDATE attempts SET result=NULL WHERE id IN (SELECT assessment FROM opening_miss_receipts)")
-        refuse_mismatch(candidate, database, root / "missing-link.sqlite3",
-                        "UPDATE opening_miss_receipts SET assessment=NULL")
-        previous_receipts = sql(database, "SELECT * FROM opening_miss_receipts ORDER BY request")
-        previous_attempts = sql(database, "SELECT id,card_id,submission,result,issued_answers FROM attempts ORDER BY id")
-        for _ in range(2):
-            run(candidate, "migrate-games", database)
-            assert sql(database, "PRAGMA user_version") == [(28,)]
-            assert sql(database, "SELECT * FROM opening_miss_receipts ORDER BY request") == previous_receipts
-            assert sql(database, "SELECT id,card_id,submission,result,issued_answers FROM attempts ORDER BY id") == previous_attempts
-            assert sql(database, "SELECT id FROM attempts WHERE assessment_kind='external_opening_miss'") == [(migrated,)]
-
+        subprocess.run([candidate, "import-content", database, "opening", opening],
+                       check=True, capture_output=True, text=True, timeout=30)
+        known_moves = ("e7e5", "b8c6")
         with server(candidate, database) as (tempo, _):
-            created = assessment(tempo, dataset, card)
-            next_input = {"after": first["attempt"], "dataset": dataset}
-            second = wait(lambda: tempo.request("/api/study/next", next_input), bool)
-            pending = answer_for(database, second)
-            assert pending["attempt"] != first_answer["attempt"]
+            first = wait(lambda: tempo.request("/api/study/next", {"after": None}), bool)
+            assert first["activity_mode"] == "opening_line", first
+            assert first["opening"]["guide"] == known_moves[0], first
+            dataset = first["dataset"]
+            first_command = opening_command(first, {"kind": "play", "movement": known_moves[0]})
+            accepted = tempo.request("/api/study/opening-line", first_command)
+            complete = accepted["view"]
+            assert complete["opening"]["phase"] == "complete", accepted
+            assert complete["opening"]["feedback"]["rating"] == "Good", accepted
+            tempo.request("/api/study/opening-line", opening_command(complete, {"kind": "leave"}))
+            [(card,)] = sql(database, "SELECT card_id FROM attempts WHERE id=?",
+                            (complete["opening"]["assessment"],))
+            external = [assessment(tempo, dataset, card), assessment(tempo, dataset, card)]
+            second = wait(lambda: tempo.request("/api/study/next", {"after": None, "dataset": dataset}), bool)
+            assert second["activity_mode"] == "opening_line", second
+            assert second["opening"]["run"] != first["opening"]["run"], second
+            [(target_attempt,)] = sql(database, "SELECT attempt FROM opening_session_run WHERE id=?",
+                                      (second["opening"]["run"],))
 
-        # Simulate an inaccessible optional relation while leaving the retained
-        # assessments and receipt bytes on the disposable database intact.
+        # The current exercise and its receipts must not consult this optional
+        # source's retained relation during acceptance or receipt replay.
         with closing(sqlite3.connect(database)) as db:
             db.execute("ALTER TABLE opening_miss_receipts RENAME TO inaccessible_opening_miss_receipts")
             db.commit()
         with server(candidate, database) as (tempo, _):
             previous = study_state(database)
-            for external in (migrated, created):
-                forged = {**pending, "attempt": external}
+            for attempt in external:
+                forged = {"dataset": dataset, "attempt": attempt, "played": None}
                 wrong_surface(lambda: tempo.request("/api/study/answer", forged))
-                wrong_surface(lambda: tempo.request(f"/api/study/{external}/context"))
-            assert tempo.request("/api/study/answer", first_answer) == accepted
+            assert tempo.request("/api/study/opening-line", first_command) == accepted
+            assert tempo.request("/api/study") == second
             assert study_state(database) == previous
-            result = tempo.request("/api/study/answer", pending)
-            assert result["rating"] == "Good", result
+
+            target = known_moves[second["opening"]["prompts"] - 1]
+            completed = finish_opening(tempo, second, known_moves, target)
             assert sql(database, "SELECT count(*) FROM attempts WHERE id=? AND result IS NOT NULL",
-                       (pending["attempt"],)) == [(1,)]
+                       (target_attempt,)) == [(1,)]
             saved = study_state(database)
-            assert tempo.request(f"/api/study/{pending['attempt']}/context") is not None
-            assert tempo.request("/api/study/answer", pending) == result
+            final_command = opening_command(completed, {"kind": "play", "movement": target})
+            final_command["revision"] -= 1
+            receipt = tempo.request("/api/study/opening-line", final_command)
+            assert receipt["view"] == completed, receipt
             assert study_state(database) == saved
-    print("Schema-27 assessment migration and Study Accept, context, and replay passed without opening-miss receipt access.")
+    print("Current Study rejected external assessment identities and accepted/replayed contextual commands without the optional miss-receipt relation.")
 
 
 if __name__ == "__main__":
-    candidate, predecessor = (Path(value).resolve() for value in sys.argv[1:])
-    main(candidate, predecessor)
+    main(Path(sys.argv[1]).resolve())

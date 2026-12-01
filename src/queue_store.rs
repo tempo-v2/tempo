@@ -48,6 +48,22 @@ pub fn save_new_opening_settings(
     Ok(preferences)
 }
 
+/// A Queue-owned lease. Selection provenance never crosses this boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selected {
+    pub work: i64,
+    pub card: String,
+    pub kind: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RepeatOutcome {
+    None,
+    Deferred { obligation: i64, draw: u8 },
+    AlreadyPending { obligation: i64 },
+}
+
 pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM active_cards WHERE id=?1)",
@@ -56,225 +72,182 @@ pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
     )?)
 }
 
-pub fn committed_head(db: &Connection, now: i64) -> Result<Option<(String, String)>> {
-    Ok(db.query_row(
-        "SELECT d.card_id,p.kind FROM deck d CROSS JOIN prepared_queue p ON p.card_id=d.card_id
-          WHERE p.active=1 AND (?1 OR p.kind<>'opening' OR p.due_at IS NOT NULL) ORDER BY d.slot LIMIT 1",
-        [daily_store::opening_commitments_ready(db,now)?], |r| Ok((r.get(0)?,r.get(1)?)),
-    ).optional()?)
-}
-
-pub fn consume(db: &Connection, card: &str) -> Result<()> {
-    db.execute("DELETE FROM deck WHERE card_id=?1", [card])?;
-    Ok(())
-}
-
-#[derive(serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RepeatOutcome {
-    None,
-    Placed { offset: u8, draw: u8 },
-    Deferred { obligation: i64, draw: u8 },
-    AlreadyQueued { slot: i64 },
-    AlreadyPending { obligation: i64 },
-}
-
-impl RepeatOutcome {
-    pub fn study(&self) -> crate::study::RepeatDisposition {
-        use crate::study::RepeatDisposition;
-        match self {
-            Self::Placed { offset, .. } => RepeatDisposition::Placed(*offset),
-            Self::Deferred { .. } | Self::AlreadyPending { .. } => RepeatDisposition::Deferred,
-            Self::None | Self::AlreadyQueued { .. } => RepeatDisposition::None,
-        }
-    }
-}
-
-pub fn admit_repeat(
-    db: &Connection,
-    card: &str,
-    attempt: i64,
-    previous: Option<&str>,
-    now: i64,
-    write_budget: Option<u64>,
-) -> Result<RepeatOutcome> {
+/// Save only this failed target. In particular, accepting Again never draws,
+/// charges, or reserves other targets to fill a speculative repeat deck.
+/// The saved draw counts subsequent real target selections, not context moves.
+pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Result<RepeatOutcome> {
     if !can_repeat(db, card)? {
         return Ok(RepeatOutcome::None);
     }
-    if let Some(slot) = db
-        .query_row("SELECT slot FROM deck WHERE card_id=?1", [card], |r| {
-            r.get(0)
-        })
-        .optional()?
-    {
-        return Ok(RepeatOutcome::AlreadyQueued { slot });
-    }
     if let Some(obligation) = db
         .query_row(
-            "SELECT attempt_id FROM repeat_obligation WHERE card_id=?1",
+            "SELECT obligation FROM queue_pending WHERE card_id=?1 AND obligation IS NOT NULL",
             [card],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0),
         )
         .optional()?
     {
+        // Coalesce to the saved Queue obligation and draw. Individual accepted
+        // assessments keep their own immutable identities in their receipts.
         return Ok(RepeatOutcome::AlreadyPending { obligation });
     }
     let draw = queue::draw_repeat_offset();
-    if !crate::rooted_opening::requires_filler_hold(db)?
-        && can_place_now(db)?
-        && let Some(offset) = place_repeat_bounded(db, card, previous, now, draw, write_budget)?
-    {
-        return Ok(RepeatOutcome::Placed { offset, draw });
-    }
-    defer_repeat(db, attempt, card, previous, now, draw)?;
+    save_repeat(db, card, attempt, now, draw)?;
     Ok(RepeatOutcome::Deferred {
         obligation: attempt,
         draw,
     })
 }
 
-// A budget is an absolute SQLite total_changes ceiling for speculative placement.
-// Check before each bounded write group. Rolled-back effects still count.
-fn check_repeat_budget(db: &Connection, budget: Option<u64>, writes: u64) -> Result<()> {
-    anyhow::ensure!(
-        budget.is_none_or(|end| db.total_changes() + writes <= end),
-        Preparing
-    );
+fn save_repeat(db: &Connection, card: &str, attempt: i64, now: i64, draw: u8) -> Result<()> {
+    seed_card(db, card)?;
+    db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+         SELECT p.card_id,p.kind,p.availability_version,s.selected+?4,?3,?2
+         FROM prepared_queue p CROSS JOIN queue_state s WHERE p.card_id=?1 AND p.active=1
+         ON CONFLICT(card_id) DO UPDATE SET availability=excluded.availability,
+             available_after=excluded.available_after,accepted_at=excluded.accepted_at,
+             obligation=excluded.obligation",
+        params![card, attempt, now, draw],
+    )?;
     Ok(())
 }
 
-/// Preserve the original draw and leave partial reservations untouched when
-/// another lane is still preparing. The caller saves the repeat obligation.
-pub fn place_repeat(
-    db: &Connection,
-    card: &str,
-    previous_kind: Option<&str>,
-    now: i64,
-    draw: u8,
-) -> Result<Option<u8>> {
-    place_repeat_bounded(db, card, previous_kind, now, draw, None)
+fn current(db: &Connection) -> Result<Option<Selected>> {
+    Ok(db.query_row(
+        "SELECT q.work,q.card_id,q.kind FROM queue_issued q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+         WHERE p.active=1 AND p.availability_version=q.availability LIMIT 1", [],
+        |r| Ok(Selected { work: r.get(0)?, card: r.get(1)?, kind: r.get(2)? }),
+    ).optional()?)
 }
 
-fn place_repeat_bounded(
-    db: &Connection,
-    card: &str,
-    previous_kind: Option<&str>,
-    now: i64,
-    draw: u8,
-    write_budget: Option<u64>,
-) -> Result<Option<u8>> {
-    db.execute_batch("SAVEPOINT repeat_placement")?;
-    match fill_repeat(db, card, previous_kind, now, draw, write_budget) {
-        Ok(offset) => {
-            db.execute_batch("RELEASE repeat_placement")?;
-            Ok(Some(offset))
+fn pending(db: &Connection, ready_only: bool) -> Result<Option<(String, String)>> {
+    // The range bound must be visible to SQLite. A parameterized OR would walk
+    // every saved future retry whenever no retry is ready.
+    let sql = if ready_only {
+        "SELECT q.card_id,q.kind FROM queue_pending q INDEXED BY queue_pending_order
+         CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+         WHERE q.available_after<=(SELECT selected FROM queue_state WHERE singleton=1)
+           AND p.active=1 AND p.availability_version=q.availability
+         ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT 1"
+    } else {
+        "SELECT q.card_id,q.kind FROM queue_pending q INDEXED BY queue_pending_order
+         CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+         WHERE p.active=1 AND p.availability_version=q.availability
+         ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT 1"
+    };
+    Ok(db
+        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+}
+
+fn issue(db: &Connection, card: &str, kind: &str, now: i64) -> Result<Selected> {
+    let work = db.query_row(
+        "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at)
+         SELECT card_id,kind,availability_version,schedule_version,?2
+         FROM prepared_queue WHERE card_id=?1 AND active=1 RETURNING work",
+        params![card, now],
+        |r| r.get(0),
+    )?;
+    db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+    db.execute(
+        "UPDATE queue_state SET selected=selected+1,last_kind=?1 WHERE singleton=1",
+        [kind],
+    )?;
+    Ok(Selected {
+        work,
+        card: card.to_owned(),
+        kind: kind.to_owned(),
+    })
+}
+
+/// Select one actual target and acquire its lease atomically. Every source uses
+/// this same return type and consumer path: fresh work, released work, or retry.
+/// A stale daily plan is Preparing, never an invitation to query Study state.
+pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
+    db.execute_batch("SAVEPOINT queue_select")?;
+    let selected = (|| {
+        if let Some(current) = current(db)? {
+            return Ok(Some(current));
+        }
+        // A withdrawn/replaced target cannot strand the single Queue lease.
+        // This is addressed Queue/content validation, never a Study-state check.
+        db.execute("DELETE FROM queue_issued", [])?;
+        anyhow::ensure!(prepared(db)?, Preparing);
+        if let Some((card, kind)) = pending(db, true)? {
+            daily_store::commit_slot(db, &card, now)?;
+            return issue(db, &card, &kind, now).map(Some);
+        }
+        let previous: Option<String> = db.query_row(
+            "SELECT last_kind FROM queue_state WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        if let Some(choice) = daily_store::fresh_choice(db, previous.as_deref(), now)? {
+            daily_store::commit_fresh(db, &choice, now)?;
+            return issue(db, &choice.card, &choice.kind, now).map(Some);
+        }
+        // Spacing may shorten only when the independently prepared daily plan
+        // has no work left. No unrelated item is ever prefetched for this.
+        if let Some((card, kind)) = pending(db, false)? {
+            daily_store::commit_slot(db, &card, now)?;
+            return issue(db, &card, &kind, now).map(Some);
+        }
+        Ok(None)
+    })();
+    match selected {
+        Ok(selected) => {
+            db.execute_batch("RELEASE queue_select")?;
+            Ok(selected)
         }
         Err(error) => {
-            let interrupted = error
-                .downcast_ref::<rusqlite::Error>()
-                .and_then(rusqlite::Error::sqlite_error_code)
-                == Some(rusqlite::ErrorCode::OperationInterrupted);
-            if db.is_autocommit() || interrupted {
-                return Err(error);
-            }
-            db.execute_batch("ROLLBACK TO repeat_placement; RELEASE repeat_placement")?;
-            if error.is::<Preparing>() {
-                Ok(None)
-            } else {
-                Err(error)
-            }
+            db.execute_batch("ROLLBACK TO queue_select; RELEASE queue_select")?;
+            Err(error)
         }
     }
 }
 
-fn fill_repeat(
-    db: &Connection,
-    card: &str,
-    previous_kind: Option<&str>,
-    now: i64,
-    draw: u8,
-    write_budget: Option<u64>,
-) -> Result<u8> {
-    let mut q = db.prepare(
-        "SELECT d.slot,p.kind,p.kind='opening' AND p.due_at IS NULL
-         FROM deck d CROSS JOIN prepared_queue p ON p.card_id=d.card_id
-         WHERE p.active=1 ORDER BY d.slot LIMIT 22",
-    )?;
-    let mut queued = q
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, bool>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    anyhow::ensure!(
-        queued.len() <= 20,
-        "repeat deck exceeds its supported bound"
-    );
-    // Only the prefix needed for the actual draw must be certified. A later
-    // held opening cannot affect insertion ahead of it.
-    if queued
-        .iter()
-        .take(usize::from(draw))
-        .any(|(_, _, unseen_opening)| *unseen_opening)
-    {
-        anyhow::ensure!(daily_store::opening_commitments_ready(db, now)?, Preparing);
-    }
-    let mut previous = queued
-        .last()
-        .map(|(_, kind, _)| kind.clone())
-        .or_else(|| previous_kind.map(str::to_owned));
-    // Tactics can place a repeat while Study is still waiting on a different card.
-    let unanswered = crate::study_store::unanswered_card(db)?;
-    let protected = if let Some(id) = &unanswered {
-        check_repeat_budget(db, write_budget, 1)?;
-        db.execute(
-            "UPDATE prepared_queue SET reserved=1 WHERE card_id=?1 AND reserved=0",
-            [id],
-        )? != 0
-    } else {
-        false
-    };
-    while queued.len() < usize::from(draw) {
-        // An existing day has at most two exact due deletions and size triggers,
-        // one commitment, day counters/mix and two deck reservation writes.
-        check_repeat_budget(db, write_budget, 13)?;
-        let Some((id, kind)) = daily_store::take_fresh(db, previous.as_deref(), now)? else {
-            break;
-        };
-        let slot = queued.last().map_or(1, |(slot, _, _)| slot + 1);
-        db.execute("INSERT INTO deck VALUES (?1,?2)", params![slot, id])?;
-        previous = Some(kind.clone());
-        queued.push((slot, kind, false));
-    }
-    if protected {
-        check_repeat_budget(db, write_budget, 1)?;
-        db.execute(
-            "UPDATE prepared_queue SET reserved=0 WHERE card_id=?1",
-            [unanswered],
-        )?;
-    }
-    let offset = queue::repeat_offset(draw, queued.len());
-    check_repeat_budget(
-        db,
-        write_budget,
-        (queued.len() - usize::from(offset)) as u64 + 2,
-    )?;
-    let slot = if let Some((slot, _, _)) = queued.get(usize::from(offset)) {
-        for (position, _, _) in queued[usize::from(offset)..].iter().rev() {
+/// Release exactly the addressed lease. An interrupted exercise is pending
+/// Queue work again, so its next presentation is identical to every other source.
+/// An unfinished target waits for one other actual selection when available.
+/// Completion cannot clear a newer retry obligation saved during assessment.
+pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<()> {
+    db.execute_batch("SAVEPOINT queue_finish")?;
+    let result = (|| {
+        if !completed {
             db.execute(
-                "UPDATE deck SET slot=?2 WHERE slot=?1",
-                params![position, position + 1],
+                "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+                 SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),?2,NULL FROM queue_issued q
+                 CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability",
+                params![work, now],
             )?;
         }
-        *slot
-    } else {
-        queued.last().map_or(1, |(slot, _, _)| slot + 1)
-    };
-    db.execute("INSERT INTO deck VALUES (?1,?2)", params![slot, card])?;
-    Ok(offset)
+        db.execute("DELETE FROM queue_issued WHERE work=?1", [work])?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            db.execute_batch("RELEASE queue_finish")?;
+            Ok(())
+        }
+        Err(error) => {
+            db.execute_batch("ROLLBACK TO queue_finish; RELEASE queue_finish")?;
+            Err(error)
+        }
+    }
+}
+
+pub fn counts(db: &Connection, now: i64) -> Result<Option<serde_json::Value>> {
+    daily_store::counts(db, now)
+}
+
+/// Withdraw a target's Queue-owned work when its authoritative content is
+/// removed or reset. Attempt/controller invalidation belongs to its own owner.
+pub fn cancel(db: &Connection, card: &str) -> Result<()> {
+    db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+    db.execute("DELETE FROM queue_issued WHERE card_id=?1", [card])?;
+    Ok(())
 }
 
 /// Every seeded row and its cursor are committed together. Ordinary writes maintain
@@ -297,17 +270,9 @@ pub fn seed_batch(db: &mut Connection) -> Result<bool> {
             .query_map((cursor, SEED_LIMIT), |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let mut insert = tx.prepare_cached(
-        "INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved,capture_order)
-         SELECT c.id,c.kind,active.id IS NOT NULL,l.due_at,o.rank,d.card_id IS NOT NULL OR EXISTS(SELECT 1 FROM repeat_obligation r WHERE r.card_id=c.id),c.capture_order
-         FROM cards c LEFT JOIN active_cards active ON active.id=c.id
-         LEFT JOIN learning l ON l.card_id=c.id LEFT JOIN opening_order o ON o.card_id=c.id LEFT JOIN deck d ON d.card_id=c.id
-         WHERE c.id=?1",
-    )?;
     for id in &ids {
-        insert.execute([id])?;
+        seed_card(&tx, id)?;
     }
-    drop(insert);
     let complete = ids.len() < SEED_LIMIT;
     tx.execute(
         "UPDATE prepared_queue_state SET ready=?1,cursor=coalesce(?2,cursor) WHERE singleton=1",
@@ -315,6 +280,24 @@ pub fn seed_batch(db: &mut Connection) -> Result<bool> {
     )?;
     tx.commit()?;
     Ok(complete)
+}
+
+/// Materialize one addressed card so accepted retries do not depend on the
+/// background seed having reached it. No other card or daily allowance is read.
+fn seed_card(db: &Connection, card: &str) -> Result<()> {
+    db.prepare_cached(
+        "INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved,capture_order)
+         SELECT c.id,c.kind,active.id IS NOT NULL,
+             CASE WHEN n.due_at IS NOT NULL AND (l.due_at IS NULL OR n.due_at<l.due_at)
+                  THEN n.due_at ELSE l.due_at END,
+             o.rank,EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=c.id)
+                OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=c.id),c.capture_order
+         FROM cards c LEFT JOIN active_cards active ON active.id=c.id
+         LEFT JOIN learning l ON l.card_id=c.id LEFT JOIN opening_order o ON o.card_id=c.id
+         LEFT JOIN opening_next_study_day n ON n.card=c.id AND n.version=c.answer_version
+         WHERE c.id=?1",
+    )?.execute([card])?;
+    Ok(())
 }
 
 pub fn prepared(db: &Connection) -> Result<bool> {
@@ -325,249 +308,403 @@ pub fn prepared(db: &Connection) -> Result<bool> {
     )?)
 }
 
-pub fn defer_repeat(
-    db: &Connection,
-    attempt: i64,
-    card: &str,
-    previous: Option<&str>,
-    now: i64,
-    draw: u8,
-) -> Result<()> {
-    db.execute(
-        "INSERT INTO repeat_obligation VALUES (?1,?2,?3,?4,?5)",
-        params![attempt, card, previous, now, draw],
-    )?;
-    Ok(())
-}
-
-fn has_repeat_space(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM deck LIMIT 1 OFFSET 20)",
-        [],
-        |r| r.get(0),
-    )?)
-}
-pub fn can_place_now(db: &Connection) -> Result<bool> {
-    Ok(prepared(db)?
-        && has_repeat_space(db)?
-        && db.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM repeat_obligation)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?)
-}
-pub fn place_deferred(db: &Connection, now: i64) -> Result<()> {
-    if !has_repeat_space(db)? {
-        return Ok(());
-    }
-    let obligation = db.query_row(
-        "SELECT o.attempt_id,o.card_id,o.previous_kind,o.draw FROM repeat_order q JOIN repeat_obligation o USING(attempt_id) ORDER BY q.seq LIMIT 1", [],
-        |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,u8>(3)?)),
-    ).optional()?;
-    let Some((attempt, card, previous, draw)) = obligation else {
-        return Ok(());
-    };
-    if can_repeat(db, &card)? && place_repeat(db, &card, previous.as_deref(), now, draw)?.is_none()
-    {
-        return Ok(());
-    }
-    db.execute(
-        "DELETE FROM repeat_obligation WHERE attempt_id=?1",
-        [attempt],
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::repeat_offset;
+    use crate::{chess, db::Database};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-    #[test]
-    fn full_deck_defers_multiple_repeats_in_acceptance_order() -> Result<()> {
-        let files = tempfile::tempdir()?;
-        let mut db = crate::db::Database::init(&files.path().join("tempo.sqlite3"))?;
-        db.execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<23)
-            INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
-             SELECT printf('t%02d',i),'tactic','','white','',printf('t%02d',i),'[]' FROM n;
-            INSERT INTO deck SELECT row_number() OVER (ORDER BY id),id FROM cards WHERE id<'t22';
-            INSERT INTO learning VALUES ('t22',1,1,1,2),('t23',1,1,1,2);
-            INSERT INTO attempts(id,card_id,result) VALUES (2,'t22','saved'),(1,'t23','saved');",
+    fn fixture() -> Result<(tempfile::TempDir, Connection, i64)> {
+        let directory = tempfile::tempdir()?;
+        let connection = Database::init(&directory.path().join("queue.sqlite3"))?;
+        Ok((directory, connection, 1_798_720_200))
+    }
+
+    fn tactic(db: &Connection, card: &str, due: Option<i64>) -> Result<()> {
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES(?1,'tactic',?1,'white',?2,?1,'[\"e2e4\"]')",
+            params![card, chess::fen(&chess::position("")?)],
         )?;
-        while !seed_batch(&mut db)? {}
-        daily_store::prepare_test_day(&mut db, 3)?;
-        let tx = db.transaction()?;
-        defer_repeat(&tx, 2, "t22", None, 1, 5)?;
-        defer_repeat(&tx, 1, "t23", None, 1, 5)?;
-        place_deferred(&tx, 3)?;
-        assert!(!can_place_now(&tx)?);
-        assert_eq!(
-            tx.query_row("SELECT count(*) FROM repeat_order", [], |r| r
-                .get::<_, i64>(0))?,
-            2
-        );
-        consume(&tx, "t01")?;
-        place_deferred(&tx, 3)?;
-        assert!(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deck WHERE card_id='t22')",
-            [],
-            |r| r.get::<_, bool>(0)
-        )?);
-        assert_eq!(
-            tx.query_row("SELECT card_id FROM repeat_order", [], |r| r
-                .get::<_, String>(0))?,
-            "t23"
-        );
-        consume(&tx, "t02")?;
-        place_deferred(&tx, 3)?;
-        assert!(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deck WHERE card_id='t23')",
-            [],
-            |r| r.get::<_, bool>(0)
-        )?);
-        assert_eq!(
-            tx.query_row("SELECT count(*) FROM repeat_order", [], |r| r
-                .get::<_, i64>(0))?,
-            0
-        );
-        tx.commit()?;
+        if let Some(due) = due {
+            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (card, due))?;
+        }
         Ok(())
     }
 
-    #[test]
-    fn counts_read_published_work_and_keep_its_cutoff() -> Result<()> {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        use serde_json::json;
+    fn prepare(db: &mut Connection, now: i64) -> Result<()> {
+        while !seed_batch(db)? {}
+        daily_store::prepare_test_day(db, now)
+    }
 
-        let files = tempfile::tempdir()?;
-        let mut db = crate::db::Database::init(&files.path().join("tempo.sqlite3"))?;
-        db.execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<25)
-             INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
-             SELECT printf('t%02d',i),'tactic','','white','',printf('t%02d',i),'[]' FROM n;
-             INSERT INTO learning VALUES ('t01',1,1,1,10), ('t02',1,1,1,11);",
+    fn forbid_study(context: AuthContext<'_>) -> Authorization {
+        match context.action {
+            AuthAction::Read { table_name, .. }
+                if table_name == "study"
+                    || table_name == "attempts"
+                    || table_name.starts_with("study_opening")
+                    || table_name.starts_with("opening_line")
+                    || table_name.starts_with("opening_root")
+                    || table_name.starts_with("opening_review")
+                    || table_name.starts_with("opening_session") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }
+    }
+
+    #[test]
+    fn again_saves_only_the_failed_target_and_selects_no_unrelated_work() -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "failed", Some(now - 1))?;
+        for index in 0..20 {
+            tactic(&db, &format!("new-{index:02}"), None)?;
+        }
+        prepare(&mut db, now)?;
+        let before: (i64, i64, i64) = db.query_row(
+            "SELECT (SELECT sum(committed) FROM daily_new),
+                (SELECT selected FROM queue_state),(SELECT sum(reserved) FROM prepared_queue)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        while !seed_batch(&mut db)? {}
-        daily_store::prepare_test_day(&mut db, 10)?;
-        let changes = db.total_changes();
         db.flush_prepared_statement_cache();
         db.authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
-                table_name: "cards" | "learning" | "games" | "opening_order",
+                table_name: "daily_new" | "daily_due",
                 ..
             } => Authorization::Deny,
-            _ => Authorization::Allow,
+            _ => forbid_study(context),
         }));
-        for now in [10, 11] {
-            let totals = daily_store::counts(&db, now, None)?.expect("published daily plan");
-            assert_eq!(totals["new"], json!(20));
-            assert_eq!(totals["reviews"], json!(1));
-        }
-        assert_eq!(db.total_changes(), changes);
+        let before_writes = db.total_changes();
+        assert!(matches!(
+            admit_repeat(&db, "failed", 42, now)?,
+            RepeatOutcome::Deferred { .. }
+        ));
+        assert!(db.total_changes() - before_writes <= 3);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let after: (i64, i64, i64) = db.query_row(
+            "SELECT (SELECT sum(committed) FROM daily_new),
+                (SELECT selected FROM queue_state),(SELECT sum(reserved) FROM prepared_queue)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(after, (before.0, before.1, before.2 + 1));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM queue_issued", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT card_id FROM queue_pending", [], |r| r
+                .get::<_, String>(0))?,
+            "failed"
+        );
         Ok(())
     }
 
     #[test]
-    fn seed_progress_observes_interleaved_changes_even_behind_the_cursor() -> Result<()> {
-        let files = tempfile::tempdir()?;
-        let mut db = crate::db::Database::init(&files.path().join("seed.sqlite3"))?;
-        for id in 1..=130 {
-            db.execute(
-                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
-                VALUES (?1,'tactic','','white','','','[]')",
-                [format!("{id:04}")],
-            )?;
-        }
-        // Simulate retained cards awaiting prepared projection population.
-        db.execute("DELETE FROM prepared_queue", [])?;
-        assert!(!seed_batch(&mut db)?);
-        assert!(!prepared(&db)?);
-        db.execute("INSERT INTO learning VALUES ('0001',1,1,1,9)", [])?;
-        db.execute(
-            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
-            VALUES ('0000','tactic','','white','','','[]')",
-            [],
-        )?;
-        db.execute("INSERT INTO deck VALUES (1,'0000')", [])?;
-        db.execute(
-            "UPDATE cards SET capture_order=(SELECT sequence+1 FROM daily_clock) WHERE id='0130'",
-            [],
-        )?;
-        while !seed_batch(&mut db)? {}
+    fn selections_and_counts_use_only_queue_owned_issued_state() -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "first", None)?;
+        tactic(&db, "second", None)?;
+        prepare(&mut db, now)?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(forbid_study));
+        assert_eq!(counts(&db, now)?.unwrap()["new"], 2);
+        let first = select(&db, now)?.unwrap();
+        assert_eq!(first.card, "first");
+        assert_eq!(select(&db, now)?, Some(first.clone()));
+        assert_eq!(counts(&db, now)?.unwrap()["new"], 2);
+        finish(&db, first.work, false, now)?;
+        let other = select(&db, now)?.unwrap();
         assert_eq!(
-            db.query_row("SELECT count(*) FROM prepared_queue", [], |r| r
-                .get::<_, usize>(0))?,
-            131
+            other.card, "second",
+            "Leave lets another actual target intervene"
         );
+        finish(&db, other.work, true, now)?;
+        let released = select(&db, now)?.unwrap();
+        assert_eq!(released.card, first.card);
+        assert_ne!(released.work, first.work);
+        // An old completion cannot release a newer lease of the same card.
+        finish(&db, first.work, true, now)?;
+        assert_eq!(select(&db, now)?, Some(released.clone()));
+        finish(&db, released.work, true, now)?;
+        assert!(select(&db, now)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn retry_spacing_counts_actual_selections_and_never_prefetches() -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "failed", Some(now + 86_400))?;
+        for index in 0..8 {
+            tactic(&db, &format!("new-{index}"), None)?;
+        }
+        prepare(&mut db, now)?;
+        save_repeat(&db, "failed", 42, now, 5)?;
+        for index in 0..5 {
+            let selected = select(&db, now)?.unwrap();
+            assert_eq!(selected.card, format!("new-{index}"));
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM daily_new WHERE committed=1",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                index + 1
+            );
+            finish(&db, selected.work, true, now)?;
+        }
+        let repeated = select(&db, now)?.unwrap();
+        assert_eq!(repeated.card, "failed");
         assert_eq!(
             db.query_row(
-                "SELECT due_at FROM prepared_queue WHERE card_id='0001'",
+                "SELECT count(*) FROM daily_new WHERE committed=1",
                 [],
                 |r| r.get::<_, i64>(0)
             )?,
-            9
+            5
         );
-        assert!(db.query_row(
-            "SELECT p.capture_order=c.capture_order FROM prepared_queue p JOIN cards c ON c.id=p.card_id
-             WHERE p.card_id='0130'",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?);
-        let reserved = || {
-            db.query_row(
-                "SELECT reserved FROM prepared_queue WHERE card_id='0000'",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-        };
-        assert!(reserved()?);
-        consume(&db, "0000")?;
-        assert!(!reserved()?);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
         Ok(())
     }
 
     #[test]
-    fn daily_limits_use_the_opening_settings_owner() -> Result<()> {
-        let files = tempfile::tempdir()?;
-        let db = crate::db::Database::init(&files.path().join("tempo.sqlite3"))?;
-        let defaults = new_opening_settings(&db)?;
-        assert_eq!((defaults.opening_limit, defaults.tactic_limit), (20, 20));
-        let saved = save_new_opening_settings(
-            &db,
-            UpdateNewOpeningSettings {
-                paused: true,
-                ordering: NewOpeningOrder::Standard,
-                opening_limit: Some(7),
-                tactic_limit: Some(0),
+    fn completion_preserves_the_saved_retry_and_replay_does_not_duplicate_it() -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "target", Some(now - 1))?;
+        prepare(&mut db, now)?;
+        let selected = select(&db, now)?.unwrap();
+        admit_repeat(&db, "target", 42, now)?;
+        admit_repeat(&db, "target", 43, now)?;
+        admit_repeat(&db, "target", 42, now)?;
+        finish(&db, selected.work, true, now)?;
+        assert_eq!(
+            db.query_row("SELECT obligation FROM queue_pending", [], |r| r
+                .get::<_, i64>(0))?,
+            42
+        );
+        // There are no other actual targets, so spacing is shortened.
+        let repeated = select(&db, now)?.unwrap();
+        assert_eq!(repeated.card, selected.card);
+        assert_ne!(repeated.work, selected.work);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_and_issued_work_survive_midnight_without_consulting_study() -> Result<()> {
+        let (directory, mut db, now) = fixture()?;
+        tactic(&db, "first", None)?;
+        prepare(&mut db, now)?;
+        let selected = select(&db, now)?.unwrap();
+        finish(&db, selected.work, false, now)?;
+        drop(db);
+        let mut db = Database::init(&directory.path().join("queue.sqlite3"))?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(forbid_study));
+        prepare(&mut db, now + 86_400)?;
+        // With no other available target, the prepared plan clamps the one-slot wait.
+        let carried = select(&db, now + 86_400)?.unwrap();
+        assert_eq!(carried.card, selected.card);
+        assert_ne!(carried.work, selected.work);
+        assert_eq!(counts(&db, now + 86_400)?.unwrap()["new"], 1);
+        finish(&db, carried.work, false, now + 86_400)?;
+        Ok(())
+    }
+
+    #[test]
+    fn opening_daily_preparation_and_selection_cannot_read_study_state() -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        let plan = crate::catalog::prepare_opening(&crate::catalog::OpeningInput {
+            name: "Context is owned by Study".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::Route {
+                fen: chess::fen(&chess::position("")?),
+                moves: vec!["e2e4".into(), "e7e5".into(), "g1f3".into()],
             },
+        })?;
+        crate::catalog::apply_opening(&db, &plan, None, false)?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(forbid_study));
+        prepare(&mut db, now)?;
+        let selected = select(&db, now)?.unwrap();
+        assert_eq!(selected.kind, "opening");
+        assert_eq!(counts(&db, now)?.unwrap()["new"], 2);
+        // A pending introduction stays pinned during a real replan. Its
+        // existence comes from Queue's lease, never a Study controller phase.
+        prepare(&mut db, now)?;
+        assert_eq!(select(&db, now)?, Some(selected.clone()));
+        finish(&db, selected.work, false, now)?;
+        let released = select(&db, now)?.unwrap();
+        assert_eq!(released.card, selected.card);
+        assert_ne!(released.work, selected.work);
+        Ok(())
+    }
+
+    #[test]
+    fn obsolete_availability_cancels_pending_work_at_its_owner() -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "changed", None)?;
+        prepare(&mut db, now)?;
+        let selected = select(&db, now)?.unwrap();
+        finish(&db, selected.work, false, now)?;
+        db.execute("UPDATE cards SET answers='[\"d2d4\"]',answer_version='changed-version' WHERE id='changed'", [])?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert!(!db.query_row(
+            "SELECT reserved FROM prepared_queue WHERE card_id='changed'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn again_survives_a_missing_projection_and_does_not_seed_other_targets() -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "failed", Some(now - 1))?;
+        tactic(&db, "unrelated", None)?;
+        db.execute("DELETE FROM prepared_queue", [])?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(forbid_study));
+        assert!(matches!(
+            admit_repeat(&db, "failed", 42, now)?,
+            RepeatOutcome::Deferred { .. }
+        ));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM prepared_queue", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT card_id FROM prepared_queue", [], |r| r
+                .get::<_, String>(0))?,
+            "failed"
+        );
+        assert!(matches!(select(&db, now), Err(error) if error.is::<Preparing>()));
+        prepare(&mut db, now)?;
+        let selected = select(&db, now)?.unwrap();
+        assert_eq!(selected.card, "unrelated");
+        finish(&db, selected.work, true, now)?;
+        assert_eq!(select(&db, now)?.unwrap().card, "failed");
+        Ok(())
+    }
+
+    #[test]
+    fn withdrawal_of_an_issued_target_cannot_strand_the_queue() -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "first", None)?;
+        tactic(&db, "second", None)?;
+        prepare(&mut db, now)?;
+        let selected = select(&db, now)?.unwrap();
+        assert_eq!(selected.card, "first");
+        // Withdraw the published availability fact consumed at this boundary.
+        db.execute(
+            "UPDATE prepared_queue SET active=0 WHERE card_id='first'",
+            [],
+        )?;
+        assert!(matches!(select(&db, now), Err(error) if error.is::<Preparing>()));
+        prepare(&mut db, now)?;
+        let next = select(&db, now)?.unwrap();
+        assert_eq!(next.card, "second");
+        assert_ne!(next.work, selected.work);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_releases_its_old_lease_before_replanning_and_old_finish_is_harmless()
+    -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "replaced", None)?;
+        prepare(&mut db, now)?;
+        let old = select(&db, now)?.unwrap();
+        db.execute(
+            "UPDATE cards SET answers='[\"d2d4\"]',answer_version='replacement' WHERE id='replaced'", [],
         )?;
         assert_eq!(
-            serde_json::to_value(new_opening_settings(&db)?)?,
-            serde_json::to_value(saved)?
+            db.query_row("SELECT count(*) FROM queue_issued", [], |r| r
+                .get::<_, i64>(0))?,
+            0
         );
-        let legacy = serde_json::from_str(r#"{"paused":false,"ordering":"maia"}"#)?;
-        let updated = save_new_opening_settings(&db, legacy)?;
-        assert!(!updated.paused);
-        assert_eq!(updated.ordering.as_str(), "maia");
-        assert_eq!((updated.opening_limit, updated.tactic_limit), (7, 0));
-        let read_back = serde_json::to_value(new_opening_settings(&db)?)?;
-        let rejected = UpdateNewOpeningSettings {
-            paused: true,
-            ordering: NewOpeningOrder::Standard,
-            opening_limit: None,
-            tactic_limit: Some(21),
-        };
-        assert!(save_new_opening_settings(&db, rejected).is_err());
-        assert_eq!(read_back, serde_json::to_value(new_opening_settings(&db)?)?);
+        assert!(!db.query_row(
+            "SELECT reserved FROM prepared_queue WHERE card_id='replaced'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        assert!(matches!(select(&db, now), Err(error) if error.is::<Preparing>()));
+        // Its replacement is new availability after today's frozen cutoff.
+        let tomorrow = now + 86_400;
+        prepare(&mut db, tomorrow)?;
+        let replacement = select(&db, tomorrow)?.unwrap();
+        assert_eq!(replacement.card, old.card);
+        assert_ne!(replacement.work, old.work);
+        finish(&db, old.work, true, tomorrow)?;
+        assert_eq!(select(&db, tomorrow)?, Some(replacement));
         Ok(())
     }
 
     #[test]
-    fn spacing_clamps_to_the_remaining_deck() {
-        assert_eq!(repeat_offset(5, 20), 5);
-        assert_eq!(repeat_offset(20, 20), 20);
-        assert_eq!(repeat_offset(20, 3), 3);
-        assert_eq!(repeat_offset(5, 0), 0);
+    fn waiting_retries_do_not_make_next_scan_the_obligation_backlog() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+        let mut measured = Vec::new();
+        for size in [10, 10_000] {
+            let (_directory, mut db, now) = fixture()?;
+            tactic(&db, "fresh", None)?;
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                 INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 SELECT printf('retry-%05d',i),'tactic','Retry','white',?2,printf('retry-%05d',i),'[\"e2e4\"]' FROM n",
+                (size,chess::fen(&chess::position("")?)),
+            )?;
+            db.execute(
+                "INSERT INTO learning SELECT id,1,1,?1,?1 FROM cards WHERE id<>'fresh'",
+                [now + 86_400],
+            )?;
+            db.execute(
+                "INSERT INTO queue_pending SELECT card_id,kind,availability_version,100000,0,42
+                 FROM prepared_queue WHERE card_id<>'fresh'",
+                [],
+            )?;
+            prepare(&mut db, now)?;
+            // An unavailable paused opening lane still calls the real
+            // readiness check; that check must not scan pending learned retries.
+            db.execute("UPDATE new_opening_settings SET paused=1", [])?;
+            db.execute("UPDATE daily_day SET openings_version=NULL", [])?;
+            let count = Arc::new(AtomicUsize::new(0));
+            let steps = Arc::clone(&count);
+            db.progress_handler(
+                1,
+                Some(move || {
+                    steps.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let selected = select(&db, now)?;
+            db.progress_handler(0, None::<fn() -> bool>);
+            assert_eq!(selected.unwrap().card, "fresh");
+            measured.push(count.load(Relaxed));
+        }
+        assert!(
+            measured[1] <= measured[0] + 50,
+            "Next scanned future retries: {measured:?}"
+        );
+        Ok(())
     }
 }

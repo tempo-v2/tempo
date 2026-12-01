@@ -42,7 +42,3 @@ impl NewOpeningOrder {
 pub fn draw_repeat_offset() -> u8 {
     rand::rng().random_range(5..=20)
 }
-
-pub fn repeat_offset(draw: u8, other_cards: usize) -> u8 {
-    usize::from(draw).min(other_cards) as u8
-}

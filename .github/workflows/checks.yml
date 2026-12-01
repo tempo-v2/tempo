@@ -38,3 +38,7 @@ jobs:
       - run: tools/check.sh
         env:
           RUSTUP_TOOLCHAIN: '1.98.1'
+      - run: npm --prefix tools ci
+      - run: node tools/node_modules/playwright-core/cli.js install --with-deps chromium
+      - run: node tools/qualify_opening_line.cjs target/debug/tempo
+      - run: python3 tools/qualify_study_assessment.py target/debug/tempo

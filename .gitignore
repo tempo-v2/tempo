@@ -1,7 +1,7 @@
 /target/
-/ui/node_modules/
+/ui/node_modules
 /ui/dist/
 /.local/
-/tools/node_modules/
+/tools/node_modules
 /tools/python/.venv/
 __pycache__/

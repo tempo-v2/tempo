@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, NaiveTime};
 use pgn_reader::{
     Outcome,
-    shakmaty::{Color, KnownOutcome, Position},
+    shakmaty::{Color, KnownOutcome},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -464,38 +464,6 @@ pub fn accept_game(db: &Connection, candidate: &Candidate) -> Result<Acceptance>
     Ok(Acceptance::Added(game.id.clone()))
 }
 
-/// The recorded predecessor is disclosed only when the replay reaches the issued position.
-pub fn preceding_move(
-    db: &Connection,
-    id: &str,
-    ply: usize,
-    issued: &str,
-) -> Result<Option<String>> {
-    let game = read(db, id)?;
-    if ply == 0 || ply > game.mainline.plies() {
-        return Ok(None);
-    }
-    let mut board = chess::position(game.mainline.start())?;
-    let mut last = None;
-    for notation in game.mainline.moves().take(ply) {
-        let played = chess::parse_move(&board, &notation)?;
-        board.play_unchecked(played);
-        last = Some(notation);
-    }
-    let issued = chess::position(issued)?;
-    Ok(last.filter(|_| chess::position_id(&board) == chess::position_id(&issued)))
-}
-
-pub fn mismatch_context(
-    db: &Connection,
-    position_id: &str,
-    repertoire: &str,
-    version: &str,
-) -> Result<Option<(String, usize, String)>> {
-    Ok(db.query_row("SELECT game_id,ply,played_move FROM mismatches WHERE position_id=?1 AND repertoire_id=?2 AND answer_version=?3 LIMIT 1",
-        params![position_id,repertoire,version], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
-}
-
 /// Used only by predecessor migrations before the archive table is converted.
 pub(crate) fn legacy_route(db: &Connection, id: &str) -> Result<Route> {
     let route: String = db.query_row("SELECT route FROM games WHERE id=?1", [id], |r| r.get(0))?;
@@ -584,7 +552,7 @@ mod tests {
     fn summarize(games: impl IntoIterator<Item = Game>) -> (usize, usize) {
         games.into_iter().fold((0, 0), |(plies, wins), game| {
             (
-                plies + game.mainline.plies(),
+                plies + game.mainline.moves().count(),
                 wins + usize::from(game.outcome.winner() == Some(game.learner)),
             )
         })

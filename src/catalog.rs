@@ -407,12 +407,6 @@ pub struct OpeningPlan {
     pub(crate) cards: Vec<OpeningCard>,
 }
 
-impl OpeningPlan {
-    pub(crate) fn canonical_route(&self) -> &str {
-        &self.route
-    }
-}
-
 pub(crate) struct OpeningCard {
     ply: std::num::NonZeroU32,
     pub(crate) position: String,
@@ -952,8 +946,7 @@ pub fn qualify_game_tactic(
     );
     let Some(answer) = answer else {
         db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&id])?;
-        db.execute("DELETE FROM deck WHERE card_id=?1", [&id])?;
-        db.execute("DELETE FROM repeat_obligation WHERE card_id=?1", [&id])?;
+        crate::queue_store::cancel(db, &id)?;
         return Ok("removed");
     };
     let original: Vec<String> = serde_json::from_str(&saved_answers)?;

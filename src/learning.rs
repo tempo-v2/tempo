@@ -66,6 +66,14 @@ pub fn first_pack_due(now: i64, days: u8) -> Result<(i64, String)> {
     due_in_zone(now, days, &Local)
 }
 
+pub fn day_at(now: i64) -> Result<String> {
+    Ok(DateTime::from_timestamp(now, 0)
+        .ok_or_else(|| anyhow::anyhow!("Invalid study time"))?
+        .with_timezone(&Local)
+        .date_naive()
+        .to_string())
+}
+
 pub fn next_study_day(now: i64) -> Result<(i64, String)> {
     due_in_zone(now, 1, &Local)
 }

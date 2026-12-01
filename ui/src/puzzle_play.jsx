@@ -5,7 +5,7 @@ import { ExerciseLayout } from "./exercise_layout.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { api } from "./api.js";
 import { ChessBoard, play, position } from "./board.jsx";
-import { isMove, validRepeat } from "./answer-journal.js";
+import { isMove } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
 import { importPuzzleCommand, nextPuzzleCommand, resolvePuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 
@@ -29,8 +29,6 @@ export function decodePuzzle(value, scope, intent, issuedFen) {
         (intent.puzzle !== undefined && intent.puzzle !== value.puzzle) ||
         (intent.practice !== undefined && value.mode !== (intent.practice ? "practice" : "first"))))) throw new Error(failed);
   if (value.result !== null && (!["Good", "Again"].includes(value.result?.rating) ||
-      !validRepeat(value.result.repeat) ||
-      !(value.result.due_day === null || /^\d{4}-\d{2}-\d{2}$/.test(value.result.due_day)) ||
       !Array.isArray(value.solution?.moves) || !value.solution.moves.length ||
       !value.solution.moves.every(isMove) || typeof value.solution.fen !== "string")) throw new Error(failed);
   if (value.result === null) {

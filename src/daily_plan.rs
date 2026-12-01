@@ -35,7 +35,7 @@ pub fn mix(day: &str, balance: i64, reviews: i64, introductions: i64) -> (Group,
     let bytes = hash.finalize();
     let sample = u32::from_le_bytes(bytes.as_bytes()[..4].try_into().unwrap());
     let threshold = 350_000 + i64::from(sample % 300_001);
-    let next = grouped_review_balance(balance, reviews, introductions);
+    let next = review_balance(balance, reviews, introductions);
     if next >= threshold {
         (Group::Introduction, next - UNIT)
     } else {
@@ -44,7 +44,7 @@ pub fn mix(day: &str, balance: i64, reviews: i64, introductions: i64) -> (Group,
 }
 
 /// Accrue the share for an actual review without spending introduction credit.
-pub fn grouped_review_balance(balance: i64, reviews: i64, introductions: i64) -> i64 {
+pub fn review_balance(balance: i64, reviews: i64, introductions: i64) -> i64 {
     if reviews == 0 || introductions == 0 {
         return balance;
     }

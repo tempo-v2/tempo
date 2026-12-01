@@ -95,7 +95,8 @@ export async function importPredecessorAnswer() {
   });
 }
 
-// Keep the predecessor stores and schema readable by tabs from either release.
+// Retained immutable commands share the same store across releases.
+// Older command kinds can be looked up for receipt settlement, never newly saved.
 const openingPrefix = "opening-line-v1";
 const openingNextPrefix = "opening-line-next-v1";
 const openingSettledPrefix = "opening-line-settled-v1";
@@ -107,7 +108,7 @@ function openingKey(intent) {
   const { dataset, run, revision, action } = intent;
   if (typeof dataset !== "string" || !dataset || !Number.isSafeInteger(run) || run < 1 ||
       !Number.isSafeInteger(revision) || revision < 0 ||
-      !["play", "reveal", "advance", "replay", "leave", "repeat"].includes(action?.kind) ||
+      typeof action?.kind !== "string" || !/^[a-z_]{1,32}$/.test(action.kind) ||
       (action.kind === "play" && !isMove(action.movement))) {
     throw new Error("The saved opening move is invalid.");
   }
@@ -117,6 +118,9 @@ function openingKey(intent) {
 export async function saveOpeningAction(entry) {
   const { intent } = entry;
   const key = openingKey(intent);
+  if (!["play", "reveal", "advance", "replay", "leave"].includes(intent.action.kind)) {
+    throw new Error("The opening command is unsupported.");
+  }
   if (intent.action.kind !== "leave") {
     await journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").put(entry, key));
     return "pending";
@@ -235,9 +239,4 @@ export function resolveOpeningLeave(leave) {
       store.delete(key);
     };
   });
-}
-
-export function validRepeat(repeat) {
-  return repeat === "None" || repeat === "Deferred" ||
-    (Number.isInteger(repeat?.Placed) && repeat.Placed >= 0 && repeat.Placed <= 20);
 }

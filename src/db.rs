@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 36;
+const SCHEMA: i32 = 37;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const OPENING_PLAYBACK: &str = include_str!("opening_playback.sql");
 const OPENING_ROUTE_COMPLETION: &str = include_str!("opening_route_completion.sql");
@@ -17,21 +17,6 @@ const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind T
     NOT NULL DEFAULT 'review' CHECK(assessment_kind IN ('review','external_opening_miss'));";
 
 pub struct Database;
-
-#[cfg(test)]
-pub(crate) fn schema_34_fixture(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "DROP TABLE approved_opening_edit;
-         DROP TABLE opening_route_completion;
-         ALTER TABLE opening_root_route DROP COLUMN root_position;
-         ALTER TABLE opening_root_route DROP COLUMN moves;
-         ALTER TABLE opening_root_route DROP COLUMN prompts;
-         ALTER TABLE opening_root_run DROP COLUMN start_arrival;
-         ALTER TABLE opening_root_run DROP COLUMN full_route;
-         PRAGMA user_version=34;",
-    )?;
-    Ok(())
-}
 
 impl Database {
     pub fn open(path: &Path) -> Result<Connection> {
@@ -69,6 +54,16 @@ impl Database {
             );
             return Ok(db);
         }
+        Self::create(path, SCHEMA)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
+        ensure!((34..=36).contains(&version), "Unsupported test predecessor");
+        Self::create(path, version)
+    }
+
+    fn create(path: &Path, version: i32) -> Result<Connection> {
         let db = Connection::open(path)?;
         Self::configure(&db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")?;
@@ -107,14 +102,21 @@ impl Database {
         db.execute_batch(OPENING_REVIEWS)?;
         db.execute_batch(ROOTED_OPENINGS)?;
         db.execute_batch(OPENING_PLAYBACK)?;
-        db.execute_batch(OPENING_ROUTE_COMPLETION)?;
+        if version >= 35 {
+            db.execute_batch(OPENING_ROUTE_COMPLETION)?;
+        }
         db.execute(
             "INSERT INTO metadata VALUES (?1)",
             [format!("{:032x}", rand::random::<u128>())],
         )?;
         db.execute_batch("PRAGMA application_id=1414352946;")?;
-        db.execute_batch(APPROVED_OPENING_EDITS)?;
-        db.pragma_update(None, "user_version", SCHEMA)?;
+        if version >= 36 {
+            db.execute_batch(APPROVED_OPENING_EDITS)?;
+        }
+        if version >= 37 {
+            upgrade_study_boundary(&db)?;
+        }
+        db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
     }
@@ -229,7 +231,10 @@ impl Database {
             if version < 35 {
                 tx.execute_batch(OPENING_ROUTE_COMPLETION)?;
             }
-            tx.execute_batch(APPROVED_OPENING_EDITS)?;
+            if version < 36 {
+                tx.execute_batch(APPROVED_OPENING_EDITS)?;
+            }
+            upgrade_study_boundary(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -297,6 +302,7 @@ impl Database {
             "foreign-key check failed after converting the archive"
         );
         tx.execute_batch(APPROVED_OPENING_EDITS)?;
+        upgrade_study_boundary(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -346,6 +352,31 @@ pub fn prior_review(db: &Connection, card: &str) -> Result<Option<crate::learnin
             },
         )
         .optional()?)
+}
+
+fn upgrade_study_boundary(db: &Connection) -> Result<()> {
+    let pending: i64 = db.query_row(
+        "SELECT count(*) FROM approved_opening_edit WHERE state IN ('queued','applying')",
+        [],
+        |r| r.get(0),
+    )?;
+    db.execute_batch(include_str!("queue_boundary.sql"))?;
+    db.execute_batch(include_str!("opening_session.sql"))?;
+    db.execute_batch(include_str!("study_cutover.sql"))?;
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "Foreign-key check failed after Study retirement"
+    );
+    if pending > 0 {
+        eprintln!(
+            "Retired {pending} pending Study edit(s) without publication; full commands retained in retired_study_edits."
+        );
+    }
+    Ok(())
 }
 
 pub fn save_review(
@@ -427,28 +458,219 @@ mod tests {
     use super::*;
 
     #[test]
-    fn approved_opening_edit_migrates_schema_35_and_keeps_playback() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("schema-35.sqlite3");
-        let db = Database::init(&path)?;
-        db.execute_batch(
-            "DROP TABLE approved_opening_edit;
-             UPDATE opening_playback SET speed='slow';
-             PRAGMA user_version=35;",
-        )?;
-        drop(db);
+    fn study_cutover_preserves_learning_receipts_work_and_playback() -> Result<()> {
+        for version in [34, 35, 36] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("predecessor.sqlite3");
+            let db = Database::predecessor(&path, version)?;
+            let dataset = dataset(&db)?;
+            db.execute_batch(r#"
+                INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version) VALUES
+                 ('tactic','tactic','Tactic','white','initial','tactic','["e2e4"]',NULL,NULL),
+                 ('retry','opening','Retry','white','initial','retry','["e2e4"]','rep','v1'),
+                 ('reserved','opening','Reserved','white','initial','reserved','["d2d4"]','rep','v2');
+                INSERT INTO learning VALUES ('retry',4.5,3.2,100,900000);
+                INSERT INTO attempts(id,card_id) VALUES(11,'tactic'),(12,'retry');
+                UPDATE study SET active=11,last_kind='tactic';
+                INSERT INTO repeat_obligation VALUES(12,'retry','opening',100,9);
+                INSERT INTO deck VALUES(1,'reserved');
+                INSERT INTO opening_next_study_day
+                  SELECT 'retry',availability_version,'2026-12-02',700000 FROM prepared_queue WHERE card_id='retry';
+                INSERT INTO opening_line_run(id,day,segment,practice) VALUES(99,'2026-12-01','{}',0);
+                INSERT INTO opening_line_receipt VALUES(99,0,'{"kind":"repeat"}','{"retained":true}');
+                UPDATE opening_playback SET speed='slow';
+            "#)?;
+            if version == 36 {
+                db.execute_batch("INSERT INTO approved_opening_edit VALUES('dataset','command','{\"accepted\":true}','applying',NULL)")?;
+            }
+            let learning: (f64, f64, i64, i64) = db.query_row(
+                "SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id='retry'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            drop(db);
+            Database::migrate_games(&path)?;
+            Database::migrate_games(&path)?;
+            let mut db = Database::init(&path)?;
+            assert_eq!(Database::version(&db)?, 37);
+            assert_eq!(super::dataset(&db)?, dataset);
+            assert_eq!(
+                db.query_row("SELECT speed FROM opening_playback", [], |r| r
+                    .get::<_, String>(0))?,
+                "slow"
+            );
+            assert_eq!(db.query_row("SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id='retry'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?, learning);
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
+                    .get::<_, i64>(0))?,
+                2
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT available_after FROM queue_pending WHERE card_id='retry'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                9
+            );
+            assert_eq!(
+                db.query_row("SELECT active FROM study", [], |r| r.get::<_, i64>(0))?,
+                11
+            );
+            assert_eq!(db.query_row("SELECT count(*) FROM study_work w JOIN queue_issued q ON q.work=w.work WHERE w.attempt=11", [], |r| r.get::<_,i64>(0))?, 1);
+            assert_eq!(
+                db.query_row("SELECT version FROM opening_next_study_day", [], |r| r
+                    .get::<_, String>(
+                    0
+                ))?,
+                "v1"
+            );
+            for table in [
+                "deck",
+                "repeat_obligation",
+                "repeat_order",
+                "opening_line_run",
+                "opening_review_plan",
+                "opening_root_run",
+                "study_opening_setup",
+                "approved_opening_edit",
+            ] {
+                assert!(
+                    !db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
+                        [table],
+                        |r| r.get::<_, bool>(0)
+                    )?,
+                    "{table}"
+                );
+            }
+            let changes = db.total_changes();
+            let reply = crate::review::opening_command_at(
+                &mut db,
+                serde_json::from_value(serde_json::json!({
+                    "dataset":dataset,"run":99,"revision":0,"action":{"kind":"repeat"}
+                }))?,
+                100,
+            )?;
+            assert_eq!(reply, serde_json::json!({"retained":true}));
+            assert_eq!(db.total_changes(), changes);
+            assert!(
+                crate::review::opening_command_at(
+                    &mut db,
+                    serde_json::from_value(serde_json::json!({
+                        "dataset":dataset,"run":99,"revision":1,"action":{"kind":"repeat"}
+                    }))?,
+                    100
+                )
+                .unwrap_err()
+                .is::<crate::study::Conflict>()
+            );
+            if version == 36 {
+                let (state, payload, error): (String, String, String) = db.query_row(
+                    "SELECT state,payload,error FROM retired_study_edits",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                assert_eq!(state, "failed");
+                assert_eq!(payload, r#"{"accepted":true}"#);
+                assert!(error.contains("not published"));
+            }
+        }
+        Ok(())
+    }
 
-        Database::migrate_games(&path)?;
+    #[test]
+    fn cutover_requeues_unaccepted_direct_opening_and_keeps_accepted_attempts() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("direct.sqlite3");
+        let db = Database::predecessor(&path, 36)?;
+        db.execute_batch(r#"
+            INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version)
+              VALUES('opening','opening','Opening','white','initial','opening','["e2e4"]','rep','v1');
+            INSERT INTO attempts(id,card_id,result) VALUES(8,'opening','{"accepted":true}'),(9,'opening',NULL);
+            UPDATE study SET active=9,last_kind='opening';
+        "#)?;
+        drop(db);
         Database::migrate_games(&path)?;
         let db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 36);
-        assert_eq!(
-            db.query_row("SELECT speed FROM opening_playback", [], |row| row
-                .get::<_, String>(0))?,
-            "slow"
+        assert!(
+            db.query_row("SELECT active FROM study", [], |r| r
+                .get::<_, Option<i64>>(0))?
+                .is_none()
         );
         assert_eq!(
-            db.query_row("SELECT count(*) FROM approved_opening_edit", [], |row| row
+            db.query_row("SELECT card_id FROM queue_pending", [], |r| r
+                .get::<_, String>(0))?,
+            "opening"
+        );
+        assert_eq!(
+            db.query_row("SELECT result FROM attempts WHERE id=8", [], |r| r
+                .get::<_, String>(0))?,
+            r#"{"accepted":true}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migrated_reserved_opening_uses_the_same_context_consumer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("reserved-italian.sqlite3");
+        let db = Database::predecessor(&path, 36)?;
+        let route = crate::chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 *")?.main;
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Giuoco Piano".into(),
+                color: "white".into(),
+                route,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning SELECT id,5.0,3.0,?1,?2 FROM cards",
+            (now - 86400, now + 864000),
+        )?;
+        let target: String = db.query_row(
+            "SELECT id FROM cards WHERE answers=json_array('c2c3')",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "UPDATE learning SET due_at=?2 WHERE card_id=?1",
+            (&target, now - 1),
+        )?;
+        db.execute("INSERT INTO deck VALUES(1,?1)", [&target])?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let issued = crate::review::next_at(
+            &mut db,
+            crate::study::Next {
+                after: None,
+                dataset: None,
+            },
+            now,
+        )?
+        .unwrap();
+        let issued = serde_json::to_value(issued)?;
+        assert_eq!(issued["activity_mode"], "opening_line");
+        assert_eq!(issued["opening"]["role"], "recall");
+        assert_eq!(issued["opening"]["prompts"], 4);
+        assert_eq!(
+            issued["fen"],
+            crate::chess::fen(&crate::chess::position("")?)
+        );
+        assert_eq!(
+            db.query_row("SELECT card_id FROM queue_issued", [], |r| r
+                .get::<_, String>(0))?,
+            target
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM opening_session_coverage", [], |r| r
                 .get::<_, i64>(
                 0
             ))?,
@@ -456,6 +678,7 @@ mod tests {
         );
         Ok(())
     }
+
     use rusqlite::config::DbConfig;
     use std::sync::{
         Arc,

@@ -30,7 +30,6 @@ impl std::error::Error for Unavailable {}
 #[derive(Clone, Copy)]
 pub enum Reader {
     Counts,
-    StudyContext,
     GamesStatus,
     Repertoires,
     GamesArchive,
@@ -51,8 +50,6 @@ pub enum Reader {
     FeedbackRepertoires,
     CaptureContext,
     GameFeedback,
-    StudyMoveReview,
-    StudyMovePreview,
     OpeningMissPreview,
     OpeningMissReceipt,
     OpeningPriorityStatus,
@@ -60,8 +57,6 @@ pub enum Reader {
     BookMissStatus,
     BookMissSettings,
     GameSyncSettings,
-    StudyGameContext,
-    StudyOpponentMove,
     OpeningPlaybackSettings,
 }
 
@@ -75,12 +70,7 @@ impl Reader {
     fn hides_read_errors(self) -> bool {
         matches!(
             self,
-            Self::Counts
-                | Self::StudyContext
-                | Self::StudyOpponentMove
-                | Self::OpeningPlaybackSettings
-                | Self::GamesStatus
-                | Self::Repertoires
+            Self::Counts | Self::OpeningPlaybackSettings | Self::GamesStatus | Self::Repertoires
         )
     }
 }

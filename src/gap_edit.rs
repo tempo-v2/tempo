@@ -1055,9 +1055,17 @@ mod tests {
             |row| row.get(0),
         )?;
         c.execute("INSERT INTO learning VALUES (?1,1,1,1,2)", [&old_id])?;
-        crate::study_store::issue(&c, Some((&old_id, "opening")))?;
+        // A historical accepted answer remains immutable after authoring changes.
+        let receipt = serde_json::to_string(&crate::study::AnswerReceipt::Versioned {
+            v1: crate::study::AnswerResultV1 {
+                action: crate::study::AnswerAction::Play("f1b5".into()),
+                rating: crate::learning::Rating::Good,
+                repeat: crate::study::RepeatDisposition::None,
+                answers: vec!["f1b5".into()],
+            },
+        })?;
+        let attempt: i64 = c.query_row("INSERT INTO attempts(card_id,issued_answers,result) VALUES(?1,json_array('f1b5'),?2) RETURNING id", (&old_id,receipt), |row| row.get(0))?;
         let dataset = crate::db::dataset(&c)?;
-        let attempt: i64 = c.query_row("SELECT active FROM study", [], |row| row.get(0))?;
         let draft = Draft {
             report: "scan".into(),
             gap: 0,
@@ -1274,8 +1282,10 @@ mod tests {
         )?);
         let input = json!({"dataset":dataset,"attempt":attempt,"played":"f1b5"});
         let intent: crate::study::AnswerWire = serde_json::from_value(input)?;
+        let before = c.total_changes();
         let study = crate::review::answer(&mut c, intent.into())?;
         assert_eq!(serde_json::to_value(study)?["rating"], "Good");
+        assert_eq!(c.total_changes(), before);
         Ok(())
     }
 

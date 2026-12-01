@@ -15,23 +15,6 @@ pub struct ChangedLine {
     before: String,
     after: Option<String>,
     stopped_at: Option<String>,
-    #[serde(skip)]
-    original_route: String,
-    #[serde(skip)]
-    rewritten_route: Option<String>,
-    #[serde(skip)]
-    start_at: usize,
-}
-
-impl ChangedLine {
-    pub fn approval_facts(&self) -> (&str, &str, Option<&str>, usize) {
-        (
-            &self.id,
-            &self.original_route,
-            self.rewritten_route.as_deref(),
-            self.start_at,
-        )
-    }
 }
 
 pub struct Replacement {
@@ -157,7 +140,6 @@ impl Rewritten {
 fn replay(
     input: &catalog::OpeningInput,
     selected: &Choices,
-    removal: Option<(&str, &str)>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Rewritten> {
     let mut result = Rewritten::default();
@@ -169,18 +151,6 @@ fn replay(
         let position = chess::position_id(&board);
         let original_move = chess::parse_move(&board, original).ok();
         let owned = ply >= input.start_at && chess::color_name(board.turn()) == input.color;
-        if owned
-            && removal.is_some_and(|(target, reply)| {
-                position == target
-                    && original_move.is_some_and(|movement| chess::uci(movement) == reply)
-            })
-        {
-            result.stopped_at = Some(format!(
-                "{} is removed.",
-                gap_pgn::reply_text(&original_board, original)?
-            ));
-            break;
-        }
         let movement = match selected.get(&position).filter(|_| owned) {
             Some(selected) => chess::parse_move(&board, selected).ok(),
             None => original_move,
@@ -351,33 +321,7 @@ pub fn plan(
         selected,
         incoming,
         &proposed,
-        None,
         &|| Ok(()),
-    )
-}
-
-pub fn plan_study_reply(
-    db: &Connection,
-    repertoire: &str,
-    color: &str,
-    position: &str,
-    current: &str,
-    replacement: Option<&str>,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Replacement> {
-    let selected = replacement
-        .map(|movement| Choices::from([(position.into(), movement.into())]))
-        .unwrap_or_default();
-    let removal = replacement.is_none().then_some((position, current));
-    plan_changes(
-        db,
-        repertoire,
-        color,
-        &selected,
-        &[],
-        &Choices::new(),
-        removal,
-        check,
     )
 }
 
@@ -389,13 +333,12 @@ fn plan_changes(
     selected: &Choices,
     incoming: &[catalog::OpeningPlan],
     proposed: &Choices,
-    removal: Option<(&str, &str)>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Replacement> {
     let lines = saved_lines(db, repertoire, color, check)?;
     let mut continuations = lines
         .iter()
-        .map(|line| replay(&line.input, selected, removal, check))
+        .map(|line| replay(&line.input, selected, check))
         .collect::<Result<Vec<_>>>()?;
 
     let addressed = continuations
@@ -443,7 +386,6 @@ fn plan_changes(
             continue;
         }
         let before = format_route(&line.input.route)?;
-        let original_route = previous.canonical_route().to_owned();
         removed.extend(
             previous
                 .cards
@@ -463,9 +405,6 @@ fn plan_changes(
                 .map(|_| format_route(&input.route))
                 .transpose()?,
             stopped_at: change.stopped_at,
-            original_route,
-            rewritten_route: next.as_ref().map(|line| line.canonical_route().to_owned()),
-            start_at: input.start_at,
         });
         if let Some(next) = next {
             rewritten.push(next);
@@ -506,15 +445,6 @@ fn plan_changes(
         );
         retired.insert(id);
     }
-    if let Some((position, _)) = removal {
-        let reply = active(position)?.context("The saved reply is no longer available.")?;
-        ensure!(
-            retired.contains(&reply.id),
-            "The removal still has an authored route."
-        );
-    }
-    // Retirement writes the card, its availability and revision projections,
-    // up to two live due generations, and up to one committed slot and release.
     const RETIRE_WRITES: usize = 9;
     let mut writes = 1
         + catalog::OPENING_LINE_WRITES * (archived.len() + rewritten.len() + incoming.len())
@@ -544,7 +474,7 @@ fn fits_budget(
     limit: usize,
 ) -> Result<bool> {
     let mut repeats = db.prepare_cached(
-        "SELECT count(*) FROM (SELECT 1 FROM repeat_obligation WHERE card_id=?1 LIMIT ?2)",
+        "SELECT count(*) FROM (SELECT 1 FROM queue_pending WHERE card_id=?1 UNION ALL SELECT 1 FROM queue_issued WHERE card_id=?1 LIMIT ?2)",
     )?;
     for card in retired {
         if writes > limit {
@@ -602,8 +532,7 @@ pub fn apply_with_limit(
     for id in &replacement.retired {
         check()?;
         db.execute("UPDATE cards SET opening_retired=1 WHERE id=?1", [id])?;
-        db.execute("DELETE FROM deck WHERE card_id=?1", [id])?;
-        db.execute("DELETE FROM repeat_obligation WHERE card_id=?1", [id])?;
+        crate::queue_store::cancel(db, id)?;
     }
     replacement
         .rewritten
@@ -711,7 +640,6 @@ mod tests {
                 start_at: 0,
             },
             &selected,
-            None,
             &|| Ok(()),
         )?;
         stop_at_known_conflict(&mut rewrite, &selected, &proposed, &BTreeMap::new());

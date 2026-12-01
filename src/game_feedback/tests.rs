@@ -453,7 +453,7 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
         let view_json = serde_json::to_value(view)?;
         if view_json["activity_mode"] == "opening_line" {
             let deliver = |db: &mut Connection, view: &Value, kind: &str| {
-                crate::opening_line::accept(
+                crate::review::opening_command_at(
                     db,
                     serde_json::from_value(json!({
                         "run":view["attempt"],"dataset":view["dataset"],

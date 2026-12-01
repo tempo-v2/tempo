@@ -58,9 +58,8 @@ mod tests {
     fn opening_playback_migrates_schema_33_once() -> Result<()> {
         let files = tempfile::tempdir()?;
         let path = files.path().join("predecessor.sqlite3");
-        let predecessor = Database::init(&path)?;
+        let predecessor = Database::predecessor(&path, 34)?;
         let dataset = db::dataset(&predecessor)?;
-        db::schema_34_fixture(&predecessor)?;
         predecessor.execute_batch(
             "DROP TABLE opening_playback;
              PRAGMA user_version=33;
@@ -78,11 +77,11 @@ mod tests {
                 .get::<_, String>(0))?,
             "saved-player"
         );
-        assert_eq!(
-            migrated.query_row("SELECT revision FROM opening_root_route", [], |row| row
-                .get::<_, u64>(0))?,
-            2
-        );
+        assert!(!migrated.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='opening_root_route')",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
         save(
             &migrated,
             Settings {
