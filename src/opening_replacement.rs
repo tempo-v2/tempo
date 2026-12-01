@@ -495,6 +495,11 @@ fn plan_changes(
     const RETIRE_WRITES: usize = 9;
     let mut writes = 1
         + catalog::OPENING_LINE_WRITES * (archived.len() + rewritten.len() + incoming.len())
+        + rewritten
+            .iter()
+            .chain(incoming)
+            .map(|plan| plan.cards.len())
+            .sum::<usize>()
         + RETIRE_WRITES * retired.len();
     for (position, version) in installed {
         check()?;
@@ -539,6 +544,24 @@ impl std::fmt::Display for OverBudget {
 }
 impl std::error::Error for OverBudget {}
 
+pub(super) fn retire_reply(db: &Connection, id: &str, before: u64) -> Result<()> {
+    let used = (db.total_changes() - before) as usize;
+    let left = catalog::ONLINE_WRITE_LIMIT.saturating_sub(used);
+    ensure!(
+        left >= 9 && crate::queue_store::cancellation_write_cost(db, id, left - 9)? <= left - 9,
+        OverBudget
+    );
+    retire(db, id)
+}
+
+fn retire(db: &Connection, id: &str) -> Result<()> {
+    db.execute(
+        "UPDATE cards SET opening_retired=1 WHERE id=?1 AND opening_retired=0 AND quarantined=0",
+        [id],
+    )?;
+    crate::queue_store::cancel(db, id)
+}
+
 pub fn apply(db: &Connection, repertoire: &str, replacement: &Replacement) -> Result<Vec<String>> {
     apply_with_limit(
         db,
@@ -573,8 +596,7 @@ pub fn apply_with_limit(
     }
     for id in &replacement.retired {
         check()?;
-        db.execute("UPDATE cards SET opening_retired=1 WHERE id=?1", [id])?;
-        crate::queue_store::cancel(db, id)?;
+        retire(db, id)?;
     }
     replacement
         .rewritten

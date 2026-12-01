@@ -29,6 +29,7 @@ mod legacy;
 mod lichess_catalog;
 mod lichess_play;
 mod opening_book;
+mod opening_edit;
 mod opening_engine;
 mod opening_line;
 use opening_study as opening_session;
@@ -202,6 +203,15 @@ impl IntoResponse for ApiError {
             let (status, code) = match error {
                 Invalid => (StatusCode::BAD_REQUEST, "invalid_repertoire_review"),
                 Stale => (StatusCode::CONFLICT, "stale_repertoire_review"),
+            };
+            return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
+        }
+        if let Some(error) = self.0.downcast_ref::<opening_edit::Rejected>() {
+            let (status, code) = match error {
+                opening_edit::Rejected::Stale => (StatusCode::CONFLICT, "stale_opening_edit"),
+                opening_edit::Rejected::OverBudget => {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "opening_edit_over_budget")
+                }
             };
             return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
         }
@@ -403,6 +413,13 @@ async fn repertoire(
     UrlPath((id, color)): UrlPath<(String, String)>,
 ) -> ViewResult {
     api.repertoire(id, color).await
+}
+
+async fn edit_opening(
+    State(api): State<application::EditOpeningOperation>,
+    Json(input): Json<opening_edit::Edit>,
+) -> ApiResult {
+    api.edit_opening(input).await
 }
 
 async fn save_opening(
@@ -1223,6 +1240,10 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             get(http_analysis::gap_save_progress),
         )
         .route("/api/openings", get(openings).post(save_opening))
+        .route(
+            "/api/openings/edit",
+            post(edit_opening).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route(
             "/api/openings/consistency/context",
             get(http_analysis::repertoire_review_context),

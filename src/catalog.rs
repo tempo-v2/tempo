@@ -27,6 +27,8 @@ pub struct OpeningInput {
 
 #[derive(Serialize)]
 pub struct Opening {
+    pub dataset: String,
+    pub revision: i64,
     pub id: String,
     pub repertoire_id: String,
     pub repertoire_example: String,
@@ -58,7 +60,8 @@ pub fn name(value: &str) -> Result<&str> {
 
 pub fn openings(db: &Connection, after: &str) -> Result<Vec<Opening>> {
     let mut q = db.prepare(
-        "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,o.route,o.start_at
+        "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,o.route,o.start_at,
+                coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=o.repertoire_id),0),(SELECT dataset FROM metadata)
          FROM authored_openings o CROSS JOIN repertoire_choices r
          ON r.repertoire_id=o.repertoire_id AND r.color=o.color
          WHERE o.id>?1 ORDER BY o.id LIMIT 100",
@@ -72,11 +75,25 @@ pub fn openings(db: &Connection, after: &str) -> Result<Vec<Opening>> {
             r.get(4)?,
             r.get::<_, String>(5)?,
             r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
         ))
     })?;
     rows.map(|r| {
-        let (id, repertoire_id, repertoire_example, name, color, route, start_at) = r?;
+        let (
+            id,
+            repertoire_id,
+            repertoire_example,
+            name,
+            color,
+            route,
+            start_at,
+            revision,
+            dataset,
+        ) = r?;
         Ok(Opening {
+            dataset,
+            revision,
             id,
             repertoire_id,
             repertoire_example,
@@ -475,7 +492,7 @@ pub fn check_opening_write_budget(db: &Connection, before: u64) -> Result<()> {
 
 pub struct OpeningPlan {
     pub color: String,
-    name: String,
+    pub(super) name: String,
     fen: String,
     moves: String,
     route: String,
@@ -535,6 +552,26 @@ fn opening_line_key(color: &str, route: &str, start_at: usize) -> String {
     chess::id(&["authored-opening-v2", color, route, &start_at.to_string()])
 }
 
+fn visit_opening_replies(
+    route: &Route,
+    start_at: usize,
+    color: &str,
+    mut visit: impl FnMut(&Chess, &Route, &str, String, String) -> Result<()>,
+) -> Result<Route> {
+    canonical_opening_route(route, start_at, |board, ply, prefix, movement| {
+        if ply >= start_at && chess::color_name(board.turn()) == color {
+            visit(
+                board,
+                prefix,
+                movement,
+                chess::position_id(board),
+                chess::id(&["answer-v1", movement]),
+            )?;
+        }
+        Ok(())
+    })
+}
+
 pub fn prepare_opening(input: &OpeningInput) -> Result<OpeningPlan> {
     let name = name(&input.name)?.to_owned();
     ensure!(
@@ -542,20 +579,19 @@ pub fn prepare_opening(input: &OpeningInput) -> Result<OpeningPlan> {
         "select a practice color"
     );
     let mut cards = Vec::new();
-    let route = canonical_opening_route(
+    let route = visit_opening_replies(
         &input.route,
         input.start_at,
-        |board, ply, prefix, normalized| {
-            if ply >= input.start_at && chess::color_name(board.turn()) == input.color {
-                cards.push(OpeningCard {
-                    ply: board.fullmoves(),
-                    position: chess::position_id(board),
-                    version: chess::id(&["answer-v1", normalized]),
-                    fen: chess::fen(board),
-                    answers: serde_json::to_string(&[normalized])?,
-                    context: serde_json::to_string(prefix)?,
-                });
-            }
+        &input.color,
+        |board, prefix, movement, position, version| {
+            cards.push(OpeningCard {
+                ply: board.fullmoves(),
+                position,
+                version,
+                fen: chess::fen(board),
+                answers: serde_json::to_string(&[movement])?,
+                context: serde_json::to_string(prefix)?,
+            });
             Ok(())
         },
     )?;
@@ -611,6 +647,70 @@ pub fn migrate_opening_identities(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub const GAP_MEMBERSHIP_CURSOR: &str = "ALTER TABLE gap_batch ADD COLUMN indexed INTEGER NOT NULL DEFAULT 0 CHECK(indexed BETWEEN 0 AND card)";
+
+/// Only an unfinished predecessor line can have an accepted prefix without
+/// its schema-44 membership. Backfill that prefix in bounded writer turns.
+pub(super) fn index_predecessor_prefix(
+    db: &Connection,
+    plan: &OpeningPlan,
+    repertoire: &str,
+    indexed: usize,
+    card: usize,
+) -> Result<usize> {
+    ensure!(
+        indexed < card && card <= plan.cards.len(),
+        "Invalid saved opening checkpoint"
+    );
+    let end = card.min(indexed + ONLINE_WRITE_LIMIT - 1);
+    let (line, _) = opening_destination(db, plan, Some(repertoire))?;
+    membership(db, &line, repertoire, &plan.cards[indexed..end])?;
+    Ok(end)
+}
+
+fn membership(db: &Connection, line: &str, repertoire: &str, cards: &[OpeningCard]) -> Result<()> {
+    let mut insert =
+        db.prepare_cached("INSERT OR IGNORE INTO opening_reply_line(card,line) VALUES(?1,?2)")?;
+    for card in cards {
+        insert.execute((card.id(repertoire), line))?;
+    }
+    Ok(())
+}
+
+/// Stopped migration. Stream published lines and index exactly the replies
+/// they own. Archived lines acquire their references on reactivation.
+pub fn migrate_opening_membership(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("opening_membership.sql"))?;
+    db.execute_batch(GAP_MEMBERSHIP_CURSOR)?;
+    let mut scan =
+        db.prepare("SELECT id,repertoire_id,color,route,start_at FROM authored_openings")?;
+    let mut rows = scan.query([])?;
+    let mut insert =
+        db.prepare("INSERT OR IGNORE INTO opening_reply_line(card,line) VALUES(?1,?2)")?;
+    while let Some(row) = rows.next()? {
+        let line = row.get_ref(0)?.as_str()?;
+        let repertoire = row.get_ref(1)?.as_str()?;
+        let color = row.get_ref(2)?.as_str()?;
+        let route = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+        visit_opening_replies(&route, row.get(4)?, color, |_, _, _, position, version| {
+            insert.execute((opening_card_id(repertoire, &position, &version), line))?;
+            Ok(())
+        })
+        .with_context(|| format!("Index saved opening {line}"))?;
+    }
+    Ok(())
+}
+
+fn opening_card_id(repertoire: &str, position: &str, version: &str) -> String {
+    chess::id(&["opening-card-v1", repertoire, position, version])
+}
+
+impl OpeningCard {
+    pub(super) fn id(&self, repertoire: &str) -> String {
+        opening_card_id(repertoire, &self.position, &self.version)
+    }
+}
+
 pub enum OpeningBatch {
     More(usize),
     Finished(String),
@@ -629,14 +729,14 @@ pub fn apply_opening_batch(
     // Reserve rows for the line and possible repertoire choice, and for the
     // final receipt and deletion of its predecessor's checkpoint.
     const RESPONSES_PER_TURN: usize =
-        (ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 1 - 2) / OPENING_REPLY_WRITES;
+        (ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 1 - 2) / (OPENING_REPLY_WRITES + 1);
     let end = (offset + RESPONSES_PER_TURN).min(plan.cards.len());
     let next = (end < plan.cards.len()).then_some(end);
     let id = apply_opening_cards(
         db,
         plan,
         Some(repertoire),
-        true,
+        Some(ONLINE_WRITE_LIMIT - 2),
         &plan.cards[offset..end],
         next.is_none(),
     )?;
@@ -652,7 +752,30 @@ pub fn apply_opening(
     inherited_book: Option<&str>,
     online: bool,
 ) -> Result<String> {
-    apply_opening_cards(db, plan, inherited_book, online, &plan.cards, true)
+    apply_opening_cards(
+        db,
+        plan,
+        inherited_book,
+        online.then_some(ONLINE_WRITE_LIMIT),
+        &plan.cards,
+        true,
+    )
+}
+
+pub(super) fn apply_edited_line(
+    db: &Connection,
+    plan: &OpeningPlan,
+    repertoire: &str,
+    remaining: usize,
+) -> Result<String> {
+    apply_opening_cards(
+        db,
+        plan,
+        Some(repertoire),
+        Some(remaining),
+        &plan.cards,
+        true,
+    )
 }
 
 /// Schema 17's hash is retained for completed Gaps batch prefixes. PGN
@@ -669,7 +792,7 @@ pub fn legacy_opening_id(plan: &OpeningPlan, inherited_book: Option<&str>) -> St
     ])
 }
 
-fn opening_destination(
+pub(super) fn opening_destination(
     db: &Connection,
     plan: &OpeningPlan,
     inherited_book: Option<&str>,
@@ -710,7 +833,7 @@ fn apply_opening_cards(
     db: &Connection,
     plan: &OpeningPlan,
     inherited_book: Option<&str>,
-    online: bool,
+    budget: Option<usize>,
     cards: &[OpeningCard],
     finish_line: bool,
 ) -> Result<String> {
@@ -724,12 +847,7 @@ fn apply_opening_cards(
     let mut pending: std::collections::HashMap<String, (String, &OpeningCard)> =
         std::collections::HashMap::new();
     for card in cards {
-        let card_id = chess::id(&[
-            "opening-card-v1",
-            &repertoire,
-            &card.position,
-            &card.version,
-        ]);
+        let card_id = card.id(&repertoire);
         let prior = db.query_row(
             "SELECT id,quarantined,answers FROM cards WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND opening_retired=0
              ORDER BY quarantined LIMIT 1",
@@ -779,14 +897,41 @@ fn apply_opening_cards(
             }
         } else {
             pending.insert(card.position.clone(), (card_id, card));
-            ensure!(
-                !online
-                    || pending.len() * OPENING_REPLY_WRITES
-                        + OPENING_LINE_WRITES
-                        + usize::from(new_choice)
-                        <= ONLINE_WRITE_LIMIT,
-                OverBudget
-            );
+        }
+    }
+    if let Some(limit) = budget {
+        let mut probe = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM opening_reply_line WHERE card=?1 AND line=?2)",
+        )?;
+        let mut writes = usize::from(finish_line) * OPENING_LINE_WRITES + usize::from(new_choice);
+        for (id, _) in pending.values() {
+            // Reactivation updates availability and can remove materialized due
+            // rows and Queue reservations. A genuinely new card has five writes.
+            let restored = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND opening_retired=1)",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            writes += if restored {
+                9 + crate::queue_store::cancellation_write_cost(
+                    db,
+                    id,
+                    limit.saturating_sub(writes),
+                )?
+            } else {
+                OPENING_REPLY_WRITES
+            };
+            ensure!(writes <= limit, OverBudget);
+        }
+        for card in cards
+            .iter()
+            .map(|card| card.id(&repertoire))
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if !probe.query_row((&card, &id), |row| row.get::<_, bool>(0))? {
+                writes += 1;
+            }
+            ensure!(writes <= limit, OverBudget);
         }
     }
     let before = db.total_changes();
@@ -798,6 +943,7 @@ fn apply_opening_cards(
             params![card_id,plan.name,plan.color,card.fen,card.position,card.answers,repertoire,card.version,card.context],
         )?;
     }
+    membership(db, &id, &repertoire, cards)?;
     if finish_line {
         db.execute(
             "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route)
@@ -814,8 +960,8 @@ fn apply_opening_cards(
             ],
         )?;
     }
-    if online {
-        check_opening_write_budget(db, before)?;
+    if let Some(limit) = budget {
+        ensure!(db.total_changes() - before <= limit as u64, OverBudget);
     }
     Ok(id)
 }
