@@ -271,8 +271,7 @@ function useGameDeparture(card, visible) {
         if (date.toISOString().slice(0, 10) !== cue.day) return;
         const { san } = play(new Chess(before), cue.movement);
         if (controller.signal.aborted) return;
-        setResult({ query, before, movement: cue.movement,
-          note: `On ${gameDay.format(date)}, you played ${san} here.` });
+        setResult({ query, before, movement: cue.movement, san, day: gameDay.format(date) });
         expiry = setTimeout(refresh, 5000);
       } catch {
         // A missing or expired observation has no effect on the exercise.
@@ -421,7 +420,7 @@ export function OpeningLineBoard({
   return <ExerciseLayout label="Study" top={heading} context={context}
     board={<div ref={openingBoardRegion}>{board}</div>}>
     <div className="study-action">
-      {isHandoff && !changed && !correction && (line.revision === 0 || replay || moving) &&
+      {isHandoff && !changed && !correction && !complete && (line.revision === 0 || replay || moving) &&
         <p className="study-action-state" role="status">Next opening move</p>}
       {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
       <div ref={setPromotionTarget} />
@@ -439,6 +438,9 @@ export function OpeningLineBoard({
           {leave}
         </div>
       </>}
+      {departure && <p className="opening-game-move">
+        You played <strong>{departure.san}</strong> here in your {departure.day} game.
+      </p>}
       {!complete && !correction && <>
         {blind && <p>Reveal shows the saved move and marks this move for review.</p>}
         {changed && <p role="status">Opening work changed. Return to Study to continue.</p>}
@@ -448,6 +450,9 @@ export function OpeningLineBoard({
         </div>
       </>}
     </div>
-    {departure && <p>{departure.note}</p>}
+    <details className="opening-game-help">
+      <summary>Looking for a game miss?</summary>
+      <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>
+    </details>
   </ExerciseLayout>;
 }

@@ -52,6 +52,11 @@ a { color: #305c40; }
 .study-action h3 { font-size: clamp(1.2rem, 3vw, 1.55rem); }
 .study-action h3, .study-action p { margin: 0 0 .55rem; }
 .study-action-state { color: #385c44; font-size: .875rem; }
+.study-opening-confirmation { color: #385c44; margin: .35rem 0 0; }
+.opening-game-move { border-inline-start: .2rem solid #b45f50; padding-inline-start: .65rem; }
+.opening-game-help { margin-block-start: .7rem; font-size: .875rem; }
+.opening-game-help summary { cursor: pointer; color: #305c40; width: fit-content; }
+.opening-game-help p { margin: .4rem 0 0; }
 .study-side { font-size: .875rem; white-space: nowrap; padding: .14rem .45rem; border: 1px solid #ccd3c8; border-radius: .35rem; }
 .opening-board-heading {
   display: grid;

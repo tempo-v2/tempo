@@ -718,7 +718,7 @@ print('null')`, promotion.id);
         await advanced;
         await ready(page, "Your move");
         await stale.fulfill({ json: { day: "2026-11-24", movement: "d2d4" } });
-        assert.equal(await page.getByText(/you played d4 here/).count(), 0);
+        assert.equal(await page.getByText(/you played d4 here/i).count(), 0);
         assert.equal(snapshot(database).grades, beforeCorrection.grades, "Guided correction cannot grade again");
       } else if (name === "recovery") {
         await ready(page, "Your move");
