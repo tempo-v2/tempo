@@ -102,7 +102,7 @@ async function move(page, movement, color = "white") {
 
 async function mounted(browser, surface, fixture, test) {
   const context = await browser.newContext(surface.mobile
-    ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }
+    ? { viewport: surface.viewport ?? { width: 390, height: 844 }, isMobile: true, hasTouch: true }
     : { viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
@@ -464,6 +464,111 @@ const cases = [
       assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), ["play", "leave", "/api/study/next"]);
     });
   }],
+  ...[{ width: 320, height: 568 }, { width: 360, height: 640 }].map(viewport => [
+    `opening_heading_portrait_${viewport.width}`,
+    async (browser, surface) => {
+      const board = new Chess();
+      play(board, "e2e4");
+      const card = { ...openingCard(board.fen()), color: "black" };
+      card.opening.repertoire_label = "Caro-Kann";
+      card.opening.prompts = 1;
+      const movement = "c7c6";
+      const reply = { ...card, fen: play(board, movement).after, legal: [],
+        opening: { ...card.opening, revision: 1, phase: "complete", role: null, assessment: 22,
+          feedback: { before: card.fen, correct: true, moves: [movement], shown: null, rating: "Good" } } };
+      const fixture = { card, posts: {
+        "/api/study/next": route => route.fulfill({ json: null }),
+        "/api/study/opening-line": (route, intent) => {
+          if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
+          assert.deepEqual(intent.action, { kind: "play", movement });
+          return route.fulfill({ json: { ...intent, view: reply } });
+        },
+      } };
+      await mounted(browser, surface, fixture, async ({ page, writes }) => {
+        const heading = page.getByRole("heading", { name: "Caro-Kann · Black", exact: true });
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await heading.waitFor();
+        const [headingBox, boardBox, view] = await Promise.all([
+          heading.boundingBox(), page.locator("cg-board").boundingBox(),
+          page.evaluate(() => ({ width: visualViewport.width, height: visualViewport.height, scrollY })),
+        ]);
+        const withinView = box => box && box.x >= 0 && box.y >= 0 &&
+          box.x + box.width <= view.width && box.y + box.height <= view.height;
+        assert.equal(view.scrollY, 0, "Opening answer is ready on the initial screen");
+        assert.ok(withinView(boardBox), JSON.stringify({ boardBox, view }));
+        assert.ok(withinView(headingBox), JSON.stringify({ headingBox, view }));
+        assert.ok(headingBox.y + headingBox.height <= boardBox.y, "The single repertoire heading precedes its board");
+        assert.equal(await heading.count(), 1);
+        await move(page, movement, "black");
+        await status(page, "Good").waitFor();
+        assert.equal(writes[0]?.[1]?.action?.movement, movement);
+        assert.equal(await page.evaluate(() => scrollY), 0, "The initial board accepts a move without scrolling");
+      });
+    },
+    viewport,
+  ]),
+  ...["play", "advance"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
+    const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
+    const card = openingCard(route.fen, "recall");
+    const accepted = openingSuccess(card, route);
+    const changed = { ...card, legal: [],
+      opening: { ...card.opening, revision: expiry === "play" ? 1 : 2, phase: "changed", role: null } };
+    const playInMotion = Promise.withResolvers();
+    const fixture = { card, posts: { "/api/study/opening-line": async (intercepted, intent) => {
+      if (expiry === "play") await playInMotion.promise;
+      const view = expiry === "advance" && intent.action.kind === "play" ? accepted : changed;
+      fixture.card = view;
+      return intercepted.fulfill({ json: { ...intent, view } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.evaluate(() => {
+        window.openingRestoration = [];
+        const sample = () => {
+          const board = document.querySelector("cg-board");
+          const pawn = board && Array.from(board.querySelectorAll("piece"))
+            .find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e2");
+          const next = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Next card");
+          if (pawn && next) {
+            const y = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
+            if (y > 4.01 && y < 5.99) window.openingRestoration.push(next.disabled);
+          }
+          window.openingFrame = requestAnimationFrame(sample);
+        };
+        sample();
+      });
+      await move(page, "e2e4");
+      if (expiry === "play") {
+        try {
+          await page.waitForFunction(() => {
+            const board = document.querySelector("cg-board");
+            const pawn = Array.from(board.querySelectorAll("piece"))
+              .find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
+            if (!pawn) return false;
+            const y = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
+            return y > 4.01 && y < 5.99;
+          });
+        } finally {
+          playInMotion.resolve();
+        }
+      }
+      await page.getByText("Opening work changed. Return to Study to continue.", { exact: true }).waitFor();
+      await page.waitForFunction(() => window.openingRestoration.length > 0);
+      await button(page, "Next card").and(page.locator(":enabled")).waitFor();
+      const restoration = await page.evaluate(() => {
+        cancelAnimationFrame(window.openingFrame);
+        return window.openingRestoration;
+      });
+      assert.ok(restoration.length, "Observe the restoration to e2");
+      assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
+      await boardMatches(page, new Chess(route.fen));
+      const commands = expiry === "play" ? ["play"] : ["play", "advance"];
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands);
+      await page.reload();
+      await button(page, "Next card").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Reload keeps the Changed receipt settled");
+    });
+  }]),
   ["opening_hidden_and_overlay", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "replay");
@@ -869,10 +974,11 @@ const cases = [
     const selected = cases.filter(([name]) => !options["--case"] || name === options["--case"]);
     assert.ok(selected.length, "Unknown --case");
     for (const surface of [{ name: "desktop", mobile: false }, { name: "private-mobile", mobile: true }]) {
-      for (const [name, run] of selected) {
+      for (const [name, run, viewport] of selected) {
+        if (viewport && !surface.mobile) continue;
         const browser = shared ?? await launch();
         try {
-          await run(browser, surface);
+          await run(browser, viewport ? { ...surface, viewport } : surface);
           passed += 1;
           console.log(`PASS ${surface.name}: ${name}`);
         } finally {

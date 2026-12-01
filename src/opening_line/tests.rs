@@ -387,6 +387,53 @@ fn prefix_content_version_change_ends_run_without_grading_and_releases_ticket() 
 }
 
 #[test]
+fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Result<()> {
+    for expired in [false, true] {
+        let mut f = Fixture::new()?;
+        let cards = f.route(&GP)?;
+        let first = f.start(&cards[3])?;
+        let accepted = f.play(&first, "e2e4")?;
+        assert_eq!(
+            accepted["opening"]["feedback"]["moves"],
+            json!(["e2e4", "e7e5"])
+        );
+        assert_ne!(accepted["fen"], first["fen"]);
+
+        let schedules = f.schedules()?;
+        let coverage = f.count("opening_session_coverage")?;
+        let command = f.input(&accepted, json!({"kind":"advance"}));
+        if expired {
+            f.now += 86_400;
+        } else {
+            f.db.execute(
+                "UPDATE cards SET answer_version='changed' WHERE id=?1",
+                [&cards[1]],
+            )?;
+        }
+        let changed = f.command(command.clone())?;
+        let view = &changed.reply["view"];
+        assert_eq!(changed.finished, Some((1, false)));
+        assert_eq!(view["opening"]["phase"], "changed");
+        assert_eq!(view["opening"]["index"], accepted["opening"]["index"]);
+        assert_eq!(view["opening"]["revision"], 2);
+        assert_eq!(view["fen"], first["fen"]);
+        assert!(view["opening"]["feedback"].is_null());
+        assert!(view["opening"]["assessment"].is_null());
+        assert_eq!(view["legal"], json!([]));
+        assert_eq!(f.assessments()?, 0);
+        assert_eq!(f.schedules()?, schedules);
+        assert_eq!(f.count("opening_session_coverage")?, coverage);
+
+        let writes = f.db.total_changes();
+        let replay = f.command(command)?;
+        assert_eq!(replay.reply, changed.reply);
+        assert_eq!(replay.finished, None);
+        assert_eq!(f.db.total_changes(), writes);
+    }
+    Ok(())
+}
+
+#[test]
 fn exact_content_version_is_part_of_daily_coverage() -> Result<()> {
     let mut f = Fixture::new()?;
     let cards = f.route(&GP)?;

@@ -30,6 +30,7 @@ a { color: #305c40; }
 .study-panel { min-width: 0; overflow-wrap: anywhere; }
 .study-queue-summary > p, .study-queue-summary > small { min-block-size: 1.45em; }
 .study-queue-summary > small { display: block; }
+.opening-repertoire-heading { overflow-wrap: anywhere; }
 .opening-instruction { min-block-size: 1.45em; }
 html:has(.study) { scrollbar-gutter: stable; }
 .board-shell { width: min(100%, 570px); }

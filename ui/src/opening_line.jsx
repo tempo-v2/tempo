@@ -135,7 +135,10 @@ function openingReceipt(body, { version, intent, issued }) {
   const sameBoard = (a, b) => new Chess(a).fen() === new Chess(b).fen();
   if (line.run !== run || line.revision !== revision + 1 || line.prompts !== issued.prompts) throw invalid();
   if (line.phase === "changed") {
-    if (line.index !== issued.index || feedback || !sameBoard(view.fen, issued.fen)) throw invalid();
+    // Invalidating Advance keeps the current index but clears its feedback,
+    // so the server projects the prefix position before the accepted playback.
+    const matchesIssued = action.kind === "advance" ? issued.phase === "accepted" : sameBoard(view.fen, issued.fen);
+    if (line.index !== issued.index || feedback !== null || line.assessment !== null || !matchesIssued) throw invalid();
     return view;
   }
   if (action.kind === "advance") {
@@ -269,12 +272,12 @@ function presentation(card, previous) {
   // cursor, so repeated UCI at a different revision is a new event.
   const successor = revision === previous.revision + 1;
   const refreshedSubmission = revision === previous.revision && phase === previous.phase && previous.submitted;
-  if ((!successor && !refreshedSubmission) || phase === "changed") return presentation(card);
+  if (!successor && !refreshedSubmission) return presentation(card);
   const steps = successor && feedback?.moves.length ? playbackSteps(feedback.before, feedback.moves, card.color) : [];
   if (steps[0]?.fen === previous.fen) steps.shift();
   if (!steps.length && new Chess(previous.fen).fen() !== new Chess(card.fen).fen()) {
-    // An incorrect or off-route submission is shown locally, then restored to
-    // the correction position. This is an intentional, silent board move.
+    // Restore the authoritative position after correction or invalidation.
+    // This intentional, silent movement uses the same settle window.
     steps.push({ fen: card.fen, lastMove: null });
   }
   return { ...previous, revision, phase, steps, submitted: null };
@@ -391,9 +394,14 @@ export function OpeningLineBoard({
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
     disabled={blocked || held || cursor.moving || Boolean(label && cursor.steps.length)}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
-  return <ExerciseLayout label="Study" board={board}>
+  const openingBoard = <>
+    <h2 className="opening-repertoire-heading">
+      {headingLabel ? `${headingLabel} · ${card.color === "black" ? "Black" : "White"}` : "Opening line"}
+    </h2>
+    {board}
+  </>;
+  return <ExerciseLayout label="Study" board={openingBoard}>
     {heading}
-    <h2>{headingLabel ? `${headingLabel} · ${card.color === "black" ? "Black" : "White"}` : "Opening line"}</h2>
     {waitingForLabel && <div role="status">
       Repertoire label unavailable. <button disabled={blocked || held} onClick={refresh}>Refresh exercise</button>
       {complete && leave}
