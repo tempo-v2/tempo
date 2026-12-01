@@ -537,33 +537,26 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     }
     recoveryPass.current = true;
     const cursors = recoveryCursors.current;
+    const startedAtBeginning = Object.values(cursors).every(cursor => !cursor);
     const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
     let failure = null;
     try {
       const recover = async (kind, read, applies, deliver, prepare) => {
         if (!canDeliver()) return;
-        let restart;
         try {
           if (prepare) await prepare();
         } catch (error) { failure ??= error; }
         try {
           for (let count = 0; count < recoveryPage && canDeliver(); count += 1) {
-            const after = cursors[kind];
-            const entry = await read(after);
+            const entry = await read(cursors[kind]);
             if (!canDeliver()) return;
             cursors[kind] = entry;
             if (!entry) return;
             if (applies(entry)) continue;
             try { await deliver(entry); }
-            catch (error) {
-              failure ??= error;
-              restart ??= { after };
-            }
+            catch (error) { failure ??= error; }
           }
         } catch (error) { failure ??= error; }
-        finally {
-          if (restart) cursors[kind] = restart.after;
-        }
       };
       await recover("answer", after => nextSavedAnswer(dataset, after),
         entry => answerDecision(shownCard.current, entry),
@@ -597,7 +590,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     } finally {
       recoveryPass.current = false;
       const sameDataset = recoveryBasis.current === dataset;
-      if (mounted.current && sameDataset) setRecoveryError(failure);
+      // A later page cannot clear an unresolved failure from an earlier page.
+      if (mounted.current && sameDataset && (failure || startedAtBeginning)) setRecoveryError(failure);
       if (mounted.current && recoveryRequested.current) {
         recoveryRequested.current = false;
         // A wakeup queued before this result cannot acknowledge or retry it.

@@ -502,6 +502,34 @@ const cases = [
       assert.equal(reads.filter(route => route === "/api/context").length, 1);
     });
   }]),
+  ["background_recovery_reaches_later_entries_after_failures", async (browser, surface) => {
+    const first = 101;
+    const last = 109;
+    const attempts = [];
+    const fixture = { card: single(), posts: { "/api/study/answer": (route, intent) => {
+      attempts.push(intent.attempt);
+      if (intent.attempt < last) return route.fulfill({ status: 503, json: { error: "Test unavailable" } });
+      return route.fulfill({ status: 409, json: { code: "stale_attempt", error: "Attempt expired" } });
+    } } };
+    await mounted(browser, surface, fixture, async ({ page }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      for (let attempt = first; attempt <= last; attempt += 1) {
+        await writeStudyJournal(page, "pending", [dataset, attempt, "reveal"],
+          { version: 1, dataset, attempt, action: { kind: "reveal" } });
+      }
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const retry = button(page, "Retry saved command");
+      await retry.waitFor();
+      assert.deepEqual(attempts, [101, 102, 103, 104, 105, 106, 107, 108]);
+      const settled = page.waitForResponse(response =>
+        response.url().endsWith("/api/study/answer") && response.status() === 409);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await settled;
+      assert.deepEqual(attempts, [101, 102, 103, 104, 105, 106, 107, 108, 109]);
+      assert.ok(await retry.isVisible());
+      assert.ok(await button(page, "Reveal answer").isEnabled());
+    });
+  }],
   ["background_handoff_keeps_current_reader_available", async (browser, surface) => {
     const held = Promise.withResolvers();
     const pending = Promise.withResolvers();
