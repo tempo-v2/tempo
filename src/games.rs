@@ -1,3 +1,4 @@
+pub(crate) mod miss_counts;
 use crate::{
     chess::{self, Pgn, Route},
     game_ir::Mainline,

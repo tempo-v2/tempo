@@ -569,6 +569,35 @@ impl JobReads {
         game_feedback::claim(&self.0, job)
     }
 
+    pub fn decode_feedback(
+        &self,
+        job: i64,
+        claim: Claim,
+        file: String,
+        before: usize,
+        bytes: Vec<u8>,
+    ) -> Result<game_feedback::Batch> {
+        game_feedback::Batch::decode(&self.0, job, claim, file, before, bytes)
+    }
+    pub fn mismatch_prefixes(
+        &self,
+        game: &str,
+        version: i64,
+        findings: &[crate::scanner::Observation],
+    ) -> Result<crate::games::miss_counts::Prefixes> {
+        if version != crate::scanner::REPERTOIRE_VERSION {
+            return Ok(Default::default());
+        }
+        crate::games::miss_counts::prefixes(
+            &self.0,
+            game,
+            findings.iter().filter_map(|item| match item {
+                crate::scanner::Observation::Repertoire { ply, .. } => Some(*ply),
+                _ => None,
+            }),
+        )
+    }
+
     pub fn feedback_plan(&self, pair: Pair, deadline: Instant) -> Result<Vec<u8>> {
         game_feedback::prepare(&self.0, pair, deadline)
     }

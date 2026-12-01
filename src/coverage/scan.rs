@@ -211,7 +211,8 @@ fn run(
     command
         .arg("-c")
         .arg(include_str!("../../tools/coverage.py"))
-        .arg(&root);
+        .arg(&root)
+        .arg(crate::coverage::saved::CONTRACT);
     let runtime = tokio::runtime::Handle::current();
     // The service reactor can stop after the client disconnects during shutdown.
     // Keep a process driver alive until this physical worker reaps its child.

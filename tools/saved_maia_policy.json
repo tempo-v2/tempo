@@ -1,0 +1,9 @@
+{
+  "cache": "coverage-5m-1500-ba14208b2992d85502f5fb501934abf6aaaeb355e9f3fdf90e326911f562524f-v1.sqlite3",
+  "weights_sha256": "ba14208b2992d85502f5fb501934abf6aaaeb355e9f3fdf90e326911f562524f",
+  "rating": 1500,
+  "history": 8,
+  "schema": "CREATE TABLE IF NOT EXISTS prediction(history TEXT PRIMARY KEY, moves TEXT NOT NULL)",
+  "lookup": "SELECT moves FROM prediction INDEXED BY sqlite_autoindex_prediction_1 WHERE history=?1 AND length(CAST(moves AS BLOB))<=16384",
+  "publish": "INSERT OR REPLACE INTO prediction(history,moves) VALUES (?,?)"
+}
