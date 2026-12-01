@@ -82,7 +82,7 @@ settled revision renders that position directly.
 ```mermaid
 flowchart TD
     A["Issued exercise and receipt"] --> B["Presentation cursor"]
-    C["Catalog label lookup"] --> A
+    C["Addressed Catalog label read"] --> H["Opening heading"]
     D["Local learner move"] --> B
     B --> E["Commit one position"]
     E --> F["Wait for visible motion"]
@@ -91,8 +91,8 @@ flowchart TD
 
 | Boundary | Allowed inputs and work | Recovery |
 | --- | --- | --- |
-| Start, Current and new command view | The opening adapter uses the issued repertoire ID and color for one Catalog primary-key lookup. Catalog owns the display name in `repertoire_choices.example_line`. The view uses the same color as the issued exercise. | An empty or failed lookup omits the label. A readable label is fresh as of projection, and a new receipt keeps its original projection. Replaying a receipt performs no label read and returns the saved reply. |
-| Opening client | The cursor consumes the issued FEN, up to two accepted moves, the local move, dataset, run and revision. The existing Study endpoints supply commands and Current. The playback settings read stays with its existing owner. | A label-less receipt settles through its original command identity and triggers Current. A failed journal acknowledgement retries the local acknowledgement without reposting the known response in the open document. After a reload before acknowledgement, the retained command can still resolve through its original receipt. A subsequent view refresh retries only Current. A missing label holds new playback and answer input. A previously verified heading remains visible within the mounted run. A failed manual label refresh leaves the exercise available to exit after the read settles. Command recovery that needs Current still holds continuation until that read succeeds. |
+| Opening label, Study and Catalog | `GET /api/study/opening-label` takes a dataset and issued run. In one read snapshot Study resolves the active run's repertoire and color and Catalog returns its indexed display name, up to 4 KiB. | One dedicated slot with immediate admission, zero SQLite lock wait and a 250 ms deadline. Stale addresses or missing labels return null. The board uses the issued color and a generic heading while the optional read is pending or unavailable. |
+| Opening client | The cursor consumes the issued FEN, up to two accepted moves, the local move, dataset, run and revision. Study Current and command responses carry the exercise, and exact replay returns the stored reply. | A failed journal acknowledgement retries the local acknowledgement without reposting a known response in the open document. After reload the retained command resolves by its original identity. Command recovery that requires Current retries that read separately. A valid current-format receipt advances independently of its display metadata. |
 | ChessBoard | Core Components 0.2.6 renders staged FEN changes. Each stage captures the browser's piece glide duration for both the renderer and the cursor. The cursor waits a frame, that duration and a terminal frame before allowing another step or input. The saved opening move pause supplies a separate delay before each staged step. | Tab visibility and Capture hold playback and continuation. Cursor timers cancel when the opening run unmounts. A response rerender at the same settled revision adds no motion or sound. A piece glide change during a stage applies to later stages. |
 
 The opening board region places the repertoire heading and **Play shown
@@ -111,11 +111,9 @@ invalidation both settle any same-run board restoration before Next. Changed
 carries no feedback. Its board restoration uses neither a playback cue nor a
 repertoire label.
 
-The added dependency is the opening adapter's read of Catalog's addressed
-`repertoire` operation. The pure opening-study crate, Queue selection,
-assessment and Learning dependencies, command writes, schema, and persisted
-Exercise format retain the same contracts. The browser requests neither the
-repertoire list nor authored lines for this view.
+The label reader runs only for the visible mounted opening run. It aborts on
+hide, overlay, or unmount and ignores a cancelled reply. The heading does not
+control the presentation cursor or command admission.
 
 The diagnosis and trajectory negative probe use Tempo PR 176 at
 `e73bbe52098e4c5fdd7d8d06a91b32fc47b4fe2e`. The current Planning guidance was
