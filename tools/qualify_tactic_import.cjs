@@ -122,7 +122,7 @@ async function qualify() {
     const ordinarySaved = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));
     await save.click();
     const ordinaryReceipt = await ordinarySaved;
-    assert.equal(ordinaryReceipt.status(), 200, await ordinaryReceipt.clone().text());
+    assert.equal(ordinaryReceipt.status(), 200, await ordinaryReceipt.text());
     assert.deepEqual((await ordinaryReceipt.json()).puzzle.route, seeded.route);
     await dialog.getByText("Puzzle saved", { exact: true }).waitFor();
     await editor.fill(original);

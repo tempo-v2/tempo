@@ -62,12 +62,6 @@ function formatStudyCount(value) {
   return typeof value === "number" ? String(value) : `${value.at_least.toLocaleString("en-US")}+`;
 }
 
-const dailyOpeningOrder = {
-  maia: "New openings use today’s Maia order.",
-  saved: "New openings use the last saved Maia order.",
-  standard: "New openings use Standard order.",
-};
-
 function useStudyCounts(dataset) {
   const [snapshot, setSnapshot] = useState(null);
   const invalidate = useRef(null);
@@ -88,8 +82,7 @@ function useStudyCounts(dataset) {
         const valid = [totals?.new, totals?.reviews].every(validStudyCount) &&
           typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&
-          /^\d{4}-\d{2}-\d{2}$/.test(totals.day) &&
-          Object.hasOwn(dailyOpeningOrder, totals.opening_order);
+          /^\d{4}-\d{2}-\d{2}$/.test(totals.day);
         if (active && !dirty && valid) {
           setSnapshot(previous => ({
             latest: totals,
@@ -256,7 +249,7 @@ async function readCurrent(signal) {
   }
 }
 
-export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
+export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture }) {
   const [card, setCard] = useState(null);
   const shownCard = useRef(null);
   const [recoveryDataset, setRecoveryDataset] = useState(null);
@@ -273,6 +266,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const confirmedCounts = counts?.ready;
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [loaded, setLoaded] = useState(false);
+  const [emptyResult, setEmptyResult] = useState(null);
+  const [openingHandoff, setOpeningHandoff] = useState(null);
   const [error, setError] = useState(null);
   const [pending, setPending] = useState(false);
   const [submitted, setSubmitted] = useState(null);
@@ -420,6 +415,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       if (error.code === "stale_dataset") retry.current = resumeStudy;
       throw error;
     }
+    if (mounted.current) {
+      setEmptyResult(view === null ? payload.dataset : null);
+      if (payload.after != null && view?.opening) {
+        setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
+      }
+    }
     await adoptView(view);
   }
   async function loadOpeningNext(leave) {
@@ -451,6 +452,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     }
     confirmedHandoff.current = leave;
     void cleanHandoff(leave);
+    if (mounted.current) {
+      setEmptyResult(view === null ? leave.dataset : null);
+      if (view?.opening && view.opening.run !== leave.run) {
+        setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
+      }
+    }
     await adoptView(view);
   }
   async function cleanHandoff(leave) {
@@ -670,23 +677,24 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   }
 
   const heading = <>
-    <h1>Study</h1>
+    <div className="study-title-row">
+      <h1>Study</h1>
+      <div className="study-queue-summary">
+        {confirmedCounts && <span>{formatStudyCount(confirmedCounts.new)} new · {formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>}
+        <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset} ready={Boolean(freshCounts)}
+          refreshCounts={invalidateCounts} />
+      </div>
+    </div>
     {recoveryError && <div role="status">
       A saved Study command is still pending.{" "}
       <button onClick={() => { recoveryCursors.current = {}; void recoverOtherCommands(); }}>Retry saved command</button>
     </div>}
-    <div className="study-queue-summary">
-      <p>{confirmedCounts && `${formatStudyCount(confirmedCounts.new)} new · ${formatStudyCount(confirmedCounts.reviews)} ${confirmedCounts.reviews === 1 ? "review" : "reviews"}`}</p>
-      <small>{counts?.latest.preparing ? "Preparing today’s queue…"
-        : confirmedCounts && dailyOpeningOrder[confirmedCounts.opening_order]}</small>
-    </div>
-    <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset} ready={Boolean(freshCounts)}
-      refreshCounts={invalidateCounts} />
   </>;
   const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds}
+    isHandoff={openingHandoff?.dataset === card.dataset && openingHandoff?.run === card.opening.run}
     blocked={pending || Boolean(staleDataset || error)}
     overlay={overlayOpen} nextButton={nextButton}
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
@@ -736,14 +744,20 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     lastMove={lastMove} shapes={feedback?.shapes ?? []} promotionTarget={promotionTarget}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
-  return <ExerciseLayout label="Study" board={board}>
-    {heading}
+  return <ExerciseLayout label="Study" board={board} top={heading}>
     {error && <div className="error" role={error.code === "study_preparing" ? "status" : "alert"}>{error.message} {retryControl}</div>}
-    {!loaded && !error && <p>Loading your deck…</p>}
-    {loaded && !card && !error && <>
-      {freshCounts && !freshCounts.preparing && freshCounts.new === 0 && freshCounts.reviews === 0 &&
-        <p>No cards are ready in today’s queue.</p>}
-      <button onClick={() => next()} disabled={pending || Boolean(staleDataset)}>Check deck</button></>}
+    {!loaded && !error && <p role="status">{pending ? "Checking for study cards…" : "Loading Study…"}</p>}
+    {loaded && !card && !error && <div className="study-action">
+      <p role="status">{pending ? "Checking for study cards…" : counts?.latest.preparing
+        ? "Preparing today’s study cards…" : emptyResult === recoveryDataset && emptyResult
+          ? "No study cards are ready now." : "Check whether study cards are ready."}</p>
+      <div className="controls">
+        <button onClick={() => next()} disabled={pending || Boolean(staleDataset)}>Check again</button>
+        {onAddOpening && <button onClick={onAddOpening}>Add an opening</button>}
+        {onBrowseTactics && <button onClick={onBrowseTactics}>Browse tactics</button>}
+        {onCapture && <button onClick={onCapture}>Capture puzzle</button>}
+      </div>
+    </div>}
     {card && <>
       <h2>{card.result ? card.title : movePrompt}</h2>
       <div ref={setPromotionTarget} />

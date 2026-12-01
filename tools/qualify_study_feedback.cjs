@@ -238,6 +238,12 @@ async function trackOpeningMotion(page, checkViewport = false) {
             color,
             headingVisible: heading.top >= 0 && heading.bottom <= visualViewport.height,
             pawnVisible: piece.top >= 0 && piece.bottom <= visualViewport.height,
+            headingTop: heading.top,
+            boardBottom: board.getBoundingClientRect().bottom,
+            boardTop: board.getBoundingClientRect().top,
+            headingHeight: heading.height,
+            panelHeight: document.querySelector(".study-panel").getBoundingClientRect().height,
+            viewport: visualViewport.height,
           });
         }
       }
@@ -368,7 +374,7 @@ const cases = [
     } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
       if (source === "next") await page.waitForFunction(() => [...document.querySelectorAll("button")]
-        .some(button => button.textContent === "Check deck"));
+        .some(button => button.textContent === "Check again"));
       else await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       try {
         await writeStudyJournal(page, "pending", [dataset, 7, "c2b4"],
@@ -483,7 +489,7 @@ const cases = [
     } };
     await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
       await button(page, "Reveal answer").click();
-      await button(page, "Check deck").click();
+      await button(page, "Check again").click();
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([route]) => route), [endpoint, "/api/study/next"]);
       assert.equal(reads.filter(route => route === "/api/context").length, 1);
@@ -683,7 +689,7 @@ const cases = [
       },
     } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      await button(page, "Check deck").and(page.locator(":enabled")).waitFor();
+      await button(page, "Check again").and(page.locator(":enabled")).waitFor();
       await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
       await page.evaluate(() => {
         const remove = IDBObjectStore.prototype.delete;
@@ -770,9 +776,9 @@ const cases = [
       if (compact) {
         assert.deepEqual([...new Set(visibleFrames.map(({ color }) => color))], ["white", "black"]);
         assert.ok(visibleFrames.every(({ headingVisible, pawnVisible }) => headingVisible && pawnVisible),
-          JSON.stringify(visibleFrames));
+          JSON.stringify(visibleFrames.find(frame => !frame.headingVisible || !frame.pawnVisible)));
       }
-      await page.getByRole("heading", { name: `${card.opening.repertoire_label} · White`, exact: true }).waitFor();
+      await page.getByRole("heading", { name: `${card.opening.repertoire_label}`, exact: true }).waitFor();
       await page.getByText("Your move", { exact: true }).waitFor();
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), [automatic ? "replay" : "play", "advance"]);
       await noRetiredControls(page);
@@ -829,7 +835,7 @@ const cases = [
       return intercepted.fulfill({ json: { ...intent, view } });
     } } };
     await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
-      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
+      await page.getByRole("heading", { name: "Test repertoire" }).waitFor();
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await move(page, "e2e4");
       await button(page, "Retry").click();
@@ -938,7 +944,7 @@ const cases = [
     await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
       await labelStarted.promise;
       try {
-        await page.getByRole("heading", { name: "Opening line · Black", exact: true }).waitFor();
+        await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
         await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
         await boardMatches(page, arrived);
         await button(page, "Reveal answer").click();
@@ -949,7 +955,7 @@ const cases = [
         releaseLabel.resolve();
       }
       const label = labelState === "slow" ? "Test repertoire" : "Opening line";
-      await page.getByRole("heading", { name: `${label} · Black`, exact: true }).waitFor();
+      await page.getByRole("heading", { name: `${label}`, exact: true }).waitFor();
     });
   }]),
   ...[
@@ -994,7 +1000,7 @@ const cases = [
     } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
       if (viewport) await button(page, "Reveal answer").click();
-      const heading = page.getByRole("heading", { name: `${label} · White`, exact: true });
+      const heading = page.getByRole("heading", { name: `${label}`, exact: true });
       const shown = button(page, "Play shown move").and(page.locator(":enabled"));
       await heading.waitFor();
       await shown.waitFor();
@@ -1038,7 +1044,7 @@ const cases = [
         return window.openingFrames;
       });
       assert.ok(frames.length, `Observe the pawn between ${from} and ${to}`);
-      assert.ok(frames.every(({ label: shownLabel }) => shownLabel === `${label} · White`), JSON.stringify(frames));
+      assert.ok(frames.every(({ label: shownLabel }) => shownLabel === `${label}`), JSON.stringify(frames));
       if (viewport) {
         assert.ok(frames.every(({ visible, pawnVisible, clearOfPawn }) => visible && pawnVisible && clearOfPawn), JSON.stringify(frames));
         assert.ok(frames.every(({ clearOfSquares }) => clearOfSquares), "The heading stays above the board");
@@ -1049,7 +1055,7 @@ const cases = [
       const commands = viewport ? ["reveal", "play", "advance"] : ["play", "advance"];
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Advance uses the accepted revision");
       await button(page, "Leave line").click();
-      await page.getByRole("heading", { name: "Opening line · White", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
       assert.equal(await heading.count(), 0, "A new run cannot inherit the last run's label");
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), [...commands, "leave", "/api/study/next"]);
@@ -1082,7 +1088,7 @@ const cases = [
         },
       } };
       await mounted(browser, surface, fixture, async ({ page, writes }) => {
-        const heading = page.getByRole("heading", { name: `${label} · Black`, exact: true });
+        const heading = page.getByRole("heading", { name: `${label}`, exact: true });
         await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
         await heading.waitFor();
         await boardMatches(page, new Chess(card.fen));
@@ -1168,7 +1174,7 @@ const cases = [
       assert.ok(restoration.every(Boolean), "Next must stay disabled while the pawn is moving");
       await boardMatches(page, new Chess(route.fen));
       if (unlabelled) {
-        assert.equal(await page.getByRole("heading", { name: "Opening line · White", exact: true }).count(), 1);
+        assert.equal(await page.getByRole("heading", { name: "Opening line", exact: true }).count(), 1);
         assert.equal(await button(page, "Reveal answer").count(), 0);
       }
       const commands = passive ? [] : expiry === "play" ? ["play"] : ["play", "advance"];
@@ -1203,7 +1209,7 @@ const cases = [
       delivered.resolve();
     } } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
-      await page.getByRole("heading", { name: "Test repertoire · White" }).waitFor();
+      await page.getByRole("heading", { name: "Test repertoire" }).waitFor();
       await button(page, "Capture").click();
       await page.getByRole("dialog").waitFor();
       go.resolve();
@@ -1250,8 +1256,10 @@ const cases = [
     } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
       for (const [index, card] of repertoires.entries()) {
-        const heading = page.getByRole("heading", { name: card.opening.repertoire_label + " · Black", exact: true });
+        const heading = page.getByRole("heading", { name: card.opening.repertoire_label, exact: true });
         await heading.waitFor();
+        await page.getByText("Play as Black", { exact: true }).waitFor();
+        if (index) await status(page, "Next opening move").waitFor();
         assert.equal(await page.getByRole("heading", { name: "Authored line title" }).count(), 0);
         await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
         await boardMatches(page, new Chess(fen));
@@ -1292,14 +1300,14 @@ const cases = [
         fixture.card = { ...card, attempt: 8, opening: { ...card.opening, run: 8 } };
         await button(page, "Tactics").click();
         await button(page, "Study").click();
-        await page.getByRole("heading", { name: "Replacement · White" }).waitFor();
+        await page.getByRole("heading", { name: "Replacement" }).waitFor();
       } finally {
         releaseLabel.resolve();
       }
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await page.waitForTimeout(800);
       await boardMatches(page, new Chess());
-      assert.equal(await page.getByRole("heading", { name: "Old repertoire · White" }).count(), 0);
+      assert.equal(await page.getByRole("heading", { name: "Old repertoire" }).count(), 0);
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), ["play"]);
     });
   }],
@@ -1455,7 +1463,7 @@ const cases = [
       await feedback(page, route, 0, "Good", position(route));
       assert.equal(await button(page, "Next card").count(), 0, "Correct Study results continue automatically");
       await button(page, "Retry next card").click();
-      await button(page, "Check deck").waitFor();
+      await button(page, "Check again").waitFor();
       assert.deepEqual(writes, [["/api/study/puzzle-move", moveIntent(0, "e2e4")],
         ["/api/study/next", nextIntent], ["/api/study/next", nextIntent]]);
     });
@@ -1526,8 +1534,7 @@ const cases = [
         feedback: { before: nb4.fen, correct: true, moves: [], shown: "c2b4", rating } } };
     await mounted(browser, surface, { card }, async ({ page, writes }) => {
       await status(page, rating ?? "Accepted reply").waitFor();
-      await page.getByText("Play the saved move to continue.", { exact: true }).waitFor();
-      await page.getByText("Play Nb4", { exact: true }).waitFor();
+      await page.getByText("Your repertoire move is Nb4.", { exact: true }).waitFor();
       await arrowShows(page, "c2b4");
       await button(page, "Play shown move").waitFor();
       await noRetiredControls(page);
@@ -1574,6 +1581,40 @@ const cases = [
       assert.equal(writes.length, 1, "A settled retired command cannot be re-delivered or rendered");
     });
   }],
+  ["keyboard_teach_promotion", async (browser, surface) => {
+    const fen = "4k3/8/8/8/8/8/p6K/8 b - - 0 1";
+    const card = { ...openingCard(fen, "teach"), color: "black" };
+    card.opening.guide = "a2a1q";
+    card.opening.prompts = 1;
+    const fixture = { card, posts: {
+      "/api/study/opening-line": (route, intent) => {
+        const view = { ...card, legal: [], fen: play(new Chess(fen), "a2a1q").after,
+          opening: { ...card.opening, revision: 1, role: null, phase: "complete", guide: undefined,
+            assessment: 23, feedback: { before: fen, correct: true, moves: ["a2a1q"], shown: null, rating: "Good" } } };
+        return route.fulfill({ json: { ...intent, view } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await page.getByText("Play a1=Q", { exact: true }).waitFor();
+      assert.equal(await button(page, "Reveal answer").count(), 0);
+      const board = page.getByRole("group", { name: "Interactive chessboard" });
+      await board.focus();
+      for (let i = 0; i < 7; i++) await page.keyboard.press("ArrowRight");
+      for (let i = 0; i < 6; i++) await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("Space");
+      const queen = button(page, "Queen");
+      await queen.waitFor();
+      assert.ok(await queen.evaluate(element => document.activeElement === element));
+      assert.deepEqual(writes, [], "Selecting a destination does not submit a promotion");
+      await page.keyboard.press("Enter");
+      await status(page, "Good").waitFor();
+      assert.deepEqual(writes[0], ["/api/study/opening-line", {
+        dataset, run: 7, revision: 0, action: { kind: "play", movement: "a2a1q" },
+      }]);
+    });
+  }],
   ...["teach", "correction"].map(mode => [`departure_promotion_${mode}`, async (browser, surface) => {
     const fen = "4k3/8/8/8/8/8/p6K/8 b - - 0 1";
     const guided = mode === "teach";
@@ -1585,7 +1626,8 @@ const cases = [
         feedback: guided ? null : { before: fen, correct: false, moves: [], shown: "a2a1q", rating: "Again" } } };
     await mounted(browser, surface, { card, departure: route =>
       route.fulfill({ json: { day: "2026-11-24", movement: "a2a1n" } }) }, async ({ page, writes }) => {
-      await page.getByText("Play a1=Q", { exact: true }).waitFor();
+      await page.getByText(guided ? "Play a1=Q" : "Your repertoire move is a1=Q.", { exact: true }).waitFor();
+      assert.equal(await button(page, "Reveal answer").count(), 0);
       await page.getByText("On November 24, 2026, you played a1=N here.").waitFor();
       await page.locator('svg.cg-shapes g[cgHash*="a1,red"] circle').waitFor({ state: "attached" });
       const lines = await page.locator('svg.cg-shapes g[cgHash*="a2,a1,"] line').evaluateAll(elements =>
@@ -1612,12 +1654,14 @@ const cases = [
       ? route.fulfill({ json: { day: "2026-11-24", movement: "e5d5" } })
       : route.fulfill({ status: 503, json: { error: "Unavailable" } }) }, async ({ page, writes }) => {
       await page.getByText("Play Rbd5", { exact: true }).waitFor();
+      assert.equal(await button(page, "Reveal answer").count(), 0);
       const note = page.getByText("On November 24, 2026, you played Red5 here.");
       await note.waitFor();
       for (const [shape, element] of [["b5,d5,yellow","line"], ["e5,d5,red","line"], ["d5,red","circle"]])
         await page.locator(`svg.cg-shapes g[cgHash*="${shape}"] ${element}`).waitFor({ state: "attached" });
       await note.waitFor({ state: "hidden", timeout: 8000 });
       await page.getByText("Play Rbd5", { exact: true }).waitFor();
+      assert.equal(await button(page, "Reveal answer").count(), 0);
       assert.deepEqual(writes, []);
     });
   }],
@@ -1643,8 +1687,8 @@ const cases = [
       await page.getByText("On November 24, 2026, you played Ne3 here.").waitFor();
       await page.locator('svg.cg-shapes g[cgHash*="c2,e3,red"] line').waitFor({ state: "attached" });
       await page.locator('svg.cg-shapes g[cgHash*="e3,red"] circle').waitFor({ state: "attached" });
-      await status(page, "Again").waitFor();
-      await page.getByText("Play Nb4", { exact: true }).waitFor();
+      await status(page, "Marked for review").waitFor();
+      await page.getByText("Your repertoire move is Nb4.", { exact: true }).waitFor();
       await arrowShows(page, "c2b4");
       await button(page, "Play shown move").waitFor();
       await boardMatches(page, new Chess(nb4.fen));

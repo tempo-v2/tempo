@@ -55,7 +55,9 @@ function App({ privateAccess }) {
     <main>
       {page === "Drill" && <Drill overlayOpen={Boolean(captureOpener)} playbackDelayMs={openingPlayback.delay} />}
       {page === "Study" && <Study
-        sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />}
+        sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
+        onAddOpening={privateAccess ? undefined : () => addOpening(null)}
+        onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}
       {page === "Openings" && <nav aria-label="Openings">{["Library","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}

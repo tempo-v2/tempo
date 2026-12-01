@@ -341,8 +341,10 @@ function TacticLibrary({ openGame, sounds, captured }) {
   const [problem, setProblem] = useState(captured);
   const [ply, setPly] = useState(0);
   const load = list.load;
+  const lastCapture = useRef(captured);
   useEffect(() => {
-    if (!captured) return;
+    if (!captured || lastCapture.current === captured) return;
+    lastCapture.current = captured;
     setProblem(captured);
     setPly(0);
     void load();

@@ -8,6 +8,7 @@ const rejectedDraft = new Set([
   "capture_invalid", "capture_lookup_failed", "capture_setup_mismatch",
   "capture_inconclusive", "capture_retired", "capture_identity_conflict", "pgn_payload_too_large",
 ]);
+const maxPgnBytes = 1024 * 1024;
 const importFormats = {
   generic_pgn: "Generic PGN",
   chess_com_puzzle: "Chess.com puzzle",
@@ -45,6 +46,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   const format = formatChoice ?? detection?.options?.format ?? null;
   const setup = setupChoice ?? (format === null ? null : format === "chess_com_puzzle");
   const hasPgn = !isId && Boolean(input.trim());
+  const tooLarge = React.useMemo(() => hasPgn && new Blob([input]).size > maxPgnBytes, [hasPgn, input]);
   const starts = detection?.options?.starts ?? [];
   const solverStart = starts.find((start) => start.setup === setup);
   const canSetup = starts.some((start) => start.setup);
@@ -95,13 +97,14 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   }, [loadRetry]);
 
   useEffect(() => {
-    if (settingsLocked || !hasPgn) return;
+    if (settingsLocked || !hasPgn || tooLarge) return;
     const controller = new AbortController();
     preview.current = controller;
     const timer = setTimeout(async () => {
       try {
+        const deadline = AbortSignal.timeout(10_000);
         const options = await api("tactics/import-options", { pgn: input, puzzle_url: url, include_starts: true },
-          controller.signal, { requireJson: true });
+          AbortSignal.any([controller.signal, deadline]), { requireJson: true });
         if (!Object.hasOwn(importFormats, options?.format) || !Array.isArray(options.starts)
             || options.starts.length < 1 || options.starts.length > 2
             || options.starts.some(start => !start || typeof start.setup !== "boolean" || !start.fen
@@ -111,7 +114,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         }
         setDetected({ input, url, options });
       } catch (failure) {
-        if (!controller.signal.aborted) setDetected({ input, url, failure: failure.message });
+        if (!controller.signal.aborted) setDetected({ input, url, failure: failure.name === "TimeoutError"
+          ? "Puzzle start preview timed out. Try again." : failure.message });
       }
     }, 200);
     return () => {
@@ -119,7 +123,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
       controller.abort();
       if (preview.current === controller) preview.current = null;
     };
-  }, [input, url, hasPgn, settingsLocked, previewRetry]);
+  }, [input, url, hasPgn, tooLarge, settingsLocked, previewRetry]);
 
   useEffect(() => () => fileRead.current?.abort(), []);
 
@@ -154,7 +158,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
 
   function draftInput() {
     return isId ? { id: input.trim(), name } : {
-      pgn: input, name, puzzle_url: url, format: formatChoice, first_move_is_setup: setupChoice,
+      pgn: input, name, puzzle_url: url, format: formatChoice,
+      first_move_is_setup: setupChoice ?? (format === "generic_pgn" && starts.length === 1 ? false : null),
     };
   }
 
@@ -199,7 +204,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
       const receiptPath = `tactics/capture-receipts/${encodeURIComponent(command.request)}?dataset=${encodeURIComponent(command.dataset)}`;
       let result = pending ? await readView(receiptPath) : null;
       if (result === null) {
-        if (command.input.pgn !== undefined && new Blob([command.input.pgn]).size > 1024 * 1024) {
+        if (command.input.pgn !== undefined && new Blob([command.input.pgn]).size > maxPgnBytes) {
           const oversized = new Error("Choose a PGN up to 1 MiB.");
           oversized.code = "pgn_payload_too_large";
           throw oversized;
@@ -216,7 +221,12 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
       }
       setSaved(result.puzzle);
       onSaved(result.puzzle);
-      await resolveTacticCapture(command);
+      try {
+        await resolveTacticCapture(command);
+      } catch {
+        setError("Puzzle saved. Retry to clear the pending save from this browser.");
+        return;
+      }
       retainsDraft.current = false;
       setPending(null);
       setInput("");
@@ -275,7 +285,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
               <label>Puzzle URL (optional)<input value={url} inputMode="url" maxLength={2048} onChange={(event) => {
                 setUrl(event.target.value); setVerification(null); setError("");
               }} /></label>
-              <label>Import format<select value={formatChoice ?? ""} onChange={(event) => {
+              <label>Import format<select value={format ?? ""} onChange={(event) => {
                 setFormatChoice(event.target.value || null); setVerification(null); setError("");
               }}>
                 <option value="">Automatic</option>
@@ -289,7 +299,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
             </>}
           </div>
         </details>
-        {hasPgn && !pending && !detection && <p role="status">Reading puzzle start…</p>}
+        {tooLarge && !pending && <p role="alert">Choose a PGN up to 1 MiB.</p>}
+        {hasPgn && !tooLarge && !pending && !detection && <p role="status">Reading puzzle start…</p>}
         {hasPgn && !pending && detection?.failure && <div>
           <p role="alert">{detection.failure}</p>
           <button type="button" onClick={() => { setDetected(null); setPreviewRetry(value => value + 1); }}>Retry preview</button>

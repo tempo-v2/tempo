@@ -203,8 +203,9 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
     onMove={finished ? undefined : move} locked={blocked || pending || Boolean(issue)} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
     onClick={() => run(retry.current)}>Retry</button></span>;
-  return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board}>
-    {heading}
+  return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board}
+    top={scope === "study" ? heading : undefined}>
+    {scope !== "study" && heading}
     {!finished && <h2>{view.color === "white" ? "White to move" : "Black to move"}</h2>}
     <div ref={setPromotionTarget} />
     {finished

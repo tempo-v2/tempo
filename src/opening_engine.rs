@@ -160,6 +160,25 @@ pub async fn quick_roots(
     .unwrap_or_else(|failure| failure)
 }
 
+pub async fn quick_root_pair(
+    endpoint: Option<&Endpoint>,
+    [fen, second_fen]: [String; 2],
+    deadline: Instant,
+) -> wire::QuickRootPairReply {
+    forward::<wire::QuickRootPairReply>(
+        endpoint,
+        wire::EngineRequest {
+            fen,
+            mode: wire::EngineMode::QuickRootPair {
+                second_fen,
+                remaining_ms: 0,
+            },
+        },
+        deadline,
+    )
+    .await?
+}
+
 async fn forward<T: serde::de::DeserializeOwned>(
     endpoint: Option<&Endpoint>,
     mut request: wire::EngineRequest,
@@ -171,7 +190,9 @@ async fn forward<T: serde::de::DeserializeOwned>(
     let _permit = SLOT.try_acquire().map_err(|_| Busy)?;
     timeout_at(deadline, async {
         let mut stream = endpoint.connect().await.map_err(|_| Unavailable)?;
-        if let wire::EngineMode::QuickRoots { remaining_ms } = &mut request.mode {
+        if let wire::EngineMode::QuickRoots { remaining_ms }
+        | wire::EngineMode::QuickRootPair { remaining_ms, .. } = &mut request.mode
+        {
             *remaining_ms = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis()

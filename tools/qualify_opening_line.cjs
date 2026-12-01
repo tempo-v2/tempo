@@ -332,7 +332,7 @@ async function journey(browser, name, mobile) {
         return;
       }
       await page.goto(origin);
-      await page.getByRole("heading", { name: "Context qualification · White", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Context qualification", exact: true }).waitFor();
       if (name === "drill") {
         await api("settings/opening-playback", { delay_ms: 500 });
         const pauseReads = [];
@@ -518,7 +518,8 @@ print('null')`, promotion.id);
         assert.equal(view.opening.phase, "correction");
         assert.equal(view.opening.feedback.rating, "Again");
         assert.equal(view.opening.guide, "e2e4");
-        await page.getByText("Play e4", { exact: true }).waitFor();
+        await page.getByText("Your repertoire move is e4.", { exact: true }).waitFor();
+        await page.getByText("Marked for review", { exact: true }).waitFor();
         await page.locator('svg.cg-shapes line[stroke="#4f8a59"]').waitFor({ state: "attached" });
         await sameBoard(page, new Chess());
         const stale = await pendingCue;
@@ -566,7 +567,7 @@ print('null')`, promotion.id);
       assert.equal(positionKey(completed.fen), positionKey(position(route, 7).fen()));
       if (name === "italian") {
         await ready(page, "Your move");
-        await page.getByRole("heading", { name: "Context qualification · White", exact: true }).waitFor();
+        await page.getByRole("heading", { name: "Context qualification", exact: true }).waitFor();
         await sameBoard(page, position(knights, 6));
         const second = await finishTarget(page, knights[6], mobile);
         assert.equal(positionKey(second.fen), positionKey(position(knights, 7).fen()));

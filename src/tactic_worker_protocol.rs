@@ -162,6 +162,10 @@ pub enum EngineMode {
     QuickRoots {
         remaining_ms: u16,
     },
+    QuickRootPair {
+        second_fen: String,
+        remaining_ms: u16,
+    },
 }
 impl EngineMode {
     fn is_default(&self) -> bool {
@@ -223,3 +227,5 @@ pub enum QuickRootsReply {
     TimedOut,
     Invalid,
 }
+
+pub type QuickRootPairReply = Result<[QuickRootsReply; 2], QuickRootsReply>;

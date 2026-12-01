@@ -1929,22 +1929,21 @@ mod preview_tests {
                     continue;
                 }
                 let request: wire::EngineRequest = serde_json::from_str(&input).unwrap();
-                assert!(matches!(request.mode, wire::EngineMode::QuickRoots { .. }));
                 count.fetch_add(1, Ordering::SeqCst);
                 use wire::QuickRootsReply::*;
-                let reply = match mode.load(Ordering::SeqCst) {
+                let reply = |fen: &str| match mode.load(Ordering::SeqCst) {
                     1 => Busy,
                     2 => TimedOut,
                     3 => Incomplete,
                     4 => Malformed,
                     _ => {
-                        let board = chess::position(&request.fen).unwrap();
+                        let board = chess::position(fen).unwrap();
                         let lines = chess::legal(&board)
                             .into_iter()
                             .map(|first_move| {
                                 let white = if first_move == "h7h5" {
                                     850
-                                } else if first_move == "e8d8" && request.fen.contains("R3") {
+                                } else if first_move == "e8d8" && fen.contains("R3") {
                                     500
                                 } else {
                                     0
@@ -1962,7 +1961,19 @@ mod preview_tests {
                         }
                     }
                 };
-                let _ = wire::send(&mut stream, &reply).await;
+                match request.mode {
+                    wire::EngineMode::QuickRoots { .. } => {
+                        let _ = wire::send(&mut stream, &reply(&request.fen)).await;
+                    }
+                    wire::EngineMode::QuickRootPair { second_fen, .. } => {
+                        let response: wire::QuickRootPairReply = match reply(&request.fen) {
+                            first @ Evaluated { .. } => Ok([first, reply(&second_fen)]),
+                            failure => Err(failure),
+                        };
+                        let _ = wire::send(&mut stream, &response).await;
+                    }
+                    _ => panic!("unexpected verification request"),
+                }
             }
         });
         Ok((owner, behavior, calls, server))

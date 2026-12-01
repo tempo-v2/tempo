@@ -494,35 +494,29 @@ fn compare(best: wire::Score, candidate: wire::Score, side: wire::Side) -> Quali
     }
 }
 
-fn coverage(start: &Interpretation, reply: wire::QuickRootsReply) -> Result<Coverage, Rejection> {
+fn verification_failure(reply: wire::QuickRootsReply) -> Rejection {
     use wire::QuickRootsReply::*;
-    let (engine, depth, lines) = match reply {
-        Evaluated {
-            engine,
-            depth,
-            lines,
-        } => (engine, depth, lines),
-        Busy => {
-            return Err(Rejection::unavailable(
-                "Puzzle verification is busy. Retry the same draft.",
-            ));
-        }
-        TimedOut => {
-            return Err(Rejection::unavailable(
-                "Puzzle verification timed out. Retry the same draft.",
-            ));
-        }
-        Incomplete | Malformed | Invalid => {
-            return Err(Rejection::new(
-                Verdict::Inconclusive,
-                "Stockfish did not return complete, comparable evidence. Review the start or retry.",
-            ));
-        }
+    match reply {
+        Busy => Rejection::unavailable("Puzzle verification is busy. Retry the same draft."),
+        TimedOut => Rejection::unavailable("Puzzle verification timed out. Retry the same draft."),
         Unavailable => {
-            return Err(Rejection::unavailable(
-                "Stockfish verification is unavailable. Retry the same draft.",
-            ));
+            Rejection::unavailable("Stockfish verification is unavailable. Retry the same draft.")
         }
+        Incomplete | Malformed | Invalid | Evaluated { .. } => Rejection::new(
+            Verdict::Inconclusive,
+            "Stockfish did not return complete, comparable evidence. Review the start or retry.",
+        ),
+    }
+}
+
+fn coverage(start: &Interpretation, reply: wire::QuickRootsReply) -> Result<Coverage, Rejection> {
+    let wire::QuickRootsReply::Evaluated {
+        engine,
+        depth,
+        lines,
+    } = reply
+    else {
+        return Err(verification_failure(reply));
     };
     let invalid = || {
         Rejection::new(
@@ -721,30 +715,28 @@ impl Parsed {
         deadline: Instant,
     ) -> Result<Verification, Rejection> {
         self.validate_selected()?;
-        let (evidence, failure) = self.collect_evidence(endpoint, deadline).await;
-        match failure {
-            Some(rejection) => Err(rejection),
-            None => self.decide(evidence),
-        }
+        let evidence = self.collect_evidence(endpoint, deadline).await?;
+        self.decide(evidence)
     }
 
     async fn collect_evidence(
         &self,
         endpoint: Option<&opening_engine::Endpoint>,
         deadline: Instant,
-    ) -> ([Option<Coverage>; 2], Option<Rejection>) {
-        let mut evidence = [None, None];
-        for (setup, slot) in [false, true].into_iter().zip(&mut evidence) {
-            if let Some(start) = self.candidate(setup) {
-                let reply =
-                    opening_engine::quick_roots(endpoint, start.route.fen.clone(), deadline).await;
-                match coverage(start, reply) {
-                    Ok(result) => *slot = Some(result),
-                    Err(error) => return (evidence, Some(error)),
-                }
-            }
+    ) -> Result<[Option<Coverage>; 2], Rejection> {
+        if let Some(second) = &self.h1 {
+            let pair = [self.h0.route.fen.clone(), second.route.fen.clone()];
+            let [first, last] = opening_engine::quick_root_pair(endpoint, pair, deadline)
+                .await
+                .map_err(verification_failure)?;
+            return Ok([
+                Some(coverage(&self.h0, first)?),
+                Some(coverage(second, last)?),
+            ]);
         }
-        (evidence, None)
+        let first =
+            opening_engine::quick_roots(endpoint, self.h0.route.fen.clone(), deadline).await;
+        Ok([Some(coverage(&self.h0, first)?), None])
     }
 
     pub fn prepared(
@@ -847,19 +839,19 @@ pub async fn audit_route(
         h0,
         h1,
     };
-    let (evidence, failure) = parsed
+    let (evidence, decision) = match parsed
         .collect_evidence(endpoint, Instant::now() + VERIFICATION_TIME)
-        .await;
+        .await
+    {
+        Ok(evidence) => (json!(evidence), parsed.decide(evidence)),
+        Err(error) => (json!([null, null]), Err(error)),
+    };
     let report = json!({
         "policy": POLICY, "whole_route_legal": true, "whole_solution_engine_checked": false,
         "current": parsed.h0.start, "current_solver_checkmated": parsed.h0.solver_mated,
         "alternative": parsed.h1.as_ref().map(|start| &start.start),
         "evidence": evidence,
     });
-    let decision = match failure {
-        Some(error) => Err(error),
-        None => parsed.decide(evidence),
-    };
     let mut report = report;
     match decision {
         Ok(_) => report["verdict"] = json!(Verdict::Verified),

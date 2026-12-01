@@ -245,7 +245,7 @@ function DailyQueueSettings() {
         <select value={settings.ordering} disabled={saving}
           onChange={(event) => setSettings({ ...settings, ordering: event.target.value })}>
           <option value="maia">Maia · likelihood of seeing the opening in a game</option>
-          <option value="standard">Standard</option>
+          <option value="standard">Standard · Tempo’s built-in order</option>
         </select>
       </label>
       <small>Limits and order apply to the next study day. Pausing takes effect immediately for uncommitted new openings.</small>

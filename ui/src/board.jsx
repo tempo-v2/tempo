@@ -162,6 +162,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   }, [legal]);
   const key = identity + fen;
   const choices = !locked && onMove && promotion?.key === key ? promotion.choices : null;
+  const defaultPromotion = choices?.find(move => move[4] === "q") ?? choices?.[0];
   useLayoutEffect(() => {
     if (locked || !onMove) setPromotion(null);
   }, [locked, Boolean(onMove)]);
@@ -170,9 +171,9 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   }, [choices]);
   const turn = game.turn() === "w" ? "white" : "black";
   const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to">
-    {choices.map((move, index) => {
+    {choices.map((move) => {
       const { role, label } = promotions[move[4]];
-      return <button key={move} ref={index === 0 ? firstPromotion : undefined} onClick={() => {
+      return <button key={move} ref={move === defaultPromotion ? firstPromotion : undefined} onClick={() => {
         ref.current?.previewPromotion(move.slice(2, 4), role);
         setPromotion(null);
         onMove(move);

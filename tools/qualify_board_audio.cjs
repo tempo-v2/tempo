@@ -290,7 +290,7 @@ async function qualify() {
           feedback: { before: fen, moves: [], correct: false, shown: "e2e4", rating: "Again" } } };
       await page.reload();
       await prime();
-      await page.getByText("Play e4", { exact: true }).waitFor();
+      await page.getByText("Your repertoire move is e4.", { exact: true }).waitFor();
       if (manual) await move(page, "e2", "e4");
       else await page.getByRole("button", { name: "Play shown move", exact: true }).click();
       await heard(page, ["move-self"]);
