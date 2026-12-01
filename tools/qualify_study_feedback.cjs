@@ -412,7 +412,7 @@ const cases = [
       assert.equal(writes.length, 0);
     });
   }],
-  ["opening_label_lost_during_motion", async (browser, surface) => {
+  ...[false, true].map(compact => [compact ? "opening_compact_correction_heading" : "opening_label_lost_during_motion", async (browser, surface) => {
     const card = openingCard(new Chess().fen());
     const correction = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
       guide: "e2e4", assessment: 22,
@@ -440,7 +440,19 @@ const cases = [
           const pawn = Array.from(board.querySelectorAll("piece")).find(piece => piece.cgPiece === "white pawn" && piece.cgKey === "e4");
           if (pawn) {
             const distance = new DOMMatrix(getComputedStyle(pawn).transform).m42 / (board.getBoundingClientRect().width / 8);
-            if (distance > 4.01 && distance < 5.99) window.openingFrames.push(document.querySelector("h2").textContent);
+            if (distance > 4.01 && distance < 5.99) {
+              const heading = document.querySelector("h2");
+              const bounds = heading.getBoundingClientRect();
+              const pawnBounds = pawn.getBoundingClientRect();
+              const headingHit = document.elementFromPoint((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2);
+              window.openingFrames.push({
+                label: heading.textContent,
+                visible: bounds.top >= 0 && bounds.bottom <= visualViewport.height && heading.contains(headingHit),
+                clearOfPawn: bounds.bottom <= pawnBounds.top || bounds.top >= pawnBounds.bottom,
+                clearOfControls: bounds.bottom <= document.querySelector(".study-panel").getBoundingClientRect().top,
+                scroll: scrollY,
+              });
+            }
           }
           window.openingFrame = requestAnimationFrame(sample);
         };
@@ -454,7 +466,12 @@ const cases = [
         return window.openingFrames;
       });
       assert.ok(headings.length, "Observe the pawn between e2 and e4");
-      assert.ok(headings.every(label => label === "Test repertoire · White"), JSON.stringify(headings));
+      assert.ok(headings.every(({ label }) => label === "Test repertoire · White"), JSON.stringify(headings));
+      if (compact) {
+        assert.ok(headings.some(({ scroll }) => scroll > 0), "Activating the below-board button scrolls the phone viewport");
+        assert.ok(headings.every(({ visible, clearOfPawn, clearOfControls }) => visible && clearOfPawn && clearOfControls),
+          JSON.stringify(headings));
+      }
       assert.ok(await heading.isVisible());
       assert.equal(writes.length, 1, "The prior heading cannot authorize Advance");
       await button(page, "Leave line").click();
@@ -463,7 +480,7 @@ const cases = [
       assert.ok(await button(page, "Reveal answer").isDisabled());
       assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), ["play", "leave", "/api/study/next"]);
     });
-  }],
+  }, compact ? { width: 320, height: 568 } : undefined]),
   ...[{ width: 320, height: 568 }, { width: 360, height: 640 }].map(viewport => [
     `opening_heading_portrait_${viewport.width}`,
     async (browser, surface) => {

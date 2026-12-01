@@ -97,8 +97,9 @@ flowchart TD
 
 The repertoire heading sits directly above the opening board within the same
 region. On portrait phones the heading and board appear together, with Study
-counts and controls below. Puzzle layout continues to use the shared board
-region with its own content.
+counts and controls below. The heading sticks within the opening board region
+when the learner scrolls to a correction control. Puzzle layout uses the shared
+board region with its own content.
 
 When content changes or the day expires before Advance, the accepted Changed
 receipt retains the current index and returns the original prefix position.

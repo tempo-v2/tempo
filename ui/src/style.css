@@ -1,4 +1,4 @@
-:root { color-scheme: light; font: 16px/1.45 system-ui, sans-serif; color: #232822; background: #f7f6ef; }
+:root { --page-background: #f7f6ef; color-scheme: light; font: 16px/1.45 system-ui, sans-serif; color: #232822; background: var(--page-background); }
 * { box-sizing: border-box; }
 body { margin: 0; }
 header { display: flex; align-items: baseline; gap: 1.7rem; padding: .8rem max(1rem, calc((100vw - 1100px)/2)); background: #20392c; color: #fff; }
@@ -102,6 +102,14 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
   header { gap: .45rem; align-items: flex-start; flex-direction: column; }
   .split, .study { grid-template-columns: minmax(0,1fr); gap: 1rem; }
   .study-board:empty { display: none; }
+  .opening-repertoire-heading {
+    position: sticky;
+    inset-block-start: 0;
+    inline-size: fit-content;
+    z-index: 1;
+    background: var(--page-background);
+  }
+  .opening-repertoire-heading + .board-shell { isolation: isolate; }
   main { margin-top: .9rem; }
 }
 
