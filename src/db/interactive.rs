@@ -28,6 +28,20 @@ pub(crate) struct Command<Input, Output> {
 }
 
 impl<Input: Send + 'static, Output: Send + 'static> Command<Input, Output> {
+    pub(crate) async fn execute_before(
+        &self,
+        input: Input,
+        deadline: std::time::Instant,
+    ) -> Result<Output> {
+        let apply = self.apply;
+        let deliver = self
+            .writer
+            .submit_before(false, deadline, None, move |db| apply(db, input))?;
+        tokio::time::timeout_at(deadline.into(), deliver.wait())
+            .await
+            .map_err(|_| crate::writer::Unavailable)?
+    }
+
     pub(crate) async fn execute(&self, input: Input) -> Result<Output> {
         let apply = self.apply;
         self.writer.foreground(move |db| apply(db, input)).await

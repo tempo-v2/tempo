@@ -1,6 +1,7 @@
 //! Publish or retire one addressed game finding through Tempo's catalog writer.
 use crate::{
-    catalog, chess, db,
+    catalog::{self, GameTacticQualification},
+    chess, db, queue_store, study_store,
     tactic_qualification::{self, Decision, Evidence},
     tactic_worker_protocol::{Failure, Work},
 };
@@ -141,25 +142,33 @@ pub fn submit(db: &mut Connection, work: &Work, evidence: &Evidence) -> Result<S
     let decision = tactic_qualification::qualify(&work.fen, &candidate.captures, evidence)
         .map_err(InvalidEvidence)?;
     let before = tx.total_changes();
-    let outcome = match decision {
-        Decision::Unique(best) if best != candidate.played => catalog::qualify_game_tactic(
-            &tx,
-            &work.game,
-            work.ply,
-            &work.fen,
-            &candidate.played,
-            Some(best),
-        )?,
-        rejection => {
-            catalog::qualify_game_tactic(
-                &tx,
-                &work.game,
-                work.ply,
-                &work.fen,
-                &candidate.played,
-                None,
-            )?;
-            match rejection {
+    let answer = match decision {
+        Decision::Unique(best) if best != candidate.played => Some(best),
+        _ => None,
+    };
+    let qualification = catalog::qualify_game_tactic(
+        &tx,
+        &work.game,
+        work.ply,
+        &work.fen,
+        &candidate.played,
+        answer,
+    )?;
+    let outcome = match qualification {
+        GameTacticQualification::Published => "published",
+        GameTacticQualification::Kept => "kept",
+        GameTacticQualification::Narrowed {
+            card,
+            previous_answers,
+        } => {
+            study_store::preserve_issued_answers(&tx, &card, &previous_answers)?;
+            "narrowed"
+        }
+        GameTacticQualification::Absent | GameTacticQualification::Removed { .. } => {
+            if let GameTacticQualification::Removed { card } = qualification {
+                queue_store::cancel(&tx, &card)?;
+            }
+            match decision {
                 Decision::EquivalentAlternatives => "equivalent",
                 Decision::BestOutsideCandidates => "best_outside_candidates",
                 Decision::Unique(_) => "played_best",
@@ -330,6 +339,10 @@ mod tests {
         assert!(crate::queue_store::seed_batch(&mut db)?);
         study_store::issue(&db, Some((&id, "tactic")))?;
         let view = study_store::current(&db)?.unwrap();
+        db.execute(
+            "UPDATE attempts SET issued_answers=NULL WHERE id=?1",
+            [view.attempt],
+        )?;
         let work = next(&db, 0)?.unwrap();
         assert_eq!(work.fen, FEN);
         let evidence = fixture_evidence(&work, B)?;
@@ -363,6 +376,45 @@ mod tests {
             )?,
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_qualification_cannot_read_or_write_study_state() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir()?;
+        let db = Database::init(&directory.path().join("db"))?;
+        let card = existing(&db, Some(FEN))?;
+        study_store::issue(&db, Some((&card, "tactic")))?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "study" | "attempts" | "study_work",
+                ..
+            }
+            | AuthAction::Update {
+                table_name: "study" | "attempts" | "study_work",
+                ..
+            }
+            | AuthAction::Insert {
+                table_name: "study" | "attempts" | "study_work",
+            }
+            | AuthAction::Delete {
+                table_name: "study" | "attempts" | "study_work",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let outcome = catalog::qualify_game_tactic(&db, "game", 0, FEN, "e1e2", Some(B))?;
+        let GameTacticQualification::Narrowed {
+            card: addressed,
+            previous_answers,
+        } = outcome
+        else {
+            panic!("expected the real catalog qualification to narrow the tactic");
+        };
+        assert_eq!(addressed, card);
+        assert_eq!(previous_answers, [A, B]);
         Ok(())
     }
 

@@ -91,23 +91,44 @@ export function pendingTacticCapture(dataset) {
   return pending("readonly", (store) => store.get(["capture", dataset]));
 }
 
+export function editableTacticCapture(dataset) {
+  return pending("readonly", (store) => store.get(["capture-draft", dataset]));
+}
+
+export function saveEditableTacticCapture(dataset, draft) {
+  return pending("readwrite", (store) => {
+    const command = store.get(["capture", dataset]);
+    command.onsuccess = () => {
+      if (command.result) return;
+      const key = ["capture-draft", dataset];
+      if (draft) store.put(draft, key);
+      else store.delete(key);
+    };
+  });
+}
+
 export function saveTacticCapture(command) {
   const key = ["capture", command.dataset];
   return pending("readwrite", (store, transaction) => {
     const prior = store.get(key);
     prior.onsuccess = () => {
-      if (!prior.result) store.add(command, key);
-      else if (prior.result.request !== command.request) transaction.abort();
+      if (!prior.result) {
+        store.add(command, key);
+        store.delete(["capture-draft", command.dataset]);
+      } else if (prior.result.request !== command.request) transaction.abort();
     };
   });
 }
 
-export function resolveTacticCapture(command) {
+export function resolveTacticCapture(command, draft) {
   const key = ["capture", command.dataset];
   return pending("readwrite", (store) => {
     const prior = store.get(key);
     prior.onsuccess = () => {
-      if (prior.result?.request === command.request) store.delete(key);
+      if (prior.result?.request === command.request) {
+        store.delete(key);
+        if (draft) store.put(draft, ["capture-draft", command.dataset]);
+      }
     };
   });
 }

@@ -57,6 +57,7 @@ pub enum Reader {
     BookMissStatus,
     BookMissSettings,
     GameSyncSettings,
+    CaptureReceipt,
     OpeningPlaybackSettings,
 }
 

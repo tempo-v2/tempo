@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-const SCHEMA: i32 = 37;
+pub(crate) const SCHEMA: i32 = 38;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const OPENING_PLAYBACK: &str = include_str!("opening_playback.sql");
 const OPENING_ROUTE_COMPLETION: &str = include_str!("opening_route_completion.sql");
@@ -20,8 +20,13 @@ pub struct Database;
 
 impl Database {
     pub fn open(path: &Path) -> Result<Connection> {
+        Self::open_with_busy_timeout(path, Duration::from_secs(2))
+    }
+
+    pub fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        Self::configure(&db)?;
+        db.busy_timeout(busy_timeout)?;
+        Self::configure_connection_policies(&db)?;
         ensure!(
             db.pragma_query_value(None, "application_id", |r| r.get::<_, i32>(0))? == 0x544d5032,
             "this is not a lean Tempo database"
@@ -59,7 +64,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=36).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=37).contains(&version), "Unsupported test predecessor");
         Self::create(path, version)
     }
 
@@ -116,12 +121,15 @@ impl Database {
         if version >= 37 {
             upgrade_study_boundary(&db)?;
         }
+        if version >= 38 {
+            upgrade_captured_tactic_retirement(&db)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
     }
 
-    fn version(db: &Connection) -> Result<i32> {
+    pub(crate) fn version(db: &Connection) -> Result<i32> {
         Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
     }
 
@@ -234,7 +242,10 @@ impl Database {
             if version < 36 {
                 tx.execute_batch(APPROVED_OPENING_EDITS)?;
             }
-            upgrade_study_boundary(&tx)?;
+            if version < 37 {
+                upgrade_study_boundary(&tx)?;
+            }
+            upgrade_captured_tactic_retirement(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -303,6 +314,7 @@ impl Database {
         );
         tx.execute_batch(APPROVED_OPENING_EDITS)?;
         upgrade_study_boundary(&tx)?;
+        upgrade_captured_tactic_retirement(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -322,6 +334,28 @@ impl Database {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
+}
+
+fn upgrade_captured_tactic_retirement(db: &Connection) -> Result<()> {
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards c LEFT JOIN tactics t ON t.id=c.id
+                           WHERE c.retired<>coalesce(t.retired,0))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?,
+        "Catalog retirement differs from its card projection"
+    );
+    db.execute_batch(include_str!("captured_tactic_repair.sql"))?;
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+            |row| { row.get::<_, bool>(0) }
+        )?,
+        "foreign-key check failed after extending tactic retirement"
+    );
+    Ok(())
 }
 
 fn upgrade_daily_queue(db: &Connection) -> Result<()> {
@@ -348,6 +382,33 @@ pub fn prior_review(db: &Connection, card: &str) -> Result<Option<crate::learnin
                     stability: r.get(0)?,
                     difficulty: r.get(1)?,
                     last_at: r.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct LearningSnapshot {
+    stability: String,
+    difficulty: String,
+    last_at: i64,
+    due_at: i64,
+}
+
+/// Preserve full floating-point round trips when a manifest crosses JSON.
+pub(crate) fn learning_snapshot(db: &Connection, card: &str) -> Result<Option<LearningSnapshot>> {
+    use rusqlite::OptionalExtension;
+    Ok(db
+        .query_row(
+            "SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id=?1",
+            [card],
+            |row| {
+                Ok(LearningSnapshot {
+                    stability: row.get::<_, f64>(0)?.to_string(),
+                    difficulty: row.get::<_, f64>(1)?.to_string(),
+                    last_at: row.get(2)?,
+                    due_at: row.get(3)?,
                 })
             },
         )
@@ -492,7 +553,7 @@ mod tests {
             Database::migrate_games(&path)?;
             Database::migrate_games(&path)?;
             let mut db = Database::init(&path)?;
-            assert_eq!(Database::version(&db)?, 37);
+            assert_eq!(Database::version(&db)?, SCHEMA);
             assert_eq!(super::dataset(&db)?, dataset);
             assert_eq!(
                 db.query_row("SELECT speed FROM opening_playback", [], |r| r

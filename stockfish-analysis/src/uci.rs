@@ -83,6 +83,8 @@ async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Ana
         .map_err(|_| Error::Protocol)?;
 
     let mut frame = Vec::with_capacity(search.lines);
+    let mut frame_depth = 0;
+    let mut complete = None;
     loop {
         let line = output.next().await?;
         if let Some(rest) = line.strip_prefix("bestmove ") {
@@ -90,17 +92,22 @@ async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Ana
                 .split_ascii_whitespace()
                 .next()
                 .ok_or(Error::Protocol)?;
-            if frame.len() != search.lines {
-                return Err(Error::Incomplete);
+            if search.quick_min_depth.is_some() {
+                // With time and node stopping, bestmove can come from a deeper,
+                // partial search. It is not evidence in this complete frame.
+                let best = best.parse::<UciMove>().map_err(|_| Error::Protocol)?;
+                if !search.roots.contains(&best) {
+                    return Err(Error::Protocol);
+                }
+                let (depth, lines) = complete.ok_or(Error::Incomplete)?;
+                return Ok(Analysis::Evaluated {
+                    engine,
+                    depth,
+                    lines,
+                });
             }
-            let lines = frame
-                .into_iter()
-                .collect::<Option<Vec<Line>>>()
-                .ok_or(Error::Incomplete)?;
-            let unique: HashSet<_> = lines.iter().map(|line| &line.first_move).collect();
-            if unique.len() != lines.len()
-                || lines.first().is_none_or(|line| line.first_move != best)
-            {
+            let lines = complete_frame(frame, search.lines)?;
+            if lines.first().is_none_or(|line| line.first_move != best) {
                 return Err(Error::Protocol);
             }
             return Ok(Analysis::Evaluated {
@@ -109,16 +116,43 @@ async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Ana
                 lines,
             });
         }
-        if let Some((rank, line)) = parse_line(line, &board, &search)? {
+        if let Some((depth, rank, line)) = parse_line(line, &board, &search)? {
             if rank == 1 {
                 frame.clear();
+                frame_depth = depth;
             }
-            if rank != frame.len() + 1 {
-                return Err(Error::Protocol);
+            if rank != frame.len() + 1 || depth != frame_depth {
+                if search.quick_min_depth.is_none() {
+                    return Err(Error::Protocol);
+                }
+                frame.clear();
+                continue;
             }
             frame.push(line);
+            if search.quick_min_depth.is_some()
+                && frame.len() == search.lines
+                && complete.as_ref().is_none_or(|(saved, _)| depth >= *saved)
+                && let Ok(lines) = complete_frame(std::mem::take(&mut frame), search.lines)
+            {
+                complete = Some((depth, lines));
+            }
         }
     }
+}
+
+fn complete_frame(frame: Vec<Option<Line>>, expected: usize) -> Result<Vec<Line>, Error> {
+    if frame.len() != expected {
+        return Err(Error::Incomplete);
+    }
+    let lines: Vec<_> = frame
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or(Error::Incomplete)?;
+    let unique: HashSet<_> = lines.iter().map(|line| &line.first_move).collect();
+    if unique.len() != lines.len() {
+        return Err(Error::Protocol);
+    }
+    Ok(lines)
 }
 
 struct Output {
@@ -149,7 +183,7 @@ fn parse_line(
     line: &str,
     board: &Chess,
     search: &Search,
-) -> Result<Option<(usize, Option<Line>)>, Error> {
+) -> Result<Option<(u8, usize, Option<Line>)>, Error> {
     let Some(info) = line.strip_prefix("info depth ") else {
         return Ok(None);
     };
@@ -158,7 +192,8 @@ fn parse_line(
         .next()
         .and_then(|field| field.parse::<u8>().ok())
         .ok_or(Error::Protocol)?;
-    if depth != search.depth || fields.peek() == Some(&"currmove") {
+    let minimum = search.quick_min_depth.unwrap_or(search.depth);
+    if !(minimum..=search.depth).contains(&depth) || fields.peek() == Some(&"currmove") {
         return Ok(None);
     }
     let mut rank = None;
@@ -175,7 +210,13 @@ fn parse_line(
             "score" => score = Some(parse_score(fields.next(), fields.next(), board.turn())?),
             "lowerbound" | "upperbound" => bounded = true,
             "pv" => {
-                variation = Some(parse_variation(board, fields)?);
+                let roots_only = search.quick_min_depth.is_some();
+                let limit = if roots_only {
+                    1
+                } else {
+                    MAX_VARIATION_PLIES + 1
+                };
+                variation = Some(parse_variation(board, fields.take(limit))?);
                 break;
             }
             _ => {}
@@ -185,7 +226,7 @@ fn parse_line(
         .filter(|rank| (1..=search.lines).contains(rank))
         .ok_or(Error::Protocol)?;
     if bounded {
-        return Ok(Some((rank, None)));
+        return Ok(Some((depth, rank, None)));
     }
     let score = score.ok_or(Error::Protocol)?;
     let (root, variation) = variation.ok_or(Error::Protocol)?;
@@ -193,6 +234,7 @@ fn parse_line(
         return Err(Error::Protocol);
     }
     Ok(Some((
+        depth,
         rank,
         Some(Line {
             first_move: root.to_string(),

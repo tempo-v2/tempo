@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
     let (paused, ordering, opening_limit, tactic_limit): (bool, String, u8, u8) = db.query_row(
@@ -248,6 +249,51 @@ pub fn cancel(db: &Connection, card: &str) -> Result<()> {
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
     db.execute("DELETE FROM queue_issued WHERE card_id=?1", [card])?;
     Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RepairWork {
+    pending: Option<PendingRepairWork>,
+    issued: Option<IssuedRepairWork>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingRepairWork {
+    availability: i64,
+    available_after: i64,
+    accepted_at: i64,
+    obligation: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct IssuedRepairWork {
+    work: i64,
+    availability: i64,
+    schedule: i64,
+    issued_at: i64,
+}
+
+pub(crate) fn repair_work(db: &Connection, card: &str) -> Result<RepairWork> {
+    let pending = db.query_row(
+        "SELECT availability,available_after,accepted_at,obligation FROM queue_pending WHERE card_id=?1",
+        [card],
+        |r| Ok(PendingRepairWork { availability: r.get(0)?, available_after: r.get(1)?, accepted_at: r.get(2)?, obligation: r.get(3)? }),
+    ).optional()?;
+    let issued = db
+        .query_row(
+            "SELECT work,availability,schedule,issued_at FROM queue_issued WHERE card_id=?1",
+            [card],
+            |r| {
+                Ok(IssuedRepairWork {
+                    work: r.get(0)?,
+                    availability: r.get(1)?,
+                    schedule: r.get(2)?,
+                    issued_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(RepairWork { pending, issued })
 }
 
 /// Every seeded row and its cursor are committed together. Ordinary writes maintain
