@@ -329,6 +329,7 @@ export function OpeningLineBoard({
   const pieceGlideMs = useContext(PieceGlideContext);
   const [visible, setVisible] = useState(!document.hidden);
   const auto = useRef(null);
+  const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
   const openingHeader = useRef(null);
   const openingBoardRegion = useRef(null);
@@ -407,6 +408,7 @@ export function OpeningLineBoard({
     if ((line.phase !== "accepted" && !replay) || !label || blocked || held || moving ||
         auto.current === line.revision) return;
     auto.current = line.revision;
+    if (replay) replayResultRevision.current = line.revision + 1;
     send({ kind: replay ? "replay" : "advance" });
   }, [line, replay, label, held, blocked, moving, send]);
 
@@ -424,8 +426,9 @@ export function OpeningLineBoard({
     return () => clearTimeout(timer);
   }, [completionReady, completionPauseMs, line.revision]);
 
+  const answeredPrefix = line.phase === "accepted" && line.revision !== replayResultRevision.current;
   const departure = useGameDeparture(card, !held && !moving && !cursor.submitted &&
-    (correction || line.role === "teach" || line.phase === "accepted" || complete));
+    (correction || line.role === "teach" || answeredPrefix || complete));
 
   // React restarts this render before committing its children. Board never
   // receives the receipt's final FEN ahead of the presentation cursor.

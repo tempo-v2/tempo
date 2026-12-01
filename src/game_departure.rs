@@ -43,13 +43,18 @@ pub fn upgrade(db: &Connection) -> Result<()> {
     // only when authoring has remained unchanged since that run began.
     let mut after: i64 = 0;
     let mut page = db.prepare(
-        "SELECT rowid,run,day,detail,CASE WHEN preview IS NULL THEN NULL WHEN json_valid(preview) THEN
+        "SELECT rowid,run,detail,CASE WHEN preview IS NULL THEN NULL WHEN json_valid(preview) THEN
         CASE WHEN json_type(preview,'$.command.expected.authoring_revision')='integer'
         THEN json_extract(preview,'$.command.expected.authoring_revision') ELSE -1 END ELSE -1 END
         FROM book_miss_item WHERE rowid>?1 ORDER BY rowid LIMIT 24",
     )?;
     #[derive(Deserialize)]
+    struct Origin {
+        source_date: String,
+    }
+    #[derive(Deserialize)]
     struct Verified {
+        origin: Origin,
         target: MissTarget,
         played_uci: String,
         ply: usize,
@@ -60,19 +65,18 @@ pub fn upgrade(db: &Connection) -> Result<()> {
         while let Some(row) = rows.next()? {
             after = row.get(0)?;
             let run: String = row.get(1)?;
-            let day: String = row.get(2)?;
-            let detail: String = row.get(3)?;
+            let detail: String = row.get(2)?;
             let basis = row
-                .get::<_, Option<i64>>(4)?
+                .get::<_, Option<i64>>(3)?
                 .or_else(|| (unchanged_run.as_ref() == Some(&run)).then_some(revision));
             if basis == Some(revision)
-                && NaiveDate::parse_from_str(&day, "%Y-%m-%d").is_ok()
                 && let Ok(v) = serde_json::from_str::<Verified>(&detail)
+                && let Ok(source_day) = v.origin.source_date.parse::<NaiveDate>()
             {
                 db.execute(
                     "UPDATE book_miss_item SET verified_book=?1,verified_card=?2,
-                    verified_position=?3,verified_version=?4,verified_ply=?5,verified_move=?6
-                    WHERE rowid=?7",
+                    verified_position=?3,verified_version=?4,verified_ply=?5,verified_move=?6,verified_source_day=?7
+                    WHERE rowid=?8",
                     params![
                         revision,
                         v.target.card_id,
@@ -80,6 +84,7 @@ pub fn upgrade(db: &Connection) -> Result<()> {
                         v.target.answer_version,
                         v.ply,
                         v.played_uci,
+                        source_day.to_string(),
                         after
                     ],
                 )?;

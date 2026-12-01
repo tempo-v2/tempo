@@ -54,7 +54,9 @@ publishes its first unambiguous learner departure in its ordinary result write.
 The offline schema-40 migration reads retained verifier records in 24-row pages.
 
 The read uses one dedicated optional slot, the 250 ms server deadline and one
-indexed latest occurrence. Same-day ties use game identity then ply. A null,
+indexed latest occurrence. It orders and displays the archived source date.
+An automatic Show or Replay produces no cue. For an accepted prefix, Study
+checks the Play receipt for the immediately preceding run revision. Same-day ties use game identity then ply. A null,
 failed or late read has zero Study effects. Only a displayed cue refreshes,
 after five seconds. Leaving the step, hiding the page or opening an overlay
 cancels its read. A red arrow and destination ring appear on the pre-move board.

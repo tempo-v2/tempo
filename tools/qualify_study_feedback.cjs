@@ -102,8 +102,8 @@ async function move(page, movement, color = "white") {
 
 async function mounted(browser, surface, fixture, test) {
   const context = await browser.newContext(surface.mobile
-    ? { viewport: surface.viewport ?? { width: 390, height: 844 }, isMobile: true, hasTouch: true }
-    : { viewport: { width: 1280, height: 900 } });
+    ? { locale: "en-US", viewport: surface.viewport ?? { width: 390, height: 844 }, isMobile: true, hasTouch: true }
+    : { locale: "en-US", viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   const writes = [], reads = [], faults = [], unexpected = [];
@@ -241,7 +241,7 @@ const cases = [
         return intercepted.fulfill({ json: { ...intent, view: intent.action.kind === "advance" ? next : accepted } });
       },
     } };
-    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
       observedPage = page;
       await page.locator("cg-board piece").first().waitFor();
       await trackOpeningMotion(page, compact);
@@ -276,6 +276,7 @@ const cases = [
       assert.equal(boardReplaced, false, "One board must render the full segment");
       assert.equal(unlockedBeforeSettle, false, "Input must wait for visible movement to settle");
       if (automatic) {
+        assert.ok(!reads.includes("/api/study/game-departure"), "Automatic replay cannot request a game cue");
         const firstReplyFrame = black.find(({ rank }) => rank > 1.01).at;
         assert.ok(white.some(({ rank }) => rank < 5.9 && rank > 4.1), JSON.stringify(white));
         assert.ok(white.find(({ rank }) => rank <= 4.005).at < firstReplyFrame,

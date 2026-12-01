@@ -429,13 +429,23 @@ pub fn disclosed_step(
         return Ok(None);
     };
     let state = &run.state;
-    let visible = matches!(
-        state.phase,
-        Phase::Correction | Phase::Accepted | Phase::Complete
-    ) || state.phase == Phase::Prompt && state.role == Some(Role::Teach);
-    if run.id != step.run
-        || state.revision != step.revision
-        || !visible
+    if run.id != step.run || state.revision != step.revision {
+        return Ok(None);
+    }
+    let visible = match state.phase {
+        // Accepted includes automatic Replay/Show. Only a learner's Play
+        // receipt discloses a game cue for an answered prefix, even on resume.
+        Phase::Accepted => db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM opening_session_receipt
+                WHERE run=?1 AND revision=?2 AND json_extract(action,'$.kind')='play')",
+            (run.id, state.revision - 1),
+            |r| r.get(0),
+        )?,
+        Phase::Prompt => state.role == Some(Role::Teach),
+        Phase::Correction | Phase::Complete => true,
+        _ => false,
+    };
+    if !visible
         || run.day != learning::day_at(chrono::Utc::now().timestamp())?
         || !content_current(db, &run, state.index)?
     {

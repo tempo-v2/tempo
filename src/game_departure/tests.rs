@@ -27,6 +27,12 @@ fn migration_uses_each_verified_games_basis_and_the_latest_compatible_date() -> 
             32 => ("2026-11-30", json!("malformed"), "g1f3"),
             _ => ("2026-11-21", json!(book), "c2c4"),
         };
+        let source_day = match ordinal {
+            29 => None,
+            30 => Some("unverified"),
+            31 => Some("2026-11-25"),
+            _ => Some(day),
+        };
         db.execute(
             "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,result,preview,detail)
             VALUES ('old-run','future',?1,?2,?3,'again',?4,?5)",
@@ -35,7 +41,7 @@ fn migration_uses_each_verified_games_basis_and_the_latest_compatible_date() -> 
                 id,
                 day,
                 json!({"command":{"expected":{"authoring_revision":basis}}}).to_string(),
-                json!({"target":target,"ply":0,"played_uci":movement}).to_string()
+                json!({"origin":{"source_date":source_day},"target":target,"ply":0,"played_uci":movement}).to_string()
             ],
         )?;
     }
@@ -43,10 +49,20 @@ fn migration_uses_each_verified_games_basis_and_the_latest_compatible_date() -> 
     Database::migrate_games(&path)?;
     Database::migrate_games(&path)?;
     let db = Database::open(&path)?;
+    // The old recovery window day is independent of the source chronology.
+    db.execute(
+        "UPDATE book_miss_item SET day='2026-11-26' WHERE ordinal=1",
+        [],
+    )?;
     let cue = latest(&db, "card", "position", "v")?.unwrap();
     assert_eq!(
         (cue.day.as_str(), cue.movement.as_str()),
-        ("2026-11-24", "d2d4")
+        ("2026-11-25", "d2d4")
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM verified_game_departure", [], |r| r
+            .get::<_, i64>(0))?,
+        29
     );
     assert!(latest(&db, "card", "position", "older-answer")?.is_none());
     db.execute("UPDATE daily_clock SET authoring=authoring+1", [])?;

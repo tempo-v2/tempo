@@ -4,6 +4,7 @@
 import datetime as dt
 from contextlib import closing, contextmanager
 import json
+import os
 from pathlib import Path
 import socket
 import sqlite3
@@ -62,11 +63,10 @@ def queue_upload(tempo, pgn):
             time.sleep(0.2)
 
 
-def upload(tempo, database, name, date, moves, precision=False):
+def upload(tempo, database, name, date, moves, utc=None):
     chronology = ""
-    if precision:
-        clock = dt.datetime.now(dt.timezone.utc)
-        chronology = f'[UTCDate "{clock:%Y.%m.%d}"]\n[UTCTime "{clock:%H:%M:%S}"]\n'
+    if utc:
+        chronology = f'[UTCDate "{utc:%Y.%m.%d}"]\n[UTCTime "{utc:%H:%M:%S}"]\n'
 
     pgn = (f'[Event "Fixture"]\n[Site "?"]\n[Date "{date}"]\n'
            f'{chronology}[White "{name}"]\n[Black "Learner"]\n[Result "1-0"]\n\n{moves} 1-0\n')
@@ -147,6 +147,8 @@ def finish_opening(tempo, issued, known_moves, expected_target, cue_day=None, da
 
 
 def main(binary):
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
     with tempfile.TemporaryDirectory(prefix="tempo-book-miss-") as folder:
         database = Path(folder) / "trial.sqlite3"
         today = dt.date.today()
@@ -158,7 +160,10 @@ def main(binary):
             ]:
                 tempo.request("/api/openings", {"name": name, "color": "black",
                                                  "route": {"fen": "", "moves": moves}})
-            upload(tempo, database, "Unique", date(29), "1. e4 e5 2. Nf3 Nf6")
+            # A 01:00 UTC game falls on the previous local recovery day.
+            # Its Study disclosure must quote the date recorded in the PGN.
+            source_time = dt.datetime.combine(today - dt.timedelta(days=28), dt.time(1), dt.timezone.utc)
+            upload(tempo, database, "Unique", date(29), "1. e4 e5 2. Nf3 Nf6", utc=source_time)
             upload(tempo, database, "Ambiguous", date(1), "1. e4 c5")
             upload(tempo, database, "Followed", date(2), "1. e4 c6 2. d4 d5")
             upload(tempo, database, "Old", date(30), "1. e4 e5 2. Nf3 Nf6")
@@ -171,7 +176,7 @@ def main(binary):
                 assert entry(prepared, "backfill", result) == 1, prepared
             assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(0,)]
             time.sleep(1.05)
-            upload(tempo, database, "Crossing", date(0), "1. e4 c6 2. d4 Nf6", precision=True)
+            upload(tempo, database, "Crossing", date(0), "1. e4 c6 2. d4 Nf6", utc=dt.datetime.now(dt.timezone.utc))
             upload(tempo, database, "Indeterminate", date(0), "1. e4 c6 2. d4 Nf6")
             assert sql(database, "SELECT count(*) FROM learning") == [(0,)]
 
@@ -191,10 +196,10 @@ def main(binary):
             known_moves = ("e7e5", "b8c6")
             for move in known_moves:
                 issued = wait(lambda: tempo.request("/api/study/next", {"after": None, "dataset": dataset}), bool)
-                finish_opening(tempo, issued, known_moves, move, date(29).replace(".", "-"), database)
+                finish_opening(tempo, issued, known_moves, move, source_time.date().isoformat(), database)
 
             tempo.request("/api/settings/book-misses", {"dataset": dataset, "enabled": False})
-            pgn = upload(tempo, database, "WhilePaused", date(0), "1. e4 e5 2. Nf3 Nf6", precision=True)
+            pgn = upload(tempo, database, "WhilePaused", date(0), "1. e4 e5 2. Nf3 Nf6", utc=dt.datetime.now(dt.timezone.utc))
             assert sql(database, "SELECT count(*) FROM opening_miss_receipts") == [(2,)]
 
         with server(binary, database) as (tempo, _):
