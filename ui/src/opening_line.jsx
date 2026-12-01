@@ -1,4 +1,4 @@
-import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
 import {
@@ -295,6 +295,14 @@ export function OpeningLineBoard({
   const auto = useRef(null);
   const submittedCard = useRef(null);
   const openingHeader = useRef(null);
+  const openingBoardRegion = useRef(null);
+  const alignOpeningBoard = useCallback(() => {
+    const boardRegion = openingBoardRegion.current;
+    if (!boardRegion) return;
+    const height = window.visualViewport?.height ?? window.innerHeight;
+    const target = boardRegion.getBoundingClientRect().height <= height ? boardRegion : openingHeader.current;
+    target?.scrollIntoView({ block: "nearest" });
+  }, []);
   const feedback = line.feedback;
   const held = !visible || overlay;
   const moving = cursor.moving || cursor.steps.length > 0;
@@ -320,8 +328,16 @@ export function OpeningLineBoard({
     if (held) sounds.cancel();
   }, [held, sounds]);
   useLayoutEffect(() => {
-    if (!locked && !document.hidden) openingHeader.current?.scrollIntoView({ block: "nearest" });
-  }, [locked, line.revision]);
+    const boardRegion = openingBoardRegion.current;
+    if (locked || !boardRegion || document.hidden) return;
+    alignOpeningBoard();
+    // The board can set its initial size after the ready view has committed.
+    const observer = new ResizeObserver(() => {
+      if (!document.hidden) alignOpeningBoard();
+    });
+    observer.observe(boardRegion);
+    return () => observer.disconnect();
+  }, [alignOpeningBoard, locked, line.revision]);
 
   useLayoutEffect(() => {
     if (held || (!cursor.moving && (!canStage || !cursor.steps.length || blocked))) return;
@@ -338,14 +354,14 @@ export function OpeningLineBoard({
     } else {
       timer = setTimeout(() => {
         if (document.hidden) return;
-        openingHeader.current?.scrollIntoView({ block: "nearest" });
+        alignOpeningBoard();
         const [step, ...steps] = cursor.steps;
         if (step.cue) sounds.play(step.cue);
         setCursor({ ...cursor, ...step, steps, moving: true });
       }, playbackDelay);
     }
     return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
-  }, [cursor, held, canStage, blocked, playbackDelay, sounds]);
+  }, [alignOpeningBoard, cursor, held, canStage, blocked, playbackDelay, sounds]);
 
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || !label || blocked || held || moving ||
@@ -380,7 +396,7 @@ export function OpeningLineBoard({
   const acceptMove = movement => {
     if (locked || submittedCard.current === card || (correction && movement !== line.guide)) return;
     submittedCard.current = card;
-    openingHeader.current?.scrollIntoView({ block: "nearest" });
+    alignOpeningBoard();
     const [step] = playbackSteps(card.fen, [movement], card.color);
     sounds.play(step.cue);
     setCursor({ ...cursor, ...step, moving: true, submitted: card });
@@ -402,7 +418,7 @@ export function OpeningLineBoard({
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
     disabled={blocked || held || cursor.moving || Boolean(canStage && cursor.steps.length)}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
-  const openingBoard = <>
+  const openingBoard = <div ref={openingBoardRegion}>
     <div className="opening-board-heading" ref={openingHeader}>
       <h2 className="opening-repertoire-heading">
         {headingLabel ? `${headingLabel} · ${card.color === "black" ? "Black" : "White"}` : "Opening line"}
@@ -414,7 +430,7 @@ export function OpeningLineBoard({
       </button>
     </div>
     {board}
-  </>;
+  </div>;
   return <ExerciseLayout label="Study" board={openingBoard}>
     {heading}
     {waitingForLabel && <div role="status">

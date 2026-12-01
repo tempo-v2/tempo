@@ -165,10 +165,10 @@ function openingSuccess(card, route) {
       feedback: { before: route.fen, correct: true, moves: route.moves.slice(0, 2), shown: null, rating: null } } };
 }
 
-async function trackOpeningMotion(page) {
-  await page.evaluate(() => {
+async function trackOpeningMotion(page, checkViewport = false) {
+  await page.evaluate(checkViewport => {
     const board = document.querySelector("cg-board");
-    const trace = window.openingMotion = { board, white: [], black: [], unlockedBeforeSettle: false };
+    const trace = window.openingMotion = { board, white: [], black: [], visibleFrames: [], unlockedBeforeSettle: false };
     const width = board.getBoundingClientRect().width / 8;
     // Capture synchronous renderer writes too. The erroneous layout-effect
     // ordering can reach the destination and restage within a single frame.
@@ -193,17 +193,35 @@ async function trackOpeningMotion(page) {
       const reveal = [...document.querySelectorAll("button")].find(button => button.textContent === "Reveal answer");
       const rank = trace.black.at(-1)?.rank;
       if (reveal && !reveal.disabled && rank > 1.005 && rank < 1.995) trace.unlockedBeforeSettle = true;
+      if (checkViewport) {
+        const heading = document.querySelector(".opening-repertoire-heading").getBoundingClientRect();
+        const pawns = Array.from(board.querySelectorAll("piece"));
+        for (const [square, color, low, high] of [["e4", "white", 4, 6], ["c6", "black", 1, 2]]) {
+          const pawn = pawns.find(piece => piece.cgKey === square && piece.cgPiece === `${color} pawn`);
+          if (!pawn) continue;
+          const offset = new DOMMatrix(getComputedStyle(pawn).transform).m42 / width;
+          if (offset <= low + .01 || offset >= high - .01) continue;
+          const piece = pawn.getBoundingClientRect();
+          trace.visibleFrames.push({
+            color,
+            headingVisible: heading.top >= 0 && heading.bottom <= visualViewport.height,
+            pawnVisible: piece.top >= 0 && piece.bottom <= visualViewport.height,
+          });
+        }
+      }
       requestAnimationFrame(check);
     };
     requestAnimationFrame(check);
-  });
+  }, checkViewport);
 }
 
 const cases = [
-  ...["normal", "slow", "automatic"].map(mode => [`opening_trajectory_${mode}`, async (browser, surface) => {
-    const automatic = mode === "automatic";
+  ...["normal", "slow", "automatic", "automatic_long"].map(mode => [`opening_trajectory_${mode}`, async (browser, surface) => {
+    const compact = mode === "automatic_long";
+    const automatic = mode.startsWith("automatic");
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6", "d2d4"] };
     const card = openingCard(route.fen, automatic ? "replay" : "recall");
+    if (compact) card.opening.repertoire_label = "W".repeat(160);
     const accepted = openingSuccess(card, route);
     const next = { ...card, fen: accepted.fen, legal: legal(accepted.fen),
       opening: { ...card.opening, revision: 2, index: 1, role: "scheduled" } };
@@ -216,7 +234,7 @@ const cases = [
     } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
       await page.locator("cg-board piece").first().waitFor();
-      await trackOpeningMotion(page);
+      await trackOpeningMotion(page, compact);
       const advanced = page.waitForRequest(request => request.url().endsWith("/api/study/opening-line") &&
         request.postDataJSON().action.kind === "advance");
       if (!automatic) {
@@ -227,7 +245,7 @@ const cases = [
       await advanced;
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await page.waitForFunction(() => Math.abs(window.openingMotion.black.at(-1)?.rank - 2) < .005);
-      const { black, white, unlockedBeforeSettle, boardReplaced } = await page.evaluate(() => ({
+      const { black, white, visibleFrames, unlockedBeforeSettle, boardReplaced } = await page.evaluate(() => ({
         ...window.openingMotion, boardReplaced: document.querySelector("cg-board") !== window.openingMotion.board,
       }));
       const offsets = black.map(({ rank }) => rank);
@@ -243,12 +261,17 @@ const cases = [
         assert.ok(white.find(({ rank }) => rank <= 4.005).at < firstReplyFrame,
           "The learner move must settle before the opponent moves");
       }
-      await page.getByRole("heading", { name: "Test repertoire · White", exact: true }).waitFor();
+      if (compact) {
+        assert.deepEqual([...new Set(visibleFrames.map(({ color }) => color))], ["white", "black"]);
+        assert.ok(visibleFrames.every(({ headingVisible, pawnVisible }) => headingVisible && pawnVisible),
+          JSON.stringify(visibleFrames));
+      }
+      await page.getByRole("heading", { name: `${card.opening.repertoire_label} · White`, exact: true }).waitFor();
       await page.getByText("Your move", { exact: true }).waitFor();
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), [automatic ? "replay" : "play", "advance"]);
       await noRetiredControls(page);
     });
-  }]),
+  }, mode === "automatic_long" ? { width: 320, height: 568 } : undefined]),
   ["opening_repeated_move_text", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6"] };
     const card = openingCard(route.fen, "replay");
@@ -391,7 +414,8 @@ const cases = [
     ["opening_unlabelled_arrival", true],
     ["opening_compact_refresh_arrival", true, { width: 320, height: 568 }],
     ["opening_compact_refresh_prompt", false, { width: 320, height: 568 }],
-  ].map(([name, arrival, viewport]) => [name, async (browser, surface) => {
+    ["opening_compact_refresh_long_arrival", true, { width: 320, height: 568 }, "W".repeat(160)],
+  ].map(([name, arrival, viewport, label = "Test repertoire"]) => [name, async (browser, surface) => {
     const start = new Chess();
     const arrive = new Chess();
     play(arrive, "e2e4");
@@ -419,7 +443,7 @@ const cases = [
       assert.ok(await button(page, "Reveal answer").isDisabled());
       assert.ok(await button(page, "Leave line").isEnabled());
       assert.equal(writes.length, 0);
-      fixture.card = { ...card, opening: { ...card.opening, repertoire_label: "Test repertoire" } };
+      fixture.card = { ...card, opening: { ...card.opening, repertoire_label: label } };
       if (viewport) {
         await refresh.scrollIntoViewIfNeeded();
         assert.ok(await page.evaluate(() => document.querySelector(".opening-board-heading").getBoundingClientRect().top < 0),
@@ -451,7 +475,7 @@ const cases = [
       } else {
         await refresh.click();
       }
-      const heading = page.getByRole("heading", { name: "Test repertoire · Black", exact: true });
+      const heading = page.getByRole("heading", { name: `${label} · Black`, exact: true });
       await heading.waitFor();
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       await boardMatches(page, arrive);
@@ -462,8 +486,8 @@ const cases = [
         });
         if (arrival) {
           assert.ok(frames.length, "Observe the actual intermediate arrival frames");
-          assert.ok(frames.every(({ label, headingVisible, pawnVisible }) =>
-            label === "Test repertoire · Black" && headingVisible && pawnVisible), JSON.stringify(frames));
+          assert.ok(frames.every(({ label: shownLabel, headingVisible, pawnVisible }) =>
+            shownLabel === `${label} · Black` && headingVisible && pawnVisible), JSON.stringify(frames));
         } else {
           assert.deepEqual(frames, [], "Refreshing the label of a settled prompt does not move the board");
         }
@@ -542,9 +566,12 @@ const cases = [
     ["opening_label_lost_during_motion", [], "e2e4"],
     ["opening_compact_correction_heading", [], "e2e4", { width: 320, height: 568 }],
     ["opening_compact_advanced_pawn_heading", ["e2e4", "d7d5", "e4e5", "b7b6"], "e5e6", { width: 320, height: 568 }],
-  ].map(([name, lead, movement, viewport]) => [name, async (browser, surface) => {
+    ["opening_compact_long_correction_heading", ["e2e4", "d7d5", "e4e5", "b7b6"], "e5e6", { width: 320, height: 568 },
+      "W".repeat(160)],
+  ].map(([name, lead, movement, viewport, label = "Test repertoire"]) => [name, async (browser, surface) => {
     const start = position({ fen: new Chess().fen(), moves: lead });
     const card = openingCard(start.fen());
+    card.opening.repertoire_label = label;
     const correction = { ...card, opening: { ...card.opening, revision: 1, phase: "correction", role: null,
       guide: movement, assessment: 22,
       feedback: { before: card.fen, correct: false, moves: [], shown: movement, rating: "Again" } } };
@@ -567,7 +594,7 @@ const cases = [
     } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
       if (viewport) await button(page, "Reveal answer").click();
-      const heading = page.getByRole("heading", { name: "Test repertoire · White", exact: true });
+      const heading = page.getByRole("heading", { name: `${label} · White`, exact: true });
       const shown = button(page, "Play shown move").and(page.locator(":enabled"));
       await heading.waitFor();
       await shown.waitFor();
@@ -611,7 +638,7 @@ const cases = [
         return window.openingFrames;
       });
       assert.ok(frames.length, `Observe the pawn between ${from} and ${to}`);
-      assert.ok(frames.every(({ label }) => label === "Test repertoire · White"), JSON.stringify(frames));
+      assert.ok(frames.every(({ label: shownLabel }) => shownLabel === `${label} · White`), JSON.stringify(frames));
       if (viewport) {
         assert.ok(frames.every(({ visible, pawnVisible, clearOfPawn }) => visible && pawnVisible && clearOfPawn), JSON.stringify(frames));
         assert.ok(frames.every(({ clearOfSquares }) => clearOfSquares), "The heading stays above the board");
@@ -628,13 +655,19 @@ const cases = [
       assert.deepEqual(writes.map(([path, intent]) => intent.action?.kind ?? path), [...commands, "leave", "/api/study/next"]);
     });
   }, viewport]),
-  ...[{ width: 320, height: 568 }, { width: 360, height: 640 }].map(viewport => [
-    `opening_heading_portrait_${viewport.width}`,
+  ...[
+    ["opening_heading_portrait_320", { width: 320, height: 568 }, "Caro-Kann"],
+    ["opening_heading_portrait_360", { width: 360, height: 640 }, "Caro-Kann"],
+    ["opening_long_heading_portrait", { width: 320, height: 568 },
+      "Caro-Kann Advance Variation with the early h-pawn, queenside knight setup and the main line following the bishop trade"],
+    ["opening_maximum_heading_portrait", { width: 320, height: 568 }, "W".repeat(160)],
+  ].map(([name, viewport, label]) => [
+    name,
     async (browser, surface) => {
       const board = new Chess();
       play(board, "e2e4");
       const card = { ...openingCard(board.fen()), color: "black" };
-      card.opening.repertoire_label = "Caro-Kann";
+      card.opening.repertoire_label = label;
       card.opening.prompts = 1;
       const movement = "c7c6";
       const reply = { ...card, fen: play(board, movement).after, legal: [],
@@ -649,24 +682,28 @@ const cases = [
         },
       } };
       await mounted(browser, surface, fixture, async ({ page, writes }) => {
-        const heading = page.getByRole("heading", { name: "Caro-Kann · Black", exact: true });
+        const heading = page.getByRole("heading", { name: `${label} · Black`, exact: true });
         await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
         await heading.waitFor();
+        await boardMatches(page, new Chess(card.fen));
         const [headingBox, boardBox, view] = await Promise.all([
           heading.boundingBox(), page.locator("cg-board").boundingBox(),
           page.evaluate(() => ({ width: visualViewport.width, height: visualViewport.height, scrollY })),
         ]);
         const withinView = box => box && box.x >= 0 && box.y >= 0 &&
           box.x + box.width <= view.width && box.y + box.height <= view.height;
-        assert.equal(view.scrollY, 0, "Opening answer is ready on the initial screen");
+        if (label === "Caro-Kann") assert.equal(view.scrollY, 0, "A standard heading fits the top of the page");
         assert.ok(withinView(boardBox), JSON.stringify({ boardBox, view }));
         assert.ok(withinView(headingBox), JSON.stringify({ headingBox, view }));
         assert.ok(headingBox.y + headingBox.height <= boardBox.y, "The single repertoire heading precedes its board");
         assert.equal(await heading.count(), 1);
-        await move(page, movement, "black");
+        // Tap c7 and c6 in the measured viewport without Playwright auto-scrolling.
+        const x = boardBox.x + 5.5 * boardBox.width / 8;
+        await page.touchscreen.tap(x, boardBox.y + 6.5 * boardBox.height / 8);
+        await page.touchscreen.tap(x, boardBox.y + 5.5 * boardBox.height / 8);
         await status(page, "Good").waitFor();
         assert.equal(writes[0]?.[1]?.action?.movement, movement);
-        assert.equal(await page.evaluate(() => scrollY), 0, "The initial board accepts a move without scrolling");
+        assert.equal(await page.evaluate(() => scrollY), view.scrollY, "The ready board accepts a move without additional scrolling");
       });
     },
     viewport,

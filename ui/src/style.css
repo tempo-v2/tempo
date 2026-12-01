@@ -40,6 +40,11 @@ a { color: #305c40; }
 .opening-repertoire-heading { margin: 0; overflow-wrap: anywhere; }
 /* Keep board geometry stable when the correction receipt hides the button. */
 .opening-correction-button[hidden] { display: block; visibility: hidden; }
+@media (max-width: 460px) {
+  .opening-board-heading { grid-template-columns: minmax(0, 1fr); gap: .4rem; }
+  .opening-repertoire-heading { font-size: 1rem; line-height: 1.2; }
+  .opening-correction-button { justify-self: start; }
+}
 .opening-instruction { min-block-size: 1.45em; }
 html:has(.study) { scrollbar-gutter: stable; }
 .board-shell { width: min(100%, 570px); }

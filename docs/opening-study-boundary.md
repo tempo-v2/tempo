@@ -96,11 +96,12 @@ flowchart TD
 | ChessBoard | The pinned Core Components 0.2.2 renderer animates a FEN transition over 180 ms. The cursor waits a frame, the duration and a terminal frame before allowing another step or input. The saved playback speed supplies a pause between steps. | Tab visibility and Capture hold playback and continuation. Cursor timers cancel when the opening run unmounts. A response rerender at the same settled revision adds no motion or sound. |
 
 The opening board region places the repertoire heading and **Play shown
-move** above the chess squares. The heading wraps beside the correction button.
-The row comes into view before a staged move starts or answer input becomes
-available. The board keeps its position when the receipt hides the correction
-button. Study counts, correction feedback, and Leave remain in the separate
-panel.
+move** above the chess squares. The heading wraps beside the correction button and uses the full width above
+it on compact screens. Before a staged move starts or answer input becomes
+available, the client brings the heading and board into view together if they
+fit the viewport. Otherwise it brings the heading into view. The board keeps
+its position when the receipt hides the correction button. Study counts,
+correction feedback, and Leave remain in the separate panel.
 
 When content changes or the day expires before Advance, the accepted Changed
 receipt retains the current index and returns the original prefix position.
