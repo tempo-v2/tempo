@@ -102,7 +102,7 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
 }
 
 export async function recoverPuzzleActions(scope, {
-  dataset, active, play, start, skip, onAccepted, onFailure, signal,
+  dataset, active, play, start, page, skip, onAccepted, onFailure, signal,
   deliverCommand = (command, accepted) => deliverPuzzleCommand(scope, command, accepted),
 }) {
   const activeEntry = active && !active.result && await nextPuzzleCommand(scope, undefined, active.dataset, active);
@@ -164,12 +164,18 @@ export async function recoverPuzzleActions(scope, {
     }
     return settled;
   }
-  let entry;
-  while (!signal.aborted && (entry = await nextPuzzleCommand(scope, entry?.key, dataset, address)) && !signal.aborted) {
-    if (skip?.(entry.command)) continue;
-    await deliverSaved(entry);
+  for (let examined = 0; examined < 8 && !signal.aborted; examined += 1) {
+    const entry = await nextPuzzleCommand(scope, page.after, dataset, address);
+    if (signal.aborted) return false;
+    if (!entry) {
+      if (predecessor && !skip?.(predecessor.command)) await deliverPredecessor();
+      return !signal.aborted;
+    }
+    if (!skip?.(entry.command)) await deliverSaved(entry);
+    if (signal.aborted) return false;
+    page.after = entry.key;
   }
-  if (predecessor && !signal.aborted && !skip?.(predecessor.command)) await deliverPredecessor();
+  return false;
 }
 
 export async function startPuzzle(intent, deliverCommand) {

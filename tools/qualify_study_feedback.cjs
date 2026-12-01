@@ -2860,6 +2860,94 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }],
+  ...["hidden", "capture"].map(reason => [`tactics_pauses_saved_moves_for_${reason}`, async (browser, surface) => {
+    const first = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const db = "tempo-puzzle-command-journal";
+    const intents = Array.from({ length: 12 }, (_, i) => ({ ...moveIntent(), play: 100 + i }));
+    const key = intent => ["tactics", dataset, "move", intent.play, 0, "reveal"];
+    const fixture = { card: single(), posts: {
+      "/api/tactics/plays/move": async (route, intent) => {
+        if (intent.play === intents[0].play) {
+          first.resolve();
+          await release.promise;
+        }
+        return route.fulfill({ status: 409, json: { code: "stale_attempt" } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      for (const intent of intents) {
+        await writeStudyJournal(page, "pending", key(intent), { kind: "move", intent }, db);
+      }
+      const visibility = hidden => page.evaluate(hidden => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+      await button(page, "Tactics").click();
+      await first.promise;
+      if (reason === "hidden") await visibility(true);
+      else {
+        await page.getByRole("banner").getByRole("button", { name: "Capture", exact: true }).click();
+        await page.getByRole("dialog").waitFor();
+      }
+      release.resolve();
+      await page.waitForTimeout(250);
+      assert.deepEqual(writes.map(([, intent]) => intent), [intents[0]],
+        "A suspended Pack must finish only its already sent command");
+      assert.equal(await readStudyJournal(page, "pending", key(intents[0]), db), undefined);
+      assert.ok(await readStudyJournal(page, "pending", key(intents[1]), db));
+      if (reason === "hidden") await visibility(false);
+      else await button(page, "Close").click();
+      for (let i = 0; writes.length < intents.length && i < 100; i++) await page.waitForTimeout(25);
+      assert.deepEqual(writes.map(([, intent]) => intent), intents);
+    });
+  }]),
+  ["tactics_recovery_yields_after_eight_journal_entries", async (browser, surface) => {
+    const db = "tempo-puzzle-command-journal";
+    const first = { ...moveIntent(), play: 100 };
+    let retry = false;
+    const fixture = { card: single(), posts: {
+      "/api/tactics/plays/move": (route, intent) => intent.play === first.play && !retry
+        ? route.fulfill({ status: 503, json: { error: "Saved move failed" } })
+        : route.fulfill({ status: 409, json: { code: "stale_attempt" } }),
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      for (let play = 100; play < 112; play++) {
+        const intent = { ...first, play };
+        await writeStudyJournal(page, "pending", ["tactics", dataset, "move", play, 0, "reveal"],
+          { kind: "move", intent }, db);
+      }
+      await page.evaluate(dataset => {
+        const getAll = IDBObjectStore.prototype.getAll;
+        const setTimeout = window.setTimeout;
+        const counts = { turns: [], reads: 0 };
+        window.packRecoveryProbe = counts;
+        IDBObjectStore.prototype.getAll = function(range, limit) {
+          if (range?.lower?.[0] === "tactics" && range.lower[1] === dataset) counts.reads++;
+          return getAll.call(this, range, limit);
+        };
+        window.setTimeout = function(callback, delay, ...args) {
+          if (delay === 0 && counts.reads) {
+            counts.turns.push(counts.reads);
+            counts.reads = 0;
+          }
+          return setTimeout.call(this, callback, delay, ...args);
+        };
+      }, dataset);
+      await button(page, "Tactics").click();
+      for (let i = 0; writes.length < 12 && i < 100; i++) await page.waitForTimeout(25);
+      assert.equal(writes.length, 12);
+      const { turns, reads } = await page.evaluate(() => window.packRecoveryProbe);
+      assert.ok(turns.includes(8), JSON.stringify({ turns, reads }));
+      assert.ok(Math.max(...turns, reads) <= 8, JSON.stringify({ turns, reads }));
+      await page.getByText("Saved move failed").waitFor();
+      retry = true;
+      await button(page, "Retry").click();
+      for (let i = 0; writes.length < 13 && i < 100; i++) await page.waitForTimeout(25);
+      assert.equal(writes.length, 13);
+      assert.deepEqual(writes[12][1], first);
+    });
+  }],
   ["tactics_bounds_matching_and_unrelated_receipts_independently", async (browser, surface) => {
     const active = moveIntent();
     const sibling = { ...active, play: 12 };

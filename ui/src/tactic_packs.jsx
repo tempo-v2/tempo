@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { readView } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
@@ -191,6 +191,12 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const running = useRef(false);
   const mounted = useRef(false);
   const recoveryRequest = useRef(null);
+  const recoveryVisibility = useRef(null);
+  const covered = useRef(overlayOpen);
+  useLayoutEffect(() => {
+    covered.current = overlayOpen;
+    recoveryVisibility.current?.();
+  }, [overlayOpen]);
   const playRequest = useRef(null);
   const startRequest = useRef(null);
   const restoreAddressedPlay = useRef(null);
@@ -294,24 +300,27 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     const initialSession = savedPackSession();
     const catalogRequest = new AbortController();
     manualReads.current = catalogRequest;
-    const contextRequest = new AbortController();
+    let contextRequest = new AbortController();
+    const visible = () => mounted.current && !document.hidden && !covered.current;
     restoringSelection.current = Number.isSafeInteger(initialSession?.band);
     void restoreCatalog(initialSession, catalogRequest.signal, true);
 
     let contextRead;
     function readContext() {
       if (contextRead) return contextRead;
-      contextRead = readView("context", contextRequest.signal).then(({ dataset }) => {
+      const request = contextRequest;
+      contextRead = readView("context", request.signal).then(({ dataset }) => {
+        request.signal.throwIfAborted();
         if (typeof dataset !== "string" || !dataset) throw new Error("Tempo could not identify its current dataset. Retry.");
         contextDataset.current = dataset;
-        if (currentView.current && currentView.current.dataset !== dataset) showRecoveredPlay(null, contextRequest.signal);
+        if (currentView.current && currentView.current.dataset !== dataset) showRecoveredPlay(null, request.signal);
         if (catalogBasis.current && catalogBasis.current.dataset !== dataset) {
           catalogBasis.current = null;
           setIndex(null); setSelected(null); setPacks(null); setRestoredPack(null); setMorePacks(false); setMembers(null);
           void restoreCatalog(savedPackSession(), catalogRequest.signal);
         }
         return dataset;
-      }).finally(() => { contextRead = null; });
+      }).finally(() => { if (contextRequest === request) contextRead = null; });
       return contextRead;
     }
     async function readPlay(address, signal) {
@@ -335,11 +344,12 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       }
       return displayed;
     }
-    async function deliverAuthorized(lane, command, onAccepted, signal) {
-      const authorized = () => contextDataset.current === command.intent.dataset;
+    async function deliverAuthorized(lane, command, onAccepted, signal, foreground = false) {
+      const dataset = command.intent.dataset;
+      const authorized = () => (foreground || visible()) && contextDataset.current === dataset;
       try { return await deliverPackRecovery(lane, command, onAccepted, signal, authorized); }
       catch (error) {
-        if (error.code === "stale_dataset") contextDataset.current = null;
+        if (error.code === "stale_dataset" && contextDataset.current === dataset) contextDataset.current = null;
         throw error;
       }
     }
@@ -350,7 +360,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         if (foreground) throw new Error("This puzzle belongs to a different Tempo dataset.");
         return null;
       }
-      const reply = await deliverAuthorized("selected", command, onAccepted, signal);
+      const reply = await deliverAuthorized("selected", command, onAccepted, signal, foreground);
       if (!reply && foreground && !signal.aborted && contextDataset.current !== dataset) {
         throw new Error("This puzzle belongs to a different Tempo dataset.");
       }
@@ -371,7 +381,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
 
     let claimedPlay;
     async function restorePlay(address, pending = null, onResumed, hydrated) {
-      if (!address || !mounted.current) return;
+      if (!address || !visible()) return;
       playRequest.current?.abort();
       const request = new AbortController();
       playRequest.current = request;
@@ -451,7 +461,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
 
     async function restoreStart(saved) {
       const start = pendingStart(saved);
-      if (!start || !mounted.current || startRequest.current) return;
+      if (!start || !visible() || startRequest.current) return;
       const request = new AbortController();
       startRequest.current = request;
       const { signal } = request;
@@ -492,73 +502,130 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       }
     }
 
-    async function recover(request) {
-      const revision = presentationRevision.current;
-      const canPresent = () => !request.signal.aborted && presentationRevision.current === revision;
-      const saved = savedPackSession();
-      const dataset = await readContext();
-      if (request.signal.aborted) return;
-      let recovered = null;
-      let multiple = false;
-      let failure = null;
-      let deferred;
-      function skip({ kind, intent }) {
-        if (kind === "start") return intent.dataset === saved?.dataset && intent.request === saved.request;
-        if (intent.dataset !== claimedPlay?.dataset || intent.play !== claimedPlay.play) return false;
-        if (claimedPlay.step === undefined) deferred = claimedPlay;
-        return claimedPlay.step === undefined || (claimedPlay.step !== null && intent.step >= claimedPlay.step);
-      }
-      const recovery = {
-        dataset, skip, signal: request.signal,
-        onAccepted: reply => {
-          if (!canPresent()) return;
-          multiple ||= Boolean(recovered && recovered.play !== reply.play);
-          recovered = reply;
-        },
-        onFailure: error => { failure ??= error; },
-        deliverCommand: (command, onAccepted) => deliverAuthorized("unrelated", command, onAccepted, request.signal),
-      };
-      await recoverPuzzleActions("tactics", recovery);
-      // Other plays do not wait for the addressed read. When its step becomes
-      // known, a second indexed pass can settle deferred earlier receipts.
-      if (deferred && !request.signal.aborted) {
-        await deferred.ready;
-        if (!request.signal.aborted && deferred.step !== undefined) {
-          await recoverPuzzleActions("tactics", { ...recovery, play: deferred.play });
-        }
-      }
-      if (canPresent() && !saved && !multiple && recovered) {
-        const basis = catalogBasis.current;
-        savePackSession({
-          dataset, revision: basis?.dataset === dataset ? basis.revision : null, theme, band: null, play: recovered.play,
-        });
-        void restorePlay(recovered);
-      }
-      if (failure) throw failure;
+    let sweep;
+    let timer;
+    let wasVisible = false;
+    let complete = false;
+
+    function retryRecovery() {
+      if (!visible() || recoveryRequest.current) return;
+      sweep = undefined;
+      complete = false;
+      scheduleRecovery();
     }
 
-    async function startRecovery() {
-      if (recoveryRequest.current || !mounted.current) return;
+    function scheduleRecovery() {
+      if (!visible() || complete || recoveryRequest.current || timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        void recoverPage();
+      }, 0);
+    }
+
+    async function recoverPage() {
+      if (!visible()) return;
       const request = new AbortController();
+      const { signal } = request;
       recoveryRequest.current = request;
       setRecovering(true);
       try {
-        await recover(request);
-        if (!request.signal.aborted) setRecoveryIssue(null);
+        const dataset = contextDataset.current ?? await readContext();
+        if (signal.aborted) return;
+        if (sweep?.dataset !== dataset) {
+          sweep = { dataset, revision: presentationRevision.current, saved: savedPackSession(), page: {} };
+        }
+        const scan = sweep;
+        const canPresent = () => !signal.aborted && presentationRevision.current === scan.revision;
+        function skip({ kind, intent }) {
+          if (kind === "start") return intent.dataset === scan.saved?.dataset && intent.request === scan.saved.request;
+          if (intent.dataset !== claimedPlay?.dataset || intent.play !== claimedPlay.play) return false;
+          if (claimedPlay.step === undefined) scan.deferred = claimedPlay;
+          return claimedPlay.step === undefined || (claimedPlay.step !== null && intent.step >= claimedPlay.step);
+        }
+        const done = await recoverPuzzleActions("tactics", {
+          dataset, skip, signal, page: scan.page, play: scan.deferredPlay,
+          onAccepted: reply => {
+            if (!canPresent()) return;
+            scan.multiple ||= Boolean(scan.recovered && scan.recovered.play !== reply.play);
+            scan.recovered = reply;
+          },
+          onFailure: error => { scan.failure ??= error; },
+          deliverCommand: async (command, onAccepted) => {
+            const reply = await deliverAuthorized("unrelated", command, onAccepted, signal);
+            if (!signal.aborted && contextDataset.current !== dataset) {
+              const error = new Error("Tempo changed datasets during saved puzzle recovery. Retry.");
+              error.code = "stale_dataset";
+              throw error;
+            }
+            return reply;
+          },
+        });
+        if (signal.aborted) return;
+        if (scan.failure) setRecoveryIssue({ message: scan.failure.message, retry: retryRecovery });
+        if (!done) return;
+        // Revisit only the addressed play after its read has determined the active step.
+        if (scan.deferred && scan.deferredPlay === undefined) {
+          await scan.deferred.ready;
+          if (signal.aborted) return;
+          scan.deferredPlay = scan.deferred.play;
+          scan.page = {};
+          return;
+        }
+        complete = true;
+        if (!scan.failure) setRecoveryIssue(null);
+        if (canPresent() && !scan.saved && !scan.multiple && scan.recovered) {
+          const basis = catalogBasis.current;
+          savePackSession({
+            dataset, revision: basis?.dataset === dataset ? basis.revision : null, theme, band: null,
+            play: scan.recovered.play,
+          });
+          void restorePlay(scan.recovered);
+        }
       } catch (error) {
-        if (!request.signal.aborted) setRecoveryIssue({ message: error.message, retry: startRecovery });
+        if (!signal.aborted) {
+          complete = true;
+          setRecoveryIssue({ message: error.message, retry: retryRecovery });
+        }
       } finally {
         recoveryRequest.current = null;
         if (mounted.current) setRecovering(false);
+        scheduleRecovery();
       }
     }
-    if (initialSession?.dataset && Number.isSafeInteger(initialSession.play) && initialSession.play > 0) {
-      void restorePlay(initialSession);
+
+    function visibilityChanged() {
+      const showing = visible();
+      if (showing === wasVisible) return;
+      wasVisible = showing;
+      if (!showing) {
+        clearTimeout(timer);
+        timer = undefined;
+        recoveryRequest.current?.abort();
+        contextRequest.abort();
+        contextRequest = new AbortController();
+        contextRead = null;
+        playRequest.current?.abort();
+        playRequest.current = null;
+        startRequest.current?.abort();
+        startRequest.current = null;
+        return;
+      }
+      const saved = savedPackSession();
+      const address = currentView.current ?? saved;
+      if (address?.dataset && Number.isSafeInteger(address.play) && address.play > 0) {
+        void restorePlay(address);
+      }
+      void restoreStart(saved);
+      scheduleRecovery();
     }
-    void startRecovery();
-    void restoreStart(initialSession);
+    recoveryVisibility.current = visibilityChanged;
+    document.addEventListener("visibilitychange", visibilityChanged);
+    visibilityChanged();
     return () => {
       mounted.current = false;
+      recoveryVisibility.current = null;
+      document.removeEventListener("visibilitychange", visibilityChanged);
+      clearTimeout(timer);
       catalogRequest.abort();
       contextRequest.abort();
       startRequest.current?.abort();
