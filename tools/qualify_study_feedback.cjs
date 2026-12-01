@@ -433,6 +433,43 @@ const cases = [
       assert.equal(reads.filter(route => route === "/api/context").length, 1);
     });
   }],
+  ["late_handoff_status_cannot_send_next_after_stale_foreground_next", async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const oldStatus = Promise.withResolvers();
+    const fixture = { card: single(singleResult()), handoff: async route => {
+      await oldStatus.promise;
+      return route.fulfill({ json: false }).catch(() => {});
+    }, posts: {
+      "/api/study/next": (route, intent) => {
+        if (intent.dataset === dataset && intent.after === 7) {
+          fixture.card = null;
+          fixture.contextDataset = replacement;
+          return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+        }
+        assert.deepEqual(intent, { dataset: replacement, after: null });
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Next card").and(page.locator(":enabled")).waitFor();
+      const parked = page.waitForRequest(request => request.url().includes("/api/study/opening-handoff?"));
+      await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await parked;
+        await button(page, "Next card").click();
+        await button(page, "Retry next card").waitFor();
+      } finally {
+        oldStatus.resolve();
+      }
+      await button(page, "Retry next card").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes, [["/api/study/next", { dataset, after: 7 }],
+        ["/api/study/next", { dataset: replacement, after: null }]]);
+      assert.equal(reads.filter(route => route === "/api/context").length, 1);
+    });
+  }],
   ["leave_ack_is_newer_than_an_empty_next", async (browser, surface) => {
     let next = 0;
     const fixture = { card: null, posts: {

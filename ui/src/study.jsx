@@ -364,6 +364,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       const body = await api("study/next", payload, undefined, { requireJson: true });
       return decodeStudyReply(body, payload.dataset);
     } catch (error) {
+      if (error.code === "stale_dataset") invalidateDataset(payload.dataset);
       error.studyNext = payload;
       throw error;
     }
@@ -445,16 +446,16 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       const entry = await nextOpeningAction(dataset, undefined, active.opening);
       if (entry) {
         openingIntent = entry.intent;
-        replay = () => deliverOpeningAction(entry, true);
+        replay = () => deliverOpeningAction(entry, true, invalidateDataset);
       }
     } else if (active.activity_mode === "full_line" && !active.puzzle.result) {
       await importPuzzleCommand("study", dataset, active.puzzle);
       const entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
-      if (entry) replay = () => deliverPuzzleCommand("study", entry.command);
+      if (entry) replay = () => deliverPuzzleCommand("study", entry.command, undefined, invalidateDataset);
     } else if (active.activity_mode === "single_answer" && !active.result) {
       await importPredecessorAnswer(dataset, active.attempt);
       const entry = await nextSavedAnswer(dataset, undefined, active.attempt);
-      if (entry) replay = () => deliverAnswer(entry, active.fen);
+      if (entry) replay = () => deliverAnswer(entry, active.fen, invalidateDataset);
     }
     if (!mounted.current || !replay) return;
     retry.current = async () => {
@@ -611,7 +612,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
           setSubmitted({ key: attemptKey, move: played });
         }
       }
-      const result = await deliverAnswer(saved, card.fen);
+      const result = await deliverAnswer(saved, card.fen, invalidateDataset);
       if (!mounted.current) return;
       if (!result) {
         setSubmitted(null);
@@ -651,7 +652,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
-      const deliver = openingActionDelivery(intent, card);
+      const deliver = openingActionDelivery(intent, card, invalidateDataset);
       return run(async () => {
         const view = await deliver();
         if (!mounted.current) return;
@@ -672,6 +673,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   if (card?.activity_mode === "full_line") return <PuzzleBoard key={card.puzzle.play} view={card.puzzle} scope="study" sounds={sounds}
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
     onRefresh={() => run(refreshOpening)}
+    onStaleDataset={invalidateDataset}
     heading={heading}
     onSolved={() => next(card.attempt)}
     blocked={pending || Boolean(error || staleDataset)} holdContinuation={overlayOpen}

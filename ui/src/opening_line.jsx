@@ -222,7 +222,7 @@ export async function deliverOpeningAction(entry, recovering = false, onStaleDat
   return undefined;
 }
 
-export function openingActionDelivery(intent, card) {
+export function openingActionDelivery(intent, card, onStaleDataset) {
   const { index, phase, prompts, role, guide } = card.opening;
   let entry = { version: 2, intent, issued: {
     index, phase, prompts, role, guide, fen: card.fen,
@@ -237,7 +237,7 @@ export function openingActionDelivery(intent, card) {
       if (status === "handoff") return null;
       saved = true;
     }
-    return deliverOpeningAction(entry);
+    return deliverOpeningAction(entry, false, onStaleDataset);
   };
 }
 
