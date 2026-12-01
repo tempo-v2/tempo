@@ -1,13 +1,11 @@
 //! Compose addressed Games and Maia facts for the opponent's current fork.
-use crate::{
-    catalog, chess, coverage::saved, games::miss_counts as game_misses, scanner::AuthoredReply,
-};
+use crate::{chess, coverage::saved, drill_routes::Move, games::miss_counts as game_misses};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
 
 pub struct Signal {
-    pub misses: u64,
+    pub misses: Option<u64>,
     pub maia: Option<f64>,
 }
 
@@ -16,7 +14,7 @@ pub fn branches(
     repertoire: &str,
     root_fen: &str,
     prefix: &[String],
-    options: &[String],
+    options: &[Move],
 ) -> Result<Vec<Signal>> {
     let mut board = chess::position(root_fen)?;
     let root = chess::fen(&board);
@@ -33,27 +31,27 @@ pub fn branches(
     }
     let prediction = history.distribution(&board);
     let hash = game_misses::prefix_key(&root, prefix);
-    options
+    let misses = options
         .iter()
-        .map(|uci| {
-            let mut child = board.clone();
-            child.play_unchecked(chess::parse_move(&board, uci)?);
-            let reply = catalog::comparison_reply_at(
+        .map(|movement| {
+            game_misses::count(
                 db,
-                &chess::position_id(&child),
                 repertoire,
-                chess::color_name(child.turn()),
-            )?;
-            let misses = match reply {
-                AuthoredReply::Expected { version, .. } => {
-                    game_misses::count(db, repertoire, &hash, uci, &version)?
-                }
-                _ => 0,
-            };
-            Ok(Signal {
-                misses,
-                maia: prediction.as_ref().and_then(|m| m.get(uci).copied()),
-            })
+                &hash,
+                &movement.uci,
+                &movement.answer_version,
+            )
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()
+        .ok();
+    Ok(options
+        .iter()
+        .enumerate()
+        .map(|(i, movement)| Signal {
+            misses: misses.as_ref().map(|counts| counts[i]),
+            maia: prediction
+                .as_ref()
+                .and_then(|m| m.get(&movement.uci).copied()),
+        })
+        .collect())
 }

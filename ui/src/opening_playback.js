@@ -23,7 +23,7 @@ export function useOpeningPlayback(page, privateAccess) {
   const reload = () => setAttempt(n => n + 1);
 
   useEffect(() => {
-    if (page !== "Study" && (privateAccess || !["Drill", "Settings"].includes(page))) return;
+    if (page !== "Study" && page !== "Drill" && (page !== "Settings" || privateAccess)) return;
     let active = true;
     async function refresh() {
       if (!active || document.hidden || read.current || saveInFlight.current) return;
