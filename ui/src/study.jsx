@@ -1,23 +1,57 @@
 import {
-  decodeOpeningLine, finishOpeningHandoff, openingActionDelivery, OpeningLineBoard, recoverOpeningActions,
-  recoverOpeningLeaveAcknowledgements, settledOpeningLeave,
+  decodeOpeningLine, deliverOpeningAction, finishOpeningHandoff, openingActionDelivery, OpeningLineBoard,
+  settledOpeningLeave,
 } from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
-import { decodePuzzle, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard } from "./puzzle_play.jsx";
+import { importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
-  answerIntent, answerPayload, hasOpeningLeave, importPredecessorAnswer, isMove, nextSavedAnswer, resolveAnswer,
-  saveAnswer, savedOpeningLeave,
+  answerIntent, answerPayload, hasOpeningLeave, importPredecessorAnswer, isMove, nextOpeningAction, nextSavedAnswer, resolveAnswer,
+  saveAnswer, savedOpeningLeave, SavedStudyDecision,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { successPauseMs, useSuccessContinuation } from "./success_continuation.js";
 
 const preparationRetryDelays = [300, 900, 1800];
+const recoveryPage = 8;
+
+function studyDecision(card) {
+  if (!card) return null;
+  if (card.opening) return [card.dataset, "opening", card.opening.run, card.opening.revision].join("/");
+  if (card.puzzle) return [card.dataset, "puzzle", card.puzzle.play, card.puzzle.step, card.puzzle.result?.rating].join("/");
+  return [card.dataset, "answer", card.attempt, card.result?.rating].join("/");
+}
+
+function sameHandoff(left, right) {
+  return left?.dataset === right.dataset && left.run === right.run && left.revision === right.revision;
+}
+
+function openingDecision(card, intent) {
+  return card?.dataset === intent.dataset && card.opening?.run === intent.run &&
+    card.opening.revision === intent.revision;
+}
+
+function puzzleDecision(card, intent) {
+  return card?.dataset === intent.dataset && card.puzzle?.play === intent.play &&
+    card.puzzle.step === intent.step && !card.puzzle.result;
+}
+
+function answerDecision(card, intent) {
+  return card?.dataset === intent.dataset && card.activity_mode === "single_answer" &&
+    card.attempt === intent.attempt && !card.result;
+}
+
+async function studyDataset() {
+  const context = await readView("context");
+  if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Study context was unavailable. Retry.");
+  return context.dataset;
+}
 
 function validStudyCount(value) {
   return (Number.isSafeInteger(value) && value >= 0) ||
@@ -158,7 +192,7 @@ function decodeStudyReply(body, dataset) {
 }
 
 // A typed terminal reply ends this exact intent. Transport failure keeps it pending.
-async function deliverAnswer(intent, fen) {
+async function deliverAnswer(intent, fen, onStaleDataset) {
   let result;
   try {
     const body = await api("study/answer", answerPayload(intent));
@@ -172,7 +206,11 @@ async function deliverAnswer(intent, fen) {
       await resolveAnswer(intent);
       return null;
     }
-    if (!["stale_dataset", "stale_attempt", "answer_conflict"].includes(error.code)) throw error;
+    if (error.code === "stale_dataset") {
+      onStaleDataset?.(intent.dataset);
+      return null;
+    }
+    if (!["stale_attempt", "answer_conflict"].includes(error.code)) throw error;
   }
   // A failed journal cleanup can cause an exact replay. Acceptance stays authoritative.
   void resolveAnswer(intent).catch(() => {});
@@ -183,6 +221,17 @@ class OpeningLabelRefreshError extends Error {}
 
 export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const [card, setCard] = useState(null);
+  const shownCard = useRef(null);
+  const [recoveryDataset, setRecoveryDataset] = useState(null);
+  const recoveryBasis = useRef(null);
+  const staleBasis = useRef(null);
+  const [staleDataset, setStaleDataset] = useState(null);
+  const recoveryCursors = useRef({});
+  const [recoveryError, setRecoveryError] = useState(null);
+  const recoveryPass = useRef(false);
+  const recoveryRequested = useRef(false);
+  const confirmedHandoff = useRef(null);
+  const attemptedHandoff = useRef(null);
   const [counts, invalidateCounts] = useStudyCounts(card?.dataset);
   const confirmedCounts = counts?.ready;
   const freshCounts = counts?.fresh ? counts.latest : null;
@@ -199,8 +248,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     currentRead.current?.abort();
     const request = new AbortController();
     currentRead.current = request;
+    const staleAtStart = staleBasis.current;
     try {
-      return decodeStudyReply(await readView("study", request.signal));
+      const view = decodeStudyReply(await readView("study", request.signal));
+      if (view && mounted.current) confirmDataset(view.dataset, staleAtStart);
+      return view;
     } finally {
       if (currentRead.current === request) currentRead.current = null;
     }
@@ -220,7 +272,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     setError(previous => previous?.studyNext ? previous : null);
     setPending(true);
     try { await op(); retry.current = null; setError(null); }
-    catch (error) { setError(error); setEpoch((n) => n + 1); }
+    catch (error) {
+      if (error instanceof SavedStudyDecision) retry.current = refreshOpening;
+      setError(error);
+      setEpoch((n) => n + 1);
+    }
     finally { waiting.current = false; setPending(false); }
   }
   const retryPreparation = useEffectEvent(() => { void run(retry.current); });
@@ -249,72 +305,134 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       document.removeEventListener("visibilitychange", schedule);
     };
   }, [error, preparationIdentity, pending, overlayOpen]);
+  function invalidateDataset(dataset, autoRefresh = false) {
+    if (!mounted.current || recoveryBasis.current !== dataset) return;
+    const known = staleBasis.current;
+    if (known?.dataset === dataset && (!autoRefresh || known.autoRefresh)) return;
+    const stale = { dataset, autoRefresh };
+    staleBasis.current = stale;
+    setStaleDataset(stale);
+  }
+  function clearStaleDataset() {
+    staleBasis.current = null;
+    setStaleDataset(null);
+  }
+  function setDataset(dataset) {
+    if (recoveryBasis.current === dataset) return;
+    clearStaleDataset();
+    recoveryBasis.current = dataset;
+    recoveryCursors.current = {};
+    setRecoveryDataset(dataset);
+    setRecoveryError(null);
+    setQueuedNext(queued => (queued?.leave?.dataset ?? queued?.dataset) === dataset ? queued : null);
+  }
+  function confirmDataset(dataset, staleAtStart) {
+    if (staleAtStart && staleBasis.current === staleAtStart) clearStaleDataset();
+    setDataset(dataset);
+  }
   function showCard(view) {
+    if (view) setDataset(view.dataset);
+    shownCard.current = view;
     setCard(view);
     setLoaded(true);
     invalidateCounts.current?.();
   }
-  async function refreshOpening() {
-    const current = await loadCurrent();
-    if (mounted.current) showCard(current);
+  async function adoptView(view, resolvedDecision) {
+    if (!mounted.current) return;
+    showCard(view);
+    if (view && studyDecision(view) !== resolvedDecision) {
+      retry.current = () => recoverDisplayed(view);
+      await retry.current();
+    }
+  }
+  async function refreshDataset() {
+    const staleAtStart = staleBasis.current;
+    const dataset = await studyDataset();
+    if (mounted.current) confirmDataset(dataset, staleAtStart);
+    return dataset;
+  }
+  async function refreshOpening(resolvedDecision) {
+    const view = await loadCurrent();
+    await adoptView(view, resolvedDecision);
+    if (view === null && mounted.current) await refreshDataset();
   }
   async function refreshOpeningLabel() {
+    let current;
     try {
-      await refreshOpening();
+      current = await loadCurrent();
     } catch (cause) {
       throw new OpeningLabelRefreshError(cause.message, { cause });
     }
+    await adoptView(current);
+    if (current === null && mounted.current) await refreshDataset();
   }
   async function requestNext(payload) {
     try {
       const body = await api("study/next", payload, undefined, { requireJson: true });
       return decodeStudyReply(body, payload.dataset);
     } catch (error) {
+      if (error.code === "stale_dataset") invalidateDataset(payload.dataset);
       error.studyNext = payload;
       throw error;
     }
   }
+  function hasCurrentDataset(dataset) {
+    return dataset === recoveryBasis.current && staleBasis.current?.dataset !== dataset;
+  }
   async function loadNext(payload) {
-    const view = await requestNext(payload);
-    if (mounted.current) showCard(view);
+    if (!hasCurrentDataset(payload.dataset)) {
+      await resumeStudy();
+      return;
+    }
+    let view;
+    try {
+      view = await requestNext(payload);
+    } catch (error) {
+      if (error.code === "stale_dataset") retry.current = resumeStudy;
+      throw error;
+    }
+    await adoptView(view);
   }
   async function loadOpeningNext(leave) {
-    const requeue = () => setQueuedNext({ leave });
-    retry.current = requeue;
+    retry.current = () => loadOpeningNext(leave);
     const stillPending = await hasOpeningLeave(leave);
     if (!mounted.current) return;
+    if (!hasCurrentDataset(leave.dataset)) {
+      await resumeStudy();
+      return;
+    }
     if (!stillPending) {
-      showCard(null);
+      retry.current = refreshOpening;
+      await refreshOpening();
       return;
     }
     if (document.hidden || covered.current) {
-      requeue();
+      setQueuedNext({ leave });
       return;
     }
-    retry.current = () => loadOpeningNext(leave);
+    attemptedHandoff.current = leave;
     let view;
-    let staleDataset;
     try {
       view = await requestNext({ after: null, dataset: leave.dataset });
     } catch (error) {
       if (error.code !== "stale_dataset") throw error;
-      staleDataset = error;
+      attemptedHandoff.current = null;
+      retry.current = resumeStudy;
+      throw error;
     }
-    // Once Next is resolved, a journal error only retries cleanup.
-    async function finishNext() {
+    confirmedHandoff.current = leave;
+    void cleanHandoff(leave);
+    await adoptView(view);
+  }
+  async function cleanHandoff(leave) {
+    try {
       await finishOpeningHandoff(leave);
-      if (!mounted.current) return;
-      if (staleDataset) {
-        retry.current = resumeStudy;
-        throw staleDataset;
-      }
-      showCard(view);
+    } catch (failure) {
+      if (mounted.current && recoveryBasis.current === leave.dataset) setRecoveryError(failure);
     }
-    retry.current = finishNext;
-    await finishNext();
   }
   function next(after = null) {
-    const payload = { after, dataset: card?.dataset };
+    const payload = { after, dataset: card?.dataset ?? recoveryDataset };
     return run(() => loadNext(payload));
   }
   const resumeQueuedNext = useEffectEvent(({ leave, ...payload }) => {
@@ -330,34 +448,137 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     return () => document.removeEventListener("visibilitychange", resume);
   }, [queuedNext, overlayOpen, pending]);
 
-  async function resumeCurrent() {
+  async function recoverDisplayed(active) {
+    const { dataset } = active;
+    let replay;
+    let openingIntent;
+    if (active.activity_mode === "opening_line") {
+      const entry = await nextOpeningAction(dataset, undefined, active.opening);
+      if (entry) {
+        openingIntent = entry.intent;
+        replay = () => deliverOpeningAction(entry, true, invalidateDataset);
+      }
+    } else if (active.activity_mode === "full_line" && !active.puzzle.result) {
+      await importPuzzleCommand("study", dataset, active.puzzle);
+      const entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
+      if (entry) replay = () => deliverPuzzleCommand("study", entry.command, undefined, invalidateDataset);
+    } else if (active.activity_mode === "single_answer" && !active.result) {
+      await importPredecessorAnswer(dataset, active.attempt);
+      const entry = await nextSavedAnswer(dataset, undefined, active.attempt);
+      if (entry) replay = () => deliverAnswer(entry, active.fen, invalidateDataset);
+    }
+    if (!mounted.current || !replay) return;
+    retry.current = async () => {
+      const view = await replay();
+      if (!mounted.current) return;
+      if (active.activity_mode === "opening_line" && view === null) {
+        showCard(null);
+        setQueuedNext({ leave: openingIntent });
+        return;
+      }
+      retry.current = () => refreshOpening(studyDecision(active));
+      await retry.current();
+    };
+    await retry.current();
+  }
+
+  async function resumeStudy() {
     const active = await loadCurrent();
     if (!mounted.current) return;
-    if (active !== null) showCard(active);
-    else setQueuedNext({ after: null });
-  }
-  async function resumeStudy() {
-    const knownLeave = await recoverOpeningLeaveAcknowledgements();
-    await importPredecessorAnswer();
-    let intent;
-    while ((intent = await nextSavedAnswer(intent))) {
-      await deliverAnswer(intent);
+    if (active) {
+      await adoptView(active);
+      return;
     }
-    await recoverPuzzleActions("study");
-    const recoveredLeave = await recoverOpeningActions();
-    const leave = await savedOpeningLeave();
+    showCard(null);
+    const dataset = await refreshDataset();
     if (!mounted.current) return;
-    if (leave) {
-      setQueuedNext({ leave });
-      return;
-    }
-    if (knownLeave || recoveredLeave) {
-      showCard(null);
-      return;
-    }
-    retry.current = resumeCurrent;
-    await resumeCurrent();
+    // The accepted Leave handoff uses this same dataset-fenced Next envelope.
+    // Current can be empty even while a local journal transaction is unavailable.
+    setQueuedNext({ after: null, dataset });
   }
+
+  const recoverOtherCommands = useEffectEvent(async () => {
+    const dataset = recoveryDataset;
+    const canDeliver = () => mounted.current && recoveryBasis.current === dataset && staleBasis.current?.dataset !== dataset &&
+      !waiting.current && !document.hidden && !covered.current;
+    if (!dataset || !canDeliver()) return;
+    if (recoveryPass.current) {
+      recoveryRequested.current = true;
+      return;
+    }
+    recoveryPass.current = true;
+    const cursors = recoveryCursors.current;
+    const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
+    let failure = null;
+    try {
+      const recover = async (kind, read, applies, deliver, prepare) => {
+        if (!canDeliver()) return;
+        try {
+          if (prepare) await prepare();
+        } catch (error) { failure ??= error; }
+        try {
+          for (let count = 0; count < recoveryPage && canDeliver(); count += 1) {
+            const entry = await read(cursors[kind]);
+            if (!canDeliver()) return;
+            cursors[kind] = entry;
+            if (!entry) return;
+            if (applies(entry)) continue;
+            try { await deliver(entry); }
+            catch (error) { failure ??= error; }
+          }
+        } catch (error) { failure ??= error; }
+      };
+      await recover("answer", after => nextSavedAnswer(dataset, after),
+        entry => answerDecision(shownCard.current, entry),
+        entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery), () => importPredecessorAnswer(dataset));
+      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset),
+        entry => puzzleDecision(shownCard.current, entry.command.intent),
+        entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
+        () => importPuzzleCommand("study", dataset));
+      await recover("opening", after => nextOpeningAction(dataset, after),
+        entry => openingDecision(shownCard.current, entry.intent),
+        entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery));
+      if (canDeliver()) {
+        const leave = await savedOpeningLeave(dataset);
+        if (!leave || !canDeliver()) return;
+        if (sameHandoff(confirmedHandoff.current, leave)) {
+          await finishOpeningHandoff(leave);
+          return;
+        }
+        if (sameHandoff(attemptedHandoff.current, leave)) return;
+        // Use the addressed acknowledgement's own reader. A parked
+        // recovery probe cannot occupy the foreground Study reader.
+        const successor = await readView("study/opening-handoff?" + new URLSearchParams({ dataset, run: leave.run, revision: leave.revision }));
+        if (!canDeliver()) return;
+        if (typeof successor !== "boolean") throw new Error("Opening handoff status was incomplete.");
+        if (successor) await finishOpeningHandoff(leave);
+        else setQueuedNext({ leave });
+      }
+    } catch (error) {
+      if (error.code === "stale_dataset") refreshDatasetAfterRecovery(dataset);
+      else failure ??= error;
+    } finally {
+      recoveryPass.current = false;
+      if (mounted.current && recoveryBasis.current === dataset) setRecoveryError(failure);
+      if (mounted.current && recoveryRequested.current) {
+        recoveryRequested.current = false;
+        if (!failure || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });
+      }
+    }
+  });
+  useEffect(() => {
+    if (!recoveryDataset) return;
+    const recover = () => { void recoverOtherCommands(); };
+    window.addEventListener("focus", recover);
+    document.addEventListener("visibilitychange", recover);
+    return () => {
+      window.removeEventListener("focus", recover);
+      document.removeEventListener("visibilitychange", recover);
+    };
+  }, [recoveryDataset]);
+  useEffect(() => {
+    if (!pending && !queuedNext && !overlayOpen) void recoverOtherCommands();
+  }, [recoveryDataset, pending, queuedNext, overlayOpen]);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {
@@ -366,8 +587,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     };
   }, []);
   useEffect(() => { void run(resumeStudy); }, []);
+  const refreshStaleDataset = useEffectEvent(() => { void run(resumeStudy); });
+  useEffect(() => {
+    if (staleDataset?.autoRefresh && !pending && !error) refreshStaleDataset();
+  }, [staleDataset, pending, error]);
   const correctSingle = card?.result?.rating === "Good";
-  useSuccessContinuation(correctSingle ? attemptKey : null, pending || overlayOpen || Boolean(error),
+  useSuccessContinuation(correctSingle ? attemptKey : null, pending || overlayOpen || Boolean(error || staleDataset),
     () => next(card.attempt));
 
   useEffect(() => {
@@ -388,30 +613,30 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   function answer(played) {
     if (waiting.current) return;
     const intent = answerIntent({ attempt: card.attempt, dataset: card.dataset, played });
-    if (played) {
-      const board = new Chess(card.fen);
-      sounds.play(moveCue(play(board, played), board));
-    }
+    let saved;
     run(async () => {
-      // Render the drop in the same update that locks the board.
-      if (played) setSubmitted({ key: attemptKey, move: played });
-      await saveAnswer(intent);
-      const result = await deliverAnswer(intent, card.fen);
+      if (!saved) {
+        if (played) setSubmitted({ key: attemptKey, move: played });
+        try {
+          saved = await saveAnswer(intent);
+        } catch (error) {
+          setSubmitted(current => current?.key === attemptKey ? null : current);
+          throw error;
+        }
+        if (played) {
+          const board = new Chess(card.fen);
+          sounds.play(moveCue(play(board, played), board));
+        }
+      }
+      const result = await deliverAnswer(saved, card.fen, invalidateDataset);
       if (!mounted.current) return;
       if (!result) {
         setSubmitted(null);
-        async function refreshCurrent() {
-          const current = await loadCurrent();
-          if (!mounted.current) return;
-          setCard(current);
-          invalidateCounts.current?.();
-        }
-        retry.current = refreshCurrent;
-        await refreshCurrent();
+        retry.current = () => refreshOpening(studyDecision(card));
+        await retry.current();
         return;
       }
-      setCard((old) => ({ ...old, result }));
-      invalidateCounts.current?.();
+      showCard({ ...card, result });
       if (result.display_move && result.display_move !== played) {
         const board = new Chess(card.fen);
         const move = play(board, result.display_move);
@@ -422,6 +647,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
 
   const heading = <>
     <h1>Study</h1>
+    {recoveryError && <div role="status">
+      A saved Study command is still pending.{" "}
+      <button onClick={() => { recoveryCursors.current = {}; void recoverOtherCommands(); }}>Retry saved command</button>
+    </div>}
     <div className="study-queue-summary">
       <p>{confirmedCounts && `${formatStudyCount(confirmedCounts.new)} new · ${formatStudyCount(confirmedCounts.reviews)} ${confirmedCounts.reviews === 1 ? "review" : "reviews"}`}</p>
       <small>{counts?.latest.preparing ? "Preparing today’s queue…"
@@ -434,42 +663,39 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds}
-    blocked={pending || Boolean(error && !(error instanceof OpeningLabelRefreshError))}
+    blocked={pending || Boolean(staleDataset || error && !(error instanceof OpeningLabelRefreshError))}
     overlay={overlayOpen} nextButton={nextButton} refresh={() => run(refreshOpeningLabel)}
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
     send={action => {
       const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
-      const deliver = openingActionDelivery(intent, card);
+      const deliver = openingActionDelivery(intent, card, invalidateDataset);
       return run(async () => {
         const view = await deliver();
         if (!mounted.current) return;
         if (view === null) {
-          setCard(null);
+          showCard(null);
           setLoaded(false);
-          invalidateCounts.current?.();
           setQueuedNext({ leave: intent });
-        } else if (view === undefined) {
-          retry.current = refreshOpening;
-          await refreshOpening();
+        } else if (view === undefined || view === settledOpeningLeave) {
+          retry.current = () => refreshOpening(studyDecision(card));
+          await retry.current();
         } else {
-          showCard(view === settledOpeningLeave ? null : view);
+          await adoptView(view);
         }
       });
     }}>
     {error && <div role="alert">{error.message} {retryControl}</div>}
   </OpeningLineBoard>;
-  if (card?.activity_mode === "full_line") return <PuzzleBoard key={card.puzzle.play} view={card.puzzle} scope="study" sounds={sounds}
-    onView={(puzzle) => showCard({ ...card, puzzle })}
-    onRefresh={async () => {
-      const current = await loadCurrent();
-      if (mounted.current) showCard(current);
-    }}
+  if (card?.activity_mode === "full_line") return <PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds}
+    onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
+    onRefresh={() => run(refreshOpening)}
+    onStaleDataset={invalidateDataset}
     heading={heading}
     onSolved={() => next(card.attempt)}
-    holdContinuation={pending || overlayOpen || Boolean(error)}
+    blocked={pending || Boolean(error || staleDataset)} holdContinuation={overlayOpen}
     continuation={card.puzzle.result?.rating === "Again" &&
       <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
-        disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next card</button>}>
+        disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}>
     {error && <div role={preparingNext ? "status" : "alert"}>{error.message} {retryControl}</div>}
   </PuzzleBoard>;
 
@@ -482,8 +708,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const lastMove = boardMove ? [boardMove.slice(0, 2), boardMove.slice(2, 4)] : undefined;
   if (boardMove && !feedback) play(game, boardMove);
   const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color}
-    identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error) || Boolean(card.result) || Boolean(awaitingResult)}
+    identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
     lastMove={lastMove} shapes={feedback?.shapes ?? []} promotionTarget={promotionTarget}
+    retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
   return <ExerciseLayout label="Study" board={board}>
@@ -493,15 +720,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     {loaded && !card && !error && <>
       {freshCounts && !freshCounts.preparing && freshCounts.new === 0 && freshCounts.reviews === 0 &&
         <p>No cards are ready in today’s queue.</p>}
-      <button onClick={() => next()} disabled={pending}>Check deck</button></>}
+      <button onClick={() => next()} disabled={pending || Boolean(staleDataset)}>Check deck</button></>}
     {card && <>
       <h2>{card.result ? card.title : movePrompt}</h2>
       <div ref={setPromotionTarget} />
       {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {!correctSingle && <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
-          disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next card</button>}
+          disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}
       </ExerciseFeedback> : <div className="controls">
-        <button disabled={pending || Boolean(error)} onClick={() => answer(null)}>Reveal answer</button>
+        <button disabled={pending || Boolean(error || staleDataset)} onClick={() => answer(null)}>Reveal answer</button>
       </div>}
     </>}
   </ExerciseLayout>;

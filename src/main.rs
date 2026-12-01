@@ -522,7 +522,16 @@ async fn save_tactic(
 }
 
 async fn capture_context(State(api): State<application::CaptureContext>) -> ViewResult {
-    api.capture_context().await
+    api.read().await
+}
+
+async fn application_context(
+    State(api): State<application::ApplicationContext>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.application_context().await.into_response(),
+    )
 }
 
 async fn prepare_book_misses(
@@ -728,8 +737,20 @@ async fn save_opening_playback_settings(
     api.save(settings).await
 }
 
-async fn current(State(api): State<application::Current>) -> ViewResult {
-    api.current().await
+async fn current(State(api): State<application::Current>) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.current().await.into_response(),
+    )
+}
+async fn opening_handoff(
+    State(api): State<application::OpeningHandoff>,
+    Query(step): Query<opening_line::StepQuery>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(step).await.into_response(),
+    )
 }
 async fn game_departure(
     State(api): State<application::GameDeparture>,
@@ -1301,6 +1322,7 @@ fn common_routes(app: &App) -> Router<App> {
             get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),
         )
         .route("/api/tactics", get(tactics))
+        .route("/api/context", get(application_context))
         .route("/api/tactics/capture-context", get(capture_context))
         .route(
             "/api/tactics/capture-receipts/{request}",
@@ -1328,6 +1350,7 @@ fn common_routes(app: &App) -> Router<App> {
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
+        .route("/api/study/opening-handoff", get(opening_handoff))
         .route("/api/study/game-departure", get(game_departure))
         .route("/api/study/counts", get(study_counts))
         .route(
@@ -1552,6 +1575,44 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn capture_context_cannot_occupy_application_context_capacity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("application-context.sqlite3");
+        let connection = Database::init(&database)?;
+        let dataset = db::dataset(&connection)?;
+        let writer = writer::Writer::start(connection, None)?;
+        let app = Arc::new(Runtime::new(database, writer, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let capture = optional_read::Reader::CaptureContext.slot().try_acquire()?;
+            let http = reqwest::Client::new();
+            let origin = format!("http://127.0.0.1:{port}");
+            let response = http.get(format!("{origin}/api/context")).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().await?, json!({"dataset":dataset}));
+            let response = http
+                .get(format!("{origin}/api/tactics/capture-context"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            drop(capture);
+            let response = http
+                .get(format!("{origin}/api/tactics/capture-context"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().await?, json!({"dataset":dataset}));
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
 
     #[tokio::test]
     async fn games_worker_readiness_gates_only_new_games_work() -> Result<()> {

@@ -74,9 +74,18 @@ query!(
     Tactics,
     |db, after| catalog::tactics(db, &after)
 );
-query!(capture_context, (), Value, CaptureContext, |db, ()| Ok(
-    json!({"dataset":db::dataset(db)?})
-));
+fn dataset_view(db: &mut rusqlite::Connection, (): ()) -> anyhow::Result<Value> {
+    Ok(json!({"dataset":db::dataset(db)?}))
+}
+
+query!(
+    application_context,
+    (),
+    Value,
+    ApplicationContext,
+    dataset_view
+);
+query!(capture_context, (), Value, CaptureContext, dataset_view);
 query!(
     pack_index,
     (),

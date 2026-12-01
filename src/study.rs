@@ -243,7 +243,6 @@ pub struct IssuedAnswer {
     pub card: String,
     pub fen: String,
     pub answers: Vec<String>,
-    pub played_in_game: Option<String>,
     pub action: AnswerAction,
 }
 

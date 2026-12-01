@@ -1,7 +1,7 @@
 //! Publish or retire one addressed game finding through Tempo's catalog writer.
 use crate::{
     catalog::{self, GameTacticQualification},
-    chess, db, queue_store, study_store,
+    chess, db, queue_store,
     tactic_qualification::{self, Decision, Evidence},
     tactic_worker_protocol::{Failure, Work},
 };
@@ -157,13 +157,7 @@ pub fn submit(db: &mut Connection, work: &Work, evidence: &Evidence) -> Result<S
     let outcome = match qualification {
         GameTacticQualification::Published => "published",
         GameTacticQualification::Kept => "kept",
-        GameTacticQualification::Narrowed {
-            card,
-            previous_answers,
-        } => {
-            study_store::preserve_issued_answers(&tx, &card, &previous_answers)?;
-            "narrowed"
-        }
+        GameTacticQualification::Narrowed => "narrowed",
         GameTacticQualification::Absent | GameTacticQualification::Removed { .. } => {
             if let GameTacticQualification::Removed { card } = qualification {
                 queue_store::cancel(&tx, &card)?;
@@ -339,10 +333,6 @@ mod tests {
         assert!(crate::queue_store::seed_batch(&mut db)?);
         study_store::issue(&db, Some((&id, "tactic")))?;
         let view = study_store::current(&db)?.unwrap();
-        db.execute(
-            "UPDATE attempts SET issued_answers=NULL WHERE id=?1",
-            [view.attempt],
-        )?;
         let work = next(&db, 0)?.unwrap();
         assert_eq!(work.fen, FEN);
         let evidence = fixture_evidence(&work, B)?;
@@ -380,13 +370,15 @@ mod tests {
     }
 
     #[test]
-    fn catalog_qualification_cannot_read_or_write_study_state() -> Result<()> {
+    fn qualification_publication_cannot_read_or_write_study_state_when_narrowing() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
         let directory = tempfile::tempdir()?;
-        let db = Database::init(&directory.path().join("db"))?;
+        let mut db = Database::init(&directory.path().join("db"))?;
         let card = existing(&db, Some(FEN))?;
         study_store::issue(&db, Some((&card, "tactic")))?;
+        let work = next(&db, 0)?.unwrap();
+        let evidence = fixture_evidence(&work, B)?;
         db.flush_prepared_statement_cache();
         db.authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
@@ -405,16 +397,7 @@ mod tests {
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
-        let outcome = catalog::qualify_game_tactic(&db, "game", 0, FEN, "e1e2", Some(B))?;
-        let GameTacticQualification::Narrowed {
-            card: addressed,
-            previous_answers,
-        } = outcome
-        else {
-            panic!("expected the real catalog qualification to narrow the tactic");
-        };
-        assert_eq!(addressed, card);
-        assert_eq!(previous_answers, [A, B]);
+        assert_eq!(submit(&mut db, &work, &evidence)?, "narrowed");
         Ok(())
     }
 

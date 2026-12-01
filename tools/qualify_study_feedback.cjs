@@ -130,11 +130,16 @@ async function mounted(browser, surface, fixture, test) {
       if (pathname === "/api/study/game-departure" && fixture.card?.activity_mode === "opening_line")
         return fixture.departure ? fixture.departure(route) : route.fulfill({ body: "null", contentType: "application/json" });
       if (pathname === "/api/study") return fixture.current ? fixture.current(route) : route.fulfill({ json: fixture.card });
+      if (pathname === "/api/study/opening-handoff") {
+        return fixture.handoff ? fixture.handoff(route) : route.fulfill({ json: Boolean(fixture.card) });
+      }
       if (pathname === "/api/study/counts") return route.fulfill({ json: {
         dataset, day: "2026-12-01", new: 0, reviews: 1, preparing: false, opening_order: "standard",
       } });
       if (pathname === "/api/settings/opening-playback") return route.fulfill({ json: { delay_ms: fixture.delayMs ?? 100 } });
-      if (pathname === "/api/tactics/capture-context") return route.fulfill({ json: { dataset } });
+      if (["/api/context", "/api/tactics/capture-context"].includes(pathname)) {
+        return route.fulfill({ json: { dataset: fixture.contextDataset ?? dataset } });
+      }
       if (pathname === "/api/tactics/packs") return route.fulfill({ json: { dataset, revision: "feedback-v1", themes: [] } });
       if (pathname === "/api/tactics/plays/11" && fixture.pack) return route.fulfill({ json: fixture.pack });
       if (pathname === "/api/tactics/packs/hangingPiece" && fixture.openTactics) return route.fulfill({ json: null });
@@ -153,6 +158,41 @@ async function mounted(browser, surface, fixture, test) {
   } finally {
     await context.close();
   }
+}
+
+function writeStudyJournal(page, store, key, value, database = "tempo-study-answer-journal") {
+  return page.evaluate(({ store, key, value, database }) => new Promise((resolve, reject) => {
+    const request = indexedDB.open(database, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("pending");
+      if (database === "tempo-study-answer-journal") request.result.createObjectStore("metadata");
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction(store, "readwrite");
+      tx.objectStore(store).put(value, key);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => reject(tx.error);
+    };
+  }), { store, key, value, database });
+}
+
+function studyJournalEntry({ database, store, key, removed = false }) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(database, 1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const read = db.transaction(store).objectStore(store).get(key);
+      read.onerror = () => { db.close(); reject(read.error); };
+      read.onsuccess = () => { db.close(); resolve(removed ? read.result === undefined : read.result); };
+    };
+  });
+}
+
+function readStudyJournal(page, store, key, database = "tempo-study-answer-journal") {
+  return page.evaluate(studyJournalEntry, { database, store, key });
 }
 
 function openingCard(fen, role = "scheduled") {
@@ -219,6 +259,518 @@ async function trackOpeningMotion(page, checkViewport = false) {
 }
 
 const cases = [
+  ...["next", "another_tab"].map(source => [`matching_answer_after_${source}`, async (browser, surface) => {
+    const held = Promise.withResolvers();
+    const fixture = { card: source === "next" ? null : single(), posts: {
+      "/api/study/next": async route => {
+        await held.promise;
+        fixture.card = single();
+        return route.fulfill({ json: fixture.card });
+      },
+      "/api/study/answer": (route, intent) => {
+        assert.deepEqual(intent, { dataset, attempt: 7, played: "c2b4" });
+        fixture.card = single(singleResult());
+        return route.fulfill({ json: fixture.card.result });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      if (source === "next") await page.waitForFunction(() => [...document.querySelectorAll("button")]
+        .some(button => button.textContent === "Check deck"));
+      else await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      try {
+        await writeStudyJournal(page, "pending", [dataset, 7, "c2b4"],
+          { version: 1, dataset, attempt: 7, action: { kind: "play", move: "c2b4" } });
+      } finally {
+        held.resolve();
+      }
+      if (source === "another_tab") {
+        await button(page, "Reveal answer").click();
+        await page.getByText("A command for this Study decision is already saved.", { exact: false }).waitFor();
+        assert.equal(writes.length, 0, "A competing command must be rejected by journal admission");
+        await button(page, "Retry").click();
+      }
+      await feedback(page, nb4, 0);
+      const answer = ["/api/study/answer", { dataset, attempt: 7, played: "c2b4" }];
+      assert.deepEqual(writes, source === "next" ? [["/api/study/next", { dataset, after: null }], answer] : [answer]);
+    });
+  }]),
+  ...["answer", "puzzle"].map(kind => [`predecessor_${kind}_cannot_replace_a_journaled_decision`, async (browser, surface) => {
+    const held = Promise.withResolvers();
+    const result = kind === "puzzle" ? puzzle(nb4, 0, "Again") : singleResult();
+    const card = kind === "puzzle" ? studyPuzzle(puzzle(nb4)) : single();
+    const endpoint = kind === "puzzle" ? "/api/study/puzzle-move" : "/api/study/answer";
+    const fixture = { card, current: async route => {
+      await held.promise;
+      return route.fulfill({ json: fixture.card });
+    }, posts: {
+      [endpoint]: (route, intent) => {
+        if (intent.played !== null) return route.fulfill({ status: 409, json: { code: "answer_conflict" } });
+        fixture.card = kind === "puzzle" ? studyPuzzle(result) : single(result);
+        return route.fulfill({ json: kind === "puzzle" ? { ...result, before_fen: nb4.fen } : result });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      try {
+        if (kind === "answer") {
+          await writeStudyJournal(page, "pending", [dataset, 7, "reveal"],
+            { version: 1, dataset, attempt: 7, action: { kind: "reveal" } });
+          await page.evaluate(data => localStorage.setItem("tempo.pending-answer.v2", JSON.stringify(data)),
+            { dataset, attempt: 7, played: "c2b4" });
+        } else {
+          await writeStudyJournal(page, "pending", ["study", dataset, "move", 11, 0, "reveal"],
+            { kind: "move", intent: moveIntent() }, "tempo-puzzle-command-journal");
+          await page.evaluate(intent => sessionStorage.setItem("tempo.lichess.v1.study", JSON.stringify({ kind: "move", intent })),
+            moveIntent(0, "c2b4"));
+        }
+      } finally {
+        held.resolve();
+      }
+      await feedback(page, nb4, 0);
+      assert.equal(writes[0][0], endpoint);
+      assert.equal(writes[0][1].played, null, "The previously journaled decision must deliver first");
+    });
+  }]),
+  ["same_opening_action_keeps_the_retained_envelope", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const intent = { dataset, run: card.opening.run, revision: card.opening.revision, action: { kind: "reveal" } };
+    const fixture = { card, posts: {
+      "/api/study/opening-line": (route, posted) => {
+        assert.deepEqual(posted, intent);
+        fixture.card = single(singleResult());
+        return route.fulfill({ json: { ...intent, view: { historical: true } } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "metadata", ["opening-line-v1", dataset, intent.run, intent.revision, "reveal", ""],
+        { version: 1, intent });
+      await button(page, "Reveal answer").click();
+      await feedback(page, nb4, 0);
+      assert.deepEqual(writes, [["/api/study/opening-line", intent]]);
+    });
+  }],
+  ["next_refreshes_context_after_dataset_change", async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const fixture = { card: null, posts: {
+      "/api/study/next": (route, intent) => {
+        if (intent.dataset === dataset) {
+          fixture.contextDataset = replacement;
+          return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+        }
+        assert.equal(intent.dataset, replacement);
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Retry").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes, [["/api/study/next", { dataset, after: null }],
+        ["/api/study/next", { dataset: replacement, after: null }]]);
+      assert.equal(reads.filter(path => path === "/api/context").length, 2);
+    });
+  }],
+  ...[
+    ["answer", "/api/study/answer", single(), "pending", [dataset, 7, "reveal"]],
+    ["puzzle", "/api/study/puzzle-move", studyPuzzle(puzzle(nb4)),
+      "pending", ["study", dataset, "move", 11, 0, "reveal"], "tempo-puzzle-command-journal"],
+    ["opening", "/api/study/opening-line", openingCard(new Chess().fen()),
+      "metadata", ["opening-line-v1", dataset, 7, 0, "reveal", ""]],
+  ].map(([kind, endpoint, card, store, entryKey, database]) => [`stale_${kind}_refreshes_an_empty_current`, async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const held = Promise.withResolvers();
+    const stale = route => route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+    let issued;
+    async function original(route, intent) {
+      if (issued) {
+        assert.deepEqual(intent, issued);
+        return route.fulfill({ status: 409, json: { code: "stale_attempt", error: "This attempt ended" } });
+      }
+      issued = intent;
+      await held.promise;
+      fixture.card = null;
+      fixture.contextDataset = replacement;
+      return stale(route);
+    }
+    const fixture = { card, posts: {
+      [endpoint]: original,
+      "/api/study/answer": (route, intent) => {
+        if (intent.dataset === replacement) {
+          fixture.card = card;
+          return stale(route);
+        }
+        assert.equal(kind, "answer");
+        return original(route, intent);
+      },
+      "/api/study/next": (route, intent) => {
+        assert.equal(intent.dataset, replacement);
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      const first = page.waitForRequest(request => request.url().endsWith(endpoint));
+      let envelope;
+      try {
+        await button(page, "Reveal answer").click();
+        await first;
+        envelope = await readStudyJournal(page, store, entryKey, database);
+        assert.ok(envelope);
+      } finally {
+        held.resolve();
+      }
+      await button(page, "Check deck").click();
+      const reveal = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await reveal.waitFor();
+      assert.deepEqual(await readStudyJournal(page, store, entryKey, database), envelope);
+      const replay = page.waitForResponse(response => response.url().endsWith(endpoint) &&
+        response.request().postDataJSON().dataset === dataset && response.status() === 409);
+      await reveal.click();
+      assert.deepEqual((await replay).request().postDataJSON(), issued);
+      await reveal.waitFor();
+      assert.deepEqual(writes.map(([route]) => route), [endpoint, "/api/study/next", "/api/study/answer", endpoint]);
+      assert.equal(reads.filter(route => route === "/api/context").length, 1);
+    });
+  }]),
+  ["background_handoff_keeps_current_reader_available", async (browser, surface) => {
+    const held = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const fixture = { card: single(), openTactics: true, handoff: async route => {
+      pending.resolve();
+      await held.promise;
+      return route.fulfill({ json: true }).catch(() => {});
+    } };
+    await mounted(browser, surface, fixture, async ({ page, reads }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const deadline = AbortSignal.timeout(4000);
+      try {
+        await Promise.race([pending.promise, new Promise((_, reject) => {
+          deadline.addEventListener("abort", () => reject(new Error("The addressed handoff read did not start")));
+        })]);
+        await button(page, "Tactics").click();
+        await button(page, "Study").click();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.equal(reads.filter(path => path === "/api/study").length, 2);
+      } finally {
+        held.resolve();
+      }
+    });
+  }],
+  ["stale_background_recovery_fences_next", async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const held = Promise.withResolvers();
+    const fixture = { card: single(singleResult()), posts: {
+      "/api/study/answer": async (route, intent) => {
+        if (intent.attempt === 9) {
+          await held.promise;
+          return route.fulfill({ json: singleResult() });
+        }
+        assert.deepEqual(intent, { dataset, attempt: 4, played: null });
+        fixture.card = null;
+        fixture.contextDataset = replacement;
+        return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+      },
+      "/api/study/next": (route, intent) => {
+        assert.deepEqual(intent, { dataset: replacement, after: null });
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Next card").and(page.locator(":enabled")).waitFor();
+      const delivering = page.waitForRequest(request => request.url().endsWith("/api/study/answer") &&
+        request.postDataJSON().attempt === 9);
+      await writeStudyJournal(page, "pending", [dataset, 9, "reveal"],
+        { version: 1, dataset, attempt: 9, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await delivering;
+        await writeStudyJournal(page, "pending", [dataset, 4, "reveal"],
+          { version: 1, dataset, attempt: 4, action: { kind: "reveal" } });
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      } finally {
+        held.resolve();
+      }
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes.map(([route]) => route), ["/api/study/answer", "/api/study/answer", "/api/study/next"]);
+      assert.equal(reads.filter(route => route === "/api/study").length, 2);
+      assert.equal(reads.filter(route => route === "/api/context").length, 1);
+    });
+  }],
+  ["stale_handoff_status_fences_next", async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const fixture = { card: single(singleResult()), handoff: route => {
+      fixture.card = null;
+      fixture.contextDataset = replacement;
+      return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+    }, posts: {
+      "/api/study/next": (route, intent) => {
+        assert.deepEqual(intent, { dataset: replacement, after: null });
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Next card").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes, [["/api/study/next", { dataset: replacement, after: null }]]);
+      assert.equal(reads.filter(route => route === "/api/study/opening-handoff").length, 1);
+      assert.equal(reads.filter(route => route === "/api/context").length, 1);
+    });
+  }],
+  ["late_handoff_status_cannot_send_next_after_stale_foreground_next", async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const oldStatus = Promise.withResolvers();
+    const fixture = { card: single(singleResult()), handoff: async route => {
+      await oldStatus.promise;
+      return route.fulfill({ json: false }).catch(() => {});
+    }, posts: {
+      "/api/study/next": (route, intent) => {
+        if (intent.dataset === dataset && intent.after === 7) {
+          fixture.card = null;
+          fixture.contextDataset = replacement;
+          return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+        }
+        assert.deepEqual(intent, { dataset: replacement, after: null });
+        fixture.card = { ...single(), dataset: replacement };
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Next card").and(page.locator(":enabled")).waitFor();
+      const parked = page.waitForRequest(request => request.url().includes("/api/study/opening-handoff?"));
+      await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await parked;
+        await button(page, "Next card").click();
+        await button(page, "Retry next card").waitFor();
+      } finally {
+        oldStatus.resolve();
+      }
+      await button(page, "Retry next card").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes, [["/api/study/next", { dataset, after: 7 }],
+        ["/api/study/next", { dataset: replacement, after: null }]]);
+      assert.equal(reads.filter(route => route === "/api/context").length, 1);
+    });
+  }],
+  ["queued_leave_keeps_its_dataset_after_replacement", async (browser, surface) => {
+    const background = Promise.withResolvers();
+    const leave = Promise.withResolvers();
+    const fixture = { card: openingCard(new Chess().fen()), posts: {
+      "/api/study/answer": async route => {
+        await background.promise;
+        fixture.card = { ...single(), dataset: "replacement-dataset" };
+        return route.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+      },
+      "/api/study/opening-line": async (route, intent) => {
+        await leave.promise;
+        return route.fulfill({ json: { ...intent, view: null } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Leave line").and(page.locator(":enabled")).waitFor();
+      const pending = page.waitForRequest(request => request.url().endsWith("/api/study/answer"));
+      await writeStudyJournal(page, "pending", [dataset, 4, "reveal"],
+        { version: 1, dataset, attempt: 4, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await pending;
+        const leaving = page.waitForRequest(request => request.url().endsWith("/api/study/opening-line"));
+        await button(page, "Leave line").click();
+        await leaving;
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { value: true, configurable: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        leave.resolve();
+        await page.locator("cg-board").waitFor({ state: "detached" });
+        background.resolve();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      } finally {
+        leave.resolve();
+        background.resolve();
+        await page.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+      }
+      const previous = await readStudyJournal(page, "metadata", ["opening-line-next-v1", dataset]);
+      assert.equal(previous.dataset, dataset);
+      assert.deepEqual(writes.map(([path]) => path), ["/api/study/answer", "/api/study/opening-line"]);
+    });
+  }],
+  ["stale_leave_next_keeps_the_handoff_until_its_dataset_returns", async (browser, surface) => {
+    const replacement = "replacement-dataset";
+    const card = openingCard(new Chess().fen());
+    const { run, revision } = card.opening;
+    const leaveKey = ["opening-line-next-v1", dataset];
+    const stale = route => route.fulfill({
+      status: 409, json: { code: "stale_dataset", error: "Study dataset changed" },
+    });
+    const fixture = { card, handoff: route => {
+      const address = new URL(route.request().url()).searchParams;
+      assert.deepEqual(Object.fromEntries(address), { dataset, run: String(run), revision: String(revision) });
+      return route.fulfill({ json: true });
+    }, posts: {
+      "/api/study/opening-line": (route, intent) => route.fulfill({ json: { ...intent, view: null } }),
+      "/api/study/next": (route, intent) => {
+        assert.deepEqual(intent, { dataset, after: null });
+        fixture.card = { ...single(), dataset: replacement };
+        return stale(route);
+      },
+      "/api/study/answer": (route, intent) => {
+        assert.equal(intent.dataset, replacement);
+        fixture.card = single();
+        return stale(route);
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Leave line").click();
+      await button(page, "Retry").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(await readStudyJournal(page, "metadata", leaveKey), { dataset, run, revision });
+      assert.equal(await readStudyJournal(page, "metadata", ["opening-line-settled-v1", dataset]), undefined);
+      const probed = page.waitForResponse(response => response.url().includes("/api/study/opening-handoff?"));
+      await button(page, "Reveal answer").click();
+      assert.equal((await probed).status(), 200);
+      assert.deepEqual(writes.map(([path]) => path), ["/api/study/opening-line", "/api/study/next", "/api/study/answer"]);
+      assert.equal(reads.filter(route => route === "/api/study").length, 3);
+    });
+  }],
+  ...["dataset", "step"].map(change => [`obsolete_puzzle_delivery_cannot_block_the_replacement_${change}`, async (browser, surface) => {
+    const oldMove = Promise.withResolvers();
+    const background = Promise.withResolvers();
+    const basis = change === "dataset" ? "replacement-dataset" : dataset;
+    const route = change === "dataset" ? nb4 : longer;
+    const step = change === "dataset" ? 0 : 2;
+    const replacement = { ...puzzle(route, step), dataset: basis };
+    const fixture = { card: studyPuzzle(puzzle(longer), longer), posts: {
+      "/api/study/answer": async request => {
+        await background.promise;
+        fixture.card = { ...studyPuzzle(replacement, route), dataset: basis };
+        return request.fulfill({ status: 409, json: { code: "stale_dataset", error: "Study dataset changed" } });
+      },
+      "/api/study/puzzle-move": async (request, intent) => {
+        if (intent.dataset === dataset && intent.step === 0) {
+          await oldMove.promise;
+          return request.fulfill({ status: 503, json: { error: "Old puzzle delivery failed" } }).catch(() => {});
+        }
+        assert.deepEqual(intent, { dataset: basis, play: 11, step, played: null });
+        return request.fulfill({ json: { ...puzzle(route, step, "Again"), dataset: basis, before_fen: replacement.fen } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const revealed = button(page, "Reveal answer").and(page.locator(":enabled"));
+      await revealed.waitFor();
+      const parkedAnswer = page.waitForRequest(request => request.url().endsWith("/api/study/answer"));
+      await writeStudyJournal(page, "pending", [dataset, 4, "reveal"],
+        { version: 1, dataset, attempt: 4, action: { kind: "reveal" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      try {
+        await parkedAnswer;
+        const parkedMove = page.waitForRequest(request => request.url().endsWith("/api/study/puzzle-move"));
+        await revealed.click();
+        await parkedMove;
+        background.resolve();
+        await boardMatches(page, position(route, step));
+        await revealed.waitFor();
+        const failure = page.waitForResponse(response => response.url().endsWith("/api/study/puzzle-move") && response.status() === 503);
+        oldMove.resolve();
+        await failure;
+        await revealed.click();
+        await feedback(page, route, step);
+        assert.equal(await button(page, "Retry").count(), 0);
+        assert.deepEqual(writes.filter(([path, intent]) => path === "/api/study/puzzle-move" &&
+          intent.dataset === basis && intent.step === step), [["/api/study/puzzle-move", { dataset: basis, play: 11, step, played: null }]]);
+      } finally {
+        background.resolve();
+        oldMove.resolve();
+      }
+    });
+  }]),
+  ["single_answer_keeps_the_drop_while_journal_admits", async (browser, surface) => {
+    const fixture = { card: single(), posts: {
+      "/api/study/answer": (route, intent) => {
+        assert.deepEqual(intent, { dataset, attempt: 7, played: "c2b4" });
+        return route.fulfill({ json: singleResult() });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.evaluate(() => {
+        const open = indexedDB.open.bind(indexedDB);
+        const hold = new Promise(resolve => { window.releaseStudyJournal = resolve; });
+        indexedDB.open = (...args) => {
+          const request = open(...args);
+          Object.defineProperty(request, "onsuccess", { set(listener) {
+            request.addEventListener("success", event => { hold.then(() => listener(event)); });
+          } });
+          return request;
+        };
+      });
+      try {
+        await move(page, "c2b4");
+        await button(page, "Reveal answer").and(page.locator(":disabled")).waitFor();
+        await boardMatches(page, position(nb4));
+        assert.equal(writes.length, 0, "Delivery must wait for the journal commit");
+      } finally {
+        await page.evaluate(() => window.releaseStudyJournal());
+      }
+      await feedback(page, nb4, 0);
+      assert.equal(writes.length, 1);
+    });
+  }],
+  ["already_settled_leave_refreshes_the_successor", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    const fixture = { card };
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
+      await button(page, "Leave line").and(page.locator(":enabled")).waitFor();
+      const { run, revision } = card.opening;
+      await writeStudyJournal(page, "metadata", ["opening-line-settled-v1", dataset], { dataset, run, revision });
+      fixture.card = single();
+      await button(page, "Leave line").click();
+      await page.getByText("White to move", { exact: true }).waitFor();
+      assert.deepEqual(writes, []);
+      assert.equal(reads.filter(route => route === "/api/study").length, 2);
+    });
+  }],
+  ["leave_ack_is_newer_than_an_empty_next", async (browser, surface) => {
+    let next = 0;
+    const fixture = { card: null, posts: {
+      "/api/study/next": route => {
+        next += 1;
+        if (next === 1) return route.fulfill({ json: null });
+        if (next === 2) return route.abort();
+        fixture.card = single();
+        return route.fulfill({ json: fixture.card });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Check deck").and(page.locator(":enabled")).waitFor();
+      await writeStudyJournal(page, "metadata", ["opening-line-next-v1", dataset], { dataset, run: 15, revision: 4 });
+      await page.evaluate(() => {
+        const remove = IDBObjectStore.prototype.delete;
+        IDBObjectStore.prototype.delete = function (key) {
+          const request = remove.call(this, key);
+          if (Array.isArray(key) && key[0] === "opening-line-next-v1") this.transaction.abort();
+          return request;
+        };
+        window.dispatchEvent(new Event("focus"));
+      });
+      await page.getByRole("alert").waitFor();
+      assert.equal(writes.length, 2, "The new Leave needs a Next of its own");
+      await button(page, "Retry").click();
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      assert.deepEqual(writes, Array(3).fill(["/api/study/next", { dataset, after: null }]));
+    });
+  }],
+
   ...["normal", "slow", "automatic", "automatic_long", "automatic_glide_change"].map(mode => [`opening_trajectory_${mode}`, async (browser, surface) => {
     const compact = mode === "automatic_long";
     const automatic = mode.startsWith("automatic");
@@ -427,6 +979,13 @@ const cases = [
         gate.resolve();
       }
       await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();
+      // Newer Current remains usable while the older response is being
+      // acknowledged. Reload only after the acknowledgement this case tests.
+      await page.waitForFunction(studyJournalEntry, {
+        database: "tempo-study-answer-journal", store: "metadata",
+        key: ["opening-line-v1", dataset, card.opening.run, card.opening.revision, "reveal", ""],
+        removed: true,
+      });
       assert.equal(writes.length, 1, "Recovery settles the known receipt without posting it again");
       await page.reload();
       await button(page, "Play shown move").and(page.locator(":enabled")).waitFor();

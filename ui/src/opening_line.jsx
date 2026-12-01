@@ -3,7 +3,7 @@ import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
   acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningAction, hasPendingOpeningLeave, isMove,
-  nextOpeningAction, resolveOpeningAction,
+  resolveOpeningAction,
   resolveOpeningLeave, saveOpeningAction,
 } from "./answer-journal.js";
 import { ChessBoard, play, useBoardPlayback } from "./board.jsx";
@@ -25,6 +25,7 @@ const acceptedOpeningLeaves = new Map();
 const resolvedOpeningActions = new Map();
 const openingDeliveries = new Map();
 export const settledOpeningLeave = Symbol("settled opening Leave");
+const staleOpeningDataset = Symbol("stale opening dataset");
 
 const leaveIdentity = ({ dataset, run, revision }) => JSON.stringify([dataset, run, revision]);
 const sameBoard = (a, b) => new Chess(a).fen() === new Chess(b).fen();
@@ -167,7 +168,7 @@ async function postOpeningAction(entry) {
     return openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;
-    return undefined;
+    return error.code === "stale_dataset" ? staleOpeningDataset : undefined;
   }
 }
 
@@ -187,6 +188,10 @@ async function settleOpeningAction(entry, key, recovering) {
     resolvedOpeningActions.set(key, await postOpeningAction(entry));
   }
   const view = resolvedOpeningActions.get(key);
+  if (view === staleOpeningDataset) {
+    resolvedOpeningActions.delete(key);
+    return view;
+  }
   if (view === null) {
     resolvedOpeningActions.delete(key);
     return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
@@ -202,48 +207,38 @@ async function settleOpeningAction(entry, key, recovering) {
   return view?.opening.repertoire_label?.trim() ? view : undefined;
 }
 
-function deliverOpeningAction(entry, recovering = false) {
+export async function deliverOpeningAction(entry, recovering = false, onStaleDataset) {
   const { dataset, run, revision, action } = entry.intent;
   const key = JSON.stringify([dataset, run, revision, action.kind, action.movement ?? ""]);
   let delivery = openingDeliveries.get(key);
   if (!delivery) {
-    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key) : settleOpeningAction(entry, key, recovering);
+    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key)
+      : settleOpeningAction(entry, key, recovering);
     delivery = operation.finally(() => openingDeliveries.delete(key));
     openingDeliveries.set(key, delivery);
   }
-  return delivery;
+  const view = await delivery;
+  if (view !== staleOpeningDataset) return view;
+  onStaleDataset?.(dataset);
+  return undefined;
 }
 
-export async function recoverOpeningLeaveAcknowledgements() {
-  const hadAcceptedLeave = acceptedOpeningLeaves.size > 0;
-  for (const { intent } of acceptedOpeningLeaves.values()) await settleOpeningLeave(intent);
-  return hadAcceptedLeave;
-}
-
-export async function recoverOpeningActions() {
-  let handledLeave = false;
-  let entry;
-  while ((entry = await nextOpeningAction(entry))) {
-    const result = await deliverOpeningAction(entry, true);
-    if (result === null || result === settledOpeningLeave) handledLeave = true;
-  }
-  return handledLeave;
-}
-
-export function openingActionDelivery(intent, card) {
+export function openingActionDelivery(intent, card, onStaleDataset) {
   const { index, phase, prompts, role, guide } = card.opening;
-  const entry = { version: 2, intent, issued: {
+  let entry = { version: 2, intent, issued: {
     index, phase, prompts, role, guide, fen: card.fen,
   } };
   let saved = false;
   return async () => {
     if (!saved) {
-      const status = await saveOpeningAction(entry);
+      const result = await saveOpeningAction(entry);
+      entry = result.saved;
+      const { status } = result;
       if (status === "settled") return settledOpeningLeave;
       if (status === "handoff") return null;
       saved = true;
     }
-    return deliverOpeningAction(entry);
+    return deliverOpeningAction(entry, false, onStaleDataset);
   };
 }
 

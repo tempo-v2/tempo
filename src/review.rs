@@ -941,6 +941,216 @@ mod tests {
     }
 
     #[test]
+    fn tactical_answer_replay_owns_the_cutover_reply() -> Result<()> {
+        for version in [39, 40, 41] {
+            check_tactical_answer_cutover(version)?;
+        }
+        Ok(())
+    }
+
+    fn check_tactical_answer_cutover(version: i32) -> Result<()> {
+        use crate::study::{AnswerAction, AnswerReceipt, AnswerResultV1, Conflict};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::Relaxed},
+        };
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("study-upgrade.sqlite3");
+        let old = db::Database::predecessor(&path, version)?;
+        old.execute("UPDATE metadata SET dataset='fixture'", [])?;
+        let fen = chess::fen(&chess::position("")?);
+        old.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,played_move)
+             VALUES ('a','tactic','First','white',?1,'a','[\"e2e4\"]','d2d4')",
+            [&fen],
+        )?;
+        let v1 = serde_json::to_string(&AnswerReceipt::Versioned {
+            v1: AnswerResultV1 {
+                action: AnswerAction::Play("e2e4".into()),
+                rating: Rating::Good,
+                repeat: RepeatDisposition::None,
+                answers: vec!["e2e4".into()],
+            },
+        })?;
+        let legacy = json!({"rating":"Good","repeat_after":null,
+                            "answers":["e2e4"],"played_in_game":"g1f3"});
+        old.execute(
+            "INSERT INTO attempts(id,card_id,submission,result)
+             VALUES (1,'a',NULL,?1),(2,'a','\"e2e4\"',?2),(3,'a',NULL,NULL),(4,'a',NULL,NULL)",
+            (v1, legacy.to_string()),
+        )?;
+        old.execute("UPDATE study SET active=3", [])?;
+        old.execute("UPDATE opening_playback SET delay_ms=350", [])?;
+        drop(old);
+
+        db::Database::migrate_games(&path)?;
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::open(&path)?;
+        assert_eq!(
+            db.query_row("SELECT delay_ms FROM opening_playback", [], |r| r
+                .get::<_, i64>(0))?,
+            350
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM study_answer_archive", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(study_store::state(&db)?, Some(3));
+        assert_eq!(
+            db.query_row(
+                "SELECT id,issued_answers FROM attempts WHERE issued_answers IS NOT NULL",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )?,
+            (3, "[\"e2e4\"]".into())
+        );
+        db.execute(
+            "UPDATE cards SET played_move='c2c4',answers='[\"d2d4\"]' WHERE id='a'",
+            [],
+        )?;
+        db.execute("UPDATE study SET active=1", [])?;
+        db.flush_prepared_statement_cache();
+        let replay = Arc::new(AtomicBool::new(true));
+        let replay_guard = Arc::clone(&replay);
+        let issuing = Arc::new(AtomicBool::new(false));
+        let issuing_guard = Arc::clone(&issuing);
+        db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "cards",
+                column_name: "answers",
+            } if !issuing_guard.load(Relaxed) => Authorization::Deny,
+            AuthAction::Read {
+                table_name: "attempts",
+                column_name: "issued_answers",
+            } if replay_guard.load(Relaxed) => Authorization::Deny,
+            AuthAction::Read {
+                table_name: "cards",
+                column_name: "played_move",
+            }
+            | AuthAction::Read {
+                table_name: "games" | "mismatches" | "missed_captures",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+
+        let intent = |attempt, played: &str| AnswerIntentV1 {
+            attempt,
+            dataset: "fixture".into(),
+            action: AnswerAction::Play(played.into()),
+        };
+        let changes = db.total_changes();
+        let expected = json!({"rating":"Good","repeat_after":null,"answers":["e2e4"],
+                              "display_move":"e2e4","played_in_game":"d2d4"});
+        assert_eq!(
+            serde_json::to_value(answer(&mut db, intent(1, "e2e4"))?)?,
+            expected
+        );
+        assert_eq!(
+            serde_json::to_value(study_store::current(&db)?)?["result"],
+            expected
+        );
+        assert_eq!(
+            serde_json::to_value(answer(&mut db, intent(2, "e2e4"))?)?["played_in_game"],
+            "g1f3"
+        );
+        assert!(
+            matches!(answer(&mut db, intent(1,"d2d4")), Err(error) if matches!(error.downcast_ref::<Conflict>(), Some(Conflict::Submission)))
+        );
+        assert_eq!(db.total_changes(), changes);
+        replay.store(false, Relaxed);
+        db.flush_prepared_statement_cache();
+        db.execute("UPDATE study SET active=3", [])?;
+        let predecessor = db
+            .prepare(
+                "SELECT a.card_id,coalesce(a.issued_answers,c.answers) FROM attempts a
+             JOIN cards c ON c.id=a.card_id WHERE a.id=?1 AND c.kind='tactic'",
+            )
+            .err();
+        assert!(
+            matches!(predecessor, Some(rusqlite::Error::SqliteFailure(_, Some(message)))
+                if message.contains("cards.answers") && message.contains("prohibited"))
+        );
+        let retained = serde_json::to_value(answer(&mut db, intent(3, "e2e4"))?)?;
+        assert_eq!(retained["rating"], "Good");
+        assert_eq!(retained["played_in_game"], serde_json::Value::Null);
+        db.execute("UPDATE study SET active=4", [])?;
+        let changes = db.total_changes();
+        assert!(
+            matches!(answer(&mut db, intent(4,"d2d4")), Err(error) if matches!(error.downcast_ref::<Conflict>(), Some(Conflict::Attempt)))
+        );
+        assert_eq!(db.total_changes(), changes);
+        issuing.store(true, Relaxed);
+        db.flush_prepared_statement_cache();
+        study_store::issue(&db, Some(("a", "tactic")))?;
+        issuing.store(false, Relaxed);
+        db.flush_prepared_statement_cache();
+        let active = study_store::state(&db)?.unwrap();
+        let fresh = serde_json::to_value(answer(&mut db, intent(active, "d2d4"))?)?;
+        assert_eq!(fresh["rating"], "Good");
+        assert_eq!(fresh["played_in_game"], serde_json::Value::Null);
+        replay.store(true, Relaxed);
+        db.flush_prepared_statement_cache();
+        let changes = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(answer(&mut db, intent(active, "d2d4"))?)?,
+            fresh
+        );
+        assert_eq!(db.total_changes(), changes);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opening_handoff_requires_the_exact_leave_and_reports_only_a_successor() -> Result<()> {
+        use crate::catalog;
+        use serde_json::json;
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("handoff.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name": "Fixture", "color": "white", "route": {"fen": "", "moves": ["e2e4"]}
+            }))?,
+            None,
+        )?;
+        test_day(&mut db)?;
+        let next_command = || Next {
+            after: None,
+            dataset: None,
+        };
+        let view = serde_json::to_value(next(&mut db, next_command())?.unwrap())?;
+        let dataset = view["dataset"].as_str().unwrap().to_string();
+        let run = view["opening"]["run"].as_i64().unwrap();
+        let revision = view["opening"]["revision"].as_i64().unwrap();
+        let step = |revision| opening_line::StepQuery {
+            dataset: dataset.clone(),
+            run,
+            revision,
+        };
+        let status = db::interactive::study::opening_handoff(path);
+        assert!(status.execute(step(revision)).await.is_err());
+        let leave = opening_line::Command {
+            dataset: dataset.clone(),
+            run,
+            revision,
+            action: json!({"kind":"leave"}),
+        };
+        let reply = opening_command(&mut db, leave)?;
+        assert!(reply["view"].is_null());
+        assert!(status.execute(step(revision + 1)).await.is_err());
+        assert_eq!(status.execute(step(revision)).await?, b"false");
+        assert!(next(&mut db, next_command())?.is_some());
+        assert_eq!(status.execute(step(revision)).await?, b"true");
+        Ok(())
+    }
+
+    #[test]
     fn next_uses_the_same_contextual_exercise_for_fresh_retained_and_retry_targets() -> Result<()> {
         use crate::catalog;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};

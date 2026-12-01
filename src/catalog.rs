@@ -1052,13 +1052,8 @@ pub enum GameTacticQualification {
     Absent,
     Published,
     Kept,
-    Narrowed {
-        card: String,
-        previous_answers: Vec<String>,
-    },
-    Removed {
-        card: String,
-    },
+    Narrowed,
+    Removed { card: String },
 }
 
 /// Apply already-qualified catalog content. The caller routes any addressed
@@ -1131,10 +1126,7 @@ pub fn qualify_game_tactic(
         "UPDATE cards SET answers=?2 WHERE id=?1",
         params![id, serde_json::to_string(&route.moves)?],
     )?;
-    Ok(GameTacticQualification::Narrowed {
-        card: id,
-        previous_answers: original,
-    })
+    Ok(GameTacticQualification::Narrowed)
 }
 
 /// Interpret the existing single-active-reply policy for Games. Missing or
