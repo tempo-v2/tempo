@@ -206,8 +206,11 @@ async function deliverAnswer(intent, fen, onStaleDataset) {
       await resolveAnswer(intent);
       return null;
     }
-    if (!["stale_dataset", "stale_attempt", "answer_conflict"].includes(error.code)) throw error;
-    if (error.code === "stale_dataset") onStaleDataset?.(intent.dataset);
+    if (error.code === "stale_dataset") {
+      onStaleDataset?.(intent.dataset);
+      return null;
+    }
+    if (!["stale_attempt", "answer_conflict"].includes(error.code)) throw error;
   }
   // A failed journal cleanup can cause an exact replay. Acceptance stays authoritative.
   void resolveAnswer(intent).catch(() => {});
@@ -413,7 +416,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       view = await requestNext({ after: null, dataset: leave.dataset });
     } catch (error) {
       if (error.code !== "stale_dataset") throw error;
-      void cleanHandoff(leave);
+      attemptedHandoff.current = null;
       retry.current = resumeStudy;
       throw error;
     }
@@ -559,7 +562,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
       if (mounted.current && recoveryBasis.current === dataset) setRecoveryError(failure);
       if (mounted.current && recoveryRequested.current) {
         recoveryRequested.current = false;
-        queueMicrotask(() => { void recoverOtherCommands(); });
+        if (!failure || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });
       }
     }
   });
@@ -613,11 +616,16 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
     let saved;
     run(async () => {
       if (!saved) {
-        saved = await saveAnswer(intent);
+        if (played) setSubmitted({ key: attemptKey, move: played });
+        try {
+          saved = await saveAnswer(intent);
+        } catch (error) {
+          setSubmitted(current => current?.key === attemptKey ? null : current);
+          throw error;
+        }
         if (played) {
           const board = new Chess(card.fen);
           sounds.play(moveCue(play(board, played), board));
-          setSubmitted({ key: attemptKey, move: played });
         }
       }
       const result = await deliverAnswer(saved, card.fen, invalidateDataset);
@@ -668,17 +676,17 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
           showCard(null);
           setLoaded(false);
           setQueuedNext({ leave: intent });
-        } else if (view === undefined) {
+        } else if (view === undefined || view === settledOpeningLeave) {
           retry.current = () => refreshOpening(studyDecision(card));
           await retry.current();
         } else {
-          await adoptView(view === settledOpeningLeave ? null : view);
+          await adoptView(view);
         }
       });
     }}>
     {error && <div role="alert">{error.message} {retryControl}</div>}
   </OpeningLineBoard>;
-  if (card?.activity_mode === "full_line") return <PuzzleBoard key={card.puzzle.play} view={card.puzzle} scope="study" sounds={sounds}
+  if (card?.activity_mode === "full_line") return <PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds}
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
     onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}
@@ -702,6 +710,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false }) {
   const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color}
     identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
     lastMove={lastMove} shapes={feedback?.shapes ?? []} promotionTarget={promotionTarget}
+    retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
   return <ExerciseLayout label="Study" board={board}>

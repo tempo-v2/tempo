@@ -892,12 +892,8 @@ mod tests {
             source: None,
         })?;
         let tactic = crate::catalog::apply_tactic(&db, &tactic)?;
-        let other: i64 = db.query_row(
-            "INSERT INTO attempts(card_id) VALUES(?1) RETURNING id",
-            [&tactic],
-            |r| r.get(0),
-        )?;
-        db.execute("UPDATE study SET active=?1 WHERE singleton=1", [other])?;
+        study_store::issue(&db, Some((&tactic, "tactic")))?;
+        let other = study_store::state(&db)?.expect("issued tactic");
         let active = study_store::state(&db)?;
         let r1 = submit(&mut db, &first)?["receipt"].clone();
         let accepted = r1["accepted_at"].as_i64().unwrap();
