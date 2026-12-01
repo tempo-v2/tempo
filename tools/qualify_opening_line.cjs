@@ -20,7 +20,7 @@ const piano = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "
 const knights = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5", "e1g1", "d7d6", "b1c3"];
 const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6", "c1e3"];
 const exercisePath = "**/api/study/opening-line";
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery"];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "drill"];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -152,13 +152,15 @@ async function ready(page, label) {
   await page.waitForFunction(() => [...document.querySelectorAll("button")]
     .some(button => button.textContent === "Reveal answer" && !button.disabled));
 }
-async function move(page, movement, mobile) {
+async function move(page, movement, mobile, black = false) {
   const board = page.locator("cg-board");
   await board.scrollIntoViewIfNeeded();
   const box = await board.boundingBox();
   for (const square of [movement.slice(0, 2), movement.slice(2, 4)]) {
-    const x = box.x + (square.charCodeAt(0) - 97 + .5) * box.width / 8;
-    const y = box.y + (8.5 - Number(square[1])) * box.height / 8;
+    const file = square.charCodeAt(0) - 97;
+    const rank = Number(square[1]) - 1;
+    const x = box.x + ((black ? 7 - file : file) + .5) * box.width / 8;
+    const y = box.y + ((black ? rank : 7 - rank) + .5) * box.height / 8;
     if (mobile) await page.touchscreen.tap(x, y);
     else await page.mouse.click(x, y);
   }
@@ -202,7 +204,7 @@ async function cleanControls(page) {
 }
 
 async function journey(browser, name, mobile) {
-  await fixture(name, mobile, async ({ origin, database, route, seed, initial }) => {
+  await fixture(name, mobile, async ({ origin, database, route, seed, initial, api }) => {
     const context = await browser.newContext(mobile
       ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }
       : { viewport: { width: 1280, height: 900 } });
@@ -225,6 +227,58 @@ async function journey(browser, name, mobile) {
     try {
       await page.goto(origin);
       await page.getByRole("heading", { name: "Opening line", exact: true }).waitFor();
+      if (name === "drill") {
+        await button(page, "Drill").click();
+        await page.getByRole("button", {name: /Context qualification.*white/}).click();
+        await page.getByText("Your move.", { exact: true }).waitFor();
+        const before = snapshot(database);
+        await move(page, "d2d4", false);
+        await page.getByText("Try again.", { exact: true }).waitFor();
+        await sameBoard(page, new Chess());
+        await button(page, "Show move").click();
+        await page.getByText("Play e4", { exact: true }).waitFor();
+        let lost;
+        await page.route("**/api/drill/move", async intercepted => {
+          const accepted = await intercepted.fetch();
+          assert.equal(accepted.status(), 200);
+          lost = { command: intercepted.request().postDataJSON(), view: await accepted.json() };
+          await intercepted.abort();
+        }, { times: 1 });
+        await move(page, route[0], false);
+        await button(page, "Retry").waitFor();
+        const replayed = page.waitForResponse(response => response.url().endsWith("/api/drill/move"));
+        await button(page, "Retry").click();
+        const recovered = await replayed;
+        assert.deepEqual(recovered.request().postDataJSON(), lost.command);
+        assert.deepEqual(await recovered.json(), lost.view);
+        for (const ply of [2, 4, 6]) {
+          await sameBoard(page, position(route, ply));
+          await move(page, route[ply], false);
+        }
+        await page.getByText("Line complete", { exact: true }).waitFor();
+        await sameBoard(page, new Chess());
+        assert.deepEqual(snapshot(database), before);
+        // A queued but unintroduced root cuts off even introduced descendants.
+        sqlite(database, "con.execute('DELETE FROM learning WHERE card_id=?',(v[0],))\nprint('null')", [seed.prefix[0]]);
+        await button(page, "Restart line").click();
+        await page.getByText("Introduce an opening move in Study to start drilling this repertoire.").waitFor();
+        const black = await api("openings", { name: "Black drill", color: "black", route: { fen: "", moves: ["e2e4","c7c5"] } });
+        await api("openings", { name: "Queen pawn", color: "black", source_opening: black.id, route: { fen: "", moves: ["d2d4","d7d5"] } });
+        sqlite(database, "con.execute(\"INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE color='black' AND kind='opening'\")\nprint('null')");
+        await button(page, "Stop").click();
+        const blackStart = page.waitForResponse(r => r.url().endsWith("/api/drill/start"));
+        await page.getByRole("button", {name: /\(black\)/}).click();
+        const blackView = await (await blackStart).json();
+        assert.equal(blackView.color, "black");
+        assert.ok(["d2d4","e2e4"].includes(blackView.last_move));
+        await sameBoard(page, position([blackView.last_move]));
+        await move(page, blackView.last_move === "d2d4" ? "d7d5" : "c7c5", false, true);
+        await page.getByText("Line complete", { exact: true }).waitFor();
+        await button(page, "Stop").click();
+        await page.getByRole("button", {name: /Context qualification.*white/}).waitFor();
+        assert.deepEqual(faults, []);
+        return;
+      }
       await cleanControls(page);
       if (name === "unknown-prefix") {
         await ready(page, "Recall · a miss schedules a review");
@@ -314,6 +368,7 @@ async function journey(browser, name, mobile) {
   let passed = 0;
   try {
     for (const mobile of [false, true]) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
+      if (name === "drill" && mobile) continue;
       await journey(browser, name, mobile);
       passed++;
       console.log(`PASS ${mobile ? "private-mobile" : "desktop"}: ${name}`);

@@ -9,6 +9,9 @@ mod daily_openings;
 mod daily_plan;
 mod daily_store;
 mod db;
+mod drill;
+mod drill_routes;
+mod drill_signals;
 mod full_line;
 mod full_line_store;
 mod game_feedback;
@@ -85,6 +88,13 @@ type ApiResult = std::result::Result<Json<Value>, ApiError>;
 struct ApiError(anyhow::Error);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(e) = self.0.downcast_ref::<drill::Conflict>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":e.code(), "error":e.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<opening_line::ContextUnavailable>() {
             return (
                 StatusCode::CONFLICT,
@@ -1099,6 +1109,7 @@ async fn wait_for_shutdown(mut signal: tokio::sync::watch::Receiver<bool>) {
 
 fn router(path: &Path, port: u16, app: App) -> Router {
     common_routes(&app)
+        .merge(drill::routes())
         .route("/api/coverage", post(http_analysis::start_coverage))
         .route("/api/coverage/{id}", get(http_analysis::coverage_report))
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))

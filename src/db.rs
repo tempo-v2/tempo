@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 38;
+pub(crate) const SCHEMA: i32 = 39;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const OPENING_PLAYBACK: &str = include_str!("opening_playback.sql");
 const OPENING_ROUTE_COMPLETION: &str = include_str!("opening_route_completion.sql");
@@ -15,6 +15,11 @@ const DAILY_GAME_SYNC: &str = include_str!("daily_game_sync.sql");
 const TACTIC_SOURCE_UPGRADE: &str = "ALTER TABLE tactics ADD COLUMN source_url TEXT;";
 const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind TEXT
     NOT NULL DEFAULT 'review' CHECK(assessment_kind IN ('review','external_opening_miss'));";
+
+fn upgrade_drill(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("drill_routes.sql"))?;
+    crate::drill_signals::upgrade(db)
+}
 
 pub struct Database;
 
@@ -64,7 +69,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=37).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=38).contains(&version), "Unsupported test predecessor");
         Self::create(path, version)
     }
 
@@ -123,6 +128,9 @@ impl Database {
         }
         if version >= 38 {
             upgrade_captured_tactic_retirement(&db)?;
+        }
+        if version >= 39 {
+            upgrade_drill(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -245,7 +253,10 @@ impl Database {
             if version < 37 {
                 upgrade_study_boundary(&tx)?;
             }
-            upgrade_captured_tactic_retirement(&tx)?;
+            if version < 38 {
+                upgrade_captured_tactic_retirement(&tx)?;
+            }
+            upgrade_drill(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -315,6 +326,7 @@ impl Database {
         tx.execute_batch(APPROVED_OPENING_EDITS)?;
         upgrade_study_boundary(&tx)?;
         upgrade_captured_tactic_retirement(&tx)?;
+        upgrade_drill(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

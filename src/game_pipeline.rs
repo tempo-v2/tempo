@@ -179,7 +179,7 @@ pub struct Mismatch<'a> {
 }
 
 pub fn write_mismatch(db: &Connection, miss: Mismatch<'_>) -> Result<()> {
-    db.execute(
+    let inserted = db.execute(
         "INSERT OR IGNORE INTO mismatches VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
             miss.game,
@@ -191,6 +191,15 @@ pub fn write_mismatch(db: &Connection, miss: Mismatch<'_>) -> Result<()> {
             miss.detector_version
         ],
     )?;
+    if inserted == 1 && miss.detector_version == crate::scanner::REPERTOIRE_VERSION {
+        crate::games::miss_counts::record_new(
+            db,
+            miss.game,
+            miss.ply,
+            miss.repertoire,
+            miss.answer_version,
+        )?;
+    }
     Ok(())
 }
 

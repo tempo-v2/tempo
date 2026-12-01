@@ -1,0 +1,28 @@
+-- One sorted path per active authored line. A prefix range has the same
+-- lookup cost for one continuation and for thousands sharing its first moves.
+ALTER TABLE openings ADD COLUMN drill_root TEXT AS (json_extract(canonical_route,'$.fen'));
+ALTER TABLE openings ADD COLUMN drill_path TEXT AS (json_extract(canonical_route,'$.moves'));
+CREATE INDEX drill_authored_prefix ON openings(repertoire_id,color,drill_root,drill_path)
+WHERE archived=0 AND alias_of IS NULL;
+
+-- Learning's introduction sequence pins membership across a repetition.
+-- Reviews update learning in place and never advance this sequence.
+CREATE TABLE opening_introduction_order (
+ sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+ card TEXT NOT NULL UNIQUE REFERENCES learning(card_id) ON DELETE CASCADE,
+ version TEXT NOT NULL
+) STRICT;
+INSERT INTO opening_introduction_order(card,version)
+SELECT c.id,c.answer_version FROM learning l JOIN cards c ON c.id=l.card_id
+WHERE c.kind='opening';
+CREATE TRIGGER record_opening_introduction AFTER INSERT ON learning
+WHEN (SELECT kind FROM cards WHERE id=new.card_id)='opening' BEGIN
+ INSERT INTO opening_introduction_order(card,version)
+ SELECT id,answer_version FROM cards WHERE id=new.card_id;
+END;
+CREATE TABLE opening_introduction_resets(repertoire TEXT PRIMARY KEY,revision INTEGER NOT NULL) STRICT;
+CREATE TRIGGER record_opening_reset BEFORE DELETE ON learning
+WHEN (SELECT kind FROM cards WHERE id=old.card_id)='opening' BEGIN
+ INSERT INTO opening_introduction_resets SELECT repertoire_id,1 FROM cards WHERE id=old.card_id
+ ON CONFLICT(repertoire) DO UPDATE SET revision=revision+1;
+END;

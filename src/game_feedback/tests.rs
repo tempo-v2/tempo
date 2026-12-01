@@ -612,3 +612,60 @@ fn coalesces_before_admission_and_keeps_import_capacity_separate() -> Result<()>
     )?;
     Ok(())
 }
+
+#[test]
+fn drill_signal_requires_exact_route_and_current_reply_including_backfill() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut db = Database::init(&temp.path().join("drill"))?;
+    let pair = Pair {
+        game: game(&db, "1. Nf3 Nf6 2. g3 g6 3. d4")?,
+        repertoire: opening(
+            &db,
+            "Flank",
+            "white",
+            &["g1f3", "g8f6", "g2g3", "g7g6", "f1g2"],
+        )?,
+    };
+    complete(&mut db, &pair)?;
+    let count =
+        |db: &Connection, path: &[&str]| -> Result<u64> {
+            let prefix = path.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+            Ok(crate::drill_signals::branches(
+                db,
+                &pair.repertoire,
+                "",
+                &prefix,
+                &["g7g6".to_owned()],
+            )?[0]
+                .misses)
+        };
+    let matching = ["g1f3", "g8f6", "g2g3"];
+    let transposed = ["g2g3", "g8f6", "g1f3"];
+    assert_eq!(count(&db, &matching)?, 1);
+    assert_eq!(count(&db, &transposed)?, 0);
+    // Recompare this archived game after an independent edit of the repertoire.
+    db.execute(
+        "UPDATE cards SET answers=answers WHERE repertoire_id=?1",
+        [&pair.repertoire],
+    )?;
+    complete(&mut db, &pair)?;
+    assert_eq!(count(&db, &matching)?, 1);
+    db.execute_batch("DROP TABLE drill_game_misses")?;
+    games::miss_counts::upgrade(&db)?;
+    assert_eq!(count(&db, &matching)?, 1);
+    assert_eq!(count(&db, &transposed)?, 0);
+    let version = chess::id(&["answer-v1", "f1g2"]);
+    db.execute(
+        "UPDATE cards SET opening_retired=1 WHERE repertoire_id=?1 AND answer_version=?2",
+        (&pair.repertoire, &version),
+    )?;
+    assert_eq!(count(&db, &matching)?, 0);
+    db.execute(
+        "UPDATE cards SET opening_retired=0 WHERE repertoire_id=?1 AND answer_version=?2",
+        (&pair.repertoire, &version),
+    )?;
+    assert_eq!(count(&db, &matching)?, 1);
+    change_expected_move(&db, &pair.repertoire, "f1g2", "d2d4")?;
+    assert_eq!(count(&db, &matching)?, 0);
+    Ok(())
+}

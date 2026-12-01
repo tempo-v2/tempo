@@ -1,0 +1,104 @@
+//! Games' addressed count of archived, versioned learner departures.
+use crate::{game_ir::Mainline, scanner::REPERTOIRE_VERSION};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+// The archive's ply identifies a unique prefix length within a canonical game.
+// Prefixes use canonical UCI and the four position-bearing FEN fields.
+fn position_fields(fen: &str) -> &str {
+    fen.rsplitn(3, ' ').last().unwrap_or(fen)
+}
+
+pub(crate) fn prefix_key(
+    root: &str,
+    moves: impl IntoIterator<Item = impl AsRef<str>>,
+) -> blake3::Hasher {
+    let mut hash = blake3::Hasher::new();
+    hash.update(position_fields(root).as_bytes());
+    for item in moves {
+        hash.update(b" ");
+        hash.update(item.as_ref().as_bytes());
+    }
+    hash
+}
+
+pub fn upgrade(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE drill_game_misses (
+        repertoire TEXT NOT NULL, prefix BLOB NOT NULL, answer_version TEXT NOT NULL,
+        games INTEGER NOT NULL CHECK(games > 0),
+        PRIMARY KEY(repertoire,prefix,answer_version)
+    ) STRICT, WITHOUT ROWID;",
+    )?;
+    // Offline migration under the installation lock. Stream one mismatch at a time.
+    let mut stmt = db.prepare(
+        "SELECT m.ply,m.repertoire_id,m.answer_version,g.game_ir
+        FROM mismatches m JOIN games g ON g.id=m.game_id
+        WHERE m.detector_version=?1 AND m.ply>0",
+    )?;
+    let mut rows = stmt.query([REPERTOIRE_VERSION])?;
+    while let Some(row) = rows.next()? {
+        record(
+            db,
+            row.get(0)?,
+            row.get_ref(1)?.as_str()?,
+            row.get_ref(2)?.as_str()?,
+            row.get_ref(3)?.as_blob()?,
+        )?;
+    }
+    Ok(())
+}
+
+/// Called only when Games inserted a new canonical game/ply/version observation.
+pub fn record_new(
+    db: &Connection,
+    game: &str,
+    ply: usize,
+    repertoire: &str,
+    version: &str,
+) -> Result<()> {
+    if ply == 0 {
+        return Ok(());
+    }
+    let bytes: Vec<u8> = db.query_row("SELECT game_ir FROM games WHERE id=?1", [game], |row| {
+        row.get(0)
+    })?;
+    record(db, ply, repertoire, version, &bytes)
+}
+
+fn record(
+    db: &Connection,
+    ply: usize,
+    repertoire: &str,
+    version: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let mainline = Mainline::decode(bytes)?;
+    let mut moves = mainline.moves();
+    let key = prefix_key(mainline.start(), moves.by_ref().take(ply)).finalize();
+    ensure!(
+        moves.next().is_some(),
+        "Archived mismatch lies beyond the game"
+    );
+    db.prepare_cached(
+        "INSERT INTO drill_game_misses VALUES(?1,?2,?3,1)
+        ON CONFLICT(repertoire,prefix,answer_version) DO UPDATE SET games=games+1",
+    )?
+    .execute(params![repertoire, key.as_bytes(), version])?;
+    Ok(())
+}
+
+pub(crate) fn count(
+    db: &Connection,
+    repertoire: &str,
+    prefix: &blake3::Hasher,
+    opponent: &str,
+    answer_version: &str,
+) -> Result<u64> {
+    let key = prefix
+        .clone()
+        .update(b" ")
+        .update(opponent.as_bytes())
+        .finalize();
+    Ok(db.prepare_cached("SELECT games FROM drill_game_misses WHERE repertoire=?1 AND prefix=?2 AND answer_version=?3")?
+        .query_row(params![repertoire,key.as_bytes(),answer_version],|row|row.get(0)).optional()?.unwrap_or(0))
+}
