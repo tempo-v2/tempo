@@ -31,7 +31,7 @@ const exercisePath = "**/api/study/opening-line";
 const studyEditCases = ["study-edit", "study-edit-untitled", "study-edit-renamed", "study-edit-issued", "study-edit-unmissed",
   "study-edit-late-receipt", "study-edit-shared"];
 const sharedEditCases = ["study-edit-shared", "edit-line-shared"];
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", "edit-line-shared", "repertoire-library", ...studyEditCases];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", "edit-line-shared", "edit-move-review", "repertoire-library", ...studyEditCases];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -123,7 +123,7 @@ async function fixture(name, mobile, run, binary = candidate) {
   const env = { ...process.env };
   delete env.TEMPO_LEAN_WEB_ORIGIN;
   delete env.TEMPO_LEAN_WEB_TAILSCALE_LOGIN;
-  const privateSurface = mobile && name !== "repertoire-library";
+  const privateSurface = mobile && !["repertoire-library", "edit-move-review"].includes(name);
   if (privateSurface) Object.assign(env, {
     TEMPO_LEAN_WEB_ORIGIN: "https://lean.example.ts.net:10000",
     TEMPO_LEAN_WEB_TAILSCALE_LOGIN: "owner@example.com",
@@ -166,7 +166,8 @@ async function fixture(name, mobile, run, binary = candidate) {
     await api("settings/new-openings", { paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0 });
     const blackArrival = name === "retained-arrival";
     if (blackArrival) await api("settings/opening-playback", { delay_ms: 750 });
-    const route = blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy
+    const route = name === "edit-move-review" ? [...piano.slice(0, 4), "d2d3", "g8f6", "f1e2"]
+      : blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy
       : studyEditCases.includes(name) && !sharedEditCases.includes(name) ? piano.slice(0, 7) : piano;
     const saved = await api("openings", {
       name: "Context qualification", color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
@@ -448,6 +449,90 @@ async function journey(browser, name, mobile) {
       if (view?.kind === "opening" && view.activity_mode !== "opening_line") wrongViews.push(view);
     });
     try {
+      if (name === "edit-move-review") {
+        const [original] = await api(bookPath + "/lines");
+        const sibling = ["e2e4", "e7e5", "g1f3", "g8f6", "f1c4"];
+        await api("openings", {
+          name: "Petrov Bishop Setup", color: "white", route: { fen: "", moves: sibling },
+          destination: { kind: "existing", repertoire_id: original.repertoire_id },
+        });
+        const reviewBoard = position(route, 4);
+        const fen = reviewBoard.fen();
+        const requests = { engine: 0, similarity: 0, masters: 0, edits: [] };
+        const heldEngine = Promise.withResolvers();
+        await page.route("**/api/openings/engine-moves", async intercepted => {
+          if (++requests.engine === 1) await heldEngine.promise;
+          const body = intercepted.request().postDataJSON();
+          assert.deepEqual(body, { fen, scored: true });
+          const lines = reviewBoard.moves({ verbose: true }).map(({ lan }) => ({
+            first_move: lan, score: { kind: "centipawns", white: lan === "d2d3" ? -8 : -50 },
+          })).filter(line => line.first_move !== "f1c4");
+          lines.unshift({ first_move: "f1c4", score: { kind: "centipawns", white: 60 } });
+          await intercepted.fulfill({ json: { status: "evaluated", engine: "Stockfish", depth: 10, lines } });
+        });
+        await page.route("**/api/openings/similar-moves", intercepted => {
+          requests.similarity++;
+          return intercepted.continue();
+        });
+        await page.route("https://explorer.lichess.ovh/masters?*", async intercepted => {
+          const url = new URL(intercepted.request().url());
+          assert.equal(url.searchParams.get("fen"), fen);
+          assert.equal(url.searchParams.get("topGames"), "0");
+          assert.equal(intercepted.request().headers().cookie, undefined);
+          if (++requests.masters === 1) return intercepted.abort();
+          await intercepted.fulfill({
+            headers: { "Access-Control-Allow-Origin": "*" },
+            json: { moves: [
+              { uci: "f1c4", white: 20, draws: 20, black: 60 },
+              { uci: "d2d3", white: 5, draws: 0, black: 0 },
+            ] },
+          });
+        });
+        await page.route("**/api/openings/edit", intercepted => {
+          requests.edits.push(intercepted.request().postDataJSON());
+          return intercepted.continue();
+        });
+        try {
+          await page.goto(origin);
+          await button(page, "Openings").click();
+          await button(page, "Browse moves in Context qualification (white)").click();
+          await button(page, "Edit line Context qualification").click();
+          await page.getByLabel("Board position").selectOption({ label: "After 2... Nc6" });
+          assert.deepEqual(requests, { engine: 0, similarity: 0, masters: 0, edits: [] });
+          await button(page, "Review 3. d3").click();
+          const review = page.getByRole("region", { name: "Move review" });
+          await review.getByRole("heading", { name: "Review 3. d3" }).waitFor();
+          await sameBoard(page, reviewBoard);
+          await button(review, "Load Masters games").click();
+          await button(review, "Retry Masters games").click();
+          await review.getByText("100 · 20.0% / 20.0% / 60.0%", { exact: true }).waitFor();
+          await review.getByText("5 · 100.0% / 0.0% / 0.0%", { exact: true }).waitFor();
+          assert.equal(await button(review, "Preview Bc4 instead").count(), 0);
+          const savedRow = review.getByRole("row").filter({ hasText: "d3 (saved)" });
+          assert.equal(await savedRow.getByRole("cell").nth(1).textContent(), "—",
+            "The position under review cannot count as evidence from another saved position");
+          heldEngine.resolve();
+          await review.getByText("Suggested move · Bc4").waitFor();
+          await review.getByRole("row").filter({ hasText: "Bc4 (suggested)" }).getByText("+0.60", { exact: true }).waitFor();
+          assert.deepEqual(requests, { engine: 1, similarity: 1, masters: 2, edits: [] });
+          await button(review, "Preview Bc4 instead").click();
+          assert.equal(await page.getByLabel("Line moves").inputValue(), "1. e4 e5 2. Nf3 Nc6 3. Bc4");
+          assert.deepEqual(requests.edits, []);
+          await button(page, "Save changes").click();
+          await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+          const rows = await api(bookPath + "/lines");
+          assert.deepEqual(rows.find(line => line.name === original.name).route.moves, [...route.slice(0, 4), "f1c4"]);
+          assert.deepEqual(rows.find(line => line.name === "Petrov Bishop Setup").route.moves, sibling);
+          assert.equal(requests.edits.length, 1);
+          assert.equal(requests.edits[0].line_id, original.id);
+          assert.equal(requests.edits[0].kind, "replace_reply");
+          assert.deepEqual(snapshot(database), initial);
+          assert.deepEqual(faults, []);
+        } finally {
+          heldEngine.resolve();
+        }
+        return;
+      }
       if (name === "edit-line-shared") {
         const original = (await api(bookPath + "/lines")).find(line => line.name === "Transposed line");
         const posts = [];
@@ -1730,11 +1815,11 @@ print('null')`, promotion.id);
     }
     const mobileModes = process.env.TEMPO_QUALIFY_DESKTOP_ONLY === "1" ? [false] : [false, true];
     for (const mobile of mobileModes) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
-      if (mobile && process.env.TEMPO_QUALIFY_LOCAL_ONLY === "1" && name !== "repertoire-library") continue;
+      if (mobile && process.env.TEMPO_QUALIFY_LOCAL_ONLY === "1" && !["repertoire-library", "edit-move-review"].includes(name)) continue;
       if (mobile && ["edit-line", "edit-line-shared", ...studyEditCases].includes(name)) continue;
       await journey(browser, name, mobile);
       passed++;
-      console.log(`PASS ${mobile ? (name === "repertoire-library" ? "local-mobile" : "private-mobile") : "desktop"}: ${name}`);
+      console.log(`PASS ${mobile ? (["repertoire-library", "edit-move-review"].includes(name) ? "local-mobile" : "private-mobile") : "desktop"}: ${name}`);
     }
   } finally {
     await browser.close();

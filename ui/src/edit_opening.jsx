@@ -4,6 +4,7 @@ import { api, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
+import { LineMoveReview } from "./line_move_review.jsx";
 import { readOpeningJournal, retryOpeningCleanup, settleOpeningJournal, useOpeningJournal } from "./opening_journal.js";
 
 function moveLabels(game) {
@@ -224,6 +225,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const [promotionTarget, setPromotionTarget] = useState(null);
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
   const [cursor, setCursor] = useState(initialPly);
+  const [reviewing, setReviewing] = useState(false);
   const [draft, setDraft] = useState(() => parseMoves(line, previous.join(" "), initialPly));
   const [attempt, setAttempt] = useState(null);
   const [pendingCommand, setPendingCommand] = useState(null);
@@ -253,11 +255,15 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const firstChanged = difference < 0 ? moves.length : difference;
   const locked = Boolean(issue || saving || attempt);
   const playing = !locked && (!focused || ply === initialPly) && (!replacement || ply <= replacement.ply);
+  const history = game.history({ verbose: true });
+  const reviewPly = !focused && !changed && !locked
+    ? history.findLastIndex((move, index) => index <= ply && index >= line.start_at && move.color === line.color[0])
+    : -1;
   function comparison(labels) {
     return <>{labels.slice(0, firstChanged).join(" ")}{" "}
       <mark>{labels.slice(firstChanged).join(" ")}</mark></>;
   }
-  function change(value) { setCursor(null); setDraft(parseMoves(line, value, initialPly)); setFailure(""); }
+  function change(value) { setReviewing(false); setCursor(null); setDraft(parseMoves(line, value, initialPly)); setFailure(""); }
   function finish(result, entry) {
     if (!mounted.current) return;
     const route = entry.command.kind === "edit_route" ? { ...line.route, moves: entry.command.moves } : undefined;
@@ -310,7 +316,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const positionControls = focused ? (ply > initialPly &&
     <button disabled={locked} onClick={() => setCursor(initialPly)}>Choose another move</button>) : <>
     {!issue && <label>Board position<select value={ply} disabled={locked}
-      onChange={event => setCursor(Number(event.target.value))}>
+      onChange={event => { setReviewing(false); setCursor(Number(event.target.value)); }}>
       {line.start_at === 0 && <option value={0}>Starting position</option>}
       {game.history({ verbose: true }).map((move, index) => index + 1 >= line.start_at &&
         <option value={index + 1} key={index}>After {move.before.split(" ")[5]}{move.color === "w" ? ". " : "... "}{move.san}</option>)}
@@ -325,6 +331,13 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
       {desktop && <h2>{line.name}</h2>}
       <div ref={setPromotionTarget} />
       {positionControls}
+      {reviewPly >= 0 && <button type="button" aria-expanded={reviewing} onClick={() => {
+        setCursor(reviewPly);
+        setReviewing(!reviewing);
+      }}>{reviewing ? "Close move review" : "Review " + previous[reviewPly]}</button>}
+      {reviewing && reviewPly === ply && reviewPly >= 0 &&
+        <LineMoveReview key={reviewPly} board={board} label={previous[reviewPly]} saved={moves[reviewPly]}
+          repertoire={line.repertoire_id} color={line.color} onUse={chooseMove} />}
       <label>Line moves<textarea value={text} disabled={Boolean(saving || attempt)} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
       <p>{focused ? "Choose a new repertoire move on the board or edit it in the notation."

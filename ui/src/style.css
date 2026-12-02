@@ -332,3 +332,9 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
   display: grid;
   gap: 0.25rem;
 }
+
+.line-move-review { margin-block: 1rem; }
+.line-review-table { overflow-x: auto; }
+.line-review-table table { width: 100%; border-collapse: collapse; text-align: left; }
+.line-review-table :is(th, td) { padding: .4rem .55rem; border-bottom: 1px solid #c9d0c5; }
+.line-review-table td { white-space: nowrap; }
