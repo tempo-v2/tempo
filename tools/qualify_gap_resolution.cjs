@@ -797,7 +797,12 @@ async function reviewWinningMoves(browser, stockfish) {
       const last = reply.choices.at(-1);
       const table = page.getByRole("table", { name: "Candidate replies" });
       await table.getByText("Recommended", { exact: false }).waitFor();
-      await table.getByRole("button", { name: last.san, exact: true }).click();
+      await table.getByRole("button", { name: "Move", exact: true }).click();
+      await table.locator('th[aria-sort="ascending"]').waitFor();
+      const next = page.getByRole("navigation", { name: "Candidate replies pages" }).getByRole("button", { name: "Next" });
+      const lastMove = table.getByRole("button", { name: last.san, exact: true });
+      while (!await lastMove.count()) await next.click();
+      await lastMove.click();
       await page.getByRole("button", { name: "Use reply", exact: true }).click();
       const draft = await page.getByRole("textbox", { name: "Paste PGN from Lichess" }).inputValue();
       assert.ok(draft.includes(mate) && draft.includes("Qg1 Kh7 2. Qg6+ Kh8 3. " + last.san));

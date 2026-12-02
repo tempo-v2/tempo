@@ -433,3 +433,22 @@ activation date are reported separately because their order relative to the
 cutoff is unknown. Turning the setting off pauses future applications. Turning
 it back on resumes from the same archive checkpoint. Existing grades and
 receipts remain available.
+
+### Shared data table
+
+`TempoDataTable` in `ui/src/tempo_data_table.jsx` displays addressed rows already
+available to its caller. Supply an accessible `label`, immutable `rows`, a stable
+unique `rowKey(row)`, and `columns` keyed by unique string IDs. Each column
+supplies a label, a pure cell renderer, and optionally an ascending comparator.
+`columnOrder` lists the visible IDs from left to right. A null `sortBy` uses
+source order. A sort object selects a visible sortable column and an ascending
+or descending direction. Equal values retain source order. Header clicks request
+a new sort via `onSortChange`. Omitting that callback makes sorting read-only.
+Invalid column, sort, or page-size configuration raises a programming error.
+
+A positive integer `maxRows` caps each page. Changing sort or page size restarts
+at page one. Empty input shows the column headers. The component sorts at most
+the supplied rows and renders at most one page of cells. It performs zero
+requests and durable writes. Page state lasts for the mount. Gap review supplies
+at most one row per legal move and keeps selection, scoring and recommendation
+attached to the accepted review when the user changes the display.
