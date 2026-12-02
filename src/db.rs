@@ -350,7 +350,9 @@ impl Database {
             if version < 49 {
                 tx.execute_batch(include_str!("fork_review.sql"))?;
             }
-            upgrade_opening_catalog(&tx)?;
+            if version < 50 {
+                upgrade_opening_catalog(&tx)?;
+            }
             upgrade_qualified_game_forks(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
