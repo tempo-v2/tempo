@@ -75,24 +75,37 @@ pub struct Staging {
 }
 
 impl Staging {
+    #[cfg(test)]
     pub fn start(database: &Path) -> Result<Self> {
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        Ok(Self::start_joinable(database, shutdown)?.0)
+    }
+
+    pub fn start_joinable(
+        database: &Path,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(Self, std::thread::JoinHandle<Result<()>>)> {
         let staging = Self {
             database: Arc::new(database.to_owned()),
             inventory: Arc::new(Mutex::new(Inventory::default())),
         };
         let cleaner = staging.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("tempo-staged-file-cleanup".into())
             .spawn(move || {
                 let mut startup = Startup::default();
-                loop {
-                    if let Err(error) = cleaner.reconcile(&mut startup) {
+                let stopped = || *shutdown.borrow() || Arc::strong_count(&cleaner.inventory) == 1;
+                while !stopped() {
+                    if let Err(error) = cleaner.reconcile_until(&mut startup, &stopped) {
                         eprintln!("Games file cleanup will retry: {error:#}");
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    if !stopped() {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
+                Ok(())
             })?;
-        Ok(staging)
+        Ok((staging, thread))
     }
 
     pub fn manual(&self, pgn: &str) -> Result<Staged> {
@@ -160,7 +173,12 @@ impl Staging {
         })
     }
 
+    #[cfg(test)]
     fn reconcile(&self, startup: &mut Startup) -> Result<()> {
+        self.reconcile_until(startup, &|| false)
+    }
+
+    fn reconcile_until(&self, startup: &mut Startup, stopped: &impl Fn() -> bool) -> Result<()> {
         let (initializing, released) = {
             let inventory = self.inventory.lock().unwrap();
             let released: Vec<_> = inventory
@@ -171,7 +189,7 @@ impl Staging {
                 .collect();
             (!inventory.initialized, released)
         };
-        if !initializing && released.is_empty() {
+        if stopped() || (!initializing && released.is_empty()) {
             return Ok(());
         }
         let read = Database::read_with_busy_timeout(&self.database, Duration::ZERO)?;
@@ -180,6 +198,9 @@ impl Staging {
         // Try independent released leases even if one file cannot be removed.
         let mut error = None;
         for id in released {
+            if stopped() {
+                break;
+            }
             match referenced(&mut used, &id).and_then(|referenced| {
                 if !referenced {
                     unlink(&directory(&self.database).join(&id))?;
@@ -192,8 +213,8 @@ impl Staging {
                 Err(failure) => error = Some(failure),
             }
         }
-        if initializing {
-            self.reconcile_startup(startup, &mut used)?;
+        if initializing && !stopped() {
+            self.reconcile_startup(startup, &mut used, stopped)?;
         }
         error.map_or(Ok(()), Err)
     }
@@ -202,6 +223,7 @@ impl Staging {
         &self,
         startup: &mut Startup,
         used: &mut rusqlite::Statement<'_>,
+        stopped: &impl Fn() -> bool,
     ) -> Result<()> {
         if startup.entries.is_none() {
             match fs::read_dir(directory(&self.database)) {
@@ -214,6 +236,9 @@ impl Staging {
             }
         }
         for _ in 0..STARTUP_BATCH {
+            if stopped() {
+                break;
+            }
             if startup.pending.is_none() {
                 match startup.entries.as_mut().unwrap().next() {
                     Some(Ok(entry)) => startup.pending = Some(entry.path()),

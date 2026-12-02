@@ -464,7 +464,7 @@ pub fn start(
     writer: Writer,
     shutdown: watch::Receiver<bool>,
     #[cfg(test)] configure_reader: Option<ReaderSetup>,
-) -> std::io::Result<JoinHandle<()>> {
+) -> std::io::Result<JoinHandle<Result<()>>> {
     start_worker(
         path,
         writer,
@@ -480,7 +480,7 @@ pub fn start_refresh(
     path: PathBuf,
     writer: Writer,
     shutdown: watch::Receiver<bool>,
-) -> std::io::Result<JoinHandle<()>> {
+) -> std::io::Result<JoinHandle<Result<()>>> {
     start_worker(
         path,
         writer,
@@ -501,7 +501,7 @@ fn start_worker(
     name: &'static str,
     work: Work,
     #[cfg(test)] configure_reader: Option<ReaderSetup>,
-) -> std::io::Result<JoinHandle<()>> {
+) -> std::io::Result<JoinHandle<Result<()>>> {
     let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name(name.into())
@@ -515,7 +515,7 @@ fn start_worker(
                 work,
                 #[cfg(test)]
                 configure_reader,
-            );
+            )
         })
 }
 
@@ -526,7 +526,7 @@ fn worker(
     name: &str,
     work: Work,
     #[cfg(test)] mut configure_reader: Option<ReaderSetup>,
-) {
+) -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
     let mut read = None;
     let mut book = Cache::default();
@@ -550,7 +550,17 @@ fn worker(
         let delay = match result {
             Ok(true) => continue,
             Ok(false) => IDLE_WAIT,
-            Err(_) if *shutdown.borrow() => break,
+            Err(error) if *shutdown.borrow() => {
+                if crate::writer::storage_failed(&error) {
+                    return Err(error).with_context(|| format!("{name} failed while stopping"));
+                }
+                if !error.is::<crate::writer::Unavailable>()
+                    && error.downcast_ref::<rusqlite::Error>().is_none()
+                {
+                    eprintln!("{name} stopped at its last checkpoint: {error:#}");
+                }
+                break;
+            }
             Err(error) => {
                 eprintln!("{name}: {error:#}");
                 RETRY_WAIT
@@ -560,6 +570,7 @@ fn worker(
             tokio::time::timeout(delay, shutdown.wait_for(|stopping| *stopping)).await
         });
     }
+    Ok(())
 }
 
 struct Turn<'a> {

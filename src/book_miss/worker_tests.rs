@@ -182,7 +182,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     shutdown.send_replace(true);
     let _ = release.send(());
     tokio::task::spawn_blocking(move || {
-        recovery.join().expect("Book worker panicked");
+        recovery.join().expect("Book worker panicked")?;
         games.join().expect("Games worker panicked")
     })
     .await??;
@@ -192,7 +192,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     let recovery = book_miss::start(database.clone(), writer.clone(), stop, None)?;
     let prepared = until_ready(async || Ok(get(&status_path).await?["state"] == "ready")).await;
     shutdown.send_replace(true);
-    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
+    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await??;
     prepared?;
     let status = get(&status_path).await?;
     ensure!(
@@ -225,7 +225,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     };
     let interrupted = until_ready(async || Ok(read_exact()?.is_some())).await;
     shutdown.send_replace(true);
-    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
+    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await??;
     interrupted?;
     let finalized = read_exact()?.context("Apply lost its finalized request")?;
     writer
@@ -239,7 +239,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     let recovery = book_miss::start(database.clone(), writer, stop, None)?;
     let finished = until_ready(async || Ok(get(&status_path).await?["state"] == "done")).await;
     shutdown.send_replace(true);
-    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
+    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await??;
     finished?;
     ensure!(read_exact()?.as_deref() == Some(finalized.as_str()));
     let db = Database::read(&database)?;
@@ -323,5 +323,77 @@ fn games_checkpoints_a_held_provider_after_the_launcher_runtime_stops() -> Resul
     games
         .join()
         .expect("Games worker panicked after launcher shutdown")?;
+    Ok(())
+}
+
+#[test]
+fn failed_claimed_games_recovery_commit_fails_the_worker_during_shutdown() -> Result<()> {
+    use rusqlite::{ErrorCode, TransactionBehavior::Immediate};
+
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("games.sqlite3");
+    let db = Database::init(&database)?;
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode=DELETE", [], |row| row
+            .get::<_, String>(0))?,
+        "delete"
+    );
+    db.execute(
+        "INSERT INTO jobs(provider,username,operation,status) VALUES('lichess','Learner','all','running')",
+        [],
+    )?;
+    let job = db.last_insert_rowid();
+    let mut holder = Database::open(&database)?;
+    let hold = holder.transaction()?;
+    assert_eq!(
+        hold.query_row("SELECT status FROM jobs WHERE id=?1", [job], |row| row
+            .get::<_, String>(
+            0
+        ))?,
+        "running"
+    );
+    let mut probe = Database::open_with_busy_timeout(&database, Duration::ZERO)?;
+    let writer = writer::Writer::start(db, None)?;
+    let staging = uploads::Staging::start(&database)?;
+    let (shutdown, stop) = tokio::sync::watch::channel(false);
+    let games = start_games(&database, &writer, &staging, stop)
+        .context("Games worker did not start")?
+        .thread;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match probe.transaction_with_behavior(Immediate) {
+            Ok(transaction) => transaction.rollback()?,
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => break,
+            Err(error) => return Err(error.into()),
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Games never claimed its recovery transaction"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    shutdown.send_replace(true);
+    while !games.is_finished() {
+        ensure!(
+            Instant::now() < deadline,
+            "Games never surfaced the failed commit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let error = games.join().expect("Games worker panicked").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Games job recovery failed while stopping"),
+        "{error:#}"
+    );
+    hold.rollback()?;
+    assert_eq!(
+        holder.query_row("SELECT status FROM jobs WHERE id=?1", [job], |row| row
+            .get::<_, String>(
+            0
+        ))?,
+        "running"
+    );
     Ok(())
 }
