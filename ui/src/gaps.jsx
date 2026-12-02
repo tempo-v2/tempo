@@ -136,6 +136,17 @@ function ConflictActions({ conflict, disabled, correct }) {
 }
 
 
+// A report ID pins the model and repertoire revision. An observation that it
+// is obsolete remains authoritative for that ID, even if an older read arrives.
+function keepReportFreshness(report, observed) {
+  if (report.id !== observed?.id) return report;
+  const stale = Boolean(report.stale || observed.stale);
+  const model_superseded = Boolean(report.model_superseded || observed.model_superseded);
+  return stale === report.stale && model_superseded === report.model_superseded
+    ? report
+    : { ...report, stale, model_superseded };
+}
+
 // A retained selection and an explicit append may address the same Coverage page.
 function subscribeGapPage(requests, view, id, offset) {
   const key = JSON.stringify([view, offset]);
@@ -170,6 +181,7 @@ export function Gaps() {
   const observedDraft = useRef(draft);
   const scanOwner = useRef(null);
   const gapPages = useRef(new Map());
+  const reportGeneration = useRef(0);
   const appendRequest = useRef(null);
   const [appendState, setAppendState] = useState(null);
   const saveProgress = useRef(null);
@@ -309,7 +321,7 @@ export function Gaps() {
     const ctrl = new AbortController();
     api("coverage/" + requestedReport + "/gaps", undefined, ctrl.signal).then(result => {
       if (!ctrl.signal.aborted && reportOf(restore()) === requestedReport) {
-        setReport(result);
+        setReport(current => keepReportFreshness(result, current));
       }
     }).catch(error => { if (!ctrl.signal.aborted) setError(error.message); });
     return () => ctrl.abort();
@@ -318,18 +330,20 @@ export function Gaps() {
   useEffect(() => {
     if (!needsGapPage) return;
     const offset = Math.floor(gapIndex / 30) * 30;
+    const generation = reportGeneration.current;
     return visibleRead(async signal => {
       const request = subscribeGapPage(gapPages.current, reportView, requestedReport, offset);
       const release = request.release;
       signal.addEventListener("abort", release, { once: true });
       try {
         const page = await request.result;
-        if (signal.aborted || request.signal.aborted) return;
+        if (signal.aborted || request.signal.aborted || generation !== reportGeneration.current) return;
+        setReport(current => current?.id === requestedReport ? keepReportFreshness(current, page) : current);
         const gap = page.gaps[gapIndex - offset];
         if (!gap) throw new Error("The saved gap was unavailable.");
         setSelectedGap({ report: requestedReport, index: gapIndex, gap });
       } catch (error) {
-        if (!signal.aborted && !request.signal.aborted) setError(error.message);
+        if (!signal.aborted && !request.signal.aborted && generation === reportGeneration.current) setError(error.message);
       } finally {
         signal.removeEventListener("abort", release);
         if (!signal.aborted) release();
@@ -375,14 +389,18 @@ export function Gaps() {
     const acceptedSave = localStorage.getItem(acknowledgementKey("save"));
     const acceptedApply = localStorage.getItem(acknowledgementKey("apply"));
     const {id}=await api("coverage",request,signal,{requireJson:true});
-    cancelGapPages();
     const next=await api("coverage/"+id+"/gaps",undefined,signal);
     signal.throwIfAborted();
     if (localStorage.getItem(storage) !== scanDraft ||
         localStorage.getItem(acknowledgementKey("save")) !== acceptedSave ||
         localStorage.getItem(acknowledgementKey("apply")) !== acceptedApply ||
         stored(storage + ".save") || stored(storage + ".apply")) return;
-    setReport(next);clearPreview();
+    reportGeneration.current++;
+    cancelGapPages();
+    setAppendState(null);
+    setSelectedGap(null);
+    setReport(current => keepReportFreshness(next, current));
+    clearPreview();
     if (reportId === id) setSummaryRetry(n => n + 1);
     setRequestedReview(null);
     update({report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null});
@@ -597,17 +615,18 @@ export function Gaps() {
     const { id, gaps } = report;
     const offset = gaps.length;
     const view = viewIdentity(restore());
+    const generation = reportGeneration.current;
     const request = subscribeGapPage(gapPages.current, view, id, offset);
     appendRequest.current = request;
     setAppendState({ view, offset, busy: true });
     try {
       const page = await request.result;
-      if (!mounted.current || request.signal.aborted || viewIdentity(restore()) !== view) return;
+      if (!mounted.current || request.signal.aborted || generation !== reportGeneration.current || viewIdentity(restore()) !== view) return;
       setReport(current => current?.id === id && current.gaps.length === offset
-        ? { ...current, gaps: [...current.gaps, ...page.gaps] }
+        ? { ...keepReportFreshness(current, page), gaps: [...current.gaps, ...page.gaps] }
         : current);
     } catch (failure) {
-      if (mounted.current && !request.signal.aborted && viewIdentity(restore()) === view) {
+      if (mounted.current && !request.signal.aborted && generation === reportGeneration.current && viewIdentity(restore()) === view) {
         setAppendState({ view, offset, error: failure.message });
       }
     } finally {

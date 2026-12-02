@@ -14,6 +14,7 @@ const cases = {
   "addressed-picker": boundedPickerAndOptionalReview,
   "page-independence": pageIndependence,
   "page-coalescing": pageCoalescing,
+  "page-freshness": pageFreshness,
   "later-gap": laterGapAcrossTabs,
   "conflict-tables": browserFlow,
 };
@@ -628,6 +629,74 @@ async function pageCoalescing(browser) {
   });
 }
 
+async function pageFreshness(browser) {
+  const db = path.join(folder, "page-freshness.sqlite3");
+  await withServer(candidate, db, async (origin, api) => {
+    const repertoire = await addOpening(api, "Page freshness", ["e2e4", "e7e5", "g1f3"]);
+    const report = "page-freshness";
+    seedReport(db, report, repertoire, anchor, ["g1f3", "b8c6"]);
+    const gaps = Array.from({ length: 30 }, () => ({
+      fen: anchor, moves: ["g1f3", "b8c6"], probability: 1,
+    }));
+    const later = { ...gaps[0], probability: 0.43 };
+    sql(db, `UPDATE coverage_view SET header=json_set(header,'$.total',31) WHERE report_id='${report}';
+      UPDATE coverage_gap_page SET gaps=${quoted(JSON.stringify(gaps))} WHERE report_id='${report}';
+      INSERT INTO coverage_gap_page VALUES ('${report}',1,${quoted(JSON.stringify([later]))});`);
+
+    const page = await browser.newPage();
+    try {
+      await page.addInitScript(({ key, report }) => {
+        localStorage.setItem(key, JSON.stringify({ report, index: 0, pgn: "1. Nf3 Nc6 2. d4 *" }));
+      }, { key: journal, report });
+      await openGaps(page, origin);
+      const apply = page.getByRole("button", { name: "Apply to opening order for due reviews" });
+      assert.equal(await apply.isEnabled(), true);
+      await addOpening(api, "Freshness revision", ["e2e4", "c7c5", "g1f3"], repertoire);
+      const received = page.waitForResponse("**/api/coverage/" + report + "/gaps?offset=30");
+      await page.getByRole("button", { name: "Show more gaps" }).click();
+      assert.equal((await (await received).json()).stale, true);
+      await page.getByRole("navigation", { name: "Forecast gaps pages" }).getByRole("button", { name: "Next", exact: true }).click();
+      await page.getByRole("cell", { name: "43%", exact: true }).waitFor();
+      assert.equal(await apply.isEnabled(), false, "A matching stale page disables Apply");
+    } finally {
+      await page.close();
+    }
+
+    const retained = await browser.newPage();
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    let entered;
+    const pending = new Promise(resolve => { entered = resolve; });
+    try {
+      await retained.addInitScript(({ key, report }) => {
+        localStorage.setItem(key, JSON.stringify({ report, index: 30, pgn: "1. Nf3 Nc6 2. d4 *" }));
+      }, { key: journal, report });
+      await retained.route("**/api/coverage/" + report + "/gaps?offset=30", async route => {
+        const response = await route.fetch();
+        entered();
+        await held;
+        await route.fulfill({ response }).catch(() => {});
+      });
+      await retained.route("**/api/coverage", route => route.fulfill({ json: { id: "new-unavailable" } }));
+      await retained.route("**/api/coverage/new-unavailable/gaps", route =>
+        route.fulfill({ status: 503, json: { error: "Replacement page unavailable" } }));
+      await retained.goto(origin);
+      await retained.getByRole("button", { name: "Openings", exact: true }).click();
+      await retained.getByRole("button", { name: "Gaps", exact: true }).click();
+      await pending;
+      await retained.getByRole("button", { name: "Retry scan", exact: true }).click();
+      await retained.getByRole("alert").filter({ hasText: "Replacement page unavailable" }).waitFor();
+      release();
+      const editor = retained.getByRole("textbox", { name: "Paste PGN from Lichess" });
+      await editor.waitFor({ timeout: 3000 });
+      assert.equal(await editor.inputValue(), "1. Nf3 Nc6 2. d4 *");
+    } finally {
+      release();
+      await retained.close();
+    }
+  });
+}
+
 async function laterGapAcrossTabs(browser) {
   const db = path.join(folder, "later-gap.sqlite3");
   await withServer(candidate, db, async (origin, api) => {
@@ -1109,6 +1178,7 @@ async function previousCommands() {
     await saveReplyAcrossViews(browser, false);
     await applyReplyAcrossViews(browser);
     await pageCoalescing(browser);
+    await pageFreshness(browser);
     await laterGapAcrossTabs(browser);
     await browserFlow(browser);
     await cancelledScans(browser);
