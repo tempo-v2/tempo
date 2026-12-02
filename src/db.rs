@@ -649,6 +649,51 @@ mod tests {
     }
 
     #[test]
+    fn schema_47_recovers_only_verified_detector_roots_for_fork_review() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("predecessor.sqlite3");
+        let db = Database::create(&path, 47)?;
+        let dataset = dataset(&db)?;
+        db.execute_batch(r#"
+            INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+            VALUES ('game','w','b','white',zeroblob(8),'fixture','*');
+
+            WITH fixtures(ply,outcome,best) AS (VALUES
+                (0,'played_best','a1b3'), (2,'played_best','b1a3'),
+                (4,'equivalent','a1b3'), (6,'best_outside_candidates','b1a3'),
+                (8,'kept','a1b3'), (10,'published','a1b3')
+            )
+            INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots,outcome,evidence)
+            SELECT 'game',ply,1,'position',best,'sealed',
+                   '[{"movement":"h1h8","piece":"rook","targets":["b8","h6"]},{"movement":"a1b3","piece":"knight","targets":["a5","d4"]}]',
+                   outcome,json_object('lines',json_array(json_object('first_move',best)))
+            FROM fixtures;
+        "#)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::read(&path)?;
+        let response = serde_json::to_value(crate::games::fork_review::browse(
+            &mut db,
+            serde_json::from_value(serde_json::json!({"dataset":dataset,"verified":true}))?,
+        )?)?;
+        assert_eq!(response["moves"], 3);
+        assert_eq!(response["verified"], 3);
+        assert_eq!(
+            response["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| (
+                    row["ply"].as_u64().unwrap(),
+                    row["movement"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [(0, "a1b3"), (8, "a1b3"), (10, "a1b3")]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn study_cutover_preserves_learning_receipts_work_and_playback() -> Result<()> {
         for version in [34, 35, 36] {
             let directory = tempfile::tempdir()?;

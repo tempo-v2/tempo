@@ -16,5 +16,15 @@ INSERT INTO game_import_details(game_id,source)
  ) first JOIN jobs j ON j.id=first.job_id;
 
 ALTER TABLE fork_findings ADD COLUMN verified_move TEXT;
-UPDATE fork_findings SET verified_move=json_extract(evidence,'$.lines[0].first_move')
- WHERE outcome IN ('published','kept');
+UPDATE fork_findings AS f
+ SET verified_move=json_extract(f.evidence,'$.lines[0].first_move')
+ WHERE f.outcome IN ('published','kept','played_best')
+   AND EXISTS (
+     SELECT 1 FROM json_each(f.roots) root
+      WHERE root.value ->> '$.movement' = json_extract(f.evidence,'$.lines[0].first_move')
+   );
+
+-- Keep browse scans off the position, replay and qualification payloads.
+CREATE INDEX fork_review_findings ON fork_findings(game_id,ply,verified_move,roots);
+-- The longest recognized website prefix is 22 characters.
+CREATE INDEX fork_review_games ON games(id,substr(played_on,1,32),substr(source_url,1,22));

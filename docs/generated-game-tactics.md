@@ -53,10 +53,14 @@ The stopped migration recovers source from the earliest retained import job.
 A website derives from the saved source link.
 
 The candidate list and totals use one read snapshot of the Games archive,
-import details and detector roots. Store reads the qualification owner's
-explicit verified move, committed with the existing verdict. The stopped
-migration takes that move from the accepted evidence of qualifying findings.
-Candidates without a verified match remain reviewable with that status.
+import details and detector roots. Store counts matching roots per game using
+compact indexes, orders those game totals, and resolves up to 25 addressed
+candidate rows from the games that overlap the requested page. Store reads the
+qualification owner's explicit verified move, committed with the existing
+verdict. The stopped migration recovers that move from the accepted evidence
+of qualifying findings, including a verified fork played in the game. The
+verified move must match a detector root. Candidates without a verified match
+remain reviewable with that status.
 Counts cover matching candidate moves, distinct games and verified moves.
 The browse operation performs no writes, decodes no mainline and makes no
 engine, provider or Study calls. It admits one read at a time using the
