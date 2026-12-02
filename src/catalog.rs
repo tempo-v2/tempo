@@ -1646,18 +1646,21 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("labels.sqlite3");
-        let db = crate::db::Database::init(&database)?;
+        let writer = crate::db::Database::init(&database)?;
+        // Keep the inserted value in the WAL while both fresh readers run.
+        // SQLite bypasses the page cache for direct overflow reads from the
+        // database file, so those reads are invisible to this counter.
+        writer.pragma_update(None, "wal_autocheckpoint", 0)?;
         let permitted = "é".repeat(2048);
         for (id, label) in [
             ("oversized", "é".repeat(2 * 1024 * 1024)),
             ("permitted", permitted.clone()),
         ] {
-            db.execute(
+            writer.execute(
                 "INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES(?1,'black',?2)",
                 (id, label),
             )?;
         }
-        drop(db);
         let db = crate::db::Database::read(&database)?;
         db.pragma_update(None, "cache_size", 16)?;
         let before = misses(&db);
@@ -1687,6 +1690,7 @@ mod tests {
         eprintln!(
             "Retained label page-cache misses: production {bounded}, old predicate {unbounded}"
         );
+        drop(writer);
         Ok(())
     }
 
