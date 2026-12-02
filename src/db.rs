@@ -795,6 +795,37 @@ mod tests {
                    outcome,json_object('lines',json_array(json_object('first_move',best)))
             FROM fixtures;
         "#)?;
+            if version >= 49 {
+                // This predecessor already ran fork_review.sql. Its completed
+                // qualification published the verified move alongside evidence.
+                assert_eq!(
+                    db.execute(
+                        "UPDATE fork_findings SET verified_move='a1b3' WHERE ply IN (0,8,10)",
+                        [],
+                    )?,
+                    3
+                );
+            }
+            let retained_findings = |db: &Connection| -> Result<Vec<_>> {
+                Ok(db.prepare(
+                    "SELECT ply,detector_version,position_id,played_move,fen,roots,outcome,evidence
+                     FROM fork_findings WHERE game_id='game' ORDER BY ply",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+            };
+            let predecessor_findings = retained_findings(&db)?;
             if version >= 48 {
                 db.execute_batch(
                     "
@@ -808,6 +839,17 @@ mod tests {
             drop(db);
             Database::migrate_games(&path)?;
             let mut db = Database::read(&path)?;
+            assert_eq!(retained_findings(&db)?, predecessor_findings);
+            let verified = db
+                .prepare(
+                    "SELECT verified_move FROM fork_findings WHERE game_id='game' ORDER BY ply",
+                )?
+                .query_map([], |row| row.get::<_, Option<String>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                verified.iter().map(Option::as_deref).collect::<Vec<_>>(),
+                [Some("a1b3"), None, None, None, Some("a1b3"), Some("a1b3")]
+            );
             let response = serde_json::to_value(crate::games::fork_review::browse(
                 &mut db,
                 serde_json::from_value(serde_json::json!({"dataset":dataset,"verified":true}))?,
