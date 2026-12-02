@@ -3,13 +3,14 @@ import argparse
 from datetime import date, timedelta
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
-from qualify_game_ir import pgn, serve, sql, wait_until
+from qualify_game_ir import pgn, serve, sql, unused_port, wait_until
 
 
 INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -111,6 +112,55 @@ def qualify(candidate, predecessor, database):
     print("Packaged rollover served one due review, one new tactic, and one fallback opening after the forecast worker exited.")
 
 
+def qualify_predecessor_answers(candidate, predecessor, database):
+    seed_predecessor(predecessor, database)
+    sql(database, "UPDATE new_opening_settings SET opening_limit=0")
+    port = unused_port()
+
+    def next_intent(api, dataset, after):
+        issued = wait_until(lambda: api("study/next", {"dataset": dataset, "after": after}))
+        answers = {"Due tactic": "c2c4", "New tactic": "d2d4"}
+        return {"attempt": issued["attempt"], "dataset": dataset, "played": answers[issued["title"]]}
+
+    def effects():
+        return {
+            "learning": sql(database, "SELECT * FROM learning ORDER BY card_id"),
+            "accepted": sql(database, "SELECT id,result FROM attempts WHERE result IS NOT NULL ORDER BY id"),
+        }
+
+    with serve(predecessor, database, worker=False, port=port) as api:
+        dataset = api("context")["dataset"]
+        accepted_lost = next_intent(api, dataset, None)
+        connection = HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request("POST", "/api/study/answer", json.dumps(accepted_lost),
+                               {"Content-Type": "application/json"})
+            # Deliberately do not consume the response. The command may have committed.
+            wait_until(lambda: effects()["accepted"])
+        finally:
+            connection.close()
+        unaccepted = next_intent(api, dataset, accepted_lost["attempt"])
+        before = effects()
+        assert len(before["accepted"]) == 1
+        assert before["accepted"][0][0] == accepted_lost["attempt"]
+
+    with serve(candidate, database, worker=False) as api:
+        current = api("study")
+        assert current["dataset"] == dataset and current["attempt"] == unaccepted["attempt"]
+        replay = api("study/answer", accepted_lost)
+        assert replay["rating"] == "Good", replay
+        assert effects() == before
+        delivered = api("study/answer", unaccepted)
+        assert delivered["rating"] == "Good", delivered
+        after = effects()
+        assert len(after["accepted"]) == 2
+        assert len(after["learning"]) == 2
+        assert api("study/answer", accepted_lost) == replay
+        assert api("study/answer", unaccepted) == delivered
+        assert effects() == after
+    print("Across replacement, replay of an accepted Answer with a lost response had zero effects and an unaccepted Answer settled exactly once.")
+
+
 def qualify_providers(candidate, predecessor, database):
     seed_predecessor(predecessor, database)
     sql(database, "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0")
@@ -197,3 +247,4 @@ if __name__ == "__main__":
         fixture = Path(root).resolve()
         qualify(candidate, predecessor, fixture / "tempo.sqlite3")
         qualify_providers(candidate, predecessor, fixture / "providers.sqlite3")
+        qualify_predecessor_answers(candidate, predecessor, fixture / "answers.sqlite3")
