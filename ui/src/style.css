@@ -215,6 +215,15 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
 
 @media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
   .split, .study { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+  .openings-layout { grid-template-areas: "saved" "board" "details"; }
+  .openings-layout:has(.opening-draft-heading) {
+    grid-template-areas: "heading" "board" "details" "saved";
+  }
+  .openings-layout .openings-details { display: contents; }
+  .openings-layout .openings-board { grid-area: board; }
+  .openings-layout .openings-controls { grid-area: details; }
+  .openings-layout .opening-draft-heading { grid-area: heading; }
+  .openings-layout .saved-repertoire-lines { grid-area: saved; }
   .study-board:empty { display: none; }
   .study-main { grid-template-columns: minmax(0, 1fr); grid-template-areas: "top" "board" "panel"; row-gap: .65rem; }
   .study-main:has(.study-context) { grid-template-areas: "top" "context" "board" "panel"; }

@@ -198,7 +198,16 @@ async function openingReviewFlow(browser) {
     await chooseGame(author, /Alex vs Riley/);
     await author.getByText("Position 0 of 6", { exact: true }).waitFor();
     await panel(author).getByRole("button", { name: "Add line for Nf6" }).click({ timeout: 4000 });
-    await author.getByRole("heading", { name: "New line after 2... Nf6" }).waitFor();
+    const draftHeading = author.getByRole("heading", { name: "New line after 2... Nf6" });
+    await draftHeading.waitFor();
+    for (const viewport of [{ width: 700, height: 650 }, { width: 1130, height: 880 }]) {
+      assert.ok(await draftHeading.evaluate(heading => document.activeElement === heading),
+        "The authoring handoff focuses its heading");
+      await author.setViewportSize(viewport);
+      await author.waitForFunction(width => innerWidth === width, viewport.width);
+    }
+    assert.ok(await draftHeading.evaluate(heading => document.activeElement === heading),
+      "Resizing preserves the focused authoring heading");
     assert.equal(await author.getByRole("combobox", { name: /^Repertoire/ }).inputValue(), book + "/white");
     assert.equal(authorRequests.filter(path => path.endsWith("/similar-moves") || path.endsWith("/engine-moves")).length, 0);
     assert.deepEqual(studyState(db), beforeAuthoring);

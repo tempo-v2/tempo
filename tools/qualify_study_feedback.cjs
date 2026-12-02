@@ -4757,7 +4757,25 @@ const cases = [
     } }, async ({ page, writes }) => {
       await page.setViewportSize({ width: 761, height: 390 });
       await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Openings" }).click();
-      await button(page, "Promotion line white").click();
+      const savedLine = button(page, "Promotion line white");
+      const savedEdit = button(page, "Edit line Promotion line");
+      await savedLine.focus();
+      await page.keyboard.press("Enter");
+      assert.ok(await savedLine.evaluate(button => document.activeElement === button),
+        "Selecting the first saved line preserves focus");
+      await page.keyboard.press("Tab");
+      assert.ok(await savedEdit.evaluate(button => document.activeElement === button),
+        "Tab continues to the selected line’s Edit button");
+      for (const viewport of [{ width: 700, height: 650 }, { width: 761, height: 390 }]) {
+        await page.setViewportSize(viewport);
+        assert.ok(await savedEdit.evaluate(button => document.activeElement === button),
+          "Resizing preserves the focused saved-line control");
+      }
+      const settleDesktopLayout = () => page.waitForFunction(() => {
+        const box = document.querySelector("cg-board")?.getBoundingClientRect();
+        return box?.width > 0 && box.bottom <= innerHeight && document.documentElement.scrollHeight === innerHeight;
+      });
+      await settleDesktopLayout();
       const boardGeometry = () => page.locator("cg-board").evaluate(board => {
         const { x, y, width, height } = board.getBoundingClientRect();
         return { x, y, width, height, scrollY, documentHeight: document.documentElement.scrollHeight };
@@ -4785,6 +4803,7 @@ const cases = [
       await positionPicker.selectOption("0");
       await page.setViewportSize({ width: 761, height: 390 });
       await boardMatches(page, new Chess(fen));
+      await settleDesktopLayout();
       const edit = await boardGeometry();
       await move(page, "a7a8");
       const chooserIn = pane => pane.getByRole("group", { name: "Piece to promote to" });
