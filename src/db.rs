@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 46;
+pub(crate) const SCHEMA: i32 = 47;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -164,6 +164,9 @@ impl Database {
         if version >= 46 {
             db.execute_batch(include_str!("fork_findings.sql"))?;
         }
+        if version >= 47 {
+            db.execute_batch(include_str!("archived_capture_positions.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -309,8 +312,11 @@ impl Database {
             if version < 45 {
                 tx.execute_batch(include_str!("study_order.sql"))?;
             }
+            if version < 46 {
+                tx.execute_batch(include_str!("fork_findings.sql"))?;
+            }
+            tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
             crate::game_pipeline::recover_capture_positions(&tx)?;
-            tx.execute_batch(include_str!("fork_findings.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -387,8 +393,9 @@ impl Database {
         tx.execute_batch(include_str!("game_departure_refresh.sql"))?;
         crate::catalog::migrate_opening_membership(&tx)?;
         tx.execute_batch(include_str!("study_order.sql"))?;
-        crate::game_pipeline::recover_capture_positions(&tx)?;
         tx.execute_batch(include_str!("fork_findings.sql"))?;
+        tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
+        crate::game_pipeline::recover_capture_positions(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -607,6 +614,32 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_46_capture_work_remains_addressable_after_archival_schema() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let db = Database::create(&path, 46)?;
+        let fen = "4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1";
+        db.execute(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+             VALUES ('game','w','b','white',zeroblob(8),'fixture','*')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO missed_captures(game_id,ply,position_id,played_move,captures,fen,detector_version)
+             VALUES ('game',0,'position','e1e2','[\"a1a5\"]',?1,1)",
+            [fen],
+        )?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, SCHEMA);
+        let work = crate::capture_publication::next(&db, 0)?.expect("retained capture work");
+        assert_eq!(work.fen, fen);
+        assert_eq!(work.game, "game");
+        Ok(())
+    }
 
     #[test]
     fn study_cutover_preserves_learning_receipts_work_and_playback() -> Result<()> {

@@ -493,8 +493,9 @@ pub fn recover_capture_positions(db: &Connection) -> Result<()> {
             "archived capture identity changed for game {game} at ply {ply}"
         );
         db.execute(
-            "UPDATE missed_captures SET fen=?5 WHERE game_id=?1 AND ply=?2
-             AND position_id=?3 AND played_move=?4 AND fen IS NULL",
+            "INSERT INTO archived_capture_positions(game_id,ply,detector_version,fen)
+             SELECT game_id,ply,detector_version,?5 FROM missed_captures WHERE game_id=?1 AND ply=?2
+              AND position_id=?3 AND played_move=?4 AND fen IS NULL",
             params![game, ply, position, played, chess::fen(&board)],
         )?;
     }
@@ -535,7 +536,37 @@ mod tests {
         db.execute_batch(include_str!("capture_status.sql"))?;
         db.execute_batch(include_str!("game_feedback.sql"))?;
         db.execute_batch(include_str!("fork_findings.sql"))?;
+        db.execute_batch(include_str!("archived_capture_positions.sql"))?;
         db.execute("INSERT INTO metadata VALUES ('fixture')", [])?;
+        Ok(())
+    }
+
+    #[test]
+    fn retained_capture_reconstruction_preserves_the_original_finding() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = crate::db::Database::init(&directory.path().join("db"))?;
+        let fen = "4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1";
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Ke2 1/2-1/2"
+        );
+        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let game_id = game.game.id.clone();
+        assert!(matches!(games::accept_game(&db, &game)?, Acceptance::Added(id) if id == game_id));
+        let position = chess::position_id(&chess::position(fen)?);
+        db.execute(
+            "INSERT INTO missed_captures(game_id,ply,position_id,played_move,captures,detector_version)
+             VALUES (?1,0,?2,'e1e2','[\"a1a5\"]',1)",
+            params![game_id, position],
+        )?;
+        recover_capture_positions(&db)?;
+        assert!(db.query_row(
+            "SELECT fen IS NULL FROM missed_captures WHERE game_id=?1",
+            [&game_id],
+            |row| row.get::<_, bool>(0),
+        )?);
+        let work = crate::capture_publication::next(&db, 0)?.unwrap();
+        assert_eq!(work.fen, fen);
+        assert_eq!(work.game, game_id);
         Ok(())
     }
 

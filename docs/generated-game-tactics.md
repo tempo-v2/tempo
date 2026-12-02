@@ -34,8 +34,9 @@ capture lifecycle can revise a capture-owned exercise. A fork exercise names
 the piece in the accepted Answer receipt and shows it after the answer.
 Publication and the verdict commit together through the application writer.
 
-Schema 46 fills missing capture positions from the archived mainline under
-the stopped migration lock. It verifies the canonical position and played
-move before persisting the FEN. Live work discovery reads only its addressed
+Schema 47 reconstructs missing capture positions from the archived mainline
+under the stopped migration lock. It verifies the canonical position and
+played move before storing the FEN in an addressed Games table. Historical
+finding rows are preserved byte for byte. Live work discovery reads only its addressed
 finding, qualification and dataset identity. Stored verdicts, cards,
 attempts and Learning keep their existing identities.
