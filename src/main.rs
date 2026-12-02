@@ -1085,6 +1085,46 @@ struct RunningGames {
     thread: std::thread::JoinHandle<Result<()>>,
 }
 
+fn start_games(
+    db: &Path,
+    writer: &writer::Writer,
+    staging: &uploads::Staging,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Option<RunningGames> {
+    let worker_db = db.to_owned();
+    let worker_writer = writer.clone();
+    let worker_staging = staging.clone();
+    let (mark_ready, ready) = tokio::sync::watch::channel(false);
+    match std::thread::Builder::new()
+        .name("games-worker".into())
+        .spawn(move || {
+            // A provider request may outlive the HTTP server's graceful stop.
+            // Its writer admission timer must live as long as the Games turn.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?;
+            let _entered = runtime.enter();
+            let result = jobs::worker(
+                &worker_db,
+                worker_writer,
+                worker_staging,
+                shutdown,
+                mark_ready,
+            );
+            if let Err(error) = &result {
+                eprintln!("Games worker stopped: {error:#}");
+            }
+            result
+        }) {
+        Ok(thread) => Some(RunningGames { ready, thread }),
+        Err(error) => {
+            eprintln!("Could not start Games worker: {error:#}");
+            None
+        }
+    }
+}
+
 fn start_game_workers(
     db: &Path,
     writer: &writer::Writer,
@@ -1092,41 +1132,7 @@ fn start_game_workers(
     shutdown: tokio::sync::watch::Receiver<bool>,
     #[cfg(test)] configure_recovery_reader: Option<book_miss::ReaderSetup>,
 ) -> (Option<RunningGames>, Option<std::thread::JoinHandle<()>>) {
-    let games = staging.and_then(|staging| {
-        let worker_db = db.to_owned();
-        let worker_writer = writer.clone();
-        let worker_staging = staging.clone();
-        let game_shutdown = shutdown.clone();
-        let (mark_ready, ready) = tokio::sync::watch::channel(false);
-        match std::thread::Builder::new()
-            .name("games-worker".into())
-            .spawn(move || {
-                // A provider request may outlive the HTTP server's graceful stop.
-                // Its writer admission timer must live as long as the Games turn.
-                let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .enable_all()
-                    .build()?;
-                let _entered = runtime.enter();
-                let result = jobs::worker(
-                    &worker_db,
-                    worker_writer,
-                    worker_staging,
-                    game_shutdown,
-                    mark_ready,
-                );
-                if let Err(error) = &result {
-                    eprintln!("Games worker stopped: {error:#}");
-                }
-                result
-            }) {
-            Ok(thread) => Some(RunningGames { ready, thread }),
-            Err(error) => {
-                eprintln!("Could not start Games worker: {error:#}");
-                None
-            }
-        }
-    });
+    let games = staging.and_then(|staging| start_games(db, writer, staging, shutdown.clone()));
     let recovery = match book_miss::start(
         db.to_owned(),
         writer.clone(),
