@@ -107,7 +107,11 @@ async fn handle(
         };
         Ok::<_, anyhow::Error>(serde_json::to_vec(&reply)?)
     })
-    .await??;
+    .await;
+    let reply = match reply {
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        result => result??,
+    };
     tokio::select! {
         _ = shutdown.wait_for(|done| *done) => Ok(()),
         result = write_frame(&mut stream, &reply, Instant::now() + FRAME_TIME) => result,
