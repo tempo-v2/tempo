@@ -129,7 +129,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [renameError, setRenameError] = useState("");
   const [renameNotice, setRenameNotice] = useState("");
   const [nameRefreshFailure, setNameRefreshFailure] = useState(null);
-  const nameRefresh = useRef(null);
+  const [nameRefresh, setNameRefresh] = useState(null);
   const list = useList(selectedRepertoire ? repertoirePath(selectedRepertoire) + "/lines" : null);
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
@@ -180,10 +180,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     sourceRequest.current?.abort();
     sourceRequest.current = null;
   }
-  useEffect(() => () => {
-    sourceRequest.current?.abort();
-    nameRefresh.current?.abort();
-  }, []);
+  useEffect(() => () => sourceRequest.current?.abort(), []);
 
 
   function beginSource() {
@@ -302,6 +299,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       if (!signal.aborted) setContextFailure(failure.message);
     }
   }), [contextAttempt]);
+  useEffect(() => {
+    if (!nameRefresh) return;
+    const { entry } = nameRefresh;
+    return visibleRead(async signal => {
+      try {
+        const current = await readView(repertoirePath(entry), signal);
+        if (!current) throw new Error("This repertoire is unavailable.");
+        applyName(entry, current.example_line, current.name_revision);
+        setNameRefreshFailure(null);
+      } catch {
+        if (!signal.aborted) setNameRefreshFailure(entry);
+      }
+    });
+  }, [nameRefresh]);
   const pendingEdit = usePendingLineEdit(dataset);
   const pendingRename = usePendingRename(dataset);
   async function retryLineEdit() {
@@ -385,20 +396,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setSelectedRepertoire(current => current?.key === repertoireKey(entry) && current.name_revision <= revision
       ? { ...current, example_line: name, name_revision: revision } : current);
   }
-  async function refreshName(entry) {
-    nameRefresh.current?.abort();
-    const request = new AbortController();
-    nameRefresh.current = request;
+  function refreshName(entry) {
     setNameRefreshFailure(null);
-    try {
-      const current = await readView(repertoirePath(entry), request.signal);
-      if (!current) throw new Error("This repertoire is unavailable.");
-      applyName(entry, current.example_line, current.name_revision);
-    } catch {
-      if (!request.signal.aborted) setNameRefreshFailure(entry);
-    } finally {
-      if (nameRefresh.current === request) nameRefresh.current = null;
-    }
+    setNameRefresh({ entry });
   }
   async function sendRename(entry, retry = false) {
     setRenameBusy(true);
@@ -417,7 +417,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           ? `This repertoire is now named “${result.name}”. Review the name and save again.`
           : `The pending rename expired. This repertoire is now named “${result.name}”.`);
       } else if (result.status === "saved") {
-        if (retry) void refreshName(entry);
+        if (retry) refreshName(entry);
         else applyName(entry, result.name, result.revision);
         setRename(current => current && repertoireKey(current.entry) === repertoireKey(entry) ? null : current);
         setRenameNotice(retry ? `Rename confirmed for “${result.name}”.`
