@@ -214,7 +214,7 @@ fn same_opening_slots(
     )?;
     let mut existing = query.query((&day.key, day.opening_head))?;
     for (selected, availability) in &draft.selected {
-        ensure!(!stopped(), "Opening priority preparation timed out");
+        ensure!(!stopped(), OpeningProjectionExpired);
         let Some(row) = existing.next()? else {
             return Ok(false);
         };
@@ -503,7 +503,7 @@ pub(super) fn extended_draft(
     let mut updates = Vec::new();
     let mut update_bytes = 0;
     while clock.priority != 0 && pass.prefix.len() < pass.input.limit {
-        ensure!(!stopped(), "Opening priority preparation timed out");
+        ensure!(!stopped(), OpeningProjectionExpired);
         pass.roots = goals::roots(db, pass.cursor)?.into();
         if pass.roots.is_empty() {
             break;
@@ -517,10 +517,7 @@ pub(super) fn extended_draft(
             );
             updates.push(update);
         }
-        ensure!(
-            pass.roots.is_empty(),
-            "Opening priority preparation timed out"
-        );
+        ensure!(pass.roots.is_empty(), OpeningProjectionExpired);
     }
     let source = if day.fresh {
         "maia"
@@ -532,11 +529,11 @@ pub(super) fn extended_draft(
     let order = pass
         .input
         .saved_order_until(&stopped)
-        .context("Opening priority preparation timed out")?;
+        .context(OpeningProjectionExpired)?;
     let draft = pass
         .input
         .draft_until(clock.openings, &order, source, &pass.prefix, stopped)
-        .context("Opening introduction preparation timed out")?;
+        .context(OpeningProjectionExpired)?;
     Ok(Extension {
         draft,
         prefix: pass.prefix,

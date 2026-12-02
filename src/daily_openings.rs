@@ -62,6 +62,17 @@ pub enum Projection {
     Both,
 }
 
+#[derive(Debug)]
+pub struct OpeningProjectionExpired;
+
+impl std::fmt::Display for OpeningProjectionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opening projection expired")
+    }
+}
+
+impl std::error::Error for OpeningProjectionExpired {}
+
 /// Compile prerequisite alternatives and forecast histories from the same
 /// coherent authored snapshot. A card with no proved route remains unresolved.
 pub fn compile_openings(
@@ -76,7 +87,7 @@ pub fn compile_openings(
     let mut alternatives = HashMap::new();
     let mut cards = HashSet::new();
     for reply in replies {
-        ensure!(!stop(), "Opening projection expired");
+        ensure!(!stop(), OpeningProjectionExpired);
         ensure!(
             current
                 .insert(
@@ -97,7 +108,7 @@ pub fn compile_openings(
 
     let mut routes = Vec::new();
     for line in lines {
-        ensure!(!stop(), "Opening projection expired");
+        ensure!(!stop(), OpeningProjectionExpired);
         ensure!(
             matches!(line.color.as_str(), "white" | "black")
                 && line.start_at < line.route.moves.len()
@@ -116,7 +127,7 @@ pub fn compile_openings(
         let mut recorded = HashSet::new();
         let mut complete = true;
         chess::visit_route(&line.route, |ply, board, movement| {
-            ensure!(!stop(), "Opening projection expired");
+            ensure!(!stop(), OpeningProjectionExpired);
             let canonical = chess::uci(movement);
             if chess::color_name(board.turn()) == line.color {
                 let position = chess::position_id(board);
@@ -160,7 +171,7 @@ pub fn compile_openings(
         }
     }
 
-    ensure!(!stop(), "Opening projection expired");
+    ensure!(!stop(), OpeningProjectionExpired);
     let prerequisites = alternatives
         .into_iter()
         .map(|(card, routes)| {

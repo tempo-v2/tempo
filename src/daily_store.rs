@@ -6,7 +6,7 @@ pub(crate) mod order;
 mod priority;
 use crate::{
     daily_forecast::{self, Request, Response, Score},
-    daily_openings::{self, ForecastReply, Projection, Reply, SavedLine},
+    daily_openings::{self, ForecastReply, OpeningProjectionExpired, Projection, Reply, SavedLine},
     daily_plan::{self, Candidate, Prerequisites, Selection},
     db::{self, Database},
     writer::Writer,
@@ -1622,10 +1622,10 @@ fn turn_controlled(
             let stopped = || preparation.stopped(read_deadline);
             let order = input
                 .saved_order_until(stopped)
-                .context("Opening order preparation timed out")?;
+                .context(OpeningProjectionExpired)?;
             input
                 .draft_until(clock.openings, &order, source, &[], stopped)
-                .context("Opening introduction preparation timed out")?
+                .context(OpeningProjectionExpired)?
         } else {
             Draft {
                 selected: Vec::new(),
@@ -1659,6 +1659,22 @@ fn reclaim_preparation(preparation: Preparation<'_>, day: String, now: i64) {
     observe(preparation.write(deadline(), |db| order::prune(db)));
 }
 
+fn finish_stopping_lane(lane: Lane, error: anyhow::Error) -> Result<()> {
+    let interrupted = error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(rusqlite::ErrorCode::OperationInterrupted);
+    if interrupted
+        || error.is::<crate::writer::Unavailable>()
+        || error.is::<OpeningProjectionExpired>()
+        || error.is::<Preparing>()
+    {
+        Ok(())
+    } else {
+        Err(error).with_context(|| format!("Daily Study {lane:?} failed while stopping"))
+    }
+}
+
 pub fn run(
     path: &Path,
     writer: Writer,
@@ -1688,18 +1704,7 @@ pub fn run(
             }
             match turn_controlled(path, preparation, now, *lane, &mut priority) {
                 Ok(work) => progressed |= work,
-                Err(error) if *shutdown.borrow() => {
-                    let interrupted = error
-                        .downcast_ref::<rusqlite::Error>()
-                        .and_then(rusqlite::Error::sqlite_error_code)
-                        == Some(rusqlite::ErrorCode::OperationInterrupted);
-                    return if interrupted || error.is::<crate::writer::Unavailable>() {
-                        Ok(())
-                    } else {
-                        Err(error)
-                            .with_context(|| format!("Daily Study {lane:?} failed while stopping"))
-                    };
-                }
+                Err(error) if *shutdown.borrow() => return finish_stopping_lane(*lane, error),
                 Err(error) => {
                     eprintln!("Daily Study {lane:?} preparation: {error:#}");
                     *retry = Instant::now() + Duration::from_secs(2);
@@ -1773,6 +1778,44 @@ mod tests {
                 (card, due_at),
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_during_opening_projection_retires_the_lane_without_hiding_other_errors()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("projection-stop.sqlite3");
+        let mut db = Database::init(&path)?;
+        save_test_opening(&db, "Fixture", "e2e4")?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        open_day(&mut db, &key, now)?;
+        let day = day(&db, &key)?.context("Missing current Study day")?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let rows = opening_rows(&db, &day, &clock(&db)?)?;
+        shutdown.send_replace(true);
+        let error = rows
+            .compile(|| *stop.borrow())
+            .err()
+            .context("The projection ran after shutdown")?;
+        assert!(error.is::<OpeningProjectionExpired>());
+        finish_stopping_lane(Lane::Openings, error)?;
+
+        let invalid = SavedLine {
+            repertoire: "fixture".into(),
+            color: "white".into(),
+            route: crate::chess::Route {
+                fen: String::new(),
+                moves: vec![],
+            },
+            start_at: 0,
+        };
+        let error =
+            daily_openings::compile_openings(&[invalid], &[], Projection::Prerequisites, || false)
+                .err()
+                .context("Invalid projection was accepted")?;
+        assert!(finish_stopping_lane(Lane::Openings, error).is_err());
         Ok(())
     }
 
