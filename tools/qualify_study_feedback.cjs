@@ -5043,6 +5043,7 @@ const cases = [
       await positionPicker.selectOption("0");
       await page.setViewportSize({ width: 761, height: 390 });
       await boardMatches(page, new Chess(fen));
+      await editPane.getByRole("heading", { name: line.name, exact: true }).waitFor();
       await settleDesktopLayout();
       const edit = await boardGeometry();
       await promote();
