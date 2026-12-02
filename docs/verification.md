@@ -10,13 +10,30 @@ Run `tools/check.sh` for these short tests.
   Add `*.test.js` cases under `ui` for changed behavior.
 
 Use `tools/check.sh typecheck` for a locked Rust workspace type check. Before
-merging, run `tools/check.sh boundary` for the real SQLite Answer replay
-and Queue ownership checks. Add tests for affected domain, storage or HTTP
-paths. Run a specific Rust case with `cargo test --locked --bin tempo NAME`.
+merging, run `tools/check.sh boundary`. It requires each named Rust case to
+execute and pass:
+
+- SQLite Answer returns the same receipt after replay and reopen with zero writes.
+- Queue planning and selection cannot read Study state.
+- Answer stays bounded with 10,000 unpublished Queue slots.
+- Current remains available without optional Catalog name reads.
+- Opening issuance and recovery use the correct repertoire at a shared position.
+- Shutdown reports a claimed commit failure after its caller disconnects.
+
+Use `cargo test --locked --bin tempo NAME -- --exact` for another addressed
+case. Check the output for an executed test. Run the affected domain,
+storage or HTTP tests when these checks do not cover the diff.
 
 Build changed UI with `npm --prefix ui run build`. Layout and interaction
 can be checked manually on a disposable profile. Automated checking does
-not install or launch a browser.
+not install or launch a browser. For a mounted Study check, use two
+repertoires sharing a position on disposable data and confirm that the issued
+repertoire is visible before move input is enabled.
+
+The script reports elapsed time per check. Cargo reports compilation separately.
+Reuse the same target directory for repeated checks and run dependency setup
+only when needed. Record the revision and distinguish warm runs from compilation
+and provisioning.
 
 Managed qualification verifies the sealed package, rehearses a
 migration from the currently installed database, compares retained data

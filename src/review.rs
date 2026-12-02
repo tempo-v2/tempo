@@ -1505,6 +1505,15 @@ mod tests {
             fresh
         );
         assert_eq!(db.total_changes(), changes);
+
+        drop(db);
+        let mut reopened = db::Database::open(&path)?;
+        let changes = reopened.total_changes();
+        assert_eq!(
+            serde_json::to_value(answer(&mut reopened, intent(active, "d2d4"))?)?,
+            fresh
+        );
+        assert_eq!(reopened.total_changes(), changes);
         Ok(())
     }
 
