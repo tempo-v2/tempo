@@ -112,3 +112,131 @@ pub(crate) fn addition_status(database: PathBuf) -> Query<String, daily_store::a
         read: |db, request| daily_store::add_new::status(db, &request),
     }
 }
+
+#[cfg(test)]
+pub(crate) static CURRENT_STUDY_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+mod name_deadline_witness {
+    use super::*;
+    use crate::db::{self, Database};
+    use anyhow::{Context, Result};
+    use axum::response::IntoResponse;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn issued_current_survives_a_slow_optional_catalog_name() -> Result<()> {
+        let _admission = CURRENT_STUDY_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("current-name-deadline.sqlite3");
+        let mut db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        crate::catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name": "Fixture",
+                "color": "white",
+                "route": {"fen": "", "moves": ["e2e4", "e7e5", "g1f3"]}
+            }))?,
+            None,
+        )?;
+        crate::queue_store::seed_batch(&mut db)?;
+        daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        review::next(
+            &mut db,
+            Next {
+                after: None,
+                dataset: Some(dataset),
+            },
+        )?
+        .context("fixture must issue a review")?;
+
+        let query = current(database);
+        let baseline: Value = serde_json::from_slice(&query.execute(()).await?)?;
+        let run = baseline["opening"]["run"]
+            .as_i64()
+            .context("fixture must issue an opening run")?;
+        let revision = baseline["opening"]["revision"]
+            .as_i64()
+            .context("fixture must issue an opening revision")?;
+
+        let label_reads = Arc::new(AtomicUsize::new(0));
+        let read = query.read;
+        let probe_reads = label_reads.clone();
+        let started = Instant::now();
+        let deadline = started + optional_read::DEADLINE;
+        let response = optional_read::project_before(
+            query.slot,
+            query.database.clone(),
+            deadline,
+            optional_read::VM_BUDGET,
+            move |connection, _| {
+                connection.authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(
+                        context.action,
+                        AuthAction::Read {
+                            table_name: "repertoire_choices",
+                            column_name: "example_line",
+                        }
+                    ) && probe_reads.fetch_add(1, Ordering::Relaxed) == 0
+                    {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(25),
+                        );
+                    }
+                    Authorization::Allow
+                }));
+                read(connection, ())
+            },
+            move |review, deadline, cancelled| {
+                let encoded = optional_read::encode(review, deadline, cancelled)?;
+                Ok((encoded, started.elapsed()))
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        // A timed out disposable read can return before its physical slot has drained.
+        let permit =
+            tokio::time::timeout(Duration::from_secs(1), query.slot.slot().acquire()).await??;
+        drop(permit);
+        let recovered: Value = serde_json::from_slice(&query.execute(()).await?)?;
+        assert_eq!(
+            recovered, baseline,
+            "the issued view remains intact in storage"
+        );
+        let reads = label_reads.load(Ordering::Relaxed);
+        let (encoded, projected_elapsed) = match response {
+            Ok(output) => output,
+            Err(error) => {
+                let response = crate::ApiError(error).into_response();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+                panic!(
+                    "valid Current run {run} revision {revision} failed after {elapsed:?}: HTTP {status}, body {}, Catalog name reads {reads}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+        };
+        let actual: Value = serde_json::from_slice(&encoded)?;
+        assert_eq!(actual["opening"]["run"], run);
+        assert_eq!(actual["opening"]["revision"], revision);
+        assert_eq!(actual["opening"]["repertoire_label"], "Fixture");
+        assert_eq!(
+            reads, 0,
+            "Current must not consult optional Catalog name text"
+        );
+        assert!(
+            projected_elapsed < optional_read::DEADLINE,
+            "Current encoded after {projected_elapsed:?}"
+        );
+        Ok(())
+    }
+}
