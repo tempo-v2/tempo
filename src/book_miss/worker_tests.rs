@@ -381,6 +381,7 @@ fn failed_claimed_games_recovery_commit_fails_the_worker_during_shutdown() -> Re
         std::thread::sleep(Duration::from_millis(10));
     }
     let error = games.join().expect("Games worker panicked").unwrap_err();
+    assert!(crate::writer::storage_failed(&error), "{error:#}");
     assert!(
         error
             .to_string()

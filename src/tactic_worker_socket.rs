@@ -100,6 +100,9 @@ fn listen(
             if let Err(error) =
                 handle(stream, database.clone(), writer.clone(), status, &mut stop).await
             {
+                if *stop.borrow() && crate::writer::storage_failed(&error) {
+                    return Err(error).context("Tactic evidence write failed while stopping");
+                }
                 eprintln!("Tactic worker connection: {error:#}");
             }
         }
@@ -141,12 +144,17 @@ async fn handle(
             // physical task has stopped, including a commit already in progress.
             drop(stream);
             task.abort();
-            let _ = join_dispatch(task.await);
+            if let Ok(Err(error)) = join_dispatch(task.await)
+                && crate::writer::storage_failed(&error)
+            {
+                return Err(error);
+            }
             return Err(crate::writer::Unavailable.into());
         }
     };
     let response = match reply {
         Ok(reply) => reply,
+        Err(error) if *stop.borrow() && crate::writer::storage_failed(&error) => return Err(error),
         Err(error) if error.is::<capture_publication::InvalidEvidence>() => {
             serde_json::to_value(wire::SubmitReply::InvalidEvidence)?
         }

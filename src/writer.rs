@@ -25,13 +25,35 @@ impl std::fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
-/// A cooperative progress-handler interrupt can retire tentative work.
+#[derive(Debug)]
+struct ClaimedStorageFailure(String);
+
+impl std::fmt::Display for ClaimedStorageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 pub fn storage_failed(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<rusqlite::Error>()
-        .is_some_and(|error| {
-            error.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted)
-        })
+    error.is::<ClaimedStorageFailure>()
+}
+
+fn mark_storage_failure<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|error| {
+        // An interrupt from an operation's progress handler can retire a
+        // tentative write. A read outside the writer never gets this marker.
+        if error
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|sqlite| {
+                sqlite.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted)
+            })
+        {
+            let message = error.to_string();
+            error.context(ClaimedStorageFailure(message))
+        } else {
+            error
+        }
+    })
 }
 
 type Apply = Box<dyn FnOnce(&mut Connection, bool) + Send>;
@@ -247,7 +269,7 @@ impl Writer {
             shutdown: shutdown.clone(),
             apply: Box::new(move |db, timely| {
                 let result = if timely {
-                    apply(db)
+                    mark_storage_failure(apply(db))
                 } else {
                     Err(Unavailable.into())
                 };
@@ -301,7 +323,7 @@ impl Writer {
                 shutdown: shutdown.cloned(),
                 apply: Box::new(move |db, timely| {
                     let _ = send.send(if timely {
-                        apply(db)
+                        mark_storage_failure(apply(db))
                     } else {
                         Err(Unavailable.into())
                     });
@@ -404,6 +426,25 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn marks_storage_errors_only_after_the_writer_claims_work() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let absent = "INSERT INTO missing_table VALUES ('fixture')";
+        let read_side = db.execute(absent, []).unwrap_err();
+        let original = read_side.to_string();
+        assert!(!storage_failed(&read_side.into()));
+
+        let writer = Writer::start(db, None)?;
+        let error = writer
+            .foreground(move |db| Ok(db.execute(absent, [])?))
+            .await
+            .unwrap_err();
+        assert!(storage_failed(&error));
+        assert_eq!(error.to_string(), original);
+        assert!(error.is::<rusqlite::Error>());
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn recovery_shutdown_retires_queued_work_and_waits_for_claimed_transactions() -> Result<()>
