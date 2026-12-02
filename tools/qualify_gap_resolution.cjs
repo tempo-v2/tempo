@@ -688,10 +688,19 @@ async function boundedPickerAndOptionalReview(browser) {
           const url = new URL(request.url());
           if (url.pathname.startsWith("/api/openings/repertoires")) pickerRequests.push(url);
         });
+        if (noise) {
+          const selectionLookup = page.waitForRequest(request =>
+            new URL(request.url()).pathname === `/api/openings/repertoires/${repertoire}/white`);
+          await page.route("**/api/coverage/bounded-review/gaps", async route => {
+            await selectionLookup;
+            await route.continue();
+          }, { times: 1 });
+        }
         await page.getByRole("button", { name: "Gaps", exact: true }).click();
         const picker = page.getByRole("combobox", { name: "Repertoire" });
         await picker.locator(`option[value="${repertoire}/white"]`).waitFor({ state: "attached" });
         assert.equal(await picker.inputValue(), repertoire + "/white");
+        await page.getByRole("heading", { name: "Review target · white", exact: true }).waitFor();
         assert.equal(pickerRequests.filter(url => url.pathname === "/api/openings/repertoires").length, 1);
         assert.equal(pickerRequests.filter(url =>
           url.pathname === `/api/openings/repertoires/${repertoire}/white`).length, noise ? 1 : 0);

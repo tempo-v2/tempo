@@ -224,9 +224,11 @@ export function Gaps() {
   const pagedHeading = picker.rows.find(book => repertoireKey(book) === headingKey);
   const missingSelection = picker.loaded && !pagedSelection ? draft.book : null;
   const missingHeading = picker.loaded && !pagedHeading ? headingKey : null;
+  const firstMissing = missingSelection || missingHeading;
+  const secondMissing = missingHeading === firstMissing ? null : missingHeading;
   useEffect(() => {
     setPickerLookupFailed(false);
-    const keys = [...new Set([missingSelection, missingHeading].filter(Boolean))];
+    const keys = [firstMissing, secondMissing].filter(Boolean);
     setAddressed(prior => Object.fromEntries(keys.filter(key => prior[key]).map(key => [key, prior[key]])));
     if (!keys.length) return;
     return visibleRead(async signal => {
@@ -248,7 +250,7 @@ export function Gaps() {
       }
       if (!signal.aborted) setPickerLookupFailed(failed);
     });
-  }, [missingSelection, missingHeading, reload, pickerLookupRetry]);
+  }, [firstMissing, secondMissing, reload, pickerLookupRetry]);
   const book = draft.book ? pagedSelection ?? addressed[draft.book] : picker.rows[0];
   const books = book && !pagedSelection && draft.book ? [book, ...picker.rows] : picker.rows;
   const reportBook = pagedHeading ?? addressed[headingKey];
