@@ -155,6 +155,13 @@ node tools/qualify_gap_resolution.cjs --candidate-only target/release/tempo
 node tools/qualify_game_feedback.cjs target/release/tempo
 ```
 
+For desktop board layout changes, also run the WebKit case.
+
+```sh
+node tools/node_modules/playwright-core/cli.js install webkit
+node tools/qualify_study_feedback.cjs --browser-engine webkit --case desktop_openings_keep_board_controls_in_details
+```
+
 Each Tempo binary must have the matching built `ui/dist` in the checkout path
 used to compile it. Set
 `TEMPO_QUALIFY_CHROME` only to exercise an explicitly chosen Chrome binary.

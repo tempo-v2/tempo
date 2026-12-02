@@ -1,17 +1,20 @@
 // Build ui first. This mounts its production entry point with controlled HTTP replies.
-// Usage: node tools/qualify_study_feedback.cjs [--browser-path CHROMIUM] [--dist UI_DIST] [--case NAME]
+// Usage: node tools/qualify_study_feedback.cjs [--browser-engine chromium|webkit] [--browser-path PATH] [--dist UI_DIST] [--case NAME]
 const assert = require("node:assert/strict");
 const { readFile } = require("node:fs/promises");
 const path = require("node:path");
-const { chromium } = require("playwright-core");
+const { chromium, webkit } = require("playwright-core");
 const { Chess } = require("../ui/node_modules/chess.js");
 
 const options = {};
 for (let i = 2; i < process.argv.length; i += 2) {
-  assert.ok(["--browser-path", "--dist", "--case"].includes(process.argv[i]) && process.argv[i + 1],
-    "Expected --browser-path CHROMIUM, --dist UI_DIST, or --case NAME");
+  assert.ok(["--browser-engine", "--browser-path", "--dist", "--case"].includes(process.argv[i]) && process.argv[i + 1],
+    "Expected --browser-engine chromium|webkit, --browser-path PATH, --dist UI_DIST, or --case NAME");
   options[process.argv[i]] = process.argv[i + 1];
 }
+const engine = options["--browser-engine"] ?? "chromium";
+assert.ok(["chromium", "webkit"].includes(engine), "Expected Chromium or WebKit");
+const browserType = engine === "webkit" ? webkit : chromium;
 const dist = path.resolve(options["--dist"] ?? path.join(__dirname, "../ui/dist"));
 const origin = "https://tempo.test";
 const dataset = "shared-study-feedback";
@@ -4735,6 +4738,286 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }],
+  ["tactics_packs_stack_in_compact_landscape", async (browser, surface) => {
+    await mounted(browser, surface, { card: single(), openTactics: true }, async ({ page, writes }) => {
+      await button(page, "Tactics").click();
+      const packs = page.getByRole("region", { name: "Puzzle packs", exact: true });
+      const board = await packs.locator("cg-board").boundingBox();
+      const details = await packs.locator(".study-panel").boundingBox();
+      assert.ok(board && details && details.y >= board.y + board.height,
+        JSON.stringify({ board, details }));
+      assert.deepEqual(writes, []);
+    });
+  }, { width: 844, height: 390 }],
+  ["study_add_more_crosses_desktop_breakpoint", async (browser, surface) => {
+    if (surface.mobile) return;
+    let request;
+    const receipt = Promise.withResolvers();
+    const fixture = { card: single(), gets: {}, posts: {
+      "/api/study/add-new": (route, intent) => {
+        request = intent.request;
+        fixture.gets["/api/study/add-new/" + request] = async lookup => {
+          await receipt.promise;
+          return lookup.fulfill({ json: { status: "added", added: 2 } });
+        };
+        return route.fulfill({ json: { status: "pending" } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const addMore = button(page, "Add more").and(page.locator(":enabled"));
+      await addMore.focus();
+      await page.keyboard.press("Enter");
+      const input = page.getByLabel("Extra cards today");
+      await input.fill("2");
+      await input.focus();
+      await page.setViewportSize({ width: 700, height: 650 });
+      assert.equal(await input.count(), 1, "Crossing to compact keeps the open form");
+      assert.equal(await input.inputValue(), "2");
+      assert.ok(await input.evaluate(field => document.activeElement === field));
+      await page.setViewportSize({ width: 1280, height: 900 });
+      assert.equal(await input.inputValue(), "2");
+      assert.ok(await input.evaluate(field => document.activeElement === field));
+      const [pending] = await Promise.all([
+        page.waitForResponse(reply => reply.url() === origin + "/api/study/add-new"),
+        page.keyboard.press("Enter"),
+      ]);
+      assert.deepEqual(await pending.json(), { status: "pending" });
+      const lookup = page.waitForRequest(delivery => delivery.url() ===
+        origin + "/api/study/add-new/" + request);
+      await page.setViewportSize({ width: 700, height: 650 });
+      await lookup;
+      receipt.resolve();
+      await page.getByText("Added 2 opening moves.").waitFor();
+      assert.deepEqual(writes.map(([endpoint]) => endpoint), ["/api/study/add-new"]);
+    });
+  }],
+  ["desktop_board_geometry", async (browser, surface) => {
+    if (surface.mobile) return;
+    const title = Promise.withResolvers();
+    const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
+      color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
+      opening: { run: 7, revision: 0, phase: "prompt", index: 0, prompts: 1,
+        role: "scheduled", assessment: null, feedback: null } };
+    await mounted(browser, surface, { card, openingLabel: async route =>
+      route.fulfill({ json: await title.promise }) }, async ({ page, writes }) => {
+      await button(page, "Reveal answer").waitFor();
+      await page.evaluate(() => {
+        window.boardFrames = [];
+        const sample = () => {
+          const { x, y, width, height } = document.querySelector("cg-board").getBoundingClientRect();
+          window.boardFrames.push([x, y, width, height, window.scrollY]);
+          requestAnimationFrame(sample);
+        };
+        sample();
+      });
+      title.resolve("A long repertoire name ".repeat(12).trim());
+      await page.getByText(/A long repertoire name/).waitFor();
+      const frames = await page.evaluate(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return window.boardFrames;
+      });
+      for (const frame of frames) {
+        assert.ok(frame.every((value, index) => Math.abs(value - frames[0][index]) <= .5),
+          JSON.stringify({ before: frames[0], frame }));
+      }
+      assert.deepEqual(writes, []);
+      const pane = page.getByRole("region", { name: "Study details" });
+      await pane.evaluate(element => {
+        element.querySelector(".study-panel").style.minHeight = "1500px";
+      });
+      await pane.focus();
+      await page.keyboard.press("PageDown");
+      await page.waitForFunction(() => document.querySelector(".study-detail").scrollTop > 0);
+      const afterScroll = await page.locator("cg-board").evaluate(board => {
+        const { x, y, width, height } = board.getBoundingClientRect();
+        return [x, y, width, height, window.scrollY];
+      });
+      assert.deepEqual(afterScroll, frames[0]);
+      for (const width of [1000, 761]) {
+        await page.setViewportSize({ width, height: 500 });
+        await page.waitForFunction(() => {
+          const box = document.querySelector("cg-board").getBoundingClientRect();
+          const pane = document.querySelector(".study-detail").getBoundingClientRect();
+          return box.width > 0 && box.bottom <= innerHeight && box.right <= pane.left;
+        });
+      }
+    });
+  }],
+  ["drill_promotion_uses_available_layout", async (browser, surface) => {
+    const fen = "7k/P7/8/8/8/8/8/7K w - - 0 1";
+    await mounted(browser, surface, { card: single(), gets: {
+      "/api/openings/repertoires": route => route.fulfill({ json: [
+        { id: 12, color: "white", example_line: "Promotion practice" },
+      ] }),
+    }, posts: {
+      "/api/drill/start": (route, intent) => route.fulfill({ json: {
+        session_id: intent.session_id, incarnation: 1, revision: 0,
+        fen, color: "white", status: "playing",
+        legal_moves: ["a7a8q", "a7a8r", "a7a8b", "a7a8n"],
+      } }),
+    } }, async ({ page, writes }) => {
+      if (!surface.mobile) await page.setViewportSize({ width: 761, height: 390 });
+      await button(page, "Drill").click();
+      await button(page, "Promotion practice (white)").click();
+      await button(page, "Show move").and(page.locator(":enabled")).waitFor();
+      const boardGeometry = () => page.locator("cg-board").evaluate(board => {
+        const { x, y, width, height } = board.getBoundingClientRect();
+        return { x, y, width, height, scrollY, documentHeight: document.documentElement.scrollHeight };
+      });
+      const before = await boardGeometry();
+      await move(page, "a7a8");
+      const chooser = page.getByRole("group", { name: "Piece to promote to" });
+      await chooser.waitFor();
+      await button(page, "Cancel").focus();
+      if (surface.mobile) {
+        const board = await page.locator("cg-board").boundingBox();
+        const controls = await chooser.boundingBox();
+        assert.ok(board && controls && board.y + board.height <= controls.y);
+      } else {
+        assert.deepEqual(await boardGeometry(), before);
+        assert.equal(await page.getByRole("region", { name: "Repertoire drill details" })
+          .getByRole("group", { name: "Piece to promote to" }).count(), 1);
+      }
+      await page.keyboard.press("Enter");
+      await chooser.waitFor({ state: "detached" });
+      if (!surface.mobile) assert.deepEqual(await boardGeometry(), before);
+      assert.deepEqual(writes.map(([endpoint]) => endpoint), ["/api/drill/start"]);
+    });
+  }],
+  ["desktop_openings_keep_board_controls_in_details", async (browser, surface) => {
+    if (surface.mobile) return;
+    const fen = "7k/P7/8/8/8/8/8/7K w - - 0 1";
+    const line = { dataset, id: 14, revision: 0, name: "Promotion line", color: "white",
+      start_at: 0, route: { fen, moves: ["a7a8n"] } };
+    await mounted(browser, surface, { card: single(), gets: {
+      "/api/openings": route => route.fulfill({ json: [line] }),
+      "/api/openings/repertoires": route => route.fulfill({ json: [] }),
+    } }, async ({ page, writes }) => {
+      await page.setViewportSize({ width: 761, height: 390 });
+      await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Openings" }).click();
+      const savedLine = button(page, "Promotion line white");
+      const savedEdit = button(page, "Edit line Promotion line");
+      await savedLine.focus();
+      await page.keyboard.press("Enter");
+      assert.ok(await savedLine.evaluate(button => document.activeElement === button),
+        "Selecting the first saved line preserves focus");
+      await page.keyboard.press("Tab");
+      assert.ok(await savedEdit.evaluate(button => document.activeElement === button),
+        "Tab continues to the selected line’s Edit button");
+      for (const viewport of [{ width: 700, height: 650 }, { width: 761, height: 390 }]) {
+        await page.setViewportSize(viewport);
+        assert.ok(await savedEdit.evaluate(button => document.activeElement === button),
+          "Resizing preserves the focused saved-line control");
+      }
+      const settleDesktopLayout = () => page.waitForFunction(() => {
+        const box = document.querySelector("cg-board")?.getBoundingClientRect();
+        return box?.width > 0 && box.bottom <= innerHeight && document.documentElement.scrollHeight === innerHeight;
+      });
+      const desktopReplayHeading = page.getByRole("region", { name: "Opening details" })
+        .getByRole("heading", { name: "Promotion line", exact: true });
+      await desktopReplayHeading.waitFor();
+      await settleDesktopLayout();
+      const boardGeometry = () => page.locator("cg-board").evaluate(board => {
+        const { x, y, width, height } = board.getBoundingClientRect();
+        return { x, y, width, height, scrollY, documentHeight: document.documentElement.scrollHeight };
+      });
+      const replayPane = page.getByRole("region", { name: "Opening details" });
+      const replay = await boardGeometry();
+      const nextMove = replayPane.getByRole("button", { name: "Next move", exact: true });
+      await nextMove.focus();
+      await page.setViewportSize({ width: 700, height: 650 });
+      assert.ok(await page.getByRole("button", { name: "Next move", exact: true })
+        .evaluate(button => document.activeElement === button), "Replay retains its focused control in compact layout");
+      await page.keyboard.press("Enter");
+      await boardMatches(page, position(line.route));
+      await page.setViewportSize({ width: 761, height: 390 });
+      await desktopReplayHeading.waitFor();
+      await settleDesktopLayout();
+      assert.deepEqual(await boardGeometry(), replay);
+      await replayPane.focus();
+      await page.keyboard.press("PageDown");
+      await page.waitForFunction(() => document.querySelector(".openings-details").scrollTop > 0);
+      assert.deepEqual(await boardGeometry(), replay);
+
+      await replayPane.getByRole("button", { name: "Edit line", exact: true }).click();
+      const editPane = page.getByRole("region", { name: "Line details" });
+      const positionPicker = editPane.getByLabel("Board position");
+      await positionPicker.focus();
+      await page.setViewportSize({ width: 700, height: 650 });
+      assert.ok(await positionPicker.evaluate(select => document.activeElement === select));
+      await positionPicker.selectOption("0");
+      await page.setViewportSize({ width: 761, height: 390 });
+      await boardMatches(page, new Chess(fen));
+      await settleDesktopLayout();
+      const edit = await boardGeometry();
+      await move(page, "a7a8");
+      const chooserIn = pane => pane.getByRole("group", { name: "Piece to promote to" });
+      const editCancel = chooserIn(editPane).getByRole("button", { name: "Cancel" });
+      await editCancel.focus();
+      assert.deepEqual(await boardGeometry(), edit);
+      await page.keyboard.press("Enter");
+      await chooserIn(editPane).waitFor({ state: "detached" });
+      await editPane.getByRole("button", { name: "Cancel", exact: true }).click();
+
+      await button(page, "Create a line").click();
+      await page.getByText("Start from PGN or FEN", { exact: true }).click();
+      await page.getByLabel("Opening PGN or FEN").fill(fen);
+      await button(page, "Load position").click();
+      await boardMatches(page, new Chess(fen));
+      await page.locator("cg-board").focus();
+      const create = await boardGeometry();
+      await move(page, "a7a8");
+      await chooserIn(replayPane).getByRole("button", { name: "Cancel" }).focus();
+      assert.deepEqual(await boardGeometry(), create);
+      await page.keyboard.press("Enter");
+      await chooserIn(replayPane).waitFor({ state: "detached" });
+      assert.deepEqual(writes, []);
+    });
+  }],
+  ["desktop_board_geometry_through_advance", async (browser, surface) => {
+    if (surface.mobile) return;
+    const successor = { ...single(), attempt: 8, fen: new Chess().fen(), legal: ["e2e4"] };
+    const releaseNext = Promise.withResolvers();
+    const fixture = { card: single(), posts: {
+      "/api/study/answer": route => {
+        const result = { ...singleResult(), rating: "Good" };
+        fixture.card = single(result);
+        return route.fulfill({ json: result });
+      },
+      "/api/study/next": async route => {
+        await releaseNext.promise;
+        fixture.card = successor;
+        return route.fulfill({ json: successor });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.evaluate(() => {
+        window.advanceFrames = [];
+        const sample = () => {
+          const box = document.querySelector("cg-board")?.getBoundingClientRect();
+          window.advanceFrames.push(box ? [box.x, box.y, box.width, box.height, window.scrollY] : null);
+          requestAnimationFrame(sample);
+        };
+        sample();
+      });
+      const next = page.waitForRequest(request => request.url() === origin + "/api/study/next");
+      await move(page, "c2b4");
+      await next;
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      releaseNext.resolve();
+      await boardMatches(page, new Chess(successor.fen));
+      const frames = await page.evaluate(() => window.advanceFrames);
+      for (const frame of frames) {
+        assert.ok(frame?.every((value, index) => Math.abs(value - frames[0][index]) <= .5),
+          JSON.stringify({ before: frames[0], frame }));
+      }
+      assert.deepEqual(writes, [
+        ["/api/study/answer", { dataset, attempt: 7, played: "c2b4" }],
+        ["/api/study/next", { dataset, after: 7 }],
+      ]);
+    });
+  }],
   ["opening_guided_correction", async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
@@ -4770,7 +5053,7 @@ const cases = [
 
 (async () => {
   const singleProcess = Boolean(process.env.TEMPO_QUALIFY_SINGLE_PROCESS);
-  const launch = () => chromium.launch({
+  const launch = () => browserType.launch({
     executablePath: options["--browser-path"],
     args: singleProcess ? ["--single-process", "--disable-gpu"] : [],
   });
@@ -4795,5 +5078,5 @@ const cases = [
   } finally {
     await shared?.close();
   }
-  console.log(`${passed} mounted feedback journeys passed in Chromium using the built production client.`);
+  console.log(`${passed} mounted feedback journeys passed in ${engine} using the built production client.`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

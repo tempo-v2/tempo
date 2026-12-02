@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, fileText, readView, visibleRead } from "./api.js";
+import { useBoardDetails } from "./exercise_layout.jsx";
 import { Replay } from "./board.jsx";
 import { GameFeedback } from "./game_feedback.jsx";
 import { More, useList } from "./library.jsx";
@@ -9,6 +10,8 @@ const labels = { chesscom: "Chess.com", lichess: "Lichess", pgn: "PGN", archive:
 export function Games({ jump, addOpening, settings, sounds }) {
   const list = useList("games");
   const [game, setGame] = useState(null);
+  const { desktop, ref: details } = useBoardDetails(game?.id);
+  const [controlsTarget, setControlsTarget] = useState(null);
   const [ply, setPly] = useState(0);
   const [repertoire, setRepertoire] = useState(null);
   const [username, setUsername] = useState("");
@@ -93,7 +96,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
   }, [jump]);
   function reviewPosition(target) {
     setPly(target);
-    boardHeading.current?.scrollIntoView({ block: "nearest" });
+    if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
   function draftOpening(at, destination, uncoveredReply) {
     addOpening({
@@ -110,14 +113,18 @@ export function Games({ jump, addOpening, settings, sounds }) {
   return <section aria-label="Games"><h1>Games</h1>
     <div className="split">
       <div>{game && <>
-        <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>
-        <Replay sounds={sounds} route={game.route} color={game.learner_color} ply={ply} onPly={setPly} />
-        <div className="controls">
-          <button onClick={() => draftOpening(ply)}>Add line from board position</button>
-          {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
-        </div>
+        {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
+        <Replay sounds={sounds} route={game.route} color={game.learner_color} ply={ply} onPly={setPly}
+          controlsTarget={controlsTarget}>
+          <div className="controls">
+            <button onClick={() => draftOpening(ply)}>Add line from board position</button>
+            {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
+          </div>
+        </Replay>
       </>}</div>
-      <div>
+      <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
+        {desktop && game && <h2>{game.white} vs {game.black}</h2>}
+        {game && <div ref={setControlsTarget} />}
         {game && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
         <h2>Game archive</h2>
@@ -128,7 +135,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
           aria-pressed={game?.id === row.id} className={game?.id === row.id ? "selected" : undefined}
           onClick={() => {
             cancelReplay.current?.(); setReplayFailure(null); setGame(row); setPly(0);
-            window.scrollTo(0, 0);
+            if (!desktop) window.scrollTo(0, 0);
           }}>
           {row.white} vs {row.black} <small>{row.played_on}</small>
         </button></li>)}</ul>
