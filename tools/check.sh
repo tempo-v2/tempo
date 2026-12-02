@@ -3,21 +3,29 @@ set -eu
 cd "$(dirname "$0")/.."
 case "${1:-develop}" in
   develop)
-    cargo test --locked --test repertoire_similarity
-    cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker --test contract
-    exec npm --prefix ui test
+    time cargo test --locked --test repertoire_similarity
+    time cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker --test contract
+    time npm --prefix ui test
     ;;
-  typecheck) exec cargo check --locked --workspace --tests ;;
+  typecheck) time cargo check --locked --workspace --tests ;;
   boundary)
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
     check_boundary() {
-      cargo test --locked --bin tempo "$1" -- --exact > "$output" || { cat "$output"; exit 1; }
+      time cargo test --locked --bin tempo "$1" -- --exact > "$output" || { cat "$output"; exit 1; }
       cat "$output"
-      grep -Fxq "test $1 ... ok" "$output"
+      if ! grep -Fxq "test $1 ... ok" "$output"; then
+        printf 'Expected exact test to pass: %s\n' "$1" >&2
+        exit 1
+      fi
     }
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
+    check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
+    check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
+    check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name
+    check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
+    check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;
 esac
