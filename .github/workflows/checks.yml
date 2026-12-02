@@ -35,7 +35,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: '1.98.1'
       - run: npm --prefix tools ci
-      - run: node tools/node_modules/playwright-core/cli.js install --with-deps chromium
+      - run: node tools/node_modules/playwright-core/cli.js install --only-shell chromium
       - name: Check mounted opening Study and Drill
         run: |
           for journey in italian recovery recovery-isolation retained-arrival drill-without-games study-edit; do
