@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, fileText, readView } from "./api.js";
+import { ToastOutlet, useNotifications } from "./notifications.jsx";
 import {
   editableTacticCapture, pendingTacticCapture, resolveTacticCapture, saveEditableTacticCapture, saveTacticCapture,
 } from "./puzzle-journal.js";
@@ -16,7 +17,9 @@ const importFormats = {
 };
 
 export function TacticCapture({ onSaved, onViewSaved, onClose }) {
+  const { notify } = useNotifications();
   const dialog = useRef(null);
+  const lastNotifiedRequest = useRef(null);
   const editor = useRef(null);
   const optionsPanel = useRef(null);
   const fileRead = useRef(null);
@@ -229,6 +232,10 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
       }
       setSaved(result.puzzle);
       onSaved(result.puzzle);
+      if (lastNotifiedRequest.current !== command.request) {
+        lastNotifiedRequest.current = command.request;
+        notify("Puzzle saved");
+      }
       try {
         await resolveTacticCapture(command);
       } catch {
@@ -350,9 +357,9 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         <button className="primary" disabled={busy || needsPreview || reading || !dataset || !input.trim()}>
           {busy ? "Verifying puzzle…" : pending ? "Retry save" : "Save puzzle"}
         </button>
-        {saved && <><span role="status">Puzzle saved</span>
-          <button type="button" disabled={busy} onClick={() => onViewSaved(saved)}>View in Puzzle library</button></>}
+        {saved && <button type="button" disabled={busy} onClick={() => onViewSaved(saved)}>View in Puzzle library</button>}
       </div>
     </form>
+    <ToastOutlet surface="capture" />
   </dialog>;
 }

@@ -12,6 +12,7 @@ import { TacticCapture } from "./tactic_capture.jsx";
 import { createBoardSounds } from "./sounds.js";
 import { PieceGlideContext, usePieceGlide } from "./piece_glide.js";
 import { useOpeningPlayback } from "./opening_playback.js";
+import { Notifications, ToastOutlet, useNotifications } from "./notifications.jsx";
 
 import { Gaps } from "./gaps.jsx";
 import { RepertoireConsistency } from "./repertoire_consistency.jsx";
@@ -19,6 +20,7 @@ import { RepertoireConsistency } from "./repertoire_consistency.jsx";
 const tabs = ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"];
 
 function App({ privateAccess }) {
+  const { showOn } = useNotifications();
   const [sounds] = useState(createBoardSounds);
   const [page, setPage] = useState("Study");
   const openingPlayback = useOpeningPlayback(page, privateAccess);
@@ -36,14 +38,19 @@ function App({ privateAccess }) {
   useEffect(() => { sounds.preload(); }, [sounds]);
   useLayoutEffect(() => sounds.cancel, [sounds, page, openingTab, openingEdit]);
   function openGame(id, ply) { setGame({ id, ply }); setPage("Games"); }
-  function openCapture(event) { setCaptureOpener(event.currentTarget); }
+  function openCapture(event) {
+    showOn("capture");
+    setCaptureOpener(event.currentTarget);
+  }
   function closeCapture() {
+    showOn("page");
     setCaptureOpener(null);
     requestAnimationFrame(() => captureOpener?.focus({ preventScroll: true }));
   }
   function viewCaptured(puzzle) {
     setCaptured(puzzle);
     setLibraryJump(puzzle.id);
+    showOn("page");
     setCaptureOpener(null);
     setPage("Tactics");
   }
@@ -84,9 +91,12 @@ function App({ privateAccess }) {
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening} settings={() => setPage("Settings")} />}
       {page === "Settings" && <Settings sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback} privateAccess={privateAccess} />}
     </main>
+    <ToastOutlet surface="page" />
     {captureOpener && <TacticCapture onSaved={setCaptured} onViewSaved={viewCaptured} onClose={closeCapture} />}
   </div>
   </PieceGlideContext>;
 }
 const root = document.getElementById("root");
-createRoot(root).render(<App privateAccess={root.dataset.profile === "private"} />);
+createRoot(root).render(<Notifications>
+  <App privateAccess={root.dataset.profile === "private"} />
+</Notifications>);

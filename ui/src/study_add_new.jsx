@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, readView } from "./api.js";
+import { useNotifications } from "./notifications.jsx";
 
 const journalKey = "tempo.study.add-new";
 const labels = { opening: "opening moves", tactic: "tactics" };
@@ -15,6 +16,7 @@ function readPending() {
 }
 
 export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
+  const { notify } = useNotifications();
   const [open, setOpen] = useState(false);
   const [kind, setKind] = useState("opening");
   const [quantity, setQuantity] = useState("5");
@@ -32,7 +34,7 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
     let admitted = false;
     const path = "study/add-new";
 
-    function complete(message) {
+    function complete(message = "") {
       // The receipt is terminal. A later form submission gets a fresh identity.
       try { sessionStorage.removeItem(journalKey); } catch { /* The receipt already settled. */ }
       current.current = null;
@@ -62,7 +64,8 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
               ? (command.kind === "opening" ? "opening move" : "tactic")
               : labels[command.kind];
             const count = reply.added === command.quantity ? reply.added : `${reply.added} of ${command.quantity}`;
-            complete(`Added ${count} ${type}.`);
+            complete();
+            notify(`Added ${count} ${type}.`);
             return;
           }
           case "paused":
@@ -99,7 +102,7 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [command, retry, refreshCounts]);
+  }, [command, notify, retry, refreshCounts]);
 
   function submit(event) {
     event.preventDefault();

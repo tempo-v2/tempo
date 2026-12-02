@@ -18,6 +18,7 @@ import {
 import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { successPauseMs, useSuccessContinuation } from "./success_continuation.js";
+import { useNotifications } from "./notifications.jsx";
 
 const preparationRetryDelays = [300, 900, 1800];
 const recoveryPage = 8;
@@ -255,8 +256,13 @@ async function readCurrent(signal) {
 }
 
 export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onEditOpening, openingEdited }) {
+  const { notify, dismiss } = useNotifications();
   const [card, setCard] = useState(null);
-  const [editNotice, setEditNotice] = useState(openingEdited);
+  const pendingEditNotice = useRef(openingEdited);
+  const noticeId = useRef(null);
+  useLayoutEffect(() => () => {
+    if (noticeId.current !== null) dismiss(noticeId.current);
+  }, [dismiss]);
   const editedReturn = useRef(openingEdited?.dataset ?? null);
   const shownCard = useRef(null);
   const [recoveryDataset, setRecoveryDataset] = useState(null);
@@ -286,12 +292,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     });
   }, [freshCounts]);
   const [openingHandoff, setOpeningHandoff] = useState(null);
-  const [completedOpening, setCompletedOpening] = useState(null);
-  useEffect(() => {
-    if (!completedOpening) return;
-    const timer = setTimeout(() => setCompletedOpening(null), openingConfirmationMs);
-    return () => clearTimeout(timer);
-  }, [completedOpening]);
   const [error, setError] = useState(null);
   const [pending, setPending] = useState(false);
   const [submitted, setSubmitted] = useState(null);
@@ -364,12 +364,18 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       document.removeEventListener("visibilitychange", schedule);
     };
   }, [error, preparationIdentity, pending, overlayOpen]);
+  function dismissStudyNotice() {
+    if (noticeId.current === null) return;
+    dismiss(noticeId.current);
+    noticeId.current = null;
+  }
   function invalidateDataset(dataset, autoRefresh = false) {
     if (!mounted.current || recoveryBasis.current !== dataset) return;
     const known = staleBasis.current;
     if (known?.dataset === dataset && (!autoRefresh || known.autoRefresh)) return;
     const stale = { dataset, autoRefresh };
     staleBasis.current = stale;
+    dismissStudyNotice();
     setStaleDataset(stale);
   }
   function clearStaleDataset() {
@@ -379,11 +385,19 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   function setDataset(dataset) {
     if (recoveryBasis.current === dataset) return;
     clearStaleDataset();
+    dismissStudyNotice();
     recoveryBasis.current = dataset;
     recoveryCursors.current = {};
     setRecoveryDataset(dataset);
     setRecoveryError(null);
     setQueuedNext(queued => (queued?.leave?.dataset ?? queued?.dataset) === dataset ? queued : null);
+    const edit = pendingEditNotice.current;
+    if (edit?.dataset === dataset) {
+      pendingEditNotice.current = null;
+      noticeId.current = notify(edit.requeued
+        ? "Repertoire move saved. Study reset the missed position and added it back to your queue."
+        : "Repertoire move saved.");
+    }
   }
   function confirmDataset(dataset, staleAtStart) {
     if (staleAtStart && staleBasis.current === staleAtStart) clearStaleDataset();
@@ -526,10 +540,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
 
   function confirmOpeningCompletion(active) {
     const { phase, feedback } = active.opening;
-    if (phase === "complete" && feedback?.rating) {
-      setEditNotice(null);
+    if (phase === "complete" && feedback?.rating && recoveryBasis.current === active.dataset && !staleBasis.current) {
       const { san } = play(new Chess(feedback.before), feedback.moves[0]);
-      setCompletedOpening({ dataset: active.dataset, san, rating: feedback.rating });
+      noticeId.current = notify(feedback.rating === "Again"
+        ? `Opening review complete. ${san} is marked for review.`
+        : `Practiced ${san}`, openingConfirmationMs);
     }
   }
 
@@ -877,13 +892,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
       </div>
     </div>
-    {editNotice?.dataset === recoveryDataset && !staleDataset && <p role="status">
-      {editNotice.requeued ? "Repertoire move saved. Study reset the missed position and added it back to your queue." : "Repertoire move saved."}
-    </p>}
-    {completedOpening && completedOpening.dataset === recoveryDataset && !staleDataset && <p
-      className="study-opening-confirmation" role="status">{completedOpening.rating === "Again"
-        ? `Opening review complete. ${completedOpening.san} is marked for review.`
-        : `Practiced ${completedOpening.san}`}</p>}
     {recoveryError && <div role="status">
       A saved Study command is still pending.{" "}
       <button disabled={pending || overlayOpen || Boolean(staleDataset)}

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
+import { useNotifications } from "./notifications.jsx";
 import { play, position } from "./board.jsx";
 import { GapReview } from "./gap_review.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
@@ -130,7 +131,9 @@ function ConflictDetails({ conflict, disabled, correct }) {
 
 
 export function Gaps() {
+  const { notify } = useNotifications();
   const [draft, setDraft] = useState(restore);
+  const observedDraft = useRef(draft);
   const scanOwner = useRef(null);
   const saveProgress = useRef(null);
   const mounted = useRef(false);
@@ -160,7 +163,7 @@ export function Gaps() {
   const [work, setWork] = useState(null);
   const running = useRef(null);
   const [error,setError] = useState("");
-  const [message,setMessage] = useState("");
+  const [coverageChange, setCoverageChange] = useState(null);
   const [commandFeedback, setCommandFeedback] = useState(null);
   const [reload, setReload] = useState(0);
   const picker = useRepertoirePages(reload);
@@ -171,6 +174,19 @@ export function Gaps() {
   const gapHeading = useRef(null);
   function refreshJournal() {
     const current = restore();
+    const prior = observedDraft.current;
+    observedDraft.current = current;
+    if (mounted.current) {
+      const reportMatches = id => id === reportOf(prior) || id === reportOf(current);
+      const saved = current.saveAcknowledgement;
+      if (saved?.command && saved.command !== prior.saveAcknowledgement?.command && reportMatches(saved.report)) {
+        notify(saved.replacement ? "Repertoire changes and continuation saved." : "Continuation saved.");
+      }
+      const applied = current.applyAcknowledgement;
+      if (applied?.command && applied.command !== prior.applyAcknowledgement?.command && reportMatches(applied.report)) {
+        notify(`Applied opening order for ${applied.cards} reached cards. Due opening reviews use this order.`);
+      }
+    }
     if (scanOwner.current && scanOwner.current.view !== viewIdentity(current)) {
       scanOwner.current.controller.abort();
     }
@@ -293,7 +309,7 @@ export function Gaps() {
     if (reportId === id) setSummaryRetry(n => n + 1);
     setRequestedReview(null);
     update({report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null});
-    if(previous!=null)setMessage("Saved. Authored coverage moved from "+percent(previous)+" to "+percent(next.authored)+".");
+    setCoverageChange(previous == null ? null : { report: id, previous });
   }
   function inputScan() {
     const game=new Chess();
@@ -307,7 +323,7 @@ export function Gaps() {
     if (latest.report !== report.id || latest.pending || latest.applyCommand ||
         latest.saveAcknowledgement?.report === report.id || latest.savedReport === report.id) return;
     if (latest.index !== index) {
-      clearPreview();setMessage("");
+      clearPreview();
       update({index,pgn:"",stagedReply:null,replacements:noReplacements});
     }
     setRequestedReview({ report: report.id, index });
@@ -331,7 +347,6 @@ export function Gaps() {
     return run(() => sendSave(command, batched), { command: command.command });
   }
   async function sendSave(command, batched) {
-    setMessage("");
     const showProgress = message => setCommandFeedback({ command: command.command, message });
     showProgress(batched ? "Saving continuation in batches…" : "Saving continuation…");
     if (!await claimCommand("save", command)) {
@@ -517,14 +532,11 @@ export function Gaps() {
   const replacement = currentPreview?.replacement;
   const confirming = replacement && confirmation === replacement.command;
   const saveAcknowledgement = draft.saveAcknowledgement?.report === reportId ? draft.saveAcknowledgement : null;
-  const applyAcknowledgement = draft.applyAcknowledgement?.report === reportId ? draft.applyAcknowledgement : null;
   const saved = saveAcknowledgement || (draft.savedReport && draft.savedReport === reportId);
   const previous = saveAcknowledgement ? saveAcknowledgement.previous : draft.previous;
-  const savedMessage = saveAcknowledgement?.replacement ? "Repertoire changes and continuation saved." : "Continuation saved.";
-  const appliedMessage = applyAcknowledgement && "Applied opening order for "+applyAcknowledgement.cards+" reached cards. Due opening reviews use this order.";
   const pendingFeedback = commandFeedback && isPending(commandFeedback.command) ? commandFeedback : null;
   const alert = error || pendingFeedback?.error;
-  const status = pendingFeedback?.message || (!draft.pending && saved && savedMessage) || message;
+  const status = pendingFeedback?.message;
   const blocked = locked || report?.stale || Boolean(saved);
   const blockedSelection = locked || Boolean(saved);
   const reviewStart = requestedReview?.report === reportId && requestedReview?.index === gapIndex ? requestedReview : null;
@@ -551,13 +563,13 @@ export function Gaps() {
       <button disabled={!book} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>
     {busy && <p role="status">Working…</p>}{alert && <p role="alert">{alert}</p>}
     {error && (!report || !books.length) && <button disabled={busy} onClick={() => setReload(n => n + 1)}>Reload gaps</button>}{status && <p role="status">{status}</p>}
-    {!draft.applyCommand && appliedMessage && <p role="status">{appliedMessage}</p>}
     {draft.applyCommand && <button disabled={busy} onClick={() => applyOrder(draft.applyCommand)}>Retry applying order</button>}
     {pendingSave && !gap && <button disabled={busy} onClick={() => save(pendingSave)}>Retry same save</button>}
     {draft.pending && !pendingSave && <button disabled={busy} onClick={() => setReload(n => n + 1)}>Load pending save</button>}
     {report && <><h3>{reportBook?.example_line ?? "Repertoire"} · {report.scan.color}</h3>
       <p>From {notation(position(report.scan.route))||"the starting position"} through your move {report.scan.through} · {report.model}</p>
-      <p>Authored {range(report.authored,report.unresolved)} · Personally studied {currentSummary?.unavailable ? <button onClick={() => setSummaryRetry(n => n + 1)}>Retry summary</button> : currentSummary ? range(currentSummary.studied,report.unresolved) : "Loading…"}</p>
+      <p>Authored {range(report.authored,report.unresolved)}
+        {coverageChange?.report === report.id && ` (from ${percent(coverageChange.previous)} before save)`} · Personally studied {currentSummary?.unavailable ? <button onClick={() => setSummaryRetry(n => n + 1)}>Retry summary</button> : currentSummary ? range(currentSummary.studied,report.unresolved) : "Loading…"}</p>
       <p>Ended early {percent(report.ended)} · Unresolved {percent(report.unresolved)} (conflicting replies {percent(report.conflict)})</p>
       {report.model_superseded && <p>Rescan with the current model before applying this order to due opening reviews.</p>}
       {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
