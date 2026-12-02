@@ -249,17 +249,22 @@ pub fn rename_repertoire(
     })
 }
 
+const STUDY_REPERTOIRE_LABEL: &str =
+    "SELECT example_line FROM repertoire_choices INDEXED BY study_repertoire_label
+     WHERE repertoire_id=?1 AND color=?2 AND octet_length(repertoire_id)<=256
+       AND color IN ('black','white') AND octet_length(example_line)<=4096";
+
 pub(crate) fn repertoire_label(db: &Connection, id: &str, color: &str) -> Result<Option<String>> {
-    const MAX_LABEL_BYTES: usize = 4096;
+    if id.len() > 256 || !matches!(color, "white" | "black") {
+        return Ok(None);
+    }
+    // The partial covering index admits only bounded records. The raw
+    // primary-tree seek can load an oversized neighboring row on comparison.
     Ok(db
-        .query_row(
-            "SELECT CASE WHEN length(CAST(example_line AS BLOB)) <= ?3 THEN example_line END
-         FROM repertoire_choices WHERE repertoire_id=?1 AND color=?2",
-            (id, color, MAX_LABEL_BYTES),
-            |row| row.get::<_, Option<String>>(0),
-        )
+        .query_row(STUDY_REPERTOIRE_LABEL, (id, color), |row| {
+            row.get::<_, String>(0)
+        })
         .optional()?
-        .flatten()
         .filter(|label| !label.trim().is_empty()))
 }
 
@@ -1622,6 +1627,77 @@ pub fn comparison_reply_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_label_seeks_only_a_bounded_covering_index() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for source in [51, 52, 53] {
+            let database = directory.path().join(format!("labels-{source}.sqlite3"));
+            let db = if source == 53 {
+                crate::db::Database::init(&database)?
+            } else {
+                crate::db::Database::predecessor(&database, source)?
+            };
+            let permitted = "é".repeat(2048);
+            let oversized = "é".repeat(2 * 1024 * 1024);
+            let long_id = "-".repeat(257);
+            for (id, color, label) in [
+                ("a", "black", permitted.as_str()),
+                ("b", "black", oversized.as_str()),
+                ("c", "white", "Italian"),
+                (long_id.as_str(), "black", "long historical key"),
+                ("color", "other", "historical unknown side"),
+            ] {
+                db.execute(
+                    "INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES(?1,?2,?3)",
+                    (id, color, label),
+                )?;
+            }
+            drop(db);
+            if source < 53 {
+                crate::db::Database::migrate_games(&database)?;
+                crate::db::Database::migrate_games(&database)?;
+            }
+            let db = crate::db::Database::read(&database)?;
+            assert_eq!(crate::db::Database::version(&db)?, 53);
+            assert_eq!(repertoire_label(&db, "a", "black")?, Some(permitted));
+            assert_eq!(repertoire_label(&db, "b", "black")?, None);
+            assert_eq!(
+                repertoire_label(&db, "c", "white")?.as_deref(),
+                Some("Italian")
+            );
+            assert_eq!(repertoire_label(&db, "missing", "white")?, None);
+            assert_eq!(repertoire_label(&db, &long_id, "black")?, None);
+            assert_eq!(repertoire_label(&db, "color", "other")?, None);
+            let retained: String = db.query_row(
+                "SELECT example_line FROM repertoire_choices WHERE repertoire_id='b' AND color='black'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(retained, oversized, "migration only adds the index");
+
+            let root: i32 = db.query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='study_repertoire_label'",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut statement = db.prepare(&format!("EXPLAIN {STUDY_REPERTOIRE_LABEL}"))?;
+            let opened = statement
+                .query_map(("a", "black"), |row| {
+                    Ok((row.get::<_, String>(1)?, row.get::<_, i32>(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter_map(|(opcode, p2)| (opcode == "OpenRead").then_some(p2))
+                .collect::<Vec<_>>();
+            assert_eq!(opened, [root], "the real query must not open the raw table");
+            assert_eq!(
+                db.pragma_query_value(None, "integrity_check", |row| row.get::<_, String>(0))?,
+                "ok"
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn opening_save_explains_reply_conflicts_by_source() -> Result<()> {

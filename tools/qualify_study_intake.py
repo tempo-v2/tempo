@@ -116,6 +116,9 @@ def replay(candidate, predecessor, snapshot, database):
         assert original.execute("PRAGMA user_version").fetchone() == (28,)
         with closing(sqlite3.connect(database)) as copy:
             original.backup(copy)
+            # Opening an existing schema-28 file does not enable WAL. Its due
+            # planner holds a read transaction while reserving a write generation.
+            assert copy.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
     with ready(predecessor, database) as (api, counts):
         accepted = request(counts, "tactic")
         undelivered = request(counts, "tactic")

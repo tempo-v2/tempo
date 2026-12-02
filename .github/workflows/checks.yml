@@ -52,7 +52,7 @@ jobs:
       - run: node tools/qualify_data_table.cjs
       - name: Check mounted opening Study and Drill
         run: |
-          for journey in italian recovery recovery-isolation retained-arrival drill-without-games study-edit study-edit-shared edit-line edit-line-shared repertoire-library; do
+          for journey in black-sicilian-label black-french-label italian recovery recovery-isolation retained-arrival drill-without-games study-edit study-edit-shared edit-line edit-line-shared repertoire-library; do
             node tools/qualify_opening_line.cjs target/debug/tempo --case "$journey"
           done
       - name: Check mounted Study and Tactics recovery

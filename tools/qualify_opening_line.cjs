@@ -31,7 +31,11 @@ const exercisePath = "**/api/study/opening-line";
 const studyEditCases = ["study-edit", "study-edit-untitled", "study-edit-renamed", "study-edit-issued", "study-edit-unmissed",
   "study-edit-late-receipt", "study-edit-shared"];
 const sharedEditCases = ["study-edit-shared", "edit-line-shared"];
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", "edit-line-shared", "repertoire-library", ...studyEditCases];
+const blackLabelCases = {
+  "black-sicilian-label": ["Sicilian qualification", "c7c5"],
+  "black-french-label": ["French qualification", "e7e6"],
+};
+const cases = [...Object.keys(blackLabelCases), "italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", "edit-line-shared", "repertoire-library", ...studyEditCases];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -164,14 +168,26 @@ async function fixture(name, mobile, run, binary = candidate) {
   try {
     await startService(binary);
     await api("settings/new-openings", { paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0 });
-    const blackArrival = name === "retained-arrival";
+    const blackLabel = blackLabelCases[name];
+    const blackArrival = name === "retained-arrival" || Boolean(blackLabel);
     if (blackArrival) await api("settings/opening-playback", { delay_ms: 750 });
-    const route = blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy
+    const route = blackLabel ? ["e2e4", blackLabel[1]]
+      : blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy
       : studyEditCases.includes(name) && !sharedEditCases.includes(name) ? piano.slice(0, 7) : piano;
     const saved = await api("openings", {
-      name: "Context qualification", color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
+      name: blackLabel?.[0] ?? "Context qualification",
+      color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
     });
     const bookPath = "openings/repertoires/" + encodeURIComponent(saved.id) + (blackArrival ? "/black" : "/white");
+    if (blackLabel) {
+      const [otherName, reply] = Object.values(blackLabelCases).find(other => other !== blackLabel);
+      await api("openings", { name: otherName, color: "black", route: { fen: "", moves: ["e2e4", reply] } });
+      const shared = sqlite(database, `print(json.dumps(con.execute("""
+       SELECT count(*),count(DISTINCT repertoire_id),count(DISTINCT position_id)
+       FROM active_cards WHERE color='black' AND kind='opening'
+      """).fetchone()))`);
+      assert.deepEqual(shared, [2, 2, 1]);
+    }
     if (name === "italian") await api("openings", {
       name: "Two Knights qualification", color: "white", route: { fen: "", moves: knights }, source_opening: saved.id,
     });
@@ -200,7 +216,8 @@ print(json.dumps(None))`);
 assert con.execute('SELECT count(*) FROM attempts').fetchone()[0]==0
 assert con.execute('SELECT count(*) FROM games').fetchone()[0]==0
 con.execute("UPDATE daily_day SET opening_limit=0,tactic_limit=0")
-rows=con.execute("SELECT id,fen FROM active_cards WHERE kind='opening'").fetchall()
+rows=con.execute("SELECT id,fen FROM active_cards WHERE kind='opening' AND (? IS NULL OR repertoire_id=?)",
+                 (v['repertoire'],v['repertoire'])).fetchall()
 by_position={' '.join(fen.split(' ')[:4]):card for card,fen in rows}
 for key in v['learned']:
  if key!=v['unknown']:
@@ -210,7 +227,7 @@ con.execute('UPDATE daily_day SET high_water=(SELECT sequence FROM daily_clock),
 first=by_position[v['targets'][0]]
 con.execute("INSERT INTO queue_pending SELECT card_id,kind,availability_version,0,0,NULL FROM prepared_queue WHERE card_id=?",(first,))
 print(json.dumps({'targets':[by_position[key] for key in v['targets']],'prefix':[by_position[key] for key in v['learned'] if key not in v['targets']]}))`,
-      { learned, targets, unknown: name === "unknown-prefix" ? learned[0]
+      { learned, targets, repertoire: blackLabel ? saved.id : null, unknown: name === "unknown-prefix" ? learned[0]
         : name === "study-edit-unmissed" ? targets[0] : null });
     for (let n = 0; ; n++) {
       if ((await api("study/counts"))?.preparing === false) break;
@@ -448,6 +465,75 @@ async function journey(browser, name, mobile) {
       if (view?.kind === "opening" && view.activity_mode !== "opening_line") wrongViews.push(view);
     });
     try {
+      if (blackLabelCases[name]) {
+        const [expected] = blackLabelCases[name];
+        const labelPath = "**/api/study/opening-label?*";
+        let fallbackReads = 0;
+        await context.route(labelPath, request => {
+          fallbackReads += 1;
+          return request.fulfill({ status: 503, json: { code: "view_unavailable" } });
+        });
+        await context.addInitScript(() => {
+          const observer = new MutationObserver(() => {
+            const reveal = [...document.querySelectorAll("button")]
+              .find(button => button.textContent === "Reveal answer" && !button.disabled);
+            const heading = document.querySelector(".opening-repertoire-heading");
+            if (reveal && heading) {
+              window.firstOpeningInput = heading.textContent;
+              observer.disconnect();
+            }
+          });
+          observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+        });
+        async function assertReadyName(label) {
+          await page.waitForFunction(() => window.firstOpeningInput !== undefined);
+          assert.equal(await page.evaluate(() => window.firstOpeningInput), label,
+            "The correct issued repertoire is visible by the first enabled input");
+          await page.getByText("Play as Black", { exact: true }).waitFor();
+        }
+        await page.goto(origin);
+        await assertReadyName(expected);
+
+        const issued = await api("study");
+        assert.equal(issued.opening.repertoire_label, expected);
+        const staleLabel = new URLSearchParams({ dataset: issued.dataset, run: issued.opening.run + 1 });
+        assert.equal(await api("study/opening-label?" + staleLabel), null);
+        // A retained run reads the current Catalog name, including when its
+        // owner renames it twice without any movement or change to the run.
+        const rename = (revision, name) =>
+          api(bookPath, { dataset: issued.dataset, request: randomUUID().replaceAll("-", ""), revision, name });
+        const renamed = "Renamed " + expected;
+        assert.deepEqual(await rename(0, renamed), { status: "saved", name: renamed, revision: 1 });
+        await page.reload();
+        await assertReadyName(renamed);
+        assert.deepEqual(await rename(1, expected), { status: "saved", name: expected, revision: 2 });
+        await page.reload();
+        await assertReadyName(expected);
+        assert.equal(fallbackReads, 0, "An issued name must not be fetched a second time");
+        assert.deepEqual(await api("study"), issued);
+
+        // Exercise the fallback against a real, unreadable retained label.
+        const unavailable = page.waitForResponse(response =>
+          response.url().includes("/api/study/opening-label?") && response.status() === 503);
+        sqlite(database, `
+con.execute("""UPDATE repertoire_choices SET example_line=CAST(X'80' AS TEXT)
+              WHERE (repertoire_id,color)=(SELECT repertoire_id,color FROM cards WHERE id=?)""",(v,))
+assert con.execute('SELECT changes()').fetchone()[0]==1
+print('null')`, seed.targets[0]);
+        await page.reload();
+        await assertReadyName("Opening line");
+        await unavailable;
+        assert.equal(fallbackReads, 1);
+        const withoutLabel = structuredClone(issued);
+        delete withoutLabel.opening.repertoire_label;
+        assert.deepEqual(await api("study"), withoutLabel);
+        assert.deepEqual(snapshot(database), initial, "Loading a heading cannot grade or accept an opening move");
+        assert.deepEqual(commands, []);
+        assert.deepEqual(forbidden, []);
+        assert.deepEqual(wrongViews, []);
+        assert.deepEqual(faults, []);
+        return;
+      }
       if (name === "edit-line-shared") {
         const original = (await api(bookPath + "/lines")).find(line => line.name === "Transposed line");
         const posts = [];

@@ -1907,11 +1907,32 @@ mod preview_tests {
         )?;
         queue_store::seed_batch(&mut db)?;
         daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
-        let app = Arc::new(Runtime::new(
-            database.clone(),
-            writer::Writer::start(db, None)?,
-            None,
-        ));
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let deny_name = Arc::new(AtomicBool::new(false));
+        let name_reads = Arc::new(AtomicUsize::new(0));
+        db.authorizer(Some({
+            let deny_name = deny_name.clone();
+            let name_reads = name_reads.clone();
+            move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Read {
+                        table_name: "repertoire_choices",
+                        column_name: "example_line",
+                    }
+                ) {
+                    name_reads.fetch_add(1, Ordering::Relaxed);
+                    if deny_name.load(Ordering::Relaxed) {
+                        return Authorization::Deny;
+                    }
+                }
+                Authorization::Allow
+            }
+        }));
+        db.busy_timeout(Duration::from_millis(400))?;
+        let writer = writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let server = tokio::spawn(
@@ -1949,8 +1970,19 @@ mod preview_tests {
             let issued: Value = post("next", json!({"after":null,"dataset":dataset}))
                 .await?.error_for_status()?.json().await?;
             let run = issued["opening"]["run"].as_i64().expect("issued opening");
+            assert_eq!(issued["opening"]["repertoire_label"], "Fixture");
             assert_eq!(label_read(&dataset, run).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, issued);
+            let after_issued = name_reads.load(Ordering::Relaxed);
+            assert!((1..=2).contains(&after_issued), "one indexed label statement");
+            deny_name.store(true, Ordering::Relaxed);
+            let mut without_name = issued.clone();
+            without_name["opening"].as_object_mut().unwrap().remove("repertoire_label");
+            assert_eq!(post("next", json!({"after":null,"dataset":dataset})).await?
+                .error_for_status()?.json::<Value>().await?, without_name);
+            let after_denied = name_reads.load(Ordering::Relaxed);
+            assert_eq!(after_denied, after_issued + 1);
+            assert_eq!(writer.foreground(|db| Ok(db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))?)).await?, 400);
             client
                 .post(format!("http://127.0.0.1:{port}/api/settings/new-openings"))
                 .json(&json!({"paused":true,"ordering":"standard"}))
@@ -1960,7 +1992,10 @@ mod preview_tests {
             let intent = json!({"dataset":dataset,"run":run,"revision":0,"action":{"kind":"play","movement":"e2e4"}});
             let accepted: Value = post("opening-line", intent.clone()).await?.error_for_status()?.json().await?;
             assert_ne!(accepted["view"]["opening"]["revision"], issued["opening"]["revision"]);
+            assert!(accepted["view"]["opening"].get("repertoire_label").is_none());
             assert_eq!(post("opening-line", intent).await?.error_for_status()?.json::<Value>().await?, accepted);
+            assert_eq!(name_reads.load(Ordering::Relaxed), after_denied, "accept and replay must not read labels");
+            deny_name.store(false, Ordering::Relaxed);
             drop(label_slot);
 
             assert_eq!(label_read(&dataset, run).await?.error_for_status()?.json::<Value>().await?, "Fixture");
@@ -1978,12 +2013,20 @@ mod preview_tests {
             assert_eq!(private.json::<Value>().await?, "Fixture");
 
             let lock = Database::open(&database)?;
+            lock.execute("UPDATE repertoire_choices SET example_line=CAST(X'80' AS TEXT)", [])?;
+            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, accepted["view"]);
+            lock.execute("UPDATE repertoire_choices SET example_line='Fixture'", [])?;
             lock.execute_batch("BEGIN EXCLUSIVE")?;
             let response = current().await?;
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
             lock.execute_batch("ROLLBACK")?;
-            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, accepted["view"]);
+            let mut resumed = current().await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(
+                resumed["opening"].as_object_mut().unwrap().remove("repertoire_label"),
+                Some(json!("Fixture"))
+            );
+            assert_eq!(resumed, accepted["view"]);
             let revision = accepted["view"]["opening"]["revision"].as_i64().expect("accepted revision");
             post("opening-line", json!({
                 "dataset":dataset,"run":run,"revision":revision,"action":{"kind":"leave"}

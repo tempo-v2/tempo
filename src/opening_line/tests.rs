@@ -68,6 +68,7 @@ impl Fixture {
             CREATE TABLE opening_line_run(id INTEGER PRIMARY KEY) STRICT;
             CREATE TABLE opening_line_receipt(run INTEGER,revision INTEGER,action TEXT,reply TEXT) STRICT;")?;
         db.execute_batch(include_str!("../opening_session.sql"))?;
+        db.execute_batch(include_str!("../study_repertoire_labels.sql"))?;
         db.execute_batch("DROP TABLE opening_line_receipt; DROP TABLE opening_line_run;")?;
         Ok(Self {
             db,

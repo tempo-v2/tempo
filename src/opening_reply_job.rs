@@ -1095,7 +1095,7 @@ mod tests {
         Database::migrate_games(&path)?;
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 52);
+        assert_eq!(Database::version(&db)?, db::SCHEMA);
         assert_eq!(db::dataset(&db)?, dataset);
         assert_eq!(db::learning_snapshot(&db, &withdrawn)?, learning);
         assert!(

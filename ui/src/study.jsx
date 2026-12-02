@@ -879,7 +879,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       retry.current = () => refreshOpening(studyDecision(active));
       await retry.current();
     } else {
-      await adoptView(view);
+      // The receipt is exact and addresses the same run. Keep its displayed name
+      // from the mounted view even when the optional label read is unavailable.
+      const { repertoire_label } = active.opening;
+      await adoptView(repertoire_label
+        ? { ...view, opening: { ...view.opening, repertoire_label } }
+        : view);
     }
   }
 
