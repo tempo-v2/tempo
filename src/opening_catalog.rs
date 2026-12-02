@@ -2,7 +2,9 @@
 //! durable route, card and accepted Study identities remain immutable.
 use crate::catalog::{self, OpeningCard, OpeningPlan};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
+#[cfg(test)]
+use rusqlite::OptionalExtension;
 
 pub(crate) fn head(db: &Connection, repertoire: &str, color: &str) -> Result<i64> {
     Ok(db.query_row(
@@ -26,6 +28,7 @@ pub(crate) fn reserve(db: &Connection, repertoire: &str, color: &str) -> Result<
     )?)
 }
 
+#[cfg(test)]
 pub(crate) fn reply_epoch(db: &Connection, card: &str) -> Result<Option<i64>> {
     Ok(db
         .query_row(
@@ -34,6 +37,14 @@ pub(crate) fn reply_epoch(db: &Connection, card: &str) -> Result<Option<i64>> {
             |row| row.get(0),
         )
         .optional()?)
+}
+
+pub(crate) fn has_published_reply(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn stage_line(

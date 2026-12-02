@@ -132,7 +132,7 @@ command!(
     OpeningSave,
     catalog::SavedOpening,
     |db, input| {
-        catalog::apply_opening_in_destination(
+        super::opening_authoring::apply_in_destination(
             db,
             &input.plan,
             input.destination.as_ref(),

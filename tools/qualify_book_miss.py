@@ -14,6 +14,7 @@ import tempfile
 import time
 
 from opening_miss import ClientError, LocalTempo, ReplyError, backfill_status
+from qualify_game_ir import assert_clean_exit
 
 
 @contextmanager
@@ -22,16 +23,27 @@ def server(binary, database):
         port.bind(("127.0.0.1", 0))
         number = port.getsockname()[1]
     address = f"http://127.0.0.1:{number}"
-    with database.with_suffix(".log").open("ab") as log:
-        process = subprocess.Popen([binary, "serve", database, str(number)], stdout=log, stderr=log)
+    with tempfile.TemporaryFile(mode="w+") as output, tempfile.TemporaryFile(mode="w+") as log:
+        process = subprocess.Popen([binary, "serve", database, str(number)], stdout=output, stderr=log)
         try:
             tempo = LocalTempo(address)
             wait(lambda: tempo.request("/api/study/counts"), lambda x: not x["preparing"])
             yield tempo, address
         finally:
-            if process.poll() is None:
+            running = process.poll() is None
+            if running:
                 process.terminate()
-                process.wait(timeout=10)
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise
+            log.seek(0)
+            diagnostics = log.read()
+            assert running, ("server exited before the requested stop", process.returncode, diagnostics)
+            output.seek(0)
+            assert_clean_exit(process.returncode, diagnostics, output.read())
 
 
 def wait(read, expected, seconds=20):

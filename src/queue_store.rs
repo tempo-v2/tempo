@@ -2,7 +2,7 @@ use crate::{
     daily_store::{self, Preparing},
     queue::{self, NewOpeningOrder, NewOpeningSettings, UpdateNewOpeningSettings},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -320,6 +320,18 @@ pub fn cancel(db: &Connection, card: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reclaim the Queue projection for an authoritatively withdrawn opening.
+pub(crate) fn reclaim_opening_projection(db: &Connection, card: &str) -> Result<()> {
+    cancel(db, card)?;
+    // Publication already invalidated the prepared order. Remove its leftover
+    // candidate without issuing a new catalog change for each retired reply.
+    db.execute(
+        "DELETE FROM prepared_queue WHERE card_id=?1 AND kind='opening'",
+        [card],
+    )?;
+    Ok(())
+}
+
 /// Make the exact supplied published version available under a fresh lease epoch.
 pub(crate) fn activate_opening(db: &Connection, card: &str) -> Result<()> {
     anyhow::ensure!(can_repeat(db, card)?, Preparing);
@@ -405,8 +417,39 @@ pub(crate) fn repair_work(db: &Connection, card: &str) -> Result<RepairWork> {
 
 /// Every seeded row and its cursor are committed together. Ordinary writes maintain
 /// already-seeded entries in their own transactions, including inserts behind the cursor.
+#[cfg(test)]
 pub fn seed_batch(db: &mut Connection) -> Result<bool> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    seed_claimed(db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
+}
+
+pub fn seed_batch_until(
+    db: &mut Connection,
+    stop: &tokio::sync::watch::Receiver<bool>,
+) -> Result<bool> {
+    use rusqlite::{ErrorCode, Transaction, TransactionBehavior::Immediate};
+    use std::time::Duration;
+
+    // Fence the actual BEGIN, not just the writer proposal. A competing SQLite
+    // writer can make BEGIN busy even after this proposal leaves the mailbox.
+    // Keep the shutdown read guard only across a nonblocking lock attempt.
+    let stopping = stop.borrow();
+    ensure!(!*stopping, crate::writer::Unavailable);
+    let busy_ms = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    db.busy_timeout(Duration::ZERO)?;
+    let claim = Transaction::new_unchecked(db, Immediate);
+    drop(stopping);
+    db.busy_timeout(Duration::from_millis(busy_ms))?;
+
+    match claim {
+        Ok(tx) => seed_claimed(tx),
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+            Err(crate::writer::Unavailable.into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn seed_claimed(tx: rusqlite::Transaction<'_>) -> Result<bool> {
     let (ready, cursor): (bool, String) = tx.query_row(
         "SELECT ready,cursor FROM prepared_queue_state WHERE singleton=1",
         [],
@@ -466,6 +509,38 @@ mod tests {
     use super::*;
     use crate::{chess, db::Database};
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[tokio::test]
+    async fn stopped_seed_cannot_begin_even_after_its_writer_proposal_was_claimed() -> Result<()> {
+        use crate::writer::{Unavailable, Writer};
+        use std::time::{Duration, Instant};
+        use tokio::sync::{oneshot, watch};
+
+        let (directory, db, _) = fixture()?;
+        let writer = Writer::start(db, None)?;
+        let (shutdown, signal) = watch::channel(false);
+        let (entered, claimed) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let seed_stop = signal.clone();
+        let seed = writer.submit_before(
+            true,
+            Instant::now() + Duration::from_secs(2),
+            Some(signal),
+            move |db| {
+                entered.send(()).unwrap();
+                gate.recv()?;
+                seed_batch_until(db, &seed_stop)
+            },
+        )?;
+        claimed.await?;
+        shutdown.send_replace(true);
+        release.send(())?;
+        assert!(seed.wait().await.unwrap_err().is::<Unavailable>());
+        assert!(!prepared(&Database::read(
+            &directory.path().join("queue.sqlite3")
+        )?)?);
+        Ok(())
+    }
 
     fn fixture() -> Result<(tempfile::TempDir, Connection, i64)> {
         let directory = tempfile::tempdir()?;

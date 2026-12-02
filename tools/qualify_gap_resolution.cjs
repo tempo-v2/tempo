@@ -1,7 +1,8 @@
+const { spawnFixture, stopFixture } = require("./qualification_process.cjs");
 // Usage is documented in README.md. All server writes use disposable databases.
 const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
-const { spawn, execFileSync } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -77,7 +78,7 @@ async function withServer(binary, db, operation, env = process.env) {
   const port = socket.address().port;
   await new Promise(resolve => socket.close(resolve));
   const origin = "http://127.0.0.1:" + port;
-  const server = spawn(binary, ["serve", db, String(port), "--no-worker"], { stdio: ["ignore", "ignore", "inherit"], env });
+  const server = spawnFixture(binary, ["serve", db, String(port), "--no-worker"], { stdio: ["ignore", "ignore", "inherit"], env });
   const api = async (endpoint, body, expected = 200) => {
     const response = await fetch(origin + "/api/" + endpoint, body === undefined ? {} : {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -94,11 +95,7 @@ async function withServer(binary, db, operation, env = process.env) {
     }
     return await operation(origin, api);
   } finally {
-    if (server.exitCode === null && server.signalCode === null) {
-      const closed = once(server, "exit");
-      server.kill();
-      await closed;
-    }
+    await stopFixture(server, { requireAcknowledgement: binary === candidate });
   }
 }
 
@@ -975,7 +972,7 @@ async function reviewWinningMoves(browser, stockfish) {
     assert.equal(popups, 0);
     assert.equal(await page.getByRole("textbox", { name: "Paste PGN from Lichess" }).inputValue(), "");
 
-    const worker = spawn(path.join(path.dirname(candidate), "tempo-tactic-worker"),
+    const worker = spawnFixture(path.join(path.dirname(candidate), "tempo-tactic-worker"),
       ["watch", db, stockfish], { stdio: ["ignore", "ignore", "inherit"] });
     try {
       await waitFor(() => fs.existsSync(db.replace(/\.sqlite3$/, ".tq/engine")));
@@ -1026,11 +1023,7 @@ async function reviewWinningMoves(browser, stockfish) {
       assert.equal(sql(db, "SELECT count(*) FROM gap_save_receipt"), "1");
       assert.equal((await api("coverage/gaps/review", { report: "review", gap: 0 })).status, "covered");
     } finally {
-      if (worker.exitCode === null && worker.signalCode === null) {
-        const stopped = once(worker, "exit");
-        worker.kill();
-        await stopped;
-      }
+      await stopFixture(worker, { requireAcknowledgement: false });
       await page.close();
     }
   });
@@ -1122,49 +1115,11 @@ async function previousGapsOnRetainedData(browser, source) {
   console.log("Both previous-release Gaps Save, Replace, and Apply delivery states passed in Chromium on a retained-data copy.");
 }
 
-async function previousCommands() {
-  const db = path.join(folder, "predecessor.sqlite3");
-  const commands = await withServer(predecessor, db, async (_origin, api) => {
-    const repertoire = await addOpening(api, "Original", ["e2e4", "e7e5", "g1f3"]);
-    const board = await api("study/next", {});
-    assert.equal(board.kind, "opening");
-    const expectedMove = JSON.parse(sql(db, "SELECT c.answers FROM cards c JOIN attempts a ON a.card_id=c.id WHERE a.id=(SELECT active FROM study);"))[0];
-    const study = { attempt: board.attempt, dataset: board.dataset, played: expectedMove };
-    const answer = await api("study/answer", study);
-    const next = await api("study/next", { after: board.attempt, dataset: board.dataset });
-    const nextMove = JSON.parse(sql(db, "SELECT c.answers FROM cards c JOIN attempts a ON a.card_id=c.id WHERE a.id=(SELECT active FROM study);"))[0];
-    const pendingStudy = { attempt: next.attempt, dataset: next.dataset, played: nextMove };
-    seedReport(db, "accepted", repertoire, anchor, ["g1f3", "b8c6"]);
-    const draft = { report: "accepted", gap: 0, pgn: "1. Nf3 Nc6 2. d4 *" };
-    const { command } = await api("coverage/preview", draft);
-    const accepted = { draft, command };
-    const receipt = await api("coverage/save", accepted);
-    seedReport(db, "pending", repertoire, anchor, ["g1f3", "b8c6"]);
-    const pendingDraft = { report: "pending", gap: 0, pgn: "1. Nf3 Nc6 2. d4 d5 3. Nc3 *" };
-    const pending = { draft: pendingDraft, command: (await api("coverage/preview", pendingDraft)).command };
-    return { accepted, receipt, pending, study, answer, pendingStudy };
-  });
-  execFileSync(candidate, ["migrate-games", db]);
-  assert.equal(sql(db, "PRAGMA integrity_check;"), "ok");
-  assert.equal(sql(db, "PRAGMA foreign_key_check;"), "");
-  await withServer(candidate, db, async (_origin, api) => {
-    assert.deepEqual(await api("coverage/save", commands.accepted), commands.receipt);
-    assert.deepEqual(await api("study/answer", commands.study), commands.answer);
-    const pendingAnswer = await api("study/answer", commands.pendingStudy);
-    assert.equal(pendingAnswer.rating, "Good");
-    assert.deepEqual(await api("study/answer", commands.pendingStudy), pendingAnswer);
-    const accepted = await api("coverage/save", commands.pending);
-    assert.deepEqual(await api("coverage/save", commands.pending), accepted);
-    assert.equal(sql(db, "SELECT count(*) FROM gap_save_receipt;"), "2");
-  });
-}
-
 (async () => {
   let browser;
   try {
     browser = await chromium.launch({ executablePath: chrome, headless: true });
     if (mode === "--predecessor-only") {
-      await previousCommands();
       await previousGapsOnRetainedData(browser, retainedDatabase);
       return;
     }

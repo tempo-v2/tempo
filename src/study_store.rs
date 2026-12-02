@@ -170,8 +170,16 @@ pub fn issue(db: &Connection, card: Option<(&str, &str)>) -> Result<()> {
 pub fn issue_at(db: &Connection, card: Option<(&str, &str)>, _now: i64) -> Result<()> {
     if let Some((id, kind)) = card {
         ensure!(kind == "tactic", Conflict::Attempt);
-        db.execute("INSERT INTO attempts(card_id,issued_answers) SELECT id,answers FROM cards WHERE id=?1 AND kind='tactic'", [id])?;
-        let attempt = db.last_insert_rowid();
+        let attempt: i64 = db
+            .query_row(
+                "INSERT INTO attempts(card_id,issued_answers)
+                 SELECT id,answers FROM cards WHERE id=?1 AND kind='tactic'
+                 RETURNING id",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Conflict::Attempt)?;
         crate::full_line_store::issue_review(db, id, attempt)?;
         db.execute("UPDATE study SET active=?1", [attempt])?;
     } else {
@@ -312,4 +320,80 @@ fn accepted_view(
         None
     };
     receipt.view(fen, submission, archived)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db, review};
+
+    #[test]
+    fn next_requires_a_new_attempt_before_binding_selected_work() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = db::Database::init(&directory.path().join("tempo.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        for card in ["previous", "selected"] {
+            db.execute(
+                r#"INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                   VALUES(?1,'tactic',?1,'white',?2,?1,'["e2e4"]')"#,
+                (card, &fen),
+            )?;
+        }
+
+        issue_at(&db, Some(("previous", "tactic")), now)?;
+        let previous = state(&db)?.expect("previous Study attempt");
+        let dataset = db::dataset(&db)?;
+        let answer = || AnswerIntentV1 {
+            attempt: previous,
+            dataset: dataset.clone(),
+            action: AnswerAction::Play("e2e4".into()),
+        };
+        let accepted = serde_json::to_value(review::answer(&mut db, answer())?)?;
+        assert_eq!(accepted["rating"], "Good");
+
+        // Model a retained lease whose projected kind no longer matches the
+        // addressed content. Its rowid overlaps the previous Study attempt.
+        assert_eq!(
+            db.execute(
+                "INSERT INTO queue_issued(work,card_id,kind,availability,schedule,issued_at)
+                 SELECT ?1,card_id,kind,availability_version,schedule_version,?2
+                 FROM prepared_queue WHERE card_id='selected' AND active=1",
+                (previous, now),
+            )?,
+            1
+        );
+        db.execute("UPDATE cards SET kind='opening' WHERE id='selected'", [])?;
+        assert_eq!(db.last_insert_rowid(), previous);
+
+        let next = || Next {
+            after: Some(previous),
+            dataset: Some(dataset.clone()),
+        };
+        let changes = db.total_changes();
+        let conflict = review::next_at(&mut db, next(), now)
+            .err()
+            .expect("selection without an inserted attempt must fail");
+        assert!(matches!(
+            conflict.downcast_ref::<Conflict>(),
+            Some(Conflict::Attempt)
+        ));
+        assert_eq!(db.total_changes(), changes);
+        assert_eq!(state(&db)?, Some(previous));
+        assert_eq!(work(&db, previous)?, None);
+        assert_eq!(
+            serde_json::to_value(review::answer(&mut db, answer())?)?,
+            accepted
+        );
+        assert_eq!(db.total_changes(), changes);
+
+        db.execute("UPDATE cards SET kind='tactic' WHERE id='selected'", [])?;
+        let issued = review::next_at(&mut db, next(), now)?.expect("new Study attempt");
+        assert_ne!(issued.attempt, previous);
+        assert_eq!(issued.title, "selected");
+        assert_eq!(state(&db)?, Some(issued.attempt));
+        assert_eq!(work(&db, issued.attempt)?, Some(previous));
+        assert_eq!(work(&db, previous)?, None);
+        Ok(())
+    }
 }

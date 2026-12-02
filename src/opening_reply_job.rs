@@ -555,8 +555,8 @@ fn cleanup(read: &Connection, writer: &Writer, shutdown: &watch::Receiver<bool>)
             [&command], |r| r.get::<_, String>(0),
         ).optional()?;
             if let Some(card) = retired {
-                if saved && opening_catalog::reply_epoch(&tx, &card)?.is_none() {
-                    queue_store::cancel(&tx, &card)?;
+                if saved && !opening_catalog::has_published_reply(&tx, &card)? {
+                    queue_store::reclaim_opening_projection(&tx, &card)?;
                     db::withdraw_opening_miss(&tx, &card)?;
                 }
                 tx.execute(
@@ -842,6 +842,84 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleanup_reclaims_only_queue_projections_still_withdrawn() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("retire-edit.sqlite3");
+        let mut db = Database::init(&path)?;
+        let original = ["e2e4", "e7e5", "g1f3"].map(String::from).to_vec();
+        let root = save(&db, original.clone(), None)?;
+        let opening_card = |db: &Connection, movement: &str| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT id FROM active_cards WHERE repertoire_id=?1 AND answers=json_array(?2)",
+                (&root, movement),
+                |row| row.get(0),
+            )?)
+        };
+        let first = opening_card(&db, "e2e4")?;
+        let downstream = opening_card(&db, "g1f3")?;
+        db.execute("INSERT INTO learning VALUES(?1,4.0,2.0,100,200)", [&first])?;
+        let learning = db::learning_snapshot(&db, &first)?;
+        let input = update(&db, &root)?;
+        let command = input.command_id();
+        assert!(matches!(
+            submit(&mut db, input, true)?,
+            Submission::Pending(_)
+        ));
+
+        let writer = Writer::start(db, None)?;
+        assert!(run_worker(path.clone(), writer.clone()).await?);
+        let read = Database::read(&path)?;
+        assert!(matches!(
+            read_status(&read, &command)?,
+            Status::Saved { .. }
+        ));
+        assert!(!queue_store::can_repeat(&read, &first)?);
+        assert!(!queue_store::can_repeat(&read, &downstream)?);
+        let still_queued = |card: &str| -> Result<bool> {
+            Ok(read.query_row(
+                "SELECT EXISTS(SELECT 1 FROM prepared_queue WHERE card_id=?1 AND active=1)",
+                [card],
+                |row| row.get(0),
+            )?)
+        };
+        assert!(still_queued(&first)?);
+        assert!(still_queued(&downstream)?);
+
+        let board = chess::board_at(
+            &chess::Route {
+                fen: String::new(),
+                moves: original,
+            },
+            2,
+        )?;
+        writer
+            .foreground(move |db| {
+                catalog::save_opening(
+                    db,
+                    &catalog::OpeningInput {
+                        name: "Independently restored continuation".into(),
+                        color: "white".into(),
+                        route: chess::Route {
+                            fen: chess::fen(&board),
+                            moves: vec!["g1f3".into()],
+                        },
+                        start_at: 0,
+                    },
+                    Some(&root),
+                )
+            })
+            .await?;
+        assert!(queue_store::can_repeat(&read, &downstream)?);
+
+        while run_worker(path.clone(), writer.clone()).await? {}
+        assert!(!still_queued(&first)?);
+        assert!(still_queued(&downstream)?);
+        assert!(queue_store::can_repeat(&read, &downstream)?);
+        assert_eq!(db::learning_snapshot(&read, &first)?, learning);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn competing_authoring_closes_stale_job_without_partial_visibility() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("stale-edit.sqlite3");
@@ -911,6 +989,149 @@ mod tests {
         assert_eq!(live_count(&read, &root)?, 1);
         assert!(queue_store::can_repeat(&read, &prefix)?);
         assert!(opening_replacement::receipt(&read, &command)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs() -> Result<()> {
+        for version in [50, 51] {
+            retained_queue_projection(version).await?;
+        }
+        Ok(())
+    }
+
+    async fn retained_queue_projection(version: i32) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("retained-reply-repair.sqlite3");
+        let mut predecessor = Database::predecessor(&path, version)?;
+        let original = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"]
+            .map(String::from)
+            .to_vec();
+        let root = save(&predecessor, original.clone(), None)?;
+        let other = save(&predecessor, vec!["e2e4".into()], None)?;
+        let card = |db: &Connection, repertoire: &str, movement: &str| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT id FROM active_cards WHERE repertoire_id=?1 AND answers=json_array(?2)",
+                (repertoire, movement),
+                |row| row.get(0),
+            )?)
+        };
+        let withdrawn = card(&predecessor, &root, "e2e4")?;
+        let restored = card(&predecessor, &root, "g1f3")?;
+        let reserved = card(&predecessor, &root, "f1c4")?;
+        let unrelated = card(&predecessor, &other, "e2e4")?;
+        predecessor.execute(
+            "INSERT INTO learning VALUES(?1,4.0,2.0,100,200)",
+            [&withdrawn],
+        )?;
+        let learning = db::learning_snapshot(&predecessor, &withdrawn)?;
+        let dataset = db::dataset(&predecessor)?;
+        let input = update(&predecessor, &root)?;
+        let command = input.command_id();
+        assert!(matches!(
+            submit(&mut predecessor, input, true)?,
+            Submission::Pending(_)
+        ));
+        let writer = Writer::start(predecessor, None)?;
+        assert!(run_worker(path.clone(), writer.clone()).await?);
+        let old = Database::read(&path)?;
+        let Status::Saved { receipt } = read_status(&old, &command)? else {
+            panic!("Replacement did not publish on its predecessor");
+        };
+        let replacement = card(&old, &root, "d2d4")?;
+        let mut seed = Database::open(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        let board = chess::board_at(
+            &chess::Route {
+                fen: String::new(),
+                moves: original,
+            },
+            2,
+        )?;
+        catalog::save_opening(
+            &seed,
+            &catalog::OpeningInput {
+                name: "Restored from its own position".into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: chess::fen(&board),
+                    moves: vec!["g1f3".into()],
+                },
+                start_at: 0,
+            },
+            Some(&root),
+        )?;
+        // Capture the settled predecessor turn: the old cleanup cancelled
+        // reservations and consumed this retirement marker, but kept the
+        // active Queue projection. A separate reservation is still pending.
+        seed.execute(
+            "DELETE FROM opening_reply_job_retirement WHERE command=?1 AND card=?2",
+            (&command, &withdrawn),
+        )?;
+        seed.execute(
+            "INSERT INTO queue_pending
+             SELECT card_id,kind,availability_version,0,0,NULL FROM prepared_queue WHERE card_id=?1",
+            [&reserved],
+        )?;
+        let unrelated_projection = |db: &Connection, id: &str| -> Result<(i64, i64, i64)> {
+            Ok(db.query_row(
+                "SELECT active,reserved,availability_version FROM prepared_queue WHERE card_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        let still_current = unrelated_projection(&seed, &restored)?;
+        let still_reserved = unrelated_projection(&seed, &reserved)?;
+        let other_repertoire = unrelated_projection(&seed, &unrelated)?;
+        assert_eq!(unrelated_projection(&seed, &withdrawn)?.0, 1);
+        assert!(!queue_store::can_repeat(&seed, &withdrawn)?);
+        assert_eq!(db::Database::version(&seed)?, version);
+        queue_store::requeue_corrected_opening(&seed, &replacement, false, now)?;
+        while !queue_store::seed_batch(&mut seed)? {}
+        drop(seed);
+        drop(old);
+        drop(writer);
+
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, 52);
+        assert_eq!(db::dataset(&db)?, dataset);
+        assert_eq!(db::learning_snapshot(&db, &withdrawn)?, learning);
+        assert!(
+            matches!(read_status(&db, &command)?, Status::Saved { receipt: stored } if stored == receipt)
+        );
+        let withdrawn_projection: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM prepared_queue WHERE card_id=?1)",
+            [&withdrawn],
+            |row| row.get(0),
+        )?;
+        assert!(!withdrawn_projection);
+        assert_eq!(unrelated_projection(&db, &restored)?, still_current);
+        assert_eq!(unrelated_projection(&db, &reserved)?, still_reserved);
+        assert_eq!(unrelated_projection(&db, &unrelated)?, other_repertoire);
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id=?1)",
+            [&reserved],
+            |row| row.get::<_, bool>(0)
+        )?);
+
+        daily_store::prepare_test_day(&mut db, now)?;
+        let view = crate::review::next_at(
+            &mut db,
+            crate::study::Next {
+                after: None,
+                dataset: Some(dataset),
+            },
+            now,
+        )?
+        .context("Expected the addressed replacement in Study")?;
+        let selected: String = db.query_row(
+            "SELECT r.target FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(selected, replacement);
+        assert_eq!(view.kind, "opening");
         Ok(())
     }
 }

@@ -24,6 +24,8 @@ use std::collections::BTreeMap;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use tokio::sync::Semaphore;
 
+const GAMES_UPLOAD_SLOT_COUNT: u32 = 2;
+
 static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
 
 pub(super) type App = Arc<Runtime>;
@@ -62,7 +64,7 @@ impl Runtime {
             opening_reply_worker: None,
             staging,
             content_preparation: Arc::new(Semaphore::new(2)),
-            games_upload_staging: Arc::new(Semaphore::new(2)),
+            games_upload_staging: Arc::new(Semaphore::new(GAMES_UPLOAD_SLOT_COUNT as usize)),
             games_pgn_receive: Arc::new(Semaphore::new(1)),
             tactics_pgn_receive: Arc::new(Semaphore::new(1)),
         }
@@ -81,15 +83,27 @@ impl Runtime {
         self
     }
 
-    pub(super) fn with_workers(mut self, shutdown: tokio::sync::watch::Sender<bool>) -> Self {
+    pub(super) fn with_workers(
+        mut self,
+        shutdown: tokio::sync::watch::Sender<bool>,
+    ) -> (Self, Option<tactic_worker_socket::Handoff>) {
         self.shutdown = shutdown;
-        match tactic_worker_socket::start(&self.database, self.writer.clone()) {
-            Ok(owner) => {
-                self.opening_engine = Some(opening_engine::Endpoint::new(&self.database, owner));
+        let handoff = match tactic_worker_socket::start(
+            &self.database,
+            self.writer.clone(),
+            self.shutdown.subscribe(),
+        ) {
+            Ok(handoff) => {
+                self.opening_engine =
+                    Some(opening_engine::Endpoint::new(&self.database, handoff.owner));
+                Some(handoff)
             }
-            Err(error) => eprintln!("Tactic worker handoff unavailable: {error:#}"),
-        }
-        self
+            Err(error) => {
+                eprintln!("Tactic worker handoff unavailable: {error:#}");
+                None
+            }
+        };
+        (self, handoff)
     }
 
     pub(super) fn games_pgn_receive(&self) -> Arc<Semaphore> {
@@ -98,6 +112,15 @@ impl Runtime {
 
     pub(super) fn tactics_pgn_receive(&self) -> Arc<Semaphore> {
         self.tactics_pgn_receive.clone()
+    }
+
+    pub(super) fn drain_game_uploads(&self) -> impl Future<Output = ()> + use<> {
+        let slots = self.games_upload_staging.clone();
+        async move {
+            // A timed-out delivery may have left physical staging in progress.
+            // With HTTP drained both permits are available only after it exits.
+            let _ = slots.acquire_many(GAMES_UPLOAD_SLOT_COUNT).await;
+        }
     }
 
     #[cfg(test)]

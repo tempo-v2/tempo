@@ -1,24 +1,23 @@
 use super::*;
 
-pub fn start(path: PathBuf, writer: crate::writer::Writer, shutdown: watch::Receiver<bool>) {
-    if let Err(error) = std::thread::Builder::new()
+pub fn start(
+    path: PathBuf,
+    writer: crate::writer::Writer,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("tempo-forecast".into())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let result = runtime.and_then(|runtime| {
-                runtime
-                    .block_on(serve(path, writer, shutdown))
-                    .map_err(std::io::Error::other)
-            });
+            let result = (|| -> Result<()> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(serve(path, writer, shutdown))
+            })();
             if let Err(error) = result {
-                eprintln!("Daily forecast unavailable: {error}");
+                eprintln!("Daily forecast unavailable: {error:#}");
             }
         })
-    {
-        eprintln!("Daily forecast unavailable: {error}");
-    }
 }
 
 async fn serve(
@@ -79,6 +78,7 @@ async fn handle(
         result = read_frame(&mut stream, limit) => result?,
     };
     let received = chrono::Utc::now().timestamp();
+    let stop = shutdown.clone();
     let reply = tokio::task::spawn_blocking(move || {
         use crate::daily_store::forecast;
         let Ok(Envelope { version, command }) = serde_json::from_slice(&bytes) else {
@@ -91,11 +91,12 @@ async fn handle(
         } else {
             match command {
                 CommandBody::ClaimToday { profile } => {
-                    forecast::claim_today(&path, &writer, &profile, limit.into_std())
+                    forecast::claim_today(&path, &writer, &profile, limit.into_std(), Some(&stop))
                         .map(|claim| claim.map_or(Reply::NoWork, Reply::Work))
                 }
                 CommandBody::SubmitForecast { ticket, outcome } => {
-                    forecast::submit(&path, &writer, ticket, outcome, received).map(Reply::Delivery)
+                    forecast::submit(&path, &writer, ticket, outcome, received, Some(&stop))
+                        .map(Reply::Delivery)
                 }
             }
         };
@@ -106,6 +107,13 @@ async fn handle(
         };
         Ok::<_, anyhow::Error>(serde_json::to_vec(&reply)?)
     })
-    .await??;
-    write_frame(&mut stream, &reply, Instant::now() + FRAME_TIME).await
+    .await;
+    let reply = match reply {
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        result => result??,
+    };
+    tokio::select! {
+        _ = shutdown.wait_for(|done| *done) => Ok(()),
+        result = write_frame(&mut stream, &reply, Instant::now() + FRAME_TIME) => result,
+    }
 }

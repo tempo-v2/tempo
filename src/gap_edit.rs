@@ -1,4 +1,5 @@
 use crate::catalog::Stale;
+use crate::db::interactive::opening_authoring;
 use crate::opening_replacement::receipt;
 use crate::{
     ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, prepare,
@@ -128,7 +129,7 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
         let status = match &prior {
             None if unanimous => {
                 new_responses += 1;
-                reply_writes += catalog::publication_writes(
+                reply_writes += opening_authoring::publication_writes(
                     c,
                     &cards[0].id(&scan.repertoire),
                     catalog::ONLINE_WRITE_LIMIT.saturating_sub(reply_writes),
@@ -376,12 +377,17 @@ pub async fn preview(
                     edit.revision,
                     line_revision,
                 )?;
+                let over_budget = !opening_authoring::replacement_fits(
+                    &tx,
+                    &replacement,
+                    catalog::ONLINE_WRITE_LIMIT,
+                )?;
                 edit.preview["replacement"] = json!({
                     "command":identity,
                     "revision":edit.revision,
                     "line_revision":line_revision,
                     "impact":replacement.impact,
-                    "over_budget":replacement.over_budget,
+                    "over_budget":over_budget,
                 });
             }
             Ok((edit.repertoire, edit.revision, line_revision, edit.preview))
@@ -557,11 +563,11 @@ fn commit_replacement(
         Stale
     );
     let before = tx.total_changes();
-    opening_replacement::apply(&tx, &edit.repertoire, &replacement)?;
+    opening_authoring::apply_replacement(&tx, &edit.repertoire, &replacement)?;
     let lines = edit
         .plans
         .iter()
-        .map(|plan| catalog::apply_opening(&tx, plan, Some(&edit.repertoire), true))
+        .map(|plan| opening_authoring::apply_opening(&tx, plan, Some(&edit.repertoire), true))
         .collect::<Result<Vec<_>>>()?;
     let reply = json!({"command":edit.command,"lines":lines});
     opening_replacement::record_receipt(&tx, &edit.command, &reply)?;
@@ -734,7 +740,7 @@ fn commit(c: &mut Connection, edit: Edit, online: bool) -> Result<Value> {
     let before = tx.total_changes();
     let mut lines = vec![];
     for plan in &edit.plans {
-        lines.push(catalog::apply_opening(
+        lines.push(opening_authoring::apply_opening(
             &tx,
             plan,
             Some(&edit.repertoire),
@@ -916,9 +922,9 @@ fn batch_turn(
         tx.commit()?;
         return Ok(None);
     }
-    match catalog::apply_opening_batch(&tx, plan, &edit.repertoire, batch.card)? {
-        catalog::OpeningBatch::More(next) => batch.card = next,
-        catalog::OpeningBatch::Finished(id) => {
+    match opening_authoring::apply_opening_batch(&tx, plan, &edit.repertoire, batch.card)? {
+        opening_authoring::OpeningBatch::More(next) => batch.card = next,
+        opening_authoring::OpeningBatch::Finished(id) => {
             batch.resolved_lines.push(id);
             batch.line += 1;
             batch.card = 0;
@@ -1168,7 +1174,11 @@ mod tests {
         let replacement =
             opening_replacement::plan(&c, &repertoire, "white", &choices, &edition.plans)?;
         assert_eq!(replacement.impact.len(), 2);
-        assert!(!replacement.over_budget);
+        assert!(opening_authoring::replacement_fits(
+            &c,
+            &replacement,
+            catalog::ONLINE_WRITE_LIMIT
+        )?);
         let before = edition.revision;
         edition.command = replacement_id(&draft, &choices, before, replacement.line_revision)?;
         let confirmation = json!({"draft":draft,"replacements":choices,"command":edition.command,"revision":before,"line_revision":replacement.line_revision});

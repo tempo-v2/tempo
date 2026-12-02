@@ -1,6 +1,7 @@
 //! The forecast coordinator's addressed Store operations.
 use super::*;
 use crate::daily_forecast::{Claim, Delivery};
+use tokio::sync::watch;
 
 struct Ticket {
     id: String,
@@ -70,13 +71,14 @@ pub fn claim_today(
     writer: &Writer,
     profile: &str,
     budget: Instant,
+    stop: Option<&watch::Receiver<bool>>,
 ) -> Result<Option<Claim>> {
     if profile != daily_forecast::PROFILE {
         return Ok(None);
     }
     let admitted = Utc::now().timestamp();
     let key = day_at(admitted)?;
-    let db = capture_before(path, budget, None)?;
+    let db = capture_before(path, budget, stop)?;
     let tx = db.unchecked_transaction()?;
     let Some((dataset, authoring, saved_order)) = tx
         .query_row(
@@ -106,7 +108,7 @@ pub fn claim_today(
         apply_expires: None,
         outcome: None,
     };
-    let claimed = writer.forecast(budget, move |db| {
+    let claimed = writer.forecast(budget, stop, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         if !ticket.current(&tx)? || Utc::now().timestamp() >= ticket.expires {
             return Ok(None);
@@ -125,10 +127,10 @@ pub fn claim_today(
         return Ok(None);
     };
 
-    let result = materialize_claim(path, &ticket, budget);
+    let result = materialize_claim(path, &ticket, budget, stop);
     if !matches!(result, Ok(Some(_))) {
         // The day stays claimed even when this optional status write cannot be admitted.
-        let _ = writer.forecast(budget, move |db| {
+        let _ = writer.forecast(budget, stop, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             ticket.finish(&tx, "without_rank")?;
             tx.commit()?;
@@ -138,8 +140,13 @@ pub fn claim_today(
     result
 }
 
-fn materialize_claim(path: &Path, ticket: &Ticket, budget: Instant) -> Result<Option<Claim>> {
-    let db = capture_before(path, budget, None)?;
+fn materialize_claim(
+    path: &Path,
+    ticket: &Ticket,
+    budget: Instant,
+    stop: Option<&watch::Receiver<bool>>,
+) -> Result<Option<Claim>> {
+    let db = capture_before(path, budget, stop)?;
     let tx = db.unchecked_transaction()?;
     let ready = |db: &Connection| {
         Ok::<_, anyhow::Error>(
@@ -156,7 +163,9 @@ fn materialize_claim(path: &Path, ticket: &Ticket, budget: Instant) -> Result<Op
     };
     let snapshot = authored_rows(&tx, &day, &clock(&tx)?, Projection::Forecast)?;
     tx.commit()?;
-    let request = snapshot.compile(|| Instant::now() >= budget)?.request();
+    let request = snapshot
+        .compile(|| Instant::now() >= budget || stop.is_some_and(|s| *s.borrow()))?
+        .request();
     daily_forecast::check_request_size(&request)?;
     let tx = db.unchecked_transaction()?;
     let current = ready(&tx)?;
@@ -174,12 +183,13 @@ pub fn submit(
     id: String,
     response: Response,
     received: i64,
+    stop: Option<&watch::Receiver<bool>>,
 ) -> Result<Delivery> {
     let digest = blake3::hash(&serde_json::to_vec(&response)?)
         .to_hex()
         .to_string();
     let read_limit = Instant::now() + READ_BUDGET;
-    let db = capture_before(path, read_limit, None)?;
+    let db = capture_before(path, read_limit, stop)?;
     let tx = db.unchecked_transaction()?;
     let Some(ticket) = Ticket::load(&tx, &id)? else {
         return Ok(Delivery::Stale);
@@ -210,7 +220,7 @@ pub fn submit(
     if Instant::now() >= read_limit {
         return Ok(Delivery::Stale);
     }
-    limit_capture(&tx, read_limit, None);
+    limit_capture(&tx, read_limit, stop);
     let Some(today) = day(&tx, &ticket.day)? else {
         return Ok(Delivery::Stale);
     };
@@ -261,7 +271,7 @@ pub fn submit(
         .any(|score| matches!(score, Score::Estimated { .. }));
     let claim_id = id.clone();
     let accepted_digest = digest.clone();
-    let accepted = writer.forecast(deadline, move |db| {
+    let accepted = writer.forecast(deadline, stop, move |db| {
         accept_result(db, &claim_id, &accepted_digest, expiry, received, no_rank)
     })?;
     if !accepted {
@@ -279,7 +289,9 @@ pub fn submit(
         let keys = keys.to_vec();
         let id = id.clone();
         let digest = digest.clone();
-        let staged = writer.forecast(deadline, move |db| stage(db, &id, &digest, offset, &keys))?;
+        let staged = writer.forecast(deadline, stop, move |db| {
+            stage(db, &id, &digest, offset, &keys)
+        })?;
         if !staged {
             return Ok(Delivery::Stale);
         }
@@ -288,7 +300,7 @@ pub fn submit(
 
     // Re-capture readiness and commitments after staging. A racing ordinary write
     // leaves the rank staged and lets the worker redeliver within the original lease.
-    let db = capture_before(path, deadline, None)?;
+    let db = capture_before(path, deadline, stop)?;
     let tx = db.unchecked_transaction()?;
     let clock = clock(&tx)?;
     let Some(day) = day(&tx, &ticket.day)? else {
@@ -311,27 +323,28 @@ pub fn submit(
     };
     let input = opening_rows(&tx, &day, &clock)?;
     tx.commit()?;
-    let draft = input.compile(|| Instant::now() >= deadline)?.draft_until(
+    let stopped = || Instant::now() >= deadline || stop.is_some_and(|s| *s.borrow());
+    let draft = input.compile(stopped)?.draft_until(
         clock.openings,
         &ordered,
         "maia",
         overlay
             .as_ref()
             .map_or(&[], |(_, prefix, _)| prefix.as_slice()),
-        || Instant::now() >= deadline,
+        stopped,
     );
     let Some(mut draft) = draft else {
         return Ok(Delivery::Busy);
     };
     super::stage_new(
-        super::Preparation::Forecast(writer),
+        super::Preparation::Forecast(writer, stop),
         &day,
         &mut draft,
         deadline,
     )?;
     let Some(order) = super::order::StagedOrder::stage(
         path,
-        super::Preparation::Forecast(writer),
+        super::Preparation::Forecast(writer, stop),
         &day.key,
         super::order::LaneReplacement::Opening(draft.staged.context("Missing staged rank lane")?),
         deadline,
@@ -340,7 +353,7 @@ pub fn submit(
         return Ok(Delivery::Busy);
     };
     let overlay = overlay.map(|(basis, _, revision)| (basis, revision));
-    writer.forecast(deadline, move |db| {
+    writer.forecast(deadline, stop, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         let Some(ticket) = Ticket::load(&tx, &id)? else {
             return Ok(Delivery::Stale);

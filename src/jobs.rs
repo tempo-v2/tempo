@@ -1,14 +1,13 @@
 use crate::{
     game_feedback, game_pipeline,
     job_store::{self, ARCHIVE_RESUME_PAGE, ArchiveGame, FailedTurn, JobReads},
-    providers::{self, Provider},
+    providers::{self, Feed, Provider},
     scanner::{self, Detector, Observation, REPERTOIRE_VERSION},
     uploads::Staging,
     writer::Writer,
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom},
@@ -115,17 +114,33 @@ pub fn worker(
     ready: tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
     let db = JobReads::open(path)?;
+    let sleep = |delay| {
+        let mut stop = shutdown.clone();
+        tokio::runtime::Handle::current().block_on(async {
+            let _ = tokio::time::timeout(delay, stop.wait_for(|stopping| *stopping)).await;
+        });
+    };
     while !*shutdown.borrow() {
-        match writer.background_until(Instant::now() + CLAIM_WAIT, job_store::recover_running) {
+        match writer.recovery_until(
+            Instant::now() + CLAIM_WAIT,
+            &shutdown,
+            job_store::recover_running,
+        ) {
             Ok(128) => {}
             Ok(_) => break,
+            Err(error) if *shutdown.borrow() => {
+                return stopped_writer(error).context("Games job recovery failed while stopping");
+            }
             Err(error) => {
                 eprintln!("Games worker could not recover jobs: {error}");
-                std::thread::sleep(CLAIM_WAIT);
+                sleep(CLAIM_WAIT);
             }
         }
     }
-    let client = Provider::client()?;
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let feed = Feed::new(shutdown.clone())?;
     ready.send_replace(true);
     let mut failed: Option<FailedTurn> = None;
     let mut next_sync_check = Instant::now();
@@ -133,49 +148,78 @@ pub fn worker(
         if Instant::now() >= next_sync_check {
             next_sync_check = Instant::now() + DAILY_SYNC_POLL;
             let day = daily_sync_day(Local::now().naive_local());
-            if let Err(error) = writer.background_until(Instant::now() + CLAIM_WAIT, move |db| {
-                job_store::admit_daily_sync(db, day)
-            }) {
+            if let Err(error) =
+                writer.recovery_until(Instant::now() + CLAIM_WAIT, &shutdown, move |db| {
+                    job_store::admit_daily_sync(db, day)
+                })
+            {
+                if *shutdown.borrow() {
+                    return stopped_writer(error)
+                        .context("Scheduled Games sync failed while stopping");
+                }
                 eprintln!("Could not schedule game sync: {error:#}");
             }
         }
         let prior = failed.clone();
         let admission_deadline = Instant::now() + CLAIM_WAIT;
-        match writer.background_until(admission_deadline, move |db| {
+        match writer.recovery_until(admission_deadline, &shutdown, move |db| {
             job_store::next(db, prior.as_ref())
         }) {
             Ok(Some(job)) => {
                 let deadline = Instant::now() + GAME_TURN;
                 let result = db.within_turn(deadline, || {
-                    run(&db, &writer, &client, &staging, &job, deadline)
+                    run(&db, &writer, &feed, &staging, &job, deadline)
                 });
                 // Temporary staging pressure leaves the existing job at its
                 // committed checkpoint. Rotate so a cleanup never owns the runner.
                 let result = match result {
                     Err(error) if error.is::<crate::uploads::Unavailable>() => {
+                        if *shutdown.borrow() {
+                            return Ok(());
+                        }
                         let turned =
                             yield_turn(&writer, Instant::now() + CLAIM_WAIT, job.id, None, 0);
-                        std::thread::sleep(Duration::from_millis(100));
+                        sleep(Duration::from_millis(100));
                         turned
                     }
+                    // Only the in-flight fetch was cancelled. The durable job
+                    // remains at its committed checkpoint for recover_running.
+                    Err(error) if error.is::<providers::Stopping>() => return Ok(()),
                     result => result,
                 };
-                failed = result.err().map(|error| FailedTurn {
-                    job_id: job.id,
-                    message: error.to_string(),
+                failed = result.err().map(|error| {
+                    eprintln!(
+                        "Games job {} failed at its last checkpoint: {error:#}",
+                        job.id
+                    );
+                    FailedTurn {
+                        job_id: job.id,
+                        message: error.to_string(),
+                    }
                 });
             }
             Ok(None) => {
                 failed = None;
-                std::thread::sleep(Duration::from_secs(1));
+                sleep(Duration::from_secs(1));
+            }
+            Err(error) if *shutdown.borrow() => {
+                return stopped_writer(error).context("Games job claim failed while stopping");
             }
             Err(error) => {
                 eprintln!("Games worker could not claim work: {error}");
-                std::thread::sleep(CLAIM_WAIT);
+                sleep(CLAIM_WAIT);
             }
         }
     }
     Ok(())
+}
+
+fn stopped_writer(error: anyhow::Error) -> Result<()> {
+    if error.is::<crate::writer::Unavailable>() {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 /// Each worker turn either seals one immutable game analysis or applies one
@@ -438,7 +482,7 @@ fn read_detector_batch(
 fn run(
     db: &JobReads,
     writer: &Writer,
-    client: &Client,
+    feed: &Feed,
     staging: &Staging,
     job: &Job,
     deadline: Instant,
@@ -514,7 +558,7 @@ fn run(
             return provider_turn(
                 db,
                 writer,
-                client,
+                feed,
                 staging,
                 job,
                 Provider::named(name).context("unknown provider")?,
@@ -704,7 +748,7 @@ impl ProviderCursor {
 fn provider_turn(
     db: &JobReads,
     writer: &Writer,
-    client: &Client,
+    feed: &Feed,
     staging: &Staging,
     job: &Job,
     provider: Provider,
@@ -750,7 +794,7 @@ fn provider_turn(
             let through = Utc::now().timestamp_millis();
             let from = match previous {
                 Some(value) => value.saturating_sub(86_400_000),
-                None => provider.first_date(client, &user, deadline)?,
+                None => provider.first_date(feed, &user, deadline)?,
             };
             ProviderCursor {
                 from,
@@ -762,7 +806,7 @@ fn provider_turn(
         }
     };
     if cursor.windows.is_none() {
-        let windows = provider.windows(client, &user, cursor.from, cursor.through, deadline)?;
+        let windows = provider.windows(feed, &user, cursor.from, cursor.through, deadline)?;
         cursor.freeze(provider, windows);
         let saved = serde_json::to_string(&cursor)?;
         writer.background_until(deadline, move |db| {
@@ -791,7 +835,7 @@ fn provider_turn(
         });
     };
     if upload.is_none() {
-        let pgn = Provider::download(client, window, deadline)?;
+        let pgn = feed.download(window, deadline)?;
         if !pgn.trim().is_empty() {
             ensure!(Instant::now() < deadline, "Provider turn timed out.");
             let staged = staging.worker(pgn.as_bytes())?;

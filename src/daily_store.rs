@@ -6,7 +6,7 @@ pub(crate) mod order;
 mod priority;
 use crate::{
     daily_forecast::{self, Request, Response, Score},
-    daily_openings::{self, ForecastReply, Projection, Reply, SavedLine},
+    daily_openings::{self, ForecastReply, OpeningProjectionExpired, Projection, Reply, SavedLine},
     daily_plan::{self, Candidate, Prerequisites, Selection},
     db::{self, Database},
     writer::Writer,
@@ -651,7 +651,13 @@ fn tactic_draft(db: &Connection, day: &Day, version: i64) -> Result<Draft> {
                 bytes <= CAPTURE_BYTES,
                 "Daily tactics exceed their capture budget"
             );
-            rows.push((crate::catalog::daily_tactic_candidate(card), availability));
+            rows.push((
+                Candidate {
+                    card,
+                    prerequisites: daily_plan::Prerequisites::NoneRequired,
+                },
+                availability,
+            ));
         }
     }
     let (candidates, versions): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
@@ -1079,14 +1085,14 @@ fn activate_new(db: &mut Connection, day: &Day, draft: &Draft) -> Result<()> {
 #[derive(Clone, Copy)]
 enum Preparation<'a> {
     Required(&'a Writer, &'a tokio::sync::watch::Receiver<bool>),
-    Forecast(&'a Writer),
+    Forecast(&'a Writer, Option<&'a tokio::sync::watch::Receiver<bool>>),
 }
 
 impl Preparation<'_> {
     fn shutdown(&self) -> Option<&tokio::sync::watch::Receiver<bool>> {
         match self {
             Self::Required(_, stop) => Some(stop),
-            Self::Forecast(_) => None,
+            Self::Forecast(_, stop) => *stop,
         }
     }
 
@@ -1101,7 +1107,7 @@ impl Preparation<'_> {
     ) -> Result<T> {
         match self {
             Self::Required(writer, stop) => writer.recovery_until(deadline, stop, apply),
-            Self::Forecast(writer) => writer.forecast(deadline, apply),
+            Self::Forecast(writer, stop) => writer.forecast(deadline, stop, apply),
         }
     }
 }
@@ -1616,10 +1622,10 @@ fn turn_controlled(
             let stopped = || preparation.stopped(read_deadline);
             let order = input
                 .saved_order_until(stopped)
-                .context("Opening order preparation timed out")?;
+                .context(OpeningProjectionExpired)?;
             input
                 .draft_until(clock.openings, &order, source, &[], stopped)
-                .context("Opening introduction preparation timed out")?
+                .context(OpeningProjectionExpired)?
         } else {
             Draft {
                 selected: Vec::new(),
@@ -1638,7 +1644,42 @@ fn turn_controlled(
     Ok(false)
 }
 
-pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<bool>) {
+fn reclaim_preparation(preparation: Preparation<'_>, day: String, now: i64) {
+    let stage_day = day.clone();
+    let observe = |outcome: Result<()>| {
+        if let Err(error) = outcome
+            && !error.is::<crate::writer::Unavailable>()
+        {
+            eprintln!("Daily Study cleanup will retry: {error:#}");
+        }
+    };
+    let deadline = || Instant::now() + Duration::from_secs(2);
+    observe(preparation.write(deadline(), move |db| prune(db, &day)));
+    observe(preparation.write(deadline(), move |db| prune_new_stages(db, &stage_day, now)));
+    observe(preparation.write(deadline(), |db| order::prune(db)));
+}
+
+fn finish_stopping_lane(lane: Lane, error: anyhow::Error) -> Result<()> {
+    let interrupted = error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(rusqlite::ErrorCode::OperationInterrupted);
+    if interrupted
+        || error.is::<crate::writer::Unavailable>()
+        || error.is::<OpeningProjectionExpired>()
+        || error.is::<Preparing>()
+    {
+        Ok(())
+    } else {
+        Err(error).with_context(|| format!("Daily Study {lane:?} failed while stopping"))
+    }
+}
+
+pub fn run(
+    path: &Path,
+    writer: Writer,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     let mut last_cleanup = Instant::now();
     let preparation = Preparation::Required(&writer, &shutdown);
     let mut priority = None;
@@ -1656,14 +1697,14 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
         let mut progressed = false;
         for (lane, retry) in &mut lanes {
             if *shutdown.borrow() {
-                return;
+                return Ok(());
             }
             if Instant::now() < *retry {
                 continue;
             }
             match turn_controlled(path, preparation, now, *lane, &mut priority) {
                 Ok(work) => progressed |= work,
-                Err(_) if *shutdown.borrow() => return,
+                Err(error) if *shutdown.borrow() => return finish_stopping_lane(*lane, error),
                 Err(error) => {
                     eprintln!("Daily Study {lane:?} preparation: {error:#}");
                     *retry = Instant::now() + Duration::from_secs(2);
@@ -1672,14 +1713,7 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
         }
         if last_cleanup.elapsed() >= Duration::from_secs(15) {
             if let Ok(day) = day_at(now) {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let stage_day = day.clone();
-                let _ = preparation.write(deadline, move |db| prune(db, &day));
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let _ =
-                    preparation.write(deadline, move |db| prune_new_stages(db, &stage_day, now));
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let _ = preparation.write(deadline, |db| order::prune(db));
+                reclaim_preparation(preparation, day, now);
             }
             last_cleanup = Instant::now();
         }
@@ -1687,6 +1721,7 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1743,6 +1778,114 @@ mod tests {
                 (card, due_at),
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_during_opening_projection_retires_the_lane_without_hiding_other_errors()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("projection-stop.sqlite3");
+        let mut db = Database::init(&path)?;
+        save_test_opening(&db, "Fixture", "e2e4")?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        open_day(&mut db, &key, now)?;
+        let day = day(&db, &key)?.context("Missing current Study day")?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let rows = opening_rows(&db, &day, &clock(&db)?)?;
+        shutdown.send_replace(true);
+        let error = rows
+            .compile(|| *stop.borrow())
+            .err()
+            .context("The projection ran after shutdown")?;
+        assert!(error.is::<OpeningProjectionExpired>());
+        finish_stopping_lane(Lane::Openings, error)?;
+
+        let invalid = SavedLine {
+            repertoire: "fixture".into(),
+            color: "white".into(),
+            route: crate::chess::Route {
+                fen: String::new(),
+                moves: vec![],
+            },
+            start_at: 0,
+        };
+        let error =
+            daily_openings::compile_openings(&[invalid], &[], Projection::Prerequisites, || false)
+                .err()
+                .context("Invalid projection was accepted")?;
+        assert!(finish_stopping_lane(Lane::Openings, error).is_err());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_reports_a_failed_claimed_preparation_cleanup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("cleanup.sqlite3");
+        let db = Database::init(&path)?;
+        assert_eq!(
+            db.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))?,
+            "delete"
+        );
+        db.busy_timeout(Duration::from_secs(1))?;
+        tactic(&db, "retired", None)?;
+        db.execute_batch(
+            "INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
+             VALUES('2024-01-01',0,0,0,0,'standard');
+             INSERT INTO daily_due(day,generation,card_id,kind,ordinal,schedule_version)
+             VALUES('2024-01-01',1,'retired','tactic',0,1);",
+        )?;
+        let mut reader = Database::open(&path)?;
+        let hold = reader.transaction()?;
+        assert_eq!(
+            hold.query_row("SELECT COUNT(*) FROM daily_due", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, thread) = Writer::start_joinable(db, None, stop.clone())?;
+        let cleanup_writer = writer.clone();
+        let cleanup = tokio::task::spawn_blocking(move || {
+            reclaim_preparation(
+                Preparation::Required(&cleanup_writer, &stop),
+                "2024-01-04".into(),
+                0,
+            );
+        });
+
+        let mut probe = Database::open_with_busy_timeout(&path, Duration::ZERO)?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match probe.transaction_with_behavior(Immediate) {
+                    Ok(transaction) => transaction.rollback()?,
+                    Err(error)
+                        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        shutdown.send_replace(true);
+        cleanup.await?;
+        writer.close();
+        let stopped =
+            tokio::task::spawn_blocking(move || thread.join().expect("writer panicked")).await?;
+        assert!(
+            stopped
+                .unwrap_err()
+                .to_string()
+                .contains("Claimed database write failed during shutdown")
+        );
+
+        hold.rollback()?;
+        assert_eq!(
+            reader.query_row("SELECT COUNT(*) FROM daily_due", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
         Ok(())
     }
 
@@ -1953,7 +2096,7 @@ mod tests {
         let stopped = tokio::time::timeout(Duration::from_secs(1), &mut planner).await;
         release.send(())?;
         foreground.wait().await?;
-        stopped.context("Daily preparation failed to retire queued work on shutdown")??;
+        stopped.context("Daily preparation failed to retire queued work on shutdown")???;
         // Drain any retained proposal, then check that it made no change.
         writer.submit(true, |_| Ok(()))?.wait().await?;
         assert!(clock(&Database::read(&path)?)?.current_day.is_none());
@@ -1975,7 +2118,7 @@ mod tests {
         prepare_test_day(&mut db, now - 86_400)?;
         let writer = Writer::start(db, None)?;
         let (shutdown, stop) = tokio::sync::watch::channel(false);
-        daily_forecast::start(database.clone(), writer.clone(), stop.clone());
+        let _forecast = daily_forecast::start(database.clone(), writer.clone(), stop.clone())?;
         let socket = database.with_extension("dq").join("forecast.sock");
         let mut held = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -2098,7 +2241,7 @@ mod tests {
         drop(held);
         shutdown.send_replace(true);
         server.abort();
-        planner.await?;
+        planner.await??;
         verify
     }
 
@@ -2123,6 +2266,7 @@ mod tests {
                     &writer,
                     daily_forecast::PROFILE,
                     Instant::now() + Duration::from_secs(2),
+                    None,
                 )
             };
             let work = claim()?.expect("work");
@@ -2149,15 +2293,16 @@ mod tests {
             let ticket = work.ticket.clone();
             let staged_outcome = result.clone();
             let staged_first = better.clone();
-            writer.forecast(Instant::now() + Duration::from_secs(2), move |db| {
+            writer.forecast(Instant::now() + Duration::from_secs(2), None, move |db| {
                 forecast::stage_first_rank(db, &ticket, &staged_outcome, staged_first)
             })?;
             let read = Database::read(&database)?;
             assert!(clock(&read)?.last_order.is_none());
             assert_ne!(peek(&read, now)?.unwrap().0, better);
             drop(read);
-            let submit =
-                |result| forecast::submit(&database, &writer, work.ticket.clone(), result, now);
+            let submit = |result| {
+                forecast::submit(&database, &writer, work.ticket.clone(), result, now, None)
+            };
             assert_eq!(submit(result.clone())?, Delivery::Published);
             let read = Database::read(&database)?;
             assert_eq!(peek(&read, now)?.unwrap().0, better);
@@ -2233,6 +2378,7 @@ mod tests {
                     &writer,
                     daily_forecast::PROFILE,
                     Instant::now() + Duration::from_secs(2),
+                    None,
                 )
             };
             let failure = claim()

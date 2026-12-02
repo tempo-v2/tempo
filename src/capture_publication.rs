@@ -515,7 +515,8 @@ mod tests {
         let work = next(&database, 0)?.unwrap();
         let evidence = serde_json::to_value(fixture_evidence(&work, B)?)?;
         let writer = Writer::start(database, None)?;
-        tactic_worker_socket::start(&path, writer.clone())?;
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let _handoff = tactic_worker_socket::start(&path, writer.clone(), stop)?;
 
         let request = |message| {
             let socket = wire::socket_path(&path);
@@ -603,7 +604,9 @@ mod tests {
             let database = Database::init(&path)?;
             existing(&database, Some(FEN))?;
             let work = next(&database, 0)?.unwrap();
-            tactic_worker_socket::start(&path, Writer::start(database, None)?)?;
+            let (_shutdown, stop) = tokio::sync::watch::channel(false);
+            let _handoff =
+                tactic_worker_socket::start(&path, Writer::start(database, None)?, stop)?;
             let (started, active) = tokio::sync::oneshot::channel();
             let (release, blocked) = std::sync::mpsc::channel::<()>();
             let occupied = tokio::task::spawn_blocking(move || {

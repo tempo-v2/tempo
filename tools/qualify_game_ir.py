@@ -5,6 +5,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import struct
@@ -50,13 +51,24 @@ def unused_port():
         return sock.getsockname()[1]
 
 
+def stopped_cleanly(output):
+    return "Tempo stopped cleanly" in output.splitlines()
+
+
+def assert_clean_exit(status, errors, output=None):
+    panic = re.search(r"^thread '.*'(?: \([0-9]+\))? panicked at ", errors, re.MULTILINE)
+    assert status == 0 and panic is None, (status, errors)
+    if output is not None:
+        assert stopped_cleanly(output), ("server did not acknowledge a clean stop", output, errors)
+
+
 @contextmanager
-def serve(binary, database, worker=True, port=None):
+def serve(binary, database, worker=True, port=None, *, require_ack=False):
     port = port or unused_port()
     flags = [] if worker else ["--no-worker"]
-    with tempfile.TemporaryFile(mode="w+") as diagnostics, subprocess.Popen(
+    with tempfile.TemporaryFile(mode="w+") as output, tempfile.TemporaryFile(mode="w+") as diagnostics, subprocess.Popen(
         [binary, "serve", database, str(port), *flags],
-        stdout=subprocess.DEVNULL, stderr=diagnostics,
+        stdout=output if require_ack else subprocess.DEVNULL, stderr=diagnostics,
     ) as service:
         def api(route, body=None):
             request = Request(
@@ -70,7 +82,8 @@ def serve(binary, database, worker=True, port=None):
             wait_until(lambda: api("health"))
             yield api
         finally:
-            if service.poll() is None:
+            running = service.poll() is None
+            if running:
                 service.terminate()
             try:
                 status = service.wait(timeout=5)
@@ -80,7 +93,9 @@ def serve(binary, database, worker=True, port=None):
                 raise
             diagnostics.seek(0)
             errors = diagnostics.read()
-            assert status == 0 and "panicked" not in errors, (status, errors)
+            assert running, ("server exited before the requested stop", status, errors)
+            output.seek(0)
+            assert_clean_exit(status, errors, output.read() if require_ack else None)
 
 
 class Feed(BaseHTTPRequestHandler):

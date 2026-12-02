@@ -1,6 +1,7 @@
+const { finishFixture, spawnFixture, stopFixture } = require("./qualification_process.cjs");
 // Native companion, installed UI build and disposable database.
 const assert = require("node:assert/strict");
-const { execFileSync, spawn } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const { mkdtemp, rm, stat, writeFile } = require("node:fs/promises");
 const path = require("node:path");
@@ -19,11 +20,10 @@ async function waitFor(check) {
   throw new Error("Tempo did not become ready");
 }
 
-async function stop(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  await exited;
+function rejectedAs(verdict) {
+  return error => error.status === 1 && !error.signal && !error.code
+    && !/panicked at /.test(error.stderr?.toString())
+    && JSON.parse(error.stdout).verdict === verdict;
 }
 
 async function qualify() {
@@ -39,8 +39,7 @@ async function qualify() {
   let browser;
 
   async function serve() {
-    const child = spawn(bin, ["serve", db, "0"]);
-    child.stderr.pipe(process.stderr);
+    const child = spawnFixture(bin, ["serve", db, "0"]);
     server = child;
     const lines = createInterface({ input: child.stdout });
     const [line] = await Promise.race([
@@ -55,39 +54,33 @@ async function qualify() {
     execFileSync("mkfifo", [fifo]);
     assert.throws(() => execFileSync(bin, ["import-content", db, "tactic", fifo], {
       stdio: "pipe", timeout: 2000,
-    }), (error) => JSON.parse(error.stdout).verdict === "invalid_solution");
+    }), rejectedAs("invalid_solution"));
 
     await serve();
     await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "io")).catch(() => null))?.isSocket());
-    await stop(server);
+    await stopFixture(server);
+    server = undefined;
 
     await writeFile(seed, JSON.stringify({
       name: "Already normalized",
       pgn: `[FEN "${correctedFen}"]\n\n1... c1=Q+ *`,
     }));
     const args = ["import-content", db, "tactic", seed];
-    assert.throws(() => execFileSync(bin, args, { stdio: "pipe" }), (error) => {
-      return JSON.parse(error.stdout).verdict === "unavailable";
-    });
-    worker = spawn(workerBin, ["watch", db, stockfish]);
-    worker.stderr.pipe(process.stderr);
+    assert.throws(() => execFileSync(bin, args, { stdio: "pipe", timeout: 2000 }), rejectedAs("unavailable"));
+    worker = spawnFixture(workerBin, ["watch", db, stockfish]);
     await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "engine")).catch(() => null))?.isSocket());
-    const locked = spawn("python3", ["-c",
+    const locked = spawnFixture("python3", ["-c",
       "import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); db.execute('PRAGMA journal_mode=DELETE'); db.execute('BEGIN EXCLUSIVE'); print('locked', flush=True); sys.stdin.read(); db.rollback(); db.execute('PRAGMA journal_mode=WAL')",
       db,
     ]);
-    locked.stderr.pipe(process.stderr);
     try {
       const [ready] = await once(createInterface({ input: locked.stdout }), "line",
         { signal: AbortSignal.timeout(5000) });
       assert.equal(ready, "locked");
-      assert.throws(() => execFileSync(bin, args, { stdio: "pipe", timeout: 2000 }), (error) =>
-        JSON.parse(error.stdout).verdict === "unavailable");
+      assert.throws(() => execFileSync(bin, args, { stdio: "pipe", timeout: 2000 }), rejectedAs("unavailable"));
     } finally {
-      const released = once(locked, "exit");
       locked.stdin.end();
-      const [code] = await released;
-      assert.equal(code, 0, "Restore fixture WAL mode after the lock probe");
+      await finishFixture(locked);
     }
     const id = execFileSync(bin, args, { encoding: "utf8" }).trim();
     assert.match(id, /^[0-9a-f]{64}$/);
@@ -216,7 +209,8 @@ async function qualify() {
 
     const retry = dialog.getByRole("button", { name: "Retry save" });
     await retry.waitFor();
-    await stop(worker);
+    await stopFixture(worker, { requireAcknowledgement: false });
+    worker = undefined;
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await capture.click();
     await retry.waitFor();
@@ -285,10 +279,12 @@ async function qualify() {
     await dialog.waitFor({ state: "hidden" });
     console.log("Verified CLI solver-first publication, Capture suggestion, exactly-once correction, browser receipt replay and engine-independent Study.");
   } finally {
-    await browser?.close();
-    await stop(worker);
-    await stop(server);
+    const cleanup = await Promise.allSettled([
+      browser?.close(), stopFixture(worker, { requireAcknowledgement: false }), stopFixture(server),
+    ]);
     await rm(arena, { recursive: true, force: true });
+    const failures = cleanup.filter(item => item.status === "rejected").map(item => item.reason);
+    if (failures.length) throw new AggregateError(failures, "Fixture cleanup failed");
   }
 }
 

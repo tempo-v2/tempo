@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 51;
+pub(crate) const SCHEMA: i32 = 52;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -71,7 +71,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=49).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=51).contains(&version), "Unsupported test predecessor");
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
@@ -86,12 +86,14 @@ impl Database {
                  SELECT id,archived FROM openings WHERE alias_of IS NULL;",
             )?;
         }
-        db.execute_batch(
-            "CREATE TEMP VIEW current_opening_cards AS
-            SELECT * FROM cards WHERE kind='opening' AND opening_retired=0;
-            CREATE TEMP VIEW active_opening_routes AS
-            SELECT id,repertoire_id,color,route,start_at FROM authored_openings;",
-        )?;
+        if version < 50 {
+            db.execute_batch(
+                "CREATE TEMP VIEW current_opening_cards AS
+                SELECT * FROM cards WHERE kind='opening' AND opening_retired=0;
+                CREATE TEMP VIEW active_opening_routes AS
+                SELECT id,repertoire_id,color,route,start_at FROM authored_openings;",
+            )?;
+        }
         Ok(db)
     }
 
@@ -191,6 +193,9 @@ impl Database {
         }
         if version >= 51 {
             db.execute_batch(include_str!("qualified_game_forks.sql"))?;
+        }
+        if version >= 52 {
+            upgrade_study_order_grade(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -353,7 +358,13 @@ impl Database {
             if version < 50 {
                 upgrade_opening_catalog(&tx)?;
             }
-            upgrade_qualified_game_forks(&tx)?;
+            if version < 51 {
+                upgrade_qualified_game_forks(&tx)?;
+            }
+            upgrade_study_order_grade(&tx)?;
+            if (50..=51).contains(&version) {
+                tx.execute_batch(include_str!("opening_reply_projection_repair.sql"))?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -437,6 +448,7 @@ impl Database {
         tx.execute_batch(include_str!("fork_review.sql"))?;
         upgrade_opening_catalog(&tx)?;
         upgrade_qualified_game_forks(&tx)?;
+        upgrade_study_order_grade(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -456,6 +468,11 @@ impl Database {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
+}
+
+fn upgrade_study_order_grade(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("study_order_grade.sql"))?;
+    Ok(())
 }
 
 fn upgrade_qualified_game_forks(db: &Connection) -> Result<()> {

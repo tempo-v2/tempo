@@ -1,4 +1,4 @@
-use crate::{catalog, chess, gap_pgn, opening_catalog};
+use crate::{catalog, chess, gap_pgn};
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Choices = BTreeMap<String, String>;
+pub(crate) const RETIRE_WRITES: usize = 10;
 
 #[derive(Serialize)]
 pub struct ChangedLine {
@@ -20,11 +21,11 @@ pub struct ChangedLine {
 pub struct Replacement {
     pub line_revision: i64,
     pub impact: Vec<ChangedLine>,
-    pub over_budget: bool,
-    base_writes: usize,
-    archived: Vec<String>,
-    retired: Vec<String>,
-    rewritten: Vec<catalog::OpeningPlan>,
+    pub(crate) base_writes: usize,
+    pub(crate) archived: Vec<String>,
+    pub(crate) retired: Vec<String>,
+    pub(crate) publications: Vec<(String, catalog::ReplyPublication)>,
+    pub(crate) rewritten: Vec<catalog::OpeningPlan>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -495,8 +496,7 @@ fn plan_changes(
         );
         retired.insert(id);
     }
-    const RETIRE_WRITES: usize = 10;
-    let mut writes = 1
+    let writes = 1
         + catalog::OPENING_LINE_WRITES * (archived.len() + rewritten.len() + incoming.len())
         + rewritten
             .iter()
@@ -504,41 +504,25 @@ fn plan_changes(
             .map(|plan| plan.cards.len())
             .sum::<usize>()
         + RETIRE_WRITES * retired.len();
+    let mut publications = Vec::new();
     for (position, version) in installed {
         check()?;
         if !active(&position)?.is_some_and(|current| current.version == version) {
-            writes += catalog::publication_writes(
-                db,
-                &catalog::opening_card_id(repertoire, &position, &version),
-                catalog::ONLINE_WRITE_LIMIT.saturating_sub(writes),
-            )?;
+            let id = catalog::opening_card_id(repertoire, &position, &version);
+            let publication = catalog::reply_publication(db, &id)?;
+            publications.push((id, publication));
         }
     }
     let retired = retired.into_iter().collect::<Vec<_>>();
     Ok(Replacement {
         line_revision: revision(db, repertoire)?,
         impact,
-        over_budget: !fits_budget(db, writes, &retired, catalog::ONLINE_WRITE_LIMIT)?,
         base_writes: writes,
         archived,
         rewritten,
         retired,
+        publications,
     })
-}
-
-fn fits_budget(
-    db: &Connection,
-    mut writes: usize,
-    retired: &[String],
-    limit: usize,
-) -> Result<bool> {
-    for card in retired {
-        if writes > limit {
-            return Ok(false);
-        }
-        writes += crate::queue_store::cancellation_write_cost(db, card, limit - writes)?;
-    }
-    Ok(writes <= limit)
 }
 
 #[derive(Debug)]
@@ -550,68 +534,6 @@ impl std::fmt::Display for OverBudget {
     }
 }
 impl std::error::Error for OverBudget {}
-
-pub(super) fn retire_reply(db: &Connection, id: &str, before: u64) -> Result<()> {
-    let used = (db.total_changes() - before) as usize;
-    let left = catalog::ONLINE_WRITE_LIMIT.saturating_sub(used);
-    ensure!(
-        left >= 10 && crate::queue_store::cancellation_write_cost(db, id, left - 10)? <= left - 10,
-        OverBudget
-    );
-    retire(db, id)
-}
-
-fn retire(db: &Connection, id: &str) -> Result<()> {
-    opening_catalog::retire_reply(db, id)?;
-    crate::queue_store::cancel(db, id)
-}
-
-pub fn apply(db: &Connection, repertoire: &str, replacement: &Replacement) -> Result<Vec<String>> {
-    apply_with_limit(
-        db,
-        repertoire,
-        replacement,
-        catalog::ONLINE_WRITE_LIMIT,
-        &|| Ok(()),
-    )
-}
-
-impl Replacement {
-    pub fn fits(&self, db: &Connection, limit: usize) -> Result<bool> {
-        fits_budget(db, self.base_writes, &self.retired, limit)
-    }
-}
-
-pub fn apply_with_limit(
-    db: &Connection,
-    repertoire: &str,
-    replacement: &Replacement,
-    limit: usize,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Vec<String>> {
-    ensure!(replacement.fits(db, limit)?, OverBudget);
-    ensure!(
-        revision(db, repertoire)? == replacement.line_revision,
-        crate::catalog::Stale
-    );
-    for id in &replacement.archived {
-        check()?;
-        opening_catalog::archive_line(db, id)?;
-    }
-    for id in &replacement.retired {
-        check()?;
-        retire(db, id)?;
-    }
-    replacement
-        .rewritten
-        .iter()
-        .map(|line| {
-            check()?;
-            // The replacement owns the aggregate guard for all its lines.
-            catalog::apply_opening(db, line, Some(repertoire), false)
-        })
-        .collect()
-}
 
 // Opening edits share the predecessor receipt store. Each command family owns
 // its versioned identity and replay format.

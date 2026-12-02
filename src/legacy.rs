@@ -1,6 +1,7 @@
 //! Offline adapter for the legacy repertoire schema.
+use crate::db::interactive::opening_authoring;
 use crate::{
-    catalog::{self, OpeningInput},
+    catalog::OpeningInput,
     chess::{self, Route},
     db::Database,
 };
@@ -188,7 +189,7 @@ pub fn import(source: &Path, target: &Path) -> Result<()> {
                     continue;
                 }
                 actual.extend(found);
-                catalog::save_opening(
+                opening_authoring::save_opening(
                     &tx,
                     &OpeningInput {
                         name: name.clone(),
