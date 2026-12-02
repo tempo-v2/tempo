@@ -312,7 +312,7 @@ fn detector_turn(
         })?;
         return Ok(true);
     }
-    let bytes = db.capture_plan(&game, scanner::capture_program(version)?, deadline)?;
+    let bytes = db.capture_plan(&game, scanner::tactic_program(detector, version)?, deadline)?;
     if bytes.is_empty() {
         let batch = game_pipeline::DetectorBatch {
             job: id,

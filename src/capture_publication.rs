@@ -240,45 +240,49 @@ fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<Str
         Decision::Unique(best) if best != candidate.played => Some(best),
         _ => None,
     };
-    let outcome = match work.kind {
-        FindingKind::Fork => match answer {
-            Some(answer) => {
-                let fork = candidate
-                    .forks
-                    .iter()
-                    .find(|fork| fork.movement == answer)
-                    .expect("qualified fork root");
-                if catalog::discover_game_tactic(
-                    tx,
-                    &work.game,
-                    work.ply,
-                    &work.fen,
-                    &candidate.played,
-                    answer,
-                    fork.piece.label(),
-                )? {
-                    "published"
-                } else {
-                    "kept"
+    let (outcome, removed) = match work.kind {
+        FindingKind::Fork => (
+            match answer {
+                Some(answer) => {
+                    let fork = candidate
+                        .forks
+                        .iter()
+                        .find(|fork| fork.movement == answer)
+                        .expect("qualified fork root");
+                    if catalog::discover_game_tactic(
+                        tx,
+                        &work.game,
+                        work.ply,
+                        &work.fen,
+                        &candidate.played,
+                        answer,
+                        fork.piece.label(),
+                    )? {
+                        "published"
+                    } else {
+                        "kept"
+                    }
                 }
-            }
-            None => rejection(decision),
-        },
+                None => rejection(decision),
+            },
+            false,
+        ),
         FindingKind::Capture => apply_capture(tx, work, &candidate, decision, answer)?,
     };
-    tx.execute(
-        &format!(
-            "UPDATE {} SET outcome=?3,evidence=?4,last_error=NULL
-         WHERE game_id=?1 AND ply=?2",
-            table(work.kind)
-        ),
-        params![
-            work.game,
-            work.ply,
-            outcome,
-            serde_json::to_string(evidence)?
-        ],
-    )?;
+    let encoded = serde_json::to_string(evidence)?;
+    if work.kind == FindingKind::Capture {
+        tx.execute(
+            "UPDATE capture_qualification SET outcome=?3,evidence=?4,last_error=NULL,removed_card=?5
+             WHERE game_id=?1 AND ply=?2",
+            params![work.game, work.ply, outcome, encoded, removed],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL
+             WHERE game_id=?1 AND ply=?2",
+            params![work.game, work.ply, outcome, encoded],
+        )?;
+    }
     ensure!(
         tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
         "Tactic qualification exceeds its transaction row budget"
@@ -300,7 +304,7 @@ fn apply_capture(
     candidate: &Candidate,
     decision: Decision<'_>,
     answer: Option<&str>,
-) -> Result<&'static str> {
+) -> Result<(&'static str, bool)> {
     let qualification = catalog::qualify_game_tactic(
         tx,
         &work.game,
@@ -310,14 +314,13 @@ fn apply_capture(
         answer,
     )?;
     Ok(match qualification {
-        GameTacticQualification::Published => "published",
-        GameTacticQualification::Kept => "kept",
-        GameTacticQualification::Narrowed => "narrowed",
-        GameTacticQualification::Absent | GameTacticQualification::Removed { .. } => {
-            if let GameTacticQualification::Removed { card } = qualification {
-                queue_store::cancel(tx, &card)?;
-            }
-            rejection(decision)
+        GameTacticQualification::Published => ("published", false),
+        GameTacticQualification::Kept => ("kept", false),
+        GameTacticQualification::Narrowed => ("narrowed", false),
+        GameTacticQualification::Absent => (rejection(decision), false),
+        GameTacticQualification::Removed { card } => {
+            queue_store::cancel(tx, &card)?;
+            (rejection(decision), true)
         }
     })
 }
@@ -749,6 +752,15 @@ mod tests {
         assert_eq!(receipt["rating"], "Again");
         let work = next(&db, 0)?.unwrap();
         let evidence = fixture_evidence(&work, "e1e2")?;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "tactics",
+                ..
+            } if context.accessor == Some("capture_status_transition") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
         assert_eq!(
             submit(&mut db, &work, &evidence, test_deadline())?,
             "best_outside_candidates"

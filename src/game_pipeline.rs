@@ -93,6 +93,7 @@ fn archive_game(
         if added {
             enqueue(&tx, job, Detector::Repertoire.job(false), &game_id)?;
             enqueue(&tx, job, Detector::Capture.job(false), &game_id)?;
+            enqueue(&tx, job, Detector::Fork.job(false), &game_id)?;
         }
     }
     checkpoint(&tx, false)?;
@@ -112,7 +113,7 @@ pub fn pending_game(db: &Connection, job: i64) -> Result<Option<String>> {
 
 pub fn start_scan(db: &mut Connection, job: i64, cursor: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    for detector in [Detector::Repertoire, Detector::Capture] {
+    for detector in [Detector::Repertoire, Detector::Capture, Detector::Fork] {
         let child = stage(&tx, job, detector.job(true))?;
         tx.execute(
             "UPDATE jobs SET cursor=?2 WHERE id=?1",
@@ -235,7 +236,6 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
         tx.execute(
             "UPDATE jobs SET window_offset=?6,
                 upload_file=CASE WHEN ?7 THEN NULL ELSE upload_file END,
-                detector_version=CASE WHEN ?9 THEN 2 ELSE detector_version END,
                 detector_game=CASE WHEN ?7 THEN NULL ELSE detector_game END
              WHERE id=?1 AND detector_game IS ?2 AND upload_file IS ?3
                AND window_offset=?4 AND detector_version=?5 AND status='running' AND operation=?8",
@@ -248,7 +248,6 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 batch.after,
                 batch.finished,
                 batch.detector.job(batch.cursor.is_some()),
-                batch.finished && batch.detector == Detector::Capture && batch.version == 1,
             ],
         )? == 1,
         "detector checkpoint changed"
@@ -288,7 +287,10 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 played,
                 roots,
             } => {
-                ensure!(batch.version == 2, "fork finding requires a fork scan");
+                ensure!(
+                    batch.version == Detector::Fork.current_version(),
+                    "unsupported fork finding"
+                );
                 found += tx.execute(
                     "INSERT OR IGNORE INTO fork_findings
                        (game_id,ply,detector_version,position_id,played_move,fen,roots)
@@ -314,7 +316,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 found += tx.execute(
                     "INSERT OR IGNORE INTO missed_captures(game_id,ply,position_id,played_move,captures,fen,detector_version)
                      VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                    params![batch.game,ply,position,played,serde_json::to_string(captures)?,fen,if batch.version == 2 { 1 } else { batch.version }],
+                    params![batch.game,ply,position,played,serde_json::to_string(captures)?,fen,batch.version],
                 )?;
             }
         }
@@ -332,13 +334,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
         }
     }
     if batch.finished {
-        complete_scan_game(
-            &tx,
-            batch.job,
-            &batch.game,
-            batch.detector,
-            batch.cursor.is_some(),
-        )?;
+        complete_scan_game(&tx, batch.job, &batch.game, batch.cursor.is_some())?;
     }
     let cursor = batch.cursor.as_deref().filter(|_| batch.finished);
     job_store::yield_turn(&tx, batch.job, cursor, 0)?;
@@ -359,24 +355,21 @@ fn complete(db: &Connection, job: i64, game: &str) -> Result<()> {
     Ok(())
 }
 
-fn complete_scan_game(
-    db: &Connection,
-    job: i64,
-    game: &str,
-    detector: Detector,
-    archive: bool,
-) -> Result<()> {
+fn complete_scan_game(db: &Connection, job: i64, game: &str, archive: bool) -> Result<()> {
     complete(db, job, game)?;
     if archive {
-        let sibling = match detector {
-            Detector::Repertoire => Detector::Capture,
-            Detector::Capture => Detector::Repertoire,
-        };
         db.execute(
             "UPDATE jobs SET added=added+1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?1)
-             AND EXISTS(SELECT 1 FROM jobs sibling JOIN job_games done ON done.job_id=sibling.id
-               WHERE sibling.parent_id=jobs.id AND sibling.operation=?2 AND done.game_id=?3 AND done.scanned=1)",
-            params![job, sibling.job(true), game],
+             AND NOT EXISTS (
+                SELECT 1 FROM jobs sibling
+                WHERE sibling.parent_id=jobs.id AND sibling.id<>?1
+                  AND sibling.operation IN ('compare_all','capture_all','fork_all')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM job_games done WHERE done.job_id=sibling.id
+                      AND done.game_id=?2 AND done.scanned=1
+                  )
+             )",
+            params![job, game],
         )?;
     }
     Ok(())
@@ -464,7 +457,7 @@ pub fn feed_feedback(
         }
         save_feedback_cursor(&tx, job, Some(&cursor))?;
     } else {
-        complete_scan_game(&tx, job, game, Detector::Repertoire, archive_next.is_some())?;
+        complete_scan_game(&tx, job, game, archive_next.is_some())?;
         save_feedback_cursor(&tx, job, None)?;
         job_store::yield_turn(&tx, job, archive_next, 0)?;
         tx.commit()?;
@@ -518,26 +511,6 @@ pub fn recover_legacy(db: &Connection) -> Result<()> {
     while let Some(row) = rows.next()? {
         enqueue(db, row.get(0)?, "scan_new", row.get_ref(1)?.as_str()?)?;
     }
-    let mut query = db.prepare(
-        "SELECT m.game_id,m.ply,m.position_id FROM missed_captures m
-         WHERE NOT EXISTS(SELECT 1 FROM tactics t WHERE t.game_id=m.game_id AND t.game_ply=m.ply)
-         ORDER BY m.game_id,m.ply",
-    )?;
-    let mut rows = query.query([])?;
-    while let Some(row) = rows.next()? {
-        let game: String = row.get(0)?;
-        let ply: usize = row.get(1)?;
-        let position: String = row.get(2)?;
-        let board = chess::board_at(&games::legacy_route(db, &game)?, ply)?;
-        ensure!(
-            chess::position_id(&board) == position,
-            "legacy missed capture position changed"
-        );
-        db.execute(
-            "UPDATE missed_captures SET fen=?3 WHERE game_id=?1 AND ply=?2",
-            params![game, ply, chess::fen(&board)],
-        )?;
-    }
     Ok(())
 }
 
@@ -559,6 +532,7 @@ mod tests {
         db.execute_batch(include_str!("card_availability.sql"))?;
         db.execute_batch(include_str!("tactic_qualification.sql"))?;
         db.execute_batch(include_str!("capture_status.sql"))?;
+        db.execute_batch(include_str!("game_feedback.sql"))?;
         db.execute_batch(include_str!("fork_findings.sql"))?;
         db.execute("INSERT INTO metadata VALUES ('fixture')", [])?;
         Ok(())
@@ -589,11 +563,11 @@ mod tests {
                 db.execute("INSERT INTO jobs(id,provider,username,operation,status) VALUES (10,'archive','','scan','done')", [])?;
             }
             let archive = parent == 10;
-            let scan = stage(&db, parent, Detector::Capture.job(archive))?;
+            let scan = stage(&db, parent, Detector::Fork.job(archive))?;
             let bytes = prepare_capture(
                 &db,
                 &saved.game.id,
-                scanner::capture_program(2)?,
+                scanner::tactic_program(Detector::Fork, 1)?,
                 test_deadline(),
             )?;
             let findings = serde_json::Deserializer::from_slice(&bytes)
@@ -608,8 +582,8 @@ mod tests {
                 &DetectorBatch {
                     job: scan,
                     game: saved.game.id.clone(),
-                    version: 2,
-                    detector: Detector::Capture,
+                    version: 1,
+                    detector: Detector::Fork,
                     file: Some("fixture".into()),
                     before: 0,
                     after: bytes.len() as u64,
@@ -649,6 +623,7 @@ mod tests {
         assert!(crate::queue_store::seed_batch(&mut db)?);
         study_store::issue(&db, Some((&cards[0].id, "tactic")))?;
         let view = study_store::current(&db)?.unwrap();
+        assert!(!serde_json::to_string(&view)?.contains("Knight fork"));
         let answer = review::answer(
             &mut db,
             AnswerIntentV1 {
@@ -657,7 +632,11 @@ mod tests {
                 action: AnswerAction::Play("b5d4".into()),
             },
         )?;
-        assert_eq!(serde_json::to_value(answer)?["rating"], "Good");
+        let answer = serde_json::to_value(answer)?;
+        assert_eq!(answer["rating"], "Good");
+        assert_eq!(answer["feedback_title"], "Knight fork");
+        let current = serde_json::to_value(study_store::current(&db)?.unwrap())?;
+        assert_eq!(current["result"]["feedback_title"], "Knight fork");
         Ok(())
     }
 
@@ -702,7 +681,7 @@ mod tests {
             &DetectorBatch {
                 job: capture,
                 detector: Detector::Capture,
-                version: 2,
+                version: 1,
                 game,
                 file: Some("fixture".into()),
                 before: 0,
@@ -735,7 +714,7 @@ mod tests {
         let bytes = prepare_capture(
             &db,
             &game.game.id,
-            scanner::capture_program(1)?,
+            scanner::tactic_program(Detector::Capture, 1)?,
             Instant::now() + std::time::Duration::from_secs(5),
         )?;
         let findings = serde_json::Deserializer::from_slice(&bytes)
@@ -747,7 +726,7 @@ mod tests {
         let batch = DetectorBatch {
             job: scan,
             detector: Detector::Capture,
-            version: 2,
+            version: 1,
             game: game.game.id.clone(),
             file: Some("fixture".into()),
             before: 0,
@@ -797,7 +776,7 @@ mod tests {
         let parent = db.last_insert_rowid();
         let second = stage(&db, parent, Detector::Capture.job(false))?;
         db.execute(
-            "UPDATE jobs SET status='running',detector_version=3 WHERE id=?1",
+            "UPDATE jobs SET status='running',detector_version=2 WHERE id=?1",
             [second],
         )?;
         seal_detector(&mut db, second, &game.game.id, "replacement")?;
@@ -807,7 +786,7 @@ mod tests {
             &DetectorBatch {
                 job: second,
                 detector: Detector::Capture,
-                version: 3,
+                version: 2,
                 game: game.game.id,
                 file: Some("replacement".into()),
                 before: 0,
@@ -824,7 +803,7 @@ mod tests {
         let lengths = versions
             .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(lengths, [(1, 2), (3, 1)]);
+        assert_eq!(lengths, [(1, 2), (2, 1)]);
         assert_eq!(
             db.query_row("SELECT id,route FROM tactics", [], |row| Ok((
                 row.get(0)?,

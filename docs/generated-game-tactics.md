@@ -1,8 +1,8 @@
 # Generated game tactics
 
-Games supplies the canonical archived mainline and learner side. On a version 2
-tactics scan, Chess returns capture and fork findings for learner decisions.
-Capture findings retain their version 1 identity. The fork detector visits
+Games supplies the canonical archived mainline and learner side. Capture and fork scans are separate jobs in the same runner. Each uses the
+same detector interface for learner decisions. Capture findings retain
+their identities. The fork detector visits
 knights, rooks, pawns, bishops, queens and kings in that order. It tests legal
 roots where the moved piece threatens two occupied enemy squares and at least
 one threat is new. Direct checks can supply one threat. Every legal reply
@@ -15,10 +15,9 @@ The runner seals one game per preparation turn under the existing 60-second
 deadline and 32 MiB output limit. It applies at most 40 findings and 128
 trigger-inclusive rows per turn. A new explicit archive scan uses its frozen
 ordinal cutoff. Imports enqueue scans through the existing Games intake.
-Schema 46 advances unsealed predecessor capture work to version 2. A sealed
-predecessor game commits from its version 1 payload and advances its job to
-version 2 on the final apply. The job retains its cursor. The archive scan
-covers games completed under the earlier scanner.
+Existing capture jobs keep their exact versions and checkpoints. A new
+archive scan starts both tactic lanes. A failed fork turn cannot prevent
+capture findings from being applied or qualified.
 
 Qualification pulls one indexed ready head per finding type, selects by
 retry timestamp, game and ply, and resolves ties in favor of captures.
@@ -32,7 +31,7 @@ Study receives only published catalog exercises and their issued answers.
 Tactics publishes at most one exercise per game and ply. Fork discovery
 preserves any occupied occurrence, including a retired capture. Only the
 capture lifecycle can revise a capture-owned exercise. A fork exercise names
-the piece after the answer through Study's existing result title.
+the piece in the accepted Answer receipt and shows it after the answer.
 Publication and the verdict commit together through the application writer.
 
 Schema 46 fills missing capture positions from the archived mainline under

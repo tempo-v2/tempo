@@ -83,15 +83,16 @@ pub enum Unassessed {
 pub enum Detector {
     Repertoire,
     Capture,
+    Fork,
 }
 
 pub type TacticProgram = fn(&Decision, Instant) -> Result<Vec<Observation>>;
 
-pub fn capture_program(version: i64) -> Result<TacticProgram> {
-    match version {
-        1 => Ok(|decision, _| Ok(capture(decision).into_iter().collect())),
-        2 => Ok(tactics),
-        _ => anyhow::bail!("unsupported capture detector version"),
+pub fn tactic_program(detector: Detector, version: i64) -> Result<TacticProgram> {
+    match (detector, version) {
+        (Detector::Capture, 1) => Ok(|decision, _| Ok(capture(decision).into_iter().collect())),
+        (Detector::Fork, 1) => Ok(forks),
+        _ => anyhow::bail!("unsupported tactic detector version"),
     }
 }
 
@@ -99,7 +100,7 @@ impl Detector {
     pub fn current_version(self) -> i64 {
         match self {
             Self::Repertoire => REPERTOIRE_VERSION,
-            Self::Capture => 2,
+            Self::Capture | Self::Fork => 1,
         }
     }
 
@@ -109,6 +110,8 @@ impl Detector {
             (Self::Capture, true) => "capture_all",
             (Self::Repertoire, false) => "compare_new",
             (Self::Capture, false) => "capture_new",
+            (Self::Fork, true) => "fork_all",
+            (Self::Fork, false) => "fork_new",
         }
     }
 
@@ -118,6 +121,8 @@ impl Detector {
             "capture_all" => Some((Self::Capture, true)),
             "compare_new" => Some((Self::Repertoire, false)),
             "capture_new" => Some((Self::Capture, false)),
+            "fork_all" => Some((Self::Fork, true)),
+            "fork_new" => Some((Self::Fork, false)),
             _ => None,
         }
     }
@@ -126,10 +131,8 @@ impl Detector {
         matches!(
             (self, observation),
             (Self::Repertoire, Observation::Repertoire { .. })
-                | (
-                    Self::Capture,
-                    Observation::Capture { .. } | Observation::Fork { .. }
-                )
+                | (Self::Capture, Observation::Capture { .. })
+                | (Self::Fork, Observation::Fork { .. })
         )
     }
 }
@@ -218,8 +221,8 @@ pub fn capture(decision: &Decision) -> Option<Observation> {
     })
 }
 
-fn tactics(decision: &Decision, deadline: Instant) -> Result<Vec<Observation>> {
-    let mut findings: Vec<_> = capture(decision).into_iter().collect();
+fn forks(decision: &Decision, deadline: Instant) -> Result<Vec<Observation>> {
+    let mut findings = Vec::new();
     let roots = chess::forks::roots(&decision.board, deadline)?;
     if !roots.is_empty() {
         findings.push(Observation::Fork {

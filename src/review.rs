@@ -246,6 +246,7 @@ fn opening_assessment(
     }
     let receipt = AnswerReceipt::Versioned {
         v1: AnswerResultV1 {
+            feedback_title: None,
             action: assessment.action,
             rating: assessment.rating,
             repeat,
@@ -1239,6 +1240,7 @@ mod tests {
         )?;
         let v1 = serde_json::to_string(&AnswerReceipt::Versioned {
             v1: AnswerResultV1 {
+                feedback_title: None,
                 action: AnswerAction::Play("e2e4".into()),
                 rating: Rating::Good,
                 repeat: RepeatDisposition::None,

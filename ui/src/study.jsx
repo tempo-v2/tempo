@@ -947,7 +947,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </div>
     </div>}
     {card && <>
-      <h2>{card.result ? card.title : movePrompt}</h2>
+      <h2>{card.result ? (card.result.feedback_title || card.title) : movePrompt}</h2>
       <div ref={setPromotionTarget} />
       {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {!correctSingle && <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"

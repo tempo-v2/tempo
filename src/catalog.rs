@@ -1371,6 +1371,7 @@ pub fn discover_game_tactic(
     })?;
     let id = apply_tactic(db, &plan)?;
     db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
+    db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
     Ok(true)
 }
 
