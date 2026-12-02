@@ -1355,10 +1355,6 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         )
         .route("/api/openings/edit/status", get(opening_edit_status))
         .route(
-            "/api/openings/consistency/context",
-            get(http_analysis::repertoire_review_context),
-        )
-        .route(
             "/api/openings/consistency/scan",
             post(http_analysis::repertoire_review_scan).layer(DefaultBodyLimit::max(2048)),
         )

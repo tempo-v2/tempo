@@ -3,6 +3,7 @@ import {
   EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, useLineEditStatus, usePendingLineEdit,
 } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -539,30 +540,40 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       <h2>{selectedBook.example_line} <small>{selectedBook.color === "white" ? "White" : "Black"}</small></h2>
       {renameForm}
       <h3 tabIndex={-1} ref={savedHeading}>Saved lines</h3>
-      <ul className="items">{list.rows.map((line) => <li key={line.id}>
-        <button aria-pressed={opening?.id === line.id}
-          onClick={() => { cancelSource(); focusReplay.current = opening?.id !== line.id; setOpening(line); setPly(0); }}>
-          {line.name}</button>
-        <button disabled={lineEditBlocked} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
-        <LinePreview route={line.route} />
-      </li>)}</ul>
+      <TempoDataTable key={choiceKey(selectedBook)} label="Saved repertoire lines" rows={list.rows}
+        rowKey={line => line.id} maxRows={20} sortable columnOrder={["name", "moves", "actions"]}
+        columns={{
+          name: { label: "Line name", compare: (a, b) => a.name.localeCompare(b.name),
+            render: line => <button type="button" aria-pressed={opening?.id === line.id} onClick={() => {
+              cancelSource();
+              focusReplay.current = opening?.id !== line.id;
+              setOpening(line);
+              setPly(0);
+            }}>{line.name}</button> },
+          moves: { label: "Moves", render: line => <LinePreview route={line.route} /> },
+          actions: { label: "Actions", render: line => <button type="button" disabled={lineEditBlocked}
+            aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button> },
+        }} />
       <More list={list} />
     </> : <>
       <h2>Repertoires</h2>
-      <ul className="items repertoire-list">{repertoires.map(entry => {
-        const renamingThisBook = rename && choiceKey(rename.entry) === choiceKey(entry);
-        return <li key={choiceKey(entry)}>
-          <div><strong>{entry.example_line}</strong> <small>{entry.color === "white" ? "White" : "Black"}</small></div>
-          <div className="controls">
-            <button aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
+      {rename && <p>Renaming {rename.entry.example_line} ({rename.entry.color})</p>}
+      {renameForm}
+      <TempoDataTable label="Repertoires" rows={repertoires} rowKey={choiceKey} maxRows={20} sortable
+        columnOrder={["name", "color", "actions"]} columns={{
+          name: { label: "Repertoire", compare: (a, b) => a.example_line.localeCompare(b.example_line),
+            render: entry => <strong>{entry.example_line}</strong> },
+          color: { label: "Practice side", compare: (a, b) => a.color.localeCompare(b.color),
+            render: entry => entry.color === "white" ? "White" : "Black" },
+          actions: { label: "Actions", render: entry => <div className="repertoire-actions">
+            <button type="button" aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
               onClick={() => browseRepertoire(entry)}>Browse moves</button>
-            {!renamingThisBook && <button disabled={renameBusy || renameBlocked}
+            {(!rename || choiceKey(rename.entry) !== choiceKey(entry)) && <button type="button"
+              disabled={renameBusy || renameBlocked}
               aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
               onClick={() => beginRename(entry)}>Rename</button>}
-          </div>
-          {renamingThisBook && renameForm}
-        </li>;
-      })}</ul>
+          </div> },
+        }} />
       {repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
       {(moreRepertoires || repertoireFailure) && <button disabled={loadingRepertoires}
         onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
@@ -745,9 +756,12 @@ function TacticLibrary({ openGame, sounds, captured }) {
         {problem && <div ref={setControlsTarget} />}
         <h2>Puzzle library</h2>
         {!list.rows.length && <p>No puzzles saved yet.</p>}
-        <ul className="items">{list.rows.map((row) => <li key={row.id}>
-          <button onClick={() => { setProblem(row); setPly(0); }}>{row.name}</button>
-        </li>)}</ul>
+        <TempoDataTable label="Saved puzzles" rows={list.rows} rowKey={row => row.id} maxRows={20}
+          sortable columnOrder={["name"]} columns={{
+            name: { label: "Puzzle name", compare: (a, b) => a.name.localeCompare(b.name),
+              render: row => <button type="button" aria-pressed={problem?.id === row.id}
+                onClick={() => { setProblem(row); setPly(0); }}>{row.name}</button> },
+          }} />
         <More list={list} />
       </div>
     </div>

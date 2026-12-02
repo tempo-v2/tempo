@@ -3,6 +3,7 @@ import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { ChessBoard } from "./board.jsx";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
@@ -16,6 +17,7 @@ const terminalSaveErrors = new Set([
 ]);
 
 const pairKey = ({ address }) => address.positions.join("/");
+const replyNames = pair => pair.replies.map(reply => reply.san).join(" and ");
 const canCompare = pair => pair.replies.every(reply => reply.cross_san);
 const selectedMove = (pair, i) => pair.replies[i].san;
 
@@ -64,6 +66,24 @@ function assessmentLabel(pair, evidence) {
   if (evidence?.status === "busy") return "Stockfish is busy";
   if (evidence?.status === "unavailable") return "Stockfish unavailable";
   return "Stockfish unchecked";
+}
+
+function PositionEvaluations({ board, reply, color, index }) {
+  const rows = [
+    { role: "Saved", move: reply.san, score: board.saved.score },
+    { role: "From other position", move: reply.cross_san, score: board.alternative.score },
+    { role: "Best legal move", move: board.best_san, score: board.best },
+  ];
+  return <>
+    <TempoDataTable label={`Position ${index + 1} evaluations`} rows={rows} rowKey={row => row.role}
+      maxRows={20} columnOrder={["move", "role", "score"]} columns={{
+        move: { label: "Move", render: row => row.move },
+        role: { label: "Role", render: row => row.role },
+        score: { label: "Evaluation", render: row => scoreText(row.score, color) },
+      }} />
+    {board.gain_cp !== null && <p>Change in evaluation{" "}
+      {board.gain_cp > 0 ? "+" : ""}{(board.gain_cp / 100).toFixed(2)}</p>}
+  </>;
 }
 
 function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDisabled }) {
@@ -130,15 +150,7 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
           <p>{routes?.lines[index] ?? (routes?.limited ? "Saved route search limit reached"
             : routes || routesError ? "Saved route unavailable" : "Loading saved route…")}</p>
           {board ? <>
-            <dl className="repertoire-review-eval">
-              <dt>{reply.san} · Saved</dt><dd>{scoreText(board.saved.score, color)}</dd>
-              <dt>{reply.cross_san} · From other position</dt><dd>{scoreText(board.alternative.score, color)}</dd>
-              <dt>{board.best_san} · Best legal move</dt><dd>{scoreText(board.best, color)}</dd>
-              {board.gain_cp !== null && <>
-                <dt>Change in evaluation</dt>
-                <dd>{board.gain_cp > 0 ? "+" : ""}{(board.gain_cp / 100).toFixed(2)}</dd>
-              </>}
-            </dl>
+            <PositionEvaluations board={board} reply={reply} color={color} index={index} />
             <small>Stockfish depth {evidence.depth} · Scores from {color === "white" ? "White" : "Black"}’s side</small>
             <details><summary>Engine lines</summary>
               <p>{board.saved.variation}</p><p>{board.alternative.variation}</p>
@@ -184,6 +196,7 @@ export function RepertoireConsistency() {
   const [selection, setSelection] = useState("");
   const [report, setReport] = useState(null);
   const [selected, setSelected] = useState("");
+  const [pairSort, setPairSort] = useState(null);
   const [kept, setKept] = useState([]);
   const [evidence, setEvidence] = useState({});
   const [scanning, setScanning] = useState(false);
@@ -198,7 +211,7 @@ export function RepertoireConsistency() {
   useEffect(() => visibleRead(async signal => {
     setContextError("");
     try {
-      const context = await readView(endpoint + "context", signal);
+      const context = await readView("context", signal);
       if (!context?.dataset) throw new Error("Repertoire review context is unavailable.");
       setDataset(context.dataset);
     } catch (failure) {
@@ -257,6 +270,7 @@ export function RepertoireConsistency() {
     if (!repertoire || !dataset || scanRequest.current || document.hidden) return;
     const request = new AbortController();
     scanRequest.current = request;
+    if (!after) setPairSort(null);
     clearReport();
     setError("");
     setScanning(true);
@@ -370,15 +384,16 @@ export function RepertoireConsistency() {
         </button>}
       </div>
       {current ? <div className="repertoire-review-layout">
-        <ol className="repertoire-review-list" aria-label="Position pairs">
-          {pairs.map(pair => {
-            const key = pairKey(pair);
-            return <li key={key}><button aria-pressed={pair === current} onClick={() => setSelected(key)}>
-              <strong>{pair.replies.map(reply => reply.san).join(" and ")}</strong>
-              <small>{assessmentLabel(pair, evidence[key])}</small>
-            </button></li>;
-          })}
-        </ol>
+        <TempoDataTable label="Position pairs" rows={pairs} rowKey={pairKey}
+          maxRows={24} sortBy={pairSort} onSortChange={setPairSort}
+          columnOrder={["replies", "distance", "assessment"]} columns={{
+            replies: { label: "Replies",
+              compare: (a, b) => replyNames(a).localeCompare(replyNames(b)),
+              render: pair => <button type="button" aria-pressed={pair === current}
+                onClick={() => setSelected(pairKey(pair))}>{replyNames(pair)}</button> },
+            distance: { label: "Distance", compare: (a, b) => a.distance - b.distance, render: pair => pair.distance },
+            assessment: { label: "Assessment", render: pair => assessmentLabel(pair, evidence[pairKey(pair)]) },
+          }} />
         <ReviewPair key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
           analyzing={analyzing} analyze={() => compare([current])} save={save}
           saveDisabled={saving || Boolean(pending)}

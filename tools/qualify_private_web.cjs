@@ -197,20 +197,36 @@ async function journey(db, desktop, web, phone) {
       await dialog.getByText("Saved", { exact: true }).waitFor();
     }
     await press(button(dialog, "Close"));
-    await local.bringToFront();
-    await press(button(local, "Tactics"));
-    const libraryLoad = local.waitForResponse(reply => reply.url() === desktop + "/api/tactics");
-    await press(button(local, "Puzzle library"));
-    const savedPuzzle = button(local, "Chess.com puzzle 2293026");
-    let rows = await (await libraryLoad).json();
-    while (!rows.some(puzzle => puzzle.id === id) && rows.length === 100) {
-      const more = local.waitForResponse(reply => reply.url().includes("/api/tactics?after="));
-      await press(button(local, "Load more"));
-      rows = await (await more).json();
+    for (const [surface, base] of [[local, desktop], [page, web]]) {
+      await surface.bringToFront();
+      await press(button(surface, "Tactics"));
+      const libraryLoad = surface.waitForResponse(reply => reply.url() === base + "/api/tactics");
+      await press(button(surface, "Puzzle library"));
+      const table = surface.getByRole("table", { name: "Saved puzzles" });
+      const savedPuzzle = button(table, "Chess.com puzzle 2293026");
+      let rows = await (await libraryLoad).json();
+      while (!rows.some(puzzle => puzzle.id === id) && rows.length === 100) {
+        const more = surface.waitForResponse(reply => reply.url().startsWith(base + "/api/tactics?after="));
+        await press(button(surface, "Load more"));
+        rows = await (await more).json();
+      }
+      assert.ok(rows.some(puzzle => puzzle.id === id));
+      const pageReads = [];
+      surface.on("request", request => {
+        if (new URL(request.url()).pathname === "/api/tactics") pageReads.push(request.url());
+      });
+      await press(button(table, "Puzzle name"));
+      assert.equal(await table.getByRole("columnheader").getAttribute("aria-sort"), "ascending");
+      const pager = surface.getByRole("navigation", { name: "Saved puzzles pages" });
+      const next = button(pager, "Next");
+      while (!await savedPuzzle.count() && await next.count() && await next.isEnabled()) {
+        assert.equal(await table.locator("tbody tr").count(), 20);
+        await press(next);
+      }
+      await press(savedPuzzle);
+      await surface.getByRole("link", { name: "Open on Chess.com" }).waitFor();
+      assert.deepEqual(pageReads, [], "Sorting and local page turns are presentation-only");
     }
-    assert.ok(rows.some(puzzle => puzzle.id === id));
-    await press(savedPuzzle);
-    await local.getByRole("link", { name: "Open on Chess.com" }).waitFor();
     assert.deepEqual(faults, []);
   } finally {
     await browser.close();
