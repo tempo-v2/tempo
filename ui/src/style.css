@@ -149,6 +149,7 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
 @media (min-width: 761px) and (not ((pointer: coarse) and (max-height: 500px))) {
   #root > div:has(main :is(.study, .split)) {
     height: 100dvh;
+    overflow: clip;
     display: flex;
     flex-direction: column;
   }

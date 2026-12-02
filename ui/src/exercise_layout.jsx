@@ -1,15 +1,14 @@
 import React, { useCallback, useImperativeHandle, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
-export const desktopBoardQuery = "(min-width: 761px) and (not ((pointer: coarse) and (max-height: 500px)))";
+const desktopBoardMedia = window.matchMedia("(min-width: 761px) and (not ((pointer: coarse) and (max-height: 500px)))");
 
 function subscribeDesktopBoard(change) {
-  const query = window.matchMedia(desktopBoardQuery);
-  query.addEventListener("change", change);
-  return () => query.removeEventListener("change", change);
+  desktopBoardMedia.addEventListener("change", change);
+  return () => desktopBoardMedia.removeEventListener("change", change);
 }
 
 export function useDesktopBoard() {
-  return useSyncExternalStore(subscribeDesktopBoard, () => window.matchMedia(desktopBoardQuery).matches);
+  return useSyncExternalStore(subscribeDesktopBoard, () => desktopBoardMedia.matches);
 }
 
 export function useBoardDetails(identity) {
@@ -33,7 +32,7 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
   const align = useCallback((mayScroll, passive = false) => {
     const region = boardRef.current;
     const viewport = window.visualViewport;
-    if (window.matchMedia(desktopBoardQuery).matches || !region || document.hidden || viewport?.scale > 1 || document.activeElement?.closest("dialog[open]")) return;
+    if (desktopBoardMedia.matches || !region || document.hidden || viewport?.scale > 1 || document.activeElement?.closest("dialog[open]")) return;
     const compact = getComputedStyle(region).getPropertyValue("--fit-study-board").trim() === "1";
     const height = viewport?.height ?? window.innerHeight;
     const form = topRef.current.querySelector("form");

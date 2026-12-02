@@ -1,17 +1,20 @@
 // Build ui first. This mounts its production entry point with controlled HTTP replies.
-// Usage: node tools/qualify_study_feedback.cjs [--browser-path CHROMIUM] [--dist UI_DIST] [--case NAME]
+// Usage: node tools/qualify_study_feedback.cjs [--browser-engine chromium|webkit] [--browser-path PATH] [--dist UI_DIST] [--case NAME]
 const assert = require("node:assert/strict");
 const { readFile } = require("node:fs/promises");
 const path = require("node:path");
-const { chromium } = require("playwright-core");
+const { chromium, webkit } = require("playwright-core");
 const { Chess } = require("../ui/node_modules/chess.js");
 
 const options = {};
 for (let i = 2; i < process.argv.length; i += 2) {
-  assert.ok(["--browser-path", "--dist", "--case"].includes(process.argv[i]) && process.argv[i + 1],
-    "Expected --browser-path CHROMIUM, --dist UI_DIST, or --case NAME");
+  assert.ok(["--browser-engine", "--browser-path", "--dist", "--case"].includes(process.argv[i]) && process.argv[i + 1],
+    "Expected --browser-engine chromium|webkit, --browser-path PATH, --dist UI_DIST, or --case NAME");
   options[process.argv[i]] = process.argv[i + 1];
 }
+const engine = options["--browser-engine"] ?? "chromium";
+assert.ok(["chromium", "webkit"].includes(engine), "Expected Chromium or WebKit");
+const browserType = engine === "webkit" ? webkit : chromium;
 const dist = path.resolve(options["--dist"] ?? path.join(__dirname, "../ui/dist"));
 const origin = "https://tempo.test";
 const dataset = "shared-study-feedback";
@@ -4775,6 +4778,9 @@ const cases = [
         const box = document.querySelector("cg-board")?.getBoundingClientRect();
         return box?.width > 0 && box.bottom <= innerHeight && document.documentElement.scrollHeight === innerHeight;
       });
+      const desktopReplayHeading = page.getByRole("region", { name: "Opening details" })
+        .getByRole("heading", { name: "Promotion line", exact: true });
+      await desktopReplayHeading.waitFor();
       await settleDesktopLayout();
       const boardGeometry = () => page.locator("cg-board").evaluate(board => {
         const { x, y, width, height } = board.getBoundingClientRect();
@@ -4790,8 +4796,12 @@ const cases = [
       await page.keyboard.press("Enter");
       await boardMatches(page, position(line.route));
       await page.setViewportSize({ width: 761, height: 390 });
-      await page.waitForFunction(width => document.querySelector("cg-board").getBoundingClientRect().width === width,
-        replay.width);
+      await desktopReplayHeading.waitFor();
+      await settleDesktopLayout();
+      assert.deepEqual(await boardGeometry(), replay);
+      await replayPane.focus();
+      await page.keyboard.press("PageDown");
+      await page.waitForFunction(() => document.querySelector(".openings-details").scrollTop > 0);
       assert.deepEqual(await boardGeometry(), replay);
 
       await replayPane.getByRole("button", { name: "Edit line", exact: true }).click();
@@ -4908,7 +4918,7 @@ const cases = [
 
 (async () => {
   const singleProcess = Boolean(process.env.TEMPO_QUALIFY_SINGLE_PROCESS);
-  const launch = () => chromium.launch({
+  const launch = () => browserType.launch({
     executablePath: options["--browser-path"],
     args: singleProcess ? ["--single-process", "--disable-gpu"] : [],
   });
@@ -4933,5 +4943,5 @@ const cases = [
   } finally {
     await shared?.close();
   }
-  console.log(`${passed} mounted feedback journeys passed in Chromium using the built production client.`);
+  console.log(`${passed} mounted feedback journeys passed in ${engine} using the built production client.`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
