@@ -334,3 +334,21 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
   align-items: center;
   gap: 0.5rem;
 }
+
+.saved-repertoire-lines .repertoire-list {
+  max-height: none;
+  overflow: visible;
+}
+.saved-repertoire-lines .repertoire-list li {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.repertoire-list li > div:first-child {
+  overflow-wrap: anywhere;
+}
+.repertoire-rename {
+  width: 100%;
+}
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  .openings-layout.opening-replay { grid-template-areas: "board" "details" "saved"; }
+}

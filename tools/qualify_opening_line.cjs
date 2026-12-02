@@ -23,7 +23,7 @@ const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6",
 const exercisePath = "**/api/study/opening-line";
 const studyEditCases = ["study-edit", "study-edit-untitled", "study-edit-renamed", "study-edit-issued", "study-edit-unmissed",
   "study-edit-late-receipt"];
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", ...studyEditCases];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", "repertoire-library", ...studyEditCases];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -78,7 +78,8 @@ async function fixture(name, mobile, run) {
   const env = { ...process.env };
   delete env.TEMPO_LEAN_WEB_ORIGIN;
   delete env.TEMPO_LEAN_WEB_TAILSCALE_LOGIN;
-  if (mobile) Object.assign(env, {
+  const privateSurface = mobile && name !== "repertoire-library";
+  if (privateSurface) Object.assign(env, {
     TEMPO_LEAN_WEB_ORIGIN: "https://lean.example.ts.net:10000",
     TEMPO_LEAN_WEB_TAILSCALE_LOGIN: "owner@example.com",
   });
@@ -108,11 +109,12 @@ async function fixture(name, mobile, run) {
     const saved = await api("openings", {
       name: "Context qualification", color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
     });
+    const bookPath = "openings/repertoires/" + encodeURIComponent(saved.id) + (blackArrival ? "/black" : "/white");
     if (name === "italian") await api("openings", {
       name: "Two Knights qualification", color: "white", route: { fen: "", moves: knights }, source_opening: saved.id,
     });
     if (name === "study-edit-renamed") {
-      const [line] = await api("openings");
+      const [line] = await api(bookPath + "/lines");
       const changed = await api("openings/edit", {
         dataset: line.dataset, line_id: line.id, revision: line.revision, moves: [...route.slice(0, 6), "d2d3"],
       });
@@ -148,8 +150,8 @@ print(json.dumps({'targets':[by_position[key] for key in v['targets']],'prefix':
       if (n === 600) throw new Error("Fixture queue did not prepare\n" + log);
       await pause(50);
     }
-    if (mobile) proxy = await privateProxy();
-    await run({ origin: proxy?.origin ?? origin, api, database, route, seed, initial: snapshot(database) });
+    if (privateSurface) proxy = await privateProxy();
+    await run({ origin: proxy?.origin ?? origin, api, database, route, seed, bookPath, initial: snapshot(database) });
   } catch (error) {
     error.message += "\nServer log:\n" + log;
     throw error;
@@ -249,6 +251,21 @@ function assertMonotonePly(values, from, to) {
   assert.ok(Math.abs(travel.at(-1) - 1) < .005, JSON.stringify(travel));
 }
 
+async function failJournalCleanup(page, key) {
+  await page.evaluate(key => {
+    const remove = Storage.prototype.removeItem;
+    window.failedOpeningCleanup = key;
+    Storage.prototype.removeItem = function (name) {
+      if (name === window.failedOpeningCleanup) throw new DOMException("Injected journal cleanup failure");
+      return remove.call(this, name);
+    };
+  }, key);
+}
+
+async function allowJournalCleanup(page) {
+  await page.evaluate(() => { window.failedOpeningCleanup = null; });
+}
+
 async function cleanControls(page) {
   for (const label of ["Review move", "Review after answer", "Review after line", "View source game",
     "Skip to your move", "Show solution", "Back to result", "Repeat this line", "Next move"]) {
@@ -258,7 +275,7 @@ async function cleanControls(page) {
 }
 
 async function journey(browser, name, mobile) {
-  await fixture(name, mobile, async ({ origin, database, route, seed, initial, api }) => {
+  await fixture(name, mobile, async ({ origin, database, route, seed, initial, api, bookPath }) => {
     const phoneViewport = name === "drill" ? { width: 320, height: 640 } : { width: 390, height: 844 };
     const context = await browser.newContext(mobile
       ? { viewport: phoneViewport, isMobile: true, hasTouch: true }
@@ -283,9 +300,330 @@ async function journey(browser, name, mobile) {
       if (view?.kind === "opening" && view.activity_mode !== "opening_line") wrongViews.push(view);
     });
     try {
+      if (name === "repertoire-library") {
+        const [white] = await api("openings/repertoires");
+        const sibling = await api("openings", {
+          name: "Two Knights", color: "white", route: { fen: "", moves: knights },
+          destination: { kind: "existing", repertoire_id: white.id },
+        });
+        const black = await api("openings", {
+          name: "Black repertoire", color: "black", route: { fen: "", moves: fantasy.slice(0, 2) },
+        });
+        const scoped = "openings/repertoires/" + encodeURIComponent(white.id) + "/white";
+        const savedLines = (await api(scoped + "/lines")).map(({ repertoire_example, ...line }) => line);
+        const before = snapshot(database);
+        await page.goto(origin);
+        await button(page, "Openings").click();
+        await button(page, "Rename Context qualification (white)").click();
+        await page.getByLabel("Repertoire name").fill("Italian repertoire");
+        const delivered = [];
+        await page.route("**/api/" + scoped, async intercepted => {
+          if (intercepted.request().method() !== "POST") return intercepted.continue();
+          delivered.push(intercepted.request().postDataJSON());
+          const response = await intercepted.fetch();
+          assert.equal((await response.json()).status, "saved");
+          if (delivered.length === 1) await intercepted.abort("failed");
+          else await intercepted.fulfill({ response });
+        });
+        await button(page, "Save name").click();
+        await page.getByRole("alert").waitFor();
+        assert.equal((await api(scoped)).example_line, "Italian repertoire");
+        const intervening = await api(scoped, { ...delivered[0], request: "a".repeat(32),
+          revision: 1, name: white.example_line });
+        assert.deepEqual(intervening, { status: "saved", name: white.example_line, revision: 2 });
+        await page.reload();
+        await button(page, "Openings").click();
+        await button(page, "Retry rename").waitFor();
+        const nameReads = [];
+        page.on("request", request => {
+          if (request.url().endsWith("/api/" + scoped) && request.method() === "GET") nameReads.push(request.url());
+        });
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        const refresh = page.waitForResponse(response =>
+          response.url().endsWith("/api/" + scoped) && response.request().method() === "GET");
+        await button(page, "Retry rename").click();
+        await page.getByText("Rename confirmed for “Italian repertoire”.").waitFor();
+        assert.deepEqual(nameReads, [], "A recovered rename settles while hidden without refreshing the name");
+        await page.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        assert.equal((await (await refresh).json()).example_line, white.example_line);
+        assert.equal(delivered.length, 2);
+        assert.deepEqual(delivered[0], delivered[1]);
+        assert.equal((await api(scoped)).example_line, white.example_line);
+        const stale = await api(scoped, { ...delivered[0], request: "b".repeat(32), name: "Stale change" });
+        assert.deepEqual(stale, { status: "changed", name: white.example_line, revision: 2 });
+        assert.equal((await api(scoped, { ...delivered[0], dataset: "different" })).status, "unavailable");
+        await page.unroute("**/api/" + scoped);
+        await button(page, "Rename Context qualification (white)").click();
+        await page.getByLabel("Repertoire name").fill("Italian repertoire");
+        await button(page, "Save name").click();
+        await button(page, "Browse moves in Italian repertoire (white)").waitFor();
+        assert.equal((await api(scoped)).name_revision, 3);
+        const blackPath = "openings/repertoires/" + encodeURIComponent(black.id) + "/black";
+        assert.equal((await api(blackPath)).example_line, "Black repertoire");
+        await button(page, "Browse moves in Italian repertoire (white)").click();
+        await button(page, "Add a line").click();
+        await page.getByLabel("Line name (required)").fill("Draft for White");
+        await move(page, "d2d4", mobile);
+        await page.getByText("Start from PGN or FEN", { exact: true }).click();
+        const source = page.getByLabel("Opening PGN or FEN");
+        await source.fill("1. Nf3 d5 *");
+        await button(page, "All repertoires").click();
+        await button(page, "Browse moves in Black repertoire (black)").click();
+        await button(page, "Black repertoire").click();
+        await button(page, "Next move").click();
+        await page.getByText("Position 1 of 2", { exact: true }).waitFor();
+        assert.equal(await page.getByText("Start from PGN or FEN", { exact: true }).count(), 0,
+          "Replay must never expose the parked draft's source controls");
+        assert.equal(await source.count(), 0);
+        await button(page, "Resume line draft").click();
+        assert.equal(await page.getByLabel("Line name (required)").inputValue(), "Draft for White");
+        assert.equal(await page.getByRole("combobox", { name: /^Repertoire/ }).inputValue(), white.id + "/white");
+        await sameBoard(page, position(["d2d4"]));
+        if (!await source.isVisible()) await page.getByText("Start from PGN or FEN", { exact: true }).click();
+        assert.equal(await source.inputValue(), "1. Nf3 d5 *");
+        await button(page, "Discard line draft").click();
+        await button(page, "Black repertoire").click();
+        await button(page, "Branch here").click();
+        await page.getByText("Start from PGN or FEN", { exact: true }).click();
+        assert.equal(await source.inputValue(), "", "A new branch must not inherit source text from a discarded draft");
+        await button(page, "Discard line draft").click();
+        assert.deepEqual((await api(scoped + "/lines")).map(({ repertoire_example, ...line }) => line), savedLines);
+        await page.reload();
+        await button(page, "Openings").click();
+        // The unrelated route has no route fields. The global page cannot decode it.
+        sqlite(database, `con.execute("UPDATE openings SET canonical_route='{}' WHERE id=?",v)
+print('null')`, [black.id]);
+        await button(page, "Browse moves in Italian repertoire (white)").click();
+        await button(page, "Context qualification").click();
+        await button(page, "Next move").click();
+        await page.getByText("Position 1 of " + route.length, { exact: true }).waitFor();
+        if (mobile) await button(page, "Back to saved lines").click();
+        await button(page, "Two Knights").click();
+        await button(page, "d3").click();
+        await page.getByText("Position 7 of " + knights.length, { exact: true }).waitFor();
+        assert.equal((await api(scoped + "/lines?after=" + encodeURIComponent(savedLines[0].id)))[0].id, savedLines[1].id);
+        assert.ok(savedLines.some(line => line.id === sibling.id));
+        assert.deepEqual(new Set(forbidden.filter(endpoint => endpoint.endsWith("/lines"))),
+          new Set(["/api/" + scoped + "/lines", "/api/" + blackPath + "/lines"]));
+        assert.ok(!forbidden.includes("/api/openings"));
+        assert.deepEqual(commands, []);
+        assert.deepEqual(snapshot(database), before);
+
+        sqlite(database, `con.execute("UPDATE openings SET canonical_route=route WHERE id=?",v)
+print('null')`, [black.id]);
+        if (mobile) await button(page, "Back to saved lines").click();
+        else {
+          await button(page, "All repertoires").click();
+          await button(page, "Browse moves in Italian repertoire (white)").click();
+        }
+        async function authorDraft(lineName, pgn) {
+          await button(page, "Add a line").click();
+          await page.getByLabel("Line name (required)").fill(lineName);
+          await page.getByText("Start from PGN or FEN", { exact: true }).click();
+          await page.getByLabel("Opening PGN or FEN").fill(pgn);
+          await button(page, "Use these moves as the line").click();
+        }
+        await authorDraft("Saved in White while browsing Black", "1. e4 c6 2. d4 *");
+        await button(page, "All repertoires").click();
+        await button(page, "Browse moves in Black repertoire (black)").click();
+        await button(page, "Black repertoire").waitFor();
+        await button(page, "Resume line draft").click();
+        assert.equal(await page.getByRole("combobox", { name: /^Repertoire/ }).inputValue(), white.id + "/white");
+        const lineReads = [];
+        page.on("request", request => {
+          const pathname = new URL(request.url()).pathname;
+          if (pathname.endsWith("/lines")) lineReads.push(pathname);
+        });
+        await button(page, "Add line").click();
+        await page.getByText("Line is in your repertoire. New responses enter the next daily queue.").waitFor();
+        assert.ok((await api(scoped + "/lines")).some(line => line.name === "Saved in White while browsing Black"));
+        assert.deepEqual(lineReads, [], "Saving to the parked draft's destination must not reload another repertoire");
+        await button(page, "Discard line draft").click();
+        await button(page, "All repertoires").click();
+        await button(page, "Browse moves in Italian repertoire (white)").click();
+        await button(page, "Saved in White while browsing Black").waitFor();
+        await authorDraft("Saved in the visible White repertoire", "1. e4 e6 2. d4 *");
+        const beforeSaveReads = lineReads.length;
+        await button(page, "Add line").click();
+        await button(page, "Saved in the visible White repertoire").waitFor();
+        assert.deepEqual(lineReads.slice(beforeSaveReads), ["/api/" + scoped + "/lines"],
+          "Saving into the selected destination refreshes its addressed line list once");
+        await button(page, "Discard line draft").click();
+
+        sqlite(database, `con.execute("UPDATE openings SET archived=1 WHERE id=?",v)
+print('null')`, [white.id]);
+        await button(page, "All repertoires").click();
+        await button(page, "Browse moves in Italian repertoire (white)").click();
+        await button(page, "Saved in the visible White repertoire").waitFor();
+        await authorDraft("Context qualification", position(route).pgn());
+        await page.getByRole("combobox", { name: /^Repertoire/ }).selectOption("new");
+        const beforeReactivateReads = lineReads.length;
+        const reactivated = page.waitForResponse(response =>
+          response.request().method() === "POST" && response.url().endsWith("/api/openings"));
+        await button(page, "Save opening").click();
+        assert.deepEqual(await (await reactivated).json(),
+          { id: white.id, repertoire: { id: white.id, color: "white" } });
+        await button(page, "Context qualification").waitFor();
+        assert.deepEqual(lineReads.slice(beforeReactivateReads), ["/api/" + scoped + "/lines"],
+          "Explicit New can reactivate a root in the selected repertoire");
+        await button(page, "Discard line draft").click();
+
+        await button(page, "All repertoires").click();
+        await button(page, "Create a line").click();
+        await move(page, "d2d4", mobile);
+        await page.getByLabel("Opening name (required)").fill("New repertoire during rename");
+        await button(page, "Rename Italian repertoire (white)").click();
+        await page.getByLabel("Repertoire name").fill("Current Italian name");
+        const pageCaptured = Promise.withResolvers();
+        const releasePage = Promise.withResolvers();
+        await page.route("**/api/openings/repertoires", async request => {
+          const response = await request.fetch();
+          const rows = await response.json();
+          pageCaptured.resolve(rows);
+          await releasePage.promise;
+          await request.fulfill({ response });
+        }, { times: 1 });
+        await button(page, "Save opening").click();
+        const captureTimeout = setTimeout(() =>
+          pageCaptured.reject(Error("The post-save repertoire page did not start")), 8000);
+        try {
+          const olderPage = await pageCaptured.promise;
+          assert.equal(olderPage.find(entry => entry.id === white.id).name_revision, 3);
+          await button(page, "Save name").click();
+          await page.getByText("Repertoire renamed to “Current Italian name”.").waitFor();
+        } finally {
+          clearTimeout(captureTimeout);
+          releasePage.resolve();
+        }
+        await button(page, "Browse moves in New repertoire during rename (white)").waitFor();
+        assert.equal(await button(page, "Browse moves in Current Italian name (white)").count(), 1,
+          "The earlier repertoire page must not overwrite an accepted rename");
+        assert.equal((await api(scoped)).name_revision, 4);
+
+        const accepted = Promise.withResolvers();
+        const releaseRename = Promise.withResolvers();
+        const holdRename = async request => {
+          if (request.request().method() !== "POST") return request.continue();
+          const response = await request.fetch();
+          accepted.resolve(await response.json());
+          await releaseRename.promise;
+          await request.fulfill({ response });
+        };
+        await page.route("**/api/" + scoped, holdRename);
+        await button(page, "Rename Current Italian name (white)").click();
+        await page.getByLabel("Repertoire name").fill("Renamed while browsing");
+        const returned = page.waitForResponse(response =>
+          response.request().method() === "POST" && response.url().endsWith("/api/" + scoped));
+        await button(page, "Save name").click();
+        const renameTimeout = setTimeout(() => accepted.reject(Error("The held rename did not reach the writer")), 8000);
+        try {
+          assert.deepEqual(await accepted.promise, { status: "saved", name: "Renamed while browsing", revision: 5 });
+          const sameBook = button(page, "Browse moves in Current Italian name (white)");
+          assert.equal(await sameBook.count(), 1, "A pending rename must leave its own repertoire available to browse");
+          assert.ok(await sameBook.isEnabled());
+          await sameBook.click();
+          await button(page, "Context qualification").click();
+          await button(page, "Next move").click();
+          await page.getByText("Position 1 of " + route.length, { exact: true }).waitFor();
+          await button(page, "All repertoires").click();
+          const otherBook = button(page, "Browse moves in New repertoire during rename (white)");
+          assert.ok(await otherBook.isEnabled(), "A pending rename must allow browsing another repertoire");
+          await otherBook.click();
+          await button(page, "New repertoire during rename").click();
+          await button(page, "Next move").click();
+          await page.getByText("Position 1 of 1", { exact: true }).waitFor();
+          await button(page, "All repertoires").click();
+          await button(page, "Browse moves in New repertoire during rename (white)").click();
+        } finally {
+          clearTimeout(renameTimeout);
+          releaseRename.resolve();
+        }
+        await returned;
+        await page.getByText("Rename confirmation pending for “Renamed while browsing”.").waitFor({ state: "hidden" });
+        assert.equal(await page.getByText("Repertoire renamed to “Renamed while browsing”.").count(), 0);
+        assert.equal((await api(scoped)).name_revision, 5);
+        await page.unroute("**/api/" + scoped, holdRename);
+
+        const journals = [
+          ["tempo-repertoire-rename:" + delivered[0].dataset, "{"],
+          ["tempo-line-edit:" + delivered[0].dataset, JSON.stringify({ name: "Missing command" })],
+        ];
+        await page.evaluate(([key, value]) => localStorage.setItem(key, value), journals[1]);
+        await page.reload();
+        await button(page, "Openings").click();
+        await page.getByText("Saved line edit recovery is unavailable.").waitFor();
+        const renamePosts = [];
+        page.on("request", request => {
+          if (request.method() === "POST" && request.url().endsWith("/api/" + scoped)) {
+            renamePosts.push(request.postDataJSON());
+          }
+        });
+        await failJournalCleanup(page, journals[0][0]);
+        await button(page, "Rename Renamed while browsing (white)").click();
+        await page.getByLabel("Repertoire name").fill("Replayed Italian name");
+        await button(page, "Save name").click();
+        await page.getByText("Repertoire renamed to “Replayed Italian name”.").waitFor();
+        await button(page, "Retry rename cleanup").waitFor();
+        assert.equal((await api(scoped)).name_revision, 6,
+          "Neither line edit recovery nor journal cleanup can block a rename acceptance");
+        assert.equal(renamePosts.length, 1);
+        const pendingName = await page.evaluate(key => localStorage.getItem(key), journals[0][0]);
+        assert.equal(pendingName, JSON.stringify({ id: white.id, color: "white", command: renamePosts[0] }));
+        await button(page, "Retry rename cleanup").click();
+        await button(page, "Retry rename cleanup").waitFor();
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), journals[0][0]), pendingName);
+        await allowJournalCleanup(page);
+        await button(page, "Retry rename cleanup").click();
+        await page.waitForFunction(key => localStorage.getItem(key) === null, journals[0][0]);
+        await button(page, "Retry rename cleanup").waitFor({ state: "hidden" });
+        assert.equal(renamePosts.length, 1, "Local cleanup never redispatches an accepted rename");
+
+        const unicodeName = "a".repeat(158) + "😀😀";
+        await button(page, "Rename Replayed Italian name (white)").click();
+        const nameInput = page.getByLabel("Repertoire name");
+        await nameInput.fill(unicodeName + "a");
+        await page.getByText("Enter a name of 1–160 characters.").waitFor();
+        assert.ok(await button(page, "Save name").isDisabled());
+        await nameInput.fill(" " + unicodeName + " ");
+        assert.ok(await button(page, "Save name").isEnabled());
+        await button(page, "Save name").click();
+        await button(page, "Browse moves in " + unicodeName + " (white)").waitFor();
+        assert.equal((await api(scoped)).example_line, unicodeName);
+        assert.equal(renamePosts.length, 2);
+        await page.waitForFunction(key => localStorage.getItem(key) === null, journals[0][0]);
+        await page.evaluate(([key, value]) => localStorage.setItem(key, value), journals[0]);
+        await page.reload();
+        await button(page, "Openings").click();
+        await page.getByText("Repertoire rename recovery is unavailable.").waitFor();
+        await page.getByText("Saved line edit recovery is unavailable.").waitFor();
+        await button(page, "Check rename recovery again").click();
+        await button(page, "Check line edit recovery again").click();
+        assert.ok(await button(page, "Rename " + unicodeName + " (white)").isDisabled());
+        await button(page, "Browse moves in " + unicodeName + " (white)").click();
+        await button(page, "Context qualification").click();
+        await button(page, "Next move").click();
+        await page.getByText("Position 1 of " + route.length, { exact: true }).waitFor();
+        assert.ok(await button(page, "Edit line Context qualification").isDisabled());
+        assert.deepEqual(await page.evaluate(entries => entries.map(([key]) => localStorage.getItem(key)), journals),
+          journals.map(([, value]) => value), "Both original recovery entries remain intact");
+        assert.deepEqual(faults, []);
+        return;
+      }
       if (name === "edit-line") {
+        const [repertoire] = await api("openings/repertoires");
+        const companion = await api("openings", {
+          name: "Edit replay companion", color: "black", route: { fen: "", moves: fantasy.slice(0, 2) },
+        });
+        const companionPath = "/api/openings/repertoires/" + encodeURIComponent(companion.id) + "/black/lines";
+        const path = "**/api/openings/repertoires/" + encodeURIComponent(repertoire.id) + "/white/lines";
         // A failed optional preview for a sibling must leave this line editable.
-        await page.route("**/api/openings", async intercepted => {
+        await page.route(path, async intercepted => {
           const response = await intercepted.fetch();
           const rows = await response.json();
           await intercepted.fulfill({ json: [...rows, { ...rows[0], id: "other", name: "Other line",
@@ -293,6 +631,7 @@ async function journey(browser, name, mobile) {
         });
         await page.goto(origin);
         await button(page, "Openings").click();
+        await button(page, "Browse moves in Context qualification (white)").click();
         await page.getByText("Move preview unavailable").waitFor();
         await button(page, "Edit line Context qualification").click();
         const notation = page.getByLabel("Line moves");
@@ -300,11 +639,13 @@ async function journey(browser, name, mobile) {
         await notation.fill(before + " Qz9");
         assert.ok(await button(page, "Save changes").isDisabled());
         await button(page, "Cancel").click();
-        assert.deepEqual((await api("openings"))[0].route.moves, route);
+        assert.deepEqual((await api(bookPath + "/lines"))[0].route.moves, route);
 
         await button(page, "Edit line Context qualification").click();
         await notation.fill(before.replace(/cxd4$/, "e5"));
         const edits = [];
+        const editAccepted = Promise.withResolvers();
+        const releaseEdit = Promise.withResolvers();
         await context.route("**/api/openings/edit", async intercepted => {
           edits.push(intercepted.request().postDataJSON());
           if (edits.length === 2) {
@@ -317,7 +658,14 @@ async function journey(browser, name, mobile) {
             });
             return;
           }
-          if (edits.length > 2) return intercepted.continue();
+          if (edits.length === 3) {
+            const response = await intercepted.fetch();
+            assert.ok(response.ok());
+            editAccepted.resolve(await response.json());
+            await releaseEdit.promise;
+            return intercepted.fulfill({ response });
+          }
+          if (edits.length > 3 && edits.length !== 5) return intercepted.continue();
           assert.ok((await intercepted.fetch()).ok());
           await intercepted.abort("failed");
         });
@@ -325,7 +673,7 @@ async function journey(browser, name, mobile) {
         await button(page, "Retry save").waitFor();
         await page.close();
         // The command is recoverable even when its line is off the visible list.
-        await context.route("**/api/openings", route => route.fulfill({ json: [] }));
+        await context.route(path, route => route.fulfill({ json: [] }));
         page = await context.newPage();
         await page.goto(origin);
         await button(page, "Openings").click();
@@ -335,36 +683,125 @@ async function journey(browser, name, mobile) {
         await page.getByRole("alert").waitFor();
         assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key))?.command,
           "tempo-line-edit:" + edits[0].dataset), edits[0]);
+        const editKey = "tempo-line-edit:" + edits[0].dataset;
+        const retainedBytes = await page.evaluate(key => localStorage.getItem(key), editKey);
+        await failJournalCleanup(page, editKey);
+        const companionReads = [];
+        page.on("request", request => {
+          if (new URL(request.url()).pathname === companionPath) companionReads.push(request.url());
+        });
         await button(page, "Retry save").click();
+        const editTimeout = setTimeout(() => editAccepted.reject(Error("The held edit receipt did not arrive")), 8000);
+        try {
+          assert.ok((await editAccepted.promise).id);
+          await button(page, "Browse moves in Edit replay companion (black)").click();
+          await button(page, "Edit replay companion").click();
+          await button(page, "Next move").click();
+          await page.getByText("Position 1 of 2", { exact: true }).waitFor();
+        } finally {
+          clearTimeout(editTimeout);
+          releaseEdit.resolve();
+        }
         await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+        assert.equal(await page.getByText("Position 1 of 2", { exact: true }).count(), 1,
+          "A late line edit receipt must leave an unrelated replay open");
+        assert.equal(companionReads.length, 1, "A late line edit receipt must not refresh another repertoire");
+        await button(page, "Retry line edit cleanup").waitFor();
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), editKey), retainedBytes);
         assert.equal(edits.length, 3);
+        await allowJournalCleanup(page);
+        await button(page, "Retry line edit cleanup").click();
+        await page.waitForFunction(key => localStorage.getItem(key) === null, editKey);
+        await button(page, "Retry line edit cleanup").waitFor({ state: "hidden" });
+        assert.equal(edits.length, 3, "Local cleanup never redispatches an accepted line edit");
         assert.deepEqual(edits[0], edits[2]);
         assert.deepEqual(edits[0], edits[1]);
-        await context.unroute("**/api/openings");
+        await context.unroute(path);
         await page.reload();
         await button(page, "Openings").click();
+        await button(page, "Browse moves in Context qualification (white)").click();
         await button(page, "Edit line Context qualification").click();
         assert.match(await page.getByLabel("Line moves").inputValue(), /e5$/);
-        const saved = await api("openings");
+        const saved = await api(bookPath + "/lines");
         assert.equal(saved.length, 1);
         assert.deepEqual(saved[0].route.moves, [...route.slice(0, -1), "e4e5"]);
         await page.getByLabel("Board position").selectOption("4");
         await move(page, "f1b5", false);
         await page.getByRole("option", { name: "After 3. Bb5", exact: true }).waitFor({ state: "attached" });
         assert.equal(await page.getByLabel("Line moves").inputValue(), "1. e4 e5 2. Nf3 Nc6 3. Bb5");
+        await failJournalCleanup(page, editKey);
         await button(page, "Save changes").click();
         await page.getByText("Context qualification saved.", { exact: true }).waitFor();
-        assert.deepEqual((await api("openings"))[0].route.moves, [...route.slice(0, 4), "f1b5"]);
+        await button(page, "Retry line edit cleanup").waitFor();
+        assert.deepEqual((await api(bookPath + "/lines"))[0].route.moves, [...route.slice(0, 4), "f1b5"]);
+        assert.equal(edits.length, 4);
+        assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key))?.command.revision, editKey),
+          edits[3].revision);
+        await allowJournalCleanup(page);
+        await button(page, "Retry line edit cleanup").click();
+        await page.waitForFunction(key => localStorage.getItem(key) === null, editKey);
+        await button(page, "Retry line edit cleanup").waitFor({ state: "hidden" });
+        assert.equal(edits.length, 4);
+
+        // Hold a real predecessor page across recovery of an accepted edit.
+        // There are no A rows rendered when the retry's receipt arrives.
+        const formerPage = await api(bookPath + "/lines");
+        await button(page, "Edit line").click();
+        await page.getByLabel("Line moves").fill("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6");
+        await button(page, "Save changes").click();
+        await button(page, "Retry save").waitFor();
+        const heldPage = Promise.withResolvers();
+        const releaseHeldPage = Promise.withResolvers();
+        await context.route(path, async intercepted => {
+          heldPage.resolve();
+          await releaseHeldPage.promise;
+          await intercepted.fulfill({ json: formerPage });
+        }, { times: 1 });
+        const addressedReads = [];
+        page.on("request", request => {
+          if (new URL(request.url()).pathname === "/api/" + bookPath + "/lines") addressedReads.push(request.url());
+        });
+        await page.reload();
+        await button(page, "Openings").click();
+        await button(page, "Browse moves in Context qualification (white)").click();
+        const holdDeadline = setTimeout(() => heldPage.reject(Error("Addressed line page did not start")), 8000);
+        const recovered = page.waitForResponse(response =>
+          response.request().method() === "POST" && response.url().endsWith("/api/openings/edit"));
+        let addressedReceipt;
+        try {
+          await heldPage.promise;
+          await button(page, "Retry save").click();
+          addressedReceipt = await (await recovered).json();
+          assert.ok(addressedReceipt.id);
+          await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+        } finally {
+          clearTimeout(holdDeadline);
+          releaseHeldPage.resolve();
+        }
+        await button(page, "Context qualification").click();
+        assert.equal(await page.getByText("Position 0 of 6", { exact: true }).count(), 1,
+          "Recovering an edited line makes an older response for its repertoire ineligible");
+        assert.equal(addressedReads.length, 2);
+        assert.deepEqual(edits[4], edits[5]);
+        assert.deepEqual(addressedReceipt.repertoire, { id: repertoire.id, color: "white" });
+        const storedReceipt = () => sqlite(database, `print(con.execute(
+ "SELECT reply FROM gap_save_receipt WHERE json_extract(reply,'$.id')=? AND json_extract(reply,'$.revision')=?",
+ v).fetchone()[0])`, [addressedReceipt.id, addressedReceipt.revision]);
+        const originalReceipt = storedReceipt();
+        const { repertoire: address, ...receipt } = addressedReceipt;
+        assert.deepEqual(originalReceipt, receipt, "The transport address is absent from the durable receipt format");
+        assert.deepEqual(await api("openings/edit", edits[4]), addressedReceipt);
+        assert.deepEqual(storedReceipt(), originalReceipt);
+
         // The addressed dataset can conclusively reject a competing edit.
-        const current = (await api("openings"))[0];
+        const current = (await api(bookPath + "/lines"))[0];
         await button(page, "Edit line").click();
         await api("openings/edit", { dataset: current.dataset, line_id: current.id,
-          revision: current.revision, moves: [...current.route.moves, "a7a6"] });
+          revision: current.revision, moves: [...current.route.moves.slice(0, -1), "d7d6"] });
         await page.getByLabel("Line moves").fill("1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6");
         await button(page, "Save changes").click();
         await button(page, "Return to saved lines").waitFor();
-        assert.equal(await page.evaluate(key => localStorage.getItem(key),
-          "tempo-line-edit:" + current.dataset), null);
+        await page.waitForFunction(key => localStorage.getItem(key) === null, "tempo-line-edit:" + current.dataset);
         assert.deepEqual(faults, []);
         return;
       }
@@ -384,7 +821,7 @@ async function journey(browser, name, mobile) {
           });
         }
         await page.goto(origin);
-        const [original] = await api("openings");
+        const [original] = await api(bookPath + "/lines");
         for (const ply of [0, 2, 4]) await playPrefix(page, route[ply], false);
         let failed;
         const originalPrompt = unmissed ? "Play c3" : "Your repertoire move is c3.";
@@ -402,13 +839,22 @@ async function journey(browser, name, mobile) {
         }
         await page.getByText(originalPrompt, { exact: true }).waitFor();
         assert.deepEqual(forbidden, [], "Studying a line never loads the editor's sources");
+        const journalKey = "tempo-line-edit:" + original.dataset;
+        if (name === "study-edit") await page.evaluate(key => localStorage.setItem(key, "{"), journalKey);
         await button(page, "Edit repertoire move").click();
         await page.getByRole("heading", { name: "Edit line", exact: true }).waitFor();
         await page.getByLabel("Line moves").waitFor();
         await sameBoard(page, position(route, 6));
+        if (name === "study-edit") {
+          await page.getByText("Saved line edit recovery is unavailable.").waitFor();
+          await move(page, "d2d3", false);
+          assert.ok(await button(page, "Save and return to Study").isDisabled());
+          assert.equal(await page.evaluate(key => localStorage.getItem(key), journalKey), "{");
+        }
         await button(page, "Cancel").click();
+        if (name === "study-edit") await page.evaluate(key => localStorage.removeItem(key), journalKey);
         await page.getByText(originalPrompt, { exact: true }).waitFor();
-        assert.deepEqual((await api("openings"))[0], original);
+        assert.deepEqual((await api(bookPath + "/lines"))[0], original);
         await button(page, "Edit repertoire move").click();
         await page.getByLabel("Line moves").waitFor();
         await sameBoard(page, position(route, 6));
@@ -440,10 +886,10 @@ async function journey(browser, name, mobile) {
             const command = intercepted.request().postDataJSON();
             const receipt = await response.json();
             assert.equal(receipt.requeued, unmissed ? 0 : 1);
-            const [saved] = await api("openings");
+            const [saved] = await api(bookPath + "/lines");
             assert.deepEqual(saved.route.moves, [...route.slice(0, 6), "d2d3"]);
             assert.equal(saved.repertoire_id, original.repertoire_id);
-            assert.equal((await api("openings")).length, 1);
+            assert.equal((await api(bookPath + "/lines")).length, 1);
             const state = sqlite(database, `print(json.dumps({
  'retries':con.execute("SELECT c.id,c.answers,q.obligation,q.available_after-s.selected FROM queue_pending q "
    "JOIN active_cards c ON c.id=q.card_id CROSS JOIN queue_state s").fetchall(),
@@ -979,7 +1425,7 @@ print('null')`, promotion.id);
       if (mobile && ["edit-line", ...studyEditCases].includes(name)) continue;
       await journey(browser, name, mobile);
       passed++;
-      console.log(`PASS ${mobile ? "private-mobile" : "desktop"}: ${name}`);
+      console.log(`PASS ${mobile ? (name === "repertoire-library" ? "local-mobile" : "private-mobile") : "desktop"}: ${name}`);
     }
   } finally {
     await browser.close();

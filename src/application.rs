@@ -163,18 +163,6 @@ macro_rules! store_capability {
     };
 }
 
-store_capability!(Openings, Query<String, Vec<catalog::Opening>>, queries::openings, database);
-
-impl Openings {
-    pub(super) async fn openings(&self, q: Page) -> ViewResult {
-        self.0
-            .execute(q.after)
-            .await
-            .map(json_view)
-            .map_err(ApiError)
-    }
-}
-
 store_capability!(OpeningForEdit, Query<crate::opening_edit::Locate, crate::opening_edit::Located>, queries::opening_for_edit, database);
 
 impl OpeningForEdit {
@@ -207,6 +195,31 @@ impl Repertoire {
     }
 }
 
+store_capability!(RepertoireLines, Query<(String, String, String), Vec<catalog::Opening>>, queries::repertoire_lines, database);
+
+impl RepertoireLines {
+    pub(super) async fn lines(&self, id: String, color: String, page: Page) -> ViewResult {
+        self.0
+            .execute((id, color, page.after))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
+    }
+}
+
+store_capability!(RenameRepertoire, Command<(String, String, catalog::RenameRepertoire), catalog::RenameResult>, commands::rename_repertoire, writer);
+
+impl RenameRepertoire {
+    pub(super) async fn rename(
+        &self,
+        id: String,
+        color: String,
+        input: catalog::RenameRepertoire,
+    ) -> ApiResult {
+        command_json(self.0.execute((id, color, input)).await.map_err(ApiError)?)
+    }
+}
+
 pub(super) struct EditOpeningOperation {
     save: Command<crate::opening_edit::Prepared, Value>,
     source: commands::EditOpeningPreparation,
@@ -231,12 +244,17 @@ impl EditOpeningOperation {
             move || self.source.execute(input),
         )
         .await?;
-        command_json(self.save.execute(prepared).await.map_err(ApiError)?)
+        let scope = serde_json::json!(prepared.repertoire_scope());
+        let mut receipt = self.save.execute(prepared).await.map_err(ApiError)?;
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.insert("repertoire".into(), scope);
+        }
+        command_json(receipt)
     }
 }
 
 pub(super) struct SaveOpeningOperation {
-    save: Command<commands::OpeningSave, Value>,
+    save: Command<commands::OpeningSave, catalog::SavedOpening>,
     content_preparation: Arc<Semaphore>,
 }
 

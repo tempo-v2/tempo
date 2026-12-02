@@ -227,7 +227,7 @@ async function openingReviewFlow(browser) {
     await author.getByRole("button", { name: "Add line", exact: true }).click();
     assert.equal((await duplicate).status(), 200);
     await author.getByText("Line is in your repertoire. New responses enter the next daily queue.").waitFor();
-    const saved = await api("openings");
+    const saved = await api("openings/repertoires/" + encodeURIComponent(book) + "/white/lines");
     assert.equal(saved.length, 2);
     assert.equal(saved.some(item => item.name === "Duplicate name"), false);
     const addition = saved.find(line => line.name === "Petrov Defense");
