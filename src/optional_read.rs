@@ -193,11 +193,7 @@ impl Admission {
             limit_query(&db, deadline, sql_steps, cancelled.clone());
             let stopped = || Instant::now() >= deadline || cancelled.load(Ordering::Relaxed);
             let value = work(&mut db, &stopped).map_err(|error| {
-                let wrong_surface = matches!(
-                    error.downcast_ref::<crate::study::Conflict>(),
-                    Some(crate::study::Conflict::ExternalAssessment)
-                );
-                if (reader.hides_read_errors() && !wrong_surface)
+                if reader.hides_read_errors()
                     || error.chain().any(|cause| {
                         matches!(cause.downcast_ref::<rusqlite::Error>(),
                     Some(rusqlite::Error::SqliteFailure(detail, _)) if matches!(
