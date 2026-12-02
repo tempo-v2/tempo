@@ -2158,7 +2158,7 @@ const cases = [
           playInMotion.resolve();
         }
       }
-      await page.getByText("Opening work changed. Return to Study to continue.", { exact: true }).waitFor();
+      await page.getByText("Opening work changed. Continue to the next card.", { exact: true }).waitFor();
       await page.waitForFunction(() => window.openingRestoration.length > 0);
       await button(page, "Next card").and(page.locator(":enabled")).waitFor();
       const restoration = await page.evaluate(() => {
