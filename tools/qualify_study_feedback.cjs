@@ -2087,6 +2087,20 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }, { width: 667, height: 320 }],
+  ["opening_navigation_keeps_manual_scroll_on_resize", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    await mounted(browser, surface, { card }, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await boardMatches(page, new Chess(card.fen));
+      await assertStudyBoardFits(page);
+      assert.ok(await page.evaluate(() => scrollY) > 0, "The initial board needs room below the heading");
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+      await page.setViewportSize({ width: 667, height: 310 });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await page.evaluate(() => scrollY), 0, "Resizing preserves the navigation the user scrolled back to");
+      assert.deepEqual(writes, []);
+    });
+  }, { width: 667, height: 320 }],
   ...["play", "advance", "current", "current_unlabelled"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "recall");

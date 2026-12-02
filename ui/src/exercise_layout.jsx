@@ -5,14 +5,28 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
   const boardRef = useRef(null);
   const contextRef = useRef(null);
   const formFitFrame = useRef(0);
+  const formWasOpen = useRef(false);
+  const alignedScroll = useRef(null);
   const fitBoard = Boolean(top && board);
-  const align = useCallback((mayScroll, mayScrollBack = true) => {
+  const align = useCallback((mayScroll, passive = false) => {
     const region = boardRef.current;
     const viewport = window.visualViewport;
     if (!region || document.hidden || viewport?.scale > 1 || document.activeElement?.closest("dialog[open]")) return;
     const compact = getComputedStyle(region).getPropertyValue("--fit-study-board").trim() === "1";
     const height = viewport?.height ?? window.innerHeight;
     const form = topRef.current.querySelector("form");
+    const formChanged = Boolean(form) !== formWasOpen.current;
+    formWasOpen.current = Boolean(form);
+    if (mayScroll && (!passive || formChanged)) alignedScroll.current = window.scrollY;
+    // A scroll we did not perform yields alignment until the next direct interaction.
+    if (alignedScroll.current !== window.scrollY) {
+      alignedScroll.current = null;
+      mayScroll = false;
+    }
+    const scrollBy = top => {
+      window.scrollBy({ top, behavior: "instant" });
+      alignedScroll.current = window.scrollY;
+    };
     if (form) {
       if (!compact) return;
       // Let the heading form keep focus and let its actual height set the board's budget.
@@ -27,12 +41,11 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
           formFitFrame.current = 0;
           const active = document.activeElement;
           if (!form.isConnected || document.hidden || viewport?.scale > 1 ||
-              form.contains(active) || active?.closest("dialog[open]") || window.scrollY !== initialScroll) return;
+              form.contains(active) || active?.closest("dialog[open]") ||
+              alignedScroll.current !== initialScroll || window.scrollY !== initialScroll) return;
           const visibleHeight = viewport?.height ?? window.innerHeight;
           const offset = Math.ceil(region.getBoundingClientRect().bottom - visibleHeight);
-          if (offset > 0 && form.getBoundingClientRect().top >= offset) {
-            window.scrollBy({ top: offset, behavior: "instant" });
-          }
+          if (offset > 0 && form.getBoundingClientRect().top >= offset) scrollBy(offset);
         });
       });
       return;
@@ -44,9 +57,10 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
       const contextTop = contextRef.current?.getBoundingClientRect().top ?? top;
       const visibleTop = bottom - contextTop <= height ? contextTop : top;
       const offset = bottom > height ? Math.ceil(bottom - height) : Math.floor(Math.min(0, visibleTop));
-      if (offset > 0 || (offset < 0 && mayScrollBack)) window.scrollBy({ top: offset, behavior: "instant" });
-    } else if (mayScrollBack) {
-      contextRef.current?.scrollIntoView({ block: "nearest" });
+      if (offset) scrollBy(offset);
+    } else if (contextRef.current) {
+      contextRef.current.scrollIntoView({ block: "nearest", behavior: "instant" });
+      alignedScroll.current = window.scrollY;
     }
   }, []);
   useImperativeHandle(viewportRef, () => ({ align: () => align(true) }), [align]);
@@ -55,16 +69,20 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
     const region = boardRef.current;
     const resizeTarget = window.visualViewport ?? window;
     align(!viewportPaused);
-    // Passive geometry changes can fit the board without reversing a user's scroll toward the controls.
-    const keepBoardVisible = () => align(!viewportPaused, false);
+    const keepBoardVisible = () => align(!viewportPaused, true);
+    const keepUserScroll = () => {
+      if (alignedScroll.current !== window.scrollY) alignedScroll.current = null;
+    };
     const observer = new ResizeObserver(keepBoardVisible);
     observer.observe(region);
     observer.observe(topRef.current);
     if (contextRef.current) observer.observe(contextRef.current);
     resizeTarget.addEventListener("resize", keepBoardVisible);
+    window.addEventListener("scroll", keepUserScroll, { passive: true });
     return () => {
       observer.disconnect();
       resizeTarget.removeEventListener("resize", keepBoardVisible);
+      window.removeEventListener("scroll", keepUserScroll);
       cancelAnimationFrame(formFitFrame.current);
       formFitFrame.current = 0;
     };
