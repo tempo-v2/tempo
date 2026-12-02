@@ -466,7 +466,12 @@ async function applyReplyAcrossViews(browser) {
       const applied = tab => tab.locator(".ui-toast-message").filter({ hasText: /Applied opening order for 0 reached cards/ });
       await applied(second).waitFor();
       await applied(page).waitFor();
+      await second.getByRole("button", { name: "Library", exact: true }).click();
+      await applied(second).waitFor({ state: "detached", timeout: 1000 });
+      await second.getByRole("button", { name: "Gaps", exact: true }).click();
       const editor = second.getByRole("textbox", { name: "Paste PGN from Lichess" });
+      await editor.waitFor();
+      assert.equal(await applied(second).count(), 0, "Remount must not replay a seen acknowledgement");
       await editor.fill("1. Nf3 Nc6 2. e4 *");
       let nextCommand;
       await second.route("**/api/coverage/apply-report/apply", async route => {
@@ -638,9 +643,12 @@ async function cancelledScans(browser) {
     await openGaps(page, origin);
     await page.getByRole("button", { name: "Preview", exact:true }).click();
     await page.getByRole("button", { name: "Save to repertoire", exact:true }).click();
+    const savedToast = page.locator(".ui-toast-message").filter({ hasText: /^Continuation saved\.$/ });
+    await savedToast.waitFor();
     await leaveDuringModel();
     await openGaps(page, origin);
-    await page.getByText("Continuation saved.", {exact:true}).waitFor();
+    await page.getByRole("button", { name: "Retry scan", exact: true }).waitFor();
+    assert.equal(await savedToast.count(), 0, "A restored acknowledgement does not announce the old save");
     assert.equal(await page.getByRole("button", {name:"Retry same save"}).count(), 0);
     assert.equal(sql(db, "SELECT count(*) FROM gap_save_receipt"), "1");
     assert.equal(sql(db, "SELECT count(*) FROM coverage_report"), "1");

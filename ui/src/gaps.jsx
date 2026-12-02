@@ -148,6 +148,10 @@ export function Gaps() {
     refreshJournal();
     return () => {
       mounted.current = false;
+      if (acknowledgementToast.current) {
+        dismiss(acknowledgementToast.current.id);
+        acknowledgementToast.current = null;
+      }
       scanOwner.current?.controller.abort();
       saveProgress.current?.stop();
       window.removeEventListener(journalChanged, refreshJournal);
