@@ -41,6 +41,7 @@ jobs:
           # The runner's regional mirrors failed to serve this package.
           # Fetch the same Noble build from Ubuntu's snapshot service and
           # validate it against the signed APT index before installation.
+          # On slow runners, 45 seconds fetched only part of the 33.5 MB package.
           stockfish_version=16-1build1
           stockfish_deb="$RUNNER_TEMP/stockfish_${stockfish_version}_amd64.deb"
           stockfish_sha=$(apt-cache show "stockfish=$stockfish_version" | awk '$1 == "SHA256:" { print $2 }' | sort -u)
@@ -49,7 +50,7 @@ jobs:
             exit 1
           fi
           curl --fail --silent --show-error --location --proto '=https' \
-            --connect-timeout 10 --max-time 120 --retry 2 --retry-max-time 240 \
+            --connect-timeout 10 --max-time 240 --retry 2 --retry-max-time 300 \
             --output "$stockfish_deb" \
             "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/universe/s/stockfish/${stockfish_deb##*/}"
           printf '%s  %s\n' "$stockfish_sha" "$stockfish_deb" | sha256sum --check --strict

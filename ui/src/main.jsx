@@ -4,6 +4,7 @@ import "@tempo-v2/core-components/styles.css";
 import "./style.css";
 import { Study } from "./study.jsx";
 import { Drill } from "./drill.jsx";
+import { StudyOpeningEditor } from "./edit_opening.jsx";
 import { Openings, Tactics } from "./library.jsx";
 import { Games } from "./games.jsx";
 import { Settings } from "./settings.jsx";
@@ -22,6 +23,8 @@ function App({ privateAccess }) {
   const [page, setPage] = useState("Study");
   const openingPlayback = useOpeningPlayback(page, privateAccess);
   const pieceGlide = usePieceGlide();
+  const [openingEdit, setOpeningEdit] = useState(null);
+  const [openingEdited, setOpeningEdited] = useState(null);
   const [openingTab,setOpeningTab] = useState("Library");
   const [captureOpener, setCaptureOpener] = useState(null);
   const [captured, setCaptured] = useState(null);
@@ -31,7 +34,7 @@ function App({ privateAccess }) {
   const [draft, setDraft] = useState(null);
   useEffect(() => sounds.watchSavedPreference(), [sounds]);
   useEffect(() => { sounds.preload(); }, [sounds]);
-  useLayoutEffect(() => sounds.cancel, [sounds, page, openingTab]);
+  useLayoutEffect(() => sounds.cancel, [sounds, page, openingTab, openingEdit]);
   function openGame(id, ply) { setGame({ id, ply }); setPage("Games"); }
   function openCapture(event) { setCaptureOpener(event.currentTarget); }
   function closeCapture() {
@@ -45,17 +48,29 @@ function App({ privateAccess }) {
     setPage("Tactics");
   }
   function addOpening(route) { setCreateOpening(true); setOpeningTab("Library"); setDraft(route); setPage("Openings"); }
+  function editOpening(target) {
+    setOpeningEdited(null);
+    setOpeningEdit(target);
+  }
   return <PieceGlideContext value={pieceGlide.duration}>
   <div onPointerDownCapture={sounds.unlock} onPointerUpCapture={sounds.unlock} onKeyDownCapture={sounds.unlock}>
     <header><div className="header-actions"><strong>Tempo</strong>
       <button className="primary" onClick={openCapture}>Capture</button>
     </div><nav aria-label="Main navigation">
-      {(privateAccess ? ["Study", "Drill", "Tactics", "Settings"] : tabs).map((tab) => <button key={tab} onClick={() => { setPage(tab); setCreateOpening(false); }}
+      {(privateAccess ? ["Study", "Drill", "Tactics", "Settings"] : tabs).map((tab) => <button key={tab} onClick={() => { setPage(tab); setCreateOpening(false); setOpeningEdit(null); setOpeningEdited(null); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
       {page === "Drill" && <Drill overlayOpen={Boolean(captureOpener)} playbackDelayMs={openingPlayback.delay} />}
-      {page === "Study" && <Study
+      {page === "Study" && openingEdit && <StudyOpeningEditor target={openingEdit} sounds={sounds}
+        onCancel={() => setOpeningEdit(null)}
+        onPendingSave={() => { setOpeningEdit(null); setOpeningTab("Library"); setPage("Openings"); }}
+        onSaved={line => {
+          setOpeningEdited({ ...openingEdit, requeued: line.requeued });
+          setOpeningEdit(null);
+        }} />}
+      {page === "Study" && !openingEdit && <Study key={openingEdited ? "edited-return" : "study"}
+        onEditOpening={privateAccess ? undefined : editOpening} openingEdited={openingEdited}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         onAddOpening={privateAccess ? undefined : () => addOpening(null)}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}

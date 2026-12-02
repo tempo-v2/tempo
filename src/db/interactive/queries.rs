@@ -1,7 +1,8 @@
 use super::Query;
 use crate::{
     book_miss, catalog, db, full_line, full_line_store, game_feedback, games, job_store, jobs,
-    lichess_catalog, opening_miss, opening_playback, optional_read::Reader, queue, queue_store,
+    lichess_catalog, opening_edit, opening_miss, opening_playback, optional_read::Reader, queue,
+    queue_store,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -24,6 +25,13 @@ query!(
     Vec<catalog::Opening>,
     Openings,
     |db, after| catalog::openings(db, &after)
+);
+query!(
+    opening_for_edit,
+    opening_edit::Locate,
+    opening_edit::Located,
+    OpeningForEdit,
+    opening_edit::locate
 );
 query!(
     repertoires,

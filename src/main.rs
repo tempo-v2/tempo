@@ -422,6 +422,13 @@ async fn repertoire(
     api.repertoire(id, color).await
 }
 
+async fn opening_for_edit(
+    State(api): State<application::OpeningForEdit>,
+    Query(input): Query<opening_edit::Locate>,
+) -> ViewResult {
+    api.locate(input).await
+}
+
 async fn edit_opening(
     State(api): State<application::EditOpeningOperation>,
     Json(input): Json<opening_edit::Edit>,
@@ -1255,7 +1262,9 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         .route("/api/openings", get(openings).post(save_opening))
         .route(
             "/api/openings/edit",
-            post(edit_opening).layer(DefaultBodyLimit::max(16 * 1024)),
+            get(opening_for_edit)
+                .post(edit_opening)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/openings/consistency/context",

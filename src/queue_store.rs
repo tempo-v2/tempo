@@ -93,14 +93,20 @@ pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Resu
         return Ok(RepeatOutcome::AlreadyPending { obligation });
     }
     let draw = queue::draw_repeat_offset();
-    save_repeat(db, card, attempt, now, draw)?;
+    save_repeat(db, card, Some(attempt), now, draw)?;
     Ok(RepeatOutcome::Deferred {
         obligation: attempt,
         draw,
     })
 }
 
-fn save_repeat(db: &Connection, card: &str, attempt: i64, now: i64, draw: u8) -> Result<()> {
+fn save_repeat(
+    db: &Connection,
+    card: &str,
+    attempt: Option<i64>,
+    now: i64,
+    draw: u8,
+) -> Result<()> {
     seed_card(db, card)?;
     db.execute(
         "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
@@ -112,6 +118,40 @@ fn save_repeat(db: &Connection, card: &str, attempt: i64, now: i64, draw: u8) ->
         params![card, attempt, now, draw],
     )?;
     Ok(())
+}
+
+/// Whether a version already has addressed work. This does not tell the
+/// authoring command whether the player missed it. Learning owns that fact.
+pub fn has_opening_work(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM prepared_queue p
+           WHERE p.card_id=?1 AND p.kind='opening' AND p.active=1 AND (
+             EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)
+             OR EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)))",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
+/// Reserve the newly authored version. A correction is an ungraded work item
+/// with the edit receipt as its authority, never an Again on the new answer.
+pub fn requeue_corrected_opening(
+    db: &Connection,
+    card: &str,
+    missed: bool,
+    now: i64,
+) -> Result<()> {
+    anyhow::ensure!(
+        can_repeat(db, card)?,
+        "Corrected opening is unavailable for Study"
+    );
+    let offset = if missed {
+        queue::draw_repeat_offset()
+    } else {
+        0
+    };
+    save_repeat(db, card, None, now, offset)
 }
 
 fn current(db: &Connection) -> Result<Option<Selected>> {
@@ -490,7 +530,7 @@ mod tests {
             tactic(&db, &format!("new-{index}"), None)?;
         }
         prepare(&mut db, now)?;
-        save_repeat(&db, "failed", 42, now, 5)?;
+        save_repeat(&db, "failed", Some(42), now, 5)?;
         daily_store::order::prepare_test(&mut db, now)?;
         for index in 0..5 {
             let selected = select(&db, now)?.unwrap();
@@ -557,7 +597,7 @@ mod tests {
         let (_directory, mut db, now) = fixture()?;
         tactic(&db, "target", Some(now + 86_400))?;
         prepare(&mut db, now)?;
-        save_repeat(&db, "target", 42, now, 5)?;
+        save_repeat(&db, "target", Some(42), now, 5)?;
         daily_store::order::prepare_test(&mut db, now)?;
         let first = select(&db, now)?.unwrap();
         let repair = serde_json::to_value(repair_work(&db, "target")?)?;
