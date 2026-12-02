@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 const INCIDENT_DATASET: &str = "0162a514fa332c8f7e0489c524244d77";
 const INCIDENT_SCHEMA: i32 = 37;
+const RECEIPT_SCHEMA: i32 = 38;
 const PUBLISHED_VERSION: &str = "1";
 const MAX_ROW_EFFECTS: u64 = 128;
 
@@ -257,7 +258,7 @@ pub(crate) fn dry_run(db: &mut Connection) -> Result<Manifest> {
     let mut entries = Vec::with_capacity(INCIDENTS.len());
     let mut complete = true;
     for incident in INCIDENTS {
-        if schema == db::SCHEMA
+        if schema >= RECEIPT_SCHEMA
             && let Some(accepted) = receipt(&tx, incident.card)?
         {
             check_retained_repair(&tx, &accepted)?;
@@ -644,6 +645,11 @@ mod tests {
         assert_eq!(db.total_changes(), before_replay);
         let complete = dry_run(&mut db)?;
         assert!(complete.complete);
+        db.pragma_update(None, "user_version", 44)?;
+        let retained = dry_run(&mut db)?;
+        assert!(retained.complete);
+        assert_eq!(retained.entries, complete.entries);
+        db.pragma_update(None, "user_version", db::SCHEMA)?;
         let original_answers = serde_json::to_string(&receipts[1].entry.corrected_answers)?;
         db.execute(
             "UPDATE cards SET answers='[\"b1a3\"]' WHERE id=?1",

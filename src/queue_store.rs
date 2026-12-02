@@ -266,6 +266,8 @@ struct IssuedRepairWork {
     availability: i64,
     schedule: i64,
     issued_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    obligation: Option<i64>,
 }
 
 pub(crate) fn repair_work(db: &Connection, card: &str) -> Result<RepairWork> {
@@ -274,19 +276,22 @@ pub(crate) fn repair_work(db: &Connection, card: &str) -> Result<RepairWork> {
         [card],
         |r| Ok(PendingRepairWork { availability: r.get(0)?, available_after: r.get(1)?, accepted_at: r.get(2)?, obligation: r.get(3)? }),
     ).optional()?;
+    // Older dry-run source schemas predate the issued retry identity.
+    let issued_sql = if crate::db::Database::version(db)? >= 45 {
+        "SELECT work,availability,schedule,issued_at,obligation FROM queue_issued WHERE card_id=?1"
+    } else {
+        "SELECT work,availability,schedule,issued_at,NULL FROM queue_issued WHERE card_id=?1"
+    };
     let issued = db
-        .query_row(
-            "SELECT work,availability,schedule,issued_at FROM queue_issued WHERE card_id=?1",
-            [card],
-            |r| {
-                Ok(IssuedRepairWork {
-                    work: r.get(0)?,
-                    availability: r.get(1)?,
-                    schedule: r.get(2)?,
-                    issued_at: r.get(3)?,
-                })
-            },
-        )
+        .query_row(issued_sql, [card], |r| {
+            Ok(IssuedRepairWork {
+                work: r.get(0)?,
+                availability: r.get(1)?,
+                schedule: r.get(2)?,
+                issued_at: r.get(3)?,
+                obligation: r.get(4)?,
+            })
+        })
         .optional()?;
     Ok(RepairWork { pending, issued })
 }
@@ -555,6 +560,9 @@ mod tests {
         save_repeat(&db, "target", 42, now, 5)?;
         daily_store::order::prepare_test(&mut db, now)?;
         let first = select(&db, now)?.unwrap();
+        let repair = serde_json::to_value(repair_work(&db, "target")?)?;
+        assert_eq!(repair["issued"]["obligation"], 42);
+        assert!(repair["pending"].is_null());
         finish(&db, first.work, false, now)?;
         let obligation = |db: &Connection| {
             db.query_row(
