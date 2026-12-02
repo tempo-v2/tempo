@@ -102,12 +102,6 @@ pub(super) async fn browse_similar_moves(
 
 use crate::repertoire_consistency;
 
-pub(super) async fn repertoire_review_context(
-    State(app): State<application::RepertoireReviewContext>,
-) -> ViewResult {
-    app.call().await
-}
-
 pub(super) async fn repertoire_review_scan(
     State(app): State<application::RepertoireReviewScan>,
     Json(request): Json<repertoire_consistency::ScanRequest>,

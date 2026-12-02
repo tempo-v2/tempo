@@ -6,8 +6,31 @@ import { BetterCaptures } from "./better_captures.jsx";
 import { GameFeedback } from "./game_feedback.jsx";
 import { More, useList } from "./library.jsx";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess", pgn: "PGN", archive: "Archive scan" };
+
+function jobLabel(job) {
+  switch (job.operation) {
+    case "compare_new": return "Compare repertoires";
+    case "fork_new": return "Scan for forks";
+    case "publish": return "Publish tactics";
+    default: return job.provider === "archive" ? "Scan games" : labels[job.provider];
+  }
+}
+
+function jobResult(job) {
+  switch (job.operation) {
+    case "compare_new": return "—";
+    case "publish": return `${job.found} puzzles published`;
+    case "scan": return `${job.added} games scanned · ${job.found} new findings`;
+    default: return job.provider === "archive" ? `${job.found} new findings` :
+      `${job.added} added · ${job.existing} already present · ${job.rejected} rejected`;
+  }
+}
+
+const gameLabel = row => `${row.white} vs ${row.black}`;
+const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
 export function Games({ jump, addOpening, settings, sounds }) {
   const [game, setGame] = useState(null);
@@ -235,15 +258,25 @@ export function Games({ jump, addOpening, settings, sounds }) {
           : <p role="status">Loading archive…</p>)}
         {mode === "games" && <>
           {!list.rows.length && !list.busy && !list.error && <p>No games imported yet.</p>}
-          <ul className="items">{list.rows.map((row) => <li key={row.id}><button
-            aria-pressed={game?.id === row.id} className={game?.id === row.id ? "selected" : undefined}
-            onClick={() => {
-              cancelReplay.current?.(); setReplayFailure(null); setGame(row); setFork(null);
-              setReplayPosition({ ply: 0, variation: null });
-              if (!desktop) window.scrollTo(0, 0);
-            }}>
-            {row.white} vs {row.black} <small>{row.played_on}</small>
-          </button></li>)}</ul>
+          {list.rows.length > 0 && <TempoDataTable label="Game archive" rows={list.rows}
+            rowKey={row => row.id} columnOrder={["game", "played"]} maxRows={20} sortable
+            columns={{
+              game: {
+                label: "Game",
+                compare: (a, b) => gameLabel(a).localeCompare(gameLabel(b)),
+                render: row => <button type="button" aria-pressed={game?.id === row.id}
+                  className={game?.id === row.id ? "selected" : undefined} onClick={() => {
+                    cancelReplay.current?.();
+                    setReplayFailure(null);
+                    setGame(row);
+                    setFork(null);
+                    setReplayPosition({ ply: 0, variation: null });
+                    if (!desktop) window.scrollTo(0, 0);
+                  }}>{gameLabel(row)}</button>,
+              },
+              played: { label: "Played on", compare: (a, b) => dateKey(a).localeCompare(dateKey(b)),
+                render: row => row.played_on || "Unknown" },
+            }} />}
           <More list={list} />
         </>}
         <details open={!list.rows.length}><summary>Import games</summary>
@@ -261,14 +294,20 @@ export function Games({ jump, addOpening, settings, sounds }) {
           </form>
         </details>
         {error && <p className="error" role="alert">{error}</p>}
-        {jobs.length > 0 && <details><summary>Recent jobs</summary><ul className="items">{jobs.map((j) =>
-          <li key={j.id}><strong>{j.operation === "compare_new" ? "Compare repertoires" :
-            j.operation === "fork_new" ? "Scan for forks" :
-            j.operation === "publish" ? "Publish tactics" : j.provider === "archive" ? "Scan games" : labels[j.provider]}</strong> · {j.status}
-            {j.operation !== "compare_new" && <div>{j.operation === "publish" ? `${j.found} puzzles published` : j.operation === "scan" ? `${j.added} games scanned · ${j.found} new findings` : j.provider === "archive" ? `${j.found} new findings` : `${j.added} added · ${j.existing} already present · ${j.rejected} rejected`}</div>}
-            {j.error && <p className="error">{j.error}</p>}
-            {j.status === "failed" && <button disabled={busy} onClick={() => job(`games/jobs/${j.id}/retry`, {})}>Retry</button>}
-          </li>)}</ul></details>}
+        {jobs.length > 0 && <details><summary>Recent jobs</summary>
+          <TempoDataTable label="Recent jobs" rows={jobs} rowKey={row => row.id}
+            columnOrder={["job", "status", "result", "action"]} maxRows={20} sortable
+            columns={{
+              job: { label: "Job", compare: (a, b) => jobLabel(a).localeCompare(jobLabel(b)), render: jobLabel },
+              status: { label: "Status", compare: (a, b) => a.status.localeCompare(b.status), render: row => row.status },
+              result: { label: "Result", render: row => <>
+                {jobResult(row)}
+                {row.error && <p className="error">{row.error}</p>}
+              </> },
+              action: { label: "Action", render: row => row.status === "failed" &&
+                <button type="button" disabled={busy} onClick={() => job(`games/jobs/${row.id}/retry`, {})}>Retry</button> },
+            }} />
+        </details>}
       </div>
     </div>
   </section>;

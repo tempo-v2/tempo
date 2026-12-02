@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, readView, visibleRead } from "./api.js";
 import { position } from "./board.jsx";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 
 const pollInterval = 2000;
 const stateLabels = {
@@ -336,13 +337,19 @@ function FeedbackResult({ game, repertoire, ply, onPly }) {
           onClick={() => setFilter(value)}>{label}</button>)}
       </div>
       {rows.length === 0 && filter === "differed" && assessed > 0 && <p>None of your assessed moves differed from the repertoire.</p>}
-      <ol className="items feedback-decisions" aria-label="Repertoire decisions">
-        {rows.map(row => <li key={row.ply}>
-          <DecisionLabel row={row} color={game.learner_color} />
-          <button aria-label={`View position at ${moveNumber(row, game.learner_color)} ${row.played.san}`}
-            onClick={() => onPly(row.ply)}>View position</button>
-        </li>)}
-      </ol>
+      <TempoDataTable label="Repertoire decisions" rows={rows} rowKey={row => row.ply}
+        columnOrder={["move", "played", "prepared", "outcome"]} maxRows={20} sortable
+        columns={{
+          move: { label: "Move", compare: (a, b) => a.ply - b.ply,
+            render: row => <button type="button" aria-label={`View position at ${moveNumber(row, game.learner_color)} ${row.played.san}`}
+              aria-pressed={row.ply === ply} onClick={() => onPly(row.ply)}>
+              {moveNumber(row, game.learner_color)}
+            </button> },
+          played: { label: "Played", compare: (a, b) => a.played.san.localeCompare(b.played.san), render: row => row.played.san },
+          prepared: { label: "Prepared", render: row => row.expected?.san ?? "—" },
+          outcome: { label: "Outcome", compare: (a, b) => a.outcome.localeCompare(b.outcome),
+            render: row => row.outcome === "unassessed" ? unassessedLabels[row.reason] : outcomeLabels[row.outcome] },
+        }} />
     </>}
   </>;
 }

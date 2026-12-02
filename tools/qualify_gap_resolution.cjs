@@ -13,6 +13,11 @@ const [mode, ...args] = process.argv.slice(2);
 const cases = {
   "apply-toast": applyReplyAcrossViews,
   "addressed-picker": boundedPickerAndOptionalReview,
+  "page-independence": pageIndependence,
+  "page-coalescing": pageCoalescing,
+  "page-freshness": pageFreshness,
+  "later-gap": laterGapAcrossTabs,
+  "conflict-tables": browserFlow,
 };
 let selectedCase;
 if (mode === "--candidate-only" && args.length === 3 && args[1] === "--case") {
@@ -144,14 +149,18 @@ async function browserFlow(browser) {
     const preview = page.getByRole("button", { name: "Preview", exact: true });
     const save = page.getByRole("button", { name: "Save to repertoire", exact: true });
     await preview.click();
-    await page.getByRole("heading", { name: /move 4.*Same position by transposition/ }).waitFor();
-    assert.equal(await page.locator(".gap-conflict").count(), 2);
+    const conflicts = page.getByRole("table", { name: "Repertoire conflicts" });
+    await conflicts.getByText("Same position by transposition").first().waitFor();
+    assert.equal(await conflicts.locator("tbody tr").count(), 2);
+    await conflicts.getByRole("button", { name: "Position", exact: true }).click();
+    await conflicts.getByRole("button", { name: "Position", exact: true }).click();
+    assert.match(await conflicts.locator("tbody tr").first().innerText(), /move 4/);
     assert.equal(await save.isDisabled(), true);
     const recommended = page.getByRole("button", { name: /Use repertoire reply.*Bb5.*Recommended/ });
     assert.equal(await recommended.evaluate(button => getComputedStyle(button).backgroundColor), "rgb(33, 77, 54)");
     await recommended.focus();
     await page.keyboard.press("Enter");
-    await page.getByRole("heading", { name: "These branches would lose later moves" }).waitFor();
+    await page.getByRole("table", { name: "Branches losing later moves" }).waitFor();
     assert.equal(await editor.inputValue(), twoConflicts);
     await page.getByRole("button", { name: "Keep editing" }).click();
     assert.equal(await editor.inputValue(), twoConflicts);
@@ -190,7 +199,8 @@ async function browserFlow(browser) {
     await preview.click();
     await page.getByRole("button", { name: /Use new reply in both/ }).click();
     await page.getByRole("heading", { name: "Affected saved lines" }).waitFor();
-    const details = page.getByRole("region", { name: "Saved line changes" });
+    await page.getByRole("table", { name: "Staged changes" }).getByRole("button", { name: "Remove change" }).waitFor();
+    const details = page.getByRole("table", { name: "Affected saved lines" });
     assert.match(await details.innerText(), /5\. Bxc6 becomes illegal/);
     assert.match(await details.innerText(), /5\. a3/);
     const confirm = page.getByRole("button", { name: "Confirm repertoire changes and save" });
@@ -508,6 +518,182 @@ async function applyReplyAcrossViews(browser) {
   });
 }
 
+async function pageIndependence(browser) {
+  const db = path.join(folder, "page-independence.sqlite3");
+  await withServer(candidate, db, async (origin, api) => {
+    const repertoire = await addOpening(api, "Page independence", ["e2e4", "e7e5", "g1f3"]);
+    const report = "page-independence";
+    seedReport(db, report, repertoire, anchor, ["g1f3", "b8c6"]);
+    const gaps = Array.from({ length: 30 }, () => ({
+      fen: anchor, moves: ["g1f3", "b8c6"], probability: 1,
+    }));
+    sql(db, `UPDATE coverage_view SET header=json_set(header,'$.total',31) WHERE report_id='${report}';
+      UPDATE coverage_gap_page SET gaps=${quoted(JSON.stringify(gaps))} WHERE report_id='${report}';`);
+    const page = await browser.newPage();
+    try {
+      await page.addInitScript(({ key, report }) => {
+        localStorage.setItem(key, JSON.stringify({ report, index: 0, pgn: "1. Nf3 Nc6 2. d4 *" }));
+      }, { key: journal, report });
+      const pagePath = "**/api/coverage/" + report + "/gaps?offset=30";
+      let allowPage;
+      const held = new Promise(resolve => { allowPage = resolve; });
+      let arrived;
+      const started = new Promise(resolve => { arrived = resolve; });
+      await page.route(pagePath, async route => {
+        arrived();
+        await held;
+        await route.fulfill({ json: { id: report, gaps: [] } }).catch(() => {});
+      });
+      await openGaps(page, origin);
+      const preview = page.getByRole("button", { name: "Preview", exact: true });
+      const apply = page.getByRole("button", { name: "Apply to opening order for due reviews" });
+      const editor = page.getByRole("textbox", { name: "Paste PGN from Lichess" });
+      const more = page.getByRole("button", { name: "Show more gaps" });
+      try {
+        await more.click();
+        await started;
+        assert.equal(await more.isEnabled(), false, "A page read prevents duplicate append delivery");
+        assert.equal(await preview.isEnabled(), true, "A held page read must leave Preview enabled");
+        assert.equal(await apply.isEnabled(), true, "A held page read must leave Apply enabled");
+        assert.equal(await editor.isEnabled(), true, "A held page read must leave the draft editable");
+        const cancelled = page.waitForEvent("requestfailed", { predicate: request => request.url().endsWith("/gaps?offset=30") });
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        assert.match((await cancelled).failure().errorText, /ABORTED/);
+      } finally {
+        allowPage();
+      }
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+async function pageCoalescing(browser) {
+  const db = path.join(folder, "page-coalescing.sqlite3");
+  await withServer(candidate, db, async (origin, api) => {
+    const repertoire = await addOpening(api, "Page coalescing", ["e2e4", "e7e5", "g1f3"]);
+    const report = "page-coalescing";
+    seedReport(db, report, repertoire, anchor, ["g1f3", "b8c6"]);
+    const gaps = Array.from({ length: 30 }, () => ({
+      fen: anchor, moves: ["g1f3", "b8c6"], probability: 1,
+    }));
+    const later = { ...gaps[0], probability: 0.43 };
+    sql(db, `UPDATE coverage_view SET header=json_set(header,'$.total',31) WHERE report_id='${report}';
+      UPDATE coverage_gap_page SET gaps=${quoted(JSON.stringify(gaps))} WHERE report_id='${report}';
+      INSERT INTO coverage_gap_page VALUES ('${report}',1,${quoted(JSON.stringify([later]))});`);
+    const page = await browser.newPage();
+    let releasePage;
+    const held = new Promise(resolve => { releasePage = resolve; });
+    let pagePending;
+    const pending = new Promise(resolve => { pagePending = resolve; });
+    const pagePath = "/api/coverage/" + report + "/gaps?offset=30";
+    try {
+      await page.addInitScript(({ key, report, pagePath }) => {
+        localStorage.setItem(key, JSON.stringify({ report, index: 30, pgn: "1. Nf3 Nc6 2. d4 *" }));
+        const original = window.fetch;
+        window.gapPageRequests = 0;
+        window.fetch = (...args) => {
+          if (args[0] === pagePath) window.gapPageRequests++;
+          return original(...args);
+        };
+      }, { key: journal, report, pagePath });
+      await page.route("**" + pagePath, async route => {
+        const response = await route.fetch();
+        pagePending();
+        await held;
+        await route.fulfill({ response }).catch(() => {});
+      });
+      await page.goto(origin);
+      await page.getByRole("button", { name: "Openings", exact: true }).click();
+      await page.getByRole("button", { name: "Gaps", exact: true }).click();
+      await pending;
+      await page.getByRole("button", { name: "Show more gaps" }).click();
+      assert.equal(await page.evaluate(() => window.gapPageRequests), 1,
+        "The retained gap and Show more share the same in-flight page");
+      assert.equal(await page.getByRole("button", { name: "Apply to opening order for due reviews" }).isEnabled(), true);
+      releasePage();
+      await page.getByRole("textbox", { name: "Paste PGN from Lichess" }).waitFor();
+      await page.getByRole("navigation", { name: "Forecast gaps pages" }).getByRole("button", { name: "Next", exact: true }).click();
+      await page.getByRole("cell", { name: "43%", exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => window.gapPageRequests), 1);
+    } finally {
+      releasePage();
+      await page.close();
+    }
+  });
+}
+
+async function pageFreshness(browser) {
+  const db = path.join(folder, "page-freshness.sqlite3");
+  await withServer(candidate, db, async (origin, api) => {
+    const repertoire = await addOpening(api, "Page freshness", ["e2e4", "e7e5", "g1f3"]);
+    const report = "page-freshness";
+    seedReport(db, report, repertoire, anchor, ["g1f3", "b8c6"]);
+    const gaps = Array.from({ length: 30 }, () => ({
+      fen: anchor, moves: ["g1f3", "b8c6"], probability: 1,
+    }));
+    const later = { ...gaps[0], probability: 0.43 };
+    sql(db, `UPDATE coverage_view SET header=json_set(header,'$.total',31) WHERE report_id='${report}';
+      UPDATE coverage_gap_page SET gaps=${quoted(JSON.stringify(gaps))} WHERE report_id='${report}';
+      INSERT INTO coverage_gap_page VALUES ('${report}',1,${quoted(JSON.stringify([later]))});`);
+
+    const page = await browser.newPage();
+    try {
+      await page.addInitScript(({ key, report }) => {
+        localStorage.setItem(key, JSON.stringify({ report, index: 0, pgn: "1. Nf3 Nc6 2. d4 *" }));
+      }, { key: journal, report });
+      await openGaps(page, origin);
+      const apply = page.getByRole("button", { name: "Apply to opening order for due reviews" });
+      assert.equal(await apply.isEnabled(), true);
+      await addOpening(api, "Freshness revision", ["e2e4", "c7c5", "g1f3"], repertoire);
+      const received = page.waitForResponse("**/api/coverage/" + report + "/gaps?offset=30");
+      await page.getByRole("button", { name: "Show more gaps" }).click();
+      assert.equal((await (await received).json()).stale, true);
+      await page.getByRole("navigation", { name: "Forecast gaps pages" }).getByRole("button", { name: "Next", exact: true }).click();
+      await page.getByRole("cell", { name: "43%", exact: true }).waitFor();
+      assert.equal(await apply.isEnabled(), false, "A matching stale page disables Apply");
+    } finally {
+      await page.close();
+    }
+
+    const retained = await browser.newPage();
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    let entered;
+    const pending = new Promise(resolve => { entered = resolve; });
+    try {
+      await retained.addInitScript(({ key, report }) => {
+        localStorage.setItem(key, JSON.stringify({ report, index: 30, pgn: "1. Nf3 Nc6 2. d4 *" }));
+      }, { key: journal, report });
+      await retained.route("**/api/coverage/" + report + "/gaps?offset=30", async route => {
+        const response = await route.fetch();
+        entered();
+        await held;
+        await route.fulfill({ response }).catch(() => {});
+      });
+      await retained.route("**/api/coverage", route => route.fulfill({ json: { id: "new-unavailable" } }));
+      await retained.route("**/api/coverage/new-unavailable/gaps", route =>
+        route.fulfill({ status: 503, json: { error: "Replacement page unavailable" } }));
+      await retained.goto(origin);
+      await retained.getByRole("button", { name: "Openings", exact: true }).click();
+      await retained.getByRole("button", { name: "Gaps", exact: true }).click();
+      await pending;
+      await retained.getByRole("button", { name: "Retry scan", exact: true }).click();
+      await retained.getByRole("alert").filter({ hasText: "Replacement page unavailable" }).waitFor();
+      release();
+      const editor = retained.getByRole("textbox", { name: "Paste PGN from Lichess" });
+      await editor.waitFor({ timeout: 3000 });
+      assert.equal(await editor.inputValue(), "1. Nf3 Nc6 2. d4 *");
+    } finally {
+      release();
+      await retained.close();
+    }
+  });
+}
+
 async function laterGapAcrossTabs(browser) {
   const db = path.join(folder, "later-gap.sqlite3");
   await withServer(candidate, db, async (origin, api) => {
@@ -532,7 +718,15 @@ async function laterGapAcrossTabs(browser) {
     try {
       await openGaps(observer, origin);
       await openGaps(author, origin);
+      const pageLoaded = author.waitForResponse("**/api/coverage/later-report/gaps?offset=30");
       await author.getByRole("button", { name: "Show more gaps" }).click();
+      await pageLoaded;
+      const table = author.getByRole("table", { name: "Forecast gaps" });
+      const pager = author.getByRole("navigation", { name: "Forecast gaps pages" });
+      await pager.getByRole("button", { name: "Next", exact: true }).click();
+      await table.getByRole("cell", { name: "42%", exact: true }).waitFor();
+      await table.getByRole("button", { name: "Probability", exact: true }).click();
+      assert.equal(await table.locator('tbody tr').count(), 20);
       let holdReview, reachedReview;
       const heldReview = new Promise(resolve => { holdReview = resolve; });
       const reviewRequested = new Promise(resolve => { reachedReview = resolve; });
@@ -543,7 +737,7 @@ async function laterGapAcrossTabs(browser) {
         await heldReview;
         await route.fulfill({ json: { ...address, status: "covered", san: "Obsolete review" } }).catch(() => {});
       });
-      await author.getByRole("button", { name: /^42%/ }).click();
+      await table.getByRole("row").filter({ has: author.getByRole("cell", { name: "42%", exact: true }) }).getByRole("button").click();
       await reviewRequested;
       await author.waitForFunction(() => {
         const heading = document.activeElement;
@@ -552,7 +746,7 @@ async function laterGapAcrossTabs(browser) {
       });
       await observer.getByRole("link", { name: "Open line in Lichess" }).waitFor();
       await observer.waitForFunction(() => document.querySelector("a[href*='e4']"));
-      await author.getByRole("button", { name: /^43%/ }).click();
+      await table.getByRole("row").filter({ has: author.getByRole("cell", { name: "43%", exact: true }) }).getByRole("button").click();
       holdReview();
       await author.getByRole("button", { name: "Retry review" }).waitFor();
       assert.equal(await author.getByText("Obsolete review", { exact: false }).count(), 0);
@@ -589,9 +783,10 @@ async function laterGapAcrossTabs(browser) {
         const response = await route.fetch();
         fetchedPage();
         await holdPage;
-        await route.fulfill({ response });
+        await route.fulfill({ response }).catch(() => {});
       }, { times: 1 });
       try {
+        const dropped = observer.waitForEvent("requestfailed", { predicate: request => request.url().endsWith("/later-report/gaps?offset=30") });
         await observer.getByRole("button", { name: "Show more gaps" }).click();
         await pageFetched;
         await author.route("**/api/coverage", route => route.fulfill({ json: { id: "new-report" } }));
@@ -601,9 +796,8 @@ async function laterGapAcrossTabs(browser) {
         const apply = observer.getByRole("button", { name: "Apply to opening order" });
         await observer.getByRole("button", { name: "Show more gaps" }).waitFor({ state: "hidden" });
         assert.equal(await apply.isEnabled(), true);
-        const delivered = observer.waitForResponse("**/api/coverage/later-report/gaps?offset=30");
+        assert.match((await dropped).failure().errorText, /ABORTED/);
         releasePage();
-        await delivered;
         // Wait for the handler's continuation, including the run finalizer.
         await observer.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         assert.equal(await apply.isEnabled(), true);
@@ -938,6 +1132,8 @@ async function previousGapsOnRetainedData(browser, source) {
     await saveReplyAcrossViews(browser, true);
     await saveReplyAcrossViews(browser, false);
     await applyReplyAcrossViews(browser);
+    await pageCoalescing(browser);
+    await pageFreshness(browser);
     await laterGapAcrossTabs(browser);
     await browserFlow(browser);
     await cancelledScans(browser);

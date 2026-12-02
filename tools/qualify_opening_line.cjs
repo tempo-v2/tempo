@@ -527,6 +527,12 @@ async function journey(browser, name, mobile) {
         await button(page, "Openings").click();
         await button(page, "Rename Context qualification (white)").click();
         await page.getByLabel("Repertoire name").fill("Italian repertoire");
+        const booksTable = page.getByRole("table", { name: "Repertoires", exact: true });
+        await button(booksTable, "Repertoire").focus();
+        await button(booksTable, "Repertoire").press("Enter");
+        assert.deepEqual(await booksTable.locator("tbody td:first-child").allTextContents(),
+          ["Black repertoire", "Context qualification"]);
+        assert.equal(await page.getByLabel("Repertoire name").inputValue(), "Italian repertoire");
         const delivered = [];
         await page.route("**/api/" + scoped, async intercepted => {
           if (intercepted.request().method() !== "POST") return intercepted.continue();
@@ -580,7 +586,30 @@ async function journey(browser, name, mobile) {
         await button(page, "Browse moves in Italian repertoire (white)").click();
         await button(page, "Add a line").click();
         await page.getByLabel("Line name (required)").fill("Draft for White");
-        await move(page, "d2d4", mobile);
+        const lookups = [];
+        await page.route("**/api/openings/similar-moves", async request => {
+          const body = request.request().postDataJSON();
+          assert.deepEqual(body, { fen: new Chess().fen(), repertoire_id: white.id, color: "white" });
+          lookups.push("similar");
+          await request.fulfill({ json: { status: "ranked", coverage: { kind: "saved", first_move: "e2e4" },
+            moves: [{ first_move: "e2e4", san: "e4", distance: 9 }, { first_move: "d2d4", san: "d4", distance: 2 }] } });
+        });
+        await page.route("**/api/openings/engine-moves", async request => {
+          assert.deepEqual(request.request().postDataJSON(), { fen: new Chess().fen() });
+          lookups.push("engine");
+          await request.fulfill({ json: { status: "ranked", first_moves: ["e2e4", "d2d4"] } });
+        });
+        await button(page, "Find similar moves").click();
+        const familiar = page.getByRole("table", { name: "Familiar moves" });
+        const recommended = familiar.getByRole("button", { name: "e4 (saved)", pressed: true });
+        await recommended.waitFor();
+        await button(familiar, "Similarity distance").click();
+        assert.deepEqual(await familiar.locator("tbody td:nth-child(2)").allTextContents(), ["2", "9"]);
+        assert.equal(await recommended.count(), 1);
+        assert.deepEqual([...lookups].sort(), ["engine", "similar"]);
+        await button(familiar, "d4").click();
+        await button(page, "Use move").click();
+        await sameBoard(page, position(["d2d4"]));
         await page.getByText("Start from PGN or FEN", { exact: true }).click();
         const source = page.getByLabel("Opening PGN or FEN");
         await source.fill("1. Nf3 d5 *");
@@ -611,7 +640,13 @@ async function journey(browser, name, mobile) {
         sqlite(database, `con.execute("UPDATE openings SET canonical_route='{}' WHERE id=?",v)
 print('null')`, [black.id]);
         await button(page, "Browse moves in Italian repertoire (white)").click();
-        await button(page, "Context qualification").click();
+        const linesTable = page.getByRole("table", { name: "Saved repertoire lines" });
+        await button(linesTable, "Context qualification").waitFor();
+        await button(linesTable, "Line name").click();
+        await button(linesTable, "Line name").click();
+        assert.deepEqual(await linesTable.locator("tbody td:first-child").allTextContents(),
+          ["Two Knights", "Context qualification"]);
+        await button(linesTable, "Context qualification").click();
         await button(page, "Next move").click();
         await page.getByText("Position 1 of " + route.length, { exact: true }).waitFor();
         if (mobile) await button(page, "Back to saved lines").click();
@@ -823,6 +858,42 @@ print('null')`, [white.id]);
         assert.ok(await button(page, "Edit line Context qualification").isDisabled());
         assert.deepEqual(await page.evaluate(entries => entries.map(([key]) => localStorage.getItem(key)), journals),
           journals.map(([, value]) => value), "Both original recovery entries remain intact");
+        const puzzleReads = [];
+        const puzzles = Array.from({ length: 100 }, (_, index) => ({
+          id: "puzzle-" + String(index).padStart(3, "0"),
+          name: "Puzzle " + String(99 - index).padStart(3, "0"),
+          route: { fen: new Chess().fen(), moves: ["e2e4"] },
+        }));
+        await page.route(url => url.pathname === "/api/tactics", async intercepted => {
+          const after = new URL(intercepted.request().url()).searchParams.get("after");
+          puzzleReads.push(after);
+          if (!after) return intercepted.fulfill({ json: puzzles });
+          assert.equal(after, puzzles.at(-1).id);
+          if (puzzleReads.length === 2) return intercepted.fulfill({ status: 503,
+            json: { code: "view_unavailable", error: "Puzzle page unavailable." } });
+          await intercepted.fulfill({ json: [{ id: "puzzle-next", name: "Appended puzzle",
+            route: { fen: new Chess().fen(), moves: ["d2d4"] } }] });
+        });
+        await button(page, "Tactics").click();
+        await button(page, "Puzzle library").click();
+        const puzzleTable = page.getByRole("table", { name: "Saved puzzles" });
+        const puzzlePages = page.getByRole("navigation", { name: "Saved puzzles pages" });
+        await button(puzzleTable, "Puzzle 099").waitFor();
+        assert.equal(await puzzleTable.locator("tbody tr").count(), 20);
+        await button(puzzleTable, "Puzzle name").click();
+        await button(puzzlePages, "Next").click();
+        await button(puzzleTable, "Puzzle 020").waitFor();
+        assert.deepEqual(puzzleReads, [null]);
+        await button(page, "Load more").click();
+        await page.getByText("Puzzle page unavailable.").waitFor();
+        assert.equal(await button(puzzleTable, "Puzzle 020").count(), 1);
+        await button(page, "Retry list").click();
+        await puzzlePages.getByText("Page 2 of 6").waitFor();
+        await button(puzzlePages, "Previous").click();
+        await button(puzzleTable, "Appended puzzle").click();
+        await button(page, "Next move").click();
+        await sameBoard(page, position(["d2d4"]));
+        assert.deepEqual(puzzleReads, [null, "puzzle-099", "puzzle-099"]);
         assert.deepEqual(faults, []);
         return;
       }
