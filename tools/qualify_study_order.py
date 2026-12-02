@@ -39,6 +39,10 @@ def seed_predecessor(predecessor, database):
     return yesterday
 
 
+def migrate(candidate, database):
+    subprocess.run([candidate, "migrate-games", database], check=True, timeout=20)
+
+
 def stop_forecast_worker(candidate, database):
     directory = database.with_suffix(".dq")
     directory.mkdir(mode=0o700)
@@ -67,6 +71,7 @@ def stop_forecast_worker(candidate, database):
 def qualify(candidate, predecessor, database):
     yesterday = seed_predecessor(predecessor, database)
     stop_forecast_worker(candidate, database)
+    migrate(candidate, database)
     with serve(candidate, database, worker=False) as api:
         def fresh_counts():
             value = api("study/counts")
@@ -144,6 +149,7 @@ def qualify_predecessor_answers(candidate, predecessor, database):
         assert len(before["accepted"]) == 1
         assert before["accepted"][0][0] == accepted_lost["attempt"]
 
+    migrate(candidate, database)
     with serve(candidate, database, worker=False) as api:
         current = api("study")
         assert current["dataset"] == dataset and current["attempt"] == unaccepted["attempt"]
@@ -164,6 +170,7 @@ def qualify_predecessor_answers(candidate, predecessor, database):
 def qualify_providers(candidate, predecessor, database):
     seed_predecessor(predecessor, database)
     sql(database, "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0")
+    migrate(candidate, database)
     entered, release, healthy = Event(), Event(), Event()
 
     class Feed(BaseHTTPRequestHandler):
