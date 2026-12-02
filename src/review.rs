@@ -902,6 +902,12 @@ mod tests {
                 [&fen],
             )?;
             test_day(&mut db)?;
+            if predecessor.is_some() {
+                // This test uses the current issuer to seed an older on-disk fixture.
+                db.execute_batch(
+                    "ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
+                )?;
+            }
             let issued = next(
                 &mut db,
                 Next {
@@ -910,6 +916,11 @@ mod tests {
                 },
             )?
             .unwrap();
+            if predecessor.is_some() {
+                db.execute_batch(
+                    "ALTER TABLE opening_session_run DROP COLUMN issued_repertoire_label;",
+                )?;
+            }
             let day: String = db.query_row(
                 "SELECT current_day FROM daily_clock WHERE singleton=1",
                 [],
