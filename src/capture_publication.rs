@@ -237,10 +237,11 @@ fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<Str
     let decision = tactic_qualification::qualify(&work.fen, &candidate.roots, evidence)
         .map_err(InvalidEvidence)?;
     let before = tx.total_changes();
-    let answer = match decision {
-        Decision::Unique(best) if best != candidate.played => Some(best),
+    let verified_move = match decision {
+        Decision::Unique(best) => Some(best),
         _ => None,
     };
+    let answer = verified_move.filter(|&best| best != candidate.played);
     let (outcome, removed) = match work.kind {
         FindingKind::Fork => (
             match answer {
@@ -279,9 +280,9 @@ fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<Str
         )?;
     } else {
         tx.execute(
-            "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL
+            "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL,verified_move=?5
              WHERE game_id=?1 AND ply=?2",
-            params![work.game, work.ply, outcome, encoded],
+            params![work.game, work.ply, outcome, encoded, verified_move],
         )?;
     }
     ensure!(
@@ -666,6 +667,59 @@ mod tests {
         let fork = read_work()?;
         assert_eq!(fork.kind, FindingKind::Fork);
         assert_eq!(fork.fen, FEN);
+        Ok(())
+    }
+
+    #[test]
+    fn played_best_fork_is_verified_for_browse_without_study_publication() -> Result<()> {
+        use crate::games::{self, fork_review};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut db = Database::init(&path)?;
+        let fen = "8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1";
+        let movement = "b5d4";
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Nd4+ 1/2-1/2"
+        );
+        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        games::accept_game(&db, &game)?;
+        let board = chess::position(fen)?;
+        let roots = chess::forks::roots(&board, test_deadline())?;
+        db.execute(
+            "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+             VALUES(?1,0,1,?2,?3,?4,?5)",
+            params![
+                game.game.id,
+                chess::position_id(&board),
+                movement,
+                fen,
+                serde_json::to_string(&roots)?
+            ],
+        )?;
+        let work = next(&db, 0)?.expect("ready fork qualification");
+        assert_eq!(work.kind, FindingKind::Fork);
+        let evidence = fixture_evidence(&work, movement)?;
+        assert_eq!(
+            submit(&mut db, &work, &evidence, test_deadline())?,
+            "played_best"
+        );
+        assert!(catalog::tactics(&db, "")?.is_empty());
+        drop(db);
+
+        let mut db = Database::init(&path)?;
+        let before = db.total_changes();
+        assert_eq!(
+            submit(&mut db, &work, &evidence, test_deadline())?,
+            "played_best"
+        );
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(status(&db)?["forks"]["published"], 0);
+        let filter =
+            serde_json::from_value(json!({"dataset": db::dataset(&db)?, "verified": true}))?;
+        let page = serde_json::to_value(fork_review::browse(&mut db, filter)?)?;
+        assert_eq!(page["verified"], 1);
+        assert_eq!(page["rows"][0]["movement"], movement);
         Ok(())
     }
 

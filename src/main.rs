@@ -293,6 +293,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<games::DatasetChanged>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"game_dataset_changed","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<optional_read::Unavailable>() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -687,11 +694,19 @@ async fn save_lichess_capture(
 async fn archives(State(api): State<application::Archives>, Query(q): Query<Page>) -> ViewResult {
     api.archives(q).await
 }
+async fn fork_review(
+    State(api): State<application::ForkReview>,
+    Query(filter): Query<games::fork_review::Filter>,
+) -> ViewResult {
+    api.browse(filter).await
+}
+
 async fn read_game(
     State(api): State<application::ReadGame>,
     UrlPath(id): UrlPath<String>,
+    Query(query): Query<games::ReplayQuery>,
 ) -> ViewResult {
-    api.read_game(id).await
+    api.read_game(id, query).await
 }
 async fn feedback_repertoires(
     State(api): State<application::FeedbackRepertoires>,
@@ -1384,6 +1399,7 @@ fn router(path: &Path, port: u16, app: App) -> Router {
                 )),
         )
         .route("/api/games", get(archives))
+        .route("/api/games/forks", get(fork_review))
         .route("/api/games/archive/{id}", get(read_game))
         .route(
             "/api/games/archive/{id}/repertoires",

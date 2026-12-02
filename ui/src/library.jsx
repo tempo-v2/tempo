@@ -15,29 +15,36 @@ import {
 
 const repertoireLinesPath = book => repertoirePath(book) + "/lines";
 
-export function useList(endpoint) {
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [more, setMore] = useState(false);
+const emptyList = { rows: [], error: null, busy: false, more: false };
+
+export function useList(endpoint, enabled = true) {
+  const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, enabled } }));
+  const { session } = list;
+  if (session.endpoint !== endpoint || session.enabled !== enabled) {
+    // A newly opened list must render without rows from its previous session.
+    setList({ ...emptyList, session: { endpoint, enabled } });
+  }
   const controller = useRef(null);
-  const activeEndpoint = useRef(endpoint);
-  useLayoutEffect(() => { activeEndpoint.current = endpoint; }, [endpoint]);
+  const activeSession = useRef(session);
+  useLayoutEffect(() => { activeSession.current = session; }, [session]);
   const load = useCallback((append = false) => {
     const current = controller.current;
-    if (current && current.endpoint === activeEndpoint.current) return current.read(append);
+    if (current?.session === activeSession.current) return current.read(append);
   }, []);
   const refresh = useCallback(expected => {
-    if (expected === activeEndpoint.current) return load();
+    if (expected === activeSession.current.endpoint) return load();
   }, [load]);
 
   useEffect(() => {
-    if (!endpoint) return;
-    setError(null);
+    if (!session.enabled || !session.endpoint) return;
+    const { endpoint } = session;
     let active = true;
     let request;
     let refresh = true;
     let tail;
+    function update(project) {
+      setList(prior => prior.session === session ? { ...prior, ...project(prior) } : prior);
+    }
     async function read(append = false) {
       if (!active) return;
       if (!append) refresh = true;
@@ -46,23 +53,25 @@ export function useList(endpoint) {
       request = current;
       const appendPage = append && !refresh;
       refresh = false;
-      setBusy(true);
+      update(() => ({ busy: true }));
       try {
         const query = appendPage ? "?" + new URLSearchParams({ after: tail }) : "";
         const page = await readView(endpoint + query, current.signal);
         if (!active || current.signal.aborted || refresh) return;
         tail = page.at(-1)?.id;
-        setResult(prior => ({ endpoint, rows: appendPage ? [...prior.rows, ...page] : page }));
-        setMore(page.length === (endpoint === "games" ? 50 : 100));
-        setError(null);
+        update(({ rows }) => ({
+          rows: appendPage ? [...rows, ...page] : page,
+          more: page.length === (endpoint === "games" ? 50 : 100),
+          error: null,
+        }));
       } catch (failure) {
         if (active && !current.signal.aborted && !refresh) {
-          setError({ message: failure.message, append: appendPage });
+          update(() => ({ error: { message: failure.message, append: appendPage } }));
         }
       } finally {
         request = undefined;
         if (active) {
-          setBusy(false);
+          update(() => ({ busy: false }));
           if (refresh && !document.hidden) void read();
         }
       }
@@ -75,7 +84,7 @@ export function useList(endpoint) {
         void read();
       }
     }
-    controller.current = { endpoint, read };
+    controller.current = { session, read };
     document.addEventListener("visibilitychange", visibilityChanged);
     void read();
     return () => {
@@ -84,9 +93,8 @@ export function useList(endpoint) {
       request?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [endpoint]);
-  const current = endpoint && result?.endpoint === endpoint;
-  return { rows: current ? result.rows : [], busy, more: Boolean(current && more), error, load, refresh };
+  }, [session]);
+  return { rows: list.rows, busy: list.busy, more: list.more, error: list.error, load, refresh };
 }
 
 export function More({ list }) {

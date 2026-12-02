@@ -210,6 +210,9 @@ fn record_pgn_tag(tags: &mut BTreeMap<String, String>, key: &[u8], value: RawTag
     if let Ok(key) = std::str::from_utf8(key)
         && [
             "White",
+            "WhiteElo",
+            "BlackElo",
+            "TimeControl",
             "Black",
             "Result",
             "FEN",
