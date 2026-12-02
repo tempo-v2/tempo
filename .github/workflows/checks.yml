@@ -50,7 +50,7 @@ jobs:
             exit 1
           fi
           curl --fail --silent --show-error --location --proto '=https' \
-            --connect-timeout 10 --max-time 45 --retry 2 --retry-max-time 180 \
+            --connect-timeout 10 --max-time 150 --retry 2 --retry-max-time 180 \
             --output "$stockfish_deb" \
             "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/universe/s/stockfish/${stockfish_deb##*/}"
           printf '%s  %s\n' "$stockfish_sha" "$stockfish_deb" | sha256sum --check --strict
