@@ -567,6 +567,33 @@ mod tests {
     }
 
     #[test]
+    fn reserving_optional_rank_leaves_required_order_publishable() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut db = Database::init(&temp.path().join("queue.db"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        let (required, revision) = reserve(&db, &key, true, false)?.unwrap();
+        let mut input = capture(&db, &key, None)?.unwrap();
+        let (entries, complete) = input.build();
+        let (forecast, _) = reserve(&db, &key, true, true)?.unwrap();
+        assert_ne!(required, forecast);
+        stage(&mut db, required, &entries)?;
+        assert!(publish(
+            &db,
+            required,
+            revision,
+            input.selected,
+            &key,
+            entries.len(),
+            complete
+        )?);
+        assert!(head(&db, &key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn bounded_window_refills_without_returning_false_empty() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut db = Database::init(&temp.path().join("queue.db"))?;

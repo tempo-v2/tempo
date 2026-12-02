@@ -125,17 +125,27 @@ fn current(db: &Connection) -> Result<Option<Selected>> {
 fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result<Selected> {
     let card = &entry.card;
     let kind = &entry.kind;
-    let work = db.query_row(
-        "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation,pending_accepted_at)
-         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation,q.accepted_at
+    let work = db
+        .query_row(
+            "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation)
+         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation
          FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id
          WHERE p.card_id=?1 AND p.active=1 AND p.availability_version=?3 AND p.schedule_version=?4
            AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7
          RETURNING work",
-        params![card, now, entry.availability, entry.schedule, entry.pending_after,
-            entry.pending_accepted_at, entry.obligation],
-        |r| r.get(0),
-    ).optional()?.ok_or(Preparing)?;
+            params![
+                card,
+                now,
+                entry.availability,
+                entry.schedule,
+                entry.pending_after,
+                entry.pending_accepted_at,
+                entry.obligation
+            ],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Preparing)?;
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
     db.execute(
         "UPDATE queue_state SET selected=selected+1,last_kind=?1 WHERE singleton=1",
@@ -193,7 +203,7 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
             db.execute(
                 "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
                  SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),
-                    coalesce(q.pending_accepted_at,?2),q.obligation FROM queue_issued q
+                    ?2,q.obligation FROM queue_issued q
                  CROSS JOIN prepared_queue p ON p.card_id=q.card_id
                  WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability",
                 params![work, now],

@@ -449,8 +449,7 @@ mod tests {
         }
         db.execute_batch(
             "DROP TABLE study_order_state; DROP TABLE study_order_entry;
-             ALTER TABLE queue_issued DROP COLUMN obligation;
-             ALTER TABLE queue_issued DROP COLUMN pending_accepted_at;",
+             ALTER TABLE queue_issued DROP COLUMN obligation;",
         )?;
         Ok(())
     }

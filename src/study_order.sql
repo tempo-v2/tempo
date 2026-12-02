@@ -1,5 +1,4 @@
 ALTER TABLE queue_issued ADD COLUMN obligation INTEGER;
-ALTER TABLE queue_issued ADD COLUMN pending_accepted_at INTEGER;
 
 CREATE TABLE study_order_state (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
