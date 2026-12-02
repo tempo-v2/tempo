@@ -310,6 +310,7 @@ export function OpeningLineBoard({
   const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
   const openingHeader = useRef(null);
+  const openingAction = useRef(null);
   const openingBoardRegion = useRef(null);
   const alignOpeningBoard = useCallback(() => {
     const boardRegion = openingBoardRegion.current;
@@ -355,12 +356,27 @@ export function OpeningLineBoard({
     const boardRegion = openingBoardRegion.current;
     if (locked || !boardRegion || document.hidden) return;
     alignOpeningBoard();
-    // A delayed repertoire label can resize the heading without resizing the board.
-    const observer = new ResizeObserver(() => {
-      if (!document.hidden) alignOpeningBoard();
+    // A delayed label can resize the heading without resizing the board.
+    const action = openingAction.current;
+    let actionHeight = action.getBoundingClientRect().height;
+    const observer = new ResizeObserver(entries => {
+      if (document.hidden) return;
+      const panel = action.getBoundingClientRect();
+      const growth = panel.height - actionHeight;
+      actionHeight = panel.height;
+      if (entries.some(entry => entry.target !== action)) {
+        alignOpeningBoard();
+        return;
+      }
+      // Keep a visible board in view if a game cue expands the panel above it.
+      const board = boardRegion.getBoundingClientRect();
+      const height = window.visualViewport?.height ?? window.innerHeight;
+      if (growth > 0 && panel.bottom <= board.top && board.bottom > height &&
+          board.bottom - growth <= height && board.top - growth >= 0) alignOpeningBoard();
     });
     observer.observe(boardRegion);
     if (openingHeader.current) observer.observe(openingHeader.current);
+    observer.observe(action);
     return () => observer.disconnect();
   }, [alignOpeningBoard, locked, line.revision]);
 
@@ -423,7 +439,7 @@ export function OpeningLineBoard({
       <summary>Looking for a game miss?</summary>
       <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>
     </details>}>
-    <div className="study-action">
+    <div className="study-action" ref={openingAction}>
       {isHandoff && !changed && !correction && !complete && (line.revision === 0 || replay || moving) &&
         <p className="study-action-state" role="status">Next opening move</p>}
       {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
