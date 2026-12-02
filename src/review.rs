@@ -881,6 +881,123 @@ mod tests {
     }
 
     #[test]
+    fn first_answer_uses_addressed_queue_membership_amid_unpublished_slots() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        fn measure(noise: usize, migrate: bool) -> Result<usize> {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("answer.sqlite3");
+            let mut db = if migrate {
+                db::Database::predecessor(&path, 50)?
+            } else {
+                db::Database::init(&path)?
+            };
+            let fen = chess::fen(&chess::position("")?);
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES('issued','tactic','Issued','white',?1,'issued',json_array('e2e4'))",
+                [&fen],
+            )?;
+            test_day(&mut db)?;
+            let issued = next(
+                &mut db,
+                Next {
+                    dataset: None,
+                    after: None,
+                },
+            )?
+            .unwrap();
+            let day: String = db.query_row(
+                "SELECT current_day FROM daily_clock WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?;
+            // An unpublished generation may be partially staged while Study accepts
+            // its already-issued grade. These slots cannot affect that command.
+            let tx = db.transaction()?;
+            tx.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 WHERE ?1>0 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                 INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 SELECT printf('unpublished%05d',i),'opening','Unpublished','white',?2,
+                        printf('unpublished%05d',i),json_array('e2e4') FROM n",
+                (noise, fen),
+            )?;
+            tx.execute(
+                "INSERT INTO daily_new_stage(generation,day,kind,expires) VALUES(100,?1,'opening',NULL)",
+                [&day],
+            )?;
+            tx.execute(
+                "INSERT INTO daily_new(day,card_id,kind,ordinal,availability_version,parents,waiting,committed,generation)
+                 SELECT ?1,card_id,kind,row_number() OVER(ORDER BY card_id),availability_version,'[]',0,0,100
+                 FROM prepared_queue WHERE kind='opening'",
+                [&day],
+            )?;
+            tx.commit()?;
+            if migrate {
+                drop(db);
+                db::Database::migrate_games(&path)?;
+                db = db::Database::init(&path)?;
+                assert_eq!(study_store::current(&db)?.unwrap().attempt, issued.attempt);
+            }
+
+            let steps = Arc::new(AtomicUsize::new(0));
+            let measured = steps.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    measured.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let command = || AnswerIntentV1 {
+                attempt: issued.attempt,
+                dataset: issued.dataset.clone(),
+                action: AnswerAction::Play("e2e4".into()),
+            };
+            let accepted = answer(&mut db, command())?;
+            db.progress_handler(0, None::<fn() -> bool>);
+            let changes = db.total_changes();
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM daily_new WHERE generation=100",
+                    [],
+                    |row| row.get::<_, usize>(0)
+                )?,
+                noise,
+            );
+            assert_eq!(serde_json::to_value(&accepted)?["rating"], "Good");
+            assert_eq!(
+                serde_json::to_value(answer(&mut db, command())?)?,
+                serde_json::to_value(accepted)?
+            );
+            assert_eq!(db.total_changes(), changes);
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM learning", [], |r| r
+                    .get::<_, usize>(0))?,
+                1
+            );
+            Ok(steps.load(Relaxed))
+        }
+
+        for migrate in [false, true] {
+            let small = measure(0, migrate)?;
+            let large = measure(10_000, migrate)?;
+            let schema = if migrate { "50→51" } else { "fresh 51" };
+            eprintln!(
+                "{schema} first Answer VM steps with 0 and 10,000 unpublished slots: {small}, {large}"
+            );
+            assert!(
+                large <= small + 64,
+                "{schema} Answer VM steps grew from {small} to {large}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pending_next_and_again_work_stays_bounded_as_catalog_grows() -> Result<()> {
         use std::sync::{
             Arc,
