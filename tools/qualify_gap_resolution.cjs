@@ -9,14 +9,24 @@ const path = require("node:path");
 const net = require("node:net");
 
 const [mode, ...args] = process.argv.slice(2);
+const cases = {
+  "apply-toast": applyReplyAcrossViews,
+  "addressed-picker": boundedPickerAndOptionalReview,
+};
+let selectedCase;
+if (mode === "--candidate-only" && args.length === 3 && args[1] === "--case") {
+  selectedCase = args[2];
+  if (!Object.hasOwn(cases, selectedCase)) throw new Error("Unknown --case " + selectedCase);
+  args.length = 1;
+}
 if (!["--candidate-only", "--predecessor-only"].includes(mode)
     || args.length !== (mode === "--candidate-only" ? 1 : 3)) {
-  throw new Error("Use --candidate-only CANDIDATE or --predecessor-only CANDIDATE PREDECESSOR SNAPSHOT");
+  throw new Error("Use --candidate-only CANDIDATE [--case NAME] or --predecessor-only CANDIDATE PREDECESSOR SNAPSHOT");
 }
 const [candidate, predecessor, retainedDatabase] = args.map(value => path.resolve(value));
 const chrome = process.env.TEMPO_QUALIFY_CHROME;
 const stockfish = process.env.TEMPO_QUALIFY_STOCKFISH;
-if (mode === "--candidate-only" && stockfish) {
+if (mode === "--candidate-only" && !selectedCase && stockfish) {
   const worker = path.join(path.dirname(candidate), "tempo-tactic-worker");
   try {
     fs.accessSync(stockfish, fs.constants.X_OK);
@@ -957,6 +967,11 @@ async function previousCommands() {
     if (mode === "--predecessor-only") {
       await previousCommands();
       await previousGapsOnRetainedData(browser, retainedDatabase);
+      return;
+    }
+    if (selectedCase) {
+      await cases[selectedCase](browser);
+      console.log(`Gaps ${selectedCase} passed in Chromium.`);
       return;
     }
     await saveProgressAcrossVisibility(browser);

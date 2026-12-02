@@ -57,6 +57,11 @@ jobs:
           do
             node tools/qualify_study_feedback.cjs --case "$journey"
           done
+      - name: Check mounted Gaps notifications and repertoire reads
+        run: |
+          for journey in apply-toast addressed-picker; do
+            node tools/qualify_gap_resolution.cjs --candidate-only target/debug/tempo --case "$journey"
+          done
       - run: node tools/qualify_game_feedback.cjs --opening-review-only target/debug/tempo
       - run: python3 tools/qualify_book_miss.py target/debug/tempo
       - run: python3 tools/qualify_study_assessment.py target/debug/tempo
