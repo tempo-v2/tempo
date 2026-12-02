@@ -1912,6 +1912,8 @@ const cases = [
         if (label === "Caro-Kann") assert.equal(view.scrollY, 0, "A standard heading fits the top of the page");
         assert.ok(withinView(boardBox), JSON.stringify({ boardBox, view }));
         assert.ok(withinView(headingBox), JSON.stringify({ headingBox, view }));
+        const helpBox = await page.getByText("Looking for a game miss?", { exact: true }).boundingBox();
+        assert.ok(helpBox && helpBox.y >= boardBox.y + boardBox.height, "Optional help follows the board in a compact viewport");
         assert.ok(headingBox.y + headingBox.height <= boardBox.y, "The single repertoire heading precedes its board");
         assert.equal(await heading.count(), 1);
         // Tap c7 and c6 in the measured viewport without Playwright auto-scrolling.

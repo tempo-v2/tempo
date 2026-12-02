@@ -39,6 +39,11 @@ a { color: #305c40; }
 .study-panel { min-width: 0; overflow-wrap: anywhere; }
 .study-main { grid-template-areas: "top top" "board panel"; row-gap: .9rem; }
 .study-main:has(.study-context) { grid-template-areas: "top top" "context context" "board panel"; }
+.study-main:has(.study-board-note) {
+  grid-template-areas: "top top" "context context" "board panel" "board note";
+  grid-template-rows: auto auto min-content 1fr;
+}
+.study-board-note { grid-area: note; }
 .study-main:not(:has(.study-board)) { grid-template-areas: "top top" "panel panel"; }
 .study-main .study-top { grid-area: top; }
 .study-main .study-context { grid-area: context; min-width: 0; width: min(100%, 570px); }
@@ -54,7 +59,7 @@ a { color: #305c40; }
 .study-action-state { color: #385c44; font-size: .875rem; }
 .study-opening-confirmation { color: #385c44; margin: .35rem 0 0; }
 .opening-game-move { border-inline-start: .2rem solid #b45f50; padding-inline-start: .65rem; }
-.opening-game-help { margin-block-start: .7rem; font-size: .875rem; }
+.opening-game-help { font-size: .875rem; }
 .opening-game-help summary { cursor: pointer; color: #305c40; width: fit-content; }
 .opening-game-help p { margin: .4rem 0 0; }
 .study-side { font-size: .875rem; white-space: nowrap; padding: .14rem .45rem; border: 1px solid #ccd3c8; border-radius: .35rem; }
@@ -144,6 +149,10 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
   .study-board:empty { display: none; }
   .study-main { grid-template-areas: "top" "panel" "board"; }
   .study-main:has(.study-context) { grid-template-areas: "top" "context" "panel" "board"; }
+  .study-main:has(.study-board-note) {
+    grid-template-areas: "top" "context" "panel" "board" "note";
+    grid-template-rows: none;
+  }
   .study-main:not(:has(.study-board)) { grid-template-areas: "top" "panel"; }
   main { margin-top: .9rem; }
 }

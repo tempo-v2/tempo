@@ -418,7 +418,11 @@ export function OpeningLineBoard({
     <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
   </div>;
   return <ExerciseLayout label="Study" top={heading} context={context}
-    board={<div ref={openingBoardRegion}>{board}</div>}>
+    board={<div ref={openingBoardRegion}>{board}</div>}
+    boardNote={<details className="opening-game-help">
+      <summary>Looking for a game miss?</summary>
+      <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>
+    </details>}>
     <div className="study-action">
       {isHandoff && !changed && !correction && !complete && (line.revision === 0 || replay || moving) &&
         <p className="study-action-state" role="status">Next opening move</p>}
@@ -450,9 +454,5 @@ export function OpeningLineBoard({
         </div>
       </>}
     </div>
-    <details className="opening-game-help">
-      <summary>Looking for a game miss?</summary>
-      <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>
-    </details>
   </ExerciseLayout>;
 }
