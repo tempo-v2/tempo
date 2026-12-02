@@ -26,6 +26,7 @@ pub(crate) fn reserve(db: &Connection, repertoire: &str, color: &str) -> Result<
     )?)
 }
 
+#[cfg(test)]
 pub(crate) fn reply_epoch(db: &Connection, card: &str) -> Result<Option<i64>> {
     Ok(db
         .query_row(
