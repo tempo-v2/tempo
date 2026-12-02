@@ -129,7 +129,7 @@ export function EditOpening({ line, sounds, onCancel, onReload, onSaved }) {
   </>;
   return <section aria-label="Edit repertoire line"><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}
     <div className="split"><div>
-      <ChessBoard game={board} orientation={line.color} identity={line.id} promotionTarget={desktop ? promotionTarget : null}
+      <ChessBoard game={board} orientation={line.color} identity={line.id} promotionTarget={promotionTarget}
         legal={issue || saving || uncertain ? [] : board.moves({ verbose: true }).map(move => move.lan)}
         onRejectedMove={() => sounds.play("illegal")}
         onMove={uci => {
@@ -137,11 +137,10 @@ export function EditOpening({ line, sounds, onCancel, onReload, onSaved }) {
           sounds.play(moveCue(next.history({ verbose: true }).at(-1), next));
           change(notation(next));
         }} />
-      {!desktop && positionControls}
     </div><div tabIndex={desktop ? 0 : undefined} role="region" aria-label="Line details">
       {desktop && <h2>{line.name}</h2>}
-      {desktop && <div ref={setPromotionTarget} />}
-      {desktop && positionControls}
+      <div ref={setPromotionTarget} />
+      {positionControls}
       <label>Line moves<textarea value={text} disabled={saving || uncertain} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
       <p>Edit the notation, or choose a board position and play a move. The board follows the notation.</p>

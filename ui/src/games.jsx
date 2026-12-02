@@ -115,7 +115,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
       <div>{game && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
         <Replay sounds={sounds} route={game.route} color={game.learner_color} ply={ply} onPly={setPly}
-          controlsTarget={desktop ? controlsTarget : null}>
+          controlsTarget={controlsTarget}>
           <div className="controls">
             <button onClick={() => draftOpening(ply)}>Add line from board position</button>
             {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
@@ -123,10 +123,8 @@ export function Games({ jump, addOpening, settings, sounds }) {
         </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
-        {desktop && game && <>
-          <h2>{game.white} vs {game.black}</h2>
-          <div ref={setControlsTarget} />
-        </>}
+        {desktop && game && <h2>{game.white} vs {game.black}</h2>}
+        {game && <div ref={setControlsTarget} />}
         {game && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
         <h2>Game archive</h2>

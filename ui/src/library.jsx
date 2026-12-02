@@ -343,7 +343,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       <div>
         {opening ? <>{!desktop && <h2>{opening.name}</h2>}
           <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly}
-            controlsTarget={desktop ? controlsTarget : null}>
+            controlsTarget={controlsTarget}>
             <div className="controls">
               <button className="primary" disabled={Boolean(pendingEdit)} onClick={() => openEditor(opening)}>Edit line</button>
               <button onClick={() => addLine(opening)}>Add a line</button>
@@ -352,17 +352,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           </Replay>
         </> : <>
           <ChessBoard game={game} legal={legal} orientation={color} identity="opening-editor"
-            promotionTarget={desktop ? controlsTarget : null}
+            promotionTarget={controlsTarget}
             onRejectedMove={() => sounds.play("illegal")}
             onMove={appendMove} />
-          {!desktop && draftControls}
         </>}
       </div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Opening details">
         {desktop && opening && <h2>{opening.name}</h2>}
         {desktop && showGameDraft && <h2 tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
-        {desktop && <div ref={setControlsTarget} />}
-        {desktop && !opening && draftControls}
+        <div ref={setControlsTarget} />
+        {!opening && draftControls}
         {!opening && <form onSubmit={save}>
           <label>Repertoire<select required value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
             const next = e.target.value;
@@ -461,7 +460,7 @@ function TacticLibrary({ openGame, sounds, captured }) {
       <div>{problem && <>
         {!desktop && <h2>{problem.name}</h2>}
         <Replay sounds={sounds} route={problem.route} color={position(problem.route, 0).turn() === "w" ? "white" : "black"} ply={ply} onPly={setPly}
-          controlsTarget={desktop ? controlsTarget : null}>
+          controlsTarget={controlsTarget}>
           {problem.source_url && <a href={problem.source_url} target="_blank" rel="noreferrer">
             {problem.source_url.startsWith("https://lichess.org/") ? "Open on Lichess" : "Open on Chess.com"}
           </a>}
@@ -469,10 +468,8 @@ function TacticLibrary({ openGame, sounds, captured }) {
         </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Puzzle details">
-        {desktop && problem && <>
-          <h2>{problem.name}</h2>
-          <div ref={setControlsTarget} />
-        </>}
+        {desktop && problem && <h2>{problem.name}</h2>}
+        {problem && <div ref={setControlsTarget} />}
         <h2>Puzzle library</h2>
         {!list.rows.length && <p>No puzzles saved yet.</p>}
         <ul className="items">{list.rows.map((row) => <li key={row.id}>

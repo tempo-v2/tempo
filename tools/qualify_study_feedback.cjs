@@ -4731,10 +4731,15 @@ const cases = [
       const chooser = page.getByRole("group", { name: "Piece to promote to" });
       await chooser.waitFor();
       await button(page, "Cancel").focus();
-      const container = surface.mobile ? page.locator(".study-board")
-        : page.getByRole("region", { name: "Repertoire drill details" });
-      if (!surface.mobile) assert.deepEqual(await boardGeometry(), before);
-      assert.equal(await container.getByRole("group", { name: "Piece to promote to" }).count(), 1);
+      if (surface.mobile) {
+        const board = await page.locator("cg-board").boundingBox();
+        const controls = await chooser.boundingBox();
+        assert.ok(board && controls && board.y + board.height <= controls.y);
+      } else {
+        assert.deepEqual(await boardGeometry(), before);
+        assert.equal(await page.getByRole("region", { name: "Repertoire drill details" })
+          .getByRole("group", { name: "Piece to promote to" }).count(), 1);
+      }
       await page.keyboard.press("Enter");
       await chooser.waitFor({ state: "detached" });
       if (!surface.mobile) assert.deepEqual(await boardGeometry(), before);
@@ -4759,13 +4764,26 @@ const cases = [
       });
       const replayPane = page.getByRole("region", { name: "Opening details" });
       const replay = await boardGeometry();
-      await replayPane.getByRole("button", { name: "Next move", exact: true }).click();
+      const nextMove = replayPane.getByRole("button", { name: "Next move", exact: true });
+      await nextMove.focus();
+      await page.setViewportSize({ width: 700, height: 650 });
+      assert.ok(await page.getByRole("button", { name: "Next move", exact: true })
+        .evaluate(button => document.activeElement === button), "Replay retains its focused control in compact layout");
+      await page.keyboard.press("Enter");
       await boardMatches(page, position(line.route));
+      await page.setViewportSize({ width: 761, height: 390 });
+      await page.waitForFunction(width => document.querySelector("cg-board").getBoundingClientRect().width === width,
+        replay.width);
       assert.deepEqual(await boardGeometry(), replay);
 
       await replayPane.getByRole("button", { name: "Edit line", exact: true }).click();
       const editPane = page.getByRole("region", { name: "Line details" });
-      await editPane.getByLabel("Board position").selectOption("0");
+      const positionPicker = editPane.getByLabel("Board position");
+      await positionPicker.focus();
+      await page.setViewportSize({ width: 700, height: 650 });
+      assert.ok(await positionPicker.evaluate(select => document.activeElement === select));
+      await positionPicker.selectOption("0");
+      await page.setViewportSize({ width: 761, height: 390 });
       await boardMatches(page, new Chess(fen));
       const edit = await boardGeometry();
       await move(page, "a7a8");

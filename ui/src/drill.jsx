@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { ChessBoard, useBoardPlayback } from "./board.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
-import { ExerciseLayout, useDesktopBoard } from "./exercise_layout.jsx";
+import { ExerciseLayout } from "./exercise_layout.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 import { openingPause } from "./opening_playback.js";
 
@@ -43,7 +43,6 @@ function drillPlayback(view, operation, body, issued) {
 }
 
 function Session({ repertoire, stop, overlayOpen, playbackDelayMs }) {
-  const desktop = useDesktopBoard();
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [response, show] = useState(null);
   const view = response?.view;
@@ -110,7 +109,7 @@ function Session({ repertoire, stop, overlayOpen, playbackDelayMs }) {
   if (motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
     board = <ChessBoard key={key} {...boardProps} orientation={view.color} legal={view.legal_moves}
-      promotionTarget={desktop ? promotionTarget : null}
+      promotionTarget={promotionTarget}
       shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked}
       onMove={locked ? undefined : uci => {
         if (!active.current && motion.preview(uci)) command("move", { uci });
@@ -125,7 +124,7 @@ function Session({ repertoire, stop, overlayOpen, playbackDelayMs }) {
     }
   }
   return <ExerciseLayout label="Repertoire drill" board={board}>
-    {desktop && <div ref={setPromotionTarget} />}
+    <div ref={setPromotionTarget} />
     <h1>Drill</h1><p>{repertoire.example_line} ({repertoire.color})</p>
     {failure && <div role="alert">{failure.message} <button onClick={retry}>Retry</button></div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>

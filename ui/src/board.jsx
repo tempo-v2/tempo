@@ -170,7 +170,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   useLayoutEffect(() => {
     promotionSpaceTarget.current = null;
     if (choices) firstPromotion.current?.focus();
-  }, [choices, promotionTarget]);
+  }, [choices]);
   const turn = game.turn() === "w" ? "white" : "black";
   const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to"
     onKeyDown={event => {
