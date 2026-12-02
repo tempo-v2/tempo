@@ -39,8 +39,7 @@ export async function mastersResults(fen, legal, signal) {
     let uci = providerUci;
     if (!legal.has(uci)) {
       const castle = castlingUci.get(uci);
-      const san = legal.get(castle);
-      if (san && /^O-O(?:-O)?[+#]?$/.test(san)) uci = castle;
+      if (legal.get(castle)?.castle) uci = castle;
     }
     if (!legal.has(uci) || results.has(uci) ||
         ![white, draws, black, white + draws + black].every(n => Number.isSafeInteger(n) && n >= 0)) {

@@ -32,7 +32,8 @@ function gameResults(result, color) {
 
 export function LineMoveReview({ board, label, saved, repertoire, color, onUse }) {
   const fen = board.fen();
-  const legal = useMemo(() => new Map(board.moves({ verbose: true }).map(({ lan, san }) => [lan, san])), [board]);
+  const legal = useMemo(() => new Map(board.moves({ verbose: true })
+    .map(move => [move.lan, { san: move.san, castle: move.isKingsideCastle() || move.isQueensideCastle() }])), [board]);
   const [engine, setEngine] = useState(null);
   const [similarity, setSimilarity] = useState(null);
   const [masters, setMasters] = useState(null);
@@ -132,7 +133,7 @@ export function LineMoveReview({ board, label, saved, repertoire, color, onUse }
     {similarity && similarity.status !== "ranked" && <p>Repertoire matches unavailable.{" "}
       <button type="button" onClick={() => setSimilarityRetry(n => n + 1)}>Retry repertoire matches</button></p>}
     {similarity?.coverage?.kind === "conflict" && <p>This position has an unresolved repertoire conflict.</p>}
-    {recommended && <p><strong>Suggested move · {legal.get(recommended)}</strong><br />
+    {recommended && <p><strong>Suggested move · {legal.get(recommended)?.san}</strong><br />
       Closest repertoire match among Stockfish’s top five.
       {scores[0].score.kind === "mate" ? " Preserves the same mate result." : " Within 0.30 of its best score."}</p>}
     {scores.length > 0 && similarity?.status === "ranked" && !recommended && <p>No repertoire match close enough to Stockfish’s best move.</p>}
@@ -141,7 +142,7 @@ export function LineMoveReview({ board, label, saved, repertoire, color, onUse }
         <thead><tr><th scope="col">Move</th><th scope="col">Stockfish</th><th scope="col">Repertoire distance</th>
           <th scope="col">Masters games · Win / draw / loss</th></tr></thead>
         <tbody>{[...shown].map(uci => <tr key={uci}>
-          <th scope="row">{legal.get(uci)}{uci === saved ? " (saved)" : uci === recommended ? " (suggested)" : ""}</th>
+          <th scope="row">{legal.get(uci)?.san}{uci === saved ? " (saved)" : uci === recommended ? " (suggested)" : ""}</th>
           <td>{evaluation(scoreByMove.get(uci))}</td>
           <td>{distanceByMove.get(uci) ?? "—"}</td>
           <td>{gameResults(masters?.results?.get(uci), color)}</td>
@@ -158,7 +159,7 @@ export function LineMoveReview({ board, label, saved, repertoire, color, onUse }
     {masters?.error && <p role="status">Masters results unavailable. You can open this position on Lichess.</p>}
     {masters?.results && <p>Masters results via Lichess. Sign in on Lichess to compare rated games and play through examples.</p>}
     {recommended && recommended !== saved && <button type="button" onClick={() => onUse(recommended)}>
-      Preview {legal.get(recommended)} instead
+      Preview {legal.get(recommended)?.san} instead
     </button>}
   </section>;
 }

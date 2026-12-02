@@ -23,7 +23,9 @@ Load Masters games sends the selected standard FEN to Lichess's Masters
 Explorer. The browser sends its CORS Origin header and omits credentials and
 referrer. A maximum of
 one request runs per review, with a five-second deadline, a 64 KiB response
-limit and no sample game payloads. Counts are per move. Win, draw and loss
+limit and no sample game payloads. The adapter cancels a failed HTTP response
+body before allowing retry. Counts are per legal move. Provider castling aliases
+are accepted only for moves Chess identifies as castling. Win, draw and loss
 rates are relative to the repertoire side. The Lichess Explorer link opens
 that same position with the repertoire orientation and supports rated
 games after sign-in. These observed results inform the user's decision and
