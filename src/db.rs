@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 52;
+pub(crate) const SCHEMA: i32 = 53;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -71,7 +71,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=51).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=52).contains(&version), "Unsupported test predecessor");
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
@@ -196,6 +196,9 @@ impl Database {
         }
         if version >= 52 {
             upgrade_study_order_grade(&db)?;
+        }
+        if version >= 53 {
+            db.execute_batch(crate::catalog::STUDY_REPERTOIRE_LABELS)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -361,10 +364,13 @@ impl Database {
             if version < 51 {
                 upgrade_qualified_game_forks(&tx)?;
             }
-            upgrade_study_order_grade(&tx)?;
+            if version < 52 {
+                upgrade_study_order_grade(&tx)?;
+            }
             if (50..=51).contains(&version) {
                 tx.execute_batch(include_str!("opening_reply_projection_repair.sql"))?;
             }
+            tx.execute_batch(crate::catalog::STUDY_REPERTOIRE_LABELS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -449,6 +455,7 @@ impl Database {
         upgrade_opening_catalog(&tx)?;
         upgrade_qualified_game_forks(&tx)?;
         upgrade_study_order_grade(&tx)?;
+        tx.execute_batch(crate::catalog::STUDY_REPERTOIRE_LABELS)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
