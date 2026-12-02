@@ -51,6 +51,10 @@ pub struct Feedback {
 
 #[derive(Serialize)]
 pub struct View {
+    #[serde(skip)]
+    pub(crate) repertoire: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) repertoire_label: Option<String>,
     pub run: i64,
     pub revision: i64,
     pub phase: Phase,
@@ -412,6 +416,8 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
         activity: Activity::OpeningLine {
             result: (),
             opening: View {
+                repertoire: run.exercise.repertoire,
+                repertoire_label: None,
                 run: run.id,
                 revision: state.revision,
                 phase: state.phase,

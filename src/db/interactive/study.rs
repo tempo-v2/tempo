@@ -1,16 +1,48 @@
 //! Store capabilities for the interactive Study surface.
 //! Bind each route to one addressed operation before passing it to the handler.
 pub(crate) use super::{Command, Query};
-use crate::study::{AcceptedView, AnswerIntentV1, Next, Review};
+use crate::study::{AcceptedView, Activity, AnswerIntentV1, Next, Review};
 use crate::study_store;
 use crate::{daily_store, full_line, opening_line, optional_read, review, writer::Writer};
+use rusqlite::Connection;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
+
+fn present_opening_name(db: &Connection, review: &mut Option<Review>) {
+    let Some(Review {
+        color,
+        activity: Activity::OpeningLine { opening, .. },
+        ..
+    }) = review
+    else {
+        return;
+    };
+    opening.repertoire_label = crate::catalog::repertoire_label(db, &opening.repertoire, color)
+        .ok()
+        .flatten();
+}
 
 pub(crate) fn next(writer: Writer) -> Command<Next, Option<Review>> {
     Command {
         writer,
-        apply: review::next,
+        apply: |db, input| {
+            // Next has already settled its transaction. Display reads must not
+            // wait for a lock or change the accepted outcome.
+            let mut result = review::next(db, input)?;
+            if matches!(
+                &result,
+                Some(Review {
+                    activity: Activity::OpeningLine { .. },
+                    ..
+                })
+            ) && let Ok(wait) = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                && db.busy_timeout(Duration::ZERO).is_ok()
+            {
+                present_opening_name(db, &mut result);
+                let _ = db.busy_timeout(Duration::from_millis(wait));
+            }
+            Ok(result)
+        },
     }
 }
 
@@ -50,7 +82,9 @@ pub(crate) fn current(database: PathBuf) -> Query<(), Option<Review>> {
         slot: optional_read::Reader::CurrentStudy,
         read: |db, ()| {
             let tx = db.transaction()?;
-            study_store::current(&tx)
+            let mut result = study_store::current(&tx)?;
+            present_opening_name(&tx, &mut result);
+            Ok(result)
         },
     }
 }
