@@ -330,9 +330,8 @@ pub fn submit(
         &mut draft,
         deadline,
     )?;
-    let db = capture_before(path, deadline)?;
     let Some(order) = super::order::StagedOrder::stage(
-        &db,
+        path,
         writer,
         &day.key,
         super::order::LaneReplacement::Opening(draft.staged.context("Missing staged rank lane")?),

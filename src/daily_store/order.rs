@@ -472,28 +472,32 @@ pub(super) struct StagedOrder {
 
 impl StagedOrder {
     pub(super) fn stage(
-        db: &Connection,
+        path: &std::path::Path,
         writer: &Writer,
         key: &str,
         replacement: LaneReplacement,
         deadline: Instant,
     ) -> Result<Option<Self>> {
+        let capture_deadline = deadline.min(Instant::now() + super::READ_BUDGET);
+        ensure!(Instant::now() < capture_deadline, Preparing);
         let preparation = match replacement {
             LaneReplacement::Opening(_) => Preparation::Forecast,
             LaneReplacement::Due(_) => Preparation::Required,
         };
         let reserve_key = key.to_owned();
-        let Some((generation, revision)) = preparation.write(writer, deadline, move |db| {
-            reserve(
-                db,
-                &reserve_key,
-                true,
-                matches!(preparation, Preparation::Forecast),
-            )
-        })?
+        let Some((generation, revision)) =
+            preparation.write(writer, capture_deadline, move |db| {
+                reserve(
+                    db,
+                    &reserve_key,
+                    true,
+                    matches!(preparation, Preparation::Forecast),
+                )
+            })?
         else {
             return Ok(None);
         };
+        let db = super::capture_before(path, capture_deadline)?;
         let tx = db.unchecked_transaction()?;
         let input = capture(&tx, key, Some(replacement))?;
         let due_size = if let LaneReplacement::Due(head) = replacement {
@@ -506,6 +510,7 @@ impl StagedOrder {
             return Ok(None);
         };
         let (entries, complete) = input.build();
+        ensure!(Instant::now() < capture_deadline, Preparing);
         let size = entries.len();
         let selected = input.selected;
         preparation.write(writer, deadline, move |db| stage(db, generation, &entries))?;
@@ -636,6 +641,22 @@ mod tests {
             complete
         )?);
         assert!(head(&db, &key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_replacement_capture_does_not_reserve_either_stage() -> Result<()> {
+        let writer = Writer::start(Connection::open_in_memory()?, None)?;
+        for replacement in [LaneReplacement::Opening(1), LaneReplacement::Due(1)] {
+            let result = StagedOrder::stage(
+                std::path::Path::new("unavailable"),
+                &writer,
+                "2000-01-01",
+                replacement,
+                Instant::now(),
+            );
+            assert!(result.err().expect("expired capture").is::<Preparing>());
+        }
         Ok(())
     }
 

@@ -1501,9 +1501,8 @@ fn turn_controlled(
                 stage_due(db, &draft, generation, batch * BATCH, &rows)
             })?;
         }
-        let read = capture_before(path, deadline)?;
         let Some(order) = order::StagedOrder::stage(
-            &read,
+            path,
             writer,
             &key,
             order::LaneReplacement::Due(generation),
