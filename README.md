@@ -123,31 +123,19 @@ new allocations on the first local day after cutover.
 
 ## Verification
 
-Run `tools/check.sh` from a checkout. CI uses the same command with Rust
-1.98.1, Node 26.12.0, uv 0.13.4 and `zstd`. The script runs locked Rust
-workspace tests, builds the UI from `npm ci` and the vendored Core package, and
-runs the Coverage, daily forecast and pack-builder Python tests on locked Python 3.12.12.
-The native Stockfish test is opt-in as described in
-[Stockfish analysis](stockfish-analysis/README.md).
+Run `tools/check.sh` from a checkout to run the locked Rust workspace tests
+and build the production UI using the vendored Core package. The
+[`ordinary` CI job](.github/workflows/checks.yml) uses Rust 1.98.1 and Node
+26.12.0. It runs on ready PRs targeting `main` and cancels superseded runs
+for each PR. Use the same checks locally during draft work.
 
-The shared [Study feedback contract](docs/study-feedback.md) is checked separately
-in CI by `node tools/qualify_study_feedback.cjs` against the built production UI.
-This browser regression checks immediate corrections, invalid direct-opening
-payloads, retained-command recovery and zero optional Study reads without
-starting a server or mutating Learning.
+CI also exercises focused mounted opening Study, Drill, Games opening review
+and [Study and Tactics recovery](docs/study-feedback.md) cases. Its real-server
+checks use disposable databases to verify book misses, external-assessment
+separation, prepared-order rollover after the forecast worker exits, and
+Study acceptance during a stalled Games provider.
 
-CI also runs `node tools/qualify_opening_line.cjs target/debug/tempo` after the
-workspace checks. This starts real servers with disposable databases and tests
-both desktop and private mobile surfaces. It covers Giuoco Piano/Two Knights
-shared recall, the reported Caro-Kann position's full context, unintroduced
-prefix display, recall Again/correction and lost-response recovery. The first
-Italian target uses a Queue reservation and the second uses the prepared daily
-selector; both must use the same contextual controller and stop at move four.
-Fixture setup uses Python's SQLite module; it never opens a retained database.
-The current `qualify_study_assessment.py` check also runs in CI: it rejects
-external assessment IDs at Study's Answer endpoint and verifies contextual
-acceptance plus exact receipt replay with the optional miss-receipt relation
-unavailable.
+### Targeted qualification
 
 For mounted Chromium qualification, install the locked harness and its browser.
 On a new Linux host, add `-- --with-deps` to the browser install command if its
@@ -160,17 +148,58 @@ npm --prefix ui ci
 npm --prefix ui run build
 cargo build --locked --release --bin tempo
 node tools/qualify_opening_line.cjs target/release/tempo
+node tools/qualify_study_feedback.cjs
+node tools/qualify_board_audio.cjs
 python3 tools/qualify_study_assessment.py target/release/tempo
 node tools/qualify_gap_resolution.cjs --candidate-only target/release/tempo
 node tools/qualify_game_feedback.cjs target/release/tempo
 ```
 
+For desktop board layout changes, also run the WebKit case.
+
+```sh
+node tools/node_modules/playwright-core/cli.js install webkit
+node tools/qualify_study_feedback.cjs --browser-engine webkit --case desktop_openings_keep_board_controls_in_details
+```
+
 Each Tempo binary must have the matching built `ui/dist` in the checkout path
 used to compile it. Set
 `TEMPO_QUALIFY_CHROME` only to exercise an explicitly chosen Chrome binary.
-To include native gap review, build the sibling worker with
-`cargo build --locked --release -p tempo-stockfish-analysis --bin tempo-tactic-worker`.
-Then set `TEMPO_QUALIFY_STOCKFISH` to a Stockfish 19 binary for the Gaps suite.
+For changes to engine-backed tactics, repertoire consistency, or Gaps, run
+the relevant qualification with the native worker and a Stockfish binary.
+Use Stockfish 19 for Gaps and follow the native protocol test instructions in
+[Stockfish analysis](stockfish-analysis/README.md).
+
+```sh
+cargo build --locked --release -p tempo-stockfish-analysis --bin tempo-tactic-worker
+stockfish_bin=/path/to/stockfish
+node tools/qualify_tactic_import.cjs target/release/tempo target/release/tempo-tactic-worker "$stockfish_bin"
+node tools/qualify_repertoire_consistency.cjs target/release/tempo target/release/tempo-tactic-worker "$stockfish_bin"
+TEMPO_QUALIFY_STOCKFISH="$stockfish_bin" node tools/qualify_gap_resolution.cjs --candidate-only target/release/tempo
+```
+
+For Coverage, daily forecast, opening-miss tooling, and pack-builder changes,
+run the relevant Python tests with uv 0.13.4 and locked Python 3.12.12.
+The pack builder test also needs `zstd`.
+
+```sh
+uv run --project tools/python --python 3.12.12 --locked --exact python -m unittest discover -s tools -p 'test_*.py'
+uv run --project tools/python --python 3.12.12 --locked --exact python -m unittest discover -s tools/lichess-packs
+```
+
+For changes to migration or retained-command recovery, build each predecessor
+with its matching UI in a separate checkout. Use the schema-44 binary
+(`b1151743d6079c637b731621a20d564414af8236`) for prepared-order Answer replay.
+Use the schema-37 binary (`e73bbe52098e4c5fdd7d8d06a91b32fc47b4fe2e`)
+for mounted Study and Capture repair recovery.
+
+```sh
+cargo build --locked --bin tempo
+python3 tools/qualify_study_order.py target/debug/tempo /path/to/schema-44/target/debug/tempo
+candidate_tests=$(cargo test --locked --bin tempo --no-run --message-format=json |
+  jq -er 'select(.reason == "compiler-artifact" and .target.name == "tempo" and .profile.test and .executable != null) | .executable')
+node tools/qualify_puzzle_repair.cjs /path/to/schema-37/target/debug/tempo target/debug/tempo "$candidate_tests"
+```
 
 The monolithic `qualify_answer_ir` harness and its predecessor wrapper are
 retired. Their old opening-introduction controller, schema-18/19/20 tab and
