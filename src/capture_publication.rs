@@ -279,9 +279,9 @@ fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<Str
         )?;
     } else {
         tx.execute(
-            "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL
+            "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL,verified_move=?5
              WHERE game_id=?1 AND ply=?2",
-            params![work.game, work.ply, outcome, encoded],
+            params![work.game, work.ply, outcome, encoded, answer],
         )?;
     }
     ensure!(

@@ -1,3 +1,4 @@
+pub(crate) mod fork_review;
 pub(crate) mod miss_counts;
 use crate::{
     chess::{self, Pgn, Route},
@@ -24,6 +25,8 @@ pub struct Game {
 
 /// Source links and display facts are retained alongside the authoritative game.
 pub struct Candidate {
+    learner_rating: Option<u16>,
+    time_control: Option<(u32, u32)>,
     pub game: Game,
     source_url: Option<String>,
     played_on: Option<String>,
@@ -177,7 +180,21 @@ pub fn archive_game(pgn: Pgn, username: &str) -> Result<Candidate> {
         .get("UTCDate")
         .or_else(|| pgn.tags.get("Date"))
         .cloned();
+    let learner_rating = pgn
+        .tags
+        .get(if plays_white { "WhiteElo" } else { "BlackElo" })
+        .and_then(|value| value.parse().ok())
+        .filter(|rating| (1..4000).contains(rating));
+    let time_control = pgn.tags.get("TimeControl").and_then(|value| {
+        let (base, increment) = value.split_once('+').unwrap_or((value.as_str(), "0"));
+        let base: u32 = base.parse().ok()?;
+        let increment = increment.parse().ok()?;
+        (base <= 86400 && increment <= 3600 && (base > 0 || increment > 0))
+            .then_some((base, increment))
+    });
     Ok(Candidate {
+        learner_rating,
+        time_control,
         game: Game {
             id: format!("{:032x}", rand::random::<u128>()),
             mainline: Mainline::validate(&pgn.main)?,
@@ -244,6 +261,8 @@ pub fn archive(db: &Connection, after: &str, limit: usize) -> Result<Vec<Replay>
     while let Some(row) = rows.next()? {
         replays.push(
             Candidate {
+                learner_rating: None,
+                time_control: None,
                 game: decode(stored(row)?)?,
                 source_url: row.get(7)?,
                 played_on: row.get(8)?,
@@ -380,8 +399,27 @@ fn read_fields(db: &Connection, id: &str, fields: &str) -> Result<Game> {
     decode(row)
 }
 
-pub fn replay(db: &Connection, id: &str) -> Result<Replay> {
+#[derive(Debug)]
+pub(crate) struct DatasetChanged;
+
+impl std::fmt::Display for DatasetChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The game archive changed. Reloading archive context.")
+    }
+}
+
+impl std::error::Error for DatasetChanged {}
+
+#[derive(Deserialize)]
+pub(crate) struct ReplayQuery {
+    pub(crate) dataset: Option<String>,
+}
+
+pub fn replay(db: &Connection, id: &str, query: ReplayQuery) -> Result<Replay> {
     let snapshot = db.unchecked_transaction()?;
+    if let Some(dataset) = query.dataset {
+        ensure!(crate::db::dataset(&snapshot)? == dataset, DatasetChanged);
+    }
     let game = read_fields(&snapshot, id, BROWSE_FIELDS)?;
     let (source_url, played_on) = snapshot.query_row(
         &format!("SELECT {DISPLAY_FIELDS} FROM games WHERE id=?1"),
@@ -390,11 +428,57 @@ pub fn replay(db: &Connection, id: &str) -> Result<Replay> {
     )?;
     snapshot.commit()?;
     Ok(Candidate {
+        learner_rating: None,
+        time_control: None,
         game,
         source_url,
         played_on,
     }
     .replay())
+}
+
+#[derive(Clone, Copy)]
+pub enum ImportSource {
+    Pgn,
+    ChessCom,
+    Lichess,
+}
+
+pub fn record_import(
+    db: &Connection,
+    id: &str,
+    candidate: &Candidate,
+    source: ImportSource,
+) -> Result<()> {
+    let source = match source {
+        ImportSource::Pgn => "pgn",
+        ImportSource::ChessCom => "chesscom",
+        ImportSource::Lichess => "lichess",
+    };
+    let time_class = candidate
+        .time_control
+        .map(|(base, increment)| match base + 40 * increment {
+            0..=179 => "bullet",
+            180..=479 => "blitz",
+            480..=1499 => "rapid",
+            _ => "classical",
+        });
+    let clock = candidate
+        .time_control
+        .map(|(base, increment)| format!("{base}+{increment}"));
+    db.execute(
+        "INSERT INTO game_import_details(game_id,source,learner_rating,time_class,time_control)
+         VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(game_id) DO UPDATE SET
+           source=coalesce(source,excluded.source),
+           learner_rating=coalesce(learner_rating,excluded.learner_rating),
+           time_class=coalesce(time_class,excluded.time_class),
+           time_control=coalesce(time_control,excluded.time_control)
+         WHERE source IS NULL OR (learner_rating IS NULL AND excluded.learner_rating IS NOT NULL)
+           OR (time_control IS NULL AND excluded.time_control IS NOT NULL)",
+        params![id, source, candidate.learner_rating, time_class, clock],
+    )?;
+    Ok(())
 }
 
 pub enum Acceptance {

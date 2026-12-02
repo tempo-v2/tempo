@@ -9,7 +9,8 @@ const { chromium } = require("playwright-core");
 
 const args = process.argv.slice(2);
 const openingReviewOnly = args[0] === "--opening-review-only";
-if (openingReviewOnly) args.shift();
+const forkReviewOnly = args[0] === "--fork-review-only";
+if (openingReviewOnly || forkReviewOnly) args.shift();
 const [candidate, predecessor, snapshot] = args.map(value => path.resolve(value));
 assert(candidate && Boolean(predecessor) === Boolean(snapshot), "Supply CANDIDATE [PREDECESSOR SNAPSHOT]");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "tempo-feedback-"));
@@ -491,11 +492,72 @@ async function predecessorFlow(browser) {
   await page.close();
 }
 
+async function forkReviewFlow(browser) {
+  const db = path.join(root, "fork-review.sqlite3");
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(10000);
+  const fork = '[White "Learner"]\n[Black "Visitor"]\n[Site "https://lichess.org/fixture"]\n' +
+    '[WhiteElo "1250"]\n[TimeControl "300+3"]\n[SetUp "1"]\n' +
+    '[FEN "8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1"]\n\n1. Nc7 Ke4 2. Nb5 1/2-1/2';
+  await serve(candidate, db, async ({ origin, api }) => {
+    await importGame(api, db, "Learner", fork);
+    await drained(db);
+    const initialDataset = (await api("context")).dataset;
+    const requests = [];
+    page.on("request", request => requests.push(new URL(request.url())));
+    try {
+      await enterGames(page, origin);
+      await chooseGame(page, /Learner vs Visitor/);
+      await page.getByRole("button", { name: "Forks", exact: true }).click();
+      const firstForkRead = () => requests.findIndex(url => url.pathname === "/api/games/forks");
+      const list = page.getByRole("region", { name: "Forks from imported games" });
+      await list.getByText("1 fork move · 1 game · 0 verified", { exact: true }).waitFor();
+      await list.getByRole("combobox", { name: "Forking piece" }).selectOption("rook");
+      await list.getByText("0 fork moves · 0 games · 0 verified", { exact: true }).waitFor();
+      await list.getByRole("button", { name: "Clear filters" }).click();
+      await list.getByRole("combobox", { name: "Import source" }).selectOption("pgn");
+      await list.getByRole("combobox", { name: "Website" }).selectOption("lichess");
+      await list.getByRole("combobox", { name: "Your rating band" }).selectOption("1200");
+      await list.getByRole("combobox", { name: "Time control" }).selectOption("blitz");
+      const row = list.getByRole("button", { name: /Knight fork · Learner vs Visitor/ });
+      await row.click();
+      await page.getByText("Position 0 of 3", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "Played continuation · Nc7", exact: true }).click();
+      await page.getByRole("button", { name: "Next move", exact: true }).click();
+      await page.getByText("Position 2 of 3", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "Show fork candidate · Nd4+", exact: true }).click();
+      await page.getByText("Position 1 of 1", { exact: true }).waitFor();
+      assert(requests.some(url => /^\/api\/games\/archive\/[^/]+$/.test(url.pathname)
+        && url.searchParams.get("dataset") === initialDataset));
+
+      // Simulate dataset replacement while the browser cannot load fresh context.
+      await page.route("**/api/context", route => route.fulfill({ status: 503, json: { error: "Context unavailable" } }));
+      const changed = page.waitForResponse(response =>
+        new URL(response.url()).pathname === "/api/games/forks" && response.status() === 409);
+      sql(db, "UPDATE metadata SET dataset='replacement-fixture'");
+      assert.equal((await (await changed).json()).code, "game_dataset_changed");
+      await page.getByText("Context unavailable", { exact: false }).waitFor();
+      assert.equal(await page.getByRole("region", { name: "Review fork" }).count(), 0);
+      await page.unroute("**/api/context");
+      await page.getByRole("button", { name: "Retry", exact: true }).click();
+      await list.getByText("1 fork move · 1 game · 0 verified", { exact: true }).waitFor();
+      assert(requests.some(url => url.pathname === "/api/games/forks" &&
+        url.searchParams.get("dataset") === "replacement-fixture"));
+      assert(firstForkRead() >= 0);
+      assert.equal(requests.slice(firstForkRead()).filter(url => url.pathname === "/api/games").length, 0);
+      console.log("Mounted fork filters, replay, candidate label, and dataset cleanup passed.");
+    } finally {
+      await page.close();
+    }
+  });
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
   try {
-    await openingReviewFlow(browser);
-    if (!openingReviewOnly) await fixtureFlow(browser);
+    if (forkReviewOnly) await forkReviewFlow(browser);
+    else await openingReviewFlow(browser);
+    if (!openingReviewOnly && !forkReviewOnly) await fixtureFlow(browser);
     if (predecessor) await predecessorFlow(browser);
   } finally {
     await browser.close();

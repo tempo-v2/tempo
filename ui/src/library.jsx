@@ -10,7 +10,7 @@ import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
-export function useList(endpoint) {
+export function useList(endpoint, enabled = true) {
   const [rows, setRows] = useState([]);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -19,6 +19,7 @@ export function useList(endpoint) {
   const load = useCallback((append = false) => controller.current?.(append), []);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let request;
     let refresh = true;
@@ -69,7 +70,7 @@ export function useList(endpoint) {
       request?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [endpoint]);
+  }, [endpoint, enabled]);
   return { rows, busy, more, error, load };
 }
 

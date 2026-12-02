@@ -744,11 +744,27 @@ impl Archives {
     }
 }
 
-store_capability!(ReadGame, Query<String, games::Replay>, queries::read_game, database);
+store_capability!(ForkReview, Query<games::fork_review::Filter, games::fork_review::Page>, queries::fork_review, database);
+
+impl ForkReview {
+    pub(super) async fn browse(&self, filter: games::fork_review::Filter) -> ViewResult {
+        self.0
+            .execute(filter)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
+    }
+}
+
+store_capability!(ReadGame, Query<(String, games::ReplayQuery), games::Replay>, queries::read_game, database);
 
 impl ReadGame {
-    pub(super) async fn read_game(&self, id: String) -> ViewResult {
-        self.0.execute(id).await.map(json_view).map_err(ApiError)
+    pub(super) async fn read_game(&self, id: String, query: games::ReplayQuery) -> ViewResult {
+        self.0
+            .execute((id, query))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 

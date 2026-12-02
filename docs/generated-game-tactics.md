@@ -40,3 +40,35 @@ played move before storing the FEN in an addressed Games table. Historical
 finding rows are preserved byte for byte. Live work discovery reads only its addressed
 finding, qualification and dataset identity. Stored verdicts, cards,
 attempts and Learning keep their existing identities.
+
+## Review imported-game forks
+
+Games owns `GET /api/games/forks`. It filters direct-fork candidates by
+forking piece, first import source, source-link website, learner rating in
+200-point bands, time-control class and verified status. Time-control class
+uses starting seconds plus 40 increments with cutoffs at 3, 8 and 25
+minutes. An absent or unsupported tag stays unknown. Schema 48 retains
+metadata on import and fills missing values on a compatible reimport.
+The stopped migration recovers source from the earliest retained import job.
+A website derives from the saved source link.
+
+The candidate list and totals use one read snapshot of the Games archive,
+import details and detector roots. Store reads the qualification owner's
+explicit verified move, committed with the existing verdict. The stopped
+migration takes that move from the accepted evidence of qualifying findings.
+Candidates without a verified match remain reviewable with that status.
+Counts cover matching candidate moves, distinct games and verified moves.
+The browse operation performs no writes, decodes no mainline and makes no
+engine, provider or Study calls. It admits one read at a time using the
+250 ms, 2 million SQL-step and 2 MiB interactive-read limits and returns at
+most 25 rows per page. Exceeding the read budget returns view unavailable.
+
+The Games Forks view keys its read by the dataset from `/api/context`,
+filters and page. It checks context and refreshes visible results every five
+seconds, aborts obsolete reads on filter changes and unmount, and refreshes
+on return to visibility. The All games list stays idle in Forks. Opening a
+row reads one addressed game through the normal replay endpoint. Both
+reads check the dataset in their own snapshot. A mismatch clears the
+selection and reloads context. The board opens before the finding. Played continuation uses the full
+archived route. The fork branch uses the same prefix and one detector move.
+Switching branches has no durable effects.

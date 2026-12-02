@@ -1,17 +1,24 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, fileText, readView, visibleRead } from "./api.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
-import { Replay } from "./board.jsx";
+import { play, position, Replay } from "./board.jsx";
 import { GameFeedback } from "./game_feedback.jsx";
 import { More, useList } from "./library.jsx";
+import { ForkReview, forkLabel } from "./fork_review.jsx";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess", pgn: "PGN", archive: "Archive scan" };
 
 export function Games({ jump, addOpening, settings, sounds }) {
-  const list = useList("games");
   const [game, setGame] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
   const [controlsTarget, setControlsTarget] = useState(null);
+  const [mode, setMode] = useState("games");
+  const list = useList("games", mode === "games");
+  const [context, setContext] = useState(null);
+  const [contextRetry, setContextRetry] = useState(0);
+  const dataset = context?.dataset;
+  const [fork, setFork] = useState(null);
+  const [variation, setVariation] = useState(false);
   const [ply, setPly] = useState(0);
   const [repertoire, setRepertoire] = useState(null);
   const [username, setUsername] = useState("");
@@ -28,17 +35,25 @@ export function Games({ jump, addOpening, settings, sounds }) {
     setReplayFailure(null);
     cancelReplay.current = visibleRead(async (signal) => {
       try {
-        const result = await readView("games/archive/" + encodeURIComponent(selection.id), signal);
+        const query = selection.dataset ? "?" + new URLSearchParams({ dataset: selection.dataset }) : "";
+        const result = await readView("games/archive/" + encodeURIComponent(selection.id) + query, signal);
         if (signal.aborted) return;
         if (result?.id !== selection.id || !Array.isArray(result.route?.moves)) {
           throw new Error("The game replay reply was incomplete.");
         }
         const targetPly = Math.min(selection.ply ?? 0, result.route.moves.length);
         setGame(result);
+        setFork(selection.movement ? selection : null);
+        setVariation(false);
+        if (selection.movement && !desktop) {
+          requestAnimationFrame(() => boardHeading.current?.scrollIntoView({ block: "start" }));
+        }
         setPly(targetPly);
         setReplayFailure(null);
       } catch (failure) {
-        if (!signal.aborted) setReplayFailure({ selection, message: failure.message });
+        if (signal.aborted) return;
+        if (failure.code === "game_dataset_changed") invalidateForkDataset();
+        else setReplayFailure({ selection, message: failure.message });
       }
     });
   }
@@ -94,7 +109,23 @@ export function Games({ jump, addOpening, settings, sounds }) {
     if (jump) openReplay(jump);
     return () => cancelReplay.current?.();
   }, [jump]);
+  useEffect(() => {
+    if (mode !== "forks") return;
+    return visibleRead(async signal => {
+      try {
+        const next = await readView("context", signal);
+        if (!next.dataset) throw new Error("The game archive could not be identified.");
+        if (!signal.aborted) setContext({ dataset: next.dataset });
+      } catch (error) {
+        if (!signal.aborted) setContext(prior => prior?.dataset ? prior : { error: error.message });
+      }
+    }, 5000);
+  }, [mode, contextRetry]);
+  useEffect(() => {
+    if (mode === "forks") clearForkReview();
+  }, [dataset]);
   function reviewPosition(target) {
+    setVariation(false);
     setPly(target);
     if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
@@ -110,36 +141,100 @@ export function Games({ jump, addOpening, settings, sounds }) {
     catch (error) { setError(error.message); }
     finally { setBusy(false); }
   }
+  function clearForkReview() {
+    cancelReplay.current?.();
+    setReplayFailure(null);
+    if (fork) {
+      setGame(null);
+      setFork(null);
+      setVariation(false);
+      setPly(0);
+    }
+  }
+  function invalidateForkDataset() {
+    cancelReplay.current?.();
+    setReplayFailure(null);
+    setGame(null);
+    setFork(null);
+    setVariation(false);
+    setPly(0);
+    setContext(null);
+    setContextRetry(n => n + 1);
+  }
+  function chooseArchive(next) {
+    clearForkReview();
+    if (next !== mode) setContext(null);
+    setMode(next);
+  }
+  const visibleGame = game && (!fork || fork.dataset === dataset);
+  const scan = jobs.find(entry => entry.operation === "scan");
+  const forkRoute = useMemo(() => fork && game ? {
+    fen: game.route.fen, moves: [...game.route.moves.slice(0, fork.ply), fork.movement],
+  } : null, [fork, game]);
+  const forkSan = useMemo(() => forkRoute
+    ? play(position(game.route, fork.ply), fork.movement).san : "", [forkRoute]);
+  const playedSan = useMemo(() => fork && game
+    ? play(position(game.route, fork.ply), game.route.moves[fork.ply]).san : "", [fork, game]);
   return <section aria-label="Games"><h1>Games</h1>
     <div className="split">
-      <div>{game && <>
+      <div>{visibleGame && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
-        <Replay sounds={sounds} route={game.route} color={game.learner_color} ply={ply} onPly={setPly}
+        <Replay sounds={sounds} route={variation ? forkRoute : game.route} color={game.learner_color} ply={ply} onPly={setPly}
           controlsTarget={controlsTarget}>
           <div className="controls">
-            <button onClick={() => draftOpening(ply)}>Add line from board position</button>
+            <button disabled={variation} onClick={() => draftOpening(ply)}>Add line from board position</button>
             {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
           </div>
         </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
-        {desktop && game && <h2>{game.white} vs {game.black}</h2>}
-        {game && <div ref={setControlsTarget} />}
-        {game && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
+        {desktop && visibleGame && <h2>{game.white} vs {game.black}</h2>}
+        {visibleGame && <div ref={setControlsTarget} />}
+        {visibleGame && fork && <section aria-label="Review fork">
+          <h3>{forkLabel(fork.piece)}</h3>
+          <p>{fork.verified ? "Verified fork move" : "Detector candidate"} · {forkSan}</p>
+          <div className="controls">
+            <button onClick={() => reviewPosition(fork.ply)}>Before the fork</button>
+            <button aria-pressed={!variation && ply > fork.ply}
+              onClick={() => reviewPosition(fork.ply + 1)}>Played continuation · {playedSan}</button>
+            <button aria-pressed={variation} onClick={() => {
+              setVariation(true); setPly(fork.ply + 1);
+              if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
+            }}>{fork.verified ? "Correct fork" : "Show fork candidate"} · {forkSan}</button>
+          </div>
+        </section>}
+        {game && !fork && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
         <h2>Game archive</h2>
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
           <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}
-        {!list.rows.length && !list.busy && !list.error && <p>No games imported yet.</p>}
-        <ul className="items">{list.rows.map((row) => <li key={row.id}><button
-          aria-pressed={game?.id === row.id} className={game?.id === row.id ? "selected" : undefined}
-          onClick={() => {
-            cancelReplay.current?.(); setReplayFailure(null); setGame(row); setPly(0);
-            if (!desktop) window.scrollTo(0, 0);
-          }}>
-          {row.white} vs {row.black} <small>{row.played_on}</small>
-        </button></li>)}</ul>
-        <More list={list} />
+        <div className="controls" aria-label="Archive motif">
+          <button aria-pressed={mode === "games"} onClick={() => chooseArchive("games")}>All games</button>
+          <button aria-pressed={mode === "forks"} onClick={() => chooseArchive("forks")}>Forks</button>
+          <button disabled={busy} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
+        </div>
+        {scan && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
+          : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
+          : "Scanning archive…"}</p>}
+        {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}
+          selected={fork} open={openReplay} onFilter={clearForkReview} onDatasetChanged={invalidateForkDataset} />}
+        {mode === "forks" && !dataset && (context?.error
+          ? <p role="alert">{context.error}{" "}<button onClick={() => {
+            setContext(null); setContextRetry(n => n + 1);
+          }}>Retry</button></p>
+          : <p role="status">Loading archive…</p>)}
+        {mode === "games" && <>
+          {!list.rows.length && !list.busy && !list.error && <p>No games imported yet.</p>}
+          <ul className="items">{list.rows.map((row) => <li key={row.id}><button
+            aria-pressed={game?.id === row.id} className={game?.id === row.id ? "selected" : undefined}
+            onClick={() => {
+              cancelReplay.current?.(); setReplayFailure(null); setGame(row); setFork(null); setVariation(false); setPly(0);
+              if (!desktop) window.scrollTo(0, 0);
+            }}>
+            {row.white} vs {row.black} <small>{row.played_on}</small>
+          </button></li>)}</ul>
+          <More list={list} />
+        </>}
         <details open={!list.rows.length}><summary>Import games</summary>
           {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
             <strong>{labels[provider]}</strong>
@@ -154,7 +249,6 @@ export function Games({ jump, addOpening, settings, sounds }) {
             <button className="primary" disabled={busy}>Import PGN</button>
           </form>
         </details>
-        <button disabled={busy} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         {error && <p className="error" role="alert">{error}</p>}
         {jobs.length > 0 && <details><summary>Recent jobs</summary><ul className="items">{jobs.map((j) =>
           <li key={j.id}><strong>{j.operation === "compare_new" ? "Compare repertoires" :
