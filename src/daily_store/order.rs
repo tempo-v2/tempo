@@ -341,8 +341,8 @@ pub(super) fn prune(db: &Connection) -> Result<()> {
              AND generation IS NOT (SELECT head FROM study_order_state)
              AND generation IS NOT (SELECT required_stage FROM study_order_state)
              AND generation IS NOT (SELECT forecast_stage FROM study_order_state)
-           ORDER BY generation,ordinal LIMIT 32)",
-        [],
+           ORDER BY generation,ordinal LIMIT ?1)",
+        [WINDOW],
     )?;
     Ok(())
 }
