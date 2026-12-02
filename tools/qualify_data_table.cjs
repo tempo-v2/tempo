@@ -123,6 +123,14 @@ async function run() {
         const { positions } = route.request().postDataJSON();
         return route.fulfill({ json: { lines: positions } });
       }
+      if (endpoint === "/api/openings/consistency/engine") {
+        assert.deepEqual(route.request().postDataJSON(), pairs[1].address);
+        const score = { kind: "centipawns", white: 25 };
+        const line = { score, variation: "1. c4" };
+        const board = { saved: line, alternative: line, best: score, best_san: "c4", gain_cp: 0 };
+        return route.fulfill({ json: { status: "compared", depth: 8, boards: [board, board],
+          assessment: { kind: "mixed" } } });
+      }
       throw new Error("Unexpected request " + endpoint);
     });
     await page.goto("http://consistency-table.test/");
@@ -144,6 +152,12 @@ async function run() {
     await pairTable.getByRole("button", {name: "c4 and Nf3"}).click();
     await page.getByText("third", {exact: true}).waitFor();
     assert.equal(calls.at(-1), "/api/openings/consistency/routes");
+    await page.getByRole("button", {name: "Check this pair with Stockfish"}).click();
+    for (const position of [1, 2]) {
+      const evaluations = page.getByRole("table", {name: `Position ${position} evaluations`});
+      await evaluations.getByRole("cell", {name: "Best legal move"}).waitFor();
+      assert.equal(await evaluations.getByRole("cell", {name: "+0.25", exact: true}).count(), 3);
+    }
   } finally { await browser.close(); }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });
