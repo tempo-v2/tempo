@@ -2,7 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 case "${1:-develop}" in
-  develop) exec cargo check --locked --workspace --tests ;;
+  develop)
+    cargo test --locked --test repertoire_similarity
+    cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker --test contract
+    exec npm --prefix ui test
+    ;;
+  typecheck) exec cargo check --locked --workspace --tests ;;
   boundary)
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
@@ -14,5 +19,5 @@ case "${1:-develop}" in
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
     ;;
-  *) printf 'usage: %s [develop|boundary]\n' "$0" >&2; exit 2 ;;
+  *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;
 esac
