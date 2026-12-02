@@ -6,6 +6,8 @@ CREATE TABLE study_order_state (
   revision INTEGER NOT NULL DEFAULT 0,
   captured_revision INTEGER,
   generation INTEGER NOT NULL DEFAULT 0,
+  required_stage INTEGER,
+  forecast_stage INTEGER,
   head INTEGER,
   day TEXT,
   basis INTEGER,

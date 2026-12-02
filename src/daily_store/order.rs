@@ -266,16 +266,24 @@ fn needs_plan(db: &Connection, key: &str) -> Result<bool> {
     )?)
 }
 
-fn reserve(db: &Connection, key: &str, rank: bool) -> Result<Option<(i64, i64)>> {
+fn reserve(
+    db: &Connection,
+    key: &str,
+    replace_lane: bool,
+    forecast: bool,
+) -> Result<Option<(i64, i64)>> {
     Ok(db
         .query_row(
             "UPDATE study_order_state
-         SET generation=generation+1,captured_revision=revision WHERE singleton=1
+         SET generation=generation+1,captured_revision=revision,
+           required_stage=CASE WHEN ?4 THEN required_stage ELSE generation+1 END,
+           forecast_stage=CASE WHEN ?4 THEN generation+1 ELSE forecast_stage END
+         WHERE singleton=1
            AND (SELECT current_day FROM daily_clock)=?1
            AND (?3 OR head IS NULL OR day IS NOT ?1 OR basis IS NOT revision
               OR (cursor=size AND size=?2 AND complete=0))
          RETURNING generation,revision",
-            (key, WINDOW, rank),
+            (key, WINDOW, replace_lane, forecast),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
@@ -317,7 +325,7 @@ fn publish(
 ) -> Result<bool> {
     Ok(db.execute(
         "UPDATE study_order_state SET head=?1,basis=?2,day=?3,cursor=0,size=?4,complete=?5
-         WHERE singleton=1 AND generation=?1 AND revision=?2
+         WHERE singleton=1 AND (required_stage IS ?1 OR forecast_stage IS ?1) AND revision=?2
          AND (SELECT current_day FROM daily_clock)=?3
          AND (SELECT selected FROM queue_state WHERE singleton=1)=?6
          AND (SELECT count(*) FROM study_order_entry WHERE generation=?1)=?4",
@@ -331,6 +339,8 @@ pub(super) fn prune(db: &Connection) -> Result<()> {
            SELECT generation,ordinal FROM study_order_entry
            WHERE generation < (SELECT generation FROM study_order_state)
              AND generation IS NOT (SELECT head FROM study_order_state)
+             AND generation IS NOT (SELECT required_stage FROM study_order_state)
+             AND generation IS NOT (SELECT forecast_stage FROM study_order_state)
            ORDER BY generation,ordinal LIMIT 32)",
         [],
     )?;
@@ -349,7 +359,7 @@ pub(super) fn prepare(
     }
     let reserve_key = key.to_owned();
     let Some((generation, revision)) =
-        writer.background_until(deadline, move |db| reserve(db, &reserve_key, false))?
+        writer.background_until(deadline, move |db| reserve(db, &reserve_key, false, false))?
     else {
         return Ok(false);
     };
@@ -378,7 +388,7 @@ pub(super) fn prepare(
 #[cfg(test)]
 pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
     let key = day_at(now)?;
-    let Some((generation, revision)) = reserve(db, &key, false)? else {
+    let Some((generation, revision)) = reserve(db, &key, false, false)? else {
         return Ok(());
     };
     let Some(mut input) = capture(db, &key, None)? else {
@@ -427,8 +437,14 @@ impl StagedOrder {
             LaneReplacement::Due(_) => Preparation::Required,
         };
         let reserve_key = key.to_owned();
-        let Some((generation, revision)) =
-            preparation.write(writer, deadline, move |db| reserve(db, &reserve_key, true))?
+        let Some((generation, revision)) = preparation.write(writer, deadline, move |db| {
+            reserve(
+                db,
+                &reserve_key,
+                true,
+                matches!(preparation, Preparation::Forecast),
+            )
+        })?
         else {
             return Ok(None);
         };
@@ -464,7 +480,7 @@ impl StagedOrder {
             return Ok(false);
         }
         Ok(db.query_row(
-            "SELECT generation=?1 AND revision=?2 AND 
+            "SELECT (required_stage IS ?1 OR forecast_stage IS ?1) AND revision=?2 AND
                 (SELECT selected FROM queue_state WHERE singleton=1)=?3
              FROM study_order_state WHERE singleton=1",
             (self.generation, self.revision, self.selected),
@@ -529,7 +545,7 @@ mod tests {
         let key = day_at(now)?;
         while !queue_store::seed_batch(&mut db)? {}
         super::super::prepare_test_day(&mut db, now)?;
-        let (generation, revision) = reserve(&db, &key, true)?.unwrap();
+        let (generation, revision) = reserve(&db, &key, true, false)?.unwrap();
         let mut input = capture(&db, &key, None)?.unwrap();
         let (entries, complete) = input.build();
         stage(&mut db, generation, &entries)?;

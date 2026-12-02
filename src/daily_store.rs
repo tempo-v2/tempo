@@ -1628,6 +1628,8 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let _ = writer
                     .background_until(deadline, move |db| prune_new_stages(db, &stage_day, now));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let _ = writer.background_until(deadline, |db| order::prune(db));
             }
             last_cleanup = Instant::now();
         }
