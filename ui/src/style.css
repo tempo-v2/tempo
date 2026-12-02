@@ -163,12 +163,14 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
     grid-template-rows: none;
   }
   .study-main:not(:has(.study-board)) { grid-template-areas: "top" "panel"; }
-  .study-main .study-board { position: static; }
+  .study-main .study-board { position: static; --fit-study-board: 1; }
   .study-main .board-shell {
-    width: min(100%, max(6rem, calc(100svh - 13rem)));
+    --coordinate-space: 1.5rem;
+    width: min(100%, max(6rem, calc(100svh - 13rem)),
+      max(6rem, calc(var(--study-board-form-space, 100svh) - var(--coordinate-space))));
     margin-inline: auto;
     padding-inline-start: .25rem;
-    padding-block-end: 1.5rem;
+    padding-block-end: var(--coordinate-space);
   }
 }
 

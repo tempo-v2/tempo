@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
 import {
@@ -309,23 +309,7 @@ export function OpeningLineBoard({
   const auto = useRef(null);
   const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
-  const openingHeader = useRef(null);
-  const openingBoardRegion = useRef(null);
-  const alignOpeningBoard = useCallback(() => {
-    const boardRegion = openingBoardRegion.current;
-    if (!boardRegion) return;
-    const viewport = window.visualViewport;
-    if (viewport && viewport.scale > 1) return;
-    const height = viewport?.height ?? window.innerHeight;
-    const board = boardRegion.getBoundingClientRect();
-    const headingTop = openingHeader.current?.getBoundingClientRect().top ?? board.top;
-    if (board.bottom - headingTop <= height) {
-      const offset = board.bottom > height ? board.bottom - height : Math.min(0, headingTop);
-      if (offset) window.scrollBy({ top: offset, behavior: "instant" });
-    } else {
-      (board.height <= height ? boardRegion : openingHeader.current)?.scrollIntoView({ block: "nearest" });
-    }
-  }, []);
+  const exerciseViewport = useRef(null);
   const feedback = line.feedback;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
@@ -341,7 +325,7 @@ export function OpeningLineBoard({
   }, {
     pauseMs: playbackDelayMs ?? openingPause.min, overlay, blocked,
     onStep: step => {
-      alignOpeningBoard();
+      exerciseViewport.current?.align();
       if (step.move) sounds.play(moveCue(step.move, new Chess(step.fen),
         step.move.color === card.color[0] ? "move-self" : "move-opponent"));
     },
@@ -353,25 +337,6 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     if (held) sounds.cancel();
   }, [held, sounds]);
-  useLayoutEffect(() => {
-    const boardRegion = openingBoardRegion.current;
-    if (locked || !boardRegion || document.hidden) return;
-    alignOpeningBoard();
-    // A delayed repertoire label can resize the heading without resizing the board.
-    const keepBoardVisible = () => {
-      if (!document.hidden) alignOpeningBoard();
-    };
-    const observer = new ResizeObserver(keepBoardVisible);
-    observer.observe(boardRegion);
-    if (openingHeader.current) observer.observe(openingHeader.current);
-    const viewport = window.visualViewport;
-    viewport?.addEventListener("resize", keepBoardVisible);
-    return () => {
-      observer.disconnect();
-      viewport?.removeEventListener("resize", keepBoardVisible);
-    };
-  }, [alignOpeningBoard, locked, line.revision]);
-
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || blocked || held || moving ||
         auto.current === line.revision) return;
@@ -421,12 +386,12 @@ export function OpeningLineBoard({
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
     disabled={blocked || held || animating || motion.queued}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
-  const context = <div className="opening-board-heading" ref={openingHeader}>
+  const context = <div className="opening-board-heading">
     <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
     <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
   </div>;
-  return <ExerciseLayout label="Study" top={heading} context={context}
-    board={<div ref={openingBoardRegion}>{board}</div>}
+  return <ExerciseLayout label="Study" top={heading} context={context} board={board}
+    viewportRef={exerciseViewport} viewportPaused={locked} viewportRevision={line.revision}
     boardNote={<details className="opening-game-help">
       <summary>Looking for a game miss?</summary>
       <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>

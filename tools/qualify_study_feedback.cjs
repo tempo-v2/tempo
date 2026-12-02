@@ -1991,19 +1991,64 @@ const cases = [
     ["study_tactic_board_short_iphone", { width: 393, height: 640 }],
     ["study_tactic_board_short_landscape", { width: 667, height: 320 }],
     ["study_tactic_board_short_window", { width: 460, height: 420 }],
-  ].map(([name, viewport]) => [name, async (browser, surface) => {
+    ["study_tactic_after_opening_short_landscape", { width: 667, height: 320 }, true],
+    ["study_tactic_after_opening_short_window", { width: 460, height: 420 }, true],
+  ].map(([name, viewport, fromOpening]) => [name, async (browser, surface) => {
     const card = single();
-    await mounted(browser, surface, { card, posts: {
+    const previous = openingCard(new Chess().fen());
+    const afterE4 = new Chess(previous.fen);
+    play(afterE4, "e2e4");
+    const completed = { ...previous, fen: afterE4.fen(), legal: [],
+      opening: { ...previous.opening, prompts: 1, revision: 1, phase: "complete", role: null, assessment: 21,
+        feedback: { before: previous.fen, correct: true, moves: ["e2e4"], shown: null, rating: "Good" } } };
+    await mounted(browser, surface, { card: fromOpening ? completed : card, posts: {
+      "/api/study/opening-line": (route, intent) => route.fulfill({ json: { ...intent, view: null } }),
+      "/api/study/next": route => route.fulfill({ json: card }),
       "/api/study/answer": route => route.fulfill({ json: singleResult() }),
     } }, async ({ page, writes }) => {
       await boardMatches(page, new Chess(card.fen));
+      if (fromOpening) await status(page, "Practiced e4").waitFor();
       await assertStudyBoardFits(page);
       await button(page, "Reveal answer").tap();
       await status(page, "Again").waitFor();
       await assertStudyBoardFits(page);
-      assert.equal(writes.length, 1);
+      const handoff = fromOpening ? ["/api/study/opening-line", "/api/study/next"] : [];
+      assert.deepEqual(writes.map(([path]) => path), [...handoff, "/api/study/answer"]);
     });
   }, viewport]),
+  ...["opening", "tactic"].map(kind => [`study_${kind}_board_with_add_more`, async (browser, surface) => {
+    const game = new Chess();
+    const card = kind === "opening" ? openingCard(game.fen()) : single();
+    await mounted(browser, surface, { card }, async ({ page, writes }) => {
+      await boardMatches(page, new Chess(card.fen));
+      const addMore = button(page, "Add more").and(page.locator(":enabled"));
+      await addMore.waitFor();
+      const closed = await assertStudyBoardFits(page);
+      await addMore.tap();
+      const form = page.getByRole("form", { name: "Add cards for today" });
+      const input = form.getByLabel("Extra cards today");
+      await input.waitFor();
+      await page.waitForFunction(previousWidth => document.querySelector("cg-board").getBoundingClientRect().width <
+        previousWidth, closed[0].width);
+      await assertStudyBoardFits(page);
+      const submit = button(page, "Add cards");
+      await submit.and(page.locator(":enabled")).waitFor();
+      const submitBox = await submit.boundingBox();
+      assert.ok(submitBox.y >= 0 && submitBox.y + submitBox.height <= 640, "The add-cards controls fit above the board");
+      await input.focus();
+      await input.fill("2");
+      await page.setViewportSize({ width: 393, height: 450 });
+      assert.equal(await input.evaluate(element => document.activeElement === element), true, "A keyboard-sized viewport preserves focus");
+      assert.equal(await input.inputValue(), "2");
+      await page.setViewportSize({ width: 393, height: 640 });
+      await addMore.tap();
+      await form.waitFor({ state: "detached" });
+      await page.waitForFunction(previousWidth => document.querySelector("cg-board").getBoundingClientRect().width ===
+        previousWidth, closed[0].width);
+      await assertStudyBoardFits(page);
+      assert.deepEqual(writes, []);
+    });
+  }, { width: 393, height: 640 }]),
   ...["play", "advance", "current", "current_unlabelled"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "recall");
