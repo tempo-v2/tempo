@@ -188,7 +188,7 @@ async fn forward<T: serde::de::DeserializeOwned>(
     mut request: wire::EngineRequest,
     deadline: Instant,
 ) -> Result<T, wire::QuickRootsReply> {
-    use wire::QuickRootsReply::{Busy, Invalid, Malformed, TimedOut, Unavailable};
+    use wire::QuickRootsReply::{Busy, Invalid, TimedOut, Unavailable};
 
     let endpoint = endpoint.ok_or(Unavailable {})?;
     let _permit = SLOT.try_acquire().map_err(|_| Busy {})?;
@@ -210,17 +210,60 @@ async fn forward<T: serde::de::DeserializeOwned>(
         if message.len() > wire::ENGINE_REQUEST_BYTES {
             return Err(Invalid {});
         }
-        stream
-            .write_all(&message)
-            .await
-            .map_err(|_| Unavailable {})?;
-        wire::read::<T>(&mut stream)
-            .await
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidData if error.get_ref().is_some() => Malformed {},
-                _ => Unavailable {},
-            })
+        exchange(&mut stream, &message).await
     })
     .await
     .map_err(|_| TimedOut {})?
+}
+
+async fn exchange<T: serde::de::DeserializeOwned>(
+    stream: &mut UnixStream,
+    request: &[u8],
+) -> Result<T, wire::QuickRootsReply> {
+    use wire::QuickRootsReply::{Busy, Malformed, Unavailable};
+
+    let sent = stream.write_all(request).await;
+    let mut reply = Vec::new();
+    let received = wire::read_frame(stream, &mut reply).await;
+    // The companion can reject a connection before reading a request. Its
+    // complete Busy reply can arrive even when this write sees a closed peer.
+    if reply == wire::ENGINE_BUSY_FRAME
+        && matches!(
+            received.as_ref().map_err(|error| error.kind()),
+            Ok(()) | Err(io::ErrorKind::ConnectionReset)
+        )
+    {
+        return Err(Busy {});
+    }
+    sent.map_err(|_| Unavailable {})?;
+    received.map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => Malformed {},
+        _ => Unavailable {},
+    })?;
+    serde_json::from_slice(&reply).map_err(|_| Malformed {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_complete_busy_survives_a_closed_request_stream() {
+        for (reply, status) in [
+            (wire::ENGINE_BUSY_FRAME, "busy"),
+            (br#"{"status":"busy""#.as_slice(), "unavailable"),
+            (br#"{"status":"timed_out"}"#.as_slice(), "unavailable"),
+            (b"".as_slice(), "unavailable"),
+        ] {
+            let (mut client, mut companion) = UnixStream::pair().unwrap();
+            companion.write_all(reply).await.unwrap();
+            drop(companion);
+            let rejection =
+                match exchange::<wire::QuickRootPairReply>(&mut client, b"request\n").await {
+                    Ok(_) => panic!("A closed request stream returned a normal reply"),
+                    Err(rejection) => rejection,
+                };
+            assert_eq!(serde_json::to_value(rejection).unwrap()["status"], status);
+        }
+    }
 }

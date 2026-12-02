@@ -12,7 +12,7 @@ use std::{
 };
 use tempo_stockfish_analysis::{Analysis, Coverage, Error, Options, Request, Stockfish};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
     time::{Instant, sleep, timeout, timeout_at},
@@ -20,6 +20,7 @@ use tokio::{
 use wire::{Failure, Request as Message, Work};
 
 const ENGINE_HANDSHAKE: Duration = Duration::from_millis(250);
+const BUSY_DELIVERY: Duration = Duration::from_millis(25);
 const QUICK_CLEANUP_MARGIN: Duration = Duration::from_millis(50);
 
 async fn request(path: &Path, message: &Message) -> Result<Value> {
@@ -64,10 +65,14 @@ async fn report(path: &Path) -> Result<()> {
 }
 
 async fn turn(path: &Path, engine: &Stockfish, admission: &Semaphore) -> Result<bool> {
-    let permit = admission.acquire().await?;
     let mut reply = request(path, &Message::Next).await?;
     accepted(&reply)?;
     let Some(work) = serde_json::from_value::<Option<Work>>(reply["work"].take())? else {
+        return Ok(false);
+    };
+    // Next is a read-only discovery operation. Only actual analysis can
+    // occupy the shared physical slot, and work remains visible on a later turn.
+    let Ok(permit) = admission.try_acquire() else {
         return Ok(false);
     };
     let evidence = engine
@@ -412,6 +417,40 @@ fn wire_score(score: &tempo_stockfish_analysis::Score) -> wire::Score {
     }
 }
 
+async fn reject_busy(mut stream: impl AsyncWrite + Unpin, accepted_at: Instant) -> Result<()> {
+    // All engine reply types decode this status. The caller owns the stream
+    // and drops it on disconnect, expiry or cancellation.
+    timeout_at(
+        accepted_at + BUSY_DELIVERY,
+        wire::send(&mut stream, &wire::EngineReply::Busy),
+    )
+    .await??;
+    Ok(())
+}
+
+async fn accept_engine(
+    listener: UnixListener,
+    engine: Stockfish,
+    admission: std::sync::Arc<Semaphore>,
+    connections: std::sync::Arc<Semaphore>,
+) {
+    while let Ok((stream, _)) = listener.accept().await {
+        let accepted_at = Instant::now();
+        let Ok(connection) = connections.clone().try_acquire_owned() else {
+            // At most one rejection is in flight. This socket never
+            // takes a handshake or engine permit.
+            let _ = reject_busy(stream, accepted_at).await;
+            continue;
+        };
+        let engine = engine.clone();
+        let admission = admission.clone();
+        tokio::spawn(async move {
+            let _connection = connection;
+            let _ = serve_engine(stream, &engine, &admission, accepted_at).await;
+        });
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -449,20 +488,7 @@ async fn main() -> Result<()> {
                     // One running request and one bounded handshake can coexist.
                     // A new caller never waits behind search or physical cancellation.
                     let connections = std::sync::Arc::new(Semaphore::new(2));
-                    while let Ok((stream, _)) = listener.accept().await {
-                        let accepted_at = Instant::now();
-                        let Ok(connection) = connections.clone().try_acquire_owned() else {
-                            // Both private analysis protocols share this typed outcome.
-                            let _ = stream.try_write(br#"{"status":"busy"}"#);
-                            continue;
-                        };
-                        let engine = engine.clone();
-                        let admission = admission.clone();
-                        tokio::spawn(async move {
-                            let _connection = connection;
-                            let _ = serve_engine(stream, &engine, &admission, accepted_at).await;
-                        });
-                    }
+                    accept_engine(listener, engine, admission, connections).await;
                 });
             }
             Err(error) => eprintln!("Opening analysis unavailable: {error:#}"),
@@ -512,6 +538,179 @@ mod tests {
         );
         serving.unwrap();
         reply
+    }
+
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        blocked: bool,
+        stay_blocked: bool,
+        shutdown: bool,
+    }
+
+    impl AsyncWrite for ShortWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            use std::task::Poll::*;
+            if self.stay_blocked && !self.bytes.is_empty() {
+                return Pending;
+            }
+            self.blocked = !self.blocked;
+            if self.blocked {
+                cx.waker().wake_by_ref();
+                return Pending;
+            }
+            let count = bytes.len().min(3);
+            self.bytes.extend_from_slice(&bytes[..count]);
+            Ready(Ok(count))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.shutdown = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_reply_retries_short_writes_and_would_block() {
+        let mut stream = ShortWriter {
+            bytes: Vec::new(),
+            blocked: false,
+            stay_blocked: false,
+            shutdown: false,
+        };
+        reject_busy(&mut stream, Instant::now()).await.unwrap();
+        assert!(stream.shutdown);
+        assert!(matches!(
+            serde_json::from_slice(&stream.bytes).unwrap(),
+            wire::QuickRootPairReply::Failure(wire::QuickRootsReply::Busy {})
+        ));
+        assert!(matches!(
+            serde_json::from_slice(&stream.bytes).unwrap(),
+            wire::ReplyComparison::Busy
+        ));
+        assert!(matches!(
+            serde_json::from_slice(&stream.bytes).unwrap(),
+            wire::EngineReply::Busy
+        ));
+    }
+
+    #[tokio::test]
+    async fn busy_reply_bounds_stall_and_can_be_cancelled() {
+        let mut stream = ShortWriter {
+            bytes: Vec::new(),
+            blocked: false,
+            stay_blocked: true,
+            shutdown: false,
+        };
+        let error = reject_busy(&mut stream, Instant::now()).await.unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(stream.bytes.len(), 3);
+        assert!(!stream.shutdown);
+
+        // Dropping the accept loop during rejection drops its inline writer.
+        stream.bytes.clear();
+        stream.blocked = true;
+        let mut pending = Box::pin(reject_busy(&mut stream, Instant::now()));
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("stalled rejection completed: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(pending);
+        assert_eq!(stream.bytes.len(), 3);
+        assert!(!stream.shutdown);
+    }
+
+    #[tokio::test]
+    async fn discovery_holds_no_physical_engine_permit() {
+        let socket = std::env::temp_dir().join(format!("tempo-discovery-{}", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let admission = Semaphore::new(1);
+        let engine = Stockfish::new("/nonexistent/stockfish".into());
+        let (work, observed) = tokio::join!(turn(&socket, &engine, &admission), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                wire::read(&mut stream).await.unwrap(),
+                Message::Next
+            ));
+            let permits = admission.available_permits();
+            wire::send(&mut stream, &serde_json::json!({"status":"ok","work":null}))
+                .await
+                .unwrap();
+            permits
+        });
+        assert!(!work.unwrap());
+        assert_eq!(observed, 1);
+        fs::remove_file(socket).unwrap();
+    }
+
+    #[tokio::test]
+    async fn saturated_listener_rejects_and_recovers_after_disconnect() {
+        use tokio::io::AsyncWriteExt;
+        let socket = std::env::temp_dir().join(format!("tempo-busy-{}", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let admission = std::sync::Arc::new(Semaphore::new(1));
+        let connections = std::sync::Arc::new(Semaphore::new(2));
+        let running = admission.try_acquire().unwrap();
+        let occupied = connections.try_acquire_many(2).unwrap();
+        let task = tokio::spawn(accept_engine(
+            listener,
+            Stockfish::new("/nonexistent/stockfish".into()),
+            admission.clone(),
+            connections.clone(),
+        ));
+
+        drop(UnixStream::connect(&socket).await.unwrap());
+        let mut client = UnixStream::connect(&socket).await.unwrap();
+        let reply = timeout(ENGINE_HANDSHAKE, wire::read(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, wire::EngineReply::Busy));
+        assert_eq!(admission.available_permits(), 0);
+        drop(occupied);
+
+        // A parsed request still uses the same physical engine admission.
+        let request = wire::EngineRequest {
+            fen: "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1".into(),
+            mode: wire::EngineMode::QuickRoots {
+                remaining_ms: wire::QUICK_MAX_MILLIS,
+            },
+        };
+        let mut frame = serde_json::to_vec(&request).unwrap();
+        frame.push(b'\n');
+        let mut client = UnixStream::connect(&socket).await.unwrap();
+        client.write_all(&frame).await.unwrap();
+        let reply: wire::QuickRootsReply = timeout(ENGINE_HANDSHAKE, wire::read(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, wire::QuickRootsReply::Busy {}));
+        drop(running);
+
+        let mut client = UnixStream::connect(&socket).await.unwrap();
+        client.write_all(&frame).await.unwrap();
+        let reply: wire::QuickRootsReply = timeout(Duration::from_secs(2), wire::read(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, wire::QuickRootsReply::Unavailable {}));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        fs::remove_file(socket).unwrap();
     }
 
     #[tokio::test]

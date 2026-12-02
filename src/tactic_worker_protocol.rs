@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const LIMIT: usize = 64 * 1024;
 pub const ENGINE_REQUEST_BYTES: usize = 1024;
+pub const ENGINE_BUSY_FRAME: &[u8] = br#"{"status":"busy"}"#;
 pub const QUICK_MIN_DEPTH: u8 = 6;
 pub const QUICK_MAX_DEPTH: u8 = 12;
 pub const QUICK_MAX_MILLIS: u16 = 1500;
@@ -106,17 +107,22 @@ pub async fn read<T: serde::de::DeserializeOwned>(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<T> {
     let mut bytes = Vec::new();
-    stream
-        .take(LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await?;
+    read_frame(stream, &mut bytes).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub async fn read_frame(
+    stream: &mut (impl AsyncRead + Unpin),
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    stream.take(LIMIT as u64 + 1).read_to_end(bytes).await?;
     if bytes.len() > LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Tactic message exceeds byte limit",
         ));
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(())
 }
 
 pub async fn send<T: Serialize>(
