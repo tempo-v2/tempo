@@ -5,6 +5,7 @@ import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, fileText, readView, visibleRead } from "./api.js";
+import { useNotifications } from "./notifications.jsx";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -123,11 +124,20 @@ function decodeOpeningPreview(body) {
 }
 
 export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
+  const { notify, dismiss } = useNotifications();
+  const renameToast = useRef(null);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      dismiss(renameToast.current);
+    };
+  }, [dismiss]);
   const [selectedRepertoire, setSelectedRepertoire] = useState(null);
   const [rename, setRename] = useState(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState("");
-  const [renameNotice, setRenameNotice] = useState("");
   const [nameRefreshFailure, setNameRefreshFailure] = useState(null);
   const [nameRefresh, setNameRefresh] = useState(null);
   const list = useList(selectedRepertoire ? repertoirePath(selectedRepertoire) + "/lines" : null);
@@ -153,7 +163,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [color, setColor] = useState(fromGame?.color ?? "white");
   const [startingText, setStartingText] = useState("");
   const [ply, setPly] = useState(0);
-  const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [replyConflict, setReplyConflict] = useState(null);
   const [offlineDraft, setOfflineDraft] = useState(null);
@@ -173,7 +182,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     const played = play(board, move);
     sounds.play(moveCue(played, board));
     editDraft({ ...draft, moves: [...draft.moves, move] });
-    setNotice("");
+
   }
 
   function cancelSource() {
@@ -212,7 +221,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setDestination({ id: source.repertoire_id, color: source.color,
       example_line: source.repertoire_example ?? source.name });
     setError("");
-    setNotice("");
+
     setOpening(null);
   }
   function resetDraft(next) {
@@ -249,7 +258,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       setDraft({ ...draft, ...route, start_at: useExistingMoves ? 0 : route.moves.length });
       setOpening(null);
       setUncoveredReply(undefined);
-      setNotice(useExistingMoves && route.moves.length ? "Moves loaded." : "Position loaded. Play your continuation.");
+      notify(useExistingMoves && route.moves.length ? "Moves loaded." : "Position loaded. Play your continuation.");
     } catch (error) {
       if (!request.signal.aborted) setError(error.message);
     } finally {
@@ -262,7 +271,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     cancelSource();
     setError("");
     setReplyConflict(null);
-    setNotice("");
+
     setBusy(true);
     setOfflineDraft(null);
     const request = {
@@ -272,7 +281,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     try {
       await api("openings", request);
       setCreating(true);
-      setNotice("Line is in your repertoire. New responses enter the next daily queue.");
+      notify("Line is in your repertoire. New responses enter the next daily queue.");
       setSavedRevision(revision => revision + 1);
       onSaved();
       await list.load();
@@ -320,7 +329,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setError("");
     try {
       await deliverLineEdit(pendingEdit);
-      setNotice(pendingEdit.name + " saved.");
+      notify(pendingEdit.name + " saved.");
       setOpening(null);
       list.load();
       onSaved();
@@ -331,7 +340,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   }
   function openEditor(line) {
     cancelSource();
-    setNotice("");
+
     setError("");
     setEditing(line);
   }
@@ -355,7 +364,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     onReload={() => { setEditing(null); setOpening(null); list.load(); }}
     onSaved={updated => {
-      setNotice(updated.name + " saved.");
+      notify(updated.name + " saved.");
       setEditing(null);
       setOpening(updated);
       setPly(updated.route.moves.length);
@@ -369,15 +378,15 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     cancelSource();
     setOpening(null);
     setDraftPaused(creating);
-    setNotice("");
+
     setError("");
     setRename(null);
-    setRenameNotice("");
+    dismiss(renameToast.current);
     setRenameError("");
     setSelectedRepertoire(entry ? { ...entry, key: repertoireKey(entry) } : null);
   }
   function beginRename(entry) {
-    setRenameNotice("");
+    dismiss(renameToast.current);
     setRenameError("");
     setRename({ entry, name: entry.example_line });
   }
@@ -420,7 +429,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
         if (retry) refreshName(entry);
         else applyName(entry, result.name, result.revision);
         setRename(current => current && repertoireKey(current.entry) === repertoireKey(entry) ? null : current);
-        setRenameNotice(retry ? `Rename confirmed for “${result.name}”.`
+        if (mounted.current) renameToast.current = notify(retry
+          ? `Rename confirmed for “${result.name}”.`
           : `Repertoire renamed to “${result.name}”.`);
       } else {
         setRenameError(result.status === "invalid"
@@ -442,7 +452,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     </div>
   </form>;
   const savedLines = <section aria-label={selectedBook ? "Saved repertoire lines" : "Repertoires"} className="saved-repertoire-lines">
-    {renameNotice && <p role="status">{renameNotice}</p>}
     {renameError && <p className="error" role="alert">{renameError}</p>}
     {nameRefreshFailure && <p className="error" role="alert">Could not refresh the current repertoire name.{" "}
       <button onClick={() => refreshName(nameRefreshFailure)}>Retry name refresh</button></p>}
@@ -462,7 +471,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       <h3 tabIndex={-1} ref={savedHeading}>Saved lines</h3>
       <ul className="items">{list.rows.map((line) => <li key={line.id}>
         <button aria-pressed={opening?.id === line.id}
-          onClick={() => { cancelSource(); setNotice(""); setError(""); focusReplay.current = opening?.id !== line.id; setOpening(line); setPly(0); }}>
+          onClick={() => { cancelSource();  setError(""); focusReplay.current = opening?.id !== line.id; setOpening(line); setPly(0); }}>
           {line.name}</button>
         <button disabled={Boolean(pendingEdit)} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
         <LinePreview route={line.route} />
@@ -492,7 +501,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       cancelSource();
       setOpening(null);
       setCreating(true);
-      setNotice("");
+
       resetDraft(initial);
       setUncoveredReply(undefined);
       setStartingText("");
@@ -504,7 +513,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   </section>;
   const draftControls = <div className="controls">
     <button disabled={draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
-    <button onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new"); setNotice(""); }}>Start over</button>
+    <button onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new");  }}>Start over</button>
     <span>{draft.moves.length - draft.start_at} continuation plies</span>
   </div>;
   return <section aria-label="Openings"><h1>Openings</h1>
@@ -581,7 +590,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
               cancelSource();
               setCreating(false);
               setDraftPaused(false);
-              setNotice("");
+
               setError("");
               setReplyConflict(null);
               setOfflineDraft(null);
@@ -597,7 +606,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           </details>
         </div>
         {savedLines}
-        {notice && <p role="status">{notice}</p>}
         {error && <p className="error" role="alert">{error}</p>}
       </div>
     </div>

@@ -2,6 +2,7 @@ import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { api, readView, visibleRead } from "./api.js";
 import { pieceGlideRange } from "./piece_glide.js";
 import { openingPause } from "./opening_playback.js";
+import { useNotifications } from "./notifications.jsx";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
@@ -19,8 +20,8 @@ export function Settings({ sounds, pieceGlide, openingPlayback, privateAccess })
 }
 
 function InstallationSettings({ openingPlayback }) {
+  const { notify } = useNotifications();
   const [names, setNames] = useState({ chesscom: "", lichess: "" });
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [ready, setReady] = useState(false);
   const [readAttempt, retryRead] = useState(0);
@@ -46,8 +47,8 @@ function InstallationSettings({ openingPlayback }) {
       <h2 id="game-account-settings">Game accounts</h2>
       <form onSubmit={async (e) => {
         e.preventDefault();
-        setMessage(""); setError("");
-        try { await api("settings", names); setMessage("Saved."); }
+        setError("");
+        try { await api("settings", names); notify("Saved."); }
         catch (error) { setError(error.message); }
       }}>
         {["chesscom", "lichess"].map((provider) => <label key={provider}>{labels[provider]} username
@@ -55,7 +56,6 @@ function InstallationSettings({ openingPlayback }) {
         </label>)}
         <button className="primary" disabled={!ready}>Save settings</button>
       </form>
-      {message && <p role="status">{message}</p>}
       {readError && <p className="error" role="alert">{readError}{" "}
         <button onClick={() => retryRead((n) => n + 1)}>Retry usernames</button></p>}
       {error && <p className="error" role="alert">{error}</p>}
@@ -65,9 +65,9 @@ function InstallationSettings({ openingPlayback }) {
 }
 
 function TimingSetting({ label, description, range, value, save, saving = false, readError, reload }) {
+  const { notify } = useNotifications();
   const id = React.useId();
   const [draft, setDraft] = useState(null);
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const selected = draft ?? value;
   const canSave = value !== null && !saving && (selected !== value || Boolean(error));
@@ -75,12 +75,11 @@ function TimingSetting({ label, description, range, value, save, saving = false,
   async function submit(event) {
     event.preventDefault();
     if (!canSave) return;
-    setMessage("");
     setError("");
     try {
       await save(selected);
       setDraft(null);
-      setMessage("Saved.");
+      notify("Saved.");
     } catch (failure) {
       setError(failure.message);
     }
@@ -96,14 +95,12 @@ function TimingSetting({ label, description, range, value, save, saving = false,
           aria-valuetext={selected === null ? "Loading" : selected + " milliseconds"}
           disabled={value === null || saving} onChange={(event) => {
             setDraft(event.target.valueAsNumber);
-            setMessage("");
             setError("");
           }} />
         <output htmlFor={id}>{selected === null ? "Loading…" : selected + " ms"}</output>
       </div>
       <button className="primary" disabled={!canSave}>Save {label.toLowerCase()}</button>
     </form>
-    {message && <p role="status">{message}</p>}
     {readError && <p className="error" role="alert">{readError}{" "}
       <button onClick={reload}>Reload {label.toLowerCase()}</button></p>}
     {error && <p className="error" role="alert">{error}</p>}
@@ -192,8 +189,8 @@ function BookMissSettings() {
 }
 
 function DailyQueueSettings() {
+  const { notify } = useNotifications();
   const [settings, setSettings] = useState(null);
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -213,11 +210,10 @@ function DailyQueueSettings() {
   async function save(event) {
     event.preventDefault();
     setSaving(true);
-    setMessage("");
     setError("");
     try {
       setSettings(await api("settings/new-openings", settings));
-      setMessage("Daily queue settings saved.");
+      notify("Daily queue settings saved.");
     } catch (error) {
       setError(error.message);
     } finally {
@@ -251,7 +247,6 @@ function DailyQueueSettings() {
       <small>Limits and order apply to the next study day. Pausing takes effect immediately for uncommitted new openings.</small>
       <button className="primary" disabled={saving}>Save daily queue settings</button>
     </form>}
-    {message && <p role="status">{message}</p>}
     {readError && <p className="error" role="alert">{readError}{" "}
       <button onClick={() => retryRead((n) => n + 1)}>Retry daily queue settings</button></p>}
     {error && <p className="error" role="alert">{error}</p>}
