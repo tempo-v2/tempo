@@ -13,13 +13,23 @@ import {
   checkRenameRecovery, deliverRename, repertoirePath, retryRenameCleanup, trimmedRepertoireName, usePendingRename,
 } from "./repertoire_name.js";
 
+const repertoireLinesPath = book => repertoirePath(book) + "/lines";
+
 export function useList(endpoint) {
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [more, setMore] = useState(false);
   const controller = useRef(null);
-  const load = useCallback((append = false) => controller.current?.(append), []);
+  const activeEndpoint = useRef(endpoint);
+  useLayoutEffect(() => { activeEndpoint.current = endpoint; }, [endpoint]);
+  const load = useCallback((append = false) => {
+    const current = controller.current;
+    if (current && current.endpoint === activeEndpoint.current) return current.read(append);
+  }, []);
+  const refresh = useCallback(expected => {
+    if (expected === activeEndpoint.current) return load();
+  }, [load]);
 
   useEffect(() => {
     if (!endpoint) return;
@@ -65,7 +75,7 @@ export function useList(endpoint) {
         void read();
       }
     }
-    controller.current = read;
+    controller.current = { endpoint, read };
     document.addEventListener("visibilitychange", visibilityChanged);
     void read();
     return () => {
@@ -76,7 +86,7 @@ export function useList(endpoint) {
     };
   }, [endpoint]);
   const current = endpoint && result?.endpoint === endpoint;
-  return { rows: current ? result.rows : [], busy, more: Boolean(current && more), error, load };
+  return { rows: current ? result.rows : [], busy, more: Boolean(current && more), error, load, refresh };
 }
 
 export function More({ list }) {
@@ -143,7 +153,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [renameError, setRenameError] = useState("");
   const [nameRefreshFailure, setNameRefreshFailure] = useState(null);
   const [nameRefresh, setNameRefresh] = useState(null);
-  const list = useList(selectedRepertoire ? repertoirePath(selectedRepertoire) + "/lines" : null);
+  const list = useList(selectedRepertoire ? repertoireLinesPath(selectedRepertoire) : null);
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
   } : initial);
@@ -217,6 +227,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setCreating(true);
     setDraftPaused(false);
     setUncoveredReply(undefined);
+    setStartingText("");
     const branching = branchAt !== undefined;
     editDraft(branching ? {
       ...source.route, moves: source.route.moves.slice(0, branchAt), start_at: branchAt,
@@ -283,22 +294,29 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       name, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
     };
+    let result;
     try {
-      await api("openings", request);
-      setCreating(true);
-      notify("Line is in your repertoire. New responses enter the next daily queue.");
-      setSavedRevision(revision => revision + 1);
-      onSaved();
-      await list.load();
-      if (destination === "new") loadRepertoires();
+      result = await api("openings", request);
     } catch (error) {
       setDraftError(error.message);
       if (typeof error.replies?.saved === "string" && typeof error.replies?.proposed === "string") {
         setReplyConflict(error.replies);
       }
       if (error.code === "content_over_budget") setOfflineDraft(request);
+      return;
+    } finally { setBusy(false); }
+    setCreating(true);
+    notify("Line is in your repertoire. New responses enter the next daily queue.");
+    setSavedRevision(revision => revision + 1);
+    onSaved();
+    if (request.destination.kind === "new") loadRepertoires();
+    refreshSavedRepertoire(result?.repertoire);
+  }
+
+  function refreshSavedRepertoire(scope) {
+    if (typeof scope?.id === "string" && scope.id && ["white", "black"].includes(scope.color)) {
+      list.refresh(repertoireLinesPath(scope));
     }
-    finally { setBusy(false); }
   }
   const [dataset, setDataset] = useState(null);
   const [contextFailure, setContextFailure] = useState("");
@@ -333,17 +351,15 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const pendingRename = renameRecovery.entry;
   const lineEditBlocked = lineEditRecovery.kind !== "empty";
   const renameBlocked = renameRecovery.kind !== "empty";
-  const visibleLines = useRef(list.rows);
-  useLayoutEffect(() => { visibleLines.current = list.rows; }, [list.rows]);
   async function retryLineEdit() {
     const lineId = pendingEdit.command.line_id;
     setBusy(true);
     setLineEditError("");
     try {
-      await deliverLineEdit(pendingEdit);
+      const result = await deliverLineEdit(pendingEdit);
       notify(pendingEdit.name + " saved.");
       setOpening(current => current?.id === lineId ? null : current);
-      if (visibleLines.current.some(line => line.id === lineId)) list.load();
+      refreshSavedRepertoire(result.repertoire);
       onSaved();
     } catch (problem) {
       setLineEditError(problem.message);
@@ -370,13 +386,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     if (!desktop) replayHeading.current?.focus();
   }, [desktop, opening, ply]);
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
-    onReload={() => { setEditing(null); setOpening(null); list.load(); }}
+    onReload={() => {
+      setEditing(null);
+      setOpening(null);
+      refreshSavedRepertoire({ id: editing.repertoire_id, color: editing.color });
+    }}
     onSaved={updated => {
       notify(updated.name + " saved.");
       setEditing(null);
       setOpening(updated);
       setPly(updated.route.moves.length);
-      list.load();
+      refreshSavedRepertoire(updated.repertoire);
       setSavedRevision(revision => revision + 1);
       onSaved();
     }} />;
@@ -620,7 +640,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
               cancelSource();
               setCreating(false);
               setDraftPaused(false);
-
+              setStartingText("");
               setDraftError("");
               setReplyConflict(null);
               setOfflineDraft(null);

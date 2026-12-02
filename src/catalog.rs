@@ -927,7 +927,7 @@ pub fn apply_opening_batch(
     }
     ensure!(end > offset, OverBudget);
     let next = (end < plan.cards.len()).then_some(end);
-    let id = apply_opening_cards(
+    let (id, _) = apply_opening_cards(
         db,
         plan,
         Some(repertoire),
@@ -955,6 +955,7 @@ pub fn apply_opening(
         &plan.cards,
         true,
     )
+    .map(|(id, _)| id)
 }
 
 pub(super) fn apply_edited_line(
@@ -971,6 +972,7 @@ pub(super) fn apply_edited_line(
         &plan.cards,
         true,
     )
+    .map(|(id, _)| id)
 }
 
 /// Schema 17's hash is retained for completed Gaps batch prefixes. PGN
@@ -1031,7 +1033,7 @@ fn apply_opening_cards(
     budget: Option<usize>,
     cards: &[OpeningCard],
     finish_line: bool,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let (id, repertoire) = opening_destination(db, plan, inherited_book)?;
     let new_choice = inherited_book.is_none()
         && !db.query_row(
@@ -1147,7 +1149,19 @@ fn apply_opening_cards(
     if let Some(limit) = budget {
         ensure!(db.total_changes() - before <= limit as u64, OverBudget);
     }
-    Ok(id)
+    Ok((id, repertoire))
+}
+
+#[derive(Serialize)]
+pub(crate) struct RepertoireScope {
+    pub(crate) id: String,
+    pub(crate) color: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SavedOpening {
+    pub(crate) id: String,
+    pub(crate) repertoire: RepertoireScope,
 }
 
 #[derive(Deserialize)]
@@ -1163,7 +1177,7 @@ pub(crate) fn apply_opening_in_destination(
     destination: Option<&OpeningDestination>,
     source: Option<&str>,
     online: bool,
-) -> Result<String> {
+) -> Result<SavedOpening> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let repertoire = match (destination, source) {
         (Some(OpeningDestination::Existing { repertoire_id }), None) => {
@@ -1174,9 +1188,22 @@ pub(crate) fn apply_opening_in_destination(
         (None, Some(source)) => Some(branch_repertoire(&tx, source, &plan.color)?),
         (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
     };
-    let id = apply_opening(&tx, plan, repertoire.as_deref(), online)?;
+    let (id, repertoire) = apply_opening_cards(
+        &tx,
+        plan,
+        repertoire.as_deref(),
+        online.then_some(ONLINE_WRITE_LIMIT),
+        &plan.cards,
+        true,
+    )?;
     tx.commit()?;
-    Ok(id)
+    Ok(SavedOpening {
+        id,
+        repertoire: RepertoireScope {
+            id: repertoire,
+            color: plan.color.clone(),
+        },
+    })
 }
 
 pub fn save_opening(

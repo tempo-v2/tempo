@@ -388,6 +388,11 @@ async function journey(browser, name, mobile) {
         if (!await source.isVisible()) await page.getByText("Start from PGN or FEN", { exact: true }).click();
         assert.equal(await source.inputValue(), "1. Nf3 d5 *");
         await button(page, "Discard line draft").click();
+        await button(page, "Black repertoire").click();
+        await button(page, "Branch here").click();
+        await page.getByText("Start from PGN or FEN", { exact: true }).click();
+        assert.equal(await source.inputValue(), "", "A new branch must not inherit source text from a discarded draft");
+        await button(page, "Discard line draft").click();
         assert.deepEqual((await api(scoped + "/lines")).map(({ repertoire_example, ...line }) => line), savedLines);
         await page.reload();
         await button(page, "Openings").click();
@@ -409,6 +414,65 @@ print('null')`, [black.id]);
         assert.ok(!forbidden.includes("/api/openings"));
         assert.deepEqual(commands, []);
         assert.deepEqual(snapshot(database), before);
+
+        sqlite(database, `con.execute("UPDATE openings SET canonical_route=route WHERE id=?",v)
+print('null')`, [black.id]);
+        if (mobile) await button(page, "Back to saved lines").click();
+        else {
+          await button(page, "All repertoires").click();
+          await button(page, "Browse moves in Italian repertoire (white)").click();
+        }
+        async function authorDraft(lineName, pgn) {
+          await button(page, "Add a line").click();
+          await page.getByLabel("Line name (required)").fill(lineName);
+          await page.getByText("Start from PGN or FEN", { exact: true }).click();
+          await page.getByLabel("Opening PGN or FEN").fill(pgn);
+          await button(page, "Use these moves as the line").click();
+        }
+        await authorDraft("Saved in White while browsing Black", "1. e4 c6 2. d4 *");
+        await button(page, "All repertoires").click();
+        await button(page, "Browse moves in Black repertoire (black)").click();
+        await button(page, "Black repertoire").waitFor();
+        await button(page, "Resume line draft").click();
+        assert.equal(await page.getByRole("combobox", { name: /^Repertoire/ }).inputValue(), white.id + "/white");
+        const lineReads = [];
+        page.on("request", request => {
+          const pathname = new URL(request.url()).pathname;
+          if (pathname.endsWith("/lines")) lineReads.push(pathname);
+        });
+        await button(page, "Add line").click();
+        await page.getByText("Line is in your repertoire. New responses enter the next daily queue.").waitFor();
+        assert.ok((await api(scoped + "/lines")).some(line => line.name === "Saved in White while browsing Black"));
+        assert.deepEqual(lineReads, [], "Saving to the parked draft's destination must not reload another repertoire");
+        await button(page, "Discard line draft").click();
+        await button(page, "All repertoires").click();
+        await button(page, "Browse moves in Italian repertoire (white)").click();
+        await button(page, "Saved in White while browsing Black").waitFor();
+        await authorDraft("Saved in the visible White repertoire", "1. e4 e6 2. d4 *");
+        const beforeSaveReads = lineReads.length;
+        await button(page, "Add line").click();
+        await button(page, "Saved in the visible White repertoire").waitFor();
+        assert.deepEqual(lineReads.slice(beforeSaveReads), ["/api/" + scoped + "/lines"],
+          "Saving into the selected destination refreshes its addressed line list once");
+        await button(page, "Discard line draft").click();
+
+        sqlite(database, `con.execute("UPDATE openings SET archived=1 WHERE id=?",v)
+print('null')`, [white.id]);
+        await button(page, "All repertoires").click();
+        await button(page, "Browse moves in Italian repertoire (white)").click();
+        await button(page, "Saved in the visible White repertoire").waitFor();
+        await authorDraft("Context qualification", position(route).pgn());
+        await page.getByRole("combobox", { name: /^Repertoire/ }).selectOption("new");
+        const beforeReactivateReads = lineReads.length;
+        const reactivated = page.waitForResponse(response =>
+          response.request().method() === "POST" && response.url().endsWith("/api/openings"));
+        await button(page, "Save opening").click();
+        assert.deepEqual(await (await reactivated).json(),
+          { id: white.id, repertoire: { id: white.id, color: "white" } });
+        await button(page, "Context qualification").waitFor();
+        assert.deepEqual(lineReads.slice(beforeReactivateReads), ["/api/" + scoped + "/lines"],
+          "Explicit New can reactivate a root in the selected repertoire");
+        await button(page, "Discard line draft").click();
 
         await button(page, "All repertoires").click();
         await button(page, "Create a line").click();
@@ -601,7 +665,7 @@ print('null')`, [black.id]);
             await releaseEdit.promise;
             return intercepted.fulfill({ response });
           }
-          if (edits.length > 3) return intercepted.continue();
+          if (edits.length > 3 && edits.length !== 5) return intercepted.continue();
           assert.ok((await intercepted.fetch()).ok());
           await intercepted.abort("failed");
         });
@@ -678,11 +742,62 @@ print('null')`, [black.id]);
         await page.waitForFunction(key => localStorage.getItem(key) === null, editKey);
         await button(page, "Retry line edit cleanup").waitFor({ state: "hidden" });
         assert.equal(edits.length, 4);
+
+        // Hold a real predecessor page across recovery of an accepted edit.
+        // There are no A rows rendered when the retry's receipt arrives.
+        const formerPage = await api(bookPath + "/lines");
+        await button(page, "Edit line").click();
+        await page.getByLabel("Line moves").fill("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6");
+        await button(page, "Save changes").click();
+        await button(page, "Retry save").waitFor();
+        const heldPage = Promise.withResolvers();
+        const releaseHeldPage = Promise.withResolvers();
+        await context.route(path, async intercepted => {
+          heldPage.resolve();
+          await releaseHeldPage.promise;
+          await intercepted.fulfill({ json: formerPage });
+        }, { times: 1 });
+        const addressedReads = [];
+        page.on("request", request => {
+          if (new URL(request.url()).pathname === "/api/" + bookPath + "/lines") addressedReads.push(request.url());
+        });
+        await page.reload();
+        await button(page, "Openings").click();
+        await button(page, "Browse moves in Context qualification (white)").click();
+        const holdDeadline = setTimeout(() => heldPage.reject(Error("Addressed line page did not start")), 8000);
+        const recovered = page.waitForResponse(response =>
+          response.request().method() === "POST" && response.url().endsWith("/api/openings/edit"));
+        let addressedReceipt;
+        try {
+          await heldPage.promise;
+          await button(page, "Retry save").click();
+          addressedReceipt = await (await recovered).json();
+          assert.ok(addressedReceipt.id);
+          await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+        } finally {
+          clearTimeout(holdDeadline);
+          releaseHeldPage.resolve();
+        }
+        await button(page, "Context qualification").click();
+        assert.equal(await page.getByText("Position 0 of 6", { exact: true }).count(), 1,
+          "Recovering an edited line makes an older response for its repertoire ineligible");
+        assert.equal(addressedReads.length, 2);
+        assert.deepEqual(edits[4], edits[5]);
+        assert.deepEqual(addressedReceipt.repertoire, { id: repertoire.id, color: "white" });
+        const storedReceipt = () => sqlite(database, `print(con.execute(
+ "SELECT reply FROM gap_save_receipt WHERE json_extract(reply,'$.id')=? AND json_extract(reply,'$.revision')=?",
+ v).fetchone()[0])`, [addressedReceipt.id, addressedReceipt.revision]);
+        const originalReceipt = storedReceipt();
+        const { repertoire: address, ...receipt } = addressedReceipt;
+        assert.deepEqual(originalReceipt, receipt, "The transport address is absent from the durable receipt format");
+        assert.deepEqual(await api("openings/edit", edits[4]), addressedReceipt);
+        assert.deepEqual(storedReceipt(), originalReceipt);
+
         // The addressed dataset can conclusively reject a competing edit.
         const current = (await api(bookPath + "/lines"))[0];
         await button(page, "Edit line").click();
         await api("openings/edit", { dataset: current.dataset, line_id: current.id,
-          revision: current.revision, moves: [...current.route.moves, "a7a6"] });
+          revision: current.revision, moves: [...current.route.moves.slice(0, -1), "d7d6"] });
         await page.getByLabel("Line moves").fill("1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6");
         await button(page, "Save changes").click();
         await button(page, "Return to saved lines").waitFor();

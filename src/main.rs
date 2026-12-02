@@ -1641,6 +1641,7 @@ async fn main() -> Result<()> {
                         request.source_opening.as_deref(),
                         false,
                     )?
+                    .id
                 }
                 "gap" => {
                     println!(

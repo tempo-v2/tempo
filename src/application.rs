@@ -244,12 +244,17 @@ impl EditOpeningOperation {
             move || self.source.execute(input),
         )
         .await?;
-        command_json(self.save.execute(prepared).await.map_err(ApiError)?)
+        let scope = serde_json::json!(prepared.repertoire_scope());
+        let mut receipt = self.save.execute(prepared).await.map_err(ApiError)?;
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.insert("repertoire".into(), scope);
+        }
+        command_json(receipt)
     }
 }
 
 pub(super) struct SaveOpeningOperation {
-    save: Command<commands::OpeningSave, Value>,
+    save: Command<commands::OpeningSave, catalog::SavedOpening>,
     content_preparation: Arc<Semaphore>,
 }
 
