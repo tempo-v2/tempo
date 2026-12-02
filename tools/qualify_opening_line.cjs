@@ -35,7 +35,7 @@ const blackLabelCases = {
   "black-sicilian-label": ["Sicilian qualification", "c7c5"],
   "black-french-label": ["French qualification", "e7e6"],
 };
-const cases = [...Object.keys(blackLabelCases), "italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", "edit-line-shared", "repertoire-library", ...studyEditCases];
+const cases = [...Object.keys(blackLabelCases), "italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", "edit-line-shared", "edit-move-review", "repertoire-library", ...studyEditCases];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -127,7 +127,7 @@ async function fixture(name, mobile, run, binary = candidate) {
   const env = { ...process.env };
   delete env.TEMPO_LEAN_WEB_ORIGIN;
   delete env.TEMPO_LEAN_WEB_TAILSCALE_LOGIN;
-  const privateSurface = mobile && name !== "repertoire-library";
+  const privateSurface = mobile && !["repertoire-library", "edit-move-review"].includes(name);
   if (privateSurface) Object.assign(env, {
     TEMPO_LEAN_WEB_ORIGIN: "https://lean.example.ts.net:10000",
     TEMPO_LEAN_WEB_TAILSCALE_LOGIN: "owner@example.com",
@@ -171,7 +171,8 @@ async function fixture(name, mobile, run, binary = candidate) {
     const blackLabel = blackLabelCases[name];
     const blackArrival = name === "retained-arrival" || Boolean(blackLabel);
     if (blackArrival) await api("settings/opening-playback", { delay_ms: 750 });
-    const route = blackLabel ? ["e2e4", blackLabel[1]]
+    const route = name === "edit-move-review" ? [...piano.slice(0, 4), "d2d3", "g8f6", "f1e2", "f8e7", "e1g1"]
+      : blackLabel ? ["e2e4", blackLabel[1]]
       : blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy
       : studyEditCases.includes(name) && !sharedEditCases.includes(name) ? piano.slice(0, 7) : piano;
     const saved = await api("openings", {
@@ -179,6 +180,10 @@ async function fixture(name, mobile, run, binary = candidate) {
       color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
     });
     const bookPath = "openings/repertoires/" + encodeURIComponent(saved.id) + (blackArrival ? "/black" : "/white");
+    if (name === "edit-move-review") {
+      await run({ origin, api, database, route, bookPath, initial: snapshot(database) });
+      return;
+    }
     if (blackLabel) {
       const [otherName, reply] = Object.values(blackLabelCases).find(other => other !== blackLabel);
       await api("openings", { name: otherName, color: "black", route: { fen: "", moves: ["e2e4", reply] } });
@@ -465,6 +470,147 @@ async function journey(browser, name, mobile) {
       if (view?.kind === "opening" && view.activity_mode !== "opening_line") wrongViews.push(view);
     });
     try {
+      if (name === "edit-move-review") {
+        const [original] = await api(bookPath + "/lines");
+        const sibling = ["e2e4", "e7e5", "g1f3", "g8f6", "f1c4"];
+        await api("openings", {
+          name: "Petrov Bishop Setup", color: "white", route: { fen: "", moves: sibling },
+          destination: { kind: "existing", repertoire_id: original.repertoire_id },
+        });
+        const reviewBoard = position(route, 4);
+        const fen = reviewBoard.fen();
+        const castleFen = position(route, 8).fen();
+        const requests = { engine: 0, similarity: 0, masters: 0, edits: [] };
+        const heldEngine = Promise.withResolvers();
+        const castleEngineStarted = Promise.withResolvers();
+        const releaseCastle = Promise.withResolvers();
+        const castleClosed = Promise.withResolvers();
+        let castleCalls = 0;
+        const companion = net.createServer(socket => {
+          socket.setEncoding("utf8");
+          let message = "";
+          socket.on("error", () => {});
+          socket.on("data", async bytes => {
+            message += bytes;
+            if (!message.endsWith("\n")) return;
+            const request = JSON.parse(message);
+            if (request.fen === castleFen) {
+              if (++castleCalls === 1) {
+                socket.once("close", () => castleClosed.resolve());
+                castleEngineStarted.resolve();
+                await releaseCastle.promise;
+              }
+              if (!socket.destroyed) socket.end('{"status":"unavailable"}\n');
+              return;
+            }
+            const lines = reviewBoard.moves({ verbose: true }).map(({ lan }) => ({
+              first_move: lan, score: { kind: "centipawns", white: lan === "f1c4" ? 60 : lan === "d2d3" ? -8 : -50 },
+            }));
+            if (++requests.engine === 1) await heldEngine.promise;
+            if (socket.destroyed) return;
+            if (!("mode" in request)) {
+              return socket.end(JSON.stringify({ status: "ranked", first_moves: ["f1c4", "f1b5"] }) + "\n");
+            }
+            assert.deepEqual(request, { fen, mode: "line_review_roots" });
+            socket.end(JSON.stringify({ status: "evaluated", engine: "Stockfish", depth: 8, lines }) + "\n");
+          });
+        }).listen(path.join(path.dirname(database), "fixture.tq", "engine"));
+        await once(companion, "listening");
+        await page.route("**/api/openings/similar-moves", intercepted => {
+          if (intercepted.request().postDataJSON().fen !== castleFen) requests.similarity++;
+          return intercepted.continue();
+        });
+        await page.route("https://explorer.lichess.org/masters?*", async intercepted => {
+          const url = new URL(intercepted.request().url());
+          assert.equal(url.searchParams.get("topGames"), "0");
+          assert.equal(intercepted.request().headers().cookie, undefined);
+          if (url.searchParams.get("fen") === castleFen) {
+            return intercepted.fulfill({ headers: { "Access-Control-Allow-Origin": "*" },
+              json: { moves: [{ uci: "e1h1", white: 50, draws: 40, black: 10 }] } });
+          }
+          assert.equal(url.searchParams.get("fen"), fen);
+          if (++requests.masters === 1) return intercepted.abort();
+          await intercepted.fulfill({
+            headers: { "Access-Control-Allow-Origin": "*" },
+            json: { moves: [
+              { uci: "f1c4", white: 20, draws: 20, black: 60 },
+              { uci: "d2d3", white: 5, draws: 0, black: 0 },
+            ] },
+          });
+        });
+        await page.route("**/api/openings/edit", intercepted => {
+          requests.edits.push(intercepted.request().postDataJSON());
+          return intercepted.continue();
+        });
+        try {
+          await page.goto(origin);
+          await button(page, "Openings").click();
+          await button(page, "Browse moves in Context qualification (white)").click();
+          await button(page, "Edit line Context qualification").click();
+          assert.deepEqual(requests, { engine: 0, similarity: 0, masters: 0, edits: [] });
+          const review = page.getByRole("region", { name: "Move review" });
+          await button(page, "Review 5. O-O").click();
+          await Promise.race([
+            castleEngineStarted.promise,
+            once(AbortSignal.timeout(8000), "abort").then(() => assert.fail("Engine review did not reach the companion")),
+          ]);
+          const cancelled = page.waitForEvent("requestfailed", {
+            predicate: request => request.url().endsWith("/api/openings/engine-moves") &&
+              request.postDataJSON().fen === castleFen,
+          });
+          const notation = page.getByLabel("Line moves");
+          const savedNotation = await notation.inputValue();
+          await notation.fill(savedNotation.replace(/O-O$/, "a3"));
+          assert.ok(await button(page, "Save changes").isEnabled(), "Pending engine cannot gate the edit");
+          assert.equal(await review.count(), 0);
+          await cancelled;
+          releaseCastle.resolve();
+          await castleClosed.promise;
+          await notation.fill(savedNotation);
+          await button(page, "Review 5. O-O").click();
+          await button(review, "Load Masters games").click();
+          await review.getByRole("row").filter({ hasText: "O-O (saved)" })
+            .getByText("100 · 50.0% / 40.0% / 10.0%", { exact: true }).waitFor();
+          await page.getByLabel("Board position").selectOption({ label: "After 2... Nc6" });
+          assert.equal(await review.count(), 0);
+          await button(page, "Review 3. d3").click();
+          await review.getByRole("heading", { name: "Review 3. d3" }).waitFor();
+          await sameBoard(page, reviewBoard);
+          await button(review, "Load Masters games").click();
+          await button(review, "Retry Masters games").click();
+          await review.getByText("100 · 20.0% / 20.0% / 60.0%", { exact: true }).waitFor();
+          await review.getByText("5 · 100.0% / 0.0% / 0.0%", { exact: true }).waitFor();
+          assert.equal(await button(review, "Preview Bc4 instead").count(), 0);
+          const savedRow = review.getByRole("row").filter({ hasText: "d3 (saved)" });
+          assert.equal(await savedRow.getByRole("cell").nth(1).textContent(), "—",
+            "The position under review cannot count as evidence from another saved position");
+          heldEngine.resolve();
+          await review.getByText("Suggested move · Bc4").waitFor();
+          await review.getByRole("row").filter({ hasText: "Bc4 (suggested)" }).getByText("+0.60", { exact: true }).waitFor();
+          assert.deepEqual(requests, { engine: 1, similarity: 1, masters: 2, edits: [] });
+          await button(review, "Preview Bc4 instead").click();
+          assert.equal(await page.getByLabel("Line moves").inputValue(), "1. e4 e5 2. Nf3 Nc6 3. Bc4");
+          assert.deepEqual(requests.edits, []);
+          await button(page, "Save changes").click();
+          await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+          const rows = await api(bookPath + "/lines");
+          assert.deepEqual(rows.find(line => line.name === original.name).route.moves, [...route.slice(0, 4), "f1c4"]);
+          assert.deepEqual(rows.find(line => line.name === "Petrov Bishop Setup").route.moves, sibling);
+          assert.equal(requests.edits.length, 1);
+          assert.equal(requests.edits[0].line_id, original.id);
+          assert.equal(requests.edits[0].kind, "replace_reply");
+          assert.deepEqual(snapshot(database), initial);
+          assert.deepEqual(faults, []);
+          assert.deepEqual(await api("openings/engine-moves", { fen }), {
+            status: "ranked", first_moves: ["f1c4", "f1b5"],
+          });
+        } finally {
+          releaseCastle.resolve();
+          heldEngine.resolve();
+          await new Promise(resolve => companion.close(resolve));
+        }
+        return;
+      }
       if (blackLabelCases[name]) {
         const [expected] = blackLabelCases[name];
         const labelPath = "**/api/study/opening-label?*";
@@ -1825,11 +1971,11 @@ print('null')`, promotion.id);
     }
     const mobileModes = process.env.TEMPO_QUALIFY_DESKTOP_ONLY === "1" ? [false] : [false, true];
     for (const mobile of mobileModes) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
-      if (mobile && process.env.TEMPO_QUALIFY_LOCAL_ONLY === "1" && name !== "repertoire-library") continue;
+      if (mobile && process.env.TEMPO_QUALIFY_LOCAL_ONLY === "1" && !["repertoire-library", "edit-move-review"].includes(name)) continue;
       if (mobile && ["edit-line", "edit-line-shared", ...studyEditCases].includes(name)) continue;
       await journey(browser, name, mobile);
       passed++;
-      console.log(`PASS ${mobile ? (name === "repertoire-library" ? "local-mobile" : "private-mobile") : "desktop"}: ${name}`);
+      console.log(`PASS ${mobile ? (["repertoire-library", "edit-move-review"].includes(name) ? "local-mobile" : "private-mobile") : "desktop"}: ${name}`);
     }
   } finally {
     await browser.close();

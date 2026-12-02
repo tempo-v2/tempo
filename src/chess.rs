@@ -39,6 +39,38 @@ pub fn position(fen: &str) -> Result<Chess> {
     Ok(fen.parse::<Fen>()?.into_position(MODE)?)
 }
 
+pub fn strict_position(fen: &str) -> Result<Chess> {
+    let fields = fen.split_ascii_whitespace();
+    if fen.len() > 256
+        || !fen
+            .bytes()
+            .all(|byte| byte == b' ' || (byte.is_ascii_graphic() && byte != b'_'))
+        || fields.clone().count() != 6
+    {
+        bail!("Invalid standard FEN");
+    }
+    let mut counters = fields.clone().rev();
+    let fullmove = counters.next().unwrap_or_default();
+    let halfmove = counters.next().unwrap_or_default();
+    if !fullmove.bytes().all(|byte| byte.is_ascii_digit())
+        || !fullmove.bytes().any(|byte| byte != b'0')
+        || !halfmove.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        bail!("Invalid standard FEN");
+    }
+    let board = position(fen)?;
+    // The generic parser also accepts variant FEN and normalizes its fields.
+    let standard = self::fen(&board);
+    if fields
+        .step_by(2)
+        .take(2)
+        .ne(standard.split_ascii_whitespace().step_by(2).take(2))
+    {
+        bail!("Invalid standard FEN");
+    }
+    Ok(board)
+}
+
 pub fn fen(board: &Chess) -> String {
     Fen::from_position(board, EnPassantMode::Legal).to_string()
 }

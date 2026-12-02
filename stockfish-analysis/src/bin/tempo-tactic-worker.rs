@@ -173,7 +173,7 @@ async fn serve_engine(
     let request: wire::EngineRequest = serde_json::from_slice(&input)?;
     let coverage = match &request.mode {
         EngineMode::TopFive => Coverage::Top { count: 5 },
-        EngineMode::ScoredRoots => Coverage::All {},
+        EngineMode::ScoredRoots | EngineMode::LineReviewRoots => Coverage::All {},
         EngineMode::CompareReplies { moves } => {
             let deadline = accepted_at + Duration::from_secs(5);
             let result =
@@ -240,7 +240,11 @@ async fn serve_engine(
                         fen: request.fen,
                         options: Options {
                             coverage,
-                            ..Options::default()
+                            depth: if matches!(request.mode, EngineMode::LineReviewRoots) {
+                                wire::LINE_REVIEW_DEPTH
+                            } else {
+                                Options::default().depth
+                            },
                         },
                     },
                     async {

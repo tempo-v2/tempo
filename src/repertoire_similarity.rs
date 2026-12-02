@@ -28,34 +28,7 @@ pub struct PositionIr(Chess);
 
 impl PositionIr {
     pub fn parse(fen: &str) -> Result<Self, Error> {
-        let fields = fen.split_ascii_whitespace();
-        if fen.len() > 256
-            || !fen
-                .bytes()
-                .all(|byte| byte == b' ' || (byte.is_ascii_graphic() && byte != b'_'))
-            || fields.clone().count() != 6
-        {
-            return Err(Error::InvalidRequest);
-        }
-        let mut counters = fields.clone().rev();
-        let fullmove = counters.next().unwrap_or_default();
-        let halfmove = counters.next().unwrap_or_default();
-        if !fullmove.bytes().all(|byte| byte.is_ascii_digit())
-            || !fullmove.bytes().any(|byte| byte != b'0')
-            || !halfmove.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return Err(Error::InvalidRequest);
-        }
-        let board = chess::position(fen).map_err(|_| Error::InvalidRequest)?;
-        // The generic parser also accepts variant FEN and normalizes its fields.
-        let standard = chess::fen(&board);
-        if fields
-            .step_by(2)
-            .take(2)
-            .ne(standard.split_ascii_whitespace().step_by(2).take(2))
-        {
-            return Err(Error::InvalidRequest);
-        }
+        let board = chess::strict_position(fen).map_err(|_| Error::InvalidRequest)?;
         Ok(Self(board))
     }
 }
@@ -374,7 +347,7 @@ pub fn analyze_until(
     if !(1..=10).contains(&options.count) {
         return Err(Error::InvalidRequest);
     }
-    let mut analysis = analyze_all(position, repertoire, cancelled)?;
+    let mut analysis = analyze_all(position, repertoire, false, cancelled)?;
     if let Outcome::Ranked { moves } = &mut analysis.outcome {
         moves.truncate(options.count);
     }
@@ -386,7 +359,7 @@ pub fn all_candidates(
     repertoire: RepertoireIr,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Candidate>, Error> {
-    match analyze_all(position, repertoire, cancelled)?.outcome {
+    match analyze_all(position, repertoire, false, cancelled)?.outcome {
         Outcome::Ranked { moves } => Ok(moves),
         Outcome::OpponentToMove | Outcome::Terminal { .. } => Ok(Vec::new()),
     }
@@ -395,6 +368,7 @@ pub fn all_candidates(
 fn analyze_all(
     PositionIr(board): PositionIr,
     repertoire: RepertoireIr,
+    other_positions: bool,
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, Error> {
     if repertoire.schema_version != 1
@@ -414,6 +388,7 @@ fn analyze_all(
         .map(|movement| (chess::uci(movement), movement))
         .collect();
     let features = Fingerprint::of(&board);
+    let reviewed_position = chess::position_id(&board);
     let mut best: BTreeMap<String, Candidate> = BTreeMap::new();
     let mut authored = BTreeMap::new();
     for mut reply in repertoire.replies {
@@ -438,7 +413,7 @@ fn analyze_all(
         {
             return Err(Error::InvalidSnapshot);
         }
-        if board.turn() != example.turn() {
+        if board.turn() != example.turn() || (other_positions && position_id == reviewed_position) {
             continue;
         }
         let Some(&movement) = legal.get(&reply.movement) else {
@@ -484,7 +459,7 @@ fn analyze_all(
         Outcome::Ranked { moves }
     };
     Ok(Analysis {
-        position_id: chess::position_id(&board),
+        position_id: reviewed_position,
         basis: repertoire.basis,
         ranking_version: 1,
         outcome,
@@ -592,6 +567,8 @@ pub struct BrowseRequest {
     fen: String,
     repertoire_id: String,
     color: String,
+    #[serde(default)]
+    other_positions: bool,
 }
 
 #[derive(Serialize)]
@@ -630,7 +607,11 @@ pub async fn browse(database: std::path::PathBuf, request: BrowseRequest) -> cra
                 }
             };
             drop(tx);
-            let analysis = analyze_until(position, snapshot, Options::default(), stopped)?;
+            let analysis = if request.other_positions {
+                analyze_all(position, snapshot, true, stopped)?
+            } else {
+                analyze_until(position, snapshot, Options::default(), stopped)?
+            };
             Ok(BrowseReply { analysis, coverage })
         },
     )

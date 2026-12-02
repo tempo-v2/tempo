@@ -1,7 +1,5 @@
 //! Forward optional one-position analysis to the local Stockfish companion.
-use crate::{
-    ApiError, ViewResult, chess, repertoire_similarity::PositionIr, tactic_worker_protocol as wire,
-};
+use crate::{ApiError, ViewResult, chess, tactic_worker_protocol as wire};
 use anyhow::{Result, ensure};
 use axum::{Json, response::IntoResponse};
 use pgn_reader::shakmaty::{Chess, Color, Position};
@@ -88,24 +86,52 @@ impl Endpoint {
 #[serde(deny_unknown_fields)]
 pub struct BrowseRequest {
     fen: String,
+    #[serde(default)]
+    scored: bool,
 }
 
 pub async fn browse(
     opening_engine: Option<crate::opening_engine::Endpoint>,
     request: BrowseRequest,
 ) -> ViewResult {
-    PositionIr::parse(&request.fen).map_err(|error| ApiError(error.into()))?;
-    Ok(Json(
-        evaluate(
-            opening_engine.as_ref(),
-            wire::EngineRequest {
-                fen: request.fen,
-                mode: wire::EngineMode::TopFive,
-            },
-        )
-        .await,
+    let board = chess::strict_position(&request.fen)
+        .map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
+    let mode = if request.scored {
+        wire::EngineMode::LineReviewRoots
+    } else {
+        wire::EngineMode::TopFive
+    };
+    let reply = evaluate(
+        opening_engine.as_ref(),
+        wire::EngineRequest {
+            fen: request.fen,
+            mode,
+        },
     )
-    .into_response())
+    .await;
+    let reply = match reply {
+        wire::EngineReply::Evaluated {
+            engine,
+            depth,
+            lines,
+        } if request.scored && depth == wire::LINE_REVIEW_DEPTH => {
+            match rank_roots(&board, lines) {
+                Ok(lines) => wire::EngineReply::Evaluated {
+                    engine,
+                    depth,
+                    lines,
+                },
+                Err(_) => wire::EngineReply::Unavailable,
+            }
+        }
+        wire::EngineReply::Evaluated { .. } | wire::EngineReply::Ranked { .. }
+            if request.scored =>
+        {
+            wire::EngineReply::Unavailable
+        }
+        reply => reply,
+    };
+    Ok(Json(reply).into_response())
 }
 
 pub async fn evaluate(
