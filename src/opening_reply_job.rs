@@ -555,7 +555,8 @@ fn cleanup(read: &Connection, writer: &Writer, shutdown: &watch::Receiver<bool>)
             [&command], |r| r.get::<_, String>(0),
         ).optional()?;
             if let Some(card) = retired {
-                if saved && queue_store::reclaim_withdrawn_opening(&tx, &card)? {
+                if saved && !opening_catalog::has_published_reply(&tx, &card)? {
+                    queue_store::reclaim_opening_projection(&tx, &card)?;
                     db::withdraw_opening_miss(&tx, &card)?;
                 }
                 tx.execute(

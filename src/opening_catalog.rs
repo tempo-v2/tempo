@@ -36,6 +36,14 @@ pub(crate) fn reply_epoch(db: &Connection, card: &str) -> Result<Option<i64>> {
         .optional()?)
 }
 
+pub(crate) fn has_published_reply(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn stage_line(
     db: &Connection,
     repertoire: &str,
