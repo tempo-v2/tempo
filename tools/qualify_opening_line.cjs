@@ -318,11 +318,24 @@ async function journey(browser, name, mobile) {
         assert.deepEqual(intervening, { status: "saved", name: white.example_line, revision: 2 });
         await page.reload();
         await button(page, "Openings").click();
+        const nameReads = [];
+        page.on("request", request => {
+          if (request.url().endsWith("/api/" + scoped) && request.method() === "GET") nameReads.push(request.url());
+        });
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
         const refresh = page.waitForResponse(response =>
           response.url().endsWith("/api/" + scoped) && response.request().method() === "GET");
         await button(page, "Retry rename").click();
         await page.getByText("Rename confirmed for “Italian repertoire”.").waitFor();
-        assert.deepEqual((await (await refresh).json()).example_line, white.example_line);
+        assert.deepEqual(nameReads, [], "A recovered rename settles while hidden without refreshing the name");
+        await page.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        assert.equal((await (await refresh).json()).example_line, white.example_line);
         assert.equal(delivered.length, 2);
         assert.deepEqual(delivered[0], delivered[1]);
         assert.equal((await api(scoped)).example_line, white.example_line);
