@@ -644,8 +644,8 @@ async function journey(browser, name, mobile) {
         assert.equal(issued.opening.repertoire_label, expected);
         const staleLabel = new URLSearchParams({ dataset: issued.dataset, run: issued.opening.run + 1 });
         assert.equal(await api("study/opening-label?" + staleLabel), null);
-        // A retained run reads the current Catalog name, including when its
-        // owner renames it twice without any movement or change to the run.
+        // The accepting rename refreshes the addressed retained name without
+        // any movement or change to the run.
         const rename = (revision, name) =>
           api(bookPath, { dataset: issued.dataset, request: randomUUID().replaceAll("-", ""), revision, name });
         const renamed = "Renamed " + expected;
@@ -658,17 +658,26 @@ async function journey(browser, name, mobile) {
         assert.equal(fallbackReads, 0, "An issued name must not be fetched a second time");
         assert.deepEqual(await api("study"), issued);
 
-        // Exercise the fallback against a real, unreadable retained label.
-        const unavailable = page.waitForResponse(response =>
-          response.url().includes("/api/study/opening-label?") && response.status() === 503);
+        // Failing optional Catalog text cannot stop a stored issued view.
         sqlite(database, `
 con.execute("""UPDATE repertoire_choices SET example_line=CAST(X'80' AS TEXT)
               WHERE (repertoire_id,color)=(SELECT repertoire_id,color FROM cards WHERE id=?)""",(v,))
 assert con.execute('SELECT changes()').fetchone()[0]==1
 print('null')`, seed.targets[0]);
         await page.reload();
+        await assertReadyName(expected);
+        assert.deepEqual(await api("study"), issued);
+        assert.equal(fallbackReads, 0, "Poisoned Catalog text cannot affect the issued name");
+
+        // Missing issued text may consult the independently failing fallback.
+        sqlite(database, `
+con.execute("UPDATE opening_session_run SET issued_repertoire_label=CAST(X'80' AS TEXT) WHERE id=?",(v,))
+assert con.execute('SELECT changes()').fetchone()[0]==1
+print('null')`, issued.opening.run);
+        const unavailable = page.waitForResponse(response =>
+          response.url().includes("/api/study/opening-label?") && response.status() === 503, { timeout: 5000 });
+        await Promise.all([page.reload(), unavailable]);
         await assertReadyName("Opening line");
-        await unavailable;
         assert.equal(fallbackReads, 1);
         const withoutLabel = structuredClone(issued);
         delete withoutLabel.opening.repertoire_label;

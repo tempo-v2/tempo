@@ -1890,6 +1890,7 @@ mod preview_tests {
 
     #[tokio::test]
     async fn study_current_and_opening_label_have_independent_admission() -> Result<()> {
+        let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
         let root = tempfile::tempdir()?;
         let database = root.path().join("study.sqlite3");
         let mut db = Database::init(&database)?;
@@ -1974,14 +1975,12 @@ mod preview_tests {
             assert_eq!(label_read(&dataset, run).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, issued);
             let after_issued = name_reads.load(Ordering::Relaxed);
-            assert!((1..=2).contains(&after_issued), "one indexed label statement");
+            assert_eq!(after_issued, 0, "issuance reads the mandatory published Catalog head");
             deny_name.store(true, Ordering::Relaxed);
-            let mut without_name = issued.clone();
-            without_name["opening"].as_object_mut().unwrap().remove("repertoire_label");
             assert_eq!(post("next", json!({"after":null,"dataset":dataset})).await?
-                .error_for_status()?.json::<Value>().await?, without_name);
+                .error_for_status()?.json::<Value>().await?, issued);
             let after_denied = name_reads.load(Ordering::Relaxed);
-            assert_eq!(after_denied, after_issued + 1);
+            assert_eq!(after_denied, after_issued, "resumed Next must not read the optional name");
             assert_eq!(writer.foreground(|db| Ok(db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))?)).await?, 400);
             client
                 .post(format!("http://127.0.0.1:{port}/api/settings/new-openings"))
@@ -2014,7 +2013,9 @@ mod preview_tests {
 
             let lock = Database::open(&database)?;
             lock.execute("UPDATE repertoire_choices SET example_line=CAST(X'80' AS TEXT)", [])?;
-            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, accepted["view"]);
+            let mut stored_view = accepted["view"].clone();
+            stored_view["opening"]["repertoire_label"] = json!("Fixture");
+            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, stored_view);
             lock.execute("UPDATE repertoire_choices SET example_line='Fixture'", [])?;
             lock.execute_batch("BEGIN EXCLUSIVE")?;
             let response = current().await?;

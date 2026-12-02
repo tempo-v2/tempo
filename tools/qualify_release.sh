@@ -26,19 +26,26 @@ check_output() {
   grep -Eq -- "$marker" "$output"
 }
 
+check_output 'test review::tests::tactical_answer_replay_owns_the_cutover_reply \.\.\. ok' cargo test --locked --release --workspace
 node --test tools/qualification_process.test.cjs
 npm --prefix ui ci
 npm --prefix tools ci
 node tools/node_modules/playwright-core/cli.js install --only-shell chromium
 node tools/node_modules/playwright-core/cli.js install webkit
+node tools/qualify_data_table.cjs
 check_output '^[1-9][0-9]* real-server contextual opening journeys passed' env TEMPO_QUALIFY_LOCAL_ONLY=1 node tools/qualify_opening_line.cjs "$candidate"
 check_output '^[1-9][0-9]* mounted feedback journeys passed in chromium' node tools/qualify_study_feedback.cjs
 check_output '^[1-9][0-9]* mounted feedback journeys passed in webkit' node tools/qualify_study_feedback.cjs --browser-engine webkit --case desktop_openings_keep_board_controls_in_details
 check_output '^Chromium verified all seven recordings' node tools/qualify_board_audio.cjs
 check_output '^Packaged Games passed' node tools/qualify_game_feedback.cjs "$candidate"
+check_output '^Mounted pictured better capture' node tools/qualify_game_feedback.cjs --fork-review-only "$candidate"
 check_output '^Verified CLI solver-first publication' node tools/qualify_tactic_import.cjs "$candidate" "$worker" "$stockfish"
 check_output '^Openings consistency:' node tools/qualify_repertoire_consistency.cjs "$candidate" "$worker" "$stockfish"
 check_output '^Gaps progress, conflict resolution, and recovery passed' env TEMPO_QUALIFY_STOCKFISH="$stockfish" node tools/qualify_gap_resolution.cjs --candidate-only "$candidate"
+
+python3 tools/qualify_book_miss.py "$candidate"
+python3 tools/qualify_study_assessment.py "$candidate"
+check_output '^Packaged intake, pause and Next passed' python3 tools/qualify_study_intake.py "$candidate"
 
 check_output '^Ran [1-9][0-9]* tests?' uv run --project tools/python --python 3.12.12 --locked --exact python -m unittest discover -s tools -p 'test_*.py'
 check_output '^Ran [1-9][0-9]* tests?' uv run --project tools/python --python 3.12.12 --locked --exact python -m unittest discover -s tools/lichess-packs

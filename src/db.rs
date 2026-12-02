@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 53;
+pub(crate) const SCHEMA: i32 = 54;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -18,6 +18,12 @@ const DAILY_GAME_SYNC: &str = include_str!("daily_game_sync.sql");
 const TACTIC_SOURCE_UPGRADE: &str = "ALTER TABLE tactics ADD COLUMN source_url TEXT;";
 const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind TEXT
     NOT NULL DEFAULT 'review' CHECK(assessment_kind IN ('review','external_opening_miss'));";
+
+fn upgrade_issued_repertoire_labels(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("opening_catalog_study_labels.sql"))?;
+    db.execute_batch(include_str!("study_issued_repertoire_labels.sql"))?;
+    Ok(())
+}
 
 fn upgrade_drill(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("drill_routes.sql"))?;
@@ -72,7 +78,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=52).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=53).contains(&version), "Unsupported test predecessor");
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
@@ -200,6 +206,9 @@ impl Database {
         }
         if version >= 53 {
             db.execute_batch(STUDY_REPERTOIRE_LABELS)?;
+        }
+        if version >= 54 {
+            upgrade_issued_repertoire_labels(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -371,7 +380,10 @@ impl Database {
             if (50..=51).contains(&version) {
                 tx.execute_batch(include_str!("opening_reply_projection_repair.sql"))?;
             }
-            tx.execute_batch(STUDY_REPERTOIRE_LABELS)?;
+            if version < 53 {
+                tx.execute_batch(STUDY_REPERTOIRE_LABELS)?;
+            }
+            upgrade_issued_repertoire_labels(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -457,6 +469,7 @@ impl Database {
         upgrade_qualified_game_forks(&tx)?;
         upgrade_study_order_grade(&tx)?;
         tx.execute_batch(STUDY_REPERTOIRE_LABELS)?;
+        upgrade_issued_repertoire_labels(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -755,7 +768,10 @@ mod tests {
                 },
             )
         };
-        let accepted = serde_json::to_value(catalog::rename_repertoire(&mut db, rename())?)?;
+        let predecessor_tx = db.transaction()?;
+        let (result, _) = catalog::rename_repertoire_in(&predecessor_tx, rename())?;
+        predecessor_tx.commit()?;
+        let accepted = serde_json::to_value(result)?;
         assert_eq!(
             accepted,
             serde_json::json!({"status":"saved","name":"My repertoire","revision":1})
@@ -777,7 +793,10 @@ mod tests {
         assert_eq!(lines[0].repertoire_example, "My repertoire");
         let writes = db.total_changes();
         assert_eq!(
-            serde_json::to_value(catalog::rename_repertoire(&mut db, rename())?)?,
+            serde_json::to_value(interactive::commands::apply_repertoire_rename(
+                &mut db,
+                rename()
+            )?)?,
             accepted
         );
         assert_eq!(db.total_changes(), writes);
