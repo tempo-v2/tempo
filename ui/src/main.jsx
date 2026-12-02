@@ -48,6 +48,10 @@ function App({ privateAccess }) {
     setPage("Tactics");
   }
   function addOpening(route) { setCreateOpening(true); setOpeningTab("Library"); setDraft(route); setPage("Openings"); }
+  function editOpening(target) {
+    setOpeningEdited(null);
+    setOpeningEdit(target);
+  }
   return <PieceGlideContext value={pieceGlide.duration}>
   <div onPointerDownCapture={sounds.unlock} onPointerUpCapture={sounds.unlock} onKeyDownCapture={sounds.unlock}>
     <header><div className="header-actions"><strong>Tempo</strong>
@@ -66,7 +70,7 @@ function App({ privateAccess }) {
           setOpeningEdit(null);
         }} />}
       {page === "Study" && !openingEdit && <Study key={openingEdited ? "edited-return" : "study"}
-        onEditOpening={privateAccess ? undefined : setOpeningEdit} openingEdited={openingEdited}
+        onEditOpening={privateAccess ? undefined : editOpening} openingEdited={openingEdited}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         onAddOpening={privateAccess ? undefined : () => addOpening(null)}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}

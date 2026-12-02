@@ -2252,6 +2252,69 @@ const cases = [
         }
       });
     }]),
+  ["study_edit_cancel_after_prior_save", async (browser, surface) => {
+    if (surface.mobile) return;
+    for (const title of ["Authored line title", "Renamed title", undefined]) {
+      const fen = new Chess().fen();
+      const teach = (run, editCard) => {
+        const card = { ...openingCard(fen, "teach"), attempt: run, title };
+        Object.assign(card.opening, { run, guide: "e2e4", edit_card: editCard });
+        return card;
+      };
+      const changed = card => ({ ...card, legal: [],
+        opening: { run: card.opening.run, repertoire_label: card.opening.repertoire_label,
+          revision: 1, phase: "changed", index: 0, prompts: 2, role: null, assessment: null, feedback: null } });
+      const first = teach(7, "a".repeat(64));
+      const second = teach(8, "b".repeat(64));
+      const saved = ["/api/openings/edit", { dataset, line_id: "line-7", revision: 3, moves: ["d2d4"] }];
+      const leave = run => ["/api/study/opening-line", { dataset, run, revision: 1, action: { kind: "leave" } }];
+      const next = ["/api/study/next", { dataset, after: null }];
+      let nextCalls = 0;
+      const fixture = { card: first, gets: {
+        "/api/openings/edit": route => {
+          const { opening } = fixture.card;
+          assert.deepEqual(Object.fromEntries(new URL(route.request().url()).searchParams),
+            { dataset, card: opening.edit_card });
+          return route.fulfill({ json: { kind: "editable", id: `line-${opening.run}`, dataset,
+            revision: 3, name: `Saved line ${opening.run}`, color: "white",
+            route: { fen, moves: ["e2e4"] }, start_at: 0, ply: 0 } });
+        },
+      }, posts: {
+        "/api/openings/edit": route => {
+          fixture.card = changed(first);
+          return route.fulfill({ json: { id: "line-7", revision: 4, requeued: 0 } });
+        },
+        "/api/study/opening-line": (route, intent) => {
+          fixture.card = null;
+          return route.fulfill({ json: { ...intent, view: null } });
+        },
+        "/api/study/next": route => {
+          fixture.card = ++nextCalls === 1 ? second : single();
+          return route.fulfill({ json: fixture.card });
+        },
+      } };
+      await mounted(browser, surface, fixture, async ({ page, writes }) => {
+        await button(page, "Edit repertoire move").click();
+        await page.getByLabel("Line moves").fill("1. d4");
+        await button(page, "Save and return to Study").click();
+        const notice = status(page, "Repertoire move saved.");
+        await notice.waitFor();
+        await button(page, "Edit repertoire move").click();
+        assert.deepEqual(writes, [saved, leave(7), next]);
+        await page.getByRole("heading", { name: "Saved line 8" }).waitFor();
+        fixture.card = changed(second);
+        await button(page, "Cancel").click();
+        const nextCard = button(page, "Next card").and(page.locator(":enabled"));
+        await nextCard.or(button(page, "Reveal answer")).waitFor();
+        assert.deepEqual(writes, [saved, leave(7), next], "Cancel cannot replay the first edit's return");
+        assert.equal(await notice.count(), 0);
+        await page.getByText("Opening work changed. Continue to the next card.", { exact: true }).waitFor();
+        await nextCard.click();
+        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        assert.deepEqual(writes, [saved, leave(7), next, leave(8), next]);
+      });
+    }
+  }],
   ["opening_changed_rejects_feedback", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const accepted = openingSuccess(openingCard(route.fen, "recall"), route);
