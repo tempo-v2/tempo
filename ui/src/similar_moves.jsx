@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { ChessBoard } from "./board.jsx";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 
 function defaultMove(similarity, engine) {
   if (similarity?.status !== "ranked" || engine?.status !== "ranked") return null;
@@ -77,14 +78,16 @@ export function SimilarMoves({ game, repertoire, onUse }) {
       <div className="similar-moves-board">
         <ChessBoard game={game} orientation={repertoire.color} identity="similar-moves" shapes={arrow} />
       </div>
-      <div className="controls" role="group" aria-label="Familiar moves">
-        {moves.map(({ first_move, san }) =>
-          <button type="button" key={first_move} aria-pressed={first_move === selected}
-            onClick={() => setChosen(first_move)}>
-            {san}{similarity.coverage.first_move === first_move ? " (saved)" : ""}
-          </button>
-        )}
-      </div>
+      <TempoDataTable label="Familiar moves" rows={moves} rowKey={row => row.first_move} maxRows={20}
+        sortable columnOrder={["move", "distance"]} columns={{
+          move: { label: "Move", compare: (a, b) => a.san.localeCompare(b.san),
+            render: ({ first_move, san }) => <button type="button" aria-pressed={first_move === selected}
+              onClick={() => setChosen(first_move)}>
+              {san}{similarity.coverage.first_move === first_move ? " (saved)" : ""}
+            </button> },
+          distance: { label: "Similarity distance", compare: (a, b) => a.distance - b.distance,
+            render: row => row.distance },
+        }} />
       {["busy", "unavailable"].includes(engine?.status) && <p>Stockfish is temporarily unavailable.</p>}
       <button type="button" disabled={!selected} onClick={() => onUse(selected)}>Use move</button>
     </>}

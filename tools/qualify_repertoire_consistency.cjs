@@ -79,7 +79,7 @@ async function main() {
       api("openings/repertoires/" + encodeURIComponent(id) + "/white/lines")
     ))).flat();
     const original = await authored();
-    const dataset = (await api("openings/consistency/context")).dataset;
+    const dataset = (await api("context")).dataset;
     const scope = { dataset, repertoire: opening.id, color: "white" };
     const report = await api("openings/consistency/scan", { selection: scope });
     const targetPair = report.pairs.find(pair => pair.replies.map(reply => reply.san).sort().join("/") === "d4/e4");
@@ -108,7 +108,7 @@ async function main() {
     await mountReview();
     await page.getByLabel("Repertoire", { exact: true }).selectOption(opening.id + "/white");
     await page.getByRole("button", { name: "Scan repertoire" }).click();
-    const pairList = page.getByRole("list", { name: "Position pairs" });
+    const pairList = page.getByRole("table", { name: "Position pairs" });
     await pairList.getByRole("button", { name: /d4 and e4|e4 and d4/ }).click();
     const pair = page.getByRole("region", { name: "Selected position pair" });
     await pair.getByText("1. Nf3 Nf6 2. d4", { exact: true }).waitFor();
@@ -191,7 +191,7 @@ async function main() {
     await page.getByLabel("Repertoire", { exact: true }).selectOption(pages + "/white");
     await page.getByRole("button", { name: "Scan repertoire" }).click();
     await page.getByRole("button", { name: "More position pairs" }).waitFor();
-    assert.equal(await pairList.getByRole("button").count(), 24);
+    assert.equal(await pairList.locator("tbody tr").count(), 24);
     let entered;
     let release;
     const engineEntered = new Promise(resolve => { entered = resolve; });

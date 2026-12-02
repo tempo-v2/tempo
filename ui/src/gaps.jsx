@@ -4,6 +4,7 @@ import { api, readView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { play, position } from "./board.jsx";
 import { GapReview } from "./gap_review.jsx";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
@@ -62,9 +63,18 @@ async function settleCommand(kind, command, acknowledgement) {
 function notation(game) {
   return game.history({verbose:true}).map(m => (m.color === "w" ? m.before.split(" ")[5] + ". " : "") + m.san).join(" ");
 }
-function lead(report, gap, reply) {
+function gapPosition(report, gap) {
   const route = report.scan.route;
-  const board = position({fen:route.fen, moves:[...route.moves, ...gap.moves]});
+  return position({ fen: route.fen, moves: [...route.moves, ...gap.moves] });
+}
+
+function gapLeadIn(report, gap) {
+  const board = gapPosition(report, gap);
+  return notation(board) || board.fen();
+}
+
+function lead(report, gap, reply) {
+  const board = gapPosition(report, gap);
   if (reply) {
     const positionFields = fen => fen.split(" ").slice(0, 4).join(" ");
     if (positionFields(board.fen()) !== positionFields(gap.fen)) {
@@ -100,23 +110,20 @@ const range = (value, unknown) => percent(value) + (unknown > 0.000001 ? " – "
 
 const noReplacements = Object.freeze({});
 
-function ConflictDetails({ conflict, disabled, correct }) {
+function savedRoute(conflict) {
+  const { saved } = conflict;
+  return <>
+    {conflict.saved_route_recorded && <strong>Recorded repertoire route</strong>}
+    <div>{saved ? (saved.line ?? `${saved.reply} (${conflict.saved_route_limited ? "saved route search limit reached" : "saved route unavailable"})`) :
+      conflict.unresolved ? "Saved replies are unresolved at this position." : "No saved reply."}</div>
+    {conflict.saved_route_recorded && <div>{conflict.saved_route_limited
+      ? "Current route search limit reached." : "Current saved route unavailable."}</div>}
+  </>;
+}
+
+function ConflictActions({ conflict, disabled, correct }) {
   const { saved, proposed } = conflict;
-  const turn = conflict.turn === "white" ? "White" : "Black";
-  return <li className="gap-conflict">
-    <h4>{turn} to move, move {conflict.number}{conflict.transposition && " · Same position by transposition"}</h4>
-    <dl>
-      <dt>{conflict.saved_route_recorded ? "Recorded repertoire route" : "In your repertoire"}</dt>
-      <dd>{saved ? (saved.line ?? `${saved.reply} (${conflict.saved_route_limited ? "saved route search limit reached" : "saved route unavailable"})`) :
-        conflict.unresolved ? "Saved replies are unresolved at this position." : "No saved reply."}</dd>
-      {conflict.saved_route_recorded && <dd>{conflict.saved_route_limited ? "Current route search limit reached." : "Current saved route unavailable."}</dd>}
-      <dt>In the pasted PGN</dt>
-      {proposed.map(reply => <React.Fragment key={reply.movement}>
-        <dd>{reply.line}</dd>
-        {reply.alternate_line && <dd>{reply.alternate_line}</dd>}
-      </React.Fragment>)}
-    </dl>
-    {saved ? <div className="gap-conflict-actions">
+  return saved ? <div className="gap-conflict-actions">
       <button className="gap-recommended" disabled={disabled} onClick={() => correct(conflict)}>
         Use repertoire reply · {saved.reply} <span className="gap-recommendation">Recommended</span>
       </button>
@@ -125,8 +132,7 @@ function ConflictDetails({ conflict, disabled, correct }) {
           Use new reply in both · {reply.reply}
         </button>)}
       {proposed.some(reply => reply.movement !== saved.movement) && <small>Using a new reply changes saved repertoire lines after confirmation.</small>}
-    </div> : <p>Edit the pasted PGN to resolve the competing replies.</p>}
-  </li>;
+    </div> : <p>Edit the pasted PGN to resolve the competing replies.</p>;
 }
 
 
@@ -136,6 +142,8 @@ export function Gaps() {
   const acknowledgementToast = useRef(null);
   const observedDraft = useRef(draft);
   const scanOwner = useRef(null);
+  const appendRequest = useRef(null);
+  const [appendState, setAppendState] = useState(null);
   const saveProgress = useRef(null);
   const mounted = useRef(false);
   useEffect(() => {
@@ -143,6 +151,10 @@ export function Gaps() {
     const storageChanged = event => {
       if (event.key === null || event.key === storage || event.key.startsWith(storage + ".")) refreshJournal();
     };
+    const visibilityChanged = () => {
+      if (document.hidden) appendRequest.current?.controller.abort();
+    };
+    document.addEventListener("visibilitychange", visibilityChanged);
     window.addEventListener(journalChanged, refreshJournal);
     window.addEventListener("storage", storageChanged);
     refreshJournal();
@@ -153,6 +165,8 @@ export function Gaps() {
         acknowledgementToast.current = null;
       }
       scanOwner.current?.controller.abort();
+      appendRequest.current?.controller.abort();
+      document.removeEventListener("visibilitychange", visibilityChanged);
       saveProgress.current?.stop();
       window.removeEventListener(journalChanged, refreshJournal);
       window.removeEventListener("storage", storageChanged);
@@ -203,6 +217,9 @@ export function Gaps() {
     }
     if (scanOwner.current && scanOwner.current.view !== viewIdentity(current)) {
       scanOwner.current.controller.abort();
+    }
+    if (appendRequest.current && appendRequest.current.view !== viewIdentity(current)) {
+      appendRequest.current.controller.abort();
     }
     if (saveProgress.current && !saveProgress.current.owns(current)) saveProgress.current.stop();
     setRequestedReview(request => request?.report === reportOf(current) &&
@@ -315,6 +332,7 @@ export function Gaps() {
     const acceptedSave = localStorage.getItem(acknowledgementKey("save"));
     const acceptedApply = localStorage.getItem(acknowledgementKey("apply"));
     const {id}=await api("coverage",request,signal,{requireJson:true});
+    appendRequest.current?.controller.abort();
     const next=await api("coverage/"+id+"/gaps",undefined,signal);
     signal.throwIfAborted();
     if (localStorage.getItem(storage) !== scanDraft ||
@@ -531,18 +549,33 @@ export function Gaps() {
     update({ replacements: next });
     await previewDraft(edit, next);
   }
-  function showMoreGaps() {
+  async function showMoreGaps() {
+    if (document.hidden || appendRequest.current) return;
     const { id, gaps } = report;
     const offset = gaps.length;
     const view = viewIdentity(restore());
-    return run(async () => {
-      const page = await api("coverage/" + id + "/gaps?offset=" + offset);
-      if (!mounted.current || viewIdentity(restore()) !== view || page.id !== id) return;
+    const controller = new AbortController();
+    const request = { controller, view };
+    appendRequest.current = request;
+    setAppendState({ view, offset, busy: true });
+    try {
+      const page = await readView("coverage/" + id + "/gaps?offset=" + offset, controller.signal);
+      if (!mounted.current || controller.signal.aborted || viewIdentity(restore()) !== view) return;
+      if (page?.id !== id || !Array.isArray(page.gaps)) throw new Error("The gap page was incomplete.");
       setReport(current => current?.id === id && current.gaps.length === offset
-        ? { ...page, gaps: [...current.gaps, ...page.gaps] }
+        ? { ...current, gaps: [...current.gaps, ...page.gaps] }
         : current);
-    });
+    } catch (failure) {
+      if (mounted.current && !controller.signal.aborted && viewIdentity(restore()) === view) {
+        setAppendState({ view, offset, error: failure.message });
+      }
+    } finally {
+      appendRequest.current = null;
+      if (mounted.current) setAppendState(prior => prior?.busy ? null : prior);
+    }
   }
+  const append = appendState?.view === viewIdentity(draft) &&
+    appendState.offset === report?.gaps.length ? appendState : null;
   const currentPreview = preview && isCurrent(preview.draft, preview.choices) ? preview : null;
   const conflicts = currentPreview?.conflicts ?? [];
   const replacement = currentPreview?.replacement;
@@ -620,12 +653,31 @@ export function Gaps() {
                   onClick={() => save({ draft: currentPreview.draft, command: currentPreview.command }, currentPreview.batched)}>Save to repertoire</button>}
         </div>
         {currentPreview && <p role="status">{currentPreview.new_replies} new {currentPreview.new_replies === 1 ? "reply" : "replies"} · {conflicts.length ? `${conflicts.length} ${conflicts.length === 1 ? "conflict" : "conflicts"}` : "No remaining conflicts"}</p>}
-        {!!conflicts.length && <ol className="gap-conflict-list">{conflicts.map(conflict =>
-          <ConflictDetails key={conflict.position} conflict={conflict} disabled={blocked || !!trim}
-            correct={(item, reply) => run(() => correct(item, reply))} />)}</ol>}
+        {!!conflicts.length && <TempoDataTable key={currentPreview.command} label="Repertoire conflicts"
+          rows={conflicts} rowKey={conflict => conflict.position} columnOrder={["position", "saved", "pasted", "resolution"]}
+          sortable maxRows={20} columns={{
+            position: { label: "Position", compare: (a, b) => a.number - b.number || b.turn.localeCompare(a.turn),
+              render: conflict => <>
+                <strong>{conflict.turn === "white" ? "White" : "Black"} to move, move {conflict.number}</strong>
+                {conflict.transposition && <div>Same position by transposition</div>}
+              </> },
+            saved: { label: "In your repertoire", render: savedRoute },
+            pasted: { label: "In the pasted PGN", render: conflict => conflict.proposed.map(reply =>
+              <React.Fragment key={reply.movement}>
+                <div>{reply.line}</div>
+                {reply.alternate_line && <div>{reply.alternate_line}</div>}
+              </React.Fragment>) },
+            resolution: { label: "Resolution", render: conflict =>
+              <ConflictActions conflict={conflict} disabled={blocked || !!trim}
+                correct={(item, reply) => run(() => correct(item, reply))} /> },
+          }} />}
         {trim && <section className="gap-confirmation" aria-label="Review PGN trims">
           <h4>These branches would lose later moves</h4>
-          <ul>{trim.trims.map((item, i) => <li key={i}>Stops before {item.first_removed} in {item.line}</li>)}</ul>
+          <TempoDataTable label="Branches losing later moves" rows={trim.trims.map((item, index) => ({ ...item, index }))}
+            rowKey={item => item.index} columnOrder={["branch", "stop"]} sortable maxRows={20} columns={{
+              branch: { label: "Branch", compare: (a, b) => a.line.localeCompare(b.line), render: item => item.line },
+              stop: { label: "Stops before", render: item => item.first_removed },
+            }} />
           <div className="controls">
             <button disabled={blocked} onClick={() => run(() => applyCorrection(trim))}>Keep legal moves</button>
             <button disabled={locked} onClick={() => setTrim(null)}>Keep editing</button>
@@ -633,17 +685,23 @@ export function Gaps() {
         </section>}
         {currentPreview?.staged?.length > 0 && <section aria-label="Staged repertoire changes">
           <h4>Staged repertoire changes</h4>
-          <ul>{currentPreview.staged.map(choice => <li key={choice.position}>
-            {choice.valid ? `${choice.old} → ${choice.new}` : `${choice.new} no longer matches this draft`}{" "}
-            <button disabled={blocked || !!trim} onClick={() => run(() => removeChoice(choice.position))}>Remove change</button>
-          </li>)}</ul>
+          <TempoDataTable key={currentPreview.command} label="Staged changes" rows={currentPreview.staged}
+            rowKey={choice => choice.position} columnOrder={["saved", "proposed", "actions"]} sortable maxRows={20}
+            columns={{
+              saved: { label: "Saved reply", render: choice => choice.old ?? "—" },
+              proposed: { label: "Proposed reply", compare: (a, b) => a.new.localeCompare(b.new),
+                render: choice => choice.valid ? choice.new : `${choice.new} no longer matches this draft` },
+              actions: { label: "Actions", render: choice =>
+                <button type="button" disabled={blocked || !!trim}
+                  onClick={() => run(() => removeChoice(choice.position))}>Remove change</button> },
+            }} />
         </section>}
         {!currentPreview && hasReplacements && <div className="controls">
           <button disabled={locked} onClick={() => { clearPreview(); update({ replacements: noReplacements }); }}>Clear staged repertoire changes</button>
         </div>}
         {replacement && <section className={confirming ? "gap-confirmation" : undefined} aria-label="Saved line changes">
           <h4>{confirming ? "Confirm changes to your saved repertoire" : "Affected saved lines"}</h4>
-          {replacement.impact.length ? <ReplacementImpact impact={replacement.impact} /> : <p>The saved reply will change at the selected position.</p>}
+          {replacement.impact.length ? <ReplacementImpact key={replacement.command} impact={replacement.impact} /> : <p>The saved reply will change at the selected position.</p>}
           {replacement.over_budget && <p>This change is too large to save at once. Split the PGN and preview again.</p>}
           {confirming && <div className="controls">
             <button disabled={blocked} onClick={() => setConfirmation(null)}>Cancel</button>
@@ -654,8 +712,21 @@ export function Gaps() {
           </div>}
         </section>}
       </section>}
-      <ol>{report.gaps.map((g,i)=><li key={g.fen}><button disabled={blockedSelection} onClick={()=>open(i)}>{percent(g.probability)} · {lead(report,g).text}</button></li>)}</ol>
-      {report.gaps.length < report.total && <button disabled={busy} onClick={showMoreGaps}>Show more gaps</button>}
+      {report.gaps.length > 0 && <>
+        <TempoDataTable key={report.id} label="Forecast gaps" rows={report.gaps.map((_, index) => index)}
+          rowKey={index => index} columnOrder={["probability", "line"]} sortable maxRows={20} columns={{
+            probability: { label: "Probability", compare: (a, b) => report.gaps[a].probability - report.gaps[b].probability,
+              render: index => percent(report.gaps[index].probability) },
+            line: { label: "Lead-in", render: index =>
+              <button type="button" aria-pressed={index === gapIndex} disabled={blockedSelection}
+                onClick={() => open(index)}>{gapLeadIn(report, report.gaps[index])}</button> },
+          }} />
+        {report.gaps.length < report.total && <p>Sorting applies to the {report.gaps.length} loaded gaps.</p>}
+      </>}
+      {append?.error && <p role="alert">{append.error}</p>}
+      {report.gaps.length < report.total && <button type="button" disabled={append?.busy} onClick={showMoreGaps}>
+        {append?.error ? "Retry gap page" : "Show more gaps"}
+      </button>}
     </>}
   </section>;
 }

@@ -60,11 +60,12 @@ jobs:
           done
       - name: Check mounted Gaps notifications and repertoire reads
         run: |
-          for journey in apply-toast addressed-picker; do
+          for journey in apply-toast addressed-picker later-gap page-independence conflict-tables; do
             node tools/qualify_gap_resolution.cjs --candidate-only target/debug/tempo --case "$journey"
           done
       - run: node tools/qualify_game_feedback.cjs --opening-review-only target/debug/tempo
       - run: node tools/qualify_game_feedback.cjs --fork-review-only target/debug/tempo
+      - run: node tools/qualify_game_feedback.cjs --comparison-only target/debug/tempo
       - run: python3 tools/qualify_book_miss.py target/debug/tempo
       - run: python3 tools/qualify_study_assessment.py target/debug/tempo
       - run: python3 tools/qualify_study_order.py target/debug/tempo

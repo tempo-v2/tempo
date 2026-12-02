@@ -108,17 +108,6 @@ fn valid_address(address: &Address) -> Result<()> {
     Ok(())
 }
 
-pub async fn context(database: PathBuf) -> ViewResult {
-    let bytes = optional_read::read(
-        optional_read::Reader::RepertoireReviewContext,
-        database,
-        |db| Ok(json!({ "dataset": db::dataset(db)? })),
-    )
-    .await
-    .map_err(ApiError)?;
-    Ok(json_view(bytes))
-}
-
 #[derive(Serialize)]
 struct Pair {
     address: Address,
