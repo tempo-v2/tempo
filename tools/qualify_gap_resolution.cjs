@@ -679,10 +679,10 @@ async function boundedPickerAndOptionalReview(browser) {
           book: repertoire + "/white", report: "bounded-review", index: 0, pgn: held,
         })), { key: journal, repertoire, held });
         await page.goto(origin);
-        const libraryPicker = page.waitForResponse(response =>
-          new URL(response.url()).pathname === "/api/openings/repertoires");
+        const openingList = page.waitForResponse(response =>
+          new URL(response.url()).pathname === "/api/openings");
         await page.getByRole("button", { name: "Openings", exact: true }).click();
-        await libraryPicker;
+        await openingList;
         const pickerRequests = [];
         page.on("request", request => {
           const url = new URL(request.url());
