@@ -257,6 +257,7 @@ async function readCurrent(signal) {
 export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onEditOpening, openingEdited }) {
   const [card, setCard] = useState(null);
   const [editNotice, setEditNotice] = useState(openingEdited);
+  const editedReturn = useRef(openingEdited?.dataset ?? null);
   const shownCard = useRef(null);
   const [recoveryDataset, setRecoveryDataset] = useState(null);
   const recoveryBasis = useRef(null);
@@ -268,7 +269,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
-  const [counts, invalidateCounts] = useStudyCounts(card?.dataset);
+  const [counts, invalidateCounts] = useStudyCounts(card?.dataset ?? editedReturn.current);
   const confirmedCounts = counts?.ready;
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [loaded, setLoaded] = useState(false);
@@ -307,6 +308,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     try {
       const payload = await readCurrent(request.signal);
       request.signal.throwIfAborted();
+      if (payload?.dataset) requireEditedDataset(payload.dataset);
       const view = decodeStudyReply(payload);
       if (view && mounted.current) confirmDataset(view.dataset, staleAtStart);
       return view;
@@ -401,10 +403,17 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       retry.current = () => recoverDisplayed(view);
       await retry.current();
     }
+    if (shownCard.current && !returningFromEdit(shownCard.current)) editedReturn.current = null;
+  }
+  function requireEditedDataset(dataset) {
+    if (editedReturn.current && dataset !== editedReturn.current) {
+      throw new Error("Repertoire move saved. The edited dataset is no longer active. Select Study to use the current dataset.");
+    }
   }
   async function refreshDataset() {
     const staleAtStart = staleBasis.current;
     const dataset = await studyDataset();
+    requireEditedDataset(dataset);
     if (mounted.current) confirmDataset(dataset, staleAtStart);
     return dataset;
   }
@@ -427,6 +436,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     return dataset === recoveryBasis.current && staleBasis.current?.dataset !== dataset;
   }
   function recordNextResult(view, dataset) {
+    if (view === null) editedReturn.current = null;
     const day = counts?.latest.dataset === dataset ? counts.latest.day : null;
     setEmptyResult(view === null ? { dataset, day } : null);
   }
@@ -565,7 +575,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
 
   function returningFromEdit(active) {
-    return active?.dataset === openingEdited?.dataset && active?.opening?.phase === "changed";
+    return active?.dataset === editedReturn.current && active?.opening?.phase === "changed";
   }
 
   async function resumeStudy() {
@@ -863,8 +873,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       <h1>Study</h1>
       <div className="study-queue-summary">
         {confirmedCounts && <span>{formatStudyCount(confirmedCounts.new)} new · {formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>}
-        <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset} ready={Boolean(freshCounts)}
-          refreshCounts={invalidateCounts} />
+        {!editedReturn.current && <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset}
+          ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
       </div>
     </div>
     {editNotice?.dataset === recoveryDataset && !staleDataset && <p role="status">

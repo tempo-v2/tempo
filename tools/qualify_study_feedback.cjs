@@ -2180,6 +2180,78 @@ const cases = [
       assert.deepEqual(writes.map(([, intent]) => intent.action.kind), commands, "Reload keeps the Changed receipt settled");
     });
   }]),
+  ...["same_changed", "same_empty", "replaced_current", "replaced_empty"].map(scenario =>
+    [`study_edit_return_${scenario}`, async (browser, surface) => {
+      if (surface.mobile) return;
+      const replaced = scenario.startsWith("replaced");
+      const hasCurrent = !scenario.endsWith("empty");
+      const activeDataset = replaced ? "replacement-edit-return-dataset" : dataset;
+      const fen = new Chess().fen();
+      const card = openingCard(fen, "teach");
+      const editCard = "a".repeat(64);
+      Object.assign(card.opening, { guide: "e2e4", edit_card: editCard });
+      const line = { kind: "editable", id: "edited-line", dataset, revision: 3,
+        name: "Saved line", color: "white", route: { fen, moves: ["e2e4"] }, start_at: 0, ply: 0 };
+      const edited = { dataset, line_id: line.id, revision: line.revision, moves: ["d2d4"] };
+      const current = replaced ? { ...single(), dataset: activeDataset } : { ...card, legal: [],
+        opening: { run: card.opening.run, repertoire_label: card.opening.repertoire_label,
+          revision: 1, phase: "changed", index: 0, prompts: 2, role: null, assessment: null, feedback: null } };
+      const saveAccepted = Promise.withResolvers();
+      const releaseReceipt = Promise.withResolvers();
+      const fixture = { card, counts: route => route.fulfill({ json: {
+        dataset: fixture.contextDataset ?? dataset, day: "2026-12-01", new: 0, reviews: 0, preparing: false,
+      } }), gets: {
+        "/api/openings/edit": route => {
+          assert.deepEqual(Object.fromEntries(new URL(route.request().url()).searchParams), { dataset, card: editCard });
+          return route.fulfill({ json: line });
+        },
+      }, posts: {
+        "/api/openings/edit": async route => {
+          saveAccepted.resolve();
+          await releaseReceipt.promise;
+          return route.fulfill({ json: { id: line.id, revision: 4, requeued: 0 } });
+        },
+        "/api/study/opening-line": (route, intent) => {
+          fixture.card = null;
+          return route.fulfill({ json: { ...intent, view: null } });
+        },
+        "/api/study/next": route => route.fulfill({ json: null }),
+      } };
+      await mounted(browser, surface, fixture, async ({ page, writes }) => {
+        await button(page, "Edit repertoire move").click();
+        await page.getByLabel("Line moves").fill("1. d4");
+        await button(page, "Save and return to Study").click();
+        await saveAccepted.promise;
+        const journal = () => page.evaluate(dataset => localStorage.getItem("tempo-line-edit:" + dataset), dataset);
+        assert.deepEqual(JSON.parse(await journal()).command, edited);
+        // The save was accepted in its addressed dataset before the response
+        // reached the browser. A replacement can already serve Current.
+        fixture.contextDataset = activeDataset;
+        fixture.card = hasCurrent ? current : null;
+        releaseReceipt.resolve();
+        const saved = ["/api/openings/edit", edited];
+        const next = ["/api/study/next", { dataset: activeDataset, after: null }];
+        if (replaced) {
+          const stopped = page.getByRole("alert").filter({ hasText: "The edited dataset is no longer active." });
+          const opened = hasCurrent ? button(page, "Reveal answer").and(page.locator(":enabled"))
+            : status(page, "No study cards are ready now.");
+          await stopped.or(opened).waitFor();
+          assert.equal(await page.locator("cg-board").count(), 0);
+          assert.deepEqual(writes, [saved]);
+          assert.equal(await stopped.count(), 1);
+          assert.equal(await journal(), null);
+          await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Study" }).click();
+          await opened.waitFor();
+          assert.deepEqual(writes, [saved, ...(hasCurrent ? [] : [next])]);
+        } else {
+          await status(page, "No study cards are ready now.").waitFor();
+          await status(page, "Repertoire move saved.").waitFor();
+          const leave = ["/api/study/opening-line", { dataset, run: 7, revision: 1, action: { kind: "leave" } }];
+          assert.deepEqual(writes, [saved, ...(hasCurrent ? [leave] : []), next]);
+          assert.equal(await journal(), null);
+        }
+      });
+    }]),
   ["opening_changed_rejects_feedback", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const accepted = openingSuccess(openingCard(route.fen, "recall"), route);

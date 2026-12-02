@@ -65,7 +65,7 @@ function App({ privateAccess }) {
           setOpeningEdited({ ...openingEdit, requeued: line.requeued });
           setOpeningEdit(null);
         }} />}
-      {page === "Study" && !openingEdit && <Study
+      {page === "Study" && !openingEdit && <Study key={openingEdited ? "edited-return" : "study"}
         onEditOpening={privateAccess ? undefined : setOpeningEdit} openingEdited={openingEdited}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         onAddOpening={privateAccess ? undefined : () => addOpening(null)}

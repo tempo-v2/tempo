@@ -94,4 +94,8 @@ After the save is confirmed, Study resumes in the addressed dataset. If Current
 reports a changed exercise, Study closes that revision through the existing
 journaled Leave operation and takes the normal Next path. A usable current
 exercise resumes as usual. A corrected position can come back immediately
-when no other prepared work is ready. Cancel returns to the original exercise.
+when no other prepared work is ready. If Current or context identifies a
+different active dataset, Study keeps the save confirmed and stops its
+automatic return before adopting an exercise or issuing work in that dataset.
+The Study tab opens the active dataset on request. Cancel returns to the
+original exercise.
