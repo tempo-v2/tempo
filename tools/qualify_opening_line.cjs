@@ -251,6 +251,21 @@ function assertMonotonePly(values, from, to) {
   assert.ok(Math.abs(travel.at(-1) - 1) < .005, JSON.stringify(travel));
 }
 
+async function failJournalCleanup(page, key) {
+  await page.evaluate(key => {
+    const remove = Storage.prototype.removeItem;
+    window.failedOpeningCleanup = key;
+    Storage.prototype.removeItem = function (name) {
+      if (name === window.failedOpeningCleanup) throw new DOMException("Injected journal cleanup failure");
+      return remove.call(this, name);
+    };
+  }, key);
+}
+
+async function allowJournalCleanup(page) {
+  await page.evaluate(() => { window.failedOpeningCleanup = null; });
+}
+
 async function cleanControls(page) {
   for (const label of ["Review move", "Review after answer", "Review after line", "View source game",
     "Skip to your move", "Show solution", "Back to result", "Repeat this line", "Next move"]) {
@@ -414,6 +429,42 @@ print('null')`, [black.id]);
           "The earlier repertoire page must not overwrite an accepted rename");
         assert.equal((await api(scoped)).name_revision, 4);
 
+        const accepted = Promise.withResolvers();
+        const releaseRename = Promise.withResolvers();
+        const holdRename = async request => {
+          if (request.request().method() !== "POST") return request.continue();
+          const response = await request.fetch();
+          accepted.resolve(await response.json());
+          await releaseRename.promise;
+          await request.fulfill({ response });
+        };
+        await page.route("**/api/" + scoped, holdRename);
+        await button(page, "Rename Current Italian name (white)").click();
+        await page.getByLabel("Repertoire name").fill("Renamed while browsing");
+        const returned = page.waitForResponse(response =>
+          response.request().method() === "POST" && response.url().endsWith("/api/" + scoped));
+        await button(page, "Save name").click();
+        const renameTimeout = setTimeout(() => accepted.reject(Error("The held rename did not reach the writer")), 8000);
+        try {
+          assert.deepEqual(await accepted.promise, { status: "saved", name: "Renamed while browsing", revision: 5 });
+          const otherBook = button(page, "Browse moves in New repertoire during rename (white)");
+          assert.ok(await otherBook.isEnabled(), "A pending rename must allow browsing another repertoire");
+          await otherBook.click();
+          await button(page, "New repertoire during rename").click();
+          await button(page, "Next move").click();
+          await page.getByText("Position 1 of 1", { exact: true }).waitFor();
+          await button(page, "All repertoires").click();
+          await button(page, "Browse moves in New repertoire during rename (white)").click();
+        } finally {
+          clearTimeout(renameTimeout);
+          releaseRename.resolve();
+        }
+        await returned;
+        await page.getByText("Rename confirmation pending for “Renamed while browsing”.").waitFor({ state: "hidden" });
+        assert.equal(await page.getByText("Repertoire renamed to “Renamed while browsing”.").count(), 0);
+        assert.equal((await api(scoped)).name_revision, 5);
+        await page.unroute("**/api/" + scoped, holdRename);
+
         const journals = [
           ["tempo-repertoire-rename:" + delivered[0].dataset, "{"],
           ["tempo-line-edit:" + delivered[0].dataset, JSON.stringify({ name: "Missing command" })],
@@ -422,12 +473,45 @@ print('null')`, [black.id]);
         await page.reload();
         await button(page, "Openings").click();
         await page.getByText("Saved line edit recovery is unavailable.").waitFor();
-        await button(page, "Rename Current Italian name (white)").click();
+        const renamePosts = [];
+        page.on("request", request => {
+          if (request.method() === "POST" && request.url().endsWith("/api/" + scoped)) {
+            renamePosts.push(request.postDataJSON());
+          }
+        });
+        await failJournalCleanup(page, journals[0][0]);
+        await button(page, "Rename Renamed while browsing (white)").click();
         await page.getByLabel("Repertoire name").fill("Replayed Italian name");
         await button(page, "Save name").click();
         await page.getByText("Repertoire renamed to “Replayed Italian name”.").waitFor();
-        assert.equal((await api(scoped)).name_revision, 5,
-          "Line edit recovery cannot block a rename acceptance");
+        await button(page, "Retry rename cleanup").waitFor();
+        assert.equal((await api(scoped)).name_revision, 6,
+          "Neither line edit recovery nor journal cleanup can block a rename acceptance");
+        assert.equal(renamePosts.length, 1);
+        const pendingName = await page.evaluate(key => localStorage.getItem(key), journals[0][0]);
+        assert.equal(pendingName, JSON.stringify({ id: white.id, color: "white", command: renamePosts[0] }));
+        await button(page, "Retry rename cleanup").click();
+        await button(page, "Retry rename cleanup").waitFor();
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), journals[0][0]), pendingName);
+        await allowJournalCleanup(page);
+        await button(page, "Retry rename cleanup").click();
+        await page.waitForFunction(key => localStorage.getItem(key) === null, journals[0][0]);
+        await button(page, "Retry rename cleanup").waitFor({ state: "hidden" });
+        assert.equal(renamePosts.length, 1, "Local cleanup never redispatches an accepted rename");
+
+        const unicodeName = "a".repeat(158) + "😀😀";
+        await button(page, "Rename Replayed Italian name (white)").click();
+        const nameInput = page.getByLabel("Repertoire name");
+        await nameInput.fill(unicodeName + "a");
+        await page.getByText("Enter a name of 1–160 characters.").waitFor();
+        assert.ok(await button(page, "Save name").isDisabled());
+        await nameInput.fill(" " + unicodeName + " ");
+        assert.ok(await button(page, "Save name").isEnabled());
+        await button(page, "Save name").click();
+        await button(page, "Browse moves in " + unicodeName + " (white)").waitFor();
+        assert.equal((await api(scoped)).example_line, unicodeName);
+        assert.equal(renamePosts.length, 2);
+        await page.waitForFunction(key => localStorage.getItem(key) === null, journals[0][0]);
         await page.evaluate(([key, value]) => localStorage.setItem(key, value), journals[0]);
         await page.reload();
         await button(page, "Openings").click();
@@ -435,8 +519,8 @@ print('null')`, [black.id]);
         await page.getByText("Saved line edit recovery is unavailable.").waitFor();
         await button(page, "Check rename recovery again").click();
         await button(page, "Check line edit recovery again").click();
-        assert.ok(await button(page, "Rename Replayed Italian name (white)").isDisabled());
-        await button(page, "Browse moves in Replayed Italian name (white)").click();
+        assert.ok(await button(page, "Rename " + unicodeName + " (white)").isDisabled());
+        await button(page, "Browse moves in " + unicodeName + " (white)").click();
         await button(page, "Context qualification").click();
         await button(page, "Next move").click();
         await page.getByText("Position 1 of " + route.length, { exact: true }).waitFor();
@@ -501,9 +585,19 @@ print('null')`, [black.id]);
         await page.getByRole("alert").waitFor();
         assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key))?.command,
           "tempo-line-edit:" + edits[0].dataset), edits[0]);
+        const editKey = "tempo-line-edit:" + edits[0].dataset;
+        const retainedBytes = await page.evaluate(key => localStorage.getItem(key), editKey);
+        await failJournalCleanup(page, editKey);
         await button(page, "Retry save").click();
         await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+        await button(page, "Retry line edit cleanup").waitFor();
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), editKey), retainedBytes);
         assert.equal(edits.length, 3);
+        await allowJournalCleanup(page);
+        await button(page, "Retry line edit cleanup").click();
+        await page.waitForFunction(key => localStorage.getItem(key) === null, editKey);
+        await button(page, "Retry line edit cleanup").waitFor({ state: "hidden" });
+        assert.equal(edits.length, 3, "Local cleanup never redispatches an accepted line edit");
         assert.deepEqual(edits[0], edits[2]);
         assert.deepEqual(edits[0], edits[1]);
         await context.unroute(path);
@@ -519,9 +613,19 @@ print('null')`, [black.id]);
         await move(page, "f1b5", false);
         await page.getByRole("option", { name: "After 3. Bb5", exact: true }).waitFor({ state: "attached" });
         assert.equal(await page.getByLabel("Line moves").inputValue(), "1. e4 e5 2. Nf3 Nc6 3. Bb5");
+        await failJournalCleanup(page, editKey);
         await button(page, "Save changes").click();
         await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+        await button(page, "Retry line edit cleanup").waitFor();
         assert.deepEqual((await api(bookPath + "/lines"))[0].route.moves, [...route.slice(0, 4), "f1b5"]);
+        assert.equal(edits.length, 4);
+        assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key))?.command.revision, editKey),
+          edits[3].revision);
+        await allowJournalCleanup(page);
+        await button(page, "Retry line edit cleanup").click();
+        await page.waitForFunction(key => localStorage.getItem(key) === null, editKey);
+        await button(page, "Retry line edit cleanup").waitFor({ state: "hidden" });
+        assert.equal(edits.length, 4);
         // The addressed dataset can conclusively reject a competing edit.
         const current = (await api(bookPath + "/lines"))[0];
         await button(page, "Edit line").click();
@@ -530,8 +634,7 @@ print('null')`, [black.id]);
         await page.getByLabel("Line moves").fill("1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6");
         await button(page, "Save changes").click();
         await button(page, "Return to saved lines").waitFor();
-        assert.equal(await page.evaluate(key => localStorage.getItem(key),
-          "tempo-line-edit:" + current.dataset), null);
+        await page.waitForFunction(key => localStorage.getItem(key) === null, "tempo-line-edit:" + current.dataset);
         assert.deepEqual(faults, []);
         return;
       }

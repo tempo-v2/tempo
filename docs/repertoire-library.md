@@ -25,7 +25,7 @@ saved display name on their next read.
   serialization, two million SQL VM steps and a 2 MiB reply.
 - Rename POSTs the profile dataset, addressed repertoire and color, a
   128-bit request ID, the expected name revision and a trimmed name of
-  1–160 characters. The HTTP body limit is 4 KiB. The sole writer checks the
+  1–160 Unicode scalar values after trimming. The HTTP body limit is 4 KiB. The sole writer checks the
   dataset, exact prior command receipt and one indexed repertoire row. A new
   acceptance updates that row's name and revision and inserts one receipt in
   the same transaction. Replay returns the receipt with zero writes. Stale
@@ -44,8 +44,13 @@ saved display name on their next read.
   cancel on hide, query change or unmount and have no polling. Pending name
   saves retain the exact request in the current browser profile until a
   conclusive response. Unreadable journal data is retained, and the affected
-  rename or line edit reports unavailable with an explicit recheck. Browsing
-  and other commands have their own state.
+  rename or line edit reports unavailable with an explicit recheck. A known
+  accepted server result is acknowledged independently of browser cleanup.
+  Cleanup compares the exact retained bytes. Its local retry sends no server
+  command. Reload can still replay the original command through its durable
+  receipt. A pending rename leaves repertoire browsing and replay usable.
+  Later rename responses update the addressed name and scope their feedback
+  to the originating view.
 - The browser's all-lines list and its unscoped production GET are removed.
   The existing addressed line editor and Replay are the mounted consumers.
   The Games miss command verifies repertoire identity and color without

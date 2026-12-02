@@ -38,7 +38,7 @@ jobs:
       - run: node tools/node_modules/playwright-core/cli.js install --only-shell chromium
       - name: Check mounted opening Study and Drill
         run: |
-          for journey in italian recovery recovery-isolation retained-arrival drill-without-games study-edit repertoire-library; do
+          for journey in italian recovery recovery-isolation retained-arrival drill-without-games study-edit edit-line repertoire-library; do
             node tools/qualify_opening_line.cjs target/debug/tempo --case "$journey"
           done
       - name: Check mounted Study and Tactics recovery

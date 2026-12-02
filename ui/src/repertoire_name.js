@@ -1,9 +1,18 @@
 import { useCallback } from "react";
-import { useOpeningJournal } from "./opening_journal.js";
+import { retryOpeningCleanup, settleOpeningJournal, useOpeningJournal } from "./opening_journal.js";
 import { api } from "./api.js";
 
 export function repertoirePath({ id, color }) {
   return "openings/repertoires/" + encodeURIComponent(id) + "/" + encodeURIComponent(color);
+}
+
+export function trimmedRepertoireName(name) {
+  const whitespace = /^\p{White_Space}$/u;
+  let start = 0;
+  let end = name.length;
+  while (start < end && whitespace.test(name[start])) start += 1;
+  while (start < end && whitespace.test(name[end - 1])) end -= 1;
+  return name.slice(start, end);
 }
 
 const event = "tempo-repertoire-rename";
@@ -16,13 +25,17 @@ export function usePendingRename(dataset) {
       ["white", "black"].includes(entry.color) && command?.dataset === dataset &&
       typeof command.request === "string" && /^[a-f0-9]{32}$/.test(command.request) &&
       Number.isSafeInteger(command.revision) && command.revision >= 0 &&
-      typeof command.name === "string" && command.name.trim().length > 0;
+      typeof command.name === "string" && trimmedRepertoireName(command.name).length > 0;
   }, [dataset]);
   return useOpeningJournal(dataset ? keyFor(dataset) : null, event, valid);
 }
 
 export function checkRenameRecovery() {
   window.dispatchEvent(new Event(event));
+}
+
+export function retryRenameCleanup(dataset) {
+  return retryOpeningCleanup(keyFor(dataset), event);
 }
 
 export async function deliverRename(entry) {
@@ -41,9 +54,6 @@ export async function deliverRename(entry) {
     : !["unavailable", "invalid"].includes(result?.status)) {
     throw new Error("The rename confirmation was incomplete. Retry the rename.");
   }
-  await navigator.locks.request(key, () => {
-    if (localStorage.getItem(key) === serialized) localStorage.removeItem(key);
-    window.dispatchEvent(new Event(event));
-  });
+  settleOpeningJournal(key, event, serialized);
   return result;
 }

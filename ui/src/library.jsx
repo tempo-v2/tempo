@@ -1,5 +1,5 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
-import { EditOpening, checkLineEditRecovery, deliverLineEdit, usePendingLineEdit } from "./edit_opening.jsx";
+import { EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, usePendingLineEdit } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -9,7 +9,9 @@ import { useNotifications } from "./notifications.jsx";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
-import { checkRenameRecovery, deliverRename, repertoirePath, usePendingRename } from "./repertoire_name.js";
+import {
+  checkRenameRecovery, deliverRename, repertoirePath, retryRenameCleanup, trimmedRepertoireName, usePendingRename,
+} from "./repertoire_name.js";
 
 export function useList(endpoint) {
   const [result, setResult] = useState(null);
@@ -126,6 +128,7 @@ function decodeOpeningPreview(body) {
 export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
+  const renameView = useRef(0);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -310,7 +313,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   }), [contextAttempt]);
   useEffect(() => {
     if (!nameRefresh) return;
-    const { entry } = nameRefresh;
+    const { entry, view } = nameRefresh;
     return visibleRead(async signal => {
       try {
         const current = await readView(repertoirePath(entry), signal);
@@ -318,7 +321,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
         applyName(entry, current.example_line, current.name_revision);
         setNameRefreshFailure(null);
       } catch {
-        if (!signal.aborted) setNameRefreshFailure(entry);
+        if (!signal.aborted && renameView.current === view) setNameRefreshFailure(entry);
       }
     });
   }, [nameRefresh]);
@@ -384,11 +387,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setDraftPaused(creating);
 
     setError("");
+    renameView.current += 1;
     setRename(null);
     dismiss(renameToast.current);
     setRenameError("");
+    setNameRefreshFailure(null);
     setSelectedRepertoire(entry ? { ...entry, key: repertoireKey(entry) } : null);
   }
+  const trimmedRename = trimmedRepertoireName(rename?.name ?? "");
+  const renameTooLong = !/^.{0,160}$/su.test(trimmedRename);
+
   function beginRename(entry) {
     dismiss(renameToast.current);
     setRenameError("");
@@ -396,11 +404,11 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   }
   async function saveRepertoireName(event) {
     event.preventDefault();
-    if (!dataset || renameBusy || renameBlocked || !rename.name.trim()) return;
+    if (!dataset || renameBusy || renameBlocked || !trimmedRename || renameTooLong) return;
     const { id, color, name_revision } = rename.entry;
     await sendRename({
       id, color, command: {
-        dataset, request: crypto.randomUUID().replaceAll("-", ""), revision: name_revision, name: rename.name.trim(),
+        dataset, request: crypto.randomUUID().replaceAll("-", ""), revision: name_revision, name: trimmedRename,
       },
     });
   }
@@ -409,49 +417,55 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setSelectedRepertoire(current => current?.key === repertoireKey(entry) && current.name_revision <= revision
       ? { ...current, example_line: name, name_revision: revision } : current);
   }
-  function refreshName(entry) {
+  function refreshName(entry, view = renameView.current) {
     setNameRefreshFailure(null);
-    setNameRefresh({ entry });
+    setNameRefresh({ entry, view });
   }
   async function sendRename(entry, retry = false) {
     setRenameBusy(true);
     setRenameError("");
+    const view = renameView.current;
+    const stillInView = () => mounted.current && renameView.current === view;
+    const matches = form => form && repertoireKey(form.entry) === repertoireKey(entry);
     try {
       const result = await deliverRename(entry);
       if (result.status === "changed") {
         applyName(entry, result.name, result.revision);
-        const matchingForm = rename && repertoireKey(rename.entry) === repertoireKey(entry);
-        if (matchingForm) {
-          setRename(current => ({ ...current, entry: {
-            ...current.entry, example_line: result.name, name_revision: result.revision,
-          } }));
+        if (stillInView()) {
+          setRename(form => matches(form) ? { ...form, entry: {
+            ...form.entry, example_line: result.name, name_revision: result.revision,
+          } } : form);
+          setRenameError(matches(rename)
+            ? `This repertoire is now named “${result.name}”. Review the name and save again.`
+            : `The pending rename expired. This repertoire is now named “${result.name}”.`);
         }
-        setRenameError(matchingForm
-          ? `This repertoire is now named “${result.name}”. Review the name and save again.`
-          : `The pending rename expired. This repertoire is now named “${result.name}”.`);
       } else if (result.status === "saved") {
-        if (retry) refreshName(entry);
+        if (retry) refreshName(entry, view);
         else applyName(entry, result.name, result.revision);
-        setRename(current => current && repertoireKey(current.entry) === repertoireKey(entry) ? null : current);
-        if (mounted.current) renameToast.current = notify(retry
-          ? `Rename confirmed for “${result.name}”.`
-          : `Repertoire renamed to “${result.name}”.`);
-      } else {
+        if (stillInView()) {
+          setRename(form => matches(form) ? null : form);
+          renameToast.current = notify(retry
+            ? `Rename confirmed for “${result.name}”.`
+            : `Repertoire renamed to “${result.name}”.`);
+        }
+      } else if (stillInView()) {
         setRenameError(result.status === "invalid"
           ? "Enter a name of 1–160 characters."
           : "This repertoire is unavailable. Reopen Openings and try again.");
       }
     } catch (problem) {
-      setRenameError(problem.message);
+      if (stillInView()) setRenameError(problem.message);
     } finally {
       setRenameBusy(false);
     }
   }
   const renameForm = rename && <form className="repertoire-rename" onSubmit={saveRepertoireName}>
-    <label>Repertoire name<input autoFocus required maxLength={160} readOnly={renameBusy || renameBlocked}
+    <label>Repertoire name<input autoFocus required readOnly={renameBusy || renameBlocked}
+      aria-invalid={renameTooLong || undefined} aria-describedby={renameTooLong ? "repertoire-name-length" : undefined}
       value={rename.name} onChange={e => setRename({ ...rename, name: e.target.value })} /></label>
+    {renameTooLong && <p id="repertoire-name-length" role="alert" className="error">Enter a name of 1–160 characters.</p>}
     <div className="controls">
-      <button className="primary" disabled={renameBusy || renameBlocked || !dataset || !rename.name.trim()}>Save name</button>
+      <button className="primary" disabled={renameBusy || renameBlocked || !dataset || !trimmedRename || renameTooLong}>Save name</button>
       <button type="button" disabled={renameBusy} onClick={() => setRename(null)}>Cancel rename</button>
     </div>
   </form>;
@@ -461,18 +475,22 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       <button onClick={() => refreshName(nameRefreshFailure)}>Retry name refresh</button></p>}
     {renameRecovery.kind === "unavailable" && <p role="alert" className="error">Repertoire rename recovery is unavailable.{" "}
       <button onClick={checkRenameRecovery}>Check rename recovery again</button></p>}
+    {renameRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved rename recovery entry.{" "}
+      <button onClick={() => retryRenameCleanup(dataset)}>Retry rename cleanup</button></p>}
     {pendingRename && <p role="status">Rename confirmation pending for “{pendingRename.command.name}”.{" "}
       <button disabled={renameBusy} onClick={() => sendRename(pendingRename, true)}>Retry rename</button></p>}
     {contextFailure && <p role="alert">{contextFailure}{" "}
       <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry profile check</button></p>}
     {lineEditRecovery.kind === "unavailable" && <p role="alert" className="error">Saved line edit recovery is unavailable.{" "}
       <button onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>}
+    {lineEditRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved line edit recovery entry.{" "}
+      <button onClick={() => retryLineEditCleanup(dataset)}>Retry line edit cleanup</button></p>}
     {pendingEdit && <p role="status">Save confirmation pending for {pendingEdit.name}.{" "}
       <button disabled={busy} onClick={retryLineEdit}>Retry save</button></p>}
     {selectedBook ? <>
       <div className="controls">
-        <button disabled={renameBusy} onClick={() => browseRepertoire(null)}>All repertoires</button>
-        {!rename && <button disabled={renameBlocked} onClick={() => beginRename(selectedBook)}>Rename</button>}
+        <button onClick={() => browseRepertoire(null)}>All repertoires</button>
+        {!rename && <button disabled={renameBusy || renameBlocked} onClick={() => beginRename(selectedBook)}>Rename</button>}
       </div>
       <h2>{selectedBook.example_line} <small>{selectedBook.color === "white" ? "White" : "Black"}</small></h2>
       {renameForm}
@@ -490,7 +508,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       <ul className="items repertoire-list">{repertoires.map(entry => <li key={choiceKey(entry)}>
         <div><strong>{entry.example_line}</strong> <small>{entry.color === "white" ? "White" : "Black"}</small></div>
         {rename && choiceKey(rename.entry) === choiceKey(entry) ? renameForm : <div className="controls">
-          <button disabled={renameBusy} aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
+          <button aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
             onClick={() => browseRepertoire(entry)}>Browse moves</button>
           <button disabled={renameBusy || renameBlocked} aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
             onClick={() => beginRename(entry)}>Rename</button>

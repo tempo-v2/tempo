@@ -4,7 +4,7 @@ import { api, readView, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
-import { readOpeningJournal, useOpeningJournal } from "./opening_journal.js";
+import { readOpeningJournal, retryOpeningCleanup, settleOpeningJournal, useOpeningJournal } from "./opening_journal.js";
 
 function moveLabels(game) {
   return game.history({ verbose: true }).map((move, index) => {
@@ -53,30 +53,27 @@ export function checkLineEditRecovery() {
   window.dispatchEvent(new Event(journalEvent));
 }
 
+export function retryLineEditCleanup(dataset) {
+  return retryOpeningCleanup(journalKey(dataset), journalEvent);
+}
+
 export async function deliverLineEdit(entry) {
   const { command } = entry;
   const key = journalKey(command.dataset);
   const serialized = JSON.stringify(entry);
-  async function journal(pending) {
-    await navigator.locks.request(key, () => {
-      const existing = localStorage.getItem(key);
-      if (pending) {
-        if (existing !== null && existing !== serialized) throw new Error("Return to saved lines to retry the previous save.");
-        localStorage.setItem(key, serialized);
-      } else if (existing === serialized) {
-        localStorage.removeItem(key);
-      }
-      checkLineEditRecovery();
-    });
-  }
-  await journal(true);
+  await navigator.locks.request(key, () => {
+    const existing = localStorage.getItem(key);
+    if (existing !== null && existing !== serialized) throw new Error("Return to saved lines to retry the previous save.");
+    localStorage.setItem(key, serialized);
+    checkLineEditRecovery();
+  });
   try {
     const result = await api("openings/edit", command, undefined, { requireJson: true });
     if (!result?.id || !Number.isSafeInteger(result.revision)) throw new Error("Save confirmation was incomplete. Retry this save.");
-    await journal(false);
+    settleOpeningJournal(key, journalEvent, serialized);
     return result;
   } catch (problem) {
-    if (rejectedEdits.has(problem.code)) await journal(false);
+    if (rejectedEdits.has(problem.code)) settleOpeningJournal(key, journalEvent, serialized);
     throw problem;
   }
 }
@@ -94,6 +91,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const [failure, setFailure] = useState("");
   const editRecovery = usePendingLineEdit(line.dataset);
   const recoveryUnavailable = editRecovery.kind === "unavailable";
+  const cleanupBlockingSave = ["cleanup", "settling"].includes(editRecovery.kind);
   const { game, error } = useMemo(() => parseMoves(line.route.fen, text), [line, text]);
   const moves = game.history({ verbose: true }).map(move => move.lan);
   const ply = Math.min(cursor ?? moves.length, moves.length);
@@ -158,7 +156,10 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
       {(issue || failure) && <p role="alert" className="error">{issue || failure}</p>}
       {recoveryUnavailable && <p role="alert" className="error">Saved line edit recovery is unavailable.{" "}
         <button type="button" onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>}
-      <div className="controls"><button className="primary" disabled={saving || stale || recoveryUnavailable || !!issue || !changed || moves.length <= line.start_at}
+      {editRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved line edit recovery entry.{" "}
+        <button type="button" onClick={() => retryLineEditCleanup(line.dataset)}>Retry line edit cleanup</button></p>}
+      <div className="controls"><button className="primary" disabled={saving || stale || recoveryUnavailable ||
+        cleanupBlockingSave || !!issue || !changed || moves.length <= line.start_at}
         onClick={save}>{saving ? "Saving…" : uncertain ? "Retry save" : saveLabel}</button>
         <button disabled={saving} onClick={stale || uncertain ? onReload : onCancel}>{stale || uncertain ? "Return to saved lines" : "Cancel"}</button></div>
     </div></div></section>;

@@ -1,6 +1,38 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 const inaccessible = Symbol("opening journal unavailable");
+const settledEntries = new Map();
+
+function publish(key, event, state) {
+  if (state) settledEntries.set(key, state);
+  else settledEntries.delete(key);
+  window.dispatchEvent(new Event(event));
+}
+
+export async function retryOpeningCleanup(key, event) {
+  const settled = settledEntries.get(key);
+  if (!settled || settled.kind === "settling") return;
+  const clearing = { ...settled, kind: "settling" };
+  publish(key, event, clearing);
+  let cleared = false;
+  try {
+    cleared = await navigator.locks.request(key, { ifAvailable: true }, lock => {
+      if (!lock) return false;
+      if (localStorage.getItem(key) === clearing.raw) localStorage.removeItem(key);
+      return true;
+    });
+  } catch {
+    // A conclusive server result and its exact retry bytes survive a local failure.
+  }
+  if (settledEntries.get(key) === clearing) {
+    publish(key, event, cleared ? null : { ...clearing, kind: "cleanup" });
+  }
+}
+
+export function settleOpeningJournal(key, event, raw) {
+  settledEntries.set(key, { raw, kind: "cleanup" });
+  void retryOpeningCleanup(key, event);
+}
 
 function readRaw(key) {
   if (!key) return null;
@@ -11,8 +43,9 @@ function readRaw(key) {
   }
 }
 
-function decode(raw, valid) {
+function decode(raw, valid, settled) {
   if (raw === null) return { kind: "empty" };
+  if (settled?.raw === raw) return settled;
   if (raw !== inaccessible) {
     try {
       const entry = JSON.parse(raw);
@@ -25,7 +58,7 @@ function decode(raw, valid) {
 }
 
 export function readOpeningJournal(key, valid) {
-  return decode(readRaw(key), valid);
+  return decode(readRaw(key), valid, settledEntries.get(key));
 }
 
 export function useOpeningJournal(key, event, valid) {
@@ -41,5 +74,6 @@ export function useOpeningJournal(key, event, valid) {
     };
   }, [key, event]);
   const raw = useSyncExternalStore(watch, () => readRaw(key));
-  return useMemo(() => decode(raw, valid), [raw, valid]);
+  const settled = useSyncExternalStore(watch, () => settledEntries.get(key));
+  return useMemo(() => decode(raw, valid, settled), [raw, valid, settled]);
 }
