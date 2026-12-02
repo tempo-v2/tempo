@@ -1669,6 +1669,14 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&manifest)?);
             Ok(())
         }
+        [command, db, mode]
+            if command == "repair-captured-puzzles" && mode == "dry-run-mate-reversal" =>
+        {
+            let manifest =
+                puzzle_repair::dry_run_mate_reversal(&mut Database::read(Path::new(db))?)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
         [command, db, mode, input] if command == "repair-captured-puzzles" && mode == "apply" => {
             let manifest = serde_json::from_slice(&bounded_file(input, 64 * 1024)?)?;
             let path = Path::new(db);
@@ -1737,7 +1745,7 @@ async fn main() -> Result<()> {
             )
         }
         _ => anyhow::bail!(
-            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-openings OLD_DB NEW_DB | tempo import-content DB opening|tactic|gap INPUT | tempo audit-authored-puzzles DB [AFTER] | tempo repair-captured-puzzles DB dry-run|apply [MANIFEST] | tempo repertoire-similarity | tempo repertoire-similarity-input DB REPERTOIRE COLOR"
+            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-openings OLD_DB NEW_DB | tempo import-content DB opening|tactic|gap INPUT | tempo audit-authored-puzzles DB [AFTER] | tempo repair-captured-puzzles DB dry-run|dry-run-mate-reversal|apply [MANIFEST] | tempo repertoire-similarity | tempo repertoire-similarity-input DB REPERTOIRE COLOR"
         ),
     }
 }

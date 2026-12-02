@@ -159,18 +159,32 @@ pub(crate) struct CardPublication {
     pub route: Route,
 }
 
+#[derive(Debug)]
+pub(crate) struct InvalidCardPublication;
+
+impl std::fmt::Display for InvalidCardPublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Published route is missing or exceeds the read limit")
+    }
+}
+
+impl std::error::Error for InvalidCardPublication {}
+
 pub(crate) fn card_publication(db: &Connection, card: &str) -> Result<Option<CardPublication>> {
-    let row: Option<(String, String, String, String)> = db
+    let row: Option<(String, String, Option<String>, Option<String>)> = db
         .query_row(
             "SELECT b.puzzle,b.version,
-                    CASE WHEN length(v.fen)<=256 THEN v.fen END,
-                    CASE WHEN length(v.moves)<=?2 THEN v.moves END
-             FROM lichess_cards b JOIN lichess_versions v USING(puzzle,version) WHERE b.card=?1",
+                    CASE WHEN length(CAST(v.fen AS BLOB))<=256 THEN v.fen END,
+                    CASE WHEN length(CAST(v.moves AS BLOB))<=?2 THEN v.moves END
+             FROM lichess_cards b LEFT JOIN lichess_versions v USING(puzzle,version) WHERE b.card=?1",
             params![card, chess::MAX_PLIES * 10 + 2],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
     row.map(|(puzzle, version, fen, moves)| {
+        let (Some(fen), Some(moves)) = (fen, moves) else {
+            return Err(InvalidCardPublication.into());
+        };
         Ok(CardPublication {
             puzzle,
             version,

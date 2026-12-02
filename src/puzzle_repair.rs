@@ -1,4 +1,4 @@
-//! Address the four confirmed schema-37 wrong-side captures. No engine or
+//! Address the confirmed wrong-side captures. No engine or
 //! catalog scan is part of repair, and the stopped writer supplies exclusivity.
 use crate::{
     catalog::{self, AuthoredTacticRevision, TacticInput, TacticPlan},
@@ -64,6 +64,18 @@ const INCIDENTS: &[Incident<'static>] = &[
     },
 ];
 
+// An immediately checkmated original solver, with a unique mate-in-one
+// after the setup ply. Keep this proposal independent from the completed batch.
+const MATE_REVERSAL_SCHEMA: i32 = 50;
+const MATE_REVERSAL: &[Incident<'static>] = &[Incident {
+    attempt: 1903,
+    play: 46,
+    card: "0e07b4b7b456c4809945fb4a6ab2d3ffd5bb741a8de5d2dbcf1b8fdb411321a9",
+    fen: "7Q/pp2b1pp/1kp2q2/3p1B2/n7/5N2/PPP3PP/1K2R2R w - - 0 1",
+    moves: &["f3h4", "f6b2"],
+    corrected_fen: "7Q/pp2b1pp/1kp2q2/3p1B2/n6N/8/PPP3PP/1K2R2R b - - 1 1",
+}];
+
 impl Incident<'_> {
     fn route(&self) -> Route {
         Route {
@@ -76,21 +88,29 @@ impl Incident<'_> {
 pub(crate) fn confirms(card: &str, route: &Route) -> bool {
     INCIDENTS
         .iter()
+        .chain(MATE_REVERSAL)
         .any(|entry| entry.card == card && entry.route() == *route)
 }
 
-pub(crate) fn confirms_destination(db: &Connection, card: &str, route: &Route) -> Result<bool> {
-    let original: Option<String> = db
+pub(crate) fn audit_mapping(db: &Connection, card: &str) -> Result<Option<(String, String)>> {
+    Ok(db
         .query_row(
-            "SELECT old_card FROM captured_tactic_repairs WHERE corrected_card=?1 LIMIT 1",
+            "SELECT old_card,corrected_card FROM captured_tactic_repairs
+         WHERE old_card=?1 OR corrected_card=?1 ORDER BY old_card LIMIT 1",
             [card],
-            |row| row.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?;
-    let Some(original) = original else {
+        .optional()?)
+}
+
+pub(crate) fn verifies_mapping(db: &Connection, original: &str, corrected: &str) -> Result<bool> {
+    let Some(accepted) = receipt(db, original)? else {
         return Ok(false);
     };
-    Ok(receipt(db, &original)?.is_some_and(|accepted| accepted.entry.corrected.route == *route))
+    let entry = &accepted.entry;
+    Ok(entry.corrected_card == corrected
+        && confirms(original, &entry.old.content.route)
+        && check_retained_repair(db, &accepted).is_ok())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -190,6 +210,23 @@ fn prepare(db: &Connection, incident: &Incident<'_>) -> Result<(RepairEntry, Tac
         end.turn() != start.turn() || !end.is_checkmate(),
         "corrected route mates its solver"
     );
+    if incident.card == MATE_REVERSAL[0].card {
+        let mate = chess::parse_move(&start, &corrected_route.moves[0])?;
+        ensure!(
+            corrected_route.moves.len() == 1
+                && end.is_checkmate()
+                && start
+                    .legal_moves()
+                    .into_iter()
+                    .filter(|movement| {
+                        let mut resulting = start.clone();
+                        resulting.play_unchecked(*movement);
+                        resulting.is_checkmate()
+                    })
+                    .eq([mate]),
+            "the correction is not a unique immediate mate"
+        );
+    }
     let corrected = tactic(&source.name, &corrected_route)?;
     ensure!(
         corrected.id() != incident.card,
@@ -224,19 +261,33 @@ fn prepare(db: &Connection, incident: &Incident<'_>) -> Result<(RepairEntry, Tac
     Ok((entry, corrected))
 }
 
+#[derive(Debug)]
+pub(crate) struct InvalidRepairReceipt;
+
+impl std::fmt::Display for InvalidRepairReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Repair receipt is over limit or disagrees with its mapping")
+    }
+}
+
+impl std::error::Error for InvalidRepairReceipt {}
+
 fn receipt(db: &Connection, card: &str) -> Result<Option<RepairReceipt>> {
-    let row: Option<(String, String)> = db
+    let row: Option<(String, Option<String>)> = db
         .query_row(
-            "SELECT corrected_card,receipt FROM captured_tactic_repairs WHERE old_card=?1",
+            "SELECT corrected_card,
+                    CASE WHEN length(CAST(receipt AS BLOB))<=65536 THEN receipt END
+             FROM captured_tactic_repairs WHERE old_card=?1",
             [card],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
     row.map(|(corrected, encoded)| {
-        let accepted: RepairReceipt = serde_json::from_str(&encoded)?;
+        let accepted: RepairReceipt =
+            serde_json::from_str(encoded.as_deref().ok_or(InvalidRepairReceipt)?)?;
         ensure!(
             accepted.entry.old_card == card && accepted.entry.corrected_card == corrected,
-            "repair receipt disagrees with the catalog mapping"
+            InvalidRepairReceipt
         );
         Ok(accepted)
     })
@@ -244,6 +295,18 @@ fn receipt(db: &Connection, card: &str) -> Result<Option<RepairReceipt>> {
 }
 
 pub(crate) fn dry_run(db: &mut Connection) -> Result<Manifest> {
+    dry_run_targets(db, INCIDENT_SCHEMA, INCIDENTS)
+}
+
+pub(crate) fn dry_run_mate_reversal(db: &mut Connection) -> Result<Manifest> {
+    dry_run_targets(db, MATE_REVERSAL_SCHEMA, MATE_REVERSAL)
+}
+
+fn dry_run_targets(
+    db: &mut Connection,
+    source_schema: i32,
+    incidents: &[Incident<'_>],
+) -> Result<Manifest> {
     let tx = db.transaction()?;
     let dataset = db::dataset(&tx)?;
     let schema = Database::version(&tx)?;
@@ -252,12 +315,12 @@ pub(crate) fn dry_run(db: &mut Connection) -> Result<Manifest> {
         "repair targets a different Tempo dataset"
     );
     ensure!(
-        (INCIDENT_SCHEMA..=db::SCHEMA).contains(&schema),
+        (source_schema..=db::SCHEMA).contains(&schema),
         "unsupported repair source schema"
     );
-    let mut entries = Vec::with_capacity(INCIDENTS.len());
+    let mut entries = Vec::with_capacity(incidents.len());
     let mut complete = true;
-    for incident in INCIDENTS {
+    for incident in incidents {
         if schema >= RECEIPT_SCHEMA
             && let Some(accepted) = receipt(&tx, incident.card)?
         {
@@ -272,7 +335,7 @@ pub(crate) fn dry_run(db: &mut Connection) -> Result<Manifest> {
     }
     Ok(Manifest {
         dataset,
-        source_schema: INCIDENT_SCHEMA,
+        source_schema,
         apply_schema: db::SCHEMA,
         complete,
         entries,
@@ -306,22 +369,26 @@ fn check_retained_repair(db: &Connection, receipt: &RepairReceipt) -> Result<()>
 }
 
 pub(crate) fn apply(db: &mut Connection, manifest: &Manifest) -> Result<Vec<RepairReceipt>> {
+    let incidents = match manifest.source_schema {
+        INCIDENT_SCHEMA => INCIDENTS,
+        MATE_REVERSAL_SCHEMA => MATE_REVERSAL,
+        _ => anyhow::bail!("Unsupported repair target set"),
+    };
     ensure!(
         manifest.dataset == INCIDENT_DATASET
             && db::dataset(db)? == manifest.dataset
-            && manifest.source_schema == INCIDENT_SCHEMA
             && manifest.apply_schema == db::SCHEMA
             && Database::version(db)? == db::SCHEMA
-            && manifest.entries.len() == INCIDENTS.len()
+            && manifest.entries.len() == incidents.len()
             && manifest
                 .entries
                 .iter()
-                .zip(INCIDENTS)
+                .zip(incidents)
                 .all(|(entry, incident)| entry.old_card == incident.card),
         "repair manifest is for a different dataset, schema or target set"
     );
-    let mut receipts = Vec::with_capacity(INCIDENTS.len());
-    for (entry, incident) in manifest.entries.iter().zip(INCIDENTS) {
+    let mut receipts = Vec::with_capacity(incidents.len());
+    for (entry, incident) in manifest.entries.iter().zip(incidents) {
         let accepted = apply_one(db, incident, entry, &receipts)
             .with_context(|| format!("applying repair for {}", incident.card))?;
         receipts.push(accepted);

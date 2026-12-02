@@ -89,6 +89,27 @@ that day replays automatically; unintroduced prefix moves are shown ungraded.
 A correct contextual recall leaves its schedule unchanged, while a qualifying
 miss receives Again. Every opening selection uses this same study interface.
 
+### Authored puzzle integrity
+
+Run `tempo audit-authored-puzzles DATABASE [AFTER]` on a consistent, read-only
+SQLite backup. Each page reads up to 16 authored IDs and returns the cursor
+for the next page. The output includes the saved route, answers, publication,
+retirement, provenance and repair mapping. Catalog validation replays the
+whole route. Retained evidence and fresh comparisons are reported separately.
+A fresh comparison evaluates the solver start only and leaves unclear
+orientation or incomplete engine results unresolved. Use an isolated companion
+and allow at most 1.5 seconds per record for quick comparisons. External
+callers can cancel a page and resume from the last completed cursor.
+
+The separate `repair-captured-puzzles DATABASE dry-run-mate-reversal` command
+produces an addressed manifest for the confirmed two-ply mate reversal.
+The stopped-writer apply command accepts its exact dataset, schema,
+publication, Learning and affected work preconditions. A single transaction
+publishes the corrected solver start, retires the original, withdraws its
+addressed active work and records the repair receipt. Historical grades and
+original Learning remain attached to the original. A separately generated
+manifest is needed when the schema or preconditions change.
+
 ### Daily Study queue
 
 Tempo prepares today's due reviews and up to 20 new opening moves and 20 new
