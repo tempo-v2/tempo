@@ -18,7 +18,10 @@ export async function retryOpeningCleanup(key, event) {
   try {
     cleared = await navigator.locks.request(key, { ifAvailable: true }, lock => {
       if (!lock) return false;
-      if (localStorage.getItem(key) === clearing.raw) localStorage.removeItem(key);
+      if (localStorage.getItem(key) === clearing.raw) {
+        clearing.cleanup?.();
+        localStorage.removeItem(key);
+      }
       return true;
     });
   } catch {
@@ -29,8 +32,8 @@ export async function retryOpeningCleanup(key, event) {
   }
 }
 
-export function settleOpeningJournal(key, event, raw) {
-  settledEntries.set(key, { raw, kind: "cleanup" });
+export function settleOpeningJournal(key, event, raw, cleanup) {
+  settledEntries.set(key, { raw, kind: "cleanup", cleanup });
   void retryOpeningCleanup(key, event);
 }
 

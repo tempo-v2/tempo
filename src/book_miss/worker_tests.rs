@@ -90,7 +90,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
             if matches!(
                 action.action,
                 AuthAction::Read {
-                    table_name: "authored_openings",
+                    table_name: "active_opening_routes",
                     ..
                 }
             ) {

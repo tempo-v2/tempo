@@ -126,7 +126,8 @@ pub fn has_opening_work(db: &Connection, card: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(
            SELECT 1 FROM prepared_queue p
-           WHERE p.card_id=?1 AND p.kind='opening' AND p.active=1 AND (
+           WHERE p.card_id=?1 AND p.kind='opening' AND p.active=1
+             AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id) AND (
              EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)
              OR EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)))",
         [card],
@@ -155,22 +156,39 @@ pub fn requeue_corrected_opening(
 }
 
 fn current(db: &Connection) -> Result<Option<Selected>> {
-    Ok(db.query_row(
+    let selected = db.query_row(
         "SELECT q.work,q.card_id,q.kind FROM queue_issued q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
          WHERE p.active=1 AND p.availability_version=q.availability LIMIT 1", [],
         |r| Ok(Selected { work: r.get(0)?, card: r.get(1)?, kind: r.get(2)? }),
-    ).optional()?)
+    ).optional()?;
+    if let Some(work) = &selected
+        && work.kind == "opening"
+        && !opening_current(db, &work.card)?
+    {
+        return Ok(None);
+    }
+    Ok(selected)
+}
+
+fn opening_current(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM current_opening_catalog_reply WHERE card=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
 }
 
 fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result<Selected> {
     let card = &entry.card;
     let kind = &entry.kind;
+    anyhow::ensure!(kind != "opening" || opening_current(db, card)?, Preparing);
     let work = db
         .query_row(
             "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation)
          SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation
          FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id
          WHERE p.card_id=?1 AND p.active=1 AND p.availability_version=?3 AND p.schedule_version=?4
+           AND p.kind=?8
            AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7
          RETURNING work",
             params![
@@ -180,7 +198,8 @@ fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result
                 entry.schedule,
                 entry.pending_after,
                 entry.pending_accepted_at,
-                entry.obligation
+                entry.obligation,
+                kind,
             ],
             |r| r.get(0),
         )
@@ -239,7 +258,22 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
 pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<()> {
     db.execute_batch("SAVEPOINT queue_finish")?;
     let result = (|| {
-        if !completed {
+        let resume = if completed {
+            false
+        } else {
+            let lease: Option<(String, String)> = db
+                .query_row(
+                    "SELECT kind,card_id FROM queue_issued WHERE work=?1",
+                    [work],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match lease {
+                Some((kind, card)) => kind != "opening" || opening_current(db, &card)?,
+                None => false,
+            }
+        };
+        if resume {
             db.execute(
                 "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
                  SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),
@@ -283,6 +317,39 @@ pub fn cancellation_write_cost(db: &Connection, card: &str, budget: usize) -> Re
 pub fn cancel(db: &Connection, card: &str) -> Result<()> {
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
     db.execute("DELETE FROM queue_issued WHERE card_id=?1", [card])?;
+    Ok(())
+}
+
+/// Make the exact supplied published version available under a fresh lease epoch.
+pub(crate) fn activate_opening(db: &Connection, card: &str) -> Result<()> {
+    anyhow::ensure!(can_repeat(db, card)?, Preparing);
+    let existing = db
+        .query_row(
+            "SELECT active FROM prepared_queue WHERE card_id=?1 AND kind='opening'",
+            [card],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    match existing {
+        None => seed_card(db, card)?,
+        Some(false) => {
+            db.execute(
+                "UPDATE prepared_queue SET active=1 WHERE card_id=?1",
+                [card],
+            )?;
+        }
+        Some(true) => {
+            let version: i64 = db.query_row(
+                "UPDATE daily_clock SET sequence=sequence+1 RETURNING sequence",
+                [],
+                |row| row.get(0),
+            )?;
+            db.execute(
+                "UPDATE prepared_queue SET availability_version=?2 WHERE card_id=?1",
+                (card, version),
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -373,12 +440,12 @@ pub fn seed_batch(db: &mut Connection) -> Result<bool> {
 fn seed_card(db: &Connection, card: &str) -> Result<()> {
     db.prepare_cached(
         "INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved,capture_order)
-         SELECT c.id,c.kind,active.id IS NOT NULL,
+         SELECT c.id,c.kind,EXISTS(SELECT 1 FROM active_cards active WHERE active.id=c.id),
              CASE WHEN n.due_at IS NOT NULL AND (l.due_at IS NULL OR n.due_at<l.due_at)
                   THEN n.due_at ELSE l.due_at END,
              o.rank,EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=c.id)
                 OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=c.id),c.capture_order
-         FROM cards c LEFT JOIN active_cards active ON active.id=c.id
+         FROM cards c
          LEFT JOIN learning l ON l.card_id=c.id LEFT JOIN opening_order o ON o.card_id=c.id
          LEFT JOIN opening_next_study_day n ON n.card=c.id AND n.version=c.answer_version
          WHERE c.id=?1",

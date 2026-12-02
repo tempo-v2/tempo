@@ -177,17 +177,51 @@ mod tests {
             let mut reader = Database::read(&path)?;
             let allow_routes = known_basis.is_none();
             reader.authorizer(Some(move |context: AuthContext<'_>| match context.action {
-                AuthAction::Read { table_name: "games", column_name: "game_ir" }
-                | AuthAction::Read { table_name: "openings" | "authored_openings", .. } if !allow_routes => Authorization::Deny,
-                AuthAction::Read { table_name: "games", column_name: "game_ir" } => Authorization::Allow,
-                AuthAction::Read { table_name: "games", column_name: "id" | "learner_color" }
-                | AuthAction::Read { table_name: "metadata", column_name: "dataset" }
-                | AuthAction::Read { table_name: "opening_line_revision", column_name: "repertoire" | "revision" }
-                | AuthAction::Read { table_name: "repertoire_choices", column_name: "repertoire_id" | "color" }
-                | AuthAction::Read { table_name: "openings", column_name: "route" | "canonical_route" | "archived" | "alias_of" | "id" | "repertoire_id" | "color" | "name" | "start_at" }
-                | AuthAction::Read { table_name: "authored_openings", column_name: "route" | "id" | "repertoire_id" | "color" }
-                | AuthAction::Select | AuthAction::Transaction { .. }
-                | AuthAction::Function { function_name: "length" | "coalesce" } => Authorization::Allow,
+                AuthAction::Read {
+                    table_name: "games",
+                    column_name: "game_ir",
+                }
+                | AuthAction::Read {
+                    table_name: "openings" | "opening_catalog_line" | "opening_catalog_head",
+                    ..
+                } if !allow_routes => Authorization::Deny,
+                AuthAction::Read {
+                    table_name: "games",
+                    column_name: "game_ir",
+                } => Authorization::Allow,
+                AuthAction::Read {
+                    table_name: "games",
+                    column_name: "id" | "learner_color",
+                }
+                | AuthAction::Read {
+                    table_name: "metadata",
+                    column_name: "dataset",
+                }
+                | AuthAction::Read {
+                    table_name: "opening_line_revision",
+                    column_name: "repertoire" | "revision",
+                }
+                | AuthAction::Read {
+                    table_name: "repertoire_choices",
+                    column_name: "repertoire_id" | "color",
+                }
+                | AuthAction::Read {
+                    table_name: "openings",
+                    column_name: "route" | "canonical_route" | "id",
+                }
+                | AuthAction::Read {
+                    table_name: "opening_catalog_line",
+                    column_name: "line" | "repertoire" | "color" | "generation",
+                }
+                | AuthAction::Read {
+                    table_name: "opening_catalog_head",
+                    column_name: "repertoire" | "color" | "generation",
+                }
+                | AuthAction::Select
+                | AuthAction::Transaction { .. }
+                | AuthAction::Function {
+                    function_name: "length" | "coalesce",
+                } => Authorization::Allow,
                 _ => Authorization::Deny,
             }));
             let view = read(

@@ -30,6 +30,7 @@ mod legacy;
 mod lichess_catalog;
 mod lichess_play;
 mod opening_book;
+mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
 mod opening_line;
@@ -39,6 +40,8 @@ mod opening_playback;
 mod opening_priority;
 mod opening_rank;
 mod opening_replacement;
+mod opening_reply_edit;
+mod opening_reply_job;
 mod optional_read;
 mod private_web;
 mod providers;
@@ -216,6 +219,9 @@ impl IntoResponse for ApiError {
                     (StatusCode::BAD_REQUEST, "invalid_opening_edit")
                 }
                 opening_edit::Rejected::Stale => (StatusCode::CONFLICT, "stale_opening_edit"),
+                opening_edit::Rejected::Superseded => {
+                    (StatusCode::CONFLICT, "superseded_opening_edit")
+                }
                 opening_edit::Rejected::OverBudget => {
                     (StatusCode::PAYLOAD_TOO_LARGE, "opening_edit_over_budget")
                 }
@@ -451,9 +457,16 @@ async fn opening_for_edit(
 
 async fn edit_opening(
     State(api): State<application::EditOpeningOperation>,
-    Json(input): Json<opening_edit::Edit>,
-) -> ApiResult {
+    Json(input): Json<application::OpeningEditInput>,
+) -> std::result::Result<Response, ApiError> {
     api.edit_opening(input).await
+}
+
+async fn opening_edit_status(
+    State(api): State<application::OpeningEditStatus>,
+    Query(input): Query<opening_reply_job::Lookup>,
+) -> ViewResult {
+    api.read(input).await
 }
 
 async fn save_opening(
@@ -1222,7 +1235,17 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         }
     };
     let staging = staging.filter(|_| without_worker || games.is_some());
-    let runtime = Runtime::new(db, writer, staging).with_workers(shutdown.clone());
+    let (edit_wake, edit_worker) =
+        match opening_reply_job::start(db.clone(), writer.clone(), shutdown.subscribe()) {
+            Ok((wake, worker)) => (Some(wake), Some(worker)),
+            Err(error) => {
+                eprintln!("Could not start opening edit worker: {error:#}");
+                (None, None)
+            }
+        };
+    let runtime = Runtime::new(db, writer, staging)
+        .with_opening_reply_worker(edit_wake.clone())
+        .with_workers(shutdown.clone());
     let runtime = Arc::new(match games {
         Some(RunningGames {
             ready,
@@ -1254,7 +1277,10 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         }
     );
     shutdown.send_replace(true);
-    let workers = [Some(preparation), recovery, departure_refresh];
+    if let Some(wake) = edit_wake {
+        wake.notify();
+    }
+    let workers = [Some(preparation), recovery, departure_refresh, edit_worker];
     tokio::task::spawn_blocking(move || {
         let mut failed = Vec::new();
         for thread in workers.into_iter().flatten() {
@@ -1319,6 +1345,7 @@ fn router(path: &Path, port: u16, app: App) -> Router {
                 .post(edit_opening)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route("/api/openings/edit/status", get(opening_edit_status))
         .route(
             "/api/openings/consistency/context",
             get(http_analysis::repertoire_review_context),

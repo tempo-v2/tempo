@@ -38,6 +38,18 @@ export function readView(path, signal) {
   return api(path, undefined, signal ? AbortSignal.any([signal, deadline]) : deadline);
 }
 
+export async function readViewWithRetry(path, signal) {
+  try {
+    return await readView(path, signal);
+  } catch (error) {
+    if (signal.aborted || error.status !== 503 || error.code !== "view_unavailable") throw error;
+  }
+  const retry = AbortSignal.any([signal, AbortSignal.timeout(300)]);
+  await new Promise(resolve => retry.addEventListener("abort", resolve, { once: true }));
+  signal.throwIfAborted();
+  return readView(path, signal);
+}
+
 export function visibleRead(load, refreshMs) {
   let request;
   let timer;

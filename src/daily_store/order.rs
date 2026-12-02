@@ -131,6 +131,7 @@ fn read_lane(
             "SELECT d.card_id,d.kind,p.availability_version,p.schedule_version
           FROM daily_due d CROSS JOIN prepared_queue p ON p.card_id=d.card_id
           WHERE d.day=?1 AND d.kind=?2 AND d.generation=?3 AND p.active=1 AND p.reserved=0
+            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
             AND p.schedule_version=d.schedule_version ORDER BY d.ordinal LIMIT ?4",
             day.due_head,
         )
@@ -139,6 +140,7 @@ fn read_lane(
           FROM daily_new n CROSS JOIN prepared_queue p ON p.card_id=n.card_id
           WHERE n.day=?1 AND n.kind=?2 AND n.generation=?3 AND n.committed=0 AND n.waiting=0
             AND p.active=1 AND p.reserved=0 AND p.due_at IS NULL
+            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
             AND p.availability_version=n.availability_version ORDER BY n.ordinal,n.card_id LIMIT ?4",
             Some(day.head(kind)))
     };
@@ -193,6 +195,7 @@ fn capture(
          FROM queue_pending q INDEXED BY queue_pending_order
          CROSS JOIN prepared_queue p ON p.card_id=q.card_id
          WHERE p.active=1 AND p.availability_version=q.availability
+           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
          ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7",
     )?;
     let mut pending_rows = pending_stmt.query((

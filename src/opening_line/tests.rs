@@ -50,9 +50,14 @@ impl Fixture {
             INSERT INTO metadata VALUES('opening-test');
             CREATE TABLE cards(id TEXT PRIMARY KEY,kind TEXT NOT NULL,title TEXT NOT NULL,color TEXT NOT NULL,
                 fen TEXT NOT NULL,position_id TEXT NOT NULL,repertoire_id TEXT NOT NULL,
-                answer_version TEXT NOT NULL,answers TEXT NOT NULL,context TEXT,active INTEGER NOT NULL DEFAULT 1) STRICT;
+                answer_version TEXT NOT NULL,answers TEXT NOT NULL,context TEXT,active INTEGER NOT NULL DEFAULT 1,
+                epoch INTEGER NOT NULL DEFAULT 0) STRICT;
             CREATE UNIQUE INDEX opening_fact ON cards(repertoire_id,position_id) WHERE active=1;
             CREATE VIEW active_cards AS SELECT * FROM cards WHERE active=1;
+            CREATE VIEW current_opening_catalog_reply AS
+                SELECT id AS card,epoch FROM active_cards WHERE kind='opening';
+            CREATE VIEW active_opening_position AS
+                SELECT repertoire_id,color,position_id,id,answer_version,answers FROM active_cards WHERE kind='opening';
             CREATE TABLE learning(card_id TEXT PRIMARY KEY REFERENCES cards(id),stability REAL NOT NULL,
                 difficulty REAL NOT NULL,last_at INTEGER NOT NULL,due_at INTEGER NOT NULL) STRICT;
             CREATE TABLE repertoire_choices(repertoire_id TEXT,color TEXT,example_line TEXT NOT NULL,
@@ -558,6 +563,56 @@ fn missing_or_wrong_context_never_issues_a_direct_position_fallback() -> Result<
         assert!(!has_current(&f.db)?);
         assert_eq!(f.count("attempts")?, 0);
     }
+    Ok(())
+}
+
+#[test]
+fn predecessor_prompt_pins_context_incarnation_after_receipt_replay() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let cards = f.route(&GP)?;
+    let issued = f.start(&cards[3])?;
+    let run = issued["opening"]["run"].as_i64().unwrap();
+    f.db.execute(
+        "UPDATE opening_session_run SET exercise=json_remove(exercise,
+            '$.content[0].epoch','$.content[1].epoch','$.content[2].epoch','$.content[3].epoch')
+         WHERE id=?1",
+        [run],
+    )?;
+    assert_eq!(
+        serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?,
+        issued
+    );
+    let play = f.input(&issued, json!({"kind":"play","movement":"e2e4"}));
+    let accepted = f.command(play.clone())?.reply;
+    assert_eq!(accepted["view"]["opening"]["phase"], "accepted");
+
+    f.db.execute(
+        "UPDATE cards SET epoch=17 WHERE id IN (?1,?2)",
+        (&cards[0], &cards[1]),
+    )?;
+    let writes = f.db.total_changes();
+    assert_eq!(f.command(play)?.reply, accepted);
+    assert_eq!(f.db.total_changes(), writes);
+    let next = f.advance(&accepted["view"])?;
+    assert_eq!(next["opening"]["phase"], "changed");
+    assert_eq!(f.assessments()?, 0);
+    Ok(())
+}
+
+#[test]
+fn accepted_assessment_replays_after_catalog_incarnation_changes() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let cards = f.route(&["e2e4"])?;
+    let issued = f.start(&cards[0])?;
+    let play = f.input(&issued, json!({"kind":"play","movement":"e2e4"}));
+    let accepted = f.command(play.clone())?.reply;
+    assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(f.assessments()?, 1);
+    f.db.execute("UPDATE cards SET epoch=17 WHERE id=?1", [&cards[0]])?;
+    let writes = f.db.total_changes();
+    assert_eq!(f.command(play)?.reply, accepted);
+    assert_eq!(f.db.total_changes(), writes);
+    assert_eq!(f.assessments()?, 1);
     Ok(())
 }
 
