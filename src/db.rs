@@ -357,6 +357,9 @@ impl Database {
                 upgrade_opening_catalog(&tx)?;
             }
             tx.execute_batch(STUDY_ORDER_GRADE)?;
+            if version == 50 {
+                tx.execute_batch(include_str!("opening_reply_projection_repair.sql"))?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
