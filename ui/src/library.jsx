@@ -505,15 +505,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       <More list={list} />
     </> : <>
       <h2>Repertoires</h2>
-      <ul className="items repertoire-list">{repertoires.map(entry => <li key={choiceKey(entry)}>
-        <div><strong>{entry.example_line}</strong> <small>{entry.color === "white" ? "White" : "Black"}</small></div>
-        {rename && choiceKey(rename.entry) === choiceKey(entry) ? renameForm : <div className="controls">
-          <button aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
-            onClick={() => browseRepertoire(entry)}>Browse moves</button>
-          <button disabled={renameBusy || renameBlocked} aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
-            onClick={() => beginRename(entry)}>Rename</button>
-        </div>}
-      </li>)}</ul>
+      <ul className="items repertoire-list">{repertoires.map(entry => {
+        const renamingThisBook = rename && choiceKey(rename.entry) === choiceKey(entry);
+        return <li key={choiceKey(entry)}>
+          <div><strong>{entry.example_line}</strong> <small>{entry.color === "white" ? "White" : "Black"}</small></div>
+          <div className="controls">
+            <button aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
+              onClick={() => browseRepertoire(entry)}>Browse moves</button>
+            {!renamingThisBook && <button disabled={renameBusy || renameBlocked}
+              aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
+              onClick={() => beginRename(entry)}>Rename</button>}
+          </div>
+          {renamingThisBook && renameForm}
+        </li>;
+      })}</ul>
       {repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
       {(moreRepertoires || repertoireFailure) && <button disabled={loadingRepertoires}
         onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>

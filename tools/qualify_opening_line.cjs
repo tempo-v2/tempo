@@ -447,6 +447,14 @@ print('null')`, [black.id]);
         const renameTimeout = setTimeout(() => accepted.reject(Error("The held rename did not reach the writer")), 8000);
         try {
           assert.deepEqual(await accepted.promise, { status: "saved", name: "Renamed while browsing", revision: 5 });
+          const sameBook = button(page, "Browse moves in Current Italian name (white)");
+          assert.equal(await sameBook.count(), 1, "A pending rename must leave its own repertoire available to browse");
+          assert.ok(await sameBook.isEnabled());
+          await sameBook.click();
+          await button(page, "Context qualification").click();
+          await button(page, "Next move").click();
+          await page.getByText("Position 1 of " + route.length, { exact: true }).waitFor();
+          await button(page, "All repertoires").click();
           const otherBook = button(page, "Browse moves in New repertoire during rename (white)");
           assert.ok(await otherBook.isEnabled(), "A pending rename must allow browsing another repertoire");
           await otherBook.click();
