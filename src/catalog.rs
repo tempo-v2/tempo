@@ -249,8 +249,6 @@ pub fn rename_repertoire(
     })
 }
 
-pub(crate) const STUDY_REPERTOIRE_LABELS: &str = include_str!("study_repertoire_labels.sql");
-
 const STUDY_REPERTOIRE_LABEL: &str =
     "SELECT example_line FROM repertoire_choices INDEXED BY study_repertoire_label
      WHERE repertoire_id=?1 AND color=?2 AND octet_length(repertoire_id)<=256

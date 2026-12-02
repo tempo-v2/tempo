@@ -13,6 +13,7 @@ const OPENING_ROUTE_COMPLETION: &str = include_str!("opening_route_completion.sq
 const ROOTED_OPENINGS: &str = include_str!("rooted_openings.sql");
 const OPENING_REVIEWS: &str = include_str!("opening_reviews.sql");
 const STUDY_DAY_INTAKE: &str = include_str!("study_day_intake.sql");
+const STUDY_REPERTOIRE_LABELS: &str = include_str!("study_repertoire_labels.sql");
 const DAILY_GAME_SYNC: &str = include_str!("daily_game_sync.sql");
 const TACTIC_SOURCE_UPGRADE: &str = "ALTER TABLE tactics ADD COLUMN source_url TEXT;";
 const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind TEXT
@@ -198,7 +199,7 @@ impl Database {
             upgrade_study_order_grade(&db)?;
         }
         if version >= 53 {
-            db.execute_batch(crate::catalog::STUDY_REPERTOIRE_LABELS)?;
+            db.execute_batch(STUDY_REPERTOIRE_LABELS)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -370,7 +371,7 @@ impl Database {
             if (50..=51).contains(&version) {
                 tx.execute_batch(include_str!("opening_reply_projection_repair.sql"))?;
             }
-            tx.execute_batch(crate::catalog::STUDY_REPERTOIRE_LABELS)?;
+            tx.execute_batch(STUDY_REPERTOIRE_LABELS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -455,7 +456,7 @@ impl Database {
         upgrade_opening_catalog(&tx)?;
         upgrade_qualified_game_forks(&tx)?;
         upgrade_study_order_grade(&tx)?;
-        tx.execute_batch(crate::catalog::STUDY_REPERTOIRE_LABELS)?;
+        tx.execute_batch(STUDY_REPERTOIRE_LABELS)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

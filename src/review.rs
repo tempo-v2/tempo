@@ -943,7 +943,7 @@ mod tests {
                 assert_eq!(study_store::current(&db)?.unwrap().attempt, issued.attempt);
             }
 
-            assert_eq!(db::Database::version(&db)?, 52);
+            assert_eq!(db::Database::version(&db)?, db::SCHEMA);
             let steps = Arc::new(AtomicUsize::new(0));
             let measured = steps.clone();
             db.progress_handler(
@@ -983,8 +983,11 @@ mod tests {
             Ok(steps.load(Relaxed))
         }
 
-        for (predecessor, schema) in [(None, "fresh 52"), (Some(50), "50→52"), (Some(51), "51→52")]
-        {
+        for (predecessor, schema) in [
+            (None, "fresh"),
+            (Some(50), "schema-50 predecessor"),
+            (Some(51), "schema-51 predecessor"),
+        ] {
             let small = measure(0, predecessor)?;
             let large = measure(10_000, predecessor)?;
             eprintln!(
