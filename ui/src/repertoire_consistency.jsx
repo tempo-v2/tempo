@@ -334,7 +334,7 @@ export function RepertoireConsistency() {
 
   return <section aria-label="Review similar positions">
     <h1>Review similar positions</h1>
-    <p>Find nearby positions where your repertoire uses different replies.</p>
+    <p>Find similar positions where you saved different replies. Use Stockfish to check whether either reply works in both positions.</p>
     <div className="repertoire-review-actions">
       <label htmlFor="repertoire-review-choice">Repertoire</label>
       <select id="repertoire-review-choice" value={selection} disabled={scanning || saving || Boolean(pending)}
@@ -362,7 +362,7 @@ export function RepertoireConsistency() {
     {report && <>
       <div className="repertoire-review-actions">
         <p>{report.matches === 0 ? `No similar positions with different replies across ${report.positions} saved positions.`
-          : `${report.matches} matching ${report.matches === 1 ? "pair" : "pairs"} across ${report.positions} saved positions.`}
+          : `${report.matches} ${report.matches === 1 ? "pair uses" : "pairs use"} different replies across ${report.positions} saved positions.`}
         </p>
         {report.next && <button disabled={saving || Boolean(pending)}
           onClick={() => scan(report.next)}>More position pairs</button>}

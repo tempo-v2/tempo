@@ -189,13 +189,45 @@ async function openingReviewFlow(browser) {
     // Revalidate the selected pair without leaving it after another client saves a line.
     await chooseGame(page, /Alex vs Riley/);
     await panel(page).getByRole("heading", { name: "Opponent played an uncovered reply" }).waitFor();
+    const beforeAuthoring = studyState(db);
+    const author = await browser.newPage({ viewport: { width: 1130, height: 880 } });
+    const authorRequests = [];
+    author.on("request", request => authorRequests.push(new URL(request.url()).pathname));
+    await enterGames(author, origin);
+    await chooseGame(author, /Alex vs Riley/);
+    await author.getByText("Position 0 of 6", { exact: true }).waitFor();
+    await panel(author).getByRole("button", { name: "Add line for Nf6" }).click({ timeout: 4000 });
+    await author.getByRole("heading", { name: "New line after 2... Nf6" }).waitFor();
+    assert.equal(await author.getByRole("combobox", { name: /^Repertoire/ }).inputValue(), book + "/white");
+    assert.equal(authorRequests.filter(path => path.endsWith("/similar-moves") || path.endsWith("/engine-moves")).length, 0);
+    assert.deepEqual(studyState(db), beforeAuthoring);
+    const board = await author.locator("cg-board").boundingBox();
+    for (const [file, rank] of [[5, 3], [4, 5]]) {
+      await author.mouse.click(board.x + (file + .5) * board.width / 8,
+        board.y + (8 - rank + .5) * board.height / 8);
+    }
+    await author.getByLabel("Line name (required)").fill("Petrov Defense");
     const refreshed = page.waitForResponse(response =>
       response.url().includes("/opening-review/") && response.url().includes("known_basis="));
-    await api("openings", {
-      name: "Petrov Defense", color: "white", start_at: 4,
-      route: { fen: start, moves: ["e2e4", "e7e5", "g1f3", "g8f6", "f3e5", "d7d6", "e5f3"] },
-      destination: { kind: "existing", repertoire_id: book },
-    });
+    await author.getByRole("button", { name: "Add line", exact: true }).click();
+    await author.getByText("Opening saved. New responses enter the next daily queue.").waitFor();
+    await author.getByLabel("Line name (required)").fill("Duplicate name");
+    const duplicate = author.waitForResponse(response => response.url() === origin + "/api/openings"
+      && response.request().method() === "POST");
+    await author.getByRole("button", { name: "Add line", exact: true }).click();
+    assert.equal((await duplicate).status(), 200);
+    await author.getByText("Opening saved. New responses enter the next daily queue.").waitFor();
+    const saved = await api("openings");
+    assert.equal(saved.length, 2);
+    assert.equal(saved.some(item => item.name === "Duplicate name"), false);
+    const addition = saved.find(line => line.name === "Petrov Defense");
+    assert.equal(addition.repertoire_id, book);
+    assert.equal(addition.start_at, 4);
+    assert.deepEqual(addition.route.moves, ["e2e4", "e7e5", "g1f3", "g8f6", "f3e5"]);
+    assert.deepEqual(saved.find(item => item.name === "Italian Game").route.moves, line);
+    assert.equal(sql(db, "SELECT count(*) FROM attempts"), "0");
+    assert.equal(sql(db, "SELECT count(*) FROM learning"), "0");
+    await author.close();
     await refreshed;
     await count(page, "Played the repertoire through the saved line or end of the game.");
     const riley = (await api("games")).find(game => game.black === "Riley");
@@ -295,7 +327,7 @@ async function fixtureFlow(browser) {
     revealOldGame();
     await button("First repertoire mismatch").click();
     await page.getByText("Position 2 of 6", { exact: true }).waitFor();
-    await page.getByRole("button", { name: "Add opening line", exact: true }).click();
+    await page.getByRole("button", { name: "Add line from board position", exact: true }).click();
     await page.getByRole("heading", { name: "Openings", exact: true }).waitFor();
 
     await page.getByRole("button", { name: "Games", exact: true }).click();

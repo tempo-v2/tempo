@@ -33,7 +33,7 @@ function gamePath(game) {
   return "games/archive/" + encodeURIComponent(game.id);
 }
 
-export function GameFeedback({ game, ply, onPly, retained, onSelect }) {
+export function GameFeedback({ game, ply, onPly, retained, onSelect, onAddLine }) {
   const initialSelection = useRef(retained?.color === game.learner_color ? retained.id : undefined);
   const [selected, setSelected] = useState(null);
   const [query, setQuery] = useState({ after: "" });
@@ -90,8 +90,9 @@ export function GameFeedback({ game, ply, onPly, retained, onSelect }) {
     {error && <p className="error" role="alert">{error}{" "}
       <button onClick={() => setQuery({ ...query })}>Retry repertoires</button></p>}
     {!available.length && !error && <p>{loading ? "Loading repertoires…" : "No repertoire for this side."}</p>}
+    {available.length > 0 && !selected && <p>Choose a repertoire to see where the game first departed from it.</p>}
     {selected && <React.Fragment key={selected.id}>
-      <OpeningReview game={game} repertoire={selected.id} ply={ply} onPly={onPly} />
+      <OpeningReview game={game} repertoire={selected} ply={ply} onPly={onPly} onAddLine={onAddLine} />
       <PositionComparison game={game} repertoire={selected.id} ply={ply} onPly={onPly} />
     </React.Fragment>}
   </section>;
@@ -105,20 +106,20 @@ function PositionComparison(props) {
   </details>;
 }
 
-function OpeningReview({ game, repertoire, ply, onPly }) {
+function OpeningReview({ game, repertoire, ply, onPly, onAddLine }) {
   const [view, setView] = useState(null);
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     let basis;
-    const path = gamePath(game) + "/opening-review/" + encodeURIComponent(repertoire);
+    const path = gamePath(game) + "/opening-review/" + encodeURIComponent(repertoire.id);
     return visibleRead(async (signal) => {
       try {
         const query = basis ? "?known_basis=" + encodeURIComponent(basis) : "";
         const reply = await readView(path + query, signal);
         if (signal.aborted) return;
-        if (reply?.game !== game.id || reply.repertoire !== repertoire ||
+        if (reply?.game !== game.id || reply.repertoire !== repertoire.id ||
             typeof reply.basis !== "string" || !/^[a-f0-9]{64}$/.test(reply.basis)) {
           throw new Error(feedbackError);
         }
@@ -157,9 +158,14 @@ function OpeningReview({ game, repertoire, ply, onPly }) {
     <p>{learner ? "You played " : "Opponent played "}<strong>{played}</strong>.
       {" "}{learner ? "Prepared" : "Covered replies"}: {view.prepared.join(", ")}.</p>
     {!learner && view.ply > 0 && <p>Your moves followed the repertoire up to this reply.</p>}
-    <button className="primary" onClick={() => onPly(target)}>
-      {learner ? "Review missed move" : "Review uncovered reply"}
-    </button>
+    <div className="controls">
+      <button className="primary" onClick={() => onPly(target)}>
+        {learner ? "Review missed move" : "Review uncovered reply"}
+      </button>
+      {!learner && <button onClick={() => onAddLine(target, repertoire, played)}>
+        Add line for {view.played}
+      </button>}
+    </div>
     {ply === target && <p className="game-review-position">
       {learner ? "Board before your move." : "Board after the opponent’s reply."}
     </p>}

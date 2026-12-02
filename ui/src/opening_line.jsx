@@ -452,6 +452,7 @@ export function OpeningLineBoard({
           {feedback.rating === "Again" ? "Marked for review" : feedback.rating ?? (feedback.correct ? "Accepted reply" : "Try this move")}
         </strong>
         <h3>Your repertoire move is {play(new Chess(card.fen), shown).san}.</h3>
+        <p>Play the shown move to continue the review.</p>
         <div className="controls">
           <button className="primary" disabled={locked} ref={nextButton} aria-keyshortcuts="Space"
             onClick={() => acceptMove(shown)}>Play shown move</button>

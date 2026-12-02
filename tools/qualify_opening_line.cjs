@@ -720,6 +720,7 @@ print('null')`, promotion.id);
         await stale.fulfill({ json: { day: "2026-11-24", movement: "d2d4" } });
         assert.equal(await page.getByText(/you played d4 here/i).count(), 0);
         assert.equal(snapshot(database).grades, beforeCorrection.grades, "Guided correction cannot grade again");
+        assert.equal(await page.getByText(/Opening review complete/).count(), 0);
       } else if (name === "recovery") {
         await ready(page, "Your move");
         let lost, intent;
@@ -751,8 +752,20 @@ print('null')`, promotion.id);
       for (const ply of [2, 4]) await playPrefix(page, route[ply], mobile);
       await ready(page, "Your move");
       await sameBoard(page, position(route, 6));
-      const completed = await finishTarget(page, route[6], mobile);
-      assert.equal(positionKey(completed.fen), positionKey(position(route, 7).fen()));
+      if (name === "recall-miss") {
+        await button(page, "Reveal answer").click();
+        await page.getByText("Your repertoire move is c3.", { exact: true }).waitFor();
+        const beforeTargetCorrection = snapshot(database).grades;
+        const leave = openingResponse(page, "leave", reply => reply.view === null);
+        await button(page, "Play shown move").click();
+        await leave;
+        await page.getByRole("status").filter({ hasText: "Opening review complete. c3 is marked for review." }).waitFor();
+        assert.equal(snapshot(database).grades, beforeTargetCorrection);
+        assert.equal(sqlite(database, "print(con.execute('SELECT settled FROM opening_session_run ORDER BY id LIMIT 1').fetchone()[0])"), 1);
+      } else {
+        const completed = await finishTarget(page, route[6], mobile);
+        assert.equal(positionKey(completed.fen), positionKey(position(route, 7).fen()));
+      }
       if (name === "italian") {
         await ready(page, "Your move");
         await page.getByRole("heading", { name: "Context qualification", exact: true }).waitFor();
