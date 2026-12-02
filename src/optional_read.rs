@@ -35,6 +35,7 @@ pub enum Reader {
     GamesArchive,
     GameReplay,
     Openings,
+    OpeningForEdit,
     Tactics,
     LichessPacks,
     LichessMembers,
