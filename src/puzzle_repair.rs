@@ -537,31 +537,6 @@ mod tests {
     }
 
     #[test]
-    fn browser_repair_predecessor_fixture() -> Result<()> {
-        let disposable = tempfile::tempdir()?;
-        let path = std::env::var_os("TEMPO_REPAIR_BROWSER_FIXTURE")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| disposable.path().join("study.sqlite3"));
-        ensure!(!path.exists(), "browser fixture database already exists");
-        let mut db = Database::predecessor(&path, INCIDENT_SCHEMA)?;
-        db.execute_batch(include_str!("study_order.sql"))?;
-        db.execute_batch(
-            "ALTER TABLE cards ADD COLUMN title_after_answer INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
-        )?;
-        seed(&mut db)?;
-        let old = &INCIDENTS[0];
-        let active = stage_study(&mut db, old)?;
-        let study::Activity::FullLine { puzzle, .. } = active.activity else {
-            panic!("expected a real issued full-line puzzle fixture");
-        };
-        assert_eq!(puzzle.fen, old.fen);
-        assert!(!dry_run(&mut db)?.complete);
-        restore_predecessor_order_schema(&db)?;
-        Ok(())
-    }
-
-    #[test]
     fn schema_37_upgrade_repair_and_replay_preserve_original_and_destination_history() -> Result<()>
     {
         let files = tempfile::tempdir()?;

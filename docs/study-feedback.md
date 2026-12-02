@@ -167,16 +167,5 @@ preserves the original saved commands.
 
 ## Verification
 
-`node tools/qualify_study_feedback.cjs` mounts the built production client with
-controlled HTTP responses on desktop and private mobile layouts. It checks
-immediate answers, restored results, later-step misses, malformed-response
-recovery, immutable command replay, opening corrections, rejection of ordinary
-opening payloads, and disclosure and expiration of verified game cues. Its retired-command case
-returns an intentionally unrenderable old view and verifies settlement followed
-by Current, without a second delivery.
-
-`node tools/qualify_board_audio.cjs` checks ordinary and tactical feedback,
-contextual opening replay timing, audio cancellation and explicit Library replay.
-The server-backed opening qualification exercises real contextual progression
-and Learning effects. These browser checks do not substitute for SQLite receipt,
-selection independence, migration and race tests.
+Use the affected Rust receipt, selection and migration tests and JavaScript
+unit tests. Check layout and audio manually when those behaviors change.

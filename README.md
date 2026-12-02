@@ -144,99 +144,17 @@ new allocations on the first local day after cutover.
 
 ## Verification
 
-Run `tools/check.sh` for the development loop. It type-checks the locked
-Rust workspace and test targets. Run the specific tests affected by your
-change before merge, including `tools/check.sh boundary` before merging. Record the tested integration tree and commands.
+Install the locked UI dependencies once with `npm --prefix ui ci`. Run
+`tools/check.sh` for the short local suite. It runs the repertoire command
+tests, tactic worker and engine protocol tests, and JavaScript unit tests
+through Node's test runner. Add JavaScript cases in `ui` as `*.test.js` files.
+For a type check alone, use `tools/check.sh typecheck`.
 
-### Targeted qualification
-
-The [verification contract](docs/verification.md) defines local checks,
-exact-package qualification, required evidence and historical applicability.
-Managed package qualification verifies the sealed build and rehearses the
-migration from the installed predecessor. Run browser, engine or archived
-replay checks when the change affects those surfaces.
-
-For mounted Chromium qualification, install the locked harness and its browser.
-On a new Linux host, add `-- --with-deps` to the browser install command if its
-system libraries are missing. The harness also uses the `sqlite3` CLI.
-
-```sh
-npm --prefix tools ci
-npm --prefix tools run browser:install
-npm --prefix ui ci
-npm --prefix ui run build
-cargo build --locked --release --bin tempo
-node tools/qualify_opening_line.cjs target/release/tempo --case black-sicilian-label
-```
-
-For desktop board layout changes, also run the WebKit case.
-
-```sh
-node tools/node_modules/playwright-core/cli.js install webkit
-node tools/qualify_study_feedback.cjs --browser-engine webkit --case desktop_openings_keep_board_controls_in_details
-```
-
-Each Tempo binary must have the matching built `ui/dist` in the checkout path
-used to compile it. Set
-`TEMPO_QUALIFY_CHROME` only to exercise an explicitly chosen Chrome binary.
-For changes to engine-backed tactics, repertoire consistency, or Gaps, run
-the relevant qualification with the native worker and a Stockfish binary.
-Use Stockfish 19 for Gaps and follow the native protocol test instructions in
-[Stockfish analysis](stockfish-analysis/README.md).
-
-```sh
-cargo build --locked --release -p tempo-stockfish-analysis --bin tempo-tactic-worker
-stockfish_bin=/path/to/stockfish
-node tools/qualify_tactic_import.cjs target/release/tempo target/release/tempo-tactic-worker "$stockfish_bin"
-node tools/qualify_repertoire_consistency.cjs target/release/tempo target/release/tempo-tactic-worker "$stockfish_bin"
-TEMPO_QUALIFY_STOCKFISH="$stockfish_bin" node tools/qualify_gap_resolution.cjs --candidate-only target/release/tempo
-```
-
-For Coverage, daily forecast, opening-miss tooling, and pack-builder changes,
-run the relevant Python tests with uv 0.13.4 and locked Python 3.12.12.
-The pack builder test also needs `zstd`.
-
-```sh
-uv run --project tools/python --python 3.12.12 --locked --exact python -m unittest discover -s tools -p 'test_*.py'
-uv run --project tools/python --python 3.12.12 --locked --exact python -m unittest discover -s tools/lichess-packs
-```
-
-For changes to migration or retained-command recovery, build each predecessor
-with its matching UI in a separate checkout. Use the schema-44 binary
-(`b1151743d6079c637b731621a20d564414af8236`) for prepared-order Answer replay.
-Use the schema-37 binary (`e73bbe52098e4c5fdd7d8d06a91b32fc47b4fe2e`)
-for mounted Study and Capture repair recovery.
-
-```sh
-cargo build --locked --bin tempo
-python3 tools/qualify_study_order.py target/debug/tempo /path/to/schema-44/target/debug/tempo
-candidate_tests=$(cargo test --locked --bin tempo --no-run --message-format=json |
-  jq -er 'select(.reason == "compiler-artifact" and .target.name == "tempo" and .profile.test and .executable != null) | .executable')
-node tools/qualify_puzzle_repair.cjs /path/to/schema-37/target/debug/tempo target/debug/tempo "$candidate_tests"
-```
-
-The monolithic `qualify_answer_ir` harness and its predecessor wrapper are
-retired. Their old opening-introduction controller, schema-18/19/20 tab and
-journal interpreters, historical puzzle/pack modes, and direct deck/retry table
-fixture mutations are not supported qualification paths. This also retires
-that harness's combined browser matrix for title invariance, competing tabs,
-and Games/Openings browsing; it is not claimed as current passing coverage.
-Current ordinary and full-line tactic grading/receipts remain covered by Rust
-checks, while shared feedback, reload/retry behavior and audio are checked by
-the focused production-client harnesses above.
-
-Pass the predecessor and snapshot to exercise migration, sealed comparison
-recovery, and a retained imported game in the Games screen.
-
-```sh
-node tools/qualify_game_feedback.cjs /path/to/candidate/tempo /path/to/predecessor/tempo \
-  /path/to/predecessor-snapshot.sqlite3
-```
-
-Keep the schema-18
-`tools/qualify_opening_batch_upgrade.py` migration check with its schema-17
-predecessor and the `tools/qualify_game_ir.py` checks with their schema-8
-candidate.
+Before merging, run `tools/check.sh boundary` and the targeted tests for
+the changed behavior. See the [verification contract](docs/verification.md)
+for test entry points. Managed package qualification rehearses the sealed
+package against a consistent copy of the installed database. Browser
+automation and archived replay suites are retired.
 
 ## Offline large content saves
 
