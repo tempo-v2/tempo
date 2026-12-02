@@ -640,6 +640,19 @@ mod tests {
     }
 
     #[test]
+    fn variable_width_queue_rows_share_the_capture_budget() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let mut statement =
+            db.prepare("SELECT 'known-id', 'tactic' UNION ALL SELECT 'next-id', 'opening'")?;
+        let mut rows = statement.query([])?;
+        let mut remaining = std::mem::size_of::<Pending>() + "known-id".len() + "tactic".len();
+        charge_capture(rows.next()?.unwrap(), &mut remaining)?;
+        assert_eq!(remaining, 0);
+        assert!(charge_capture(rows.next()?.unwrap(), &mut remaining).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn bounded_window_refills_without_returning_false_empty() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut db = Database::init(&temp.path().join("queue.db"))?;
@@ -664,6 +677,12 @@ mod tests {
         }
         assert!(queue_store::select(&db, now).unwrap_err().is::<Preparing>());
         prepare_test(&mut db, now)?;
+        prune(&db)?;
+        let retained: usize =
+            db.query_row("SELECT count(*) FROM study_order_entry", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(retained, 1, "one cleanup turn must reclaim the old window");
         let selection = queue_store::select(&db, now)?.unwrap();
         assert_eq!(selection.card, format!("card{:05}", WINDOW + 1));
         queue_store::finish(&db, selection.work, true, now)?;
