@@ -124,8 +124,26 @@ command!(
     rename_repertoire,
     (String, String, catalog::RenameRepertoire),
     catalog::RenameResult,
-    catalog::rename_repertoire
+    apply_repertoire_rename
 );
+
+pub(crate) fn apply_repertoire_rename(
+    db: &mut rusqlite::Connection,
+    input: (String, String, catalog::RenameRepertoire),
+) -> Result<catalog::RenameResult> {
+    let tx = db.transaction()?;
+    let (result, accepted) = catalog::rename_repertoire_in(&tx, input)?;
+    if let Some(name) = accepted {
+        crate::opening_line::refresh_issued_repertoire_label(
+            &tx,
+            &name.repertoire,
+            &name.color,
+            &name.name,
+        )?;
+    }
+    tx.commit()?;
+    Ok(result)
+}
 
 command!(
     save_opening,

@@ -157,7 +157,7 @@ WHEN new.archived=0 BEGIN
 END;
 CREATE TRIGGER opening_line_insert AFTER INSERT ON openings
 WHEN new.archived=0 AND new.alias_of IS NULL BEGIN
-    INSERT OR IGNORE INTO opening_catalog_head VALUES(new.repertoire_id,new.color,0);
+    INSERT OR IGNORE INTO opening_catalog_head(repertoire,color,generation) VALUES(new.repertoire_id,new.color,0);
     INSERT INTO opening_catalog_line
     SELECT new.repertoire_id,new.color,generation,new.id,new.drill_root,new.drill_path
     FROM opening_catalog_head WHERE (repertoire,color)=(new.repertoire_id,new.color);
@@ -196,7 +196,7 @@ WHEN new.kind<>'opening' OR new.opening_retired=0 BEGIN
 END;
 CREATE TRIGGER opening_catalog_card_insert AFTER INSERT ON cards
 WHEN new.kind='opening' AND new.opening_retired=0 BEGIN
-    INSERT OR IGNORE INTO opening_catalog_head VALUES(coalesce(new.repertoire_id,''),new.color,0);
+    INSERT OR IGNORE INTO opening_catalog_head(repertoire,color,generation) VALUES(coalesce(new.repertoire_id,''),new.color,0);
     INSERT INTO opening_catalog_reply
     SELECT repertoire,color,generation,new.id,new.position_id,new.quarantined,0,NULL,NULL
     FROM opening_catalog_head WHERE (repertoire,color)=(coalesce(new.repertoire_id,''),new.color);

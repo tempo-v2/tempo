@@ -12,12 +12,13 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_CONTEXT_BYTES: usize = 32768;
 const MAX_EXERCISE_BYTES: usize = 1048576;
+const MAX_REPERTOIRE_LABEL_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,8 +52,6 @@ pub struct Feedback {
 
 #[derive(Serialize)]
 pub struct View {
-    #[serde(skip)]
-    pub(crate) repertoire: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) repertoire_label: Option<String>,
     pub run: i64,
@@ -118,6 +117,7 @@ struct Run {
     state: session::State,
     assessment: Option<i64>,
     settled: bool,
+    repertoire_label: Option<String>,
 }
 
 fn rating(correct: bool) -> Rating {
@@ -162,15 +162,33 @@ fn read_content(
     .transpose()
 }
 
+fn bounded_label(label: &str) -> Option<&str> {
+    (label.len() <= MAX_REPERTOIRE_LABEL_BYTES && !label.trim().is_empty()).then_some(label)
+}
+
+fn decode_label(value: ValueRef<'_>) -> Option<String> {
+    let ValueRef::Text(bytes) = value else {
+        return None;
+    };
+    if bytes.len() > MAX_REPERTOIRE_LABEL_BYTES {
+        return None;
+    }
+    bounded_label(std::str::from_utf8(bytes).ok()?).map(str::to_owned)
+}
+
 /// Interpret only the already parsed, saved prefix for this addressed card.
 /// There is no repertoire scan and no source-specific routing policy here.
-fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route>)> {
+fn hydrate(
+    db: &Connection,
+    card: &str,
+) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
     let row = db
         .query_row(
-            "SELECT title,color,fen,position_id,repertoire_id,answer_version,answers,context,
-             (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id),
-             EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id)
-         FROM active_cards c WHERE id=?1 AND kind='opening'",
+            "SELECT c.title,c.color,c.fen,c.position_id,c.repertoire_id,c.answer_version,c.answers,c.context,
+             published.epoch, EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id), published.study_label
+         FROM active_cards c
+         CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
+         WHERE c.id=?1 AND c.kind='opening'",
             [card],
             |r| {
                 Ok((
@@ -184,13 +202,25 @@ fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, i64>(8)?,
                     r.get::<_, bool>(9)?,
+                    decode_label(r.get_ref(10)?),
                 ))
             },
         )
         .optional()?
         .ok_or(ContextUnavailable)?;
-    let (title, color, fen, position, repertoire, version, answers, context, epoch, introduced) =
-        row;
+    let (
+        title,
+        color,
+        fen,
+        position,
+        repertoire,
+        version,
+        answers,
+        context,
+        epoch,
+        introduced,
+        label,
+    ) = row;
     let context = context.ok_or(ContextUnavailable)?;
     ensure!(context.len() <= MAX_CONTEXT_BYTES, ContextUnavailable);
     let route: chess::Route = serde_json::from_str(&context).context(ContextUnavailable)?;
@@ -272,6 +302,7 @@ fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route
             content,
         },
         arrival,
+        label,
     ))
 }
 
@@ -309,7 +340,7 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
     ensure!(work > 0 && !has_current(db)?, Conflict::Attempt);
     // Hydration is fallible before any writes. A caller rollback also abandons
     // its selection ticket; missing context never becomes a direct-card test.
-    let (exercise, arrival) = hydrate(db, card)?;
+    let (exercise, arrival, repertoire_label) = hydrate(db, card)?;
     let encoded = serde_json::to_string(&exercise)?;
     ensure!(encoded.len() <= MAX_EXERCISE_BYTES, ContextUnavailable);
     let day = learning::day_at(now)?;
@@ -323,8 +354,9 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
             .expect("target content"),
     )?;
     db.execute(
-        "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state) VALUES(?1,?2,?3,?4,?5,?6)",
-        (work,card,attempt,&day,encoded,serde_json::to_string(&state)?),
+        "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,issued_repertoire_label)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        (work, card, attempt, &day, encoded, serde_json::to_string(&state)?, &repertoire_label),
     )?;
     let id = db.last_insert_rowid();
     db.execute("INSERT INTO opening_session_current VALUES(1,?1)", [id])?;
@@ -340,20 +372,51 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
             state,
             assessment: None,
             settled: false,
+            repertoire_label,
         },
         arrival,
     )
 }
 
-fn load(db: &Connection) -> Result<Option<Run>> {
-    let row = db.query_row(
-        "SELECT r.id,r.work,r.target,r.attempt,r.day,r.exercise,r.state,r.assessment,r.settled
-         FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run WHERE c.singleton=1",
-        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,
-            r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get(7)?,r.get(8)?)),
-    ).optional()?;
+fn load(db: &Connection, include_label: bool) -> Result<Option<Run>> {
+    // Current and resumed Next use the stored label in the same addressed
+    // run row. Action and disclosure paths do not read the presentation field.
+    let sql = if include_label {
+        "SELECT r.id,r.work,r.target,r.attempt,r.day,r.exercise,r.state,r.assessment,r.settled,r.issued_repertoire_label
+         FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run WHERE c.singleton=1"
+    } else {
+        "SELECT r.id,r.work,r.target,r.attempt,r.day,r.exercise,r.state,r.assessment,r.settled,NULL
+         FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run WHERE c.singleton=1"
+    };
+    let row = db
+        .query_row(sql, [], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                decode_label(r.get_ref(9)?),
+            ))
+        })
+        .optional()?;
     row.map(
-        |(id, work, target, attempt, day, exercise, state, assessment, settled)| {
+        |(
+            id,
+            work,
+            target,
+            attempt,
+            day,
+            exercise,
+            state,
+            assessment,
+            settled,
+            repertoire_label,
+        )| {
             Ok(Run {
                 id,
                 work,
@@ -364,10 +427,35 @@ fn load(db: &Connection) -> Result<Option<Run>> {
                 state: serde_json::from_str(&state)?,
                 assessment,
                 settled,
+                repertoire_label,
             })
         },
     )
     .transpose()
+}
+
+/// Refresh presentation for the addressed current run in the accepting rename transaction.
+pub(crate) fn refresh_issued_repertoire_label(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    name: &str,
+) -> Result<()> {
+    ensure!(
+        !db.is_autocommit(),
+        "Opening label refresh requires the accepting transaction"
+    );
+    if repertoire.len() > 256 || !matches!(color, "white" | "black") {
+        return Ok(());
+    }
+    db.execute(
+        "UPDATE opening_session_run SET issued_repertoire_label=?3
+         WHERE id=(SELECT run FROM opening_session_current WHERE singleton=1)
+           AND json_extract(exercise,'$.repertoire')=?1 AND json_extract(exercise,'$.color')=?2
+           AND issued_repertoire_label IS NOT ?3",
+        (repertoire, color, bounded_label(name)),
+    )?;
+    Ok(())
 }
 
 fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<Review> {
@@ -416,8 +504,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
         activity: Activity::OpeningLine {
             result: (),
             opening: View {
-                repertoire: run.exercise.repertoire,
-                repertoire_label: None,
+                repertoire_label: run.repertoire_label,
                 run: run.id,
                 revision: state.revision,
                 phase: state.phase,
@@ -469,7 +556,7 @@ pub fn disclosed_step(
     if step.dataset.len() > 128 || db::dataset(db)? != step.dataset {
         return Ok(None);
     }
-    let Some(run) = load(db)? else {
+    let Some(run) = load(db, false)? else {
         return Ok(None);
     };
     let state = &run.state;
@@ -509,7 +596,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
 }
 
 pub fn current_at(db: &Connection, now: i64) -> Result<Option<Review>> {
-    let Some(mut run) = load(db)? else {
+    let Some(mut run) = load(db, true)? else {
         return Ok(None);
     };
     if matches!(
@@ -643,7 +730,7 @@ pub fn apply(
             finished: None,
         });
     }
-    let mut run = load(db)?
+    let mut run = load(db, false)?
         .filter(|run| run.id == input.run && run.state.revision == input.revision)
         .ok_or(Conflict::Attempt)?;
     let mut action: Action =

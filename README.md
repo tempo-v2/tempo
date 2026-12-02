@@ -144,22 +144,19 @@ new allocations on the first local day after cutover.
 
 ## Verification
 
-Run `tools/check.sh` from a checkout to run the locked Rust workspace tests
-and build the production UI using the vendored Core package. The
-[`ordinary` CI job](.github/workflows/checks.yml) uses Rust 1.98.1 and Node
-26.12.0. It runs on ready PRs targeting `main` and cancels superseded runs
-for each PR. Use the same checks locally during draft work.
-
-CI also exercises focused mounted opening Study, Drill, Games opening review
-and [Study and Tactics recovery](docs/study-feedback.md) cases. Its real-server
-checks use disposable databases to verify book misses, external-assessment
-separation, prepared-order rollover after the forecast worker exits, and
-Study acceptance during a stalled Games provider.
+Run `tools/check.sh` locally on the exact integration tree. It runs the locked
+Rust workspace tests and builds the production UI using the vendored Core
+package. Use Rust 1.98.1 and Node 26.12.0. Record the tested tree and rerun
+affected checks if the integration tree changes.
 
 ### Targeted qualification
 
-The [verification contract](docs/verification.md) defines routine CI, exact-package
-qualification, required evidence and historical applicability.
+The [verification contract](docs/verification.md) defines local checks,
+exact-package qualification, required evidence and historical applicability.
+The staged suite mounts the built application and runs real-server tests on
+disposable databases, including retained Study receipts, book misses, external
+assessments, prepared-order rollover and Study acceptance during a stalled
+Games provider.
 
 For mounted Chromium qualification, install the locked harness and its browser.
 On a new Linux host, add `-- --with-deps` to the browser install command if its
