@@ -1012,7 +1012,7 @@ pub(crate) fn prepare_opening_write<'a>(
     db: &Connection,
     plan: &'a OpeningPlan,
     inherited_book: Option<&str>,
-    bounded: bool,
+    budget: Option<usize>,
     cards: &'a [OpeningCard],
     finish_line: bool,
 ) -> Result<OpeningWrite<'a>> {
@@ -1080,7 +1080,8 @@ pub(crate) fn prepare_opening_write<'a>(
     }
     let mut base_writes =
         usize::from(finish_line) * OPENING_LINE_WRITES + 2 * usize::from(new_choice);
-    if bounded {
+    if let Some(limit) = budget {
+        ensure!(base_writes <= limit, OverBudget);
         let mut probe = db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM opening_reply_line WHERE card=?1 AND line=?2)",
         )?;
@@ -1091,6 +1092,7 @@ pub(crate) fn prepare_opening_write<'a>(
         {
             if !probe.query_row((&card, &id), |row| row.get::<_, bool>(0))? {
                 base_writes += 1;
+                ensure!(base_writes <= limit, OverBudget);
             }
         }
     }
@@ -1212,15 +1214,6 @@ fn restore_reply_metadata(db: &Connection, card: &str, title: &str, context: &st
 pub(crate) enum OpeningDestination {
     New,
     Existing { repertoire_id: String },
-}
-
-/// The published standalone tactic and pack-review card types have no
-/// introduction prerequisites. Pack admission itself occurs before Study.
-pub fn daily_tactic_candidate(card: String) -> crate::daily_plan::Candidate {
-    crate::daily_plan::Candidate {
-        card,
-        prerequisites: crate::daily_plan::Prerequisites::NoneRequired,
-    }
 }
 
 const TACTIC_FIELDS: &str = "id,name,route,game_id,game_ply,source_url";

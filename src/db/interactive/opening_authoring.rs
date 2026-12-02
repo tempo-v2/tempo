@@ -34,7 +34,7 @@ fn apply_cards(
     finish_line: bool,
 ) -> Result<SavedOpening> {
     let prepared =
-        catalog::prepare_opening_write(db, plan, repertoire, budget.is_some(), cards, finish_line)?;
+        catalog::prepare_opening_write(db, plan, repertoire, budget, cards, finish_line)?;
     if let Some(limit) = budget {
         let mut writes = prepared.base_writes;
         ensure!(writes <= limit, OverBudget);
@@ -294,12 +294,39 @@ mod tests {
             queue_store::cancellation_write_cost(&tx, &card, ONLINE_WRITE_LIMIT).is_err(),
             "The original direct Queue budget probe must be denied"
         );
-        let write =
-            catalog::prepare_opening_write(&tx, &plan, Some(&repertoire), true, &plan.cards, true)?;
+        let write = catalog::prepare_opening_write(
+            &tx,
+            &plan,
+            Some(&repertoire),
+            Some(ONLINE_WRITE_LIMIT),
+            &plan.cards,
+            true,
+        )?;
         assert!(matches!(
             write.replies[0].publication,
             ReplyPublication::Restored
         ));
+        // SQLite's parent-key checks during the Catalog UPDATE also read
+        // referencing tables under the statement's own authorizer context.
+        // For writes, deny issuing the former direct Queue/Learning deletes.
+        tx.authorizer(Some(|context: AuthContext<'_>| {
+            if context.accessor.is_none()
+                && matches!(
+                    context.action,
+                    AuthAction::Delete {
+                        table_name: "queue_pending" | "queue_issued" | "opening_next_study_day"
+                    }
+                )
+            {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }));
+        assert!(
+            db::withdraw_opening_miss(&tx, &card).is_err(),
+            "The original direct Learning write must be denied"
+        );
         write.publish_reply(&tx, &write.replies[0])?;
         write.finish(&tx)?;
         tx.rollback()?;
