@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, fileText, readView, visibleRead } from "./api.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { play, position, Replay } from "./board.jsx";
@@ -29,6 +29,10 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const refreshJobs = useRef(null);
   const cancelReplay = useRef(null);
   const boardHeading = useRef(null);
+  const forkReviewPanel = useRef(null);
+  useLayoutEffect(() => {
+    if (fork) forkReviewPanel.current?.focus({ preventScroll: true });
+  }, [fork]);
   const [replayFailure, setReplayFailure] = useState(null);
   function openReplay(selection) {
     cancelReplay.current?.();
@@ -189,8 +193,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
         {desktop && visibleGame && <h2>{game.white} vs {game.black}</h2>}
-        {visibleGame && <div ref={setControlsTarget} />}
-        {visibleGame && fork && <section aria-label="Review fork">
+        {visibleGame && fork && <section aria-label="Review fork" tabIndex={-1} ref={forkReviewPanel}>
           <h3>{forkLabel(fork.piece)}</h3>
           <p>{fork.verified ? "Verified fork move" : "Detector candidate"} · {forkSan}</p>
           <div className="controls">
@@ -203,6 +206,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
             }}>{fork.verified ? "Correct fork" : "Show fork candidate"} · {forkSan}</button>
           </div>
         </section>}
+        {visibleGame && <div ref={setControlsTarget} />}
         {game && !fork && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
         <h2>Game archive</h2>

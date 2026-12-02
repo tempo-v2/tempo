@@ -528,6 +528,12 @@ async function forkReviewFlow(browser) {
       const row = list.getByRole("button", { name: /Knight fork · Learner vs Visitor/ });
       await row.click();
       await page.getByText("Position 1 of 4", { exact: true }).waitFor();
+      const review = page.getByRole("region", { name: "Review fork" });
+      assert.equal(await review.evaluate(panel => panel === document.activeElement), true);
+      assert.ok(await review.evaluate(panel => {
+        const replay = document.querySelector('[aria-label="Game moves"]');
+        return panel.compareDocumentPosition(replay) & Node.DOCUMENT_POSITION_FOLLOWING;
+      }));
       await page.getByRole("button", { name: "Played continuation · Nc7", exact: true }).click();
       await page.getByRole("button", { name: "Next move", exact: true }).click();
       await page.getByText("Position 3 of 4", { exact: true }).waitFor();
