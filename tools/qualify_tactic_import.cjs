@@ -1,7 +1,7 @@
-const { spawnFixture, stopFixture } = require("./qualification_process.cjs");
+const { finishFixture, spawnFixture, stopFixture } = require("./qualification_process.cjs");
 // Native companion, installed UI build and disposable database.
 const assert = require("node:assert/strict");
-const { execFileSync, spawn } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const { mkdtemp, rm, stat, writeFile } = require("node:fs/promises");
 const path = require("node:path");
@@ -18,6 +18,12 @@ async function waitFor(check) {
     await delay(100);
   }
   throw new Error("Tempo did not become ready");
+}
+
+function rejectedAs(verdict) {
+  return error => error.status === 1 && !error.signal && !error.code
+    && !/panicked at /.test(error.stderr?.toString())
+    && JSON.parse(error.stdout).verdict === verdict;
 }
 
 async function qualify() {
@@ -48,38 +54,33 @@ async function qualify() {
     execFileSync("mkfifo", [fifo]);
     assert.throws(() => execFileSync(bin, ["import-content", db, "tactic", fifo], {
       stdio: "pipe", timeout: 2000,
-    }), (error) => JSON.parse(error.stdout).verdict === "invalid_solution");
+    }), rejectedAs("invalid_solution"));
 
     await serve();
     await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "io")).catch(() => null))?.isSocket());
     await stopFixture(server);
+    server = undefined;
 
     await writeFile(seed, JSON.stringify({
       name: "Already normalized",
       pgn: `[FEN "${correctedFen}"]\n\n1... c1=Q+ *`,
     }));
     const args = ["import-content", db, "tactic", seed];
-    assert.throws(() => execFileSync(bin, args, { stdio: "pipe" }), (error) => {
-      return JSON.parse(error.stdout).verdict === "unavailable";
-    });
+    assert.throws(() => execFileSync(bin, args, { stdio: "pipe", timeout: 2000 }), rejectedAs("unavailable"));
     worker = spawnFixture(workerBin, ["watch", db, stockfish]);
     await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "engine")).catch(() => null))?.isSocket());
-    const locked = spawn("python3", ["-c",
+    const locked = spawnFixture("python3", ["-c",
       "import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); db.execute('PRAGMA journal_mode=DELETE'); db.execute('BEGIN EXCLUSIVE'); print('locked', flush=True); sys.stdin.read(); db.rollback(); db.execute('PRAGMA journal_mode=WAL')",
       db,
     ]);
-    locked.stderr.pipe(process.stderr);
     try {
       const [ready] = await once(createInterface({ input: locked.stdout }), "line",
         { signal: AbortSignal.timeout(5000) });
       assert.equal(ready, "locked");
-      assert.throws(() => execFileSync(bin, args, { stdio: "pipe", timeout: 2000 }), (error) =>
-        JSON.parse(error.stdout).verdict === "unavailable");
+      assert.throws(() => execFileSync(bin, args, { stdio: "pipe", timeout: 2000 }), rejectedAs("unavailable"));
     } finally {
-      const released = once(locked, "exit");
       locked.stdin.end();
-      const [code] = await released;
-      assert.equal(code, 0, "Restore fixture WAL mode after the lock probe");
+      await finishFixture(locked);
     }
     const id = execFileSync(bin, args, { encoding: "utf8" }).trim();
     assert.match(id, /^[0-9a-f]{64}$/);

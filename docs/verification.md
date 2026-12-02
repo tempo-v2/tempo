@@ -61,10 +61,11 @@ and their matching built interfaces.
 The schema-28 Add more snapshot mode, predecessor-only Games/Gaps modes,
 and old opening-editor transition are selected when the release changes the
 relevant retained protocol, historical interpretation or migration edge.
-The reviewer records the actual predecessor, command type, and compatible
-snapshot or fixture. Use the commands in the targeted guide, and attach the
-log and package identities to the review. Unknown applicability stays open
-for review. Missing fixtures block a selected edge and cannot count as a pass.
+The managed qualification command requires a review record for every edge.
+For an applicable edge it runs the named harness on the addressed predecessor
+and compatible stopped snapshot, where needed. The receipt records positive
+output, predecessor and snapshot digests. A demonstrably inapplicable edge
+requires a reason. Unknown applicability or a missing fixture blocks qualification.
 The schema-17 opening batch and schema-8 Games IR tools are historical pairs
 for maintenance of those original transitions. The removed Answer IR program
 has no live controller or qualification entry point. Its retired fixture
