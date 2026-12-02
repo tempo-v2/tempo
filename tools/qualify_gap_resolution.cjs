@@ -49,7 +49,8 @@ const originalPgn = "1. Nf3 Nc6 2. e4 e5 3. Nc3 Nf6 4. d4 exd4 5. Nxd4 *";
 const twoConflicts = originalPgn.replace("2. e4 e5", "2. e4 e5 (2... e6 3. d4)");
 
 function sql(db, command) {
-  return execFileSync("sqlite3", [db, command], { encoding: "utf8" }).trim();
+  // Disposable seed and inspection SQL may briefly contend with the real server writer.
+  return execFileSync("sqlite3", ["-batch", "-cmd", ".timeout 1000", db, command], { encoding: "utf8" }).trim();
 }
 
 const quoted = value => "'" + String(value).replaceAll("'", "''") + "'";
