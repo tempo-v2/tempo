@@ -54,8 +54,10 @@ def unused_port():
 def serve(binary, database, worker=True, port=None):
     port = port or unused_port()
     flags = [] if worker else ["--no-worker"]
-    with subprocess.Popen([binary, "serve", database, str(port), *flags],
-                          stdout=subprocess.DEVNULL) as service:
+    with tempfile.TemporaryFile(mode="w+") as diagnostics, subprocess.Popen(
+        [binary, "serve", database, str(port), *flags],
+        stdout=subprocess.DEVNULL, stderr=diagnostics,
+    ) as service:
         def api(route, body=None):
             request = Request(
                 f"http://127.0.0.1:{port}/api/{route}",
@@ -68,8 +70,17 @@ def serve(binary, database, worker=True, port=None):
             wait_until(lambda: api("health"))
             yield api
         finally:
-            service.terminate()
-            service.wait(timeout=5)
+            if service.poll() is None:
+                service.terminate()
+            try:
+                status = service.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                service.kill()
+                service.wait(timeout=5)
+                raise
+            diagnostics.seek(0)
+            errors = diagnostics.read()
+            assert status == 0 and "panicked" not in errors, (status, errors)
 
 
 class Feed(BaseHTTPRequestHandler):

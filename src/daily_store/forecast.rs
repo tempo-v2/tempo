@@ -76,7 +76,7 @@ pub fn claim_today(
     }
     let admitted = Utc::now().timestamp();
     let key = day_at(admitted)?;
-    let db = capture_before(path, budget)?;
+    let db = capture_before(path, budget, None)?;
     let tx = db.unchecked_transaction()?;
     let Some((dataset, authoring, saved_order)) = tx
         .query_row(
@@ -139,7 +139,7 @@ pub fn claim_today(
 }
 
 fn materialize_claim(path: &Path, ticket: &Ticket, budget: Instant) -> Result<Option<Claim>> {
-    let db = capture_before(path, budget)?;
+    let db = capture_before(path, budget, None)?;
     let tx = db.unchecked_transaction()?;
     let ready = |db: &Connection| {
         Ok::<_, anyhow::Error>(
@@ -179,7 +179,7 @@ pub fn submit(
         .to_hex()
         .to_string();
     let read_limit = Instant::now() + READ_BUDGET;
-    let db = capture_before(path, read_limit)?;
+    let db = capture_before(path, read_limit, None)?;
     let tx = db.unchecked_transaction()?;
     let Some(ticket) = Ticket::load(&tx, &id)? else {
         return Ok(Delivery::Stale);
@@ -210,7 +210,7 @@ pub fn submit(
     if Instant::now() >= read_limit {
         return Ok(Delivery::Stale);
     }
-    limit_capture(&tx, read_limit);
+    limit_capture(&tx, read_limit, None);
     let Some(today) = day(&tx, &ticket.day)? else {
         return Ok(Delivery::Stale);
     };
@@ -288,7 +288,7 @@ pub fn submit(
 
     // Re-capture readiness and commitments after staging. A racing ordinary write
     // leaves the rank staged and lets the worker redeliver within the original lease.
-    let db = capture_before(path, deadline)?;
+    let db = capture_before(path, deadline, None)?;
     let tx = db.unchecked_transaction()?;
     let clock = clock(&tx)?;
     let Some(day) = day(&tx, &ticket.day)? else {
@@ -324,15 +324,14 @@ pub fn submit(
         return Ok(Delivery::Busy);
     };
     super::stage_new(
-        super::Preparation::Forecast,
-        writer,
+        super::Preparation::Forecast(writer),
         &day,
         &mut draft,
         deadline,
     )?;
     let Some(order) = super::order::StagedOrder::stage(
         path,
-        writer,
+        super::Preparation::Forecast(writer),
         &day.key,
         super::order::LaneReplacement::Opening(draft.staged.context("Missing staged rank lane")?),
         deadline,

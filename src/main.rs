@@ -1097,19 +1097,27 @@ fn start_game_workers(
         let worker_writer = writer.clone();
         let worker_staging = staging.clone();
         let game_shutdown = shutdown.clone();
-        let runtime = tokio::runtime::Handle::current();
         let (mark_ready, ready) = tokio::sync::watch::channel(false);
         match std::thread::Builder::new()
             .name("games-worker".into())
             .spawn(move || {
-                let _runtime = runtime.enter();
-                if let Err(error) = jobs::worker(
-                    &worker_db,
-                    worker_writer,
-                    worker_staging,
-                    game_shutdown,
-                    mark_ready,
-                ) {
+                // A provider request may outlive the HTTP server's graceful stop.
+                // Its writer admission timer must live as long as the Games turn.
+                let run = || -> Result<()> {
+                    let timer = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .enable_time()
+                        .build()?;
+                    let _timer = timer.enter();
+                    jobs::worker(
+                        &worker_db,
+                        worker_writer,
+                        worker_staging,
+                        game_shutdown,
+                        mark_ready,
+                    )
+                };
+                if let Err(error) = run() {
                     eprintln!("Games worker stopped: {error:#}");
                 }
             }) {
@@ -1169,18 +1177,27 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     let plan_writer = writer.clone();
     let plan_db = db.clone();
     let plan_runtime = tokio::runtime::Handle::current();
-    let (shutdown, plan_shutdown) = tokio::sync::watch::channel(false);
-    std::thread::Builder::new()
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let (shutdown, mut plan_shutdown) = tokio::sync::watch::channel(false);
+    let preparation = std::thread::Builder::new()
         .name("tempo-prepare-study".into())
         .spawn(move || {
             let _runtime = plan_runtime.enter();
             while !*plan_shutdown.borrow() {
-                match plan_writer.background(queue_store::seed_batch) {
+                let retry = Duration::from_secs(2);
+                match plan_writer.recovery_until(
+                    Instant::now() + retry,
+                    &plan_shutdown,
+                    queue_store::seed_batch,
+                ) {
                     Ok(true) => break,
                     Ok(false) => {}
+                    Err(_) if *plan_shutdown.borrow() => return,
                     Err(error) => {
                         eprintln!("Study queue preparation failed: {error:#}");
-                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        plan_runtime.block_on(async {
+                            let _ = tokio::time::timeout(retry, plan_shutdown.changed()).await;
+                        });
                     }
                 }
             }
@@ -1194,7 +1211,6 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             None
         }
     };
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (games, recovery) = if without_worker {
         (None, None)
     } else {
@@ -1264,17 +1280,23 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     if let Some(wake) = edit_wake {
         wake.notify();
     }
-    for worker in [recovery, departure_refresh, edit_worker]
-        .into_iter()
-        .flatten()
-    {
-        if !matches!(
-            tokio::task::spawn_blocking(move || worker.join()).await,
-            Ok(Ok(()))
-        ) {
-            eprintln!("An Openings worker stopped unexpectedly");
+    let workers = [Some(preparation), recovery, departure_refresh, edit_worker];
+    tokio::task::spawn_blocking(move || {
+        let mut failed = Vec::new();
+        for thread in workers.into_iter().flatten() {
+            let name = thread.thread().name().unwrap_or("worker").to_owned();
+            if thread.join().is_err() {
+                failed.push(name);
+            }
         }
-    }
+        ensure!(
+            failed.is_empty(),
+            "Workers failed during shutdown: {}",
+            failed.join(", ")
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
     served.map(|_| ()).map_err(Into::into)
 }
 

@@ -1,14 +1,17 @@
 """Qualify packaged Study preparation and independent optional sources."""
 import argparse
+from contextlib import closing
 from datetime import date, timedelta
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from urllib.request import urlopen
 
 from qualify_game_ir import pgn, serve, sql, unused_port, wait_until
 
@@ -74,6 +77,62 @@ def stop_forecast_worker(candidate, database):
             if worker.poll() is None:
                 worker.terminate()
                 worker.wait(timeout=5)
+
+
+def qualify_preparation_shutdown(candidate, database):
+    opening = database.with_suffix(".json")
+    opening.write_text(json.dumps({"name": "Seed", "color": "white",
+                                  "route": {"fen": "", "moves": ["e2e4"]}}))
+    subprocess.run([candidate, "import-content", database, "opening", opening],
+                   check=True, capture_output=True, timeout=20)
+    # A rollback-journal reader allows BEGIN IMMEDIATE, then holds the
+    # already claimed seed transaction at COMMIT until we release it.
+    with closing(sqlite3.connect(database, timeout=0)) as reader, closing(
+        sqlite3.connect(database, timeout=0)
+    ) as probe:
+        assert reader.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        reader.execute("UPDATE prepared_queue_state SET ready=0,cursor=''")
+        reader.commit()
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT ready FROM prepared_queue_state").fetchone() == (0,)
+
+        def writer_claimed():
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    return True
+                raise
+            probe.rollback()
+            return False
+
+        port = unused_port()
+        def healthy():
+            with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as response:
+                return json.load(response)["status"] == "ready"
+
+        with subprocess.Popen([candidate, "serve", database, str(port), "--no-worker"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as service:
+            try:
+                wait_until(healthy, timeout=5)
+                wait_until(writer_claimed, timeout=5)
+                service.terminate()
+                try:
+                    service.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    raise AssertionError("service exited with the claimed Study seed still blocked")
+                reader.rollback()
+                _, errors = service.communicate(timeout=8)
+                assert service.returncode == 0 and "panicked" not in errors, errors
+            finally:
+                reader.rollback()
+                if service.poll() is None:
+                    service.kill()
+                    service.wait(timeout=5)
+        assert reader.execute("SELECT ready FROM prepared_queue_state").fetchone() == (1,)
+    print("Graceful stop drained the claimed Study seed before process exit.")
 
 
 def qualify_rollover(candidate, database, predecessor):
@@ -181,11 +240,16 @@ def qualify_providers(candidate, database, predecessor):
     sql(database, "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0")
     if predecessor is not None:
         migrate(candidate, database)
+    interrupted, stopped = Event(), Event()
     entered, release, healthy = Event(), Event(), Event()
 
     class Feed(BaseHTTPRequestHandler):
         def do_GET(self):
             lichess = self.path == "/lichess"
+            if lichess and not interrupted.is_set():
+                interrupted.set()
+                stopped.wait(timeout=15)
+                return
             if lichess and not healthy.is_set():
                 entered.set()
                 if release.wait(timeout=10):
@@ -221,6 +285,14 @@ def qualify_providers(candidate, database, predecessor):
             def status(provider, expected):
                 return sql(database, "SELECT status FROM jobs WHERE id=?", (jobs[provider],)) == [
                     (expected,)]
+
+            # Stop the normal server with the provider still holding the first
+            # delivery. The restarted Games worker must recover its checkpoint.
+            try:
+                with serve(candidate, database):
+                    assert interrupted.wait(timeout=10)
+            finally:
+                stopped.set()
 
             with serve(candidate, database) as api:
                 assert entered.wait(timeout=10), "the Lichess request never reached the local feed"
@@ -264,6 +336,7 @@ if __name__ == "__main__":
     predecessor = args.predecessor.resolve() if args.predecessor is not None else None
     with TemporaryDirectory(prefix="tl-order-", dir="/tmp") as root:
         fixture = Path(root).resolve()
+        qualify_preparation_shutdown(candidate, fixture / "shutdown.sqlite3")
         qualify_rollover(candidate, fixture / "tempo.sqlite3", predecessor)
         qualify_providers(candidate, fixture / "providers.sqlite3", predecessor)
         if predecessor is not None:

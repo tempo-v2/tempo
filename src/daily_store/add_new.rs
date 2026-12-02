@@ -143,7 +143,7 @@ fn finish(db: &Connection, request: &str, outcome: &str, added: Option<usize>) -
     Ok(())
 }
 
-pub(super) fn turn(db: &Connection, writer: &Writer, now: i64) -> Result<bool> {
+pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> Result<bool> {
     let deadline = Instant::now() + READ_BUDGET;
     let tx = db.unchecked_transaction()?;
     let Some(request) = tx
@@ -173,7 +173,7 @@ pub(super) fn turn(db: &Connection, writer: &Writer, now: i64) -> Result<bool> {
             "unavailable"
         };
         tx.commit()?;
-        writer.background_until(deadline, move |db| {
+        preparation.write(deadline, move |db| {
             finish(db, &request.request, outcome, None)
         })?;
         return Ok(true);
@@ -193,7 +193,7 @@ pub(super) fn turn(db: &Connection, writer: &Writer, now: i64) -> Result<bool> {
         } else {
             "paused"
         };
-        writer.background_until(deadline, move |db| {
+        preparation.write(deadline, move |db| {
             finish(db, &request.request, outcome, None)
         })?;
         return Ok(true);
@@ -212,7 +212,8 @@ pub(super) fn turn(db: &Connection, writer: &Writer, now: i64) -> Result<bool> {
     let mut proposed = day.clone();
     let (mut draft, overlay) = if opening {
         proposed.opening_limit = ceiling;
-        let extension = priority::extended_draft(&tx, &proposed, &clock, deadline)?;
+        let extension =
+            priority::extended_draft(&tx, &proposed, &clock, || preparation.stopped(deadline))?;
         (
             extension.draft,
             (clock.priority != 0).then_some((
@@ -230,21 +231,21 @@ pub(super) fn turn(db: &Connection, writer: &Writer, now: i64) -> Result<bool> {
     tx.commit()?;
     let mut prepared_overlay = None;
     if added != 0 {
-        stage_new(Preparation::Required, writer, &day, &mut draft, deadline)?;
+        stage_new(preparation, &day, &mut draft, deadline)?;
         if let Some((prefix, through, basis, updates)) = overlay {
             prepared_overlay = Some((
-                priority::prepare_prefix(writer, &day, draft.staged, &prefix, deadline)?,
+                priority::prepare_prefix(preparation, &day, draft.staged, &prefix, deadline)?,
                 through,
             ));
             // Keep the completion evidence durable before any of these cards
             // can be introduced, even when the next priority turn has not run.
-            if !priority::save_updates(writer, &basis, &updates, deadline)? {
+            if !priority::save_updates(preparation, &basis, &updates, deadline)? {
                 return Ok(false);
             }
         }
     }
 
-    let checked = writer.background_until(deadline, move |db| {
+    let checked = preparation.write(deadline, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         let now = Utc::now().timestamp();
         if day_at(now)? != request.day || now >= request.expires {

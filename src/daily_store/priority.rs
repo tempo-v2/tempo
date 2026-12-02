@@ -2,15 +2,14 @@ use super::{
     BATCH, Clock, Day, Draft, Openings, Preparation, allocate_stage, opening_rows, publish_slots,
     replace_with_staging_if_needed,
 };
-use crate::{
-    opening_priority::{self as goals, Basis, Goal, Graph, Proof, Resolution, Resolver, Update},
-    writer::Writer,
+use crate::opening_priority::{
+    self as goals, Basis, Goal, Graph, Proof, Resolution, Resolver, Update,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Transaction, TransactionBehavior::Immediate};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -63,32 +62,17 @@ impl Pass {
         }
     }
 
-    fn base_order(&mut self, deadline: Instant) -> Option<&[String]> {
+    fn base_order(&mut self, stopped: impl Fn() -> bool) -> Option<&[String]> {
         if self.base_order.is_none() {
-            // Match the saved ordering and canonical Standard tail. Check
-            // the deadline between insertions, including large retained catalogs.
-            let mut ordered = BTreeMap::new();
-            for card in &self.input.authored.keys {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                let ordinal = self
-                    .input
-                    .saved_order
-                    .get(card)
-                    .copied()
-                    .unwrap_or(usize::MAX);
-                ordered.insert((ordinal, card), card.clone());
-            }
-            self.base_order = Some(ordered.into_values().collect());
+            self.base_order = self.input.saved_order_until(stopped);
         }
         self.base_order.as_deref()
     }
 
-    fn advance(&mut self, deadline: Instant, zero_allowance: bool) -> Result<Vec<Update>> {
+    fn advance(&mut self, stopped: impl Fn() -> bool, zero_allowance: bool) -> Result<Vec<Update>> {
         let mut updates = Vec::new();
         while let Some(goal) = self.roots.front().cloned() {
-            if Instant::now() >= deadline {
+            if stopped() {
                 break;
             }
             let update = if goal.witnessed {
@@ -111,7 +95,7 @@ impl Pass {
                     availability: &self.input.lifecycles,
                     introduced: &self.input.introduced,
                 };
-                match self.resolver.resume(&goal.target, &graph, deadline) {
+                match self.resolver.resume(&goal.target, &graph, &stopped) {
                     Resolution::More => break,
                     Resolution::Blocked(reason) => Update {
                         id: goal.id,
@@ -219,7 +203,7 @@ fn same_opening_slots(
     clock: &Clock,
     draft: &Draft,
     introduced: &HashSet<String>,
-    deadline: Instant,
+    stopped: impl Fn() -> bool,
 ) -> Result<bool> {
     if day.opening_head == 0 || !day.openings_ready(clock) || draft.source != day.source {
         return Ok(false);
@@ -230,10 +214,7 @@ fn same_opening_slots(
     )?;
     let mut existing = query.query((&day.key, day.opening_head))?;
     for (selected, availability) in &draft.selected {
-        ensure!(
-            Instant::now() < deadline,
-            "Opening priority preparation timed out"
-        );
+        ensure!(!stopped(), "Opening priority preparation timed out");
         let Some(row) = existing.next()? else {
             return Ok(false);
         };
@@ -262,12 +243,13 @@ fn same_opening_slots(
 pub(super) fn turn(
     db: &Connection,
     tx: Transaction<'_>,
-    writer: &Writer,
+    preparation: Preparation<'_>,
     day: Day,
     clock: Clock,
     active: &mut Option<Pass>,
     read_deadline: Instant,
 ) -> Result<bool> {
+    let stopped = || preparation.stopped(read_deadline);
     let basis = Basis::current(&tx)?.context("Missing opening priority basis")?;
     let reuse = active
         .as_ref()
@@ -305,7 +287,7 @@ pub(super) fn turn(
     if let Some((rows, published, through)) = capture {
         *active = Some(Pass::new(
             basis.clone(),
-            rows.compile(|| Instant::now() >= read_deadline)?,
+            rows.compile(stopped)?,
             day.fresh,
             clock.sequence,
             published,
@@ -318,14 +300,14 @@ pub(super) fn turn(
         pass.roots = page.into();
     }
     if pass.pending_updates.is_empty() {
-        pass.pending_updates = pass.advance(read_deadline, day.opening_limit == 0)?;
+        pass.pending_updates = pass.advance(stopped, day.opening_limit == 0)?;
     }
-    if Instant::now() >= read_deadline {
+    if stopped() {
         return Ok(true);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     // Save the completion proof before Study can consume newly published slots.
-    if !save_updates(writer, &basis, &pass.pending_updates, deadline)? {
+    if !save_updates(preparation, &basis, &pass.pending_updates, deadline)? {
         *active = None;
         return Ok(true);
     }
@@ -343,7 +325,7 @@ pub(super) fn turn(
         .as_ref()
         .is_none_or(|old| old.len() < pass.prefix.len())
     {
-        if pass.base_order(read_deadline).is_none() {
+        if pass.base_order(stopped).is_none() {
             return Ok(true);
         }
         let source = if day.fresh {
@@ -358,37 +340,25 @@ pub(super) fn turn(
             pass.base_order.as_deref().unwrap(),
             source,
             &pass.prefix,
-            || Instant::now() >= read_deadline,
+            stopped,
         ) else {
             return Ok(true);
         };
-        if Instant::now() >= read_deadline {
+        if stopped() {
             return Ok(true);
         }
-        let unchanged = same_opening_slots(
-            db,
-            &day,
-            &clock,
-            &draft,
-            &pass.input.introduced,
-            read_deadline,
-        )?;
+        let unchanged =
+            same_opening_slots(db, &day, &clock, &draft, &pass.input.introduced, stopped)?;
         if !unchanged {
-            replace_with_staging_if_needed(
-                Preparation::Required,
-                writer,
-                &day,
-                &mut draft,
-                read_deadline,
-            )?;
+            replace_with_staging_if_needed(preparation, &day, &mut draft, read_deadline)?;
         }
         let (inline, generation) =
-            prepare_prefix(writer, &day, draft.staged, &pass.prefix, read_deadline)?;
+            prepare_prefix(preparation, &day, draft.staged, &pass.prefix, read_deadline)?;
         let draft_version = draft.version;
         let draft = (!unchanged).then_some(draft);
         let published_basis = basis.clone();
         let through = pass.cursor.max(pass.published_through);
-        if !writer.background_until(deadline, move |db| {
+        if !preparation.write(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if super::day_at(chrono::Utc::now().timestamp())? != day.key
                 || Basis::current(&tx)?.as_ref() != Some(&published_basis)
@@ -421,7 +391,7 @@ pub(super) fn turn(
         pass.published_through = through;
     } else if pass.cursor > pass.published_through {
         let through = pass.cursor;
-        if !writer.background_until(deadline, move |db| {
+        if !preparation.write(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if Basis::current(&tx)?.as_ref() != Some(&basis) {
                 return Ok(false);
@@ -440,7 +410,7 @@ pub(super) fn turn(
 }
 
 pub(super) fn save_updates(
-    writer: &Writer,
+    preparation: Preparation<'_>,
     basis: &Basis,
     updates: &[Update],
     deadline: Instant,
@@ -462,7 +432,7 @@ pub(super) fn save_updates(
         );
         let batch = remaining[..count].to_vec();
         let basis = basis.clone();
-        if !writer.background_until(deadline, move |db| {
+        if !preparation.write(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if super::day_at(chrono::Utc::now().timestamp())? != basis.day
                 || !goals::publish_updates(&tx, &basis, &batch)?
@@ -480,7 +450,7 @@ pub(super) fn save_updates(
 }
 
 pub(super) fn prepare_prefix(
-    writer: &Writer,
+    preparation: Preparation<'_>,
     day: &Day,
     staged: Option<i64>,
     prefix: &[Proof],
@@ -496,11 +466,11 @@ pub(super) fn prepare_prefix(
     }
     let generation = match staged {
         Some(generation) => generation,
-        None => allocate_stage(Preparation::Required, writer, day, "opening", deadline)?,
+        None => allocate_stage(preparation, day, "opening", deadline)?,
     };
     for (ordinal, chunk) in payload.chunks(32 * 1024).enumerate() {
         let chunk = chunk.to_vec();
-        writer.background_until(deadline, move |db| {
+        preparation.write(deadline, move |db| {
             db.execute(
                 "INSERT INTO daily_new_prefix VALUES(?1,?2,?3)",
                 (generation, ordinal, &chunk),
@@ -525,23 +495,20 @@ pub(super) fn extended_draft(
     db: &rusqlite::Connection,
     day: &Day,
     clock: &Clock,
-    deadline: Instant,
+    stopped: impl Fn() -> bool,
 ) -> Result<Extension> {
-    let input = opening_rows(db, day, clock)?.compile(|| Instant::now() >= deadline)?;
+    let input = opening_rows(db, day, clock)?.compile(&stopped)?;
     let basis = Basis::current(db)?.context("Missing opening priority basis")?;
     let mut pass = Pass::new(basis.clone(), input, day.fresh, clock.sequence, None, 0);
     let mut updates = Vec::new();
     let mut update_bytes = 0;
     while clock.priority != 0 && pass.prefix.len() < pass.input.limit {
-        ensure!(
-            Instant::now() < deadline,
-            "Opening priority preparation timed out"
-        );
+        ensure!(!stopped(), "Opening priority preparation timed out");
         pass.roots = goals::roots(db, pass.cursor)?.into();
         if pass.roots.is_empty() {
             break;
         }
-        for update in pass.advance(deadline, false)? {
+        for update in pass.advance(&stopped, false)? {
             update_bytes += serde_json::to_vec(&update.summary)?.len()
                 + update.completion_cards.as_ref().map_or(0, Vec::len);
             ensure!(
@@ -562,12 +529,13 @@ pub(super) fn extended_draft(
     } else {
         "saved"
     };
-    let order = pass.input.ordered(None);
+    let order = pass
+        .input
+        .saved_order_until(&stopped)
+        .context("Opening priority preparation timed out")?;
     let draft = pass
         .input
-        .draft_until(clock.openings, &order, source, &pass.prefix, || {
-            Instant::now() >= deadline
-        })
+        .draft_until(clock.openings, &order, source, &pass.prefix, stopped)
         .context("Opening introduction preparation timed out")?;
     Ok(Extension {
         draft,
