@@ -473,7 +473,13 @@ fn run(
                 Some((Some(game), next)) => {
                     return writer.background_until(deadline, move |db| {
                         if replay {
-                            game_pipeline::archive_staged_record(db, &game, id, next)
+                            game_pipeline::archive_staged_record(
+                                db,
+                                &game,
+                                crate::games::ImportSource::Pgn,
+                                id,
+                                next,
+                            )
                         } else {
                             game_pipeline::archive_upload(db, &game, id, next)
                         }
@@ -711,8 +717,12 @@ fn provider_turn(
         let input = staging.open(file, deadline)?;
         match providers::upload_record(input, job.window_offset, &job.username)? {
             Some((Some(game), offset)) => {
+                let source = match provider {
+                    Provider::ChessCom => crate::games::ImportSource::ChessCom,
+                    Provider::Lichess => crate::games::ImportSource::Lichess,
+                };
                 writer.background_until(deadline, move |db| {
-                    game_pipeline::archive_staged_record(db, &game, id, offset)
+                    game_pipeline::archive_staged_record(db, &game, source, id, offset)
                 })?;
                 return Ok(());
             }
