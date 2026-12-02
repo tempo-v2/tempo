@@ -102,6 +102,8 @@ async function main() {
     await page.goto(origin);
     async function mountReview() {
       await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Openings" }).click();
+      // Library and Review each use the addressed repertoire reader.
+      await page.getByRole("button", { name: "Browse moves in Queen knight path (white)", exact: true }).waitFor();
       await page.getByRole("navigation", { name: "Openings", exact: true })
         .getByRole("button", { name: "Review similar positions" }).click();
     }

@@ -81,6 +81,23 @@ impl Staging {
         Ok(Self::start_joinable(database, shutdown)?.0)
     }
 
+    #[cfg(test)]
+    pub async fn wait_until_ready_for_test(&self) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if self.inventory.lock().unwrap().initialized {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(error).context("Games staging fixture did not initialize")
+        })?;
+        Ok(())
+    }
+
     pub fn start_joinable(
         database: &Path,
         shutdown: tokio::sync::watch::Receiver<bool>,
