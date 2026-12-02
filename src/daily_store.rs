@@ -2126,8 +2126,8 @@ mod tests {
         // Keep the failure active across repeated claims. The prepared opening
         // has already been published and never reads this authored view.
         db.execute_batch(
-            "DROP VIEW authored_openings;
-             CREATE VIEW authored_openings AS
+            "DROP VIEW active_opening_routes;
+             CREATE VIEW active_opening_routes AS
              SELECT id,repertoire_id,color,json('invalid fixture') AS route,start_at FROM openings;",
         )?;
         let writer = Writer::start(db, None)?;
