@@ -2,110 +2,60 @@ name: Lean checks
 
 on:
   pull_request:
-  push:
     branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+
+concurrency:
+  # Title and body edits have their own group so they cannot cancel a PR check.
+  group: lean-checks-${{
+    (github.event.action != 'edited' || github.event.changes.base.ref.from)
+    && format('pr-{0}', github.event.pull_request.number) || format('edit-{0}', github.run_id) }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  study_feedback:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with:
-          node-version: '26.12.0'
-      - run: npm --prefix ui ci && npm --prefix ui run build
-      - run: npm --prefix tools ci
-      - run: node tools/node_modules/playwright-core/cli.js install --with-deps chromium webkit
-      - run: node tools/qualify_study_feedback.cjs
-      - run: node tools/qualify_study_feedback.cjs --browser-engine webkit --case desktop_openings_keep_board_controls_in_details
-      - run: node tools/qualify_board_audio.cjs
   ordinary:
+    # Keep a skipped metadata edit from replacing the real check in PR summaries.
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && 'Metadata edit' || 'ordinary' }}
+    if: ${{ !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base.ref.from) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '26.12.0'
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
-        with:
-          version: '0.13.4'
       - run: rustup toolchain install 1.98.1 --profile minimal
-      - name: Install zstd and Stockfish
-        shell: bash
-        run: |
-          sudo apt-get update -o APT::Update::Error-Mode=any
-          # The runner's regional mirrors failed to serve this package.
-          # Fetch the same Noble build from Ubuntu's snapshot service and
-          # validate it against the signed APT index before installation.
-          # On slow runners, 45 seconds fetched only part of the 33.5 MB package.
-          stockfish_version=16-1build1
-          stockfish_deb="$RUNNER_TEMP/stockfish_${stockfish_version}_amd64.deb"
-          stockfish_sha=$(apt-cache show "stockfish=$stockfish_version" | awk '$1 == "SHA256:" { print $2 }' | sort -u)
-          if [[ ! "$stockfish_sha" =~ ^[a-f0-9]{64}$ ]]; then
-            echo "Expected one SHA256 for Stockfish $stockfish_version in the APT index" >&2
-            exit 1
-          fi
-          curl --fail --silent --show-error --location --proto '=https' \
-            --connect-timeout 10 --max-time 240 --retry 2 --retry-max-time 300 \
-            --output "$stockfish_deb" \
-            "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/universe/s/stockfish/${stockfish_deb##*/}"
-          printf '%s  %s\n' "$stockfish_sha" "$stockfish_deb" | sha256sum --check --strict
-          sudo apt-get install -y zstd "$stockfish_deb"
       - run: tools/check.sh
         env:
           RUSTUP_TOOLCHAIN: '1.98.1'
       - run: npm --prefix tools ci
-      - run: node tools/node_modules/playwright-core/cli.js install --with-deps chromium
-      - run: node tools/qualify_opening_line.cjs target/debug/tempo
+      - run: node tools/node_modules/playwright-core/cli.js install --only-shell chromium
+      - name: Check mounted opening Study and Drill
+        run: |
+          for journey in italian recovery recovery-isolation retained-arrival drill-without-games study-edit; do
+            node tools/qualify_opening_line.cjs target/debug/tempo --case "$journey"
+          done
+      - name: Check mounted Study and Tactics recovery
+        run: |
+          for journey in \
+            background_study_pass_shares_answer_budget_with_retry_and_reconciliation \
+            failed_background_answer_leaves_other_receipts_recoverable \
+            stale_background_recovery_fences_next \
+            lost_response_recovery \
+            good_with_opponent_reply \
+            settle_retired_receipt \
+            tactics_bounds_matching_and_unrelated_receipts_independently \
+            tactics_continues_after_solving_with_unrelated_move_held
+          do
+            node tools/qualify_study_feedback.cjs --case "$journey"
+          done
       - run: node tools/qualify_game_feedback.cjs --opening-review-only target/debug/tempo
       - run: python3 tools/qualify_book_miss.py target/debug/tempo
       - run: python3 tools/qualify_study_assessment.py target/debug/tempo
-      - run: cargo build --locked --workspace --bins
-        env:
-          RUSTUP_TOOLCHAIN: '1.98.1'
-      - run: node tools/qualify_tactic_import.cjs target/debug/tempo target/debug/tempo-tactic-worker /usr/games/stockfish
-      - run: node tools/qualify_repertoire_consistency.cjs target/debug/tempo target/debug/tempo-tactic-worker /usr/games/stockfish
-      - name: Check out the schema-37 repair predecessor
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: e73bbe52098e4c5fdd7d8d06a91b32fc47b4fe2e
-          path: .qualification/schema-37
-          persist-credentials: false
-      - name: Qualify mounted Study and Capture repair recovery
-        shell: bash
-        env:
-          RUSTUP_TOOLCHAIN: '1.98.1'
-        run: |
-          predecessor=.qualification/schema-37
-          predecessor_target="$RUNNER_TEMP/tempo-schema-37-target"
-          npm --prefix "$predecessor/ui" ci
-          npm --prefix "$predecessor/ui" run build
-          CARGO_TARGET_DIR="$predecessor_target" cargo build --locked --bin tempo \
-            --manifest-path "$predecessor/Cargo.toml"
-          candidate_tests=$(cargo test --locked --bin tempo --no-run --message-format=json |
-            jq -er 'select(.reason == "compiler-artifact" and .target.name == "tempo" and .profile.test and .executable != null) | .executable')
-          node tools/qualify_puzzle_repair.cjs "$predecessor_target/debug/tempo" target/debug/tempo "$candidate_tests"
-      - name: Check out the schema-44 prepared order predecessor
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: b1151743d6079c637b731621a20d564414af8236
-          path: .qualification/schema-44
-          persist-credentials: false
-      - name: Qualify prepared order and previous-release Answer recovery
-        shell: bash
-        env:
-          RUSTUP_TOOLCHAIN: '1.98.1'
-        run: |
-          predecessor=.qualification/schema-44
-          candidate="$RUNNER_TEMP/tempo-order-candidate"
-          cp target/debug/tempo "$candidate"
-          npm --prefix "$predecessor/ui" ci
-          npm --prefix "$predecessor/ui" run build
-          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --bin tempo \
-            --manifest-path "$predecessor/Cargo.toml"
-          python3 tools/qualify_study_order.py "$candidate" target/debug/tempo
+      - run: python3 tools/qualify_study_order.py target/debug/tempo

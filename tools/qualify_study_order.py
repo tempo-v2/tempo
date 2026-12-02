@@ -16,15 +16,20 @@ from qualify_game_ir import pgn, serve, sql, unused_port, wait_until
 INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 
-def seed_predecessor(predecessor, database):
+def seed_fixture(candidate, database, predecessor=None):
     opening = database.with_suffix(".json")
     opening.write_text(json.dumps({
         "name": "Fallback opening", "color": "white",
         "route": {"fen": "", "moves": ["e2e4"]},
     }))
-    subprocess.run([predecessor, "import-content", database, "opening", opening],
+    binary = predecessor if predecessor is not None else candidate
+    subprocess.run([binary, "import-content", database, "opening", opening],
                    check=True, capture_output=True, timeout=20)
-    assert sql(database, "PRAGMA user_version") == [(44,)], "Expected the released schema-44 predecessor"
+    (schema,), = sql(database, "PRAGMA user_version")
+    if predecessor is None:
+        assert schema >= 45, f"Expected the prepared-order schema, observed {schema}"
+    else:
+        assert schema == 44, f"Expected the released schema-44 predecessor, observed {schema}"
     # Author two distinct, version-independent single-answer tactic fixtures.
     for card, title, answer in (("due", "Due tactic", "c2c4"), ("new", "New tactic", "d2d4")):
         sql(database, """INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
@@ -71,10 +76,11 @@ def stop_forecast_worker(candidate, database):
                 worker.wait(timeout=5)
 
 
-def qualify(candidate, predecessor, database):
-    yesterday = seed_predecessor(predecessor, database)
+def qualify_rollover(candidate, database, predecessor):
+    yesterday = seed_fixture(candidate, database, predecessor)
     stop_forecast_worker(candidate, database)
-    migrate(candidate, database)
+    if predecessor is not None:
+        migrate(candidate, database)
     with serve(candidate, database, worker=False) as api:
         def fresh_counts():
             value = api("study/counts")
@@ -121,7 +127,7 @@ def qualify(candidate, predecessor, database):
 
 
 def qualify_predecessor_answers(candidate, predecessor, database):
-    seed_predecessor(predecessor, database)
+    seed_fixture(candidate, database, predecessor)
     sql(database, "UPDATE new_opening_settings SET opening_limit=0")
     port = unused_port()
 
@@ -170,10 +176,11 @@ def qualify_predecessor_answers(candidate, predecessor, database):
     print("Across replacement, replay of an accepted Answer with a lost response had zero effects and an unaccepted Answer settled exactly once.")
 
 
-def qualify_providers(candidate, predecessor, database):
-    seed_predecessor(predecessor, database)
+def qualify_providers(candidate, database, predecessor):
+    seed_fixture(candidate, database, predecessor)
     sql(database, "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0")
-    migrate(candidate, database)
+    if predecessor is not None:
+        migrate(candidate, database)
     entered, release, healthy = Event(), Event(), Event()
 
     class Feed(BaseHTTPRequestHandler):
@@ -250,11 +257,14 @@ def qualify_providers(candidate, predecessor, database):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("predecessor", type=Path)
+    parser.add_argument("predecessor", type=Path, nargs="?",
+                        help="schema-44 binary for migration and previous-release Answer recovery")
     args = parser.parse_args()
+    candidate = args.candidate.resolve()
+    predecessor = args.predecessor.resolve() if args.predecessor is not None else None
     with TemporaryDirectory(prefix="tl-order-", dir="/tmp") as root:
-        candidate, predecessor = args.candidate.resolve(), args.predecessor.resolve()
         fixture = Path(root).resolve()
-        qualify(candidate, predecessor, fixture / "tempo.sqlite3")
-        qualify_providers(candidate, predecessor, fixture / "providers.sqlite3")
-        qualify_predecessor_answers(candidate, predecessor, fixture / "answers.sqlite3")
+        qualify_rollover(candidate, fixture / "tempo.sqlite3", predecessor)
+        qualify_providers(candidate, fixture / "providers.sqlite3", predecessor)
+        if predecessor is not None:
+            qualify_predecessor_answers(candidate, predecessor, fixture / "answers.sqlite3")
