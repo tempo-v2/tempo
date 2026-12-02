@@ -60,7 +60,7 @@ jobs:
           done
       - name: Check mounted Gaps notifications and repertoire reads
         run: |
-          for journey in apply-toast addressed-picker later-gap page-independence conflict-tables; do
+          for journey in apply-toast addressed-picker later-gap page-independence page-coalescing conflict-tables; do
             node tools/qualify_gap_resolution.cjs --candidate-only target/debug/tempo --case "$journey"
           done
       - run: node tools/qualify_game_feedback.cjs --opening-review-only target/debug/tempo
