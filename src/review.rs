@@ -387,7 +387,11 @@ mod tests {
             .err()
             .expect("forbidden read");
         assert!(
-            rejected.to_string().contains("daily_due_size"),
+            matches!(
+                rejected.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
+            ),
             "{rejected:#}"
         );
         db.execute_batch("DROP VIEW temp.study_order_entry")?;
