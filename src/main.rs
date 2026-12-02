@@ -2993,10 +2993,11 @@ mod preview_tests {
             "request":"00000000-0000-4000-8000-000000000001",
             "input":{"pgn":"1. d4 d5 *","first_move_is_setup":false}
         });
+        let staging = uploads::Staging::start(&database)?;
         let app = Arc::new(Runtime::new(
             database.clone(),
             writer::Writer::start(db, None)?,
-            Some(uploads::Staging::start(&database)?),
+            Some(staging.clone()),
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -3028,6 +3029,7 @@ mod preview_tests {
             "pgn": format!("[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 {{{}}} e5 1-0",
                 "x".repeat(2 * 1024 * 1024))
         });
+        staging.wait_until_ready_for_test().await?;
         let large_response = client
             .post(format!("{origin}/games/uploads"))
             .json(&large_game)
