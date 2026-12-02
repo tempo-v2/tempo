@@ -2,12 +2,15 @@ name: Lean checks
 
 on:
   pull_request:
-    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+
+  push:
+    branches: [main]
 
 concurrency:
   # Title and body edits have their own group so they cannot cancel a PR check.
   group: lean-checks-${{
+    github.event_name == 'push' && format('main-{0}', github.sha) ||
     (github.event.action != 'edited' || github.event.changes.base.ref.from)
     && format('pr-{0}', github.event.pull_request.number) || format('edit-{0}', github.run_id) }}
   cancel-in-progress: true
@@ -18,8 +21,8 @@ permissions:
 jobs:
   ordinary:
     # Keep a skipped metadata edit from replacing the real check in PR summaries.
-    name: ${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && 'Metadata edit' || 'ordinary' }}
-    if: ${{ !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base.ref.from) }}
+    name: ${{ github.event_name == 'push' && 'PR checks only' || github.event.action == 'edited' && !github.event.changes.base.ref.from && 'Metadata edit' || github.base_ref != 'main' && 'Other base' || github.event.pull_request.draft && 'Draft PR' || 'ordinary' }}
+    if: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base.ref.from) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
@@ -27,6 +30,15 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Record tested PR merge identity
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          {
+            git log -1 --format='Checkout %H%nTree %T'
+            printf 'PR head %s\nPR base %s\n' "$PR_HEAD" "$PR_BASE"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '26.12.0'
@@ -67,4 +79,22 @@ jobs:
       - run: node tools/qualify_game_feedback.cjs --fork-review-only target/debug/tempo
       - run: python3 tools/qualify_book_miss.py target/debug/tempo
       - run: python3 tools/qualify_study_assessment.py target/debug/tempo
+      - run: python3 tools/qualify_study_intake.py target/debug/tempo
       - run: python3 tools/qualify_study_order.py target/debug/tempo
+
+  merged-tree:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      RUSTUP_TOOLCHAIN: '1.98.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - shell: bash
+        run: git log -1 --format='Checkout %H%nTree %T' | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Check merged Study receipts and selection
+        shell: bash
+        run: |
+          cargo test --locked --bin tempo review::tests | tee "$RUNNER_TEMP/merged-tree.log"
+          grep -F 'test review::tests::tactical_answer_replay_owns_the_cutover_reply ... ok' "$RUNNER_TEMP/merged-tree.log"

@@ -1,6 +1,7 @@
+const { spawnFixture, stopFixture } = require("./qualification_process.cjs");
 // Run against a disposable Lean database with the native engine companion.
 const assert = require("node:assert/strict");
-const { execFileSync, spawn } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const { mkdtemp, rm, stat } = require("node:fs/promises");
 const net = require("node:net");
@@ -19,13 +20,6 @@ async function ready(check) {
   throw new Error("Fixture service did not start");
 }
 
-async function stop(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  await exited;
-}
-
 async function main() {
   const directory = await mkdtemp("/tmp/trc-");
   const database = path.join(directory, "test.sqlite3");
@@ -37,7 +31,7 @@ async function main() {
   const env = { ...process.env };
   delete env.TEMPO_LEAN_WEB_ORIGIN;
   delete env.TEMPO_LEAN_WEB_TAILSCALE_LOGIN;
-  const service = spawn(tempo, ["serve", database, String(port), "--no-worker"], { env, stdio: "inherit" });
+  const service = spawnFixture(tempo, ["serve", database, String(port), "--no-worker"], { env, stdio: "inherit" });
   let worker;
   let browser;
   const api = async (endpoint, body) => {
@@ -75,9 +69,14 @@ async function main() {
     assert.match(target, /^[a-f0-9]{64}$/);
     sql("INSERT INTO learning VALUES('" + target + "',3,4,10,100)");
     const learning = sql("SELECT * FROM learning ORDER BY card_id");
-    const authored = async () => (await Promise.all([opening.id, unrelated.id].map(id =>
-      api("openings/repertoires/" + encodeURIComponent(id) + "/white/lines")
-    ))).flat();
+    // The addressed repertoire reader admits one request at a time.
+    const authored = async () => {
+      const routes = [];
+      for (const id of [opening.id, unrelated.id]) {
+        routes.push(...await api("openings/repertoires/" + encodeURIComponent(id) + "/white/lines"));
+      }
+      return routes;
+    };
     const original = await authored();
     const dataset = (await api("openings/consistency/context")).dataset;
     const scope = { dataset, repertoire: opening.id, color: "white" };
@@ -118,7 +117,7 @@ async function main() {
 
     await pair.getByRole("button", { name: "Check this pair with Stockfish" }).click();
     await pair.getByRole("heading", { name: "Stockfish unavailable" }).waitFor();
-    worker = spawn(workerBin, ["watch", database, stockfish], { env, stdio: "inherit" });
+    worker = spawnFixture(workerBin, ["watch", database, stockfish], { env, stdio: "inherit" });
     await ready(() => stat(path.join(directory, "test.tq", "engine")));
 
     await pair.getByRole("button", { name: "Check this pair with Stockfish" }).click();
@@ -127,7 +126,7 @@ async function main() {
     assert.equal(await pair.getByText(/Best legal move/).count(), 2);
     assert.equal(engineCalls, 2);
     assert.equal(engineMax, 1);
-    await stop(worker);
+    await stopFixture(worker, { expectSigterm: true });
     worker = null;
 
     await pair.getByRole("button", { name: "Preview e4 in both" }).click();
@@ -216,10 +215,12 @@ async function main() {
     }
     console.log("Openings consistency: mounted structural scan, native Stockfish, engine-independent preview, exact interrupted-save replay");
   } finally {
-    await browser?.close();
-    await stop(worker);
-    await stop(service);
+    const cleanup = await Promise.allSettled([
+      browser?.close(), stopFixture(worker, { expectSigterm: true }), stopFixture(service),
+    ]);
     await rm(directory, { recursive: true, force: true });
+    const failures = cleanup.filter(item => item.status === "rejected").map(item => item.reason);
+    if (failures.length) throw new AggregateError(failures, "Fixture cleanup failed");
   }
 }
 

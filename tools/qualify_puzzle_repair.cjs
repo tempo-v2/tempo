@@ -1,6 +1,7 @@
+const { spawnFixture, stopFixture } = require("./qualification_process.cjs");
 // Exercise the mounted Study journal across a real stopped database repair.
 const assert = require("node:assert/strict");
-const { execFileSync, spawn } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const { mkdtemp, rm, writeFile } = require("node:fs/promises");
 const path = require("node:path");
@@ -10,13 +11,6 @@ const { chromium } = require("playwright-core");
 
 const oldCapture = "capture:d857423940ea0ceaba453ed99e0747893d1bfe38334bbae8ddf5aa817a6e9541";
 const moveRoute = "**/api/study/puzzle-move";
-
-async function stop(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  await exited;
-}
 
 async function until(check) {
   for (let attempt = 0; attempt < 80; attempt++) {
@@ -65,14 +59,15 @@ async function qualify() {
   const db = path.join(arena, "repair.sqlite3");
   const manifestPath = path.join(arena, "manifest.json");
   let server;
+  let servingPredecessor;
   let browser;
 
   async function serve(binary, port) {
     const env = { ...process.env };
     delete env.TEMPO_LEAN_WEB_ORIGIN;
     delete env.TEMPO_LEAN_WEB_TAILSCALE_LOGIN;
-    server = spawn(binary, ["serve", db, port], { env });
-    server.stderr.pipe(process.stderr);
+    servingPredecessor = binary === predecessor;
+    server = spawnFixture(binary, ["serve", db, port], { env });
     const output = createInterface({ input: server.stdout });
     const [line] = await Promise.race([
       once(output, "line", { signal: AbortSignal.timeout(10000) }),
@@ -143,7 +138,8 @@ async function qualify() {
     assert.equal(oldCaptureReceipt.id, oldCapture.split(":")[1]);
     await journal(page, [[staleKey, stale], [unrelatedKey, unrelated], [captureKey, historicCapture]]);
 
-    await stop(server);
+    await stopFixture(server, { expectSigterm: servingPredecessor });
+    server = undefined;
     execFileSync(candidate, ["migrate-games", db], { timeout: 15000 });
     const dryRun = execFileSync(candidate, ["repair-captured-puzzles", db, "dry-run"], { timeout: 15000 });
     const manifest = JSON.parse(dryRun);
@@ -214,7 +210,7 @@ async function qualify() {
     console.log("Verified mounted Study replay of an old intermediate receipt, transient journal retention, permanent invalidation, oversized predecessor Capture receipt recovery, and corrected issuance after schema-37 repair.");
   } finally {
     await browser?.close();
-    await stop(server);
+    await stopFixture(server, { expectSigterm: servingPredecessor });
     await rm(arena, { recursive: true, force: true });
   }
 }

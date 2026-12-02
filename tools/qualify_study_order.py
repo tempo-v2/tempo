@@ -74,9 +74,17 @@ def stop_forecast_worker(candidate, database):
         try:
             wait_until(owns_lock, timeout=3)
         finally:
-            if worker.poll() is None:
+            running = worker.poll() is None
+            if running:
                 worker.terminate()
+            try:
+                _, errors = worker.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
                 worker.wait(timeout=5)
+                raise
+            assert running and worker.returncode == 0 and b"panicked at " not in errors, (
+                worker.returncode, errors)
 
 
 def qualify_preparation_shutdown(candidate, database):

@@ -1,3 +1,4 @@
+const { spawnFixture, stopFixture } = require("./qualification_process.cjs");
 // Native companion, installed UI build and disposable database.
 const assert = require("node:assert/strict");
 const { execFileSync, spawn } = require("node:child_process");
@@ -19,13 +20,6 @@ async function waitFor(check) {
   throw new Error("Tempo did not become ready");
 }
 
-async function stop(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  await exited;
-}
-
 async function qualify() {
   const bin = process.argv[2];
   const workerBin = process.argv[3];
@@ -39,8 +33,7 @@ async function qualify() {
   let browser;
 
   async function serve() {
-    const child = spawn(bin, ["serve", db, "0"]);
-    child.stderr.pipe(process.stderr);
+    const child = spawnFixture(bin, ["serve", db, "0"]);
     server = child;
     const lines = createInterface({ input: child.stdout });
     const [line] = await Promise.race([
@@ -59,7 +52,7 @@ async function qualify() {
 
     await serve();
     await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "io")).catch(() => null))?.isSocket());
-    await stop(server);
+    await stopFixture(server);
 
     await writeFile(seed, JSON.stringify({
       name: "Already normalized",
@@ -69,8 +62,7 @@ async function qualify() {
     assert.throws(() => execFileSync(bin, args, { stdio: "pipe" }), (error) => {
       return JSON.parse(error.stdout).verdict === "unavailable";
     });
-    worker = spawn(workerBin, ["watch", db, stockfish]);
-    worker.stderr.pipe(process.stderr);
+    worker = spawnFixture(workerBin, ["watch", db, stockfish]);
     await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "engine")).catch(() => null))?.isSocket());
     const locked = spawn("python3", ["-c",
       "import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); db.execute('PRAGMA journal_mode=DELETE'); db.execute('BEGIN EXCLUSIVE'); print('locked', flush=True); sys.stdin.read(); db.rollback(); db.execute('PRAGMA journal_mode=WAL')",
@@ -216,7 +208,8 @@ async function qualify() {
 
     const retry = dialog.getByRole("button", { name: "Retry save" });
     await retry.waitFor();
-    await stop(worker);
+    await stopFixture(worker, { expectSigterm: true });
+    worker = undefined;
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await capture.click();
     await retry.waitFor();
@@ -285,10 +278,12 @@ async function qualify() {
     await dialog.waitFor({ state: "hidden" });
     console.log("Verified CLI solver-first publication, Capture suggestion, exactly-once correction, browser receipt replay and engine-independent Study.");
   } finally {
-    await browser?.close();
-    await stop(worker);
-    await stop(server);
+    const cleanup = await Promise.allSettled([
+      browser?.close(), stopFixture(worker, { expectSigterm: true }), stopFixture(server),
+    ]);
     await rm(arena, { recursive: true, force: true });
+    const failures = cleanup.filter(item => item.status === "rejected").map(item => item.reason);
+    if (failures.length) throw new AggregateError(failures, "Fixture cleanup failed");
   }
 }
 

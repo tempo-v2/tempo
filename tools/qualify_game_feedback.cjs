@@ -1,6 +1,7 @@
+const { spawnFixture, stopFixture } = require("./qualification_process.cjs");
 // Use only disposable copies. Usage is documented in README.md.
 const assert = require("node:assert/strict");
-const { execFileSync, spawn } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -37,7 +38,7 @@ async function waitFor(check, description) {
   throw new Error("Timed out waiting for " + description);
 }
 async function serve(binary, db, run, worker = true) {
-  const service = spawn(binary, ["serve", db, "0", ...(worker ? [] : ["--no-worker"])],
+  const service = spawnFixture(binary, ["serve", db, "0", ...(worker ? [] : ["--no-worker"])],
     { stdio: ["ignore", "pipe", "inherit"] });
   let address = "";
   service.stdout.on("data", chunk => { address += chunk; });
@@ -67,11 +68,7 @@ async function serve(binary, db, run, worker = true) {
     };
     await run({ origin, api });
   } finally {
-    if (service.exitCode === null && service.signalCode === null) {
-      const exited = once(service, "exit");
-      service.kill();
-      await exited;
-    }
+    await stopFixture(service, { expectSigterm: binary !== candidate });
   }
 }
 

@@ -22,16 +22,26 @@ def server(binary, database):
         port.bind(("127.0.0.1", 0))
         number = port.getsockname()[1]
     address = f"http://127.0.0.1:{number}"
-    with database.with_suffix(".log").open("ab") as log:
+    with tempfile.TemporaryFile(mode="w+") as log:
         process = subprocess.Popen([binary, "serve", database, str(number)], stdout=log, stderr=log)
         try:
             tempo = LocalTempo(address)
             wait(lambda: tempo.request("/api/study/counts"), lambda x: not x["preparing"])
             yield tempo, address
         finally:
-            if process.poll() is None:
+            running = process.poll() is None
+            if running:
                 process.terminate()
-                process.wait(timeout=10)
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise
+            log.seek(0)
+            diagnostics = log.read()
+            assert running and process.returncode == 0 and "panicked at " not in diagnostics, (
+                process.returncode, diagnostics)
 
 
 def wait(read, expected, seconds=20):
