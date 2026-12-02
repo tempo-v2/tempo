@@ -1792,6 +1792,9 @@ const cases = [
     const arrived = new Chess();
     play(arrived, "e2e4");
     const card = openingCard(arrived.fen());
+    // Predecessor Current had no inline label. Keep this fixture on that
+    // payload so it still proves input and commands tolerate its optional read.
+    delete card.opening.repertoire_label;
     card.color = "black";
     card.opening.arrival = { fen: start.fen(), moves: ["e2e4"] };
     const labelStarted = Promise.withResolvers();

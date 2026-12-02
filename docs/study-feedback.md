@@ -113,8 +113,12 @@ tab hiding cancel the delivery and the retry delay. A visible return resumes a
 cancelled Current read. A second failure exposes manual Retry. Only a valid
 empty response can begin Next.
 
-The opening heading reads its optional repertoire label separately once per
-visible run. It defaults to Opening line and the issued practice color.
+The opening heading displays the addressed repertoire name carried by Current
+or Next before input, alongside the issued practice color. A view without an
+inline name may read the optional label for that visible run. It defaults to
+**Opening line** and keeps input available while that read is pending or fails.
+For an accepted command, the browser keeps the name already displayed for the
+same run. Fresh Current reads reflect a renamed repertoire.
 The Study page also reads Queue counts. Count polling is
 visible-only, every 15 seconds, refreshed on focus and accepted commands; reads
 are aborted on unmount. **Add more** is a separate Queue command with its own
