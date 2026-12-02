@@ -192,19 +192,28 @@ pub enum RenameResult {
     Unavailable,
 }
 
-pub fn rename_repertoire(
-    db: &mut Connection,
+pub(crate) struct AcceptedRepertoireName {
+    pub(crate) repertoire: String,
+    pub(crate) color: String,
+    pub(crate) name: String,
+}
+
+pub(crate) fn rename_repertoire_in(
+    tx: &Connection,
     (id, color, input): (String, String, RenameRepertoire),
-) -> Result<RenameResult> {
+) -> Result<(RenameResult, Option<AcceptedRepertoireName>)> {
+    ensure!(
+        !tx.is_autocommit(),
+        "Rename requires an application transaction"
+    );
     let Ok(name) = name(&input.name) else {
-        return Ok(RenameResult::Invalid);
+        return Ok((RenameResult::Invalid, None));
     };
     if input.request.len() != 32 || !input.request.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(RenameResult::Invalid);
+        return Ok((RenameResult::Invalid, None));
     }
-    let tx = db.transaction()?;
-    if crate::db::dataset(&tx)? != input.dataset {
-        return Ok(RenameResult::Unavailable);
+    if crate::db::dataset(tx)? != input.dataset {
+        return Ok((RenameResult::Unavailable, None));
     }
     let receipt: Option<(String, String, String, i64)> = tx.query_row(
         "SELECT repertoire_id,color,name,revision FROM repertoire_name_receipts WHERE request=?1",
@@ -217,21 +226,27 @@ pub fn rename_repertoire(
             || saved_name != name
             || revision - 1 != input.revision
         {
-            return Ok(RenameResult::Invalid);
+            return Ok((RenameResult::Invalid, None));
         }
-        return Ok(RenameResult::Saved {
-            name: saved_name,
-            revision,
-        });
+        return Ok((
+            RenameResult::Saved {
+                name: saved_name,
+                revision,
+            },
+            None,
+        ));
     }
-    let Some(current) = repertoire(&tx, &id, &color)? else {
-        return Ok(RenameResult::Unavailable);
+    let Some(current) = repertoire(tx, &id, &color)? else {
+        return Ok((RenameResult::Unavailable, None));
     };
     if current.name_revision != input.revision {
-        return Ok(RenameResult::Changed {
-            name: current.example_line,
-            revision: current.name_revision,
-        });
+        return Ok((
+            RenameResult::Changed {
+                name: current.example_line,
+                revision: current.name_revision,
+            },
+            None,
+        ));
     }
     let revision = current.name_revision + 1;
     tx.execute(
@@ -242,11 +257,17 @@ pub fn rename_repertoire(
         "INSERT INTO repertoire_name_receipts(request,repertoire_id,color,name,revision) VALUES(?1,?2,?3,?4,?5)",
         (&input.request, &id, &color, name, revision),
     )?;
-    tx.commit()?;
-    Ok(RenameResult::Saved {
-        name: name.into(),
-        revision,
-    })
+    Ok((
+        RenameResult::Saved {
+            name: name.into(),
+            revision,
+        },
+        Some(AcceptedRepertoireName {
+            repertoire: id,
+            color,
+            name: name.into(),
+        }),
+    ))
 }
 
 const STUDY_REPERTOIRE_LABEL: &str =
@@ -1084,7 +1105,7 @@ pub(crate) fn prepare_opening_write<'a>(
         }
     }
     let mut base_writes =
-        usize::from(finish_line) * OPENING_LINE_WRITES + 2 * usize::from(new_choice);
+        usize::from(finish_line) * OPENING_LINE_WRITES + 3 * usize::from(new_choice);
     if let Some(limit) = budget {
         ensure!(base_writes <= limit, OverBudget);
         let mut probe = db.prepare_cached(
@@ -1631,13 +1652,19 @@ mod tests {
     #[test]
     fn opening_label_seeks_only_a_bounded_covering_index() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        for source in [51, 52, 53] {
+        for source in [51, 52, 53, crate::db::SCHEMA] {
             let database = directory.path().join(format!("labels-{source}.sqlite3"));
-            let db = if source == 53 {
+            let db = if source == crate::db::SCHEMA {
                 crate::db::Database::init(&database)?
             } else {
                 crate::db::Database::predecessor(&database, source)?
             };
+            for id in ["a", "b"] {
+                db.execute(
+                    "INSERT INTO opening_catalog_head(repertoire,color,generation) VALUES(?1,'black',0)",
+                    [id],
+                )?;
+            }
             let permitted = "é".repeat(2048);
             let oversized = "é".repeat(2 * 1024 * 1024);
             let long_id = "-".repeat(257);
@@ -1654,12 +1681,21 @@ mod tests {
                 )?;
             }
             drop(db);
-            if source < 53 {
+            if source < crate::db::SCHEMA {
                 crate::db::Database::migrate_games(&database)?;
                 crate::db::Database::migrate_games(&database)?;
             }
             let db = crate::db::Database::read(&database)?;
-            assert_eq!(crate::db::Database::version(&db)?, 53);
+            assert_eq!(crate::db::Database::version(&db)?, crate::db::SCHEMA);
+            let published = |id: &str| -> rusqlite::Result<Option<String>> {
+                db.query_row(
+                    "SELECT study_label FROM opening_catalog_head WHERE repertoire=?1 AND color='black'",
+                    [id],
+                    |row| row.get(0),
+                )
+            };
+            assert_eq!(published("a")?.as_ref(), Some(&permitted));
+            assert_eq!(published("b")?, None);
             assert_eq!(repertoire_label(&db, "a", "black")?, Some(permitted));
             assert_eq!(repertoire_label(&db, "b", "black")?, None);
             assert_eq!(
