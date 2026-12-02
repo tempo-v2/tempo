@@ -4,7 +4,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 50;
+pub(crate) const SCHEMA: i32 = 51;
+const STUDY_ORDER_GRADE: &str = include_str!("study_order_grade.sql");
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -71,7 +72,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=49).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=50).contains(&version), "Unsupported test predecessor");
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
@@ -86,12 +87,14 @@ impl Database {
                  SELECT id,archived FROM openings WHERE alias_of IS NULL;",
             )?;
         }
-        db.execute_batch(
-            "CREATE TEMP VIEW current_opening_cards AS
-            SELECT * FROM cards WHERE kind='opening' AND opening_retired=0;
-            CREATE TEMP VIEW active_opening_routes AS
-            SELECT id,repertoire_id,color,route,start_at FROM authored_openings;",
-        )?;
+        if version < 50 {
+            db.execute_batch(
+                "CREATE TEMP VIEW current_opening_cards AS
+                SELECT * FROM cards WHERE kind='opening' AND opening_retired=0;
+                CREATE TEMP VIEW active_opening_routes AS
+                SELECT id,repertoire_id,color,route,start_at FROM authored_openings;",
+            )?;
+        }
         Ok(db)
     }
 
@@ -188,6 +191,9 @@ impl Database {
         }
         if version >= 50 {
             upgrade_opening_catalog(&db)?;
+        }
+        if version >= 51 {
+            db.execute_batch(STUDY_ORDER_GRADE)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -347,7 +353,13 @@ impl Database {
             if version < 49 {
                 tx.execute_batch(include_str!("fork_review.sql"))?;
             }
-            upgrade_opening_catalog(&tx)?;
+            if version < 50 {
+                upgrade_opening_catalog(&tx)?;
+            }
+            tx.execute_batch(STUDY_ORDER_GRADE)?;
+            if version == 50 {
+                tx.execute_batch(include_str!("opening_reply_projection_repair.sql"))?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -430,6 +442,7 @@ impl Database {
         tx.execute_batch(include_str!("repertoire_names.sql"))?;
         tx.execute_batch(include_str!("fork_review.sql"))?;
         upgrade_opening_catalog(&tx)?;
+        tx.execute_batch(STUDY_ORDER_GRADE)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
