@@ -1076,41 +1076,40 @@ pub(super) fn insert_line_payload(
     id: &str,
     staging: bool,
 ) -> Result<()> {
-    let restoring = !staging
-        && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM saved_opening_versions WHERE id=?1 AND archived=1)",
-            [id],
-            |row| row.get::<_, bool>(0),
+    if staging {
+        db.execute(
+            "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route,archived,draft_payload)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?5,1,1) ON CONFLICT(id) DO NOTHING",
+            params![id,repertoire,plan.name,plan.color,plan.route,plan.start_at,plan.line_key],
         )?;
+        return Ok(());
+    }
+    let restoring = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM openings WHERE id=?1)
+           AND NOT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )?;
     db.execute(
         "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route,archived)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?5,?8)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?5,0)
          ON CONFLICT(id) DO UPDATE SET archived=0
-         WHERE NOT excluded.archived AND NOT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
-        params![id,repertoire,plan.name,plan.color,plan.route,plan.start_at,plan.line_key,staging],
+         WHERE NOT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
+        params![id,repertoire,plan.name,plan.color,plan.route,plan.start_at,plan.line_key],
     )?;
     if restoring {
-        restore_line_name(db, repertoire, &plan.color, id, &plan.name)?;
+        record_line_label(db, repertoire, id, &plan.name)?;
     }
     Ok(())
 }
 
-/// A newly published membership owns its label. Reusing an already published
-/// exact route keeps its existing name and does not execute this write.
-fn restore_line_name(
-    db: &Connection,
-    repertoire: &str,
-    color: &str,
-    line: &str,
-    name: &str,
-) -> Result<()> {
+/// A fresh authoring intent gives a reactivated route its label. The archived
+/// payload's creation label and the previously authorized labels remain intact.
+fn record_line_label(db: &Connection, repertoire: &str, line: &str, name: &str) -> Result<()> {
     db.execute(
-        "UPDATE opening_catalog_line SET name=?4
-         WHERE (repertoire,color,generation,line)=(
-             SELECT repertoire,color,generation,?3 FROM opening_catalog_head
-             WHERE (repertoire,color)=(?1,?2)
-         ) AND name IS NOT ?4",
-        (repertoire, color, line, name),
+        "INSERT INTO opening_line_label(line,revision,name)
+         SELECT ?2,revision,?3 FROM opening_line_revision WHERE repertoire=?1",
+        (repertoire, line, name),
     )?;
     Ok(())
 }

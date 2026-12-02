@@ -17,18 +17,38 @@ SELECT repertoire_id,color,0 FROM openings
 UNION
 SELECT coalesce(repertoire_id,''),color,0 FROM cards WHERE kind='opening';
 
+-- Staged payloads may be reused by an ordinary save. A draft's immutable
+-- creation name does not establish publication or an authorized archive label.
+ALTER TABLE openings ADD COLUMN draft_payload INTEGER NOT NULL DEFAULT 0
+CHECK(draft_payload IN (0,1));
+CREATE TABLE opening_catalog_publication (
+    generation INTEGER PRIMARY KEY,
+    revision INTEGER NOT NULL
+) STRICT;
+CREATE TABLE opening_catalog_route_label (
+    generation INTEGER NOT NULL,
+    line TEXT NOT NULL REFERENCES openings(id),
+    name TEXT NOT NULL,
+    PRIMARY KEY(generation,line)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX opening_catalog_route_label_address ON opening_catalog_route_label(line,generation);
+CREATE VIEW opening_route_label_history AS
+SELECT line,revision,name FROM opening_line_label
+UNION ALL
+SELECT l.line,p.revision,l.name FROM opening_catalog_route_label l
+JOIN opening_catalog_publication p ON p.generation=l.generation;
+
 CREATE TABLE opening_catalog_line (
     repertoire TEXT NOT NULL,
     color TEXT NOT NULL,
     generation INTEGER NOT NULL,
     line TEXT NOT NULL REFERENCES openings(id),
-    name TEXT,
     drill_root TEXT,
     drill_path TEXT,
     PRIMARY KEY(repertoire,color,generation,line)
 ) WITHOUT ROWID, STRICT;
 INSERT INTO opening_catalog_line
-SELECT repertoire_id,color,0,id,NULL,drill_root,drill_path FROM authored_openings o
+SELECT repertoire_id,color,0,id,drill_root,drill_path FROM authored_openings o
 CROSS JOIN openings p USING(id,repertoire_id,color);
 CREATE INDEX opening_catalog_line_address ON opening_catalog_line(line);
 CREATE INDEX opening_catalog_drill ON opening_catalog_line(repertoire,color,generation,drill_root,drill_path);
@@ -63,7 +83,7 @@ JOIN openings o ON o.id=m.line;
 DROP VIEW authored_openings;
 CREATE VIEW authored_openings AS
 SELECT m.line AS id,m.repertoire AS repertoire_id,
-       coalesce(m.name,(SELECT name FROM opening_line_label WHERE line=m.line ORDER BY revision DESC LIMIT 1),o.name) AS name,
+       coalesce((SELECT name FROM opening_route_label_history WHERE line=m.line ORDER BY revision DESC LIMIT 1),o.name) AS name,
        m.color,coalesce(o.canonical_route,o.route) AS route,o.start_at
 FROM opening_catalog_line m
 JOIN opening_catalog_head h ON (h.repertoire,h.color,h.generation)=(m.repertoire,m.color,m.generation)
@@ -72,12 +92,14 @@ JOIN openings o ON o.id=m.line;
 DROP VIEW saved_opening_versions;
 CREATE VIEW saved_opening_versions AS
 SELECT o.id,o.repertoire_id,
-       coalesce(m.name,(SELECT name FROM opening_line_label WHERE line=o.id ORDER BY revision DESC LIMIT 1),o.name) AS name,
+       coalesce((SELECT name FROM opening_route_label_history WHERE line=o.id ORDER BY revision DESC LIMIT 1),o.name) AS name,
        o.color,coalesce(o.canonical_route,o.route) AS route,o.start_at,m.line IS NULL AS archived
 FROM openings o
 LEFT JOIN opening_catalog_head h ON (h.repertoire,h.color)=(o.repertoire_id,o.color)
 LEFT JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,o.id)
-WHERE o.alias_of IS NULL;
+WHERE o.alias_of IS NULL AND (o.draft_payload=0 OR EXISTS(
+    SELECT 1 FROM opening_route_label_history WHERE line=o.id
+));
 
 CREATE VIEW current_opening_catalog_reply AS
 SELECT c.id AS card,m.epoch FROM cards c
@@ -126,7 +148,7 @@ CREATE TRIGGER opening_line_insert AFTER INSERT ON openings
 WHEN new.archived=0 AND new.alias_of IS NULL BEGIN
     INSERT OR IGNORE INTO opening_catalog_head VALUES(new.repertoire_id,new.color,0);
     INSERT INTO opening_catalog_line
-    SELECT new.repertoire_id,new.color,generation,new.id,NULL,new.drill_root,new.drill_path
+    SELECT new.repertoire_id,new.color,generation,new.id,new.drill_root,new.drill_path
     FROM opening_catalog_head WHERE (repertoire,color)=(new.repertoire_id,new.color);
     INSERT INTO opening_line_revision VALUES(new.repertoire_id,1)
         ON CONFLICT(repertoire) DO UPDATE SET revision=revision+1;
@@ -136,7 +158,7 @@ WHEN new.archived=0 AND new.alias_of IS NULL AND NOT EXISTS(
     SELECT 1 FROM authored_openings WHERE id=new.id
 ) BEGIN
     INSERT INTO opening_catalog_line
-    SELECT new.repertoire_id,new.color,generation,new.id,NULL,new.drill_root,new.drill_path
+    SELECT new.repertoire_id,new.color,generation,new.id,new.drill_root,new.drill_path
     FROM opening_catalog_head WHERE (repertoire,color)=(new.repertoire_id,new.color);
     INSERT INTO opening_line_revision VALUES(new.repertoire_id,1)
         ON CONFLICT(repertoire) DO UPDATE SET revision=revision+1;

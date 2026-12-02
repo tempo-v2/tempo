@@ -47,13 +47,11 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
         }
         | AuthAction::Read {
             table_name: "cards",
-            column_name:
-                "id" | "kind" | "repertoire_id" | "color" | "position_id" | "quarantined" | "fen"
-                | "answers" | "answer_version",
+            column_name: "id" | "fen" | "answers" | "answer_version",
         }
         | AuthAction::Read {
-            table_name: "current_opening_catalog_reply",
-            column_name: "card",
+            table_name: "active_opening_position",
+            column_name: "id" | "repertoire_id" | "color" | "position_id" | "answers" | "answer_version",
         }
         | AuthAction::Read {
             table_name: "opening_catalog_head",
@@ -61,7 +59,7 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
         }
         | AuthAction::Read {
             table_name: "opening_catalog_reply",
-            column_name: "repertoire" | "color" | "generation" | "card" | "quarantined" | "epoch",
+            column_name: "repertoire" | "color" | "generation" | "card" | "position" | "quarantined",
         }
         | AuthAction::Select
         | AuthAction::Transaction { .. }

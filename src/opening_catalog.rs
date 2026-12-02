@@ -45,7 +45,7 @@ pub(crate) fn stage_line(
 ) -> Result<()> {
     let changed = db.execute(
         "INSERT INTO opening_catalog_line
-         SELECT m.repertoire,m.color,?3,m.line,m.name,m.drill_root,m.drill_path
+         SELECT m.repertoire,m.color,?3,m.line,m.drill_root,m.drill_path
          FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          WHERE (h.repertoire,h.color,m.line)=(?1,?2,?4)
@@ -89,10 +89,15 @@ pub(crate) fn stage_route(
     catalog::insert_line_payload(db, route, repertoire, &id, true)?;
     db.execute(
         "INSERT INTO opening_catalog_line
-         SELECT repertoire_id,color,?3,id,?5,drill_root,drill_path
+         SELECT repertoire_id,color,?3,id,drill_root,drill_path
          FROM openings WHERE (repertoire_id,color,id)=(?1,?2,?4)
          ON CONFLICT DO NOTHING",
-        (repertoire, color, generation, &id, &route.name),
+        (repertoire, color, generation, &id),
+    )?;
+    db.execute(
+        "INSERT INTO opening_catalog_route_label(generation,line,name) VALUES(?1,?2,?3)
+         ON CONFLICT DO NOTHING",
+        (generation, &id, &route.name),
     )?;
     Ok(id)
 }
@@ -227,6 +232,11 @@ pub(crate) fn publish(
         [repertoire],
     )?;
     db.execute(
+        "INSERT INTO opening_catalog_publication(generation,revision)
+         SELECT ?2,revision FROM opening_line_revision WHERE repertoire=?1",
+        (repertoire, new_generation),
+    )?;
+    db.execute(
         "INSERT INTO coverage_revision VALUES(?1,1)
          ON CONFLICT(repertoire) DO UPDATE SET revision=revision+1",
         [repertoire],
@@ -259,7 +269,19 @@ pub(crate) fn prune(
          )",
         (repertoire, color, generation, available),
     )?;
-    Ok(removed_lines < available)
+    let available = available - removed_lines;
+    if available == 0 {
+        return Ok(false);
+    }
+    let removed_drafts = db.execute(
+        "DELETE FROM opening_catalog_route_label WHERE (generation,line) IN (
+             SELECT generation,line FROM opening_catalog_route_label WHERE generation=?1
+               AND NOT EXISTS(SELECT 1 FROM opening_catalog_publication WHERE generation=?1)
+             ORDER BY line LIMIT ?2
+         )",
+        (generation, available),
+    )?;
+    Ok(removed_drafts < available)
 }
 
 /// This write changes current membership through the Catalog's archive trigger.
@@ -274,28 +296,39 @@ pub(crate) fn retire_reply(db: &Connection, card: &str) -> Result<()> {
     Ok(())
 }
 
-/// Read only live reply identities and their effective contexts in an addressed
-/// repertoire generation. The caller owns the snapshot and its row and byte limits.
+pub(crate) enum ReplyContext<'a> {
+    Missing,
+    Text(&'a str),
+    Oversized,
+}
+
+/// Read live reply identities and bounded effective contexts in an addressed
+/// generation. The caller owns the snapshot and the aggregate byte budget.
 pub(crate) fn visit_replies(
     db: &Connection,
     repertoire: &str,
     color: &str,
     limit: usize,
-    mut visit: impl FnMut(&str, Option<&str>) -> Result<()>,
+    context_limit: usize,
+    mut visit: impl FnMut(&str, ReplyContext<'_>) -> Result<()>,
 ) -> Result<()> {
     let mut query = db.prepare(
-        "SELECT m.card,coalesce(m.context,c.context)
+        "SELECT m.card,
+                CASE WHEN length(CAST(coalesce(m.context,c.context) AS BLOB))<=?4
+                     THEN coalesce(m.context,c.context) END,
+                length(CAST(coalesce(m.context,c.context) AS BLOB))
          FROM opening_catalog_head h CROSS JOIN opening_catalog_reply m
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          CROSS JOIN cards c ON c.id=m.card
          WHERE (h.repertoire,h.color)=(?1,?2) ORDER BY m.card LIMIT ?3",
     )?;
-    let mut rows = query.query((repertoire, color, limit))?;
+    let mut rows = query.query((repertoire, color, limit, context_limit))?;
     while let Some(row) = rows.next()? {
         let card = row.get_ref(0)?.as_str()?;
-        let context = match row.get_ref(1)? {
-            rusqlite::types::ValueRef::Null => None,
-            value => Some(value.as_str()?),
+        let context = match row.get::<_, Option<usize>>(2)? {
+            None => ReplyContext::Missing,
+            Some(bytes) if bytes > context_limit => ReplyContext::Oversized,
+            Some(_) => ReplyContext::Text(row.get_ref(1)?.as_str()?),
         };
         visit(card, context)?;
     }
@@ -340,7 +373,7 @@ mod tests {
         let replacement = plan("d2d4")?;
         let before = db.total_changes();
         let new_line = stage_route(&db, &old_line, "white", candidate, &replacement)?;
-        assert_eq!(db.total_changes() - before, 2);
+        assert_eq!(db.total_changes() - before, 3);
         let before = db.total_changes();
         let new_reply =
             stage_reply_payload(&db, &old_line, "Opening", "white", &replacement.cards[0])?;
@@ -428,6 +461,159 @@ mod tests {
     }
 
     #[test]
+    fn published_route_labels_survive_archival_and_failed_drafts_stay_invisible() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("openings.sqlite3"))?;
+        let root_plan = plan("e2e4")?;
+        let root = catalog::apply_opening(&db, &root_plan, None, true)?;
+        let root_reply = root_plan.cards[0].id(&root);
+        let variation = |name: &str, reply: &str| {
+            catalog::prepare_opening(&catalog::OpeningInput {
+                name: name.into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into(), reply.into()],
+                },
+            })
+        };
+        let archived = catalog::apply_opening(
+            &db,
+            &variation("Creation label", "e7e5")?,
+            Some(&root),
+            true,
+        )?;
+        archive_line(&db, &archived)?;
+        let label = |db: &Connection, line: &str| -> Result<Option<(String, bool)>> {
+            Ok(db
+                .query_row(
+                    "SELECT name,archived FROM saved_opening_versions WHERE id=?1",
+                    [line],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        };
+
+        let failed = reserve(&db, &root, "white")?;
+        assert_eq!(
+            stage_route(
+                &db,
+                &root,
+                "white",
+                failed,
+                &variation("Failed label", "e7e5")?
+            )?,
+            archived
+        );
+        let draft = stage_route(
+            &db,
+            &root,
+            "white",
+            failed,
+            &variation("Unpublished route", "e7e6")?,
+        )?;
+        assert_eq!(
+            label(&db, &archived)?,
+            Some(("Creation label".into(), true))
+        );
+        assert_eq!(label(&db, &draft)?, None);
+        assert!(prune(&db, &root, "white", failed)?);
+        assert_eq!(label(&db, &draft)?, None);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM opening_catalog_route_label WHERE generation=?1",
+                [failed],
+                |row| row.get::<_, usize>(0)
+            )?,
+            0
+        );
+
+        let first = reserve(&db, &root, "white")?;
+        assert_eq!(
+            stage_route(
+                &db,
+                &root,
+                "white",
+                first,
+                &variation("Published label", "e7e5")?
+            )?,
+            archived
+        );
+        let replacement = stage_route(
+            &db,
+            &root,
+            "white",
+            first,
+            &variation("Published draft", "e7e6")?,
+        )?;
+        assert_eq!(replacement, draft);
+        stage_line(&db, &root, "white", first, &root)?;
+        stage_reply(&db, &root, "white", first, &root_reply, None)?;
+        let tx = db.transaction()?;
+        assert!(publish(
+            &tx,
+            &root,
+            "white",
+            0,
+            first,
+            opening_replacement::revision(&tx, &root)?,
+            reply_revision(&tx, &root)?
+        )?);
+        tx.commit()?;
+        assert_eq!(
+            label(&db, &archived)?,
+            Some(("Published label".into(), false))
+        );
+        assert_eq!(label(&db, &draft)?, Some(("Published draft".into(), false)));
+
+        let second = reserve(&db, &root, "white")?;
+        stage_line(&db, &root, "white", second, &root)?;
+        stage_reply(&db, &root, "white", second, &root_reply, None)?;
+        let tx = db.transaction()?;
+        assert!(publish(
+            &tx,
+            &root,
+            "white",
+            first,
+            second,
+            opening_replacement::revision(&tx, &root)?,
+            reply_revision(&tx, &root)?
+        )?);
+        tx.commit()?;
+        assert!(prune(&db, &root, "white", first)?);
+        assert_eq!(
+            label(&db, &archived)?,
+            Some(("Published label".into(), true))
+        );
+        assert_eq!(label(&db, &draft)?, Some(("Published draft".into(), true)));
+
+        assert_eq!(
+            catalog::apply_opening(
+                &db,
+                &variation("Ordinary reactivation", "e7e5")?,
+                Some(&root),
+                true
+            )?,
+            archived
+        );
+        archive_line(&db, &archived)?;
+        assert_eq!(
+            label(&db, &archived)?,
+            Some(("Ordinary reactivation".into(), true))
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT name FROM openings WHERE id=?1",
+                [&archived],
+                |row| row.get::<_, String>(0)
+            )?,
+            "Creation label"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn only_the_explicit_replacement_reauthors_a_predecessor_held_version() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let db = Database::init(&directory.path().join("openings.sqlite3"))?;
@@ -436,7 +622,17 @@ mod tests {
         let card = &replacement.cards[0];
         let held = stage_reply_payload(&db, &root, "Held reply", "white", card)?;
         db.execute("UPDATE cards SET quarantined=1 WHERE id=?1", [&held])?;
+        let unreleased = plan("c2c4")?;
+        let unreleased = stage_reply_payload(
+            &db,
+            &root,
+            "Unreleased reply",
+            "white",
+            &unreleased.cards[0],
+        )?;
+        db.execute("UPDATE cards SET quarantined=1 WHERE id=?1", [&unreleased])?;
         let generation = reserve(&db, &root, "white")?;
+        stage_reply(&db, &root, "white", generation, &unreleased, None)?;
         let saved_line = stage_route(&db, &root, "white", generation, &replacement)?;
         stage_line_card(&db, &saved_line, &held)?;
         stage_replacement_reply(
@@ -470,6 +666,13 @@ mod tests {
                 .movement,
             "d2d4"
         );
+        // The actual similarity export sees the effective publication. The
+        // retained hold still present in this generation remains excluded.
+        assert_eq!(reply_epoch(&db, &unreleased)?, None);
+        let snapshot = crate::repertoire_similarity::snapshot(&db, &root, "white")?;
+        let replies = serde_json::to_value(snapshot)?;
+        assert_eq!(replies["replies"].as_array().unwrap().len(), 1);
+        assert_eq!(replies["replies"][0]["movement"], "d2d4");
         Ok(())
     }
 }

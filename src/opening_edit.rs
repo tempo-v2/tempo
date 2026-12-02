@@ -338,16 +338,10 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     }
     let used = (tx.total_changes() - before) as usize;
     let remaining = catalog::ONLINE_WRITE_LIMIT
-        .checked_sub(used + 1 + usize::from(target.is_some()))
+        .checked_sub(used + 1)
         .ok_or(Rejected::OverBudget)?;
     let id = catalog::apply_edited_line(&tx, &edit.next, &edit.repertoire, remaining)?;
     let revision = opening_replacement::revision(&tx, &edit.repertoire)?;
-    if target.is_some() {
-        tx.execute(
-            "INSERT INTO opening_line_label(line,revision,name) VALUES(?1,?2,?3)",
-            (&id, revision, &edit.next.name),
-        )?;
-    }
     let receipt = json!({"id":id,"revision":revision,"requeued":0});
     opening_replacement::record_receipt(&tx, &edit.command, &receipt)?;
     catalog::check_opening_write_budget(&tx, before)?;

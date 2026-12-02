@@ -215,48 +215,63 @@ impl ReplaceReply {
         let mut context_overrides = BTreeMap::new();
         let mut context_work = 0;
         let mut context_bytes = 0;
-        opening_catalog::visit_replies(&tx, &repertoire, &color, MAX_PLIES + 1, |card, source| {
-            check()?;
-            ensure!(
-                live_cards.len() + retired_cards.len() < MAX_PLIES,
-                Rejected::OverBudget
-            );
-            let support = surviving_support.get(card);
-            let discarded = removed_support.contains(card);
-            if support.is_none() && discarded {
-                retired_cards.push(card.to_owned());
-                return Ok(());
-            }
-            let source = source.filter(|source| source.len() <= MAX_CARD_CONTEXT_BYTES);
-            context_bytes += source.map_or(0, str::len);
-            ensure!(
-                context_bytes <= MAX_TOTAL_CONTEXT_BYTES,
-                Rejected::OverBudget
-            );
-            let source =
-                source.and_then(|source| serde_json::from_str::<chess::Route>(source).ok());
-            let crosses = match source {
-                Some(route) => {
-                    context_work += route.moves.len();
-                    ensure!(context_work <= MAX_CONTEXT_WORK, Rejected::OverBudget);
-                    context_crosses(&route, &old, check)?
-                }
-                None => None,
-            };
-            match support {
-                Some(&(route, ply)) if crosses == Some(true) || crosses.is_none() && discarded => {
-                    context_overrides
-                        .insert(card.to_owned(), context_at(&surviving_routes[route], ply)?);
-                }
-                None if crosses == Some(true) => {
+        opening_catalog::visit_replies(
+            &tx,
+            &repertoire,
+            &color,
+            MAX_PLIES + 1,
+            MAX_CARD_CONTEXT_BYTES,
+            |card, source| {
+                check()?;
+                ensure!(
+                    live_cards.len() + retired_cards.len() < MAX_PLIES,
+                    Rejected::OverBudget
+                );
+                let source = match source {
+                    opening_catalog::ReplyContext::Missing => None,
+                    opening_catalog::ReplyContext::Text(source) => Some(source),
+                    opening_catalog::ReplyContext::Oversized => {
+                        return Err(Rejected::OverBudget.into());
+                    }
+                };
+                context_bytes += source.map_or(0, str::len);
+                ensure!(
+                    context_bytes <= MAX_TOTAL_CONTEXT_BYTES,
+                    Rejected::OverBudget
+                );
+                let support = surviving_support.get(card);
+                let discarded = removed_support.contains(card);
+                if support.is_none() && discarded {
                     retired_cards.push(card.to_owned());
                     return Ok(());
                 }
-                _ => {}
-            }
-            live_cards.push(card.to_owned());
-            Ok(())
-        })?;
+                let source =
+                    source.and_then(|source| serde_json::from_str::<chess::Route>(source).ok());
+                let crosses = match source {
+                    Some(route) => {
+                        context_work += route.moves.len();
+                        ensure!(context_work <= MAX_CONTEXT_WORK, Rejected::OverBudget);
+                        context_crosses(&route, &old, check)?
+                    }
+                    None => None,
+                };
+                match support {
+                    Some(&(route, ply))
+                        if crosses == Some(true) || crosses.is_none() && discarded =>
+                    {
+                        context_overrides
+                            .insert(card.to_owned(), context_at(&surviving_routes[route], ply)?);
+                    }
+                    None if crosses == Some(true) => {
+                        retired_cards.push(card.to_owned());
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                live_cards.push(card.to_owned());
+                Ok(())
+            },
+        )?;
         ensure!(retired_cards.contains(&old_card), Rejected::Stale);
         let &(route, ply) = surviving_support
             .get(&new_card)
@@ -506,6 +521,57 @@ mod tests {
         assert!(edit.live_cards.contains(&shared_suffix));
         let context: chess::Route = serde_json::from_str(&edit.context_overrides[&shared_suffix])?;
         assert_eq!(context.moves, independent.moves[..8]);
+        Ok(())
+    }
+
+    #[test]
+    fn capped_context_rejects_oversized_retained_and_retired_replies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = db::Database::init(&dir.path().join("reply-context-budget.db"))?;
+        let moves = "e2e4 e7e5 g1f3";
+        let repertoire = authored(&db, "Opening", moves, 0, None)?;
+        let route = input("Opening", moves, 0).route;
+        let retained = card_at(&repertoire, &route, 0)?;
+        let retired = card_at(&repertoire, &route, 2)?;
+        let command = ReplaceReply {
+            dataset: db::dataset(&db)?,
+            request: "ead61288-10fb-4c48-9e72-ed5534454bb0".into(),
+            line_id: repertoire.clone(),
+            revision: opening_replacement::revision(&db, &repertoire)?,
+            ply: 2,
+            movement: "b1c3".into(),
+        };
+
+        for (card, discarded) in [(retired, true), (retained, false)] {
+            let mut context: String =
+                db.query_row("SELECT context FROM cards WHERE id=?1", [&card], |row| {
+                    row.get(0)
+                })?;
+            context.push_str(&" ".repeat(MAX_CARD_CONTEXT_BYTES - context.len()));
+            db.execute("UPDATE cards SET context=?2 WHERE id=?1", (&card, &context))?;
+            let plan = command.prepare(&db, &|| Ok(()))?;
+            assert_eq!(plan.retired_cards.contains(&card), discarded);
+
+            context.push('é');
+            db.execute(
+                "UPDATE opening_catalog_reply SET context=?2 WHERE card=?1",
+                (&card, &context),
+            )?;
+            let before = db.total_changes();
+            let rejected = command.prepare(&db, &|| Ok(())).err();
+            assert!(
+                matches!(
+                    rejected.as_ref().and_then(|error| error.downcast_ref()),
+                    Some(Rejected::OverBudget)
+                ),
+                "Oversized effective context must fail before planning reply {card}, retired={discarded}",
+            );
+            assert_eq!(db.total_changes(), before);
+            db.execute(
+                "UPDATE opening_catalog_reply SET context=NULL WHERE card=?1",
+                [&card],
+            )?;
+        }
         Ok(())
     }
 
