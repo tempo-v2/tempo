@@ -1,7 +1,7 @@
 //! Publication policy for generated single-solution tactics, independent of motif.
 use crate::chess;
 use anyhow::{Result, ensure};
-use pgn_reader::shakmaty::{Color, Position};
+use pgn_reader::shakmaty::{Chess, Color, Position};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::HashSet};
 
@@ -34,21 +34,20 @@ pub enum Evidence {
     Terminal,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision<'a> {
     Unique(&'a str),
     EquivalentAlternatives,
-    BestOutsideCandidates,
+    BestOutsideCandidates(&'a str),
 }
 
 /// Each proposal must be a legal root. Every legal root competes, whatever its motif.
 pub fn qualify<'a>(
-    fen: &str,
+    board: &Chess,
     candidates: &[String],
     evidence: &'a Evidence,
 ) -> Result<Decision<'a>> {
-    let board = chess::position(fen)?;
-    let legal = chess::legal(&board).into_iter().collect::<HashSet<_>>();
+    let legal = chess::legal(board).into_iter().collect::<HashSet<_>>();
     let Evidence::Evaluated {
         engine,
         depth,
@@ -102,7 +101,7 @@ pub fn qualify<'a>(
         return Ok(Decision::EquivalentAlternatives);
     }
     if !candidates.contains(&best.first_move) {
-        return Ok(Decision::BestOutsideCandidates);
+        return Ok(Decision::BestOutsideCandidates(&best.first_move));
     }
     Ok(Decision::Unique(&best.first_move))
 }
@@ -158,7 +157,7 @@ mod tests {
                     Score::Centipawns { white: -100 * sign },
                 )?;
                 assert_eq!(
-                    qualify(&fen, &[best.into()], &evidence)?,
+                    qualify(&chess::position(&fen)?, &[best.into()], &evidence)?,
                     if gap <= 30 {
                         Decision::EquivalentAlternatives
                     } else {
@@ -167,8 +166,8 @@ mod tests {
                 );
                 if gap == 31 {
                     assert_eq!(
-                        qualify(&fen, &[quiet.into()], &evidence)?,
-                        Decision::BestOutsideCandidates
+                        qualify(&chess::position(&fen)?, &[quiet.into()], &evidence)?,
+                        Decision::BestOutsideCandidates(best)
                     );
                 }
             }
@@ -194,7 +193,7 @@ mod tests {
             Score::Centipawns { white: 1200 },
         )?;
         assert_eq!(
-            qualify(fen, &[best.into()], &evidence)?,
+            qualify(&chess::position(fen)?, &[best.into()], &evidence)?,
             Decision::EquivalentAlternatives
         );
         let mut evidence = roots(
@@ -206,14 +205,14 @@ mod tests {
             Score::Centipawns { white: 900 },
         )?;
         assert_eq!(
-            qualify(fen, &[best.into()], &evidence)?,
+            qualify(&chess::position(fen)?, &[best.into()], &evidence)?,
             Decision::Unique(best)
         );
         let Evidence::Evaluated { lines, .. } = &mut evidence else {
             unreachable!()
         };
         lines.pop();
-        assert!(qualify(fen, &[best.into()], &evidence).is_err());
+        assert!(qualify(&chess::position(fen)?, &[best.into()], &evidence).is_err());
         Ok(())
     }
 }

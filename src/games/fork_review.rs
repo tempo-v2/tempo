@@ -1,5 +1,4 @@
-//! Games archive review. Read detector moves and the qualification owner's
-//! verified move. Review never schedules detector, engine, or Study work.
+//! Games archive review of qualified fork moves. Review never schedules work.
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, named_params};
 use serde::{Deserialize, Serialize};
@@ -13,8 +12,6 @@ pub(crate) struct Filter {
     website: Option<Website>,
     rating: Option<u16>,
     time: Option<TimeClass>,
-    #[serde(default)]
-    verified: bool,
     #[serde(default)]
     page: u32,
 }
@@ -55,7 +52,6 @@ pub(crate) struct Finding {
     played_on: Option<String>,
     piece: String,
     movement: String,
-    verified: bool,
     learner_rating: Option<u16>,
     time_control: Option<String>,
     time_class: String,
@@ -67,7 +63,6 @@ pub(crate) struct Finding {
 pub(crate) struct Page {
     moves: u32,
     games: u32,
-    verified: u32,
     next: Option<u32>,
     rows: Vec<Finding>,
 }
@@ -81,23 +76,22 @@ const WEBSITE: &str = "CASE
     ELSE 'unknown' END";
 
 const ROOT_FILTER: &str = "
-    (NOT :verified OR f.verified_move IS NOT NULL)
-    AND (:piece IS NULL OR root.value ->> '$.piece' = :piece)
-    AND (NOT :verified OR f.verified_move = (root.value ->> '$.movement'))";
+    f.verified_move IS NOT NULL
+    AND f.verified_move = (root.value ->> '$.movement')
+    AND (:piece IS NULL OR root.value ->> '$.piece' = :piece)";
 
 fn tally_sql() -> String {
     // Group in the compact findings index. Join each matching game once and
     // sort only the game totals. Deep pages use the same work as page one.
     format!(
         "WITH totals AS (
-            SELECT f.game_id, count(*) AS moves,
-                coalesce(sum(f.verified_move = (root.value ->> '$.movement')),0) AS verified
+            SELECT f.game_id, count(*) AS moves
             FROM fork_findings f INDEXED BY fork_review_findings
             CROSS JOIN json_each(f.roots) root
             WHERE {ROOT_FILTER}
             GROUP BY f.game_id
         )
-        SELECT totals.game_id,totals.moves,totals.verified
+        SELECT totals.game_id,totals.moves
         FROM totals
         CROSS JOIN games g INDEXED BY fork_review_games ON g.id=totals.game_id
         LEFT JOIN game_import_details d ON d.game_id=g.id
@@ -116,8 +110,7 @@ fn page_sql() -> String {
     // each game. Resolve display fields after limiting that game to its slice.
     format!(
         "WITH page AS MATERIALIZED (
-            SELECT f.ply,root.value ->> '$.piece' AS piece,root.value ->> '$.movement' AS movement,
-                coalesce(f.verified_move = (root.value ->> '$.movement'),0) AS verified
+            SELECT f.ply,root.value ->> '$.piece' AS piece,f.verified_move AS movement
             FROM fork_findings f INDEXED BY fork_review_findings
             CROSS JOIN json_each(f.roots) root
             WHERE f.game_id=:game AND {ROOT_FILTER}
@@ -125,7 +118,7 @@ fn page_sql() -> String {
             LIMIT :limit OFFSET :skip
         )
         SELECT g.id,page.ply,substr(g.white,1,128),substr(g.black,1,128),
-            substr(g.played_on,1,32),page.piece,page.movement,page.verified,
+            substr(g.played_on,1,32),page.piece,page.movement,
             d.learner_rating,d.time_control,coalesce(d.time_class,'unknown'),
             coalesce(d.source,'unknown'),{WEBSITE}
         FROM page
@@ -162,7 +155,6 @@ pub(crate) fn browse(db: &mut Connection, filter: Filter) -> Result<Page> {
     let page_end = offset + PAGE_SIZE;
     let mut moves = 0;
     let mut games = 0;
-    let mut verified = 0;
     let mut slices = Vec::new();
     {
         let mut statement = snapshot.prepare(&tally_sql())?;
@@ -172,7 +164,6 @@ pub(crate) fn browse(db: &mut Connection, filter: Filter) -> Result<Page> {
             ":website": website,
             ":rating": filter.rating,
             ":time_class": time_class,
-            ":verified": filter.verified,
         })?;
         while let Some(row) = cursor.next()? {
             let game_moves: u32 = row.get(1)?;
@@ -183,7 +174,6 @@ pub(crate) fn browse(db: &mut Connection, filter: Filter) -> Result<Page> {
             }
             moves += game_moves;
             games += 1;
-            verified += row.get::<_, u32>(2)?;
         }
     }
     let mut rows = Vec::new();
@@ -192,7 +182,6 @@ pub(crate) fn browse(db: &mut Connection, filter: Filter) -> Result<Page> {
         for (id, limit, skip) in slices {
             let mut cursor = statement.query(named_params! {
                 ":piece": piece,
-                ":verified": filter.verified,
                 ":game": id,
                 ":limit": limit,
                 ":skip": skip,
@@ -206,12 +195,11 @@ pub(crate) fn browse(db: &mut Connection, filter: Filter) -> Result<Page> {
                     played_on: row.get(4)?,
                     piece: row.get(5)?,
                     movement: row.get(6)?,
-                    verified: row.get(7)?,
-                    learner_rating: row.get(8)?,
-                    time_control: row.get(9)?,
-                    time_class: row.get(10)?,
-                    source: row.get(11)?,
-                    website: row.get(12)?,
+                    learner_rating: row.get(7)?,
+                    time_control: row.get(8)?,
+                    time_class: row.get(9)?,
+                    source: row.get(10)?,
+                    website: row.get(11)?,
                 });
             }
         }
@@ -220,7 +208,6 @@ pub(crate) fn browse(db: &mut Connection, filter: Filter) -> Result<Page> {
     Ok(Page {
         moves,
         games,
-        verified,
         next: (page_end < moves).then_some(filter.page + 1),
         rows,
     })
@@ -255,7 +242,9 @@ mod tests {
             WITH plies(ply) AS (VALUES(0),(2),(4),(6))
             INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots,verified_move)
             SELECT id,ply,1,'position','a1a2','sealed',
-                   '[{"movement":"h1h8","piece":"rook","targets":["b8","h6"]},{"movement":"a1b3","piece":"knight","targets":["a5","d4"]}]',
+                   CASE WHEN ply=0
+                        THEN '[{"movement":"h1h8","piece":"rook","targets":["b8","h6"]},{"movement":"a1b3","piece":"knight","targets":["a5","d4"]}]'
+                        ELSE 'poisoned pending roots' END,
                    CASE WHEN ply=0 THEN 'a1b3' END
             FROM games CROSS JOIN plies;
             "#,
@@ -263,19 +252,15 @@ mod tests {
         drop(db);
         let mut db = Database::read(&path)?;
         let dataset = crate::db::dataset(&db)?;
-        for (filters, totals, first, last) in [
+        for (filters, totals) in [
             (
-                serde_json::json!({"dataset":dataset,"page":2001}),
-                (56_000, 7_000, 7_000),
-                ("game-05643", 0, "h1h8"),
-                ("game-05733", 0, "h1h8"),
+                serde_json::json!({"dataset":dataset,"page":201}),
+                (7_000, 7_000),
             ),
             (
                 serde_json::json!({"dataset":dataset,"piece":"knight","source":"pgn",
-                "website":"lichess","time":"rapid","rating":1200,"page":501}),
-                (14_000, 3_500, 3_500),
-                ("game-02942", 2, "a1b3"),
-                ("game-03122", 2, "a1b3"),
+                "website":"lichess","time":"rapid","rating":1200,"page":101}),
+                (3_500, 3_500),
             ),
         ] {
             let steps = Arc::new(AtomicU32::new(0));
@@ -287,10 +272,12 @@ mod tests {
                 }),
             );
             let page = browse(&mut db, serde_json::from_value(filters)?)?;
-            assert_eq!((page.moves, page.games, page.verified), totals);
-            for (row, expected) in [(&page.rows[0], first), (page.rows.last().unwrap(), last)] {
-                assert_eq!((row.id.as_str(), row.ply, row.movement.as_str()), expected);
-            }
+            assert_eq!((page.moves, page.games), totals);
+            assert!(
+                page.rows
+                    .iter()
+                    .all(|row| row.ply == 0 && row.movement == "a1b3")
+            );
             assert_eq!(page.rows.len(), PAGE_SIZE as usize);
             assert!(page.next.is_some());
             assert!(page.rows.windows(2).all(|pair| {

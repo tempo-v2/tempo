@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { api, fileText, readView, visibleRead } from "./api.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { play, position, Replay } from "./board.jsx";
+import { BetterCaptures } from "./better_captures.jsx";
 import { GameFeedback } from "./game_feedback.jsx";
 import { More, useList } from "./library.jsx";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
@@ -19,8 +20,8 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const dataset = context?.dataset;
   const [fork, setFork] = useState(null);
   const visibleGame = game && (mode === "games" ? !fork : dataset && fork?.dataset === dataset);
-  const [variation, setVariation] = useState(false);
-  const [ply, setPly] = useState(0);
+  const [{ ply, variation }, setReplayPosition] = useState({ ply: 0, variation: null });
+  const setPly = (ply) => setReplayPosition(current => ({ ...current, ply }));
   const [repertoire, setRepertoire] = useState(null);
   const [username, setUsername] = useState("");
   const [pgn, setPgn] = useState("");
@@ -35,8 +36,9 @@ export function Games({ jump, addOpening, settings, sounds }) {
   useLayoutEffect(() => {
     if (reviewingFork) forkReviewPanel.current?.focus({ preventScroll: true });
   }, [game, reviewingFork]);
-  const verifySelectedFork = useCallback(selection => {
-    setFork(current => current === selection ? { ...current, verified: true } : current);
+  const closeCaptureVariation = useCallback(() => {
+    setReplayPosition(current => current.variation?.kind === "capture"
+      ? { ply: current.variation.ply, variation: null } : current);
   }, []);
   const [replayFailure, setReplayFailure] = useState(null);
   function openReplay(selection) {
@@ -47,17 +49,17 @@ export function Games({ jump, addOpening, settings, sounds }) {
         const query = selection.dataset ? "?" + new URLSearchParams({ dataset: selection.dataset }) : "";
         const result = await readView("games/archive/" + encodeURIComponent(selection.id) + query, signal);
         if (signal.aborted) return;
-        if (result?.id !== selection.id || !Array.isArray(result.route?.moves)) {
+        if (result?.id !== selection.id || !Array.isArray(result.route?.moves) ||
+            (selection.dataset && result.dataset !== selection.dataset)) {
           throw new Error("The game replay reply was incomplete.");
         }
         const targetPly = Math.min(selection.ply ?? 0, result.route.moves.length);
         setGame(result);
         setFork(selection.movement ? selection : null);
-        setVariation(false);
         if (selection.movement && !desktop) {
           requestAnimationFrame(() => boardHeading.current?.scrollIntoView({ block: "start" }));
         }
-        setPly(targetPly);
+        setReplayPosition({ ply: targetPly, variation: null });
         setReplayFailure(null);
       } catch (failure) {
         if (signal.aborted) return;
@@ -134,11 +136,15 @@ export function Games({ jump, addOpening, settings, sounds }) {
     if (mode === "forks") clearReplay();
   }, [dataset]);
   function reviewPosition(target) {
-    setVariation(false);
-    setPly(target);
+    setReplayPosition({ ply: target, variation: null });
+    if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
+  }
+  function showVariation(kind, ply, movement) {
+    setReplayPosition({ ply: ply + 1, variation: { kind, ply, movement } });
     if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
   function draftOpening(at, destination, uncoveredReply) {
+    if (variation) return;
     addOpening({
       fen: game.route.fen, moves: game.route.moves.slice(0, at), start_at: at,
       color: game.learner_color, destination, uncoveredReply,
@@ -155,8 +161,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
     setReplayFailure(null);
     setGame(null);
     setFork(null);
-    setVariation(false);
-    setPly(0);
+    setReplayPosition({ ply: 0, variation: null });
   }
   function invalidateForkDataset() {
     clearReplay();
@@ -172,9 +177,9 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const scan = jobs.find(entry => entry.operation === "scan");
   const forkPly = fork?.ply;
   const forkMove = fork?.movement;
-  const forkRoute = useMemo(() => forkMove && game ? {
-    fen: game.route.fen, moves: [...game.route.moves.slice(0, forkPly), forkMove],
-  } : null, [forkMove, forkPly, game]);
+  const reviewRoute = useMemo(() => variation && game ? {
+    fen: game.route.fen, moves: [...game.route.moves.slice(0, variation.ply), variation.movement],
+  } : game?.route, [variation, game]);
   const forkSan = useMemo(() => forkMove && game
     ? play(position(game.route, forkPly), forkMove).san : "", [forkMove, forkPly, game]);
   const playedSan = useMemo(() => forkPly !== undefined && game
@@ -183,10 +188,10 @@ export function Games({ jump, addOpening, settings, sounds }) {
     <div className="split">
       <div>{visibleGame && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
-        <Replay sounds={sounds} route={variation ? forkRoute : game.route} color={game.learner_color} ply={ply} onPly={setPly}
+        <Replay sounds={sounds} route={reviewRoute} color={game.learner_color} ply={ply} onPly={setPly}
           controlsTarget={controlsTarget}>
           <div className="controls">
-            <button disabled={variation} onClick={() => draftOpening(ply)}>Add line from board position</button>
+            <button disabled={Boolean(variation)} onClick={() => draftOpening(ply)}>Add line from board position</button>
             {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
           </div>
         </Replay>
@@ -195,19 +200,20 @@ export function Games({ jump, addOpening, settings, sounds }) {
         {desktop && visibleGame && <h2>{game.white} vs {game.black}</h2>}
         {visibleGame && fork && <section aria-label="Review fork" tabIndex={-1} ref={forkReviewPanel}>
           <h3>{forkLabel(fork.piece)}</h3>
-          <p>{fork.verified ? "Verified fork move" : "Detector candidate"} · {forkSan}</p>
+          <p>Verified fork move · {forkSan}</p>
           <div className="controls">
             <button onClick={() => reviewPosition(fork.ply)}>Before the fork</button>
             <button aria-pressed={!variation && ply > fork.ply}
               onClick={() => reviewPosition(fork.ply + 1)}>Played continuation · {playedSan}</button>
-            <button aria-pressed={variation} onClick={() => {
-              setVariation(true); setPly(fork.ply + 1);
-              if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
-            }}>{fork.verified ? "Correct fork" : "Show fork candidate"} · {forkSan}</button>
+            <button aria-pressed={Boolean(variation)} onClick={() =>
+              showVariation("fork", fork.ply, fork.movement)}>Correct fork · {forkSan}</button>
           </div>
         </section>}
         {visibleGame && <div ref={setControlsTarget} />}
-        {visibleGame && !fork && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
+        {visibleGame && !fork && <BetterCaptures key={JSON.stringify([game.dataset, game.id])}
+          game={game} variation={variation} onReview={reviewPosition}
+          onShow={(ply, movement) => showVariation("capture", ply, movement)} onReset={closeCaptureVariation} />}
+        {visibleGame && !fork && !variation && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
         <h2>Game archive</h2>
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
@@ -221,8 +227,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
           : "Scanning archive…"}</p>}
         {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}
-          selected={fork} open={openReplay} onFilter={clearReplay} onDatasetChanged={invalidateForkDataset}
-          onVerified={verifySelectedFork} />}
+          selected={fork} open={openReplay} onFilter={clearReplay} onDatasetChanged={invalidateForkDataset} />}
         {mode === "forks" && !dataset && (context?.error
           ? <p role="alert">{context.error}{" "}<button onClick={() => {
             setContext(null); setContextRetry(n => n + 1);
@@ -233,7 +238,8 @@ export function Games({ jump, addOpening, settings, sounds }) {
           <ul className="items">{list.rows.map((row) => <li key={row.id}><button
             aria-pressed={game?.id === row.id} className={game?.id === row.id ? "selected" : undefined}
             onClick={() => {
-              cancelReplay.current?.(); setReplayFailure(null); setGame(row); setFork(null); setVariation(false); setPly(0);
+              cancelReplay.current?.(); setReplayFailure(null); setGame(row); setFork(null);
+              setReplayPosition({ ply: 0, variation: null });
               if (!desktop) window.scrollTo(0, 0);
             }}>
             {row.white} vs {row.black} <small>{row.played_on}</small>

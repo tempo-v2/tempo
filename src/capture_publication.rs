@@ -7,6 +7,7 @@ use crate::{
     writer::Unavailable,
 };
 use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::Chess;
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate, params,
 };
@@ -225,16 +226,8 @@ fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<Str
     if let Some(result) = candidate.result {
         return Ok(result);
     }
-    let board = chess::position(&work.fen)?;
-    ensure!(
-        chess::position_id(&board) == candidate.position,
-        "Capture position changed"
-    );
-    ensure!(
-        chess::legal(&board).contains(&candidate.played),
-        "Invalid played move"
-    );
-    let decision = tactic_qualification::qualify(&work.fen, &candidate.roots, evidence)
+    let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
+    let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
         .map_err(InvalidEvidence)?;
     let before = tx.total_changes();
     let verified_move = match decision {
@@ -284,6 +277,9 @@ fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<Str
              WHERE game_id=?1 AND ply=?2",
             params![work.game, work.ply, outcome, encoded, verified_move],
         )?;
+        if let Some(movement) = better_capture(&board, &candidate.played, decision)? {
+            store_better_capture(tx, &work.game, work.ply, movement)?;
+        }
     }
     ensure!(
         tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
@@ -292,10 +288,86 @@ fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<Str
     Ok(outcome.to_owned())
 }
 
+fn checked_position(fen: &str, identity: &str, played: &str) -> Result<Chess> {
+    let board = chess::position(fen)?;
+    ensure!(
+        chess::position_id(&board) == identity,
+        "Tactic position changed"
+    );
+    ensure!(
+        chess::legal(&board).iter().any(|root| root == played),
+        "Invalid played move"
+    );
+    Ok(board)
+}
+
+fn better_capture<'a>(
+    board: &Chess,
+    played: &str,
+    decision: Decision<'a>,
+) -> Result<Option<&'a str>> {
+    match decision {
+        Decision::BestOutsideCandidates(best)
+            if best != played && chess::parse_move(board, best)?.is_capture() =>
+        {
+            Ok(Some(best))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn store_better_capture(db: &Connection, game: &str, ply: usize, movement: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO game_better_captures(game_id,ply,movement) VALUES (?1,?2,?3)",
+        params![game, ply, movement],
+    )?;
+    Ok(())
+}
+
+/// Called only during stopped migration. Accepted predecessor verdicts remain unchanged.
+pub(crate) fn recover_better_captures(db: &Connection) -> Result<()> {
+    let mut statement = db.prepare(
+        "SELECT game_id,ply,fen,position_id,played_move,roots,evidence FROM fork_findings
+         WHERE outcome='best_outside_candidates' AND verified_move IS NULL
+           AND evidence IS NOT NULL AND ply BETWEEN 0 AND ?1",
+    )?;
+    let mut rows = statement.query([chess::MAX_PLIES - 1])?;
+    while let Some(row) = rows.next()? {
+        let game: String = row.get(0)?;
+        let ply: usize = row.get(1)?;
+        let fen: String = row.get(2)?;
+        let identity: String = row.get(3)?;
+        let played: String = row.get(4)?;
+        let roots: String = row.get(5)?;
+        let evidence: String = row.get(6)?;
+        if let Ok(Some(movement)) =
+            retained_better_capture(&fen, &identity, &played, &roots, &evidence)
+        {
+            store_better_capture(db, &game, ply, &movement)?;
+        }
+    }
+    Ok(())
+}
+
+fn retained_better_capture(
+    fen: &str,
+    identity: &str,
+    played: &str,
+    roots: &str,
+    evidence: &str,
+) -> Result<Option<String>> {
+    let board = checked_position(fen, identity, played)?;
+    let roots: Vec<chess::forks::ForkRoot> = serde_json::from_str(roots)?;
+    let moves: Vec<_> = roots.into_iter().map(|root| root.movement).collect();
+    let evidence = serde_json::from_str(evidence)?;
+    let decision = tactic_qualification::qualify(&board, &moves, &evidence)?;
+    Ok(better_capture(&board, played, decision)?.map(str::to_owned))
+}
+
 fn rejection(decision: Decision<'_>) -> &'static str {
     match decision {
         Decision::EquivalentAlternatives => "equivalent",
-        Decision::BestOutsideCandidates => "best_outside_candidates",
+        Decision::BestOutsideCandidates(_) => "best_outside_candidates",
         Decision::Unique(_) => "played_best",
     }
 }
@@ -671,6 +743,33 @@ mod tests {
     }
 
     #[test]
+    fn better_capture_classifies_en_passant_and_capture_promotions() -> Result<()> {
+        for (fen, capture, quiet, played) in [
+            ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2", "e5d6", "e5e6", "e1d1"),
+            ("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8q", "a7a8q", "e1d1"),
+        ] {
+            let board = chess::position(fen)?;
+            assert_eq!(
+                better_capture(&board, played, Decision::BestOutsideCandidates(capture))?,
+                Some(capture),
+            );
+            assert_eq!(
+                better_capture(&board, played, Decision::BestOutsideCandidates(quiet))?,
+                None
+            );
+            assert_eq!(
+                better_capture(&board, capture, Decision::BestOutsideCandidates(capture))?,
+                None
+            );
+            assert_eq!(
+                better_capture(&board, played, Decision::Unique(capture))?,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn played_best_fork_is_verified_for_browse_without_study_publication() -> Result<()> {
         use crate::games::{self, fork_review};
 
@@ -715,10 +814,9 @@ mod tests {
         );
         assert_eq!(db.total_changes(), before);
         assert_eq!(status(&db)?["forks"]["published"], 0);
-        let filter =
-            serde_json::from_value(json!({"dataset": db::dataset(&db)?, "verified": true}))?;
+        let filter = serde_json::from_value(json!({"dataset": db::dataset(&db)?}))?;
         let page = serde_json::to_value(fork_review::browse(&mut db, filter)?)?;
-        assert_eq!(page["verified"], 1);
+        assert_eq!(page["moves"], 1);
         assert_eq!(page["rows"][0]["movement"], movement);
         Ok(())
     }
