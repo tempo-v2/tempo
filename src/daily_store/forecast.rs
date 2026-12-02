@@ -323,13 +323,23 @@ pub fn submit(
     let Some(mut draft) = draft else {
         return Ok(Delivery::Busy);
     };
-    super::replace_with_staging_if_needed(
+    super::stage_new(
         super::Preparation::Forecast,
         writer,
         &day,
         &mut draft,
         deadline,
     )?;
+    let Some(order) = super::order::StagedOrder::stage(
+        path,
+        writer,
+        &day.key,
+        super::order::LaneReplacement::Opening(draft.staged.context("Missing staged rank lane")?),
+        deadline,
+    )?
+    else {
+        return Ok(Delivery::Busy);
+    };
     let overlay = overlay.map(|(basis, _, revision)| (basis, revision));
     writer.forecast(deadline, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
@@ -345,9 +355,10 @@ pub fn submit(
         {
             return Ok(Delivery::Busy);
         }
-        if !publish_fresh_order(&tx, &day, &draft, total)? {
+        if !order.current(&tx, &day.key)? || !publish_fresh_order(&tx, &day, &draft, total)? {
             return Ok(Delivery::Busy);
         }
+        order.activate(&tx, &day.key)?;
         ticket.finish(&tx, "published")?;
         tx.commit()?;
         Ok(Delivery::Published)

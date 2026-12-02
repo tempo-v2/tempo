@@ -1714,12 +1714,25 @@ mod preview_tests {
                 client.get(format!("{origin}/opening-label")).query(&[("dataset", dataset), ("run", &run.to_string())]).send()
             };
             let label_slot = optional_read::Reader::OpeningLabel.slot().acquire().await?;
+            for path in ["health", "context", "games/jobs"] {
+                client
+                    .get(format!("http://127.0.0.1:{port}/api/{path}"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+            }
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, Value::Null);
             let issued: Value = post("next", json!({"after":null,"dataset":dataset}))
                 .await?.error_for_status()?.json().await?;
             let run = issued["opening"]["run"].as_i64().expect("issued opening");
             assert_eq!(label_read(&dataset, run).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, issued);
+            client
+                .post(format!("http://127.0.0.1:{port}/api/settings/new-openings"))
+                .json(&json!({"paused":true,"ordering":"standard"}))
+                .send()
+                .await?
+                .error_for_status()?;
             let intent = json!({"dataset":dataset,"run":run,"revision":0,"action":{"kind":"play","movement":"e2e4"}});
             let accepted: Value = post("opening-line", intent.clone()).await?.error_for_status()?.json().await?;
             assert_ne!(accepted["view"]["opening"]["revision"], issued["opening"]["revision"]);
@@ -1747,6 +1760,13 @@ mod preview_tests {
             assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
             lock.execute_batch("ROLLBACK")?;
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, accepted["view"]);
+            let revision = accepted["view"]["opening"]["revision"].as_i64().expect("accepted revision");
+            post("opening-line", json!({
+                "dataset":dataset,"run":run,"revision":revision,"action":{"kind":"leave"}
+            })).await?.error_for_status()?;
+            let preparing = post("next", json!({"after":null,"dataset":dataset})).await?;
+            assert_eq!(preparing.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(preparing.json::<Value>().await?["code"], "study_preparing");
             Ok(())
         }.await;
         server.abort();

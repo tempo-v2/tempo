@@ -2,11 +2,12 @@
 
 pub(crate) mod add_new;
 pub(crate) mod forecast;
+pub(crate) mod order;
 mod priority;
 use crate::{
     daily_forecast::{self, Request, Response, Score},
     daily_openings::{self, ForecastReply, Projection, Reply, SavedLine},
-    daily_plan::{self, Candidate, Group, Prerequisites, Selection},
+    daily_plan::{self, Candidate, Prerequisites, Selection},
     db::{self, Database},
     writer::Writer,
 };
@@ -192,14 +193,6 @@ fn taking_new(db: &Connection) -> Result<bool> {
     )
 }
 
-pub(crate) struct FreshChoice {
-    pub card: String,
-    pub kind: String,
-    day: String,
-    previous_balance: i64,
-    balance: i64,
-}
-
 struct ReadyWork {
     openings: bool,
     tactics: bool,
@@ -233,75 +226,6 @@ fn ready_work(db: &Connection, day: &Day) -> Result<ReadyWork> {
         introductions: if openings { size("opening")? } else { 0 }
             + if tactics { size("tactic")? } else { 0 },
     })
-}
-
-fn select(db: &Connection, day: &Day, previous: Option<&str>) -> Result<Option<FreshChoice>> {
-    let kinds = if previous == Some("opening") {
-        ["tactic", "opening"]
-    } else {
-        ["opening", "tactic"]
-    };
-    let ready = ready_work(db, day)?;
-    let (preferred, balance) = daily_plan::mix(
-        &day.key,
-        day.mix_balance,
-        ready.reviews,
-        ready.introductions,
-    );
-    for group in [preferred, preferred.other()] {
-        for kind in kinds {
-            let card = match group {
-                Group::Review if day.due_head.is_some() => db.prepare_cached(
-                    "SELECT d.card_id FROM daily_due d CROSS JOIN prepared_queue p ON p.card_id=d.card_id
-                     WHERE d.day=?1 AND d.generation=?2 AND d.kind=?3 AND p.active=1 AND p.reserved=0
-                       AND p.schedule_version=d.schedule_version
-                     ORDER BY d.ordinal LIMIT 1",
-                )?.query_row((&day.key, day.due_head, kind), |r| r.get(0)).optional()?,
-                Group::Introduction if (kind == "opening" && ready.openings)
-                    || (kind == "tactic" && ready.tactics) => db.prepare_cached(
-                    "SELECT n.card_id FROM daily_new n CROSS JOIN prepared_queue p ON p.card_id=n.card_id
-                     WHERE n.day=?1 AND n.kind=?2 AND n.generation=?3 AND n.committed=0 AND n.waiting=0 AND p.active=1
-                       AND p.reserved=0 AND p.due_at IS NULL AND p.availability_version=n.availability_version
-                     ORDER BY n.ordinal,n.card_id LIMIT 1",
-                )?.query_row((&day.key, kind, day.head(kind)), |r| r.get(0)).optional()?,
-                _ => None,
-            };
-            if let Some(card) = card {
-                return Ok(Some(FreshChoice {
-                    card,
-                    kind: kind.to_owned(),
-                    day: day.key.clone(),
-                    previous_balance: day.mix_balance,
-                    balance: if group == preferred { balance } else { 0 },
-                }));
-            }
-        }
-    }
-    ensure!(
-        day.due_head.is_some() && !ready.openings_pending && !ready.tactics_pending,
-        Preparing
-    );
-    Ok(None)
-}
-
-pub(crate) fn fresh_choice(
-    db: &Connection,
-    previous: Option<&str>,
-    now: i64,
-) -> Result<Option<FreshChoice>> {
-    let day = day(db, &day_at(now)?)?.ok_or(Preparing)?;
-    select(db, &day, previous)
-}
-
-pub(crate) fn commit_fresh(db: &Connection, choice: &FreshChoice, now: i64) -> Result<()> {
-    commit_slot(db, &choice.card, now)?;
-    if choice.balance != choice.previous_balance {
-        db.execute(
-            "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
-            (&choice.day, choice.balance),
-        )?;
-    }
-    Ok(())
 }
 
 pub fn commit_slot(db: &Connection, card: &str, now: i64) -> Result<()> {
@@ -492,9 +416,15 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     } else {
         json!(reviews)
     };
+    let order_ready: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM study_order_state
+         WHERE singleton=1 AND day=?1 AND basis=revision AND (cursor<size OR complete=1))",
+        [&day.key],
+        |row| row.get(0),
+    )?;
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
-        "opening_order":day.source,"preparing":!all_lanes_ready(db,&day,&clock)?}),
+        "opening_order":day.source,"preparing":!order_ready || !all_lanes_ready(db,&day,&clock)?}),
     ))
 }
 
@@ -605,6 +535,7 @@ fn activate_due(db: &Connection, day: &str, generation: i64, coverage: i64) -> R
     Ok(())
 }
 
+#[cfg(test)]
 fn publish_due(db: &mut Connection, day: &str, generation: i64, coverage: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     activate_due(&tx, day, generation, coverage)?;
@@ -1477,6 +1408,7 @@ enum Lane {
     Tactics,
     Openings,
     AddNew,
+    Order,
 }
 
 #[derive(Default)]
@@ -1523,6 +1455,9 @@ fn turn_controlled(
     if matches!(lane, Lane::AddNew) {
         return add_new::turn(&read, writer, now);
     }
+    if matches!(lane, Lane::Order) {
+        return order::prepare(&read, writer, &key, read_deadline, deadline);
+    }
     let tx = read.unchecked_transaction()?;
     let clock = clock(&tx)?;
     if matches!(lane, Lane::Day) {
@@ -1566,9 +1501,33 @@ fn turn_controlled(
                 stage_due(db, &draft, generation, batch * BATCH, &rows)
             })?;
         }
+        let Some(order) = order::StagedOrder::stage(
+            path,
+            writer,
+            &key,
+            order::LaneReplacement::Due(generation),
+            deadline,
+        )?
+        else {
+            return Ok(true);
+        };
         let coverage = clock.coverage;
         writer.background_until(deadline, move |db| {
-            publish_due(db, &key, generation, coverage)
+            let tx = db.transaction_with_behavior(Immediate)?;
+            if day_at(Utc::now().timestamp())? != key
+                || !order.current(&tx, &key)?
+                || !tx.query_row(
+                    "SELECT current_day=?1 AND coverage=?2 AND due_generation=?3 FROM daily_clock",
+                    (&key, coverage, generation),
+                    |row| row.get(0),
+                )?
+            {
+                return Ok(());
+            }
+            activate_due(&tx, &key, generation, coverage)?;
+            order.activate(&tx, &key)?;
+            tx.commit()?;
+            Ok(())
         })?;
         return Ok(true);
     }
@@ -1639,6 +1598,7 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
         Lane::Tactics,
         Lane::Openings,
         Lane::AddNew,
+        Lane::Order,
     ]
     .map(|lane| (lane, Instant::now()));
     while !*shutdown.borrow() {
@@ -1667,6 +1627,8 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let _ = writer
                     .background_until(deadline, move |db| prune_new_stages(db, &stage_day, now));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let _ = writer.background_until(deadline, |db| order::prune(db));
             }
             last_cleanup = Instant::now();
         }
@@ -1701,7 +1663,8 @@ pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
     activate_new(db, &day, &tactics)?;
     let input = openings(db, &day, &clock)?;
     let draft = input.draft(clock.openings, &input.ordered(None), "standard");
-    activate_new(db, &day, &draft)
+    activate_new(db, &day, &draft)?;
+    order::prepare_test(db, now)
 }
 
 #[cfg(test)]
@@ -1714,8 +1677,7 @@ mod tests {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     fn peek(db: &Connection, now: i64) -> Result<Option<(String, String)>> {
-        let day = day(db, &day_at(now)?)?.ok_or(Preparing)?;
-        Ok(select(db, &day, None)?.map(|choice| (choice.card, choice.kind)))
+        order::peek_test(db, now)
     }
 
     fn tactic(db: &Connection, card: &str, due_at: Option<i64>) -> Result<()> {
@@ -1959,6 +1921,7 @@ mod tests {
             let mut next = json!({"after":null});
             let mut seen = HashSet::new();
             for _ in 0..3 {
+                ready().await?;
                 let card: Value = client
                     .post(format!("{base}/next"))
                     .json(&next)
@@ -2547,6 +2510,7 @@ mod tests {
     }
 
     fn open_study(db: &mut Connection) -> Result<Option<crate::study::Review>> {
+        order::prepare_test(db, Utc::now().timestamp())?;
         // The Queue tests consume one selected target at a time. Drive the real
         // exercise's context through its commands before inspecting that target.
         // Context replay and recall are not additional Queue selections.
@@ -2640,6 +2604,7 @@ mod tests {
                 action: AnswerAction::Play(movement.to_owned()),
             },
         )?;
+        order::prepare_test(db, Utc::now().timestamp())?;
         review::next(
             db,
             Next {
