@@ -1082,7 +1082,7 @@ fn lock_database(db: &Path) -> Result<std::fs::File> {
 
 struct RunningGames {
     ready: tokio::sync::watch::Receiver<bool>,
-    thread: std::thread::JoinHandle<()>,
+    thread: std::thread::JoinHandle<Result<()>>,
 }
 
 fn start_game_workers(
@@ -1103,23 +1103,22 @@ fn start_game_workers(
             .spawn(move || {
                 // A provider request may outlive the HTTP server's graceful stop.
                 // Its writer admission timer must live as long as the Games turn.
-                let run = || -> Result<()> {
-                    let timer = tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(1)
-                        .enable_time()
-                        .build()?;
-                    let _timer = timer.enter();
-                    jobs::worker(
-                        &worker_db,
-                        worker_writer,
-                        worker_staging,
-                        game_shutdown,
-                        mark_ready,
-                    )
-                };
-                if let Err(error) = run() {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()?;
+                let _entered = runtime.enter();
+                let result = jobs::worker(
+                    &worker_db,
+                    worker_writer,
+                    worker_staging,
+                    game_shutdown,
+                    mark_ready,
+                );
+                if let Err(error) = &result {
                     eprintln!("Games worker stopped: {error:#}");
                 }
+                result
             }) {
             Ok(thread) => Some(RunningGames { ready, thread }),
             Err(error) => {
@@ -1173,26 +1172,34 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     // Fence the previous worker before any schema or data writes.
     let database_lock = lock_database(&db)?;
     let connection = Database::init(&db)?;
-    let writer = writer::Writer::start(connection, Some(database_lock))?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let (writer, writer_thread) = writer::Writer::start_joinable(connection, Some(database_lock))?;
     let plan_writer = writer.clone();
     let plan_db = db.clone();
     let plan_runtime = tokio::runtime::Handle::current();
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (shutdown, mut plan_shutdown) = tokio::sync::watch::channel(false);
     let preparation = std::thread::Builder::new()
         .name("tempo-prepare-study".into())
-        .spawn(move || {
+        .spawn(move || -> Result<()> {
             let _runtime = plan_runtime.enter();
             while !*plan_shutdown.borrow() {
                 let retry = Duration::from_secs(2);
+                let stop = plan_shutdown.clone();
                 match plan_writer.recovery_until(
                     Instant::now() + retry,
                     &plan_shutdown,
-                    queue_store::seed_batch,
+                    move |db| queue_store::seed_batch_until(db, &stop),
                 ) {
                     Ok(true) => break,
                     Ok(false) => {}
-                    Err(_) if *plan_shutdown.borrow() => return,
+                    Err(error) if *plan_shutdown.borrow() => {
+                        return if error.is::<writer::Unavailable>() {
+                            Ok(())
+                        } else {
+                            Err(error).context("Study seed failed while stopping")
+                        };
+                    }
                     Err(error) => {
                         eprintln!("Study queue preparation failed: {error:#}");
                         plan_runtime.block_on(async {
@@ -1201,9 +1208,15 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
                     }
                 }
             }
-            daily_store::run(&plan_db, plan_writer, plan_shutdown);
+            daily_store::run(&plan_db, plan_writer, plan_shutdown)
         })?;
-    daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe());
+    let forecast = match daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe()) {
+        Ok(thread) => Some(thread),
+        Err(error) => {
+            eprintln!("Daily forecast unavailable: {error}");
+            None
+        }
+    };
     let staging = match uploads::Staging::start(&db) {
         Ok(staging) => Some(staging),
         Err(error) => {
@@ -1243,51 +1256,83 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
                 (None, None)
             }
         };
-    let runtime = Runtime::new(db, writer, staging)
+    let (runtime, tactic_handoff) = Runtime::new(db, writer.clone(), staging)
         .with_opening_reply_worker(edit_wake.clone())
         .with_workers(shutdown.clone());
-    let runtime = Arc::new(match games {
-        Some(RunningGames {
-            ready,
-            thread: _thread,
-        }) => runtime.with_games_worker(ready),
-        None => runtime,
-    });
+    let (runtime, games_thread) = match games {
+        Some(RunningGames { ready, thread }) => (runtime.with_games_worker(ready), Some(thread)),
+        None => (runtime, None),
+    };
+    let runtime = Arc::new(runtime);
     let desktop_stop = shutdown.subscribe();
     let private_stop = shutdown.subscribe();
-    let desktop = axum::serve(listener, router(&path, port, runtime.clone()))
+    let desktop_routes = router(&path, port, runtime.clone()).layer(
+        middleware::from_fn_with_state(shutdown.subscribe(), bound_shutdown_body),
+    );
+    let desktop = axum::serve(listener, desktop_routes)
         .with_graceful_shutdown(wait_for_shutdown(desktop_stop));
     println!("Tempo at http://127.0.0.1:{port}");
     let served = tokio::try_join!(
         async { desktop.await },
         async {
             if let Some((listener, access)) = private
-                && let Err(error) = axum::serve(listener, private_router(&path, access, runtime))
-                    .with_graceful_shutdown(wait_for_shutdown(private_stop))
-                    .await
+                && let Err(error) = axum::serve(
+                    listener,
+                    private_router(&path, access, runtime).layer(middleware::from_fn_with_state(
+                        private_stop.clone(),
+                        bound_shutdown_body,
+                    )),
+                )
+                .with_graceful_shutdown(wait_for_shutdown(private_stop))
+                .await
             {
                 eprintln!("Lean private web listener stopped: {error}");
             }
             Ok::<_, io::Error>(())
         },
         async {
-            tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+            tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
             shutdown.send_replace(true);
+            if let Some(wake) = &edit_wake {
+                wake.notify();
+            }
             Ok::<_, io::Error>(())
         }
     );
-    shutdown.send_replace(true);
-    if let Some(wake) = edit_wake {
-        wake.notify();
+    if !*shutdown.borrow() {
+        shutdown.send_replace(true);
+        if let Some(wake) = edit_wake {
+            wake.notify();
+        }
     }
-    let workers = [Some(preparation), recovery, departure_refresh, edit_worker];
+    let tactic_stopped = match tactic_handoff {
+        Some(handoff) => handoff.join().await,
+        None => Ok(()),
+    };
+    let workers = [recovery, departure_refresh, edit_worker, forecast];
     tokio::task::spawn_blocking(move || {
         let mut failed = Vec::new();
+        match preparation.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failed.push(format!("tempo-prepare-study: {error:#}")),
+            Err(_) => failed.push("tempo-prepare-study panicked".into()),
+        }
         for thread in workers.into_iter().flatten() {
             let name = thread.thread().name().unwrap_or("worker").to_owned();
             if thread.join().is_err() {
                 failed.push(name);
             }
+        }
+        if let Some(thread) = games_thread {
+            match thread.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failed.push(format!("games-worker: {error:#}")),
+                Err(_) => failed.push("games-worker panicked".into()),
+            }
+        }
+        writer.close();
+        if writer_thread.join().is_err() {
+            failed.push("tempo-writer panicked".into());
         }
         ensure!(
             failed.is_empty(),
@@ -1297,11 +1342,71 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    served.map(|_| ()).map_err(Into::into)
+    tactic_stopped.context("Tactic handoff failed during shutdown")?;
+    served?;
+    println!("Tempo stopped cleanly");
+    Ok(())
 }
 
 async fn wait_for_shutdown(mut signal: tokio::sync::watch::Receiver<bool>) {
     let _ = signal.wait_for(|stopping| *stopping).await;
+}
+
+// Bound only receipt of incomplete input. An application command which has
+// received its body can still settle through its normal writer and receipt.
+async fn bound_shutdown_body(
+    State(stop): State<tokio::sync::watch::Receiver<bool>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, inner) = request.into_parts();
+    let body = ShutdownBody {
+        inner,
+        deadline: Box::pin(async move {
+            wait_for_shutdown(stop).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }),
+        expired: false,
+    };
+    next.run(Request::from_parts(parts, axum::body::Body::new(body)))
+        .await
+}
+
+struct ShutdownBody {
+    inner: axum::body::Body,
+    deadline: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    expired: bool,
+}
+
+impl http_body::Body for ShutdownBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+        if self.expired {
+            return Poll::Ready(None);
+        }
+        if self.deadline.as_mut().poll(cx).is_ready() {
+            self.expired = true;
+            return Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Tempo shut down while receiving the request",
+            )))));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.expired || self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 fn router(path: &Path, port: u16, app: App) -> Router {

@@ -16,12 +16,33 @@ use std::{
 };
 use tokio::{
     net::{UnixListener, UnixStream},
+    sync::watch,
+    task::JoinHandle,
     time::timeout_at,
 };
 
 const IO_DEADLINE: Duration = Duration::from_secs(2);
 
-pub fn start(database: &Path, writer: Writer) -> Result<u32> {
+pub struct Handoff {
+    pub owner: u32,
+    work: JoinHandle<Result<()>>,
+    status: Option<JoinHandle<Result<()>>>,
+}
+
+impl Handoff {
+    pub async fn join(self) -> Result<()> {
+        let (work, status) = tokio::join!(self.work, async {
+            match self.status {
+                Some(task) => task.await?,
+                None => Ok(()),
+            }
+        });
+        work??;
+        status
+    }
+}
+
+pub fn start(database: &Path, writer: Writer, stop: watch::Receiver<bool>) -> Result<Handoff> {
     let path = wire::socket_path(database);
     let directory = path.parent().context("Missing tactic worker directory")?;
     match DirBuilder::new().mode(0o700).create(directory) {
@@ -31,13 +52,25 @@ pub fn start(database: &Path, writer: Writer) -> Result<u32> {
     }
     let owner = wire::private_directory_owner(database)?;
     // The caller holds the exclusive database lock through shutdown.
-    let work = bind(&path)?;
-    listen(work, database.to_owned(), writer.clone(), false);
-    match bind(&wire::status_path(database)) {
-        Ok(status) => listen(status, database.to_owned(), writer, true),
-        Err(error) => eprintln!("Tactic worker status unavailable: {error:#}"),
-    }
-    Ok(owner)
+    let work = listen(
+        bind(&path)?,
+        database.to_owned(),
+        writer.clone(),
+        false,
+        stop.clone(),
+    );
+    let status = match bind(&wire::status_path(database)) {
+        Ok(status) => Some(listen(status, database.to_owned(), writer, true, stop)),
+        Err(error) => {
+            eprintln!("Tactic worker status unavailable: {error:#}");
+            None
+        }
+    };
+    Ok(Handoff {
+        owner,
+        work,
+        status,
+    })
 }
 
 fn bind(path: &Path) -> Result<UnixListener> {
@@ -50,14 +83,27 @@ fn bind(path: &Path) -> Result<UnixListener> {
     Ok(UnixListener::bind(path)?)
 }
 
-fn listen(listener: UnixListener, database: PathBuf, writer: Writer, status: bool) {
+fn listen(
+    listener: UnixListener,
+    database: PathBuf,
+    writer: Writer,
+    status: bool,
+    mut stop: watch::Receiver<bool>,
+) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            if let Err(error) = handle(stream, database.clone(), writer.clone(), status).await {
+        loop {
+            let (stream, _) = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
+                result = listener.accept() => result?,
+            };
+            if let Err(error) =
+                handle(stream, database.clone(), writer.clone(), status, &mut stop).await
+            {
                 eprintln!("Tactic worker connection: {error:#}");
             }
         }
-    });
+    })
 }
 
 async fn handle(
@@ -65,6 +111,7 @@ async fn handle(
     database: PathBuf,
     writer: Writer,
     status: bool,
+    stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let budget = if status {
         Duration::from_millis(250)
@@ -72,7 +119,11 @@ async fn handle(
         IO_DEADLINE
     };
     let deadline = Instant::now() + budget;
-    let request = tokio::time::timeout_at(deadline.into(), wire::read(&mut stream)).await??;
+    let request = tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopping| *stopping) => return Ok(()),
+        result = timeout_at(deadline.into(), wire::read(&mut stream)) => result??,
+    };
     if status != matches!(request, Request::Status) {
         tokio::time::timeout_at(
             deadline.into(),
@@ -84,13 +135,13 @@ async fn handle(
     let mut task =
         tokio::task::spawn_blocking(move || dispatch(request, &database, &writer, deadline));
     let reply = match timeout_at(deadline.into(), &mut task).await {
-        Ok(reply) => reply?,
+        Ok(reply) => join_dispatch(reply)?,
         Err(_) => {
             // Close the delivery on time and keep this listener's slot until the
             // physical task has stopped, including a commit already in progress.
             drop(stream);
             task.abort();
-            let _ = task.await;
+            let _ = join_dispatch(task.await);
             return Err(crate::writer::Unavailable.into());
         }
     };
@@ -120,6 +171,13 @@ async fn handle(
     ensure!(Instant::now() < deadline, crate::writer::Unavailable);
     timeout_at(deadline.into(), wire::send(&mut stream, &response)).await??;
     Ok(())
+}
+
+fn join_dispatch<T>(outcome: Result<T, tokio::task::JoinError>) -> Result<T> {
+    match outcome {
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        outcome => Ok(outcome?),
+    }
 }
 
 fn dispatch(

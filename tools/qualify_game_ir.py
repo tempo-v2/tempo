@@ -5,6 +5,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import struct
@@ -50,6 +51,11 @@ def unused_port():
         return sock.getsockname()[1]
 
 
+def assert_clean_exit(status, errors):
+    panic = re.search(r"^thread '.*'(?: \([0-9]+\))? panicked at ", errors, re.MULTILINE)
+    assert status == 0 and panic is None, (status, errors)
+
+
 @contextmanager
 def serve(binary, database, worker=True, port=None):
     port = port or unused_port()
@@ -70,7 +76,8 @@ def serve(binary, database, worker=True, port=None):
             wait_until(lambda: api("health"))
             yield api
         finally:
-            if service.poll() is None:
+            running = service.poll() is None
+            if running:
                 service.terminate()
             try:
                 status = service.wait(timeout=5)
@@ -80,7 +87,8 @@ def serve(binary, database, worker=True, port=None):
                 raise
             diagnostics.seek(0)
             errors = diagnostics.read()
-            assert status == 0 and "panicked" not in errors, (status, errors)
+            assert_clean_exit(status, errors)
+            assert running, ("server exited before the requested stop", status, errors)
 
 
 class Feed(BaseHTTPRequestHandler):

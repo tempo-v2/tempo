@@ -1,32 +1,70 @@
 use crate::{chess, games};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike};
-use reqwest::blocking::{Client, Response};
+use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
-use std::{
-    io::Read,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 const MAX_DOWNLOAD: usize = 32 * 1024 * 1024;
-fn request(
-    client: &Client,
-    url: &str,
-    deadline: Instant,
-) -> Result<reqwest::blocking::RequestBuilder> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    ensure!(!remaining.is_zero(), "Provider turn timed out.");
-    Ok(client.get(url).timeout(remaining))
+#[derive(Debug)]
+pub struct Stopping;
+
+impl std::fmt::Display for Stopping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Games provider request cancelled for shutdown")
+    }
+}
+impl std::error::Error for Stopping {}
+
+pub struct Feed {
+    client: Client,
+    stop: watch::Receiver<bool>,
 }
 
-fn response_text(response: Response) -> Result<String> {
-    let mut response = response.error_for_status()?.take((MAX_DOWNLOAD + 1) as u64);
-    let mut text = String::new();
-    response.read_to_string(&mut text)?;
-    ensure!(
-        text.len() <= MAX_DOWNLOAD,
-        "the provider response exceeded 32 MiB"
-    );
-    Ok(text)
+impl Feed {
+    pub fn new(stop: watch::Receiver<bool>) -> Result<Self> {
+        let client = Client::builder()
+            // Keep DNS on the Games runtime too. Blocking system DNS could
+            // outlive a cancelled request and hold that runtime open.
+            .hickory_dns(true)
+            .user_agent("Tempo/0.2 chess game archive importer")
+            .connect_timeout(Duration::from_secs(12))
+            .build()?;
+        Ok(Self { client, stop })
+    }
+
+    fn text(&self, request: RequestBuilder, deadline: Instant) -> Result<String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "Provider turn timed out.");
+        let mut stop = self.stop.clone();
+        // Both headers and the complete body are disposable until Games stages
+        // a window. Drop the request on shutdown and leave its cursor unchanged.
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopping| *stopping) => Err(Stopping.into()),
+                result = async {
+                    let mut response = request.timeout(remaining).send().await?.error_for_status()?;
+                    let mut body = Vec::new();
+                    while let Some(chunk) = response.chunk().await? {
+                        ensure!(chunk.len() <= MAX_DOWNLOAD - body.len(),
+                            "the provider response exceeded 32 MiB");
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(String::from_utf8(body)?)
+                } => result,
+            }
+        })
+    }
+
+    pub fn download(&self, window: &str, deadline: Instant) -> Result<String> {
+        self.text(
+            self.client
+                .get(window)
+                .header("Accept", "application/x-chess-pgn"),
+            deadline,
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -69,25 +107,14 @@ impl Provider {
         }
     }
 
-    pub fn client() -> Result<Client> {
-        Ok(Client::builder()
-            .user_agent("Tempo/0.2 chess game archive importer")
-            .connect_timeout(Duration::from_secs(12))
-            .timeout(Duration::from_secs(60))
-            .build()?)
-    }
-
-    pub fn first_date(self, client: &Client, user: &str, deadline: Instant) -> Result<i64> {
+    pub fn first_date(self, feed: &Feed, user: &str, deadline: Instant) -> Result<i64> {
         match self {
             Self::ChessCom => Ok(0),
             Self::Lichess => {
-                let text = response_text(
-                    request(
-                        client,
-                        &format!("https://lichess.org/api/user/{user}"),
-                        deadline,
-                    )?
-                    .send()?,
+                let text = feed.text(
+                    feed.client
+                        .get(format!("https://lichess.org/api/user/{user}")),
+                    deadline,
                 )?;
                 Ok(serde_json::from_str::<LichessProfile>(&text)?.created_at)
             }
@@ -96,7 +123,7 @@ impl Provider {
 
     pub fn windows(
         self,
-        client: &Client,
+        feed: &Feed,
         user: &str,
         from: i64,
         through: i64,
@@ -104,8 +131,7 @@ impl Provider {
     ) -> Result<Vec<String>> {
         let urls = if matches!(self, Self::ChessCom) {
             let root = format!("https://api.chess.com/pub/player/{user}/games/");
-            let list =
-                response_text(request(client, &format!("{root}archives"), deadline)?.send()?)?;
+            let list = feed.text(feed.client.get(format!("{root}archives")), deadline)?;
             let mut months = serde_json::from_str::<ChessComArchives>(&list)?.archives;
             months.sort();
             months
@@ -142,14 +168,6 @@ impl Provider {
         };
         Ok(urls)
     }
-
-    pub fn download(client: &Client, window: &str, deadline: Instant) -> Result<String> {
-        response_text(
-            request(client, window, deadline)?
-                .header("Accept", "application/x-chess-pgn")
-                .send()?,
-        )
-    }
 }
 
 pub fn upload_record<R: std::io::Read + std::io::Seek>(
@@ -171,7 +189,10 @@ mod tests {
 
     #[test]
     fn provider_body_reads_share_the_turn_deadline() -> Result<()> {
-        use std::{io::Write, net::TcpListener};
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let endpoint = format!("http://{}/games.pgn", listener.local_addr()?);
         let server = std::thread::spawn(move || -> Result<()> {
@@ -185,12 +206,14 @@ mod tests {
             let _ = stream.write_all(b"bc");
             Ok(())
         });
-        let client = Provider::client()?;
-        let result = Provider::download(
-            &client,
-            &endpoint,
-            Instant::now() + Duration::from_millis(100),
-        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let _entered = runtime.enter();
+        let (_shutdown, stop) = watch::channel(false);
+        let feed = Feed::new(stop)?;
+        let result = feed.download(&endpoint, Instant::now() + Duration::from_millis(100));
         server.join().expect("fixture server panicked")?;
         assert!(result.is_err());
         Ok(())

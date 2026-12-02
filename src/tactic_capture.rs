@@ -285,6 +285,7 @@ async fn resolve_lichess(
     capture_request: &str,
 ) -> Result<tactic_import::Prepared> {
     let client = reqwest::Client::builder()
+        .no_hickory_dns()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(LOOKUP_DEADLINE)
         .build()?;

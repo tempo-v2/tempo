@@ -1,19 +1,20 @@
 """Qualify packaged Study preparation and independent optional sources."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, timedelta
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from urllib.request import urlopen
 
-from qualify_game_ir import pgn, serve, sql, unused_port, wait_until
+from qualify_game_ir import assert_clean_exit, pgn, serve, sql, unused_port, wait_until
 
 
 INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -87,6 +88,33 @@ def stop_forecast_worker(candidate, database):
                 worker.returncode, errors)
 
 
+@contextmanager
+def packaged_service(candidate, database, worker):
+    port = unused_port()
+    flags = [] if worker else ["--no-worker"]
+    with subprocess.Popen([candidate, "serve", database, str(port), *flags],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as service:
+        try:
+            def healthy():
+                if service.poll() is not None:
+                    _, errors = service.communicate()
+                    raise AssertionError(("premature server exit", service.returncode, errors))
+                with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as response:
+                    return json.load(response)["status"] == "ready"
+
+            wait_until(healthy, timeout=5)
+            yield service, port
+        finally:
+            if service.poll() is None:
+                service.kill()
+                service.wait(timeout=5)
+
+
+def assert_writer_released(database):
+    with database.with_suffix(".worker.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def qualify_preparation_shutdown(candidate, database):
     opening = database.with_suffix(".json")
     opening.write_text(json.dumps({"name": "Seed", "color": "white",
@@ -114,33 +142,79 @@ def qualify_preparation_shutdown(candidate, database):
             probe.rollback()
             return False
 
-        port = unused_port()
-        def healthy():
-            with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as response:
-                return json.load(response)["status"] == "ready"
-
-        with subprocess.Popen([candidate, "serve", database, str(port), "--no-worker"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as service:
+        with packaged_service(candidate, database, worker=False) as (service, _):
+            wait_until(writer_claimed, timeout=5)
+            service.terminate()
             try:
-                wait_until(healthy, timeout=5)
-                wait_until(writer_claimed, timeout=5)
-                service.terminate()
-                try:
-                    service.wait(timeout=0.25)
-                except subprocess.TimeoutExpired:
-                    pass
-                else:
-                    raise AssertionError("service exited with the claimed Study seed still blocked")
-                reader.rollback()
-                _, errors = service.communicate(timeout=8)
-                assert service.returncode == 0 and "panicked" not in errors, errors
-            finally:
-                reader.rollback()
-                if service.poll() is None:
-                    service.kill()
-                    service.wait(timeout=5)
+                service.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                _, errors = service.communicate()
+                raise AssertionError(("service exited with the claimed Study seed still blocked",
+                                      service.returncode, errors))
+            reader.rollback()
+            _, errors = service.communicate(timeout=8)
+            assert_clean_exit(service.returncode, errors)
         assert reader.execute("SELECT ready FROM prepared_queue_state").fetchone() == (1,)
-    print("Graceful stop drained the claimed Study seed before process exit.")
+        assert_writer_released(database)
+
+        reader.execute("UPDATE prepared_queue_state SET ready=0,cursor=''")
+        reader.commit()
+        reader.execute("BEGIN")
+        reader.execute("SELECT ready FROM prepared_queue_state").fetchone()
+        with packaged_service(candidate, database, worker=False) as (service, _):
+            wait_until(writer_claimed, timeout=5)
+            service.terminate()
+            # Leave the reader in place past SQLite's commit wait. A claimed
+            # transaction must report the failed commit and roll back.
+            _, errors = service.communicate(timeout=8)
+            assert service.returncode == 1 and "Study seed failed while stopping" in errors, (
+                service.returncode, errors)
+        reader.rollback()
+        assert reader.execute("SELECT ready,cursor FROM prepared_queue_state").fetchone() == (0, "")
+        assert_writer_released(database)
+
+        reader.execute("UPDATE prepared_queue_state SET ready=0,cursor=''")
+        reader.commit()
+        probe.execute("BEGIN IMMEDIATE")
+        try:
+            with packaged_service(candidate, database, worker=False) as (service, _):
+                service.terminate()
+                _, errors = service.communicate(timeout=8)
+                assert_clean_exit(service.returncode, errors)
+            assert reader.execute("SELECT ready,cursor FROM prepared_queue_state").fetchone() == (0, "")
+            assert_writer_released(database)
+        finally:
+            probe.rollback()
+
+    for _ in range(3):
+        with serve(candidate, database, worker=False):
+            wait_until(lambda: sql(database, "SELECT ready FROM prepared_queue_state") == [(1,)])
+        assert_writer_released(database)
+    assert sql(database, "PRAGMA integrity_check") == [("ok",)]
+    assert sql(database, "PRAGMA foreign_key_check") == []
+    print("SIGTERM drained a claimed Study seed, reported a failed commit, left an unclaimed seed unchanged, and allowed three clean restarts.")
+
+
+def qualify_partial_body_shutdown(candidate, database):
+    with packaged_service(candidate, database, worker=False) as (service, port):
+        with socket.create_connection(("127.0.0.1", port), timeout=1) as held:
+            held.sendall(
+                f"POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{".encode()
+            )
+            try:
+                unexpected = held.recv(1)
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError(("partial request ended before SIGTERM", unexpected))
+            service.terminate()
+            _, errors = service.communicate(timeout=8)
+            assert_clean_exit(service.returncode, errors)
+    assert_writer_released(database)
+    print("An incomplete JSON request could not stall server shutdown.")
 
 
 def qualify_rollover(candidate, database, predecessor):
@@ -248,7 +322,7 @@ def qualify_providers(candidate, database, predecessor):
     sql(database, "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0")
     if predecessor is not None:
         migrate(candidate, database)
-    interrupted, stopped = Event(), Event()
+    interrupted, disconnected = Event(), Event()
     entered, release, healthy = Event(), Event(), Event()
 
     class Feed(BaseHTTPRequestHandler):
@@ -256,7 +330,14 @@ def qualify_providers(candidate, database, predecessor):
             lichess = self.path == "/lichess"
             if lichess and not interrupted.is_set():
                 interrupted.set()
-                stopped.wait(timeout=15)
+                self.connection.settimeout(5)
+                try:
+                    if self.connection.recv(1) == b"":
+                        disconnected.set()
+                except ConnectionResetError:
+                    disconnected.set()
+                except TimeoutError:
+                    pass
                 return
             if lichess and not healthy.is_set():
                 entered.set()
@@ -294,13 +375,34 @@ def qualify_providers(candidate, database, predecessor):
                 return sql(database, "SELECT status FROM jobs WHERE id=?", (jobs[provider],)) == [
                     (expected,)]
 
-            # Stop the normal server with the provider still holding the first
-            # delivery. The restarted Games worker must recover its checkpoint.
-            try:
-                with serve(candidate, database):
-                    assert interrupted.wait(timeout=10)
-            finally:
-                stopped.set()
+            # Keep HTTP alive with a partial upload. A detached provider would
+            # close its socket only when the OS exits the whole process.
+            with packaged_service(candidate, database, worker=True) as (service, port):
+                assert interrupted.wait(timeout=10)
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as held:
+                    held.sendall(
+                        f"POST /api/games/uploads HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{".encode()
+                    )
+
+                    def upload_held():
+                        with closing(HTTPConnection("127.0.0.1", port, timeout=1)) as other:
+                            other.request("POST", "/api/games/uploads", body=b"{}",
+                                          headers={"Content-Type": "application/json"})
+                            with other.getresponse() as response:
+                                return (response.status == 503
+                                        and json.load(response)["code"] == "pgn_receive_busy")
+
+                    wait_until(upload_held, timeout=2)
+                    service.terminate()
+                    assert disconnected.wait(timeout=3), "held provider was not cancelled during HTTP drain"
+                    assert service.poll() is None, "process exited instead of draining HTTP"
+                _, errors = service.communicate(timeout=8)
+                assert_clean_exit(service.returncode, errors)
+
+            assert_writer_released(database)
+            assert sql(database, """SELECT status,json_extract(cursor,'$.next'), upload_file
+                                   FROM jobs WHERE id=?""", (jobs["lichess"],)) == [("running", 0, None)]
 
             with serve(candidate, database) as api:
                 assert entered.wait(timeout=10), "the Lichess request never reached the local feed"
@@ -345,6 +447,7 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="tl-order-", dir="/tmp") as root:
         fixture = Path(root).resolve()
         qualify_preparation_shutdown(candidate, fixture / "shutdown.sqlite3")
+        qualify_partial_body_shutdown(candidate, fixture / "partial.sqlite3")
         qualify_rollover(candidate, fixture / "tempo.sqlite3", predecessor)
         qualify_providers(candidate, fixture / "providers.sqlite3", predecessor)
         if predecessor is not None:

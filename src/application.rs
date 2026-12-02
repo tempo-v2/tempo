@@ -81,15 +81,27 @@ impl Runtime {
         self
     }
 
-    pub(super) fn with_workers(mut self, shutdown: tokio::sync::watch::Sender<bool>) -> Self {
+    pub(super) fn with_workers(
+        mut self,
+        shutdown: tokio::sync::watch::Sender<bool>,
+    ) -> (Self, Option<tactic_worker_socket::Handoff>) {
         self.shutdown = shutdown;
-        match tactic_worker_socket::start(&self.database, self.writer.clone()) {
-            Ok(owner) => {
-                self.opening_engine = Some(opening_engine::Endpoint::new(&self.database, owner));
+        let handoff = match tactic_worker_socket::start(
+            &self.database,
+            self.writer.clone(),
+            self.shutdown.subscribe(),
+        ) {
+            Ok(handoff) => {
+                self.opening_engine =
+                    Some(opening_engine::Endpoint::new(&self.database, handoff.owner));
+                Some(handoff)
             }
-            Err(error) => eprintln!("Tactic worker handoff unavailable: {error:#}"),
-        }
-        self
+            Err(error) => {
+                eprintln!("Tactic worker handoff unavailable: {error:#}");
+                None
+            }
+        };
+        (self, handoff)
     }
 
     pub(super) fn games_pgn_receive(&self) -> Arc<Semaphore> {
