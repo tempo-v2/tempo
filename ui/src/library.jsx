@@ -10,20 +10,28 @@ import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
+const emptyList = { rows: [], error: null, busy: false, more: false };
+
 export function useList(endpoint, enabled = true) {
-  const [rows, setRows] = useState([]);
-  const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [more, setMore] = useState(false);
+  const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, enabled } }));
+  const { session } = list;
+  if (session.endpoint !== endpoint || session.enabled !== enabled) {
+    // A newly opened list must render without rows from its previous session.
+    setList({ ...emptyList, session: { endpoint, enabled } });
+  }
   const controller = useRef(null);
   const load = useCallback((append = false) => controller.current?.(append), []);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!session.enabled) return;
+    const { endpoint } = session;
     let active = true;
     let request;
     let refresh = true;
     let tail;
+    function update(project) {
+      setList(prior => prior.session === session ? { ...prior, ...project(prior) } : prior);
+    }
     async function read(append = false) {
       if (!active) return;
       if (!append) refresh = true;
@@ -32,23 +40,25 @@ export function useList(endpoint, enabled = true) {
       request = current;
       const appendPage = append && !refresh;
       refresh = false;
-      setBusy(true);
+      update(() => ({ busy: true }));
       try {
         const query = appendPage ? "?" + new URLSearchParams({ after: tail }) : "";
         const page = await readView(endpoint + query, current.signal);
         if (!active || current.signal.aborted || refresh) return;
         tail = page.at(-1)?.id;
-        setRows((prior) => appendPage ? [...prior, ...page] : page);
-        setMore(page.length === (endpoint === "games" ? 50 : 100));
-        setError(null);
+        update(({ rows }) => ({
+          rows: appendPage ? [...rows, ...page] : page,
+          more: page.length === (endpoint === "games" ? 50 : 100),
+          error: null,
+        }));
       } catch (failure) {
         if (active && !current.signal.aborted && !refresh) {
-          setError({ message: failure.message, append: appendPage });
+          update(() => ({ error: { message: failure.message, append: appendPage } }));
         }
       } finally {
         request = undefined;
         if (active) {
-          setBusy(false);
+          update(() => ({ busy: false }));
           if (refresh && !document.hidden) void read();
         }
       }
@@ -70,8 +80,8 @@ export function useList(endpoint, enabled = true) {
       request?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [endpoint, enabled]);
-  return { rows, busy, more, error, load };
+  }, [session]);
+  return { rows: list.rows, busy: list.busy, more: list.more, error: list.error, load };
 }
 
 export function More({ list }) {

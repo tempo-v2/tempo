@@ -538,12 +538,33 @@ async function forkReviewFlow(browser) {
       await refreshed;
       await assertNoReplay();
       await page.unroute(oldForkPage);
+
+      const replacement = '[White "Learner"]\n[Black "New opponent"]\n\n1. d4 d5 1/2-1/2';
+      await importGame(api, db, "Learner", replacement);
+      await drained(db);
+      const replacementRows = (await api("games")).filter(game => game.black === "New opponent");
+      assert.equal(replacementRows.length, 1);
+      const gameList = url => url.pathname === "/api/games";
+      await page.route(gameList, route => route.fulfill({
+        status: 503, json: { code: "view_unavailable", error: "Archive list unavailable" },
+      }));
       await allGamesTab.click();
+      const retryList = page.getByRole("button", { name: "Retry list", exact: true });
+      await retryList.waitFor();
+      const oldRow = page.getByRole("button", { name: /Learner vs Visitor/ });
+      assert.equal(await oldRow.count(), 0, "stale archive row after replacement read failed");
       await assertNoReplay();
-      await openOrdinary();
+
+      await page.unroute(gameList);
+      await page.route(gameList, route => route.fulfill({ json: replacementRows }));
+      await retryList.click();
+      await chooseGame(page, /Learner vs New opponent/);
+      assert.equal(await oldRow.count(), 0, "replacement archive cannot reopen an old game");
       await author.waitFor();
+      await page.getByText("Position 0 of 2", { exact: true }).waitFor();
       await allGamesTab.click();
       assert.equal(await author.count(), 1, "ordinary replay remains open on the selected tab");
+      await page.unroute(gameList);
       requests.length = 0;
       await forksTab.click();
       const firstForkRead = () => requests.findIndex(url => url.pathname === "/api/games/forks");
