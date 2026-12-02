@@ -482,7 +482,7 @@ impl StagedOrder {
     ) -> Result<Option<Self>> {
         let capture_deadline = deadline.min(Instant::now() + super::READ_BUDGET);
         ensure!(Instant::now() < capture_deadline, Preparing);
-        let forecast = matches!(preparation, Preparation::Forecast(_));
+        let forecast = matches!(preparation, Preparation::Forecast(..));
         let reserve_key = key.to_owned();
         let Some((generation, revision)) = preparation.write(capture_deadline, move |db| {
             reserve(db, &reserve_key, true, forecast)
@@ -642,7 +642,10 @@ mod tests {
         let writer = crate::writer::Writer::start(Connection::open_in_memory()?, None)?;
         let (_running, stop) = tokio::sync::watch::channel(false);
         for (replacement, preparation) in [
-            (LaneReplacement::Opening(1), Preparation::Forecast(&writer)),
+            (
+                LaneReplacement::Opening(1),
+                Preparation::Forecast(&writer, None),
+            ),
             (
                 LaneReplacement::Due(1),
                 Preparation::Required(&writer, &stop),

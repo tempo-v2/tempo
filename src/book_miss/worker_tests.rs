@@ -252,7 +252,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
 }
 
 #[test]
-fn games_checkpoints_a_held_provider_after_the_http_runtime_stops() -> Result<()> {
+fn games_checkpoints_a_held_provider_after_the_launcher_runtime_stops() -> Result<()> {
     use std::io::Write;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -291,10 +291,6 @@ fn games_checkpoints_a_held_provider_after_the_http_runtime_stops() -> Result<()
         })
         .await?
     });
-    shutdown.send_replace(true);
-    book.context("Book worker did not start")?
-        .join()
-        .expect("Book worker panicked");
     drop(listener);
     drop(launcher);
     let mut provider = request?;
@@ -303,21 +299,32 @@ fn games_checkpoints_a_held_provider_after_the_http_runtime_stops() -> Result<()
     provider.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !games.is_finished() {
+    let read = Database::read(&database)?;
+    loop {
+        let saved: i64 = read.query_row(
+            "SELECT json_extract(cursor,'$.next') FROM jobs WHERE id=?1",
+            [job],
+            |row| row.get(0),
+        )?;
+        if saved == 1 {
+            break;
+        }
         ensure!(
             Instant::now() < deadline,
-            "Games did not finish its active turn"
+            "Games did not checkpoint its active turn"
         );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    shutdown.send_replace(true);
+    while !games.is_finished() {
+        ensure!(Instant::now() < deadline, "Games did not stop");
         std::thread::sleep(Duration::from_millis(10));
     }
     games
         .join()
-        .expect("Games worker panicked after HTTP shutdown");
-    let saved: (String, i64) = Database::read(&database)?.query_row(
-        "SELECT status,json_extract(cursor,'$.next') FROM jobs WHERE id=?1",
-        [job],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    assert_eq!(saved, ("queued".into(), 1));
+        .expect("Games worker panicked after launcher shutdown")?;
+    book.context("Book worker did not start")?
+        .join()
+        .expect("Book worker panicked");
     Ok(())
 }

@@ -62,7 +62,7 @@ impl<T> Admission<T> {
         let mut reply = std::pin::pin!(self.wait());
         tokio::select! {
             result = &mut reply => result,
-            _ = shutdown.wait_for(|stopping| *stopping) => {
+            _ = async { drop(shutdown.wait_for(|stopping| *stopping).await); } => {
                 if claim.compare_exchange(
                     WAITING_FOR_CLAIM, EXPIRED, Ordering::AcqRel, Ordering::Acquire
                 ).is_ok() {
@@ -86,32 +86,61 @@ struct Waiting {
     foreground: VecDeque<Proposal>,
     background: VecDeque<Proposal>,
     foreground_turns: usize,
+    closed: bool,
     forecast: Option<Proposal>,
 }
 type Mailbox = (Mutex<Waiting>, Condvar);
 
+struct Clients {
+    mailbox: Arc<Mailbox>,
+}
+
+impl Clients {
+    fn close(&self) {
+        let (lock, ready) = &*self.mailbox;
+        lock.lock().unwrap().closed = true;
+        ready.notify_one();
+    }
+}
+
+impl Drop for Clients {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 #[derive(Clone)]
-pub struct Writer(Arc<Mailbox>);
+pub struct Writer(Arc<Clients>);
 
 impl Writer {
     #[cfg(test)]
     pub(crate) fn queued_background(&self) -> usize {
-        self.0.0.lock().unwrap().background.len()
+        self.0.mailbox.0.lock().unwrap().background.len()
     }
 
-    pub fn start(mut db: Connection, ownership: Option<File>) -> Result<Self> {
+    #[cfg(test)]
+    pub fn start(db: Connection, ownership: Option<File>) -> Result<Self> {
+        Ok(Self::start_joinable(db, ownership)?.0)
+    }
+
+    pub fn start_joinable(
+        db: Connection,
+        ownership: Option<File>,
+    ) -> Result<(Self, std::thread::JoinHandle<()>)> {
         let mailbox = Arc::new((Mutex::new(Waiting::default()), Condvar::new()));
         let worker = mailbox.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("tempo-writer".into())
             .spawn(move || {
                 let _ownership = ownership;
+                let mut db = db;
                 let (lock, ready) = &*worker;
                 loop {
                     let proposal = {
                         let mut state = ready
                             .wait_while(lock.lock().unwrap(), |state| {
-                                state.foreground.is_empty()
+                                !state.closed
+                                    && state.foreground.is_empty()
                                     && state.background.is_empty()
                                     && state.forecast.is_none()
                             })
@@ -126,8 +155,10 @@ impl Writer {
                             state.foreground_turns =
                                 (state.foreground_turns + 1).min(FOREGROUND_TURNS);
                             state.foreground.pop_front().unwrap()
+                        } else if let Some(forecast) = state.forecast.take() {
+                            forecast
                         } else {
-                            state.forecast.take().unwrap()
+                            break;
                         }
                     };
                     // Do not let shutdown complete between observing the
@@ -148,7 +179,13 @@ impl Writer {
                     (proposal.apply)(&mut db, claimed);
                 }
             })?;
-        Ok(Self(mailbox))
+        Ok((Self(Arc::new(Clients { mailbox })), thread))
+    }
+
+    /// Close delivery after producers stop. Already admitted proposals still
+    /// resolve according to their ordinary claim deadline and cancellation.
+    pub fn close(&self) {
+        self.0.close();
     }
 
     pub fn submit<T: Send + 'static>(
@@ -174,8 +211,11 @@ impl Writer {
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<Admission<T>> {
         let (send, receive) = oneshot::channel();
-        let (lock, ready) = &*self.0;
+        let (lock, ready) = &*self.0.mailbox;
         let mut state = lock.lock().unwrap();
+        let running = shutdown.as_ref().map(watch::Receiver::borrow);
+        ensure!(!state.closed, "Tempo writer has stopped");
+        ensure!(!running.as_ref().is_some_and(|stop| **stop), Unavailable);
         state
             .foreground
             .retain(|proposal| proposal.claim.load(Ordering::Acquire) != EXPIRED);
@@ -195,7 +235,7 @@ impl Writer {
         let proposal = Proposal {
             deadline,
             claim: claim.clone(),
-            shutdown,
+            shutdown: shutdown.clone(),
             apply: Box::new(move |db, timely| {
                 let result = if timely {
                     apply(db)
@@ -211,6 +251,7 @@ impl Writer {
             state.foreground.push_back(proposal);
         }
         ready.notify_one();
+        drop(running);
         Ok(Admission {
             deadline,
             claim,
@@ -222,15 +263,22 @@ impl Writer {
     pub fn forecast<T: Send + 'static>(
         &self,
         deadline: Instant,
+        shutdown: Option<&watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let deadline = deadline.min(Instant::now() + WAIT_LIMIT);
         let claim = Arc::new(AtomicU8::new(WAITING_FOR_CLAIM));
         let (send, reply) = oneshot::channel();
         {
-            let (lock, ready) = &*self.0;
+            let (lock, ready) = &*self.0.mailbox;
             let mut state = lock.lock().unwrap();
-            ensure!(Instant::now() < deadline, Unavailable);
+            let stopping = shutdown.map(watch::Receiver::borrow);
+            ensure!(
+                !state.closed
+                    && Instant::now() < deadline
+                    && !stopping.as_ref().is_some_and(|stopped| **stopped),
+                Unavailable
+            );
             ensure!(
                 state
                     .forecast
@@ -241,7 +289,7 @@ impl Writer {
             state.forecast = Some(Proposal {
                 deadline,
                 claim: claim.clone(),
-                shutdown: None,
+                shutdown: shutdown.cloned(),
                 apply: Box::new(move |db, timely| {
                     let _ = send.send(if timely {
                         apply(db)
@@ -252,17 +300,19 @@ impl Writer {
             });
             ready.notify_one();
         }
-        tokio::runtime::Handle::current().block_on(
-            Admission {
-                deadline,
-                claim,
-                reply,
-            }
-            .wait(),
-        )
+        let admission = Admission {
+            deadline,
+            claim,
+            reply,
+        };
+        let runtime = tokio::runtime::Handle::current();
+        match shutdown {
+            Some(stop) => runtime.block_on(admission.wait_until_shutdown(stop.clone())),
+            None => runtime.block_on(admission.wait()),
+        }
     }
 
-    /// The Games worker uses the service timer while waiting for admission.
+    /// The Games worker uses its own timer while waiting for admission.
     /// A claimed transaction resolves before the caller can retry.
     pub fn background_until<T: Send + 'static>(
         &self,
@@ -371,7 +421,7 @@ mod tests {
             })
         });
         tokio::time::timeout(WAIT_LIMIT, async {
-            let (mailbox, _) = &*writer.0;
+            let (mailbox, _) = &*writer.0.mailbox;
             while mailbox.lock().unwrap().background.is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -441,6 +491,45 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn claimed_write_wait_does_not_hold_the_shutdown_watch() -> Result<()> {
+        use std::{future::Future, task::Poll};
+
+        let writer = Writer::start(Connection::open_in_memory()?, None)?;
+        let (shutdown, signal) = watch::channel(false);
+        let (claimed, entered) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let admission = writer.submit_before(
+            true,
+            Instant::now() + WAIT_LIMIT,
+            Some(signal.clone()),
+            move |_| {
+                claimed.send(()).unwrap();
+                gate.recv()?;
+                Ok(())
+            },
+        )?;
+        entered.await?;
+        shutdown.send_replace(true);
+
+        let mut waiting = std::pin::pin!(admission.wait_until_shutdown(signal));
+        let still_waiting =
+            std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx).is_pending())).await;
+
+        let (published, notification) = oneshot::channel();
+        let notify = std::thread::spawn(move || {
+            shutdown.send_replace(true);
+            let _ = published.send(());
+        });
+        let signalled = tokio::time::timeout(WAIT_LIMIT, notification).await;
+        release.send(())?;
+        waiting.await?;
+        notify.join().unwrap();
+        assert!(still_waiting, "Shutdown must wait for the claimed write");
+        assert!(signalled.is_ok(), "Claimed write held the shutdown watch");
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues() -> Result<()>
     {
@@ -457,13 +546,13 @@ mod tests {
         let (event, mut order) = tokio::sync::mpsc::unbounded_channel();
         let forecast_event = event.clone();
         let optional = tokio::task::spawn_blocking(move || {
-            optional_writer.forecast(Instant::now() + WAIT_LIMIT, move |_| {
+            optional_writer.forecast(Instant::now() + WAIT_LIMIT, None, move |_| {
                 forecast_event.send("forecast")?;
                 Ok(())
             })
         });
         tokio::time::timeout(Duration::from_secs(1), async {
-            while writer.0.0.lock().unwrap().forecast.is_none() {
+            while writer.0.mailbox.0.lock().unwrap().forecast.is_none() {
                 tokio::task::yield_now().await;
             }
         })
