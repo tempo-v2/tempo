@@ -887,11 +887,11 @@ mod tests {
             atomic::{AtomicUsize, Ordering::Relaxed},
         };
 
-        fn measure(noise: usize, migrate: bool) -> Result<usize> {
+        fn measure(noise: usize, predecessor: Option<i32>) -> Result<usize> {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("answer.sqlite3");
-            let mut db = if migrate {
-                db::Database::predecessor(&path, 50)?
+            let mut db = if let Some(version) = predecessor {
+                db::Database::predecessor(&path, version)?
             } else {
                 db::Database::init(&path)?
             };
@@ -936,13 +936,14 @@ mod tests {
                 [&day],
             )?;
             tx.commit()?;
-            if migrate {
+            if predecessor.is_some() {
                 drop(db);
                 db::Database::migrate_games(&path)?;
                 db = db::Database::init(&path)?;
                 assert_eq!(study_store::current(&db)?.unwrap().attempt, issued.attempt);
             }
 
+            assert_eq!(db::Database::version(&db)?, 52);
             let steps = Arc::new(AtomicUsize::new(0));
             let measured = steps.clone();
             db.progress_handler(
@@ -982,10 +983,10 @@ mod tests {
             Ok(steps.load(Relaxed))
         }
 
-        for migrate in [false, true] {
-            let small = measure(0, migrate)?;
-            let large = measure(10_000, migrate)?;
-            let schema = if migrate { "50→51" } else { "fresh 51" };
+        for (predecessor, schema) in [(None, "fresh 52"), (Some(50), "50→52"), (Some(51), "51→52")]
+        {
+            let small = measure(0, predecessor)?;
+            let large = measure(10_000, predecessor)?;
             eprintln!(
                 "{schema} first Answer VM steps with 0 and 10,000 unpublished slots: {small}, {large}"
             );

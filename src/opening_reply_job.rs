@@ -1003,10 +1003,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn schema_51_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs() -> Result<()> {
+    async fn schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs() -> Result<()> {
+        for version in [50, 51] {
+            retained_queue_projection(version).await?;
+        }
+        Ok(())
+    }
+
+    async fn retained_queue_projection(version: i32) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("retained-reply-repair.sqlite3");
-        let mut predecessor = Database::predecessor(&path, 50)?;
+        let mut predecessor = Database::predecessor(&path, version)?;
         let original = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"]
             .map(String::from)
             .to_vec();
@@ -1088,7 +1095,7 @@ mod tests {
         let other_repertoire = unrelated_projection(&seed, &unrelated)?;
         assert_eq!(unrelated_projection(&seed, &withdrawn)?.0, 1);
         assert!(!queue_store::can_repeat(&seed, &withdrawn)?);
-        assert_eq!(db::Database::version(&seed)?, 50);
+        assert_eq!(db::Database::version(&seed)?, version);
         queue_store::requeue_corrected_opening(&seed, &replacement, false, now)?;
         while !queue_store::seed_batch(&mut seed)? {}
         drop(seed);
@@ -1098,6 +1105,7 @@ mod tests {
         Database::migrate_games(&path)?;
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, 52);
         assert_eq!(db::dataset(&db)?, dataset);
         assert_eq!(db::learning_snapshot(&db, &withdrawn)?, learning);
         assert!(
