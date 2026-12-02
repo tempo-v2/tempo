@@ -1,10 +1,12 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
-import { EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, usePendingLineEdit } from "./edit_opening.jsx";
+import {
+  EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, useLineEditStatus, usePendingLineEdit,
+} from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, fileText, readView, visibleRead } from "./api.js";
+import { api, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -331,7 +333,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [contextAttempt, setContextAttempt] = useState(0);
   useEffect(() => visibleRead(async signal => {
     try {
-      const context = await readView("context", signal);
+      const context = await readViewWithRetry("context", signal);
       if (!context?.dataset) throw new Error("Could not check the current Tempo profile.");
       setDataset(context.dataset);
       setContextFailure("");
@@ -359,19 +361,32 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const pendingRename = renameRecovery.entry;
   const lineEditBlocked = lineEditRecovery.kind !== "empty";
   const renameBlocked = renameRecovery.kind !== "empty";
+  const [retryingEdit, setRetryingEdit] = useState(false);
+  const [editStatusError, setEditStatusError] = useState("");
+  function finishRecoveredEdit(result, entry) {
+    const scope = result.repertoire;
+    notify(entry.name + " saved.");
+    setOpening(current => {
+      if (current?.id === entry.command.line_id || (scope && current?.repertoire_id === scope.id &&
+        current?.color === scope.color && entry.command.kind === "replace_reply")) return null;
+      return current;
+    });
+    refreshSavedRepertoire(scope);
+    onSaved();
+  }
+  const checkingEdit = useLineEditStatus(editing ? null : pendingEdit, {
+    onSaved: finishRecoveredEdit, onRejected: problem => setLineEditError(problem.message), onRead: setEditStatusError,
+    onMissing: () => setLineEditError("The save could not be found. Retry the original save."),
+  });
   async function retryLineEdit() {
-    const lineId = pendingEdit.command.line_id;
-    setBusy(true);
+    setRetryingEdit(true);
     setLineEditError("");
     try {
       const result = await deliverLineEdit(pendingEdit);
-      notify(pendingEdit.name + " saved.");
-      setOpening(current => current?.id === lineId ? null : current);
-      refreshSavedRepertoire(result.repertoire);
-      onSaved();
+      if (mounted.current && result.kind !== "pending") finishRecoveredEdit(result, pendingEdit);
     } catch (problem) {
-      setLineEditError(problem.message);
-    } finally { setBusy(false); }
+      if (mounted.current) setLineEditError(problem.message);
+    } finally { if (mounted.current) setRetryingEdit(false); }
   }
   function openEditor(line) {
     cancelSource();
@@ -402,8 +417,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     onSaved={updated => {
       notify(updated.name + " saved.");
       setEditing(null);
-      setOpening(updated);
-      setPly(updated.route.moves.length);
+      setOpening(updated.route ? updated : null);
+      if (updated.route) setPly(updated.route.moves.length);
       refreshSavedRepertoire(updated.repertoire);
       setSavedRevision(revision => revision + 1);
       onSaved();
@@ -512,8 +527,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       <button onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>}
     {lineEditRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved line edit recovery entry.{" "}
       <button onClick={() => retryLineEditCleanup(dataset)}>Retry line edit cleanup</button></p>}
-    {pendingEdit && <p role="status">Save confirmation pending for {pendingEdit.name}.{" "}
-      <button disabled={busy} onClick={retryLineEdit}>Retry save</button></p>}
+    {pendingEdit && <p role="status">{checkingEdit
+      ? (editStatusError ? "Could not check this save yet. Tempo will retry." : `Saving ${pendingEdit.name}…`)
+      : <>Save confirmation pending for {pendingEdit.name}.{" "}
+        <button disabled={retryingEdit} onClick={retryLineEdit}>Retry save</button></>}</p>}
     {selectedBook ? <>
       <div className="controls">
         <button onClick={() => browseRepertoire(null)}>All repertoires</button>

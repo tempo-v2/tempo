@@ -7,10 +7,16 @@ use super::{
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
     job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
-    queue, study, tactic_capture, tactic_import, tactic_worker_socket, uploads, writer,
+    opening_reply_job, queue, study, tactic_capture, tactic_import, tactic_worker_socket, uploads,
+    writer,
 };
 use anyhow::Result;
-use axum::{Json, extract::FromRef, response::IntoResponse};
+use axum::{
+    Json,
+    extract::FromRef,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use db::interactive::{Command, Query, commands, queries, study as study_storage};
 use serde::Serialize;
 use serde_json::Value;
@@ -29,6 +35,7 @@ pub(super) struct Runtime {
     writer: writer::Writer,
     staging: Option<uploads::Staging>,
     game_jobs: jobs::Admission,
+    opening_reply_worker: Option<opening_reply_job::Wake>,
     content_preparation: Arc<Semaphore>,
     games_upload_staging: Arc<Semaphore>,
     games_pgn_receive: Arc<Semaphore>,
@@ -52,12 +59,21 @@ impl Runtime {
             } else {
                 jobs::Admission::Unavailable
             },
+            opening_reply_worker: None,
             staging,
             content_preparation: Arc::new(Semaphore::new(2)),
             games_upload_staging: Arc::new(Semaphore::new(2)),
             games_pgn_receive: Arc::new(Semaphore::new(1)),
             tactics_pgn_receive: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    pub(super) fn with_opening_reply_worker(
+        mut self,
+        worker: Option<opening_reply_job::Wake>,
+    ) -> Self {
+        self.opening_reply_worker = worker;
+        self
     }
 
     pub(super) fn with_games_worker(mut self, ready: tokio::sync::watch::Receiver<bool>) -> Self {
@@ -171,6 +187,14 @@ impl OpeningForEdit {
     }
 }
 
+store_capability!(OpeningEditStatus, Query<opening_reply_job::Lookup, opening_reply_job::Status>, queries::opening_edit_status, database);
+
+impl OpeningEditStatus {
+    pub(super) async fn read(&self, input: opening_reply_job::Lookup) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(Repertoires, Query<(String, String), Vec<catalog::Repertoire>>, queries::repertoires, database);
 
 impl Repertoires {
@@ -222,6 +246,9 @@ impl RenameRepertoire {
 
 pub(super) struct EditOpeningOperation {
     save: Command<crate::opening_edit::Prepared, Value>,
+    replace:
+        Command<(crate::opening_reply_edit::ReplaceReply, bool), opening_reply_job::Submission>,
+    worker: Option<opening_reply_job::Wake>,
     source: commands::EditOpeningPreparation,
     content_preparation: Arc<Semaphore>,
 }
@@ -230,26 +257,78 @@ impl FromRef<App> for EditOpeningOperation {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::edit_opening(app.writer.clone()),
+            replace: commands::replace_opening_reply(app.writer.clone()),
+            worker: app.opening_reply_worker.clone(),
             source: commands::EditOpeningPreparation::new(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
         }
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum OpeningEditInput {
+    Current(OpeningEdit),
+    Predecessor(crate::opening_edit::Edit),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum OpeningEdit {
+    EditRoute(crate::opening_edit::Edit),
+    ReplaceReply(crate::opening_reply_edit::ReplaceReply),
+}
+
 impl EditOpeningOperation {
-    pub(super) async fn edit_opening(self, input: crate::opening_edit::Edit) -> ApiResult {
-        let prepared = prepare(
-            &self.content_preparation,
-            || ApiError(writer::Unavailable.into()),
-            move || self.source.execute(input),
-        )
-        .await?;
-        let scope = serde_json::json!(prepared.repertoire_scope());
-        let mut receipt = self.save.execute(prepared).await.map_err(ApiError)?;
-        if let Some(fields) = receipt.as_object_mut() {
-            fields.insert("repertoire".into(), scope);
+    pub(super) async fn edit_opening(self, input: OpeningEditInput) -> Result<Response, ApiError> {
+        let busy = || ApiError(writer::Unavailable.into());
+        match input {
+            OpeningEditInput::Predecessor(input) => {
+                let receipt = prepare(&self.content_preparation, busy, move || {
+                    self.source.replay_predecessor(input)
+                })
+                .await?;
+                Ok(Json(receipt).into_response())
+            }
+            OpeningEditInput::Current(OpeningEdit::EditRoute(input)) => {
+                let prepared = prepare(&self.content_preparation, busy, move || {
+                    self.source.execute(input)
+                })
+                .await?;
+                let repertoire = serde_json::json!(prepared.repertoire_scope());
+                let mut receipt = self.save.execute(prepared).await.map_err(ApiError)?;
+                if let Some(fields) = receipt.as_object_mut() {
+                    fields.insert("repertoire".into(), repertoire);
+                }
+                Ok(Json(receipt).into_response())
+            }
+            OpeningEditInput::Current(OpeningEdit::ReplaceReply(input)) => {
+                let worker = self.worker.filter(opening_reply_job::Wake::ready);
+                let reply = self
+                    .replace
+                    .execute((input, worker.is_some()))
+                    .await
+                    .map_err(ApiError)?;
+                Ok(match reply {
+                    opening_reply_job::Submission::Pending(command) => {
+                        if let Some(worker) = worker {
+                            worker.notify();
+                        }
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({"kind":"pending", "command":command})),
+                        )
+                            .into_response()
+                    }
+                    opening_reply_job::Submission::Saved(receipt) => Json(receipt).into_response(),
+                    opening_reply_job::Submission::Failed { code, error } => (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"code":code, "error":error})),
+                    )
+                        .into_response(),
+                })
+            }
         }
-        command_json(receipt)
     }
 }
 

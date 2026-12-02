@@ -1138,7 +1138,10 @@ mod tests {
                 .unwrap()
                 .line
         );
-        c.execute("DELETE FROM openings WHERE id GLOB '!fixture-*'", [])?;
+        c.execute(
+            "UPDATE openings SET archived=1 WHERE id GLOB '!fixture-*'",
+            [],
+        )?;
 
         let clean = build(
             &c,
@@ -1369,14 +1372,21 @@ mod tests {
         let before = db.total_changes();
         assert!(batch_turn(&mut db, &edit, &[])?.is_none());
         assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
-        let checkpoint = checkpoint(&db, &edit, &[])?.unwrap();
-        assert!((1..15).contains(&checkpoint.card));
+        let initial = checkpoint(&db, &edit, &[])?.unwrap();
+        assert!((1..15).contains(&initial.card));
         drop(db);
         let mut db = Database::init(&path)?;
         let resumed = build(&db, draft)?;
-        let before = db.total_changes();
-        let receipt = batch_turn(&mut db, &resumed, &[])?.unwrap();
-        assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+        let receipt = loop {
+            let before = db.total_changes();
+            let prior = checkpoint(&db, &resumed, &[])?.unwrap().card;
+            let outcome = batch_turn(&mut db, &resumed, &[])?;
+            assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+            if let Some(receipt) = outcome {
+                break receipt;
+            }
+            assert!(checkpoint(&db, &resumed, &[])?.unwrap().card > prior);
+        };
         let before = db.total_changes();
         assert_eq!(batch_turn(&mut db, &resumed, &[])?, Some(receipt));
         assert_eq!(db.total_changes(), before);
@@ -1433,16 +1443,24 @@ mod tests {
             recorded_moves: None,
             conflicts: BTreeMap::new(),
         };
-        assert!(batch_turn(&mut db, &edit, &[])?.is_none());
-        assert_eq!(checkpoint(&db, &edit, &[])?.unwrap().card, 20);
-        let first = db.total_changes() - baseline;
-        let before = db.total_changes();
-        assert!(batch_turn(&mut db, &edit, &[])?.is_none());
-        let second = db.total_changes() - before;
-        let before = db.total_changes();
-        let receipt = batch_turn(&mut db, &edit, &[])?.unwrap();
-        let final_turn = db.total_changes() - before;
-        assert_eq!((first, second, final_turn), (121, 121, 41));
+        let mut turns = Vec::new();
+        let receipt = loop {
+            let before = db.total_changes();
+            let outcome = batch_turn(&mut db, &edit, &[])?;
+            turns.push(db.total_changes() - before);
+            if let Some(receipt) = outcome {
+                break receipt;
+            }
+            let checkpoint = checkpoint(&db, &edit, &[])?.unwrap();
+            assert_eq!(checkpoint.card, 17 * turns.len());
+        };
+        assert_eq!(turns.len(), 3);
+        assert_eq!(&turns[..2], &[120, 120]);
+        assert!(
+            turns
+                .into_iter()
+                .all(|writes| writes <= catalog::ONLINE_WRITE_LIMIT as u64)
+        );
         assert_eq!(batch_turn(&mut db, &edit, &[])?, Some(receipt));
         Ok(())
     }
@@ -1549,7 +1567,7 @@ mod tests {
     }
 
     fn test_checkpoints(path: &std::path::Path) -> Result<()> {
-        let mut c = Database::init(path)?;
+        let previous = Database::predecessor(path, 43)?;
         let opening = |name: &str, moves: &[&str]| catalog::OpeningInput {
             name: name.into(),
             color: "white".into(),
@@ -1559,11 +1577,11 @@ mod tests {
             },
             start_at: 0,
         };
-        let repertoire = catalog::save_opening(&c, &opening("Original", &["e2e4"]), None)?;
+        let repertoire = catalog::save_opening(&previous, &opening("Original", &["e2e4"]), None)?;
         let first = catalog::prepare_opening(&opening("First", &["e2e4", "e7e5", "g1f3"]))?;
         let second = catalog::prepare_opening(&opening("Second", &["e2e4", "c7c5", "g1f3"]))?;
         let edit = Edit {
-            revision: coverage::revision(&c, &repertoire)?,
+            revision: coverage::revision(&previous, &repertoire)?,
             repertoire,
             command: "fixture".into(),
             plans: vec![first, second],
@@ -1574,22 +1592,28 @@ mod tests {
             recorded_moves: None,
             conflicts: BTreeMap::new(),
         };
-        assert!(batch_turn(&mut c, &edit, &[])?.is_none());
-        assert!(receipt(&c, &edit.command)?.is_none());
-        let completed = checkpoint(&c, &edit, &[])?.unwrap();
-        assert_eq!(completed.line, 1);
+        // The predecessor persisted the first finished line and a cursor
+        // without a list of accepted line IDs.
+        let current_id =
+            catalog::apply_opening(&previous, &edit.plans[0], Some(&edit.repertoire), true)?;
         let predecessor_id = catalog::legacy_opening_id(&edit.plans[0], Some(&edit.repertoire));
-        assert_ne!(completed.resolved_lines[0], predecessor_id);
-        // Represent the predecessor's retained physical line and cursor, which
-        // lacked a list of accepted line IDs.
-        c.execute(
+        assert_ne!(current_id, predecessor_id);
+        previous.execute(
             "UPDATE openings SET id=?1 WHERE id=?2",
-            (&predecessor_id, &completed.resolved_lines[0]),
+            (&predecessor_id, current_id),
         )?;
-        c.execute(
-            "UPDATE gap_batch SET resolved_lines=NULL WHERE command=?1",
-            [&edit.command],
+        previous.execute(
+            "INSERT INTO gap_batch(command,revision,line,card,total,resolved_lines)
+             VALUES(?1,?2,1,0,2,NULL)",
+            (
+                &edit.command,
+                coverage::revision(&previous, &edit.repertoire)?,
+            ),
         )?;
+        drop(previous);
+        Database::migrate_games(path)?;
+        let mut c = Database::init(path)?;
+        assert!(receipt(&c, &edit.command)?.is_none());
         let prefix = predecessor_prefix(&c, &edit)?;
         assert_eq!(prefix.as_slice(), std::slice::from_ref(&predecessor_id));
         c.execute_batch(

@@ -331,7 +331,8 @@ fn current_expected(db: &Connection, target: &MissTarget) -> Result<Expected> {
             "SELECT p.availability_version,p.schedule_version,
           EXISTS(SELECT 1 FROM learning WHERE card_id=p.card_id),c.authoring
          FROM prepared_queue p CROSS JOIN daily_clock c
-         WHERE p.card_id=?1 AND p.active=1 AND p.kind='opening'",
+         WHERE p.card_id=?1 AND p.active=1 AND p.kind='opening'
+           AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)",
             [&target.card_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?, r.get(3)?)),
         )

@@ -85,9 +85,9 @@ fn opening_page(
     let mut q = db.prepare_cached(&format!(
         "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,o.route,o.start_at,
                 coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=o.repertoire_id),0),(SELECT dataset FROM metadata)
-         FROM saved_opening_versions o CROSS JOIN repertoire_choices r
+         FROM authored_openings o CROSS JOIN repertoire_choices r
          ON r.repertoire_id=o.repertoire_id AND r.color=o.color
-         WHERE o.archived=0 AND o.id>?1{scope} ORDER BY o.id LIMIT 100",
+         WHERE o.id>?1{scope} ORDER BY o.id LIMIT 100",
     ))?;
     let parameters = match &repertoire {
         Some((id, color)) => &[after, id, color][..],
@@ -307,8 +307,8 @@ pub fn current_opening_reply(
     position: &str,
 ) -> Result<Option<CurrentOpeningReply>> {
     let mut query = db.prepare_cached(
-        "SELECT id,answer_version,quarantined,answers FROM cards
-         WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND opening_retired=0
+        "SELECT id,answer_version,quarantined,answers FROM current_opening_cards
+         WHERE repertoire_id=?1 AND position_id=?2
          ORDER BY quarantined LIMIT 1",
     )?;
     Ok(query
@@ -338,9 +338,8 @@ pub fn authored_reply_position(
 ) -> Result<Option<AuthoredReplyPosition>> {
     let row: Option<(String, String, String)> = db
         .query_row(
-            "SELECT fen,answers,answer_version FROM cards
-         WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND color=?3
-           AND opening_retired=0 AND quarantined=0",
+            "SELECT fen,answers,answer_version FROM current_opening_cards
+         WHERE repertoire_id=?1 AND position_id=?2 AND color=?3 AND quarantined=0",
             (repertoire, position, color),
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -455,7 +454,7 @@ pub fn reply_contexts_until(
         return Ok(found);
     }
     let mut query = db.prepare(
-        "SELECT route,start_at FROM authored_openings
+        "SELECT route,start_at FROM active_opening_routes
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
     let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
@@ -523,8 +522,12 @@ pub fn visit_game_review_routes(
 ) -> Result<bool> {
     const LINE_LIMIT: usize = 2_000;
     let mut query = db.prepare(
-        "SELECT CASE WHEN length(CAST(route AS BLOB))<=16384 THEN route END
-         FROM authored_openings WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
+        "SELECT CASE WHEN length(CAST(coalesce(o.canonical_route,o.route) AS BLOB))<=16384
+                    THEN coalesce(o.canonical_route,o.route) END
+         FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
+         ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+         CROSS JOIN openings o ON o.id=m.line
+         WHERE (h.repertoire,h.color)=(?1,?2) ORDER BY m.line LIMIT ?3",
     )?;
     let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
     let mut moves_left = 100_000usize;
@@ -605,9 +608,9 @@ pub fn branch_repertoire(db: &Connection, source: &str, color: &str) -> Result<S
     let (repertoire, saved_color): (String, String) = db
         .query_row(
             "SELECT a.repertoire_id,a.color FROM openings o
-             CROSS JOIN authored_openings a ON a.id=coalesce(o.alias_of,o.id)
+             CROSS JOIN active_opening_routes a ON a.id=coalesce(o.alias_of,o.id)
                AND a.repertoire_id=o.repertoire_id AND a.color=o.color
-             WHERE o.id=?1 AND o.archived=0",
+             WHERE o.id=?1 AND (o.alias_of IS NULL OR o.archived=0)",
             [source],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -630,10 +633,10 @@ impl std::fmt::Display for OverBudget {
 impl std::error::Error for OverBudget {}
 
 pub const ONLINE_WRITE_LIMIT: usize = 128;
-// Reply, prepared membership, availability stamp, queue revision and Coverage revision.
-pub const OPENING_REPLY_WRITES: usize = 5;
-// Authored line, line revision and daily opening revision.
-pub const OPENING_LINE_WRITES: usize = 3;
+// Reply, catalog membership, prepared membership, availability stamp, and revisions.
+pub const OPENING_REPLY_WRITES: usize = 6;
+// Route payload, catalog membership, line and daily revisions, and a restored label.
+pub const OPENING_LINE_WRITES: usize = 5;
 
 pub fn check_opening_write_budget(db: &Connection, before: u64) -> Result<()> {
     ensure!(
@@ -654,6 +657,7 @@ pub struct OpeningPlan {
     pub(crate) cards: Vec<OpeningCard>,
 }
 
+#[derive(Clone)]
 pub(crate) struct OpeningCard {
     ply: std::num::NonZeroU32,
     pub(crate) position: String,
@@ -870,7 +874,9 @@ impl OpeningCard {
 fn publishable_retirement(db: &Connection, card: &str) -> Result<Option<bool>> {
     let state = db
         .query_row(
-            "SELECT opening_retired,quarantined FROM cards WHERE id=?1",
+            "SELECT NOT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1),
+             coalesce((SELECT quarantined FROM current_opening_cards WHERE id=?1),quarantined)
+             FROM cards WHERE id=?1",
             [card],
             |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
         )
@@ -892,7 +898,7 @@ pub(super) fn publication_writes(db: &Connection, card: &str, budget: usize) -> 
     match retired {
         None => Ok(OPENING_REPLY_WRITES),
         Some(false) => Ok(0),
-        Some(true) => Ok(9 + crate::queue_store::cancellation_write_cost(db, card, budget)?),
+        Some(true) => Ok(15 + crate::queue_store::cancellation_write_cost(db, card, budget)?),
     }
 }
 
@@ -1046,7 +1052,7 @@ fn apply_opening_cards(
     for card in cards {
         let card_id = card.id(&repertoire);
         let prior = db.query_row(
-            "SELECT id,quarantined,answers FROM cards WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND opening_retired=0
+            "SELECT id,quarantined,answers FROM current_opening_cards WHERE repertoire_id=?1 AND position_id=?2
              ORDER BY quarantined LIMIT 1",
             params![repertoire,card.position],
             |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?,row.get::<_,String>(2)?)),
@@ -1100,7 +1106,8 @@ fn apply_opening_cards(
         let mut probe = db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM opening_reply_line WHERE card=?1 AND line=?2)",
         )?;
-        let mut writes = usize::from(finish_line) * OPENING_LINE_WRITES + usize::from(new_choice);
+        let mut writes =
+            usize::from(finish_line) * OPENING_LINE_WRITES + 2 * usize::from(new_choice);
         for (id, _) in pending.values() {
             writes += publication_writes(db, id, limit.saturating_sub(writes))?;
             ensure!(writes <= limit, OverBudget);
@@ -1122,29 +1129,28 @@ fn apply_opening_cards(
     }
     let before = db.total_changes();
     for (card_id, card) in pending.into_values() {
-        db.execute(
-            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version,context)
-             VALUES (?1,'opening',?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(id) DO UPDATE SET opening_retired=0 WHERE cards.opening_retired=1",
-            params![card_id,plan.name,plan.color,card.fen,card.position,card.answers,repertoire,card.version,card.context],
+        let reactivating = publishable_retirement(db, &card_id)? == Some(true);
+        if reactivating {
+            crate::db::withdraw_opening_miss(db, &card_id)?;
+            crate::queue_store::cancel(db, &card_id)?;
+        }
+        insert_reply_payload(
+            db,
+            &plan.name,
+            &plan.color,
+            &repertoire,
+            &card_id,
+            card,
+            false,
         )?;
+        if reactivating {
+            restore_reply_metadata(db, &card_id, &plan.name, &card.context)?;
+            crate::queue_store::activate_opening(db, &card_id)?;
+        }
     }
     membership(db, &id, &repertoire, cards)?;
     if finish_line {
-        db.execute(
-            "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?5)
-             ON CONFLICT(id) DO UPDATE SET archived=0 WHERE openings.archived=1",
-            params![
-                id,
-                repertoire,
-                plan.name,
-                plan.color,
-                plan.route,
-                plan.start_at,
-                plan.line_key,
-            ],
-        )?;
+        insert_line_payload(db, plan, &repertoire, &id, false)?;
     }
     if let Some(limit) = budget {
         ensure!(db.total_changes() - before <= limit as u64, OverBudget);
@@ -1162,6 +1168,85 @@ pub(crate) struct RepertoireScope {
 pub(crate) struct SavedOpening {
     pub(crate) id: String,
     pub(crate) repertoire: RepertoireScope,
+}
+
+pub(super) fn insert_reply_payload(
+    db: &Connection,
+    name: &str,
+    color: &str,
+    repertoire: &str,
+    id: &str,
+    card: &OpeningCard,
+    staging: bool,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version,context,opening_retired)
+         VALUES (?1,'opening',?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(id) DO UPDATE SET opening_retired=0
+         WHERE NOT excluded.opening_retired AND NOT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1)",
+        params![id,name,color,card.fen,card.position,card.answers,repertoire,card.version,card.context,staging],
+    )?;
+    Ok(())
+}
+
+pub(super) fn insert_line_payload(
+    db: &Connection,
+    plan: &OpeningPlan,
+    repertoire: &str,
+    id: &str,
+    staging: bool,
+) -> Result<()> {
+    if staging {
+        db.execute(
+            "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route,archived,draft_payload)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?5,1,1) ON CONFLICT(id) DO NOTHING",
+            params![id,repertoire,plan.name,plan.color,plan.route,plan.start_at,plan.line_key],
+        )?;
+        return Ok(());
+    }
+    let restoring = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM openings WHERE id=?1)
+           AND NOT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    db.execute(
+        "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route,archived)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?5,0)
+         ON CONFLICT(id) DO UPDATE SET archived=0
+         WHERE NOT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
+        params![id,repertoire,plan.name,plan.color,plan.route,plan.start_at,plan.line_key],
+    )?;
+    if restoring {
+        record_line_label(db, repertoire, id, &plan.name)?;
+    }
+    Ok(())
+}
+
+/// A fresh authoring intent gives a reactivated route its label. The archived
+/// payload's creation label and the previously authorized labels remain intact.
+fn record_line_label(db: &Connection, repertoire: &str, line: &str, name: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO opening_line_label(line,revision,name)
+         SELECT ?2,revision,?3 FROM opening_line_revision WHERE repertoire=?1",
+        (repertoire, line, name),
+    )?;
+    Ok(())
+}
+
+/// A reactivated version takes current display and context from its authoring
+/// intent. The original payload remains available for accepted attempts.
+fn restore_reply_metadata(db: &Connection, card: &str, title: &str, context: &str) -> Result<()> {
+    db.execute(
+        "UPDATE opening_catalog_reply AS m SET title=?2,context=?3
+         WHERE m.card=?1 AND (m.repertoire,m.color,m.generation)=(
+             SELECT repertoire,color,generation FROM opening_catalog_head
+             WHERE (repertoire,color)=(m.repertoire,m.color)
+         ) AND (coalesce(m.title,(SELECT title FROM cards WHERE id=?1)),
+                coalesce(m.context,(SELECT context FROM cards WHERE id=?1))) IS NOT (?2,?3)",
+        (card, title, context),
+    )?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1598,8 +1683,8 @@ pub fn comparison_reply_at(
     color: &str,
 ) -> Result<AuthoredReply> {
     let mut q = db.prepare_cached(
-        "SELECT answer_version,quarantined,answers FROM cards
-         WHERE kind='opening' AND opening_retired=0 AND repertoire_id=?1 AND position_id=?2
+        "SELECT answer_version,quarantined,answers FROM current_opening_cards
+         WHERE repertoire_id=?1 AND position_id=?2
            AND color=?3 ORDER BY quarantined LIMIT 1",
     )?;
     let row = q

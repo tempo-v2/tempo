@@ -515,9 +515,10 @@ fn snapshot_with_limit(
         reply_revision: catalog::authored_reply_revision(db, repertoire_id)?,
     };
     let mut query = db.prepare(
-        "SELECT fen,answers,answer_version FROM cards
-         WHERE kind='opening' AND opening_retired=0 AND quarantined=0 AND repertoire_id=?1 AND color=?2
-         ORDER BY position_id LIMIT ?3",
+        "SELECT c.fen,p.answers,p.answer_version FROM active_opening_position p
+         CROSS JOIN cards c ON c.id=p.id
+         WHERE (p.repertoire_id,p.color)=(?1,?2)
+         ORDER BY p.position_id LIMIT ?3",
     )?;
     let mut rows = query.query((repertoire_id, color, limit + 1))?;
     let mut replies = Vec::new();

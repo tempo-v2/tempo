@@ -2230,6 +2230,7 @@ const cases = [
       if (surface.mobile) return;
       const replaced = scenario.startsWith("replaced");
       const hasCurrent = !scenario.endsWith("empty");
+      const asynchronous = scenario === "same_empty";
       const activeDataset = replaced ? "replacement-edit-return-dataset" : dataset;
       const fen = new Chess().fen();
       const card = openingCard(fen, "teach");
@@ -2237,12 +2238,16 @@ const cases = [
       Object.assign(card.opening, { guide: "e2e4", edit_card: editCard });
       const line = { kind: "editable", id: "edited-line", dataset, revision: 3,
         name: "Saved line", color: "white", route: { fen, moves: ["e2e4"] }, start_at: 0, ply: 0 };
-      const edited = { dataset, line_id: line.id, revision: line.revision, moves: ["d2d4"] };
+      const edited = { kind: "replace_reply", dataset, line_id: line.id, revision: line.revision, ply: 0, movement: "d2d4" };
       const current = replaced ? { ...single(), dataset: activeDataset } : { ...card, legal: [],
         opening: { run: card.opening.run, repertoire_label: card.opening.repertoire_label,
           revision: 1, phase: "changed", index: 0, prompts: 2, role: null, assessment: null, feedback: null } };
       const saveAccepted = Promise.withResolvers();
       const releaseReceipt = Promise.withResolvers();
+      const firstStatus = Promise.withResolvers();
+      const editJob = "c".repeat(64);
+      const receipt = { id: line.id, revision: 4, requeued: 0 };
+      let published = false;
       const fixture = { card, counts: route => route.fulfill({ json: {
         dataset: fixture.contextDataset ?? dataset, day: "2026-12-01", new: 0, reviews: 0, preparing: false,
       } }), gets: {
@@ -2250,11 +2255,17 @@ const cases = [
           assert.deepEqual(Object.fromEntries(new URL(route.request().url()).searchParams), { dataset, card: editCard });
           return route.fulfill({ json: line });
         },
+        ...(asynchronous ? { "/api/openings/edit/status": route => {
+          assert.deepEqual(Object.fromEntries(new URL(route.request().url()).searchParams), { dataset, command: editJob });
+          firstStatus.resolve();
+          return route.fulfill({ json: published ? { kind: "saved", receipt } : { kind: "pending" } });
+        } } : {}),
       }, posts: {
         "/api/openings/edit": async route => {
           saveAccepted.resolve();
           await releaseReceipt.promise;
-          return route.fulfill({ json: { id: line.id, revision: 4, requeued: 0 } });
+          return asynchronous ? route.fulfill({ status: 202, json: { kind: "pending", command: editJob } })
+            : route.fulfill({ json: receipt });
         },
         "/api/study/opening-line": (route, intent) => {
           fixture.card = null;
@@ -2263,19 +2274,36 @@ const cases = [
         "/api/study/next": route => route.fulfill({ json: null }),
       } };
       await mounted(browser, surface, fixture, async ({ page, writes }) => {
-        await button(page, "Edit repertoire move").click();
+        const openEditor = button(page, "Edit repertoire move");
+        if (asynchronous) {
+          await openEditor.and(page.locator(":enabled")).waitFor();
+          await openEditor.press("Enter");
+        } else {
+          await openEditor.click();
+        }
         await page.getByLabel("Line moves").fill("1. d4");
-        await button(page, "Save and return to Study").click();
+        const save = button(page, "Save and return to Study");
+        if (asynchronous) await save.press("Enter");
+        else await save.click();
         await saveAccepted.promise;
         const journal = () => page.evaluate(dataset => localStorage.getItem("tempo-line-edit:" + dataset), dataset);
-        assert.deepEqual(JSON.parse(await journal()).command, edited);
+        const command = JSON.parse(await journal()).command;
+        assert.match(command.request, /^[a-f0-9-]{36}$/);
+        assert.deepEqual(command, { ...edited, request: command.request });
         // The save was accepted in its addressed dataset before the response
         // reached the browser. A replacement can already serve Current.
         fixture.contextDataset = activeDataset;
         fixture.card = hasCurrent ? current : null;
         releaseReceipt.resolve();
-        const saved = ["/api/openings/edit", edited];
+        const saved = ["/api/openings/edit", command];
         const next = ["/api/study/next", { dataset: activeDataset, after: null }];
+        if (asynchronous) {
+          await firstStatus.promise;
+          await status(page, "Saving the repertoire…").waitFor();
+          assert.deepEqual(writes, [saved], "Admission cannot return to Study before the final receipt");
+          assert.deepEqual(JSON.parse(await journal()).command, command);
+          published = true;
+        }
         if (replaced) {
           const stopped = page.getByRole("alert").filter({ hasText: "The edited dataset is no longer active." });
           const opened = hasCurrent ? button(page, "Reveal answer").and(page.locator(":enabled"))
@@ -2311,7 +2339,7 @@ const cases = [
           revision: 1, phase: "changed", index: 0, prompts: 2, role: null, assessment: null, feedback: null } });
       const first = teach(7, "a".repeat(64));
       const second = teach(8, "b".repeat(64));
-      const saved = ["/api/openings/edit", { dataset, line_id: "line-7", revision: 3, moves: ["d2d4"] }];
+      const edited = { kind: "replace_reply", dataset, line_id: "line-7", revision: 3, ply: 0, movement: "d2d4" };
       const leave = run => ["/api/study/opening-line", { dataset, run, revision: 1, action: { kind: "leave" } }];
       const next = ["/api/study/next", { dataset, after: null }];
       let nextCalls = 0;
@@ -2344,6 +2372,9 @@ const cases = [
         await button(page, "Save and return to Study").click();
         const notice = status(page, "Repertoire move saved.");
         await notice.waitFor();
+        const request = writes[0][1].request;
+        assert.match(request, /^[a-f0-9-]{36}$/);
+        const saved = ["/api/openings/edit", { ...edited, request }];
         await button(page, "Edit repertoire move").click();
         assert.deepEqual(writes, [saved, leave(7), next]);
         await page.getByRole("heading", { name: "Saved line 8" }).waitFor();
@@ -5001,6 +5032,15 @@ const cases = [
       assert.deepEqual(await boardGeometry(), edit);
       await page.keyboard.press("Enter");
       await chooserIn(editPane).waitFor({ state: "detached" });
+      const notation = editPane.getByLabel("Line moves");
+      await notation.fill("");
+      await notation.pressSequentially("1.a8=");
+      assert.equal(await notation.inputValue(), "1.a8=", "An incomplete promotion remains editable");
+      assert.ok(await button(page, "Save changes").isDisabled());
+      await notation.pressSequentially("Q+");
+      assert.equal(await notation.inputValue(), "1.a8=Q+");
+      await editPane.getByText("Every saved line that uses this reply will end after a8=Q+.", { exact: true }).waitFor();
+      assert.ok(await button(page, "Save changes").isEnabled());
       await editPane.getByRole("button", { name: "Cancel", exact: true }).click();
 
       await button(page, "All repertoires").click();

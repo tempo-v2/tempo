@@ -86,6 +86,9 @@ pub struct Applied {
 struct Content {
     card: String,
     version: String,
+    // Migration preserves the initial incarnation of every published reply.
+    #[serde(default)]
+    epoch: i64,
     position: String,
     answers: Vec<String>,
     introduced: bool,
@@ -117,13 +120,19 @@ fn rating(correct: bool) -> Rating {
     if correct { Rating::Good } else { Rating::Again }
 }
 
-fn read_content(db: &Connection, repertoire: &str, position: &str) -> Result<Option<Content>> {
+fn read_content(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    position: &str,
+) -> Result<Option<Content>> {
     let row = db
         .query_row(
             "SELECT c.id,c.answer_version,c.position_id,c.answers,
+             (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id),
              EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id)
-         FROM active_cards c WHERE c.kind='opening' AND c.repertoire_id=?1 AND c.position_id=?2",
-            (repertoire, position),
+         FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
+            (repertoire, color, position),
             |r| {
                 Ok((
                     r.get(0)?,
@@ -131,14 +140,16 @@ fn read_content(db: &Connection, repertoire: &str, position: &str) -> Result<Opt
                     r.get(2)?,
                     r.get::<_, String>(3)?,
                     r.get(4)?,
+                    r.get(5)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(card, version, position, answers, introduced)| {
+    row.map(|(card, version, position, answers, epoch, introduced)| {
         Ok(Content {
             card,
             version,
+            epoch,
             position,
             answers: serde_json::from_str(&answers)?,
             introduced,
@@ -153,6 +164,7 @@ fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route
     let row = db
         .query_row(
             "SELECT title,color,fen,position_id,repertoire_id,answer_version,answers,context,
+             (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id),
              EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id)
          FROM active_cards c WHERE id=?1 AND kind='opening'",
             [card],
@@ -166,13 +178,15 @@ fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
-                    r.get::<_, bool>(8)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, bool>(9)?,
                 ))
             },
         )
         .optional()?
         .ok_or(ContextUnavailable)?;
-    let (title, color, fen, position, repertoire, version, answers, context, introduced) = row;
+    let (title, color, fen, position, repertoire, version, answers, context, epoch, introduced) =
+        row;
     let context = context.ok_or(ContextUnavailable)?;
     ensure!(context.len() <= MAX_CONTEXT_BYTES, ContextUnavailable);
     let route: chess::Route = serde_json::from_str(&context).context(ContextUnavailable)?;
@@ -195,7 +209,7 @@ fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route
         let movement_text = chess::uci(movement);
         ensure!(&movement_text == input, ContextUnavailable);
         if chess::color_name(board.turn()) == color {
-            let fact = read_content(db, &repertoire, &chess::position_id(&board))?;
+            let fact = read_content(db, &repertoire, &color, &chess::position_id(&board))?;
             steps.push(session::Step {
                 fen: chess::fen(&board),
                 movement: movement_text,
@@ -238,6 +252,7 @@ fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route
     content.push(Some(Content {
         card: card.to_owned(),
         version,
+        epoch,
         position,
         answers,
         introduced,
@@ -532,13 +547,22 @@ fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
         .expect("target content");
     let row = db
         .query_row(
-            "SELECT answer_version,context FROM active_cards WHERE id=?1 AND kind='opening'",
+            "SELECT c.answer_version,c.context,
+                (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id)
+             FROM active_cards c WHERE c.id=?1 AND c.kind='opening'",
             [&run.target],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
         )
         .optional()?;
-    if !row.is_some_and(|(version, context)| {
+    if !row.is_some_and(|(version, context, epoch)| {
         version == target.version
+            && epoch == target.epoch
             && context.is_some_and(|context| chess::id(&[&context]) == run.exercise.context_version)
     }) {
         return Ok(false);
@@ -546,10 +570,16 @@ fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     let Some(issued) = &run.exercise.content[index] else {
         return Ok(true);
     };
-    let current = read_content(db, &run.exercise.repertoire, &issued.position)?;
+    let current = read_content(
+        db,
+        &run.exercise.repertoire,
+        &run.exercise.color,
+        &issued.position,
+    )?;
     Ok(current.is_some_and(|current| {
         current.card == issued.card
             && current.version == issued.version
+            && current.epoch == issued.epoch
             && current.answers == issued.answers
             && (!issued.introduced || current.introduced)
     }))

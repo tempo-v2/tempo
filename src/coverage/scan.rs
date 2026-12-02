@@ -115,7 +115,7 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
     let mut input = serde_json::to_vec(scan)?;
     input.pop(); // Extend the serialized scan object with its card array.
     input.extend_from_slice(br#","cards":["#);
-    let mut query=tx.prepare("SELECT id,fen,answers,quarantined FROM cards WHERE kind='opening' AND opening_retired=0 AND repertoire_id=?1 AND color=?2")?;
+    let mut query=tx.prepare("SELECT id,fen,answers,quarantined FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2")?;
     let mut rows = query.query((&scan.repertoire, &scan.color))?;
     while let Some(row) = rows.next()? {
         life.check()?;

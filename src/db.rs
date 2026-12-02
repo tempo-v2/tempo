@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 49;
+pub(crate) const SCHEMA: i32 = 50;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -71,13 +71,26 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=44).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=49).contains(&version), "Unsupported test predecessor");
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
         // the actual predecessor file for the stopped migration.
+        if version < 44 {
+            db.execute_batch(
+                &include_str!("opening_membership.sql")
+                    .replace("CREATE TABLE", "CREATE TEMP TABLE"),
+            )?;
+            db.execute_batch(
+                "CREATE TEMP VIEW saved_opening_versions AS
+                 SELECT id,archived FROM openings WHERE alias_of IS NULL;",
+            )?;
+        }
         db.execute_batch(
-            &include_str!("opening_membership.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"),
+            "CREATE TEMP VIEW current_opening_cards AS
+            SELECT * FROM cards WHERE kind='opening' AND opening_retired=0;
+            CREATE TEMP VIEW active_opening_routes AS
+            SELECT id,repertoire_id,color,route,start_at FROM authored_openings;",
         )?;
         Ok(db)
     }
@@ -172,6 +185,9 @@ impl Database {
         }
         if version >= 49 {
             db.execute_batch(include_str!("fork_review.sql"))?;
+        }
+        if version >= 50 {
+            upgrade_opening_catalog(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -328,7 +344,10 @@ impl Database {
             if version < 48 {
                 tx.execute_batch(include_str!("repertoire_names.sql"))?;
             }
-            tx.execute_batch(include_str!("fork_review.sql"))?;
+            if version < 49 {
+                tx.execute_batch(include_str!("fork_review.sql"))?;
+            }
+            upgrade_opening_catalog(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -410,6 +429,7 @@ impl Database {
         crate::game_pipeline::recover_capture_positions(&tx)?;
         tx.execute_batch(include_str!("repertoire_names.sql"))?;
         tx.execute_batch(include_str!("fork_review.sql"))?;
+        upgrade_opening_catalog(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -429,6 +449,12 @@ impl Database {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
+}
+
+fn upgrade_opening_catalog(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("opening_catalog.sql"))?;
+    db.execute_batch(include_str!("opening_reply_job.sql"))?;
+    Ok(())
 }
 
 fn upgrade_captured_tactic_retirement(db: &Connection) -> Result<()> {
@@ -491,6 +517,12 @@ pub fn has_opening_miss(db: &Connection, card: &str) -> Result<bool> {
         [card],
         |row| row.get(0),
     )?)
+}
+
+/// Remove outstanding work for the retired content version, preserving accepted assessments.
+pub(crate) fn withdraw_opening_miss(db: &Connection, card: &str) -> Result<()> {
+    db.execute("DELETE FROM opening_next_study_day WHERE card=?1", [card])?;
+    Ok(())
 }
 
 /// Discard only the addressed schedule. Accepted assessments are immutable.
@@ -655,6 +687,67 @@ mod tests {
     }
 
     #[test]
+    fn schema_48_repertoire_names_and_receipts_survive_catalog_upgrade() -> Result<()> {
+        use crate::{catalog, chess};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("repertoire-names");
+        let mut db = Database::predecessor(&path, 48)?;
+        let root = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Original line".into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into()],
+                },
+                start_at: 0,
+            },
+            None,
+        )?;
+        let previous_dataset = dataset(&db)?;
+        let rename = || {
+            (
+                root.clone(),
+                "white".to_owned(),
+                catalog::RenameRepertoire {
+                    dataset: previous_dataset.clone(),
+                    request: "9cd9c220a0c14a5684d50f74873ada3f".into(),
+                    revision: 0,
+                    name: "My repertoire".into(),
+                },
+            )
+        };
+        let accepted = serde_json::to_value(catalog::rename_repertoire(&mut db, rename())?)?;
+        assert_eq!(
+            accepted,
+            serde_json::json!({"status":"saved","name":"My repertoire","revision":1})
+        );
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, SCHEMA);
+        assert_eq!(dataset(&db)?, previous_dataset);
+        let book = catalog::repertoire(&db, &root, "white")?.expect("retained repertoire");
+        assert_eq!(
+            (book.example_line.as_str(), book.name_revision),
+            ("My repertoire", 1)
+        );
+        let lines = catalog::repertoire_lines(&db, &root, "white", "")?;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].name, "Original line");
+        assert_eq!(lines[0].repertoire_example, "My repertoire");
+        let writes = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(catalog::rename_repertoire(&mut db, rename())?)?,
+            accepted
+        );
+        assert_eq!(db.total_changes(), writes);
+        Ok(())
+    }
+
+    #[test]
     fn schema_46_capture_work_remains_addressable_after_archival_schema() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
@@ -682,7 +775,7 @@ mod tests {
 
     #[test]
     fn retained_archives_recover_only_verified_detector_roots_for_fork_review() -> Result<()> {
-        for version in [47, 48] {
+        for version in [47, 48, 49] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("predecessor.sqlite3");
             let db = Database::create(&path, version)?;
@@ -702,7 +795,38 @@ mod tests {
                    outcome,json_object('lines',json_array(json_object('first_move',best)))
             FROM fixtures;
         "#)?;
-            if version == 48 {
+            if version >= 49 {
+                // This predecessor already ran fork_review.sql. Its completed
+                // qualification published the verified move alongside evidence.
+                assert_eq!(
+                    db.execute(
+                        "UPDATE fork_findings SET verified_move='a1b3' WHERE ply IN (0,8,10)",
+                        [],
+                    )?,
+                    3
+                );
+            }
+            let retained_findings = |db: &Connection| -> Result<Vec<_>> {
+                Ok(db.prepare(
+                    "SELECT ply,detector_version,position_id,played_move,fen,roots,outcome,evidence
+                     FROM fork_findings WHERE game_id='game' ORDER BY ply",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+            };
+            let predecessor_findings = retained_findings(&db)?;
+            if version >= 48 {
                 db.execute_batch(
                     "
                 INSERT INTO repertoire_choices(repertoire_id,color,example_line,name_revision)
@@ -715,6 +839,17 @@ mod tests {
             drop(db);
             Database::migrate_games(&path)?;
             let mut db = Database::read(&path)?;
+            assert_eq!(retained_findings(&db)?, predecessor_findings);
+            let verified = db
+                .prepare(
+                    "SELECT verified_move FROM fork_findings WHERE game_id='game' ORDER BY ply",
+                )?
+                .query_map([], |row| row.get::<_, Option<String>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                verified.iter().map(Option::as_deref).collect::<Vec<_>>(),
+                [Some("a1b3"), None, None, None, Some("a1b3"), Some("a1b3")]
+            );
             let response = serde_json::to_value(crate::games::fork_review::browse(
                 &mut db,
                 serde_json::from_value(serde_json::json!({"dataset":dataset,"verified":true}))?,
@@ -733,8 +868,8 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [(0, "a1b3"), (8, "a1b3"), (10, "a1b3")]
             );
-            assert_eq!(Database::version(&db)?, 49);
-            if version == 48 {
+            assert_eq!(Database::version(&db)?, SCHEMA);
+            if version >= 48 {
                 let retained_name = db.query_row(
                 "SELECT name,revision FROM repertoire_name_receipts WHERE request='rename-receipt'",
                 [], |row| Ok((row.get::<_, String>(0)?,row.get::<_, i64>(1)?)),

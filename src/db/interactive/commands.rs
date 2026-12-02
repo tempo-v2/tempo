@@ -93,7 +93,10 @@ impl EditOpeningPreparation {
         &self,
         input: crate::opening_edit::Edit,
     ) -> Result<crate::opening_edit::Prepared> {
-        input.prepare(&db::Database::read(&self.0)?)
+        input.prepare_route(&db::Database::read(&self.0)?)
+    }
+    pub(crate) fn replay_predecessor(&self, input: crate::opening_edit::Edit) -> Result<Value> {
+        input.replay_predecessor(&db::Database::read(&self.0)?)
     }
 }
 
@@ -102,6 +105,13 @@ command!(
     crate::opening_edit::Prepared,
     Value,
     crate::opening_edit::apply
+);
+
+command!(
+    replace_opening_reply,
+    (crate::opening_reply_edit::ReplaceReply, bool),
+    crate::opening_reply_job::Submission,
+    |db, (input, available)| crate::opening_reply_job::submit(db, input, available)
 );
 
 pub(crate) struct OpeningSave {
