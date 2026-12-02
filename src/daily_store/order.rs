@@ -104,7 +104,29 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
-fn read_lane(db: &Connection, day: &Day, kind: &str, review: bool) -> Result<VecDeque<Entry>> {
+fn charge_capture(row: &rusqlite::Row<'_>, remaining: &mut usize) -> Result<()> {
+    use rusqlite::types::ValueRef;
+
+    let bytes = |column| match row.get_ref(column) {
+        Ok(ValueRef::Text(value)) => Ok(value.len()),
+        _ => Err(anyhow::anyhow!("Invalid prepared Queue identity")),
+    };
+    let cost = std::mem::size_of::<Pending>() + bytes(0)? + bytes(1)?;
+    ensure!(
+        cost <= *remaining,
+        "Study order capture exceeds its byte budget"
+    );
+    *remaining -= cost;
+    Ok(())
+}
+
+fn read_lane(
+    db: &Connection,
+    day: &Day,
+    kind: &str,
+    review: bool,
+    remaining: &mut usize,
+) -> Result<VecDeque<Entry>> {
     let (sql, generation) = if review {
         (
             "SELECT d.card_id,d.kind,p.availability_version,p.schedule_version
@@ -121,10 +143,14 @@ fn read_lane(db: &Connection, day: &Day, kind: &str, review: bool) -> Result<Vec
             AND p.availability_version=n.availability_version ORDER BY n.ordinal,n.card_id LIMIT ?4",
             Some(day.head(kind)))
     };
-    Ok(db
-        .prepare_cached(sql)?
-        .query_map((&day.key, kind, generation, WINDOW + 1), row)?
-        .collect::<rusqlite::Result<_>>()?)
+    let mut statement = db.prepare_cached(sql)?;
+    let mut rows = statement.query((&day.key, kind, generation, WINDOW + 1))?;
+    let mut entries = VecDeque::new();
+    while let Some(value) = rows.next()? {
+        charge_capture(value, remaining)?;
+        entries.push_back(row(value)?);
+    }
+    Ok(entries)
 }
 
 fn capture(
@@ -154,7 +180,10 @@ fn capture(
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let pending = db.prepare_cached(
+    // Charge text before copying it out of SQLite. All five streams share
+    // this budget, including alternate lane captures for rank publication.
+    let mut remaining = super::CAPTURE_BYTES - std::mem::size_of::<Input>() - key.len();
+    let mut pending_stmt = db.prepare_cached(
         "SELECT q.card_id,q.kind,p.availability_version,p.schedule_version,q.available_after,
           EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
           EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
@@ -166,13 +195,30 @@ fn capture(
          CROSS JOIN prepared_queue p ON p.card_id=q.card_id
          WHERE p.active=1 AND p.availability_version=q.availability
          ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7",
-    )?.query_map((&day.key,day.due_head,day.opening_head,day.tactic_head,work.openings,work.tactics,WINDOW+1), |r| {
-        let mut entry = row(r)?;
-        entry.pending_after = r.get(4)?;
-        entry.pending_accepted_at = r.get(7)?;
-        entry.obligation = r.get(8)?;
-        Ok(Pending { entry, after:r.get(4)?, review:r.get(5)?, intro:r.get(6)? })
-    })?.collect::<rusqlite::Result<_>>()?;
+    )?;
+    let mut pending_rows = pending_stmt.query((
+        &day.key,
+        day.due_head,
+        day.opening_head,
+        day.tactic_head,
+        work.openings,
+        work.tactics,
+        WINDOW + 1,
+    ))?;
+    let mut pending = VecDeque::new();
+    while let Some(value) = pending_rows.next()? {
+        charge_capture(value, &mut remaining)?;
+        let mut entry = row(value)?;
+        entry.pending_after = value.get(4)?;
+        entry.pending_accepted_at = value.get(7)?;
+        entry.obligation = value.get(8)?;
+        pending.push_back(Pending {
+            entry,
+            after: value.get(4)?,
+            review: value.get(5)?,
+            intro: value.get(6)?,
+        });
+    }
     Ok(Some(Input {
         revision,
         key: key.to_owned(),
@@ -183,17 +229,17 @@ fn capture(
         introductions: work.introductions,
         lanes_ready: day.due_head.is_some() && !work.openings_pending && !work.tactics_pending,
         review: [
-            read_lane(db, &day, "opening", true)?,
-            read_lane(db, &day, "tactic", true)?,
+            read_lane(db, &day, "opening", true, &mut remaining)?,
+            read_lane(db, &day, "tactic", true, &mut remaining)?,
         ],
         intro: [
             if work.openings {
-                read_lane(db, &day, "opening", false)?
+                read_lane(db, &day, "opening", false, &mut remaining)?
             } else {
                 VecDeque::new()
             },
             if work.tactics {
-                read_lane(db, &day, "tactic", false)?
+                read_lane(db, &day, "tactic", false, &mut remaining)?
             } else {
                 VecDeque::new()
             },
