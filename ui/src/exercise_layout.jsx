@@ -108,13 +108,17 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
       cancelAnimationFrame(formFitFrame.current);
       formFitFrame.current = 0;
     };
-  }, [align, fitBoard, viewportPaused, viewportRevision]);
+  }, [align, desktop, fitBoard, viewportPaused, viewportRevision]);
 
+  const heading = top && <div className="study-top" ref={topRef}>{top}</div>;
+  const contextBlock = context && <div className="study-context" ref={contextRef}>{context}</div>;
   return <section className={top ? "study study-main" : "study"} aria-label={label}>
+    {!desktop && heading}
+    {!desktop && contextBlock}
     <div className="study-board" ref={boardRef}>{board}</div>
     <div className="study-detail" ref={detailRef} tabIndex={desktop ? 0 : undefined} role="region" aria-label={label + " details"}>
-      {top && <div className="study-top" ref={topRef}>{top}</div>}
-      {context && <div className="study-context" ref={contextRef}>{context}</div>}
+      {desktop && heading}
+      {desktop && contextBlock}
       <div className="study-panel">{children}</div>
       {boardNote && <div className="study-board-note">{boardNote}</div>}
     </div>
