@@ -325,16 +325,3 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
   align-items: center;
   gap: 0.5rem;
 }
-
-@media (min-width: 761px) and (not ((pointer: coarse) and (max-height: 500px))) {
-  .split > :first-child {
-    display: flex;
-    flex-direction: column;
-  }
-  .split > :first-child > .board-shell {
-    flex: none;
-    order: -1;
-    width: min(100%, 570px, max(4rem, calc(100cqh - 9rem)));
-  }
-  .split > :first-child > .moves { min-height: 2rem; }
-}

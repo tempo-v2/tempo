@@ -304,6 +304,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setEditing(line);
   }
   const { desktop, ref: details } = useBoardDetails(opening?.id ?? creating);
+  const [controlsTarget, setControlsTarget] = useState(null);
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     onReload={() => { setEditing(null); setOpening(null); list.load(); }}
     onSaved={updated => {
@@ -330,32 +331,38 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     </li>)}</ul>
     <More list={list} />
   </section>;
+  const draftControls = <div className="controls">
+    <button disabled={draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
+    <button onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new"); setNotice(""); }}>Start over</button>
+    <span>{draft.moves.length - draft.start_at} continuation plies</span>
+  </div>;
   return <section aria-label="Openings"><h1>Openings</h1>
     {!showGameDraft && !(desktop && (opening || creating)) && savedLines}
     {showGameDraft && !desktop && <h2 tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
     {(opening || creating) && <div className="split">
       <div>
         {opening ? <>{!desktop && <h2>{opening.name}</h2>}
-          <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly} />
-          <div className="controls">
-            <button className="primary" disabled={Boolean(pendingEdit)} onClick={() => openEditor(opening)}>Edit line</button>
-            <button onClick={() => addLine(opening)}>Add a line</button>
-            <button onClick={() => addLine(opening, ply)}>Branch here</button>
-          </div>
+          <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly}
+            controlsTarget={desktop ? controlsTarget : null}>
+            <div className="controls">
+              <button className="primary" disabled={Boolean(pendingEdit)} onClick={() => openEditor(opening)}>Edit line</button>
+              <button onClick={() => addLine(opening)}>Add a line</button>
+              <button onClick={() => addLine(opening, ply)}>Branch here</button>
+            </div>
+          </Replay>
         </> : <>
           <ChessBoard game={game} legal={legal} orientation={color} identity="opening-editor"
+            promotionTarget={desktop ? controlsTarget : null}
             onRejectedMove={() => sounds.play("illegal")}
             onMove={appendMove} />
-          <div className="controls">
-            <button disabled={draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
-            <button onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new"); setNotice(""); }}>Start over</button>
-            <span>{draft.moves.length - draft.start_at} continuation plies</span>
-          </div>
+          {!desktop && draftControls}
         </>}
       </div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Opening details">
         {desktop && opening && <h2>{opening.name}</h2>}
         {desktop && showGameDraft && <h2 tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
+        {desktop && <div ref={setControlsTarget} />}
+        {desktop && !opening && draftControls}
         {!opening && <form onSubmit={save}>
           <label>Repertoire<select required value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
             const next = e.target.value;
@@ -437,6 +444,7 @@ function TacticLibrary({ openGame, sounds, captured }) {
   const list = useList("tactics");
   const [problem, setProblem] = useState(captured);
   const { desktop, ref: details } = useBoardDetails(problem?.id);
+  const [controlsTarget, setControlsTarget] = useState(null);
   const [ply, setPly] = useState(0);
   const load = list.load;
   const lastCapture = useRef(captured);
@@ -452,14 +460,19 @@ function TacticLibrary({ openGame, sounds, captured }) {
     <div className="split">
       <div>{problem && <>
         {!desktop && <h2>{problem.name}</h2>}
-        <Replay sounds={sounds} route={problem.route} color={position(problem.route, 0).turn() === "w" ? "white" : "black"} ply={ply} onPly={setPly} />
-        {problem.source_url && <a href={problem.source_url} target="_blank" rel="noreferrer">
-          {problem.source_url.startsWith("https://lichess.org/") ? "Open on Lichess" : "Open on Chess.com"}
-        </a>}
-        {openGame && problem.source_game && <button onClick={() => openGame(problem.source_game, problem.source_ply)}>View source game</button>}
+        <Replay sounds={sounds} route={problem.route} color={position(problem.route, 0).turn() === "w" ? "white" : "black"} ply={ply} onPly={setPly}
+          controlsTarget={desktop ? controlsTarget : null}>
+          {problem.source_url && <a href={problem.source_url} target="_blank" rel="noreferrer">
+            {problem.source_url.startsWith("https://lichess.org/") ? "Open on Lichess" : "Open on Chess.com"}
+          </a>}
+          {openGame && problem.source_game && <button onClick={() => openGame(problem.source_game, problem.source_ply)}>View source game</button>}
+        </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Puzzle details">
-        {desktop && problem && <h2>{problem.name}</h2>}
+        {desktop && problem && <>
+          <h2>{problem.name}</h2>
+          <div ref={setControlsTarget} />
+        </>}
         <h2>Puzzle library</h2>
         {!list.rows.length && <p>No puzzles saved yet.</p>}
         <ul className="items">{list.rows.map((row) => <li key={row.id}>

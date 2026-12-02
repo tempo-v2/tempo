@@ -4705,6 +4705,93 @@ const cases = [
       }
     });
   }],
+  ["drill_promotion_uses_available_layout", async (browser, surface) => {
+    const fen = "7k/P7/8/8/8/8/8/7K w - - 0 1";
+    await mounted(browser, surface, { card: single(), gets: {
+      "/api/openings/repertoires": route => route.fulfill({ json: [
+        { id: 12, color: "white", example_line: "Promotion practice" },
+      ] }),
+    }, posts: {
+      "/api/drill/start": (route, intent) => route.fulfill({ json: {
+        session_id: intent.session_id, incarnation: 1, revision: 0,
+        fen, color: "white", status: "playing",
+        legal_moves: ["a7a8q", "a7a8r", "a7a8b", "a7a8n"],
+      } }),
+    } }, async ({ page, writes }) => {
+      if (!surface.mobile) await page.setViewportSize({ width: 761, height: 390 });
+      await button(page, "Drill").click();
+      await button(page, "Promotion practice (white)").click();
+      await button(page, "Show move").and(page.locator(":enabled")).waitFor();
+      const boardGeometry = () => page.locator("cg-board").evaluate(board => {
+        const { x, y, width, height } = board.getBoundingClientRect();
+        return { x, y, width, height, scrollY, documentHeight: document.documentElement.scrollHeight };
+      });
+      const before = await boardGeometry();
+      await move(page, "a7a8");
+      const chooser = page.getByRole("group", { name: "Piece to promote to" });
+      await chooser.waitFor();
+      await button(page, "Cancel").focus();
+      const container = surface.mobile ? page.locator(".study-board")
+        : page.getByRole("region", { name: "Repertoire drill details" });
+      if (!surface.mobile) assert.deepEqual(await boardGeometry(), before);
+      assert.equal(await container.getByRole("group", { name: "Piece to promote to" }).count(), 1);
+      await page.keyboard.press("Enter");
+      await chooser.waitFor({ state: "detached" });
+      if (!surface.mobile) assert.deepEqual(await boardGeometry(), before);
+      assert.deepEqual(writes.map(([endpoint]) => endpoint), ["/api/drill/start"]);
+    });
+  }],
+  ["desktop_openings_keep_board_controls_in_details", async (browser, surface) => {
+    if (surface.mobile) return;
+    const fen = "7k/P7/8/8/8/8/8/7K w - - 0 1";
+    const line = { dataset, id: 14, revision: 0, name: "Promotion line", color: "white",
+      start_at: 0, route: { fen, moves: ["a7a8n"] } };
+    await mounted(browser, surface, { card: single(), gets: {
+      "/api/openings": route => route.fulfill({ json: [line] }),
+      "/api/openings/repertoires": route => route.fulfill({ json: [] }),
+    } }, async ({ page, writes }) => {
+      await page.setViewportSize({ width: 761, height: 390 });
+      await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Openings" }).click();
+      await button(page, "Promotion line white").click();
+      const boardGeometry = () => page.locator("cg-board").evaluate(board => {
+        const { x, y, width, height } = board.getBoundingClientRect();
+        return { x, y, width, height, scrollY, documentHeight: document.documentElement.scrollHeight };
+      });
+      const replayPane = page.getByRole("region", { name: "Opening details" });
+      const replay = await boardGeometry();
+      await replayPane.getByRole("button", { name: "Next move", exact: true }).click();
+      await boardMatches(page, position(line.route));
+      assert.deepEqual(await boardGeometry(), replay);
+
+      await replayPane.getByRole("button", { name: "Edit line", exact: true }).click();
+      const editPane = page.getByRole("region", { name: "Line details" });
+      await editPane.getByLabel("Board position").selectOption("0");
+      await boardMatches(page, new Chess(fen));
+      const edit = await boardGeometry();
+      await move(page, "a7a8");
+      const chooserIn = pane => pane.getByRole("group", { name: "Piece to promote to" });
+      const editCancel = chooserIn(editPane).getByRole("button", { name: "Cancel" });
+      await editCancel.focus();
+      assert.deepEqual(await boardGeometry(), edit);
+      await page.keyboard.press("Enter");
+      await chooserIn(editPane).waitFor({ state: "detached" });
+      await editPane.getByRole("button", { name: "Cancel", exact: true }).click();
+
+      await button(page, "Create a line").click();
+      await page.getByText("Start from PGN or FEN", { exact: true }).click();
+      await page.getByLabel("Opening PGN or FEN").fill(fen);
+      await button(page, "Load position").click();
+      await boardMatches(page, new Chess(fen));
+      await page.locator("cg-board").focus();
+      const create = await boardGeometry();
+      await move(page, "a7a8");
+      await chooserIn(replayPane).getByRole("button", { name: "Cancel" }).focus();
+      assert.deepEqual(await boardGeometry(), create);
+      await page.keyboard.press("Enter");
+      await chooserIn(replayPane).waitFor({ state: "detached" });
+      assert.deepEqual(writes, []);
+    });
+  }],
   ["desktop_board_geometry_through_advance", async (browser, surface) => {
     if (surface.mobile) return;
     const successor = { ...single(), attempt: 8, fen: new Chess().fen(), legal: ["e2e4"] };

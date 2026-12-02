@@ -11,6 +11,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const list = useList("games");
   const [game, setGame] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
+  const [controlsTarget, setControlsTarget] = useState(null);
   const [ply, setPly] = useState(0);
   const [repertoire, setRepertoire] = useState(null);
   const [username, setUsername] = useState("");
@@ -113,14 +114,19 @@ export function Games({ jump, addOpening, settings, sounds }) {
     <div className="split">
       <div>{game && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
-        <Replay sounds={sounds} route={game.route} color={game.learner_color} ply={ply} onPly={setPly} />
-        <div className="controls">
-          <button onClick={() => draftOpening(ply)}>Add line from board position</button>
-          {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
-        </div>
+        <Replay sounds={sounds} route={game.route} color={game.learner_color} ply={ply} onPly={setPly}
+          controlsTarget={desktop ? controlsTarget : null}>
+          <div className="controls">
+            <button onClick={() => draftOpening(ply)}>Add line from board position</button>
+            {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
+          </div>
+        </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
-        {desktop && game && <h2>{game.white} vs {game.black}</h2>}
+        {desktop && game && <>
+          <h2>{game.white} vs {game.black}</h2>
+          <div ref={setControlsTarget} />
+        </>}
         {game && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
         <h2>Game archive</h2>

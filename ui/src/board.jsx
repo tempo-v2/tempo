@@ -170,7 +170,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   useLayoutEffect(() => {
     promotionSpaceTarget.current = null;
     if (choices) firstPromotion.current?.focus();
-  }, [choices]);
+  }, [choices, promotionTarget]);
   const turn = game.turn() === "w" ? "white" : "black";
   const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to"
     onKeyDown={event => {
@@ -215,7 +215,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   </div>;
 }
 
-export function Replay({ route, color, ply, onPly, sounds }) {
+export function Replay({ route, color, ply, onPly, sounds, controlsTarget, children }) {
   const forward = useRef(null);
   useLayoutEffect(() => sounds.cancel, [sounds]);
   useLayoutEffect(() => {
@@ -255,6 +255,7 @@ export function Replay({ route, color, ply, onPly, sounds }) {
       {timeline.map(({ san }, index) => <button className={index + 1 === ply ? "selected" : ""} key={index}
         onClick={() => seek(index + 1)}>{san}</button>)}
     </div>
+    {children}
   </>;
-  return <>{board}{controls}</>;
+  return <>{board}{controlsTarget ? createPortal(controls, controlsTarget) : controls}</>;
 }
