@@ -131,8 +131,9 @@ function ConflictDetails({ conflict, disabled, correct }) {
 
 
 export function Gaps() {
-  const { notify } = useNotifications();
+  const { notify, dismiss } = useNotifications();
   const [draft, setDraft] = useState(restore);
+  const acknowledgementToast = useRef(null);
   const observedDraft = useRef(draft);
   const scanOwner = useRef(null);
   const saveProgress = useRef(null);
@@ -177,14 +178,23 @@ export function Gaps() {
     const prior = observedDraft.current;
     observedDraft.current = current;
     if (mounted.current) {
+      const toast = acknowledgementToast.current;
+      if (toast && (toast.kind === "save" ? current.pending : current.applyCommand)) {
+        dismiss(toast.id);
+        acknowledgementToast.current = null;
+      }
       const reportMatches = id => id === reportOf(prior) || id === reportOf(current);
       const saved = current.saveAcknowledgement;
-      if (saved?.command && saved.command !== prior.saveAcknowledgement?.command && reportMatches(saved.report)) {
-        notify(saved.replacement ? "Repertoire changes and continuation saved." : "Continuation saved.");
+      if (!current.pending && saved?.command && reportMatches(saved.report)
+          && (saved.command !== prior.saveAcknowledgement?.command || saved.command === prior.pending?.command)) {
+        const id = notify(saved.replacement ? "Repertoire changes and continuation saved." : "Continuation saved.");
+        acknowledgementToast.current = { kind: "save", id };
       }
       const applied = current.applyAcknowledgement;
-      if (applied?.command && applied.command !== prior.applyAcknowledgement?.command && reportMatches(applied.report)) {
-        notify(`Applied opening order for ${applied.cards} reached cards. Due opening reviews use this order.`);
+      if (!current.applyCommand && applied?.command && reportMatches(applied.report)
+          && (applied.command !== prior.applyAcknowledgement?.command || applied.command === prior.applyCommand?.command)) {
+        const id = notify(`Applied opening order for ${applied.cards} reached cards. Due opening reviews use this order.`);
+        acknowledgementToast.current = { kind: "apply", id };
       }
     }
     if (scanOwner.current && scanOwner.current.view !== viewIdentity(current)) {

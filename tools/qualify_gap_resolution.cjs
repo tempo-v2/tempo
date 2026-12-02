@@ -45,13 +45,14 @@ function seedReport(db, id, repertoire, fen, moves, route = { fen: start, moves:
   const hasModel = sql(db, "SELECT count(*) FROM pragma_table_info('coverage_view') WHERE name='model_id'") === "1";
   const report = JSON.stringify({ model: modelId, gaps: JSON.parse(gaps), reach: {}, paths: [], ended: 0, conflict: 0, unresolved: 0 });
   const projectedModel = hasModel ? "," + quoted(JSON.stringify(modelId)) : "";
-  sql(db, `INSERT INTO coverage_report
-    VALUES (${quoted(id)},${quoted(repertoire)}, (SELECT revision FROM coverage_revision WHERE repertoire=${quoted(repertoire)}),${quoted(scan)},${quoted(report)});
+  const hasRankInput = sql(db, "SELECT count(*) FROM sqlite_schema WHERE name='coverage_rank_input'") === "1";
+  execFileSync("sqlite3", ["-batch", "-cmd", ".timeout 1000", db, `BEGIN IMMEDIATE;
+    INSERT INTO coverage_report
+      VALUES (${quoted(id)},${quoted(repertoire)}, (SELECT revision FROM coverage_revision WHERE repertoire=${quoted(repertoire)}),${quoted(scan)},${quoted(report)});
     INSERT INTO coverage_view VALUES (${quoted(id)},${quoted(header)},'{"cards":[],"paths":[]}'${projectedModel});
-    INSERT INTO coverage_gap_page VALUES (${quoted(id)},0,${quoted(gaps)});`);
-  if (sql(db, "SELECT count(*) FROM sqlite_schema WHERE name='coverage_rank_input'") === "1") {
-    sql(db, `INSERT INTO coverage_rank_input VALUES (${quoted(id)},'{}',0);`);
-  }
+    INSERT INTO coverage_gap_page VALUES (${quoted(id)},0,${quoted(gaps)});
+    ${hasRankInput ? `INSERT INTO coverage_rank_input VALUES (${quoted(id)},'{}',0);` : ""}
+    COMMIT;`], { encoding: "utf8" });
 }
 
 async function withServer(binary, db, operation, env = process.env) {
@@ -462,7 +463,9 @@ async function applyReplyAcrossViews(browser) {
       await openGaps(second, origin);
       // The second tab resolves the exact replay, then starts a newer command.
       await second.getByRole("button", { name: "Retry applying order" }).click();
-      await second.getByText(/Applied opening order for 0 reached cards/).waitFor();
+      const applied = tab => tab.locator(".ui-toast-message").filter({ hasText: /Applied opening order for 0 reached cards/ });
+      await applied(second).waitFor();
+      await applied(page).waitFor();
       const editor = second.getByRole("textbox", { name: "Paste PGN from Lichess" });
       await editor.fill("1. Nf3 Nc6 2. e4 *");
       let nextCommand;
@@ -476,13 +479,15 @@ async function applyReplyAcrossViews(browser) {
       deliver();
       await delivered;
       await page.getByRole("button", { name: "Retry applying order" }).waitFor();
+      assert.equal(await applied(page).count(), 0, "The previous Apply confirmation must clear while the newer command is pending");
+      assert.equal(await applied(second).count(), 0, "The authoring tab also clears its previous Apply confirmation");
       assert.equal(await editor.inputValue(), "1. Nf3 Nc6 2. e4 *");
       assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), journal + ".apply"),
         { ...nextCommand, report: "apply-report" });
       assert.equal(sql(db, "SELECT count(*) FROM applied_forecast"), "1");
       await second.getByRole("button", { name: "Retry applying order" }).click();
-      await page.getByText(/Applied opening order for 0 reached cards/).waitFor();
-      assert.equal(await page.getByRole("button", { name: "Retry applying order" }).count(), 0);
+      await applied(page).waitFor();
+      await page.getByRole("button", { name: "Retry applying order" }).waitFor({ state: "hidden" });
       assert.equal(sql(db, "SELECT count(*) FROM applied_forecast"), "2");
     } finally {
       deliver();
