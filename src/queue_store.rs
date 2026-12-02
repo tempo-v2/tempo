@@ -122,34 +122,20 @@ fn current(db: &Connection) -> Result<Option<Selected>> {
     ).optional()?)
 }
 
-fn pending(db: &Connection, ready_only: bool) -> Result<Option<(String, String)>> {
-    // The range bound must be visible to SQLite. A parameterized OR would walk
-    // every saved future retry whenever no retry is ready.
-    let sql = if ready_only {
-        "SELECT q.card_id,q.kind FROM queue_pending q INDEXED BY queue_pending_order
-         CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-         WHERE q.available_after<=(SELECT selected FROM queue_state WHERE singleton=1)
-           AND p.active=1 AND p.availability_version=q.availability
-         ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT 1"
-    } else {
-        "SELECT q.card_id,q.kind FROM queue_pending q INDEXED BY queue_pending_order
-         CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-         WHERE p.active=1 AND p.availability_version=q.availability
-         ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT 1"
-    };
-    Ok(db
-        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?)
-}
-
-fn issue(db: &Connection, card: &str, kind: &str, now: i64) -> Result<Selected> {
+fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result<Selected> {
+    let card = &entry.card;
+    let kind = &entry.kind;
     let work = db.query_row(
-        "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at)
-         SELECT card_id,kind,availability_version,schedule_version,?2
-         FROM prepared_queue WHERE card_id=?1 AND active=1 RETURNING work",
-        params![card, now],
+        "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation,pending_accepted_at)
+         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation,q.accepted_at
+         FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id
+         WHERE p.card_id=?1 AND p.active=1 AND p.availability_version=?3 AND p.schedule_version=?4
+           AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7
+         RETURNING work",
+        params![card, now, entry.availability, entry.schedule, entry.pending_after,
+            entry.pending_accepted_at, entry.obligation],
         |r| r.get(0),
-    )?;
+    ).optional()?.ok_or(Preparing)?;
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
     db.execute(
         "UPDATE queue_state SET selected=selected+1,last_kind=?1 WHERE singleton=1",
@@ -175,26 +161,14 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
         // This is addressed Queue/content validation, never a Study-state check.
         db.execute("DELETE FROM queue_issued", [])?;
         anyhow::ensure!(prepared(db)?, Preparing);
-        if let Some((card, kind)) = pending(db, true)? {
-            daily_store::commit_slot(db, &card, now)?;
-            return issue(db, &card, &kind, now).map(Some);
-        }
-        let previous: Option<String> = db.query_row(
-            "SELECT last_kind FROM queue_state WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
-        if let Some(choice) = daily_store::fresh_choice(db, previous.as_deref(), now)? {
-            daily_store::commit_fresh(db, &choice, now)?;
-            return issue(db, &choice.card, &choice.kind, now).map(Some);
-        }
-        // Spacing may shorten only when the independently prepared daily plan
-        // has no work left. No unrelated item is ever prefetched for this.
-        if let Some((card, kind)) = pending(db, false)? {
-            daily_store::commit_slot(db, &card, now)?;
-            return issue(db, &card, &kind, now).map(Some);
-        }
-        Ok(None)
+        let key = daily_store::day_at(now)?;
+        let Some(entry) = daily_store::order::head(db, &key)? else {
+            return Ok(None);
+        };
+        daily_store::commit_slot(db, &entry.card, now)?;
+        let selected = issue(db, &entry, now)?;
+        daily_store::order::advance(db, &key, &entry)?;
+        Ok(Some(selected))
     })();
     match selected {
         Ok(selected) => {
@@ -218,7 +192,8 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
         if !completed {
             db.execute(
                 "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
-                 SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),?2,NULL FROM queue_issued q
+                 SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),
+                    coalesce(q.pending_accepted_at,?2),q.obligation FROM queue_issued q
                  CROSS JOIN prepared_queue p ON p.card_id=q.card_id
                  WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability",
                 params![work, now],
@@ -473,12 +448,14 @@ mod tests {
         assert_eq!(select(&db, now)?, Some(first.clone()));
         assert_eq!(counts(&db, now)?.unwrap()["new"], 2);
         finish(&db, first.work, false, now)?;
+        daily_store::order::prepare_test(&mut db, now)?;
         let other = select(&db, now)?.unwrap();
         assert_eq!(
             other.card, "second",
             "Leave lets another actual target intervene"
         );
         finish(&db, other.work, true, now)?;
+        daily_store::order::prepare_test(&mut db, now)?;
         let released = select(&db, now)?.unwrap();
         assert_eq!(released.card, first.card);
         assert_ne!(released.work, first.work);
@@ -499,6 +476,7 @@ mod tests {
         }
         prepare(&mut db, now)?;
         save_repeat(&db, "failed", 42, now, 5)?;
+        daily_store::order::prepare_test(&mut db, now)?;
         for index in 0..5 {
             let selected = select(&db, now)?.unwrap();
             assert_eq!(selected.card, format!("new-{index}"));
@@ -512,6 +490,7 @@ mod tests {
             );
             finish(&db, selected.work, true, now)?;
         }
+        daily_store::order::prepare_test(&mut db, now)?;
         let repeated = select(&db, now)?.unwrap();
         assert_eq!(repeated.card, "failed");
         assert_eq!(
@@ -546,6 +525,7 @@ mod tests {
             42
         );
         // There are no other actual targets, so spacing is shortened.
+        daily_store::order::prepare_test(&mut db, now)?;
         let repeated = select(&db, now)?.unwrap();
         assert_eq!(repeated.card, selected.card);
         assert_ne!(repeated.work, selected.work);
@@ -554,6 +534,33 @@ mod tests {
                 .get::<_, i64>(0))?,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unfinished_retry_retains_its_obligation_and_does_not_replace_a_newer_one() -> Result<()> {
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "target", Some(now + 86_400))?;
+        prepare(&mut db, now)?;
+        save_repeat(&db, "target", 42, now, 5)?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        let first = select(&db, now)?.unwrap();
+        finish(&db, first.work, false, now)?;
+        let obligation = |db: &Connection| {
+            db.query_row(
+                "SELECT obligation FROM queue_pending WHERE card_id='target'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(obligation(&db)?, 42);
+        daily_store::order::prepare_test(&mut db, now)?;
+        let second = select(&db, now)?.unwrap();
+        assert_ne!(second.work, first.work);
+        admit_repeat(&db, "target", 43, now)?;
+        finish(&db, first.work, true, now)?;
+        finish(&db, second.work, false, now)?;
+        assert_eq!(obligation(&db)?, 43);
         Ok(())
     }
 
@@ -602,6 +609,7 @@ mod tests {
         prepare(&mut db, now)?;
         assert_eq!(select(&db, now)?, Some(selected.clone()));
         finish(&db, selected.work, false, now)?;
+        daily_store::order::prepare_test(&mut db, now)?;
         let released = select(&db, now)?.unwrap();
         assert_eq!(released.card, selected.card);
         assert_ne!(released.work, selected.work);
@@ -743,6 +751,7 @@ mod tests {
             // readiness check; that check must not scan pending learned retries.
             db.execute("UPDATE new_opening_settings SET paused=1", [])?;
             db.execute("UPDATE daily_day SET openings_version=NULL", [])?;
+            daily_store::order::prepare_test(&mut db, now)?;
             let count = Arc::new(AtomicUsize::new(0));
             let steps = Arc::clone(&count);
             db.progress_handler(

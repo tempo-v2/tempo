@@ -417,6 +417,7 @@ mod tests {
              SELECT card_id,kind,availability_version,0,0,NULL FROM prepared_queue WHERE card_id=?1",
             [incident.card],
         )?;
+        crate::daily_store::order::prepare_test(db, now)?;
         review::next_at(
             db,
             study::Next {
@@ -426,6 +427,32 @@ mod tests {
             now,
         )?
         .context("expected issued study attempt")
+    }
+
+    // The production fixture exercises real issuance. Remove the disposable
+    // order projection before handing the historical database to its old
+    // server or running the forward migration under test.
+    fn restore_predecessor_order_schema(db: &Connection) -> Result<()> {
+        let triggers = db
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'study_order_*'",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for trigger in triggers {
+            ensure!(
+                trigger
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            );
+            db.execute_batch(&format!("DROP TRIGGER {trigger}"))?;
+        }
+        db.execute_batch(
+            "DROP TABLE study_order_state; DROP TABLE study_order_entry;
+             ALTER TABLE queue_issued DROP COLUMN obligation;
+             ALTER TABLE queue_issued DROP COLUMN pending_accepted_at;",
+        )?;
+        Ok(())
     }
 
     fn study_move(card: &study::Review, step: i64, played: &str) -> full_line::Move {
@@ -448,6 +475,7 @@ mod tests {
             .unwrap_or_else(|| disposable.path().join("study.sqlite3"));
         ensure!(!path.exists(), "browser fixture database already exists");
         let mut db = Database::predecessor(&path, INCIDENT_SCHEMA)?;
+        db.execute_batch(include_str!("study_order.sql"))?;
         seed(&mut db)?;
         let old = &INCIDENTS[0];
         let active = stage_study(&mut db, old)?;
@@ -456,6 +484,7 @@ mod tests {
         };
         assert_eq!(puzzle.fen, old.fen);
         assert!(!dry_run(&mut db)?.complete);
+        restore_predecessor_order_schema(&db)?;
         Ok(())
     }
 
@@ -465,6 +494,7 @@ mod tests {
         let files = tempfile::tempdir()?;
         let path = files.path().join("study.sqlite3");
         let mut db = Database::predecessor(&path, INCIDENT_SCHEMA)?;
+        db.execute_batch(include_str!("study_order.sql"))?;
         seed(&mut db)?;
         let old = &INCIDENTS[0];
         let already_learned = &INCIDENTS[1];
@@ -529,6 +559,7 @@ mod tests {
         // Marshal exactly as the operator does. The repaired destination may
         // have floating-point Learning written by a previous install.
         let manifest = serde_json::from_slice(&serde_json::to_vec(&manifest)?)?;
+        restore_predecessor_order_schema(&db)?;
         drop(db);
         Database::migrate_games(&path)?;
         Database::migrate_games(&path)?;

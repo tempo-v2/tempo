@@ -499,6 +499,7 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
         } => Authorization::Deny,
         _ => Authorization::Allow,
     }));
+    crate::daily_store::order::prepare_test(&mut db, chrono::Utc::now().timestamp())?;
     let after = matches!(first.activity, crate::study::Activity::SingleAnswer { .. })
         .then_some(first.attempt);
     let second = review::next(
