@@ -635,16 +635,32 @@ mod tests {
         let path = directory.path().join("db");
         let db = Database::init(&path)?;
         existing(&db, Some(FEN))?;
-        drop(db);
-        let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
-        reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read {
-                table_name: "cards" | "tactics",
-                ..
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }));
-        assert_eq!(next(&reader, 0)?.unwrap().fen, FEN);
+        db.execute(
+            "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+             VALUES('game',1,1,?1,'e1e2',?2,?3)",
+            params![chess::position_id(&chess::position(FEN)?), FEN,
+                r#"[{"movement":"a1a5","piece":"rook","targets":["a5","d5"]}]"#],
+        )?;
+        let read_work = || -> Result<Work> {
+            let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+            reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name:
+                        "metadata" | "capture_qualification" | "missed_captures" | "fork_findings",
+                    ..
+                } => Authorization::Allow,
+                AuthAction::Read { .. } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            Ok(next(&reader, 0)?.expect("eligible tactic work"))
+        };
+        let capture = read_work()?;
+        assert_eq!(capture.kind, FindingKind::Capture);
+        assert_eq!(capture.fen, FEN);
+        db.execute("UPDATE capture_qualification SET retry_at=60", [])?;
+        let fork = read_work()?;
+        assert_eq!(fork.kind, FindingKind::Fork);
+        assert_eq!(fork.fen, FEN);
         Ok(())
     }
 
