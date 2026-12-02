@@ -533,7 +533,10 @@ async function journey(browser, name, mobile) {
           assert.deepEqual(requests, { engine: 0, similarity: 0, masters: 0, edits: [] });
           const review = page.getByRole("region", { name: "Move review" });
           await button(page, "Review 5. O-O").click();
-          await castleEngineStarted.promise;
+          await Promise.race([
+            castleEngineStarted.promise,
+            once(AbortSignal.timeout(8000), "abort").then(() => assert.fail("Engine review did not reach the companion")),
+          ]);
           const cancelled = page.waitForEvent("requestfailed", {
             predicate: request => request.url().endsWith("/api/openings/engine-moves") &&
               request.postDataJSON().fen === castleFen,
