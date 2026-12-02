@@ -75,11 +75,16 @@ async function main() {
     assert.match(target, /^[a-f0-9]{64}$/);
     sql("INSERT INTO learning VALUES('" + target + "',3,4,10,100)");
     const learning = sql("SELECT * FROM learning ORDER BY card_id");
-    const authored = async () => (await Promise.all([opening.id, unrelated.id].map(id =>
-      api("openings/repertoires/" + encodeURIComponent(id) + "/white/lines")
-    ))).flat();
+    const authored = async () => {
+      const rows = [];
+      for (const id of [opening.id, unrelated.id]) {
+        rows.push(...await api("openings/repertoires/" + encodeURIComponent(id) + "/white/lines"));
+      }
+      return rows;
+    };
     const original = await authored();
     const dataset = (await api("context")).dataset;
+    assert.equal((await fetch(origin + "/api/openings/consistency/context")).status, 404);
     const scope = { dataset, repertoire: opening.id, color: "white" };
     const report = await api("openings/consistency/scan", { selection: scope });
     const targetPair = report.pairs.find(pair => pair.replies.map(reply => reply.san).sort().join("/") === "d4/e4");

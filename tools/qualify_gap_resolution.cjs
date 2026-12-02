@@ -200,7 +200,7 @@ async function browserFlow(browser) {
     await preview.click();
     await page.getByRole("button", { name: /Use new reply in both/ }).click();
     await page.getByRole("heading", { name: "Affected saved lines" }).waitFor();
-    await page.getByRole("table", { name: "Staged changes" }).getByText("d4", { exact: true }).waitFor();
+    await page.getByRole("table", { name: "Staged changes" }).getByRole("button", { name: "Remove change" }).waitFor();
     const details = page.getByRole("table", { name: "Affected saved lines" });
     assert.match(await details.innerText(), /5\. Bxc6 becomes illegal/);
     assert.match(await details.innerText(), /5\. a3/);
