@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
+import { useNotifications } from "./notifications.jsx";
 import { ChessBoard } from "./board.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -175,6 +176,7 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
 }
 
 export function RepertoireConsistency() {
+  const { notify } = useNotifications();
   const repertoires = useRepertoirePages();
   const [dataset, setDataset] = useState("");
   const [contextAttempt, setContextAttempt] = useState(0);
@@ -188,7 +190,6 @@ export function RepertoireConsistency() {
   const [analyzing, setAnalyzing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState(null);
-  const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const scanRequest = useRef(null);
   const engineRequest = useRef(null);
@@ -302,7 +303,6 @@ export function RepertoireConsistency() {
     savingRef.current = true;
     setSaving(true);
     setError("");
-    setNotice("");
     try {
       await journalSave(dataset, current => {
         if (current && current.command !== command.command) {
@@ -323,7 +323,7 @@ export function RepertoireConsistency() {
       if (accepted?.command !== command.command) throw new Error("Save confirmation was incomplete. Retry the same save.");
       await journalSave(dataset, current => current?.command === command.command ? null : current);
       clearReport();
-      setNotice("Repertoire change saved. Scan again to see the updated replies.");
+      notify("Repertoire change saved. Scan again to see the updated replies.");
     } catch (failure) {
       setError(failure.message);
     } finally {
@@ -338,7 +338,7 @@ export function RepertoireConsistency() {
     <div className="repertoire-review-actions">
       <label htmlFor="repertoire-review-choice">Repertoire</label>
       <select id="repertoire-review-choice" value={selection} disabled={scanning || saving || Boolean(pending)}
-        onChange={event => { setSelection(event.target.value); clearReport(); setNotice(""); setError(""); }}>
+        onChange={event => { setSelection(event.target.value); clearReport(); setError(""); }}>
         <option value="">Choose a repertoire</option>
         {repertoires.rows.map(entry => <option key={repertoireKey(entry)} value={repertoireKey(entry)}>
           {entry.color === "white" ? "White" : "Black"} · {entry.example_line}
@@ -355,7 +355,6 @@ export function RepertoireConsistency() {
       <button onClick={() => setContextAttempt(count => count + 1)}>Retry context</button>
     </p>}
     {error && <p className="error" role="alert">{error}</p>}
-    {notice && <p role="status">{notice}</p>}
     {pending && <p role="status">{saving ? "Saving repertoire change…" : "A repertoire save is awaiting confirmation. "}
       {!saving && <button onClick={() => save(pending)}>Retry the same save</button>}
     </p>}

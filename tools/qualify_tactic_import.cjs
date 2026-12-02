@@ -168,7 +168,15 @@ async function qualify() {
     assert.equal(deliveries[0].input.format, "lichess_pgn");
     assert.equal(deliveries[0].input.first_move_is_setup, false);
     assert.equal(receiptCount(), 1);
-    await dialog.getByText("Puzzle saved", { exact: true }).waitFor();
+    const toast = dialog.locator(".ui-toast-message").filter({ hasText: /^Puzzle saved$/ });
+    await toast.waitFor();
+    assert.ok(await toast.evaluate(element => {
+      const box = element.getBoundingClientRect();
+      return getComputedStyle(element.parentElement).position === "fixed" &&
+        box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+    }));
+    await toast.waitFor({ state: "detached" });
+    assert.ok(await dialog.getByRole("button", { name: "View in Puzzle library" }).isVisible());
     await editor.fill(original);
     await dialog.getByText("White to move", { exact: true }).waitFor();
     const rejected = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));

@@ -43,13 +43,13 @@ insufficient.
 - Correct results retain automatic continuation and visibility, overlay,
   pending-command and failure holds. Space activates the available correction
   or Next action. New and resumed results use the same presentation. Study
-  displays the practised SAN for five seconds starting when Leave settles after
-  an opening result. For Again, it confirms the review finished and that the
-  corrected move is marked for review. A prefix correction does not show a
-  completion notice. The confirmation survives the handoff to the next card or
-  an empty queue. This applies to directly delivered and resumed Leave when the
-  accepted result is still available. It expires with the page and adds no reads,
-  commands or durable state.
+  displays the practised SAN in the shared bottom-right toast for five seconds
+  starting when Leave settles after an opening result. For Again, it confirms
+  the review finished and the corrected move is marked for review. A prefix
+  correction has no completion notice. The toast survives the handoff to the
+  next card or an empty queue and applies to directly delivered and resumed
+  Leave when the accepted result is still available. Study exit or dataset
+  invalidation dismisses it. Display adds zero reads, commands or durable state.
 
 ## Verified game departures
 
@@ -88,9 +88,11 @@ and uses no observations or selection facts.
 
 ## Deleted paths
 
-Study has no repertoire editor, engine review panel, source-game reader,
-source-game navigation button or opponent-context fetch. Their components, callers and state are removed. Editing and browsing in
-the explicit Openings and Games pages remain separate operations.
+The former Study editor, engine review panel, source-game reader, source-game
+navigation button, and opponent-context fetch are removed. The explicit desktop
+Study shortcut opens the [Openings-owned editor](repertoire-consistency.md#correcting-a-repertoire-move-from-study).
+Its save toast appears after the existing dataset check. Replay and browsing
+remain separate operations.
 
 The opening wire has one run model: `run`, `revision`, `phase`, `role`, `index`,
 `prompts`, `feedback`, `assessment`, and optional `guide` and `arrival`. It has no

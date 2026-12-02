@@ -9,14 +9,24 @@ const path = require("node:path");
 const net = require("node:net");
 
 const [mode, ...args] = process.argv.slice(2);
+const cases = {
+  "apply-toast": applyReplyAcrossViews,
+  "addressed-picker": boundedPickerAndOptionalReview,
+};
+let selectedCase;
+if (mode === "--candidate-only" && args.length === 3 && args[1] === "--case") {
+  selectedCase = args[2];
+  if (!Object.hasOwn(cases, selectedCase)) throw new Error("Unknown --case " + selectedCase);
+  args.length = 1;
+}
 if (!["--candidate-only", "--predecessor-only"].includes(mode)
     || args.length !== (mode === "--candidate-only" ? 1 : 3)) {
-  throw new Error("Use --candidate-only CANDIDATE or --predecessor-only CANDIDATE PREDECESSOR SNAPSHOT");
+  throw new Error("Use --candidate-only CANDIDATE [--case NAME] or --predecessor-only CANDIDATE PREDECESSOR SNAPSHOT");
 }
 const [candidate, predecessor, retainedDatabase] = args.map(value => path.resolve(value));
 const chrome = process.env.TEMPO_QUALIFY_CHROME;
 const stockfish = process.env.TEMPO_QUALIFY_STOCKFISH;
-if (mode === "--candidate-only" && stockfish) {
+if (mode === "--candidate-only" && !selectedCase && stockfish) {
   const worker = path.join(path.dirname(candidate), "tempo-tactic-worker");
   try {
     fs.accessSync(stockfish, fs.constants.X_OK);
@@ -45,13 +55,14 @@ function seedReport(db, id, repertoire, fen, moves, route = { fen: start, moves:
   const hasModel = sql(db, "SELECT count(*) FROM pragma_table_info('coverage_view') WHERE name='model_id'") === "1";
   const report = JSON.stringify({ model: modelId, gaps: JSON.parse(gaps), reach: {}, paths: [], ended: 0, conflict: 0, unresolved: 0 });
   const projectedModel = hasModel ? "," + quoted(JSON.stringify(modelId)) : "";
-  sql(db, `INSERT INTO coverage_report
-    VALUES (${quoted(id)},${quoted(repertoire)}, (SELECT revision FROM coverage_revision WHERE repertoire=${quoted(repertoire)}),${quoted(scan)},${quoted(report)});
+  const hasRankInput = sql(db, "SELECT count(*) FROM sqlite_schema WHERE name='coverage_rank_input'") === "1";
+  execFileSync("sqlite3", ["-batch", "-cmd", ".timeout 1000", db, `BEGIN IMMEDIATE;
+    INSERT INTO coverage_report
+      VALUES (${quoted(id)},${quoted(repertoire)}, (SELECT revision FROM coverage_revision WHERE repertoire=${quoted(repertoire)}),${quoted(scan)},${quoted(report)});
     INSERT INTO coverage_view VALUES (${quoted(id)},${quoted(header)},'{"cards":[],"paths":[]}'${projectedModel});
-    INSERT INTO coverage_gap_page VALUES (${quoted(id)},0,${quoted(gaps)});`);
-  if (sql(db, "SELECT count(*) FROM sqlite_schema WHERE name='coverage_rank_input'") === "1") {
-    sql(db, `INSERT INTO coverage_rank_input VALUES (${quoted(id)},'{}',0);`);
-  }
+    INSERT INTO coverage_gap_page VALUES (${quoted(id)},0,${quoted(gaps)});
+    ${hasRankInput ? `INSERT INTO coverage_rank_input VALUES (${quoted(id)},'{}',0);` : ""}
+    COMMIT;`], { encoding: "utf8" });
 }
 
 async function withServer(binary, db, operation, env = process.env) {
@@ -462,8 +473,15 @@ async function applyReplyAcrossViews(browser) {
       await openGaps(second, origin);
       // The second tab resolves the exact replay, then starts a newer command.
       await second.getByRole("button", { name: "Retry applying order" }).click();
-      await second.getByText(/Applied opening order for 0 reached cards/).waitFor();
+      const applied = tab => tab.locator(".ui-toast-message").filter({ hasText: /Applied opening order for 0 reached cards/ });
+      await applied(second).waitFor();
+      await applied(page).waitFor();
+      await second.getByRole("button", { name: "Library", exact: true }).click();
+      await applied(second).waitFor({ state: "detached", timeout: 1000 });
+      await second.getByRole("button", { name: "Gaps", exact: true }).click();
       const editor = second.getByRole("textbox", { name: "Paste PGN from Lichess" });
+      await editor.waitFor();
+      assert.equal(await applied(second).count(), 0, "Remount must not replay a seen acknowledgement");
       await editor.fill("1. Nf3 Nc6 2. e4 *");
       let nextCommand;
       await second.route("**/api/coverage/apply-report/apply", async route => {
@@ -476,13 +494,15 @@ async function applyReplyAcrossViews(browser) {
       deliver();
       await delivered;
       await page.getByRole("button", { name: "Retry applying order" }).waitFor();
+      assert.equal(await applied(page).count(), 0, "The previous Apply confirmation must clear while the newer command is pending");
+      assert.equal(await applied(second).count(), 0, "The authoring tab also clears its previous Apply confirmation");
       assert.equal(await editor.inputValue(), "1. Nf3 Nc6 2. e4 *");
       assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), journal + ".apply"),
         { ...nextCommand, report: "apply-report" });
       assert.equal(sql(db, "SELECT count(*) FROM applied_forecast"), "1");
       await second.getByRole("button", { name: "Retry applying order" }).click();
-      await page.getByText(/Applied opening order for 0 reached cards/).waitFor();
-      assert.equal(await page.getByRole("button", { name: "Retry applying order" }).count(), 0);
+      await applied(page).waitFor();
+      await page.getByRole("button", { name: "Retry applying order" }).waitFor({ state: "hidden" });
       assert.equal(sql(db, "SELECT count(*) FROM applied_forecast"), "2");
     } finally {
       deliver();
@@ -633,9 +653,12 @@ async function cancelledScans(browser) {
     await openGaps(page, origin);
     await page.getByRole("button", { name: "Preview", exact:true }).click();
     await page.getByRole("button", { name: "Save to repertoire", exact:true }).click();
+    const savedToast = page.locator(".ui-toast-message").filter({ hasText: /^Continuation saved\.$/ });
+    await savedToast.waitFor();
     await leaveDuringModel();
     await openGaps(page, origin);
-    await page.getByText("Continuation saved.", {exact:true}).waitFor();
+    await page.getByRole("button", { name: "Retry scan", exact: true }).waitFor();
+    assert.equal(await savedToast.count(), 0, "A restored acknowledgement does not announce the old save");
     assert.equal(await page.getByRole("button", {name:"Retry same save"}).count(), 0);
     assert.equal(sql(db, "SELECT count(*) FROM gap_save_receipt"), "1");
     assert.equal(sql(db, "SELECT count(*) FROM coverage_report"), "1");
@@ -666,19 +689,28 @@ async function boundedPickerAndOptionalReview(browser) {
           book: repertoire + "/white", report: "bounded-review", index: 0, pgn: held,
         })), { key: journal, repertoire, held });
         await page.goto(origin);
-        const libraryPicker = page.waitForResponse(response =>
-          new URL(response.url()).pathname === "/api/openings/repertoires");
+        const openingList = page.waitForResponse(response =>
+          new URL(response.url()).pathname === "/api/openings");
         await page.getByRole("button", { name: "Openings", exact: true }).click();
-        await libraryPicker;
+        await openingList;
         const pickerRequests = [];
         page.on("request", request => {
           const url = new URL(request.url());
           if (url.pathname.startsWith("/api/openings/repertoires")) pickerRequests.push(url);
         });
+        if (noise) {
+          const selectionLookup = page.waitForRequest(request =>
+            new URL(request.url()).pathname === `/api/openings/repertoires/${repertoire}/white`);
+          await page.route("**/api/coverage/bounded-review/gaps", async route => {
+            await selectionLookup;
+            await route.continue();
+          }, { times: 1 });
+        }
         await page.getByRole("button", { name: "Gaps", exact: true }).click();
         const picker = page.getByRole("combobox", { name: "Repertoire" });
         await picker.locator(`option[value="${repertoire}/white"]`).waitFor({ state: "attached" });
         assert.equal(await picker.inputValue(), repertoire + "/white");
+        await page.getByRole("heading", { name: "Review target · white", exact: true }).waitFor();
         assert.equal(pickerRequests.filter(url => url.pathname === "/api/openings/repertoires").length, 1);
         assert.equal(pickerRequests.filter(url =>
           url.pathname === `/api/openings/repertoires/${repertoire}/white`).length, noise ? 1 : 0);
@@ -935,6 +967,11 @@ async function previousCommands() {
     if (mode === "--predecessor-only") {
       await previousCommands();
       await previousGapsOnRetainedData(browser, retainedDatabase);
+      return;
+    }
+    if (selectedCase) {
+      await cases[selectedCase](browser);
+      console.log(`Gaps ${selectedCase} passed in Chromium.`);
       return;
     }
     await saveProgressAcrossVisibility(browser);

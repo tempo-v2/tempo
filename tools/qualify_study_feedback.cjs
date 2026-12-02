@@ -341,6 +341,48 @@ const unavailableCurrent = route => route.fulfill({
 });
 
 const cases = [
+  ["settings_confirmation_does_not_shift_layout", async (browser, surface) => {
+    const gets = {
+      "/api/settings": route => route.fulfill({ json: { chesscom: "", lichess: "" } }),
+      "/api/settings/new-openings": route => route.fulfill({ json: { opening_limit: 20, tactic_limit: 20, paused: false, ordering: "standard" } }),
+      "/api/settings/book-misses": route => route.fulfill({ json: { dataset, can_enable: true, enabled: false } }),
+      "/api/settings/game-sync": route => route.fulfill({ json: { enabled: false } }),
+    };
+    await mounted(browser, surface, { card: single(), gets }, async ({ page, writes, reads }) => {
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await button(page, "Settings").click();
+      if (!surface.mobile) await button(page, "Save settings").and(page.locator(":enabled")).waitFor();
+      const range = page.getByRole("slider", { name: "Piece glide duration" });
+      await range.focus();
+      await page.keyboard.press("End");
+      const save = button(page, "Save piece glide duration");
+      const section = save.locator("xpath=ancestor::section[1]");
+      const field = section.getByRole("slider");
+      const before = await section.boundingBox();
+      // Programmatic submit preserves the slider focus, independent of click focus
+      // conventions and the save button becoming disabled after acceptance.
+      await section.locator("form").evaluate(form => form.requestSubmit());
+      const toast = page.locator(".ui-toast-message");
+      await toast.waitFor({ state: "attached", timeout: 800 });
+      assert.equal(await toast.locator("..").getAttribute("role"), "status");
+      assert.match(await toast.textContent(), /saved/i);
+      assert.deepEqual(await section.boundingBox(), before);
+      assert.ok(await field.evaluate(element => element === document.activeElement));
+      assert.ok(await toast.evaluate(element => {
+        const host = element.parentElement;
+        const box = element.getBoundingClientRect();
+        return getComputedStyle(host).position === "fixed" && getComputedStyle(host).pointerEvents === "none" &&
+          getComputedStyle(element).transitionDuration === "0s" && box.left >= 0 &&
+          innerWidth - box.right === 16 && innerHeight - box.bottom === 16;
+      }));
+      const requestCount = reads.length;
+      await toast.waitFor({ state: "detached" });
+      assert.deepEqual(await section.boundingBox(), before);
+      assert.deepEqual(writes, []);
+      assert.equal(reads.length, requestCount);
+    });
+  }],
+
   ...[false, true].map(persistent => [persistent ? "navbar_current_manual_retry" : "navbar_current_auto_retry", async (browser, surface) => {
     let requests = 0;
     let remainingFailures = 0;
@@ -4636,7 +4678,8 @@ const cases = [
         await page.reload();
       }
       await status(page, "No study cards are ready now.").waitFor();
-      await status(page, "Practiced e4").waitFor({ timeout: 2000 });
+      const toast = page.locator(".ui-toast-message").filter({ hasText: /^Practiced e4$/ });
+      await toast.waitFor({ timeout: 2000 });
       const leave = ["/api/study/opening-line", { dataset, run: 7, revision: 1, action: { kind: "leave" } }];
       assert.deepEqual(writes.slice(1), [
         leave, ...(resume ? [leave] : []), ["/api/study/next", { dataset, after: null }],

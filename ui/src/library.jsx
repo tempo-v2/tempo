@@ -5,6 +5,7 @@ import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, fileText, readView, visibleRead } from "./api.js";
+import { useNotifications } from "./notifications.jsx";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -119,6 +120,7 @@ function decodeOpeningPreview(body) {
 }
 
 export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
+  const { notify } = useNotifications();
   const list = useList("openings");
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
@@ -138,7 +140,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [color, setColor] = useState(fromGame?.color ?? "white");
   const [startingText, setStartingText] = useState("");
   const [ply, setPly] = useState(0);
-  const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [replyConflict, setReplyConflict] = useState(null);
   const [offlineDraft, setOfflineDraft] = useState(null);
@@ -158,7 +159,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     const played = play(board, move);
     sounds.play(moveCue(played, board));
     editDraft({ ...draft, moves: [...draft.moves, move] });
-    setNotice("");
   }
 
   function cancelSource() {
@@ -195,7 +195,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setDestination({ id: source.repertoire_id, color: source.color,
       example_line: source.repertoire_example ?? source.name });
     setError("");
-    setNotice("");
     setOpening(null);
   }
   function resetDraft(next) {
@@ -232,7 +231,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       setDraft({ ...draft, ...route, start_at: useExistingMoves ? 0 : route.moves.length });
       setOpening(null);
       setUncoveredReply(undefined);
-      setNotice(useExistingMoves && route.moves.length ? "Moves loaded." : "Position loaded. Play your continuation.");
+      notify(useExistingMoves && route.moves.length ? "Moves loaded." : "Position loaded. Play your continuation.");
     } catch (error) {
       if (!request.signal.aborted) setError(error.message);
     } finally {
@@ -245,7 +244,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     cancelSource();
     setError("");
     setReplyConflict(null);
-    setNotice("");
     setBusy(true);
     setOfflineDraft(null);
     const request = {
@@ -255,7 +253,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     try {
       await api("openings", request);
       setCreating(true);
-      setNotice("Line is in your repertoire. New responses enter the next daily queue.");
+      notify("Line is in your repertoire. New responses enter the next daily queue.");
       setSavedRevision(revision => revision + 1);
       onSaved();
       await list.load();
@@ -288,7 +286,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setError("");
     try {
       await deliverLineEdit(pendingEdit);
-      setNotice(pendingEdit.name + " saved.");
+      notify(pendingEdit.name + " saved.");
       setOpening(null);
       list.load();
       onSaved();
@@ -299,7 +297,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   }
   function openEditor(line) {
     cancelSource();
-    setNotice("");
     setError("");
     setEditing(line);
   }
@@ -308,7 +305,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     onReload={() => { setEditing(null); setOpening(null); list.load(); }}
     onSaved={updated => {
-      setNotice(updated.name + " saved.");
+      notify(updated.name + " saved.");
       setEditing(null);
       setOpening(updated);
       setPly(updated.route.moves.length);
@@ -324,9 +321,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry save recovery check</button></p>}
     {pendingEdit && <p role="status">Save confirmation pending for {pendingEdit.name}.{" "}
       <button disabled={busy} onClick={retryLineEdit}>Retry save</button></p>}
-    {(!creating || opening) && <button onClick={() => { cancelSource(); setOpening(null); setCreating(true); setNotice(""); }}>Create a line</button>}
+    {(!creating || opening) && <button onClick={() => { cancelSource(); setOpening(null); setCreating(true); }}>Create a line</button>}
     <ul className="items">{list.rows.map((line) => <li key={line.id}>
-      <button onClick={() => { cancelSource(); setNotice(""); setError(""); setOpening(line); setPly(0); }}>{line.name} <small>{line.color}</small></button>{" "}
+      <button onClick={() => { cancelSource(); setError(""); setOpening(line); setPly(0); }}>{line.name} <small>{line.color}</small></button>{" "}
       <button disabled={Boolean(pendingEdit)} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
       <LinePreview route={line.route} />
     </li>)}</ul>
@@ -334,7 +331,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   </section>;
   const draftControls = <div className="controls">
     <button disabled={draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
-    <button onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new"); setNotice(""); }}>Start over</button>
+    <button onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new"); }}>Start over</button>
     <span>{draft.moves.length - draft.start_at} continuation plies</span>
   </div>;
   return <section aria-label="Openings"><h1>Openings</h1>
@@ -406,7 +403,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           </details>
         </div>
         {savedLines}
-        {notice && <p role="status">{notice}</p>}
         {error && <p className="error" role="alert">{error}</p>}
       </div>
     </div>

@@ -48,12 +48,19 @@ jobs:
             failed_background_answer_leaves_other_receipts_recoverable \
             stale_background_recovery_fences_next \
             lost_response_recovery \
+            settings_confirmation_does_not_shift_layout \
+            keyboard_blind_recall_resume_leave \
             good_with_opponent_reply \
             settle_retired_receipt \
             tactics_bounds_matching_and_unrelated_receipts_independently \
             tactics_continues_after_solving_with_unrelated_move_held
           do
             node tools/qualify_study_feedback.cjs --case "$journey"
+          done
+      - name: Check mounted Gaps notifications and repertoire reads
+        run: |
+          for journey in apply-toast addressed-picker; do
+            node tools/qualify_gap_resolution.cjs --candidate-only target/debug/tempo --case "$journey"
           done
       - run: node tools/qualify_game_feedback.cjs --opening-review-only target/debug/tempo
       - run: python3 tools/qualify_book_miss.py target/debug/tempo
