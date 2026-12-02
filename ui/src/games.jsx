@@ -18,6 +18,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const [busy, setBusy] = useState(false);
   const refreshJobs = useRef(null);
   const cancelReplay = useRef(null);
+  const boardHeading = useRef(null);
   const [replayFailure, setReplayFailure] = useState(null);
   function openReplay(selection) {
     cancelReplay.current?.();
@@ -90,6 +91,10 @@ export function Games({ jump, addOpening, settings, sounds }) {
     if (jump) openReplay(jump);
     return () => cancelReplay.current?.();
   }, [jump]);
+  function reviewPosition(target) {
+    setPly(target);
+    boardHeading.current?.scrollIntoView({ block: "nearest" });
+  }
   async function job(path, body) {
     setBusy(true); setError("");
     try { await api(path, body); refreshJobs.current?.(); }
@@ -99,7 +104,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
   return <section aria-label="Games"><h1>Games</h1>
     <div className="split">
       <div>{game && <>
-        <h2>{game.white} vs {game.black}</h2>
+        <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>
         <Replay sounds={sounds} route={game.route} color={game.learner_color} ply={ply} onPly={setPly} />
         <div className="controls">
           <button className="primary" onClick={() => addOpening({
@@ -109,9 +114,22 @@ export function Games({ jump, addOpening, settings, sounds }) {
         </div>
       </>}</div>
       <div>
-        {game && <GameFeedback key={game.id} game={game} ply={ply} onPly={setPly}
+        {game && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoire} onSelect={setRepertoire} />}
-        <details open={!game}><summary>Import games</summary>
+        <h2>Game archive</h2>
+        {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
+          <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}
+        {!list.rows.length && !list.busy && !list.error && <p>No games imported yet.</p>}
+        <ul className="items">{list.rows.map((row) => <li key={row.id}><button
+          aria-pressed={game?.id === row.id} className={game?.id === row.id ? "selected" : undefined}
+          onClick={() => {
+            cancelReplay.current?.(); setReplayFailure(null); setGame(row); setPly(0);
+            window.scrollTo(0, 0);
+          }}>
+          {row.white} vs {row.black} <small>{row.played_on}</small>
+        </button></li>)}</ul>
+        <More list={list} />
+        <details open={!list.rows.length}><summary>Import games</summary>
           {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
             <strong>{labels[provider]}</strong>
             <button disabled={busy} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
@@ -125,26 +143,15 @@ export function Games({ jump, addOpening, settings, sounds }) {
             <button className="primary" disabled={busy}>Import PGN</button>
           </form>
         </details>
-        <div className="controls"><h2>Game archive</h2>
-          <button disabled={busy} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
-        </div>
+        <button disabled={busy} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         {error && <p className="error" role="alert">{error}</p>}
-        {jobs.length > 0 && <details open><summary>Recent jobs</summary><ul className="items">{jobs.map((j) =>
+        {jobs.length > 0 && <details><summary>Recent jobs</summary><ul className="items">{jobs.map((j) =>
           <li key={j.id}><strong>{j.operation === "compare_new" ? "Compare repertoires" :
             j.operation === "publish" ? "Publish tactics" : j.provider === "archive" ? "Scan games" : labels[j.provider]}</strong> · {j.status}
             {j.operation !== "compare_new" && <div>{j.operation === "publish" ? `${j.found} puzzles published` : j.operation === "scan" ? `${j.added} games scanned · ${j.found} new findings` : j.provider === "archive" ? `${j.found} new findings` : `${j.added} added · ${j.existing} already present · ${j.rejected} rejected`}</div>}
             {j.error && <p className="error">{j.error}</p>}
             {j.status === "failed" && <button disabled={busy} onClick={() => job(`games/jobs/${j.id}/retry`, {})}>Retry</button>}
           </li>)}</ul></details>}
-        {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
-          <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}
-        {!list.rows.length && !list.busy && !list.error && <p>No games imported yet.</p>}
-        <ul className="items">{list.rows.map((row) => <li key={row.id}><button onClick={() => {
-          cancelReplay.current?.(); setReplayFailure(null); setGame(row); setPly(0);
-        }}>
-          {row.white} vs {row.black} <small>{row.played_on}</small>
-        </button></li>)}</ul>
-        <More list={list} />
       </div>
     </div>
   </section>;
