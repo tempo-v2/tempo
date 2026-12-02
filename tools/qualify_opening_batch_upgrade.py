@@ -150,8 +150,8 @@ def qualify_archived_aliases(candidate, predecessor, database):
         assert status == 200, reply
         return reply["id"]
 
-    def authored(api):
-        status, lines = api("openings")
+    def authored(api, repertoire=None):
+        status, lines = api(f"openings/repertoires/{repertoire}/white/lines" if repertoire else "openings")
         assert status == 200, lines
         return {line["id"]: line["name"] for line in lines}
 
@@ -163,7 +163,9 @@ def qualify_archived_aliases(candidate, predecessor, database):
 
     def facts(store):
         return {
-            table: store.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+            table: store.execute(
+                f"SELECT {'repertoire_id,color,example_line' if table == 'repertoire_choices' else '*'} FROM {table} ORDER BY 1"
+            ).fetchall()
             for table in ("cards", "prepared_queue", "learning", "attempts", "deck", "repeat_obligation",
                           "coverage_revision", "opening_line_revision", "repertoire_choices")
         }
@@ -208,7 +210,7 @@ def qualify_archived_aliases(candidate, predecessor, database):
             old: (None, 1, None), old_alias: (old, 1, None),
         }, identities
     with serving(candidate, database) as api:
-        assert authored(api) == {root: "Original root", earliest: "Earliest continuation"}
+        assert authored(api, root) == {root: "Original root", earliest: "Earliest continuation"}
         assert save(api, opening("Original root", ["e1h1"], fen=castles)) == root
         for source, moves, fen, representative in [
             (root_child, ["e1h1"], castles, root),

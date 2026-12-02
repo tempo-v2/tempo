@@ -110,16 +110,27 @@ pub(crate) struct OpeningSave {
     pub(crate) source: Option<String>,
 }
 
-command!(save_opening, OpeningSave, Value, |db, input| {
-    let id = catalog::apply_opening_in_destination(
-        db,
-        &input.plan,
-        input.destination.as_ref(),
-        input.source.as_deref(),
-        true,
-    )?;
-    Ok(json!({"id":id}))
-});
+command!(
+    rename_repertoire,
+    (String, String, catalog::RenameRepertoire),
+    catalog::RenameResult,
+    catalog::rename_repertoire
+);
+
+command!(
+    save_opening,
+    OpeningSave,
+    catalog::SavedOpening,
+    |db, input| {
+        catalog::apply_opening_in_destination(
+            db,
+            &input.plan,
+            input.destination.as_ref(),
+            input.source.as_deref(),
+            true,
+        )
+    }
+);
 
 #[derive(Clone)]
 pub(crate) struct OpeningMissPreparation(PathBuf);

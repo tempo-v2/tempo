@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 48;
+pub(crate) const SCHEMA: i32 = 49;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -168,6 +168,9 @@ impl Database {
             db.execute_batch(include_str!("archived_capture_positions.sql"))?;
         }
         if version >= 48 {
+            db.execute_batch(include_str!("repertoire_names.sql"))?;
+        }
+        if version >= 49 {
             db.execute_batch(include_str!("fork_review.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -322,6 +325,9 @@ impl Database {
                 tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
                 crate::game_pipeline::recover_capture_positions(&tx)?;
             }
+            if version < 48 {
+                tx.execute_batch(include_str!("repertoire_names.sql"))?;
+            }
             tx.execute_batch(include_str!("fork_review.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -402,6 +408,7 @@ impl Database {
         tx.execute_batch(include_str!("fork_findings.sql"))?;
         tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
         crate::game_pipeline::recover_capture_positions(&tx)?;
+        tx.execute_batch(include_str!("repertoire_names.sql"))?;
         tx.execute_batch(include_str!("fork_review.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
@@ -623,6 +630,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn schema_47_repertoire_names_keep_their_values_and_start_at_revision_zero() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("repertoires");
+        let db = Database::create(&path, 47)?;
+        db.execute(
+            "INSERT INTO repertoire_choices(repertoire_id,color,example_line)
+             VALUES ('retained','black','My repertoire')",
+            [],
+        )?;
+        let previous_dataset = dataset(&db)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        let book =
+            crate::catalog::repertoire(&db, "retained", "black")?.expect("retained repertoire");
+        assert_eq!(
+            (book.example_line.as_str(), book.name_revision),
+            ("My repertoire", 0)
+        );
+        assert_eq!(dataset(&db)?, previous_dataset);
+        assert_eq!(Database::version(&db)?, SCHEMA);
+        Ok(())
+    }
+
+    #[test]
     fn schema_46_capture_work_remains_addressable_after_archival_schema() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
@@ -649,12 +681,13 @@ mod tests {
     }
 
     #[test]
-    fn schema_47_recovers_only_verified_detector_roots_for_fork_review() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("predecessor.sqlite3");
-        let db = Database::create(&path, 47)?;
-        let dataset = dataset(&db)?;
-        db.execute_batch(r#"
+    fn retained_archives_recover_only_verified_detector_roots_for_fork_review() -> Result<()> {
+        for version in [47, 48] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("predecessor.sqlite3");
+            let db = Database::create(&path, version)?;
+            let dataset = dataset(&db)?;
+            db.execute_batch(r#"
             INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
             VALUES ('game','w','b','white',zeroblob(8),'fixture','*');
 
@@ -669,27 +702,46 @@ mod tests {
                    outcome,json_object('lines',json_array(json_object('first_move',best)))
             FROM fixtures;
         "#)?;
-        drop(db);
-        Database::migrate_games(&path)?;
-        let mut db = Database::read(&path)?;
-        let response = serde_json::to_value(crate::games::fork_review::browse(
-            &mut db,
-            serde_json::from_value(serde_json::json!({"dataset":dataset,"verified":true}))?,
-        )?)?;
-        assert_eq!(response["moves"], 3);
-        assert_eq!(response["verified"], 3);
-        assert_eq!(
-            response["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| (
-                    row["ply"].as_u64().unwrap(),
-                    row["movement"].as_str().unwrap()
-                ))
-                .collect::<Vec<_>>(),
-            [(0, "a1b3"), (8, "a1b3"), (10, "a1b3")]
-        );
+            if version == 48 {
+                db.execute_batch(
+                    "
+                INSERT INTO repertoire_choices(repertoire_id,color,example_line,name_revision)
+                VALUES ('retained','white','Saved name',2);
+                INSERT INTO repertoire_name_receipts(request,repertoire_id,color,name,revision)
+                VALUES ('rename-receipt','retained','white','Saved name',2);
+            ",
+                )?;
+            }
+            drop(db);
+            Database::migrate_games(&path)?;
+            let mut db = Database::read(&path)?;
+            let response = serde_json::to_value(crate::games::fork_review::browse(
+                &mut db,
+                serde_json::from_value(serde_json::json!({"dataset":dataset,"verified":true}))?,
+            )?)?;
+            assert_eq!(response["moves"], 3);
+            assert_eq!(response["verified"], 3);
+            assert_eq!(
+                response["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| (
+                        row["ply"].as_u64().unwrap(),
+                        row["movement"].as_str().unwrap()
+                    ))
+                    .collect::<Vec<_>>(),
+                [(0, "a1b3"), (8, "a1b3"), (10, "a1b3")]
+            );
+            assert_eq!(Database::version(&db)?, 49);
+            if version == 48 {
+                let retained_name = db.query_row(
+                "SELECT name,revision FROM repertoire_name_receipts WHERE request='rename-receipt'",
+                [], |row| Ok((row.get::<_, String>(0)?,row.get::<_, i64>(1)?)),
+            )?;
+                assert_eq!(retained_name, ("Saved name".into(), 2));
+            }
+        }
         Ok(())
     }
 

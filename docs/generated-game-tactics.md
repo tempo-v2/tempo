@@ -47,7 +47,7 @@ Games owns `GET /api/games/forks`. It filters direct-fork candidates by
 forking piece, first import source, source-link website, learner rating in
 200-point bands, time-control class and verified status. Time-control class
 uses starting seconds plus 40 increments with cutoffs at 3, 8 and 25
-minutes. An absent or unsupported tag stays unknown. Schema 48 retains
+minutes. An absent or unsupported tag stays unknown. Schema 49 retains
 metadata on import and fills missing values on a compatible reimport.
 The stopped migration recovers source from the earliest retained import job.
 A website derives from the saved source link.

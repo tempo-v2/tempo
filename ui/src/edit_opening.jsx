@@ -1,9 +1,10 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
+import { readOpeningJournal, retryOpeningCleanup, settleOpeningJournal, useOpeningJournal } from "./opening_journal.js";
 
 function moveLabels(game) {
   return game.history({ verbose: true }).map((move, index) => {
@@ -31,50 +32,48 @@ function parseMoves(fen, text) {
 const rejectedEdits = new Set([
   "invalid_opening_edit", "stale_opening_edit", "opening_edit_over_budget", "opening_reply_conflict",
 ]);
-const journalKey = dataset => "tempo-line-edit:" + dataset;
+const journalEvent = "tempo-line-edit";
+const journalKey = dataset => journalEvent + ":" + dataset;
 
-function pendingLineEdit(dataset) {
-  return dataset ? localStorage.getItem(journalKey(dataset)) : null;
-}
-
-function watchPending(refresh) {
-  window.addEventListener("storage", refresh);
-  window.addEventListener("tempo-line-edit", refresh);
-  return () => {
-    window.removeEventListener("storage", refresh);
-    window.removeEventListener("tempo-line-edit", refresh);
-  };
+function validLineEdit(entry, dataset) {
+  const command = entry?.command;
+  return typeof entry?.name === "string" && command?.dataset === dataset &&
+    typeof command.line_id === "string" && command.line_id.length > 0 &&
+    Number.isSafeInteger(command.revision) && command.revision >= 0 &&
+    Array.isArray(command.moves) && command.moves.length > 0 && command.moves.length <= 1024 &&
+    command.moves.every(move => typeof move === "string");
 }
 
 export function usePendingLineEdit(dataset) {
-  const entry = useSyncExternalStore(watchPending, () => pendingLineEdit(dataset));
-  return entry && JSON.parse(entry);
+  const valid = useCallback(entry => validLineEdit(entry, dataset), [dataset]);
+  return useOpeningJournal(dataset ? journalKey(dataset) : null, journalEvent, valid);
+}
+
+export function checkLineEditRecovery() {
+  window.dispatchEvent(new Event(journalEvent));
+}
+
+export function retryLineEditCleanup(dataset) {
+  return retryOpeningCleanup(journalKey(dataset), journalEvent);
 }
 
 export async function deliverLineEdit(entry) {
   const { command } = entry;
   const key = journalKey(command.dataset);
   const serialized = JSON.stringify(entry);
-  async function journal(pending) {
-    await navigator.locks.request(key, () => {
-      const existing = localStorage.getItem(key);
-      if (pending) {
-        if (existing && existing !== serialized) throw new Error("Return to saved lines to retry the previous save.");
-        localStorage.setItem(key, serialized);
-      } else if (existing === serialized) {
-        localStorage.removeItem(key);
-      }
-      window.dispatchEvent(new Event("tempo-line-edit"));
-    });
-  }
-  await journal(true);
+  await navigator.locks.request(key, () => {
+    const existing = localStorage.getItem(key);
+    if (existing !== null && existing !== serialized) throw new Error("Return to saved lines to retry the previous save.");
+    localStorage.setItem(key, serialized);
+    checkLineEditRecovery();
+  });
   try {
     const result = await api("openings/edit", command, undefined, { requireJson: true });
     if (!result?.id || !Number.isSafeInteger(result.revision)) throw new Error("Save confirmation was incomplete. Retry this save.");
-    await journal(false);
+    settleOpeningJournal(key, journalEvent, serialized);
     return result;
   } catch (problem) {
-    if (rejectedEdits.has(problem.code)) await journal(false);
+    if (rejectedEdits.has(problem.code)) settleOpeningJournal(key, journalEvent, serialized);
     throw problem;
   }
 }
@@ -90,6 +89,9 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const [saving, setSaving] = useState(false);
   const [stale, setStale] = useState(false);
   const [failure, setFailure] = useState("");
+  const editRecovery = usePendingLineEdit(line.dataset);
+  const recoveryUnavailable = editRecovery.kind === "unavailable";
+  const cleanupBlockingSave = ["cleanup", "settling"].includes(editRecovery.kind);
   const { game, error } = useMemo(() => parseMoves(line.route.fen, text), [line, text]);
   const moves = game.history({ verbose: true }).map(move => move.lan);
   const ply = Math.min(cursor ?? moves.length, moves.length);
@@ -112,7 +114,8 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
         command: { dataset: line.dataset, line_id: line.id, revision: line.revision, moves } });
       onSaved({ ...line, ...result, route: { ...line.route, moves } });
     } catch (problem) {
-      setUncertain(Boolean(pendingLineEdit(line.dataset)));
+      const current = readOpeningJournal(journalKey(line.dataset), entry => validLineEdit(entry, line.dataset));
+      setUncertain(current.kind === "pending");
       setFailure(problem.message);
       if (problem.code === "stale_opening_edit") setStale(true);
     }
@@ -151,7 +154,12 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
       {changed && !issue && <dl><dt>Previously saved</dt><dd>{comparison(previous)}</dd>
         <dt>After this edit</dt><dd>{comparison(moveLabels(game))}</dd></dl>}
       {(issue || failure) && <p role="alert" className="error">{issue || failure}</p>}
-      <div className="controls"><button className="primary" disabled={saving || stale || !!issue || !changed || moves.length <= line.start_at}
+      {recoveryUnavailable && <p role="alert" className="error">Saved line edit recovery is unavailable.{" "}
+        <button type="button" onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>}
+      {editRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved line edit recovery entry.{" "}
+        <button type="button" onClick={() => retryLineEditCleanup(line.dataset)}>Retry line edit cleanup</button></p>}
+      <div className="controls"><button className="primary" disabled={saving || stale || recoveryUnavailable ||
+        cleanupBlockingSave || !!issue || !changed || moves.length <= line.start_at}
         onClick={save}>{saving ? "Saving…" : uncertain ? "Retry save" : saveLabel}</button>
         <button disabled={saving} onClick={stale || uncertain ? onReload : onCancel}>{stale || uncertain ? "Return to saved lines" : "Cancel"}</button></div>
     </div></div></section>;

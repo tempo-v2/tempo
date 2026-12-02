@@ -682,7 +682,7 @@ async function boundedPickerAndOptionalReview(browser) {
     const held = "1. Nf3 Nc6 2. d4 *";
     for (const noise of [0, 120]) {
       if (noise) sql(db, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<${noise})
-        INSERT INTO repertoire_choices SELECT printf('!qualify-%04d',i),'white',printf('Other %d',i) FROM n;`);
+        INSERT INTO repertoire_choices(repertoire_id,color,example_line) SELECT printf('!qualify-%04d',i),'white',printf('Other %d',i) FROM n;`);
       const page = await browser.newPage();
       try {
         await page.addInitScript(({ key, repertoire, held }) => localStorage.setItem(key, JSON.stringify({
@@ -690,7 +690,7 @@ async function boundedPickerAndOptionalReview(browser) {
         })), { key: journal, repertoire, held });
         await page.goto(origin);
         const openingList = page.waitForResponse(response =>
-          new URL(response.url()).pathname === "/api/openings");
+          new URL(response.url()).pathname === "/api/openings/repertoires");
         await page.getByRole("button", { name: "Openings", exact: true }).click();
         await openingList;
         const pickerRequests = [];
@@ -797,7 +797,12 @@ async function reviewWinningMoves(browser, stockfish) {
       const last = reply.choices.at(-1);
       const table = page.getByRole("table", { name: "Candidate replies" });
       await table.getByText("Recommended", { exact: false }).waitFor();
-      await table.getByRole("button", { name: last.san, exact: true }).click();
+      await table.getByRole("button", { name: "Move", exact: true }).click();
+      await table.locator('th[aria-sort="ascending"]').waitFor();
+      const next = page.getByRole("navigation", { name: "Candidate replies pages" }).getByRole("button", { name: "Next" });
+      const lastMove = table.getByRole("button", { name: last.san, exact: true });
+      while (!await lastMove.count()) await next.click();
+      await lastMove.click();
       await page.getByRole("button", { name: "Use reply", exact: true }).click();
       const draft = await page.getByRole("textbox", { name: "Paste PGN from Lichess" }).inputValue();
       assert.ok(draft.includes(mate) && draft.includes("Qg1 Kh7 2. Qg6+ Kh8 3. " + last.san));
