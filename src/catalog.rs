@@ -1199,9 +1199,11 @@ fn record_line_label(db: &Connection, repertoire: &str, line: &str, name: &str) 
 fn restore_reply_metadata(db: &Connection, card: &str, title: &str, context: &str) -> Result<()> {
     db.execute(
         "UPDATE opening_catalog_reply AS m SET title=?2,context=?3
-         WHERE m.card=?1 AND (m.repertoire,m.color,m.generation)=(
-             SELECT repertoire,color,generation FROM opening_catalog_head
-             WHERE (repertoire,color)=(m.repertoire,m.color)
+         WHERE (m.repertoire,m.color,m.generation,m.card)=(
+             SELECT h.repertoire,h.color,h.generation,c.id
+             FROM cards c CROSS JOIN opening_catalog_head h
+               ON (h.repertoire,h.color)=(coalesce(c.repertoire_id,''),c.color)
+             WHERE c.id=?1 AND c.kind='opening'
          ) AND (coalesce(m.title,(SELECT title FROM cards WHERE id=?1)),
                 coalesce(m.context,(SELECT context FROM cards WHERE id=?1))) IS NOT (?2,?3)",
         (card, title, context),
