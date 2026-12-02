@@ -221,6 +221,33 @@ mod tests {
                 json!({"delay_ms":300})
             );
             assert_eq!(read(&Database::read(&database)?)?.delay_ms, DelayMs(300));
+
+            // Substitute a projection failure on the same optional read path.
+            // Its internal cause cannot change the Settings response.
+            let (entered, projected) = tokio::sync::oneshot::channel();
+            let failure = crate::optional_read::read(
+                crate::optional_read::Reader::OpeningPlaybackSettings,
+                database.clone(),
+                move |db| -> Result<Settings> {
+                    entered.send(read(db)?.delay_ms).unwrap();
+                    Err(crate::study::Conflict::ExternalAssessment.into())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(projected.await?, DelayMs(300));
+            assert!(
+                failure.is::<crate::optional_read::Unavailable>(),
+                "{failure}"
+            );
+
+            Database::open(&database)?.execute("DELETE FROM opening_playback", [])?;
+            let unavailable = client.get(&desktop_url).send().await?;
+            assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                unavailable.json::<Value>().await?["code"],
+                "view_unavailable"
+            );
             Ok(())
         }
         .await;
