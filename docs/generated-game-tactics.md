@@ -65,8 +65,9 @@ most 25 rows per page. Exceeding the read budget returns view unavailable.
 
 The Games Forks view keys its read by the dataset from `/api/context`,
 filters and page. It checks context and refreshes visible results every five
-seconds, aborts obsolete reads on filter changes and unmount, and refreshes
-on return to visibility. The All games list stays idle in Forks. Opening a
+seconds, coalesces rapid filter changes, and cancels obsolete deliveries on
+filter changes and unmount. A busy read is retried once while still visible.
+The view refreshes on return to visibility. The All games list stays idle in Forks. Opening a
 row reads one addressed game through the normal replay endpoint. Both
 reads check the dataset in their own snapshot. A mismatch clears the
 selection and reloads context. The board opens before the finding. Played continuation uses the full

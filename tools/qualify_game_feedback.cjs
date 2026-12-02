@@ -512,8 +512,14 @@ async function forkReviewFlow(browser) {
       const firstForkRead = () => requests.findIndex(url => url.pathname === "/api/games/forks");
       const list = page.getByRole("region", { name: "Forks from imported games" });
       await list.getByText("1 fork move · 1 game · 0 verified", { exact: true }).waitFor();
+      const rookQuery = url => url.pathname === "/api/games/forks" && url.searchParams.get("piece") === "rook";
+      await page.route(rookQuery, route => route.fulfill({
+        status: 503, json: { code: "view_unavailable", error: "This view is temporarily unavailable." },
+      }), { times: 1 });
       await list.getByRole("combobox", { name: "Forking piece" }).selectOption("rook");
       await list.getByText("0 fork moves · 0 games · 0 verified", { exact: true }).waitFor();
+      assert.equal(requests.filter(rookQuery).length, 2, "one automatic retry for the busy read");
+      assert.equal(await list.getByRole("alert").count(), 0);
       await list.getByRole("button", { name: "Clear filters" }).click();
       await list.getByRole("combobox", { name: "Import source" }).selectOption("pgn");
       await list.getByRole("combobox", { name: "Website" }).selectOption("lichess");

@@ -18,16 +18,34 @@ export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged
   const [retry, setRetry] = useState(0);
   const query = new URLSearchParams({ dataset, ...filters, page }).toString();
   const [result, setResult] = useState(null);
-  useEffect(() => visibleRead(async signal => {
-    try {
-      const data = await readView("games/forks?" + query, signal);
-      if (!signal.aborted) setResult({ query, data });
-    } catch (error) {
-      if (signal.aborted) return;
-      if (error.code === "game_dataset_changed") onDatasetChanged();
-      else setResult({ query, error: error.message });
-    }
-  }, 5000), [query, retry]);
+  useEffect(() => {
+    let cancel;
+    const start = setTimeout(() => {
+      cancel = visibleRead(async signal => {
+        const endpoint = "games/forks?" + query;
+        try {
+          let data;
+          try {
+            data = await readView(endpoint, signal);
+          } catch (error) {
+            if (signal.aborted || error.code !== "view_unavailable") throw error;
+            await new Promise(resolve => setTimeout(resolve, 275));
+            signal.throwIfAborted();
+            data = await readView(endpoint, signal);
+          }
+          if (!signal.aborted) setResult({ query, data });
+        } catch (error) {
+          if (signal.aborted) return;
+          if (error.code === "game_dataset_changed") onDatasetChanged();
+          else setResult({ query, error: error.message });
+        }
+      }, 5000);
+    }, 100);
+    return () => {
+      clearTimeout(start);
+      cancel?.();
+    };
+  }, [query, retry]);
 
   function update(key, value) {
     onFilter();
