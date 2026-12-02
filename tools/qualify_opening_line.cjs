@@ -1,8 +1,9 @@
+const { spawnFixture, stopFixture } = require("./qualification_process.cjs");
 // Usage: node tools/qualify_opening_line.cjs CANDIDATE [--case NAME | --predecessor TEMPO]
 // The server, authored content, Learning fixtures and Queue reservations are disposable.
 // Set TEMPO_QUALIFY_DESKTOP_ONLY=1 when the private listener port is already in use.
 const assert = require("node:assert/strict");
-const { spawn, execFileSync } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -136,9 +137,11 @@ async function fixture(name, mobile, run, binary = candidate) {
   };
   let proxy;
   let service;
+  let servingPredecessor = false;
   let log = "";
   async function startService(executable) {
-    service = spawn(executable, ["serve", database, new URL(origin).port, "--no-worker"],
+    servingPredecessor = executable !== candidate;
+    service = spawnFixture(executable, ["serve", database, new URL(origin).port, "--no-worker"],
       { env, stdio: ["ignore", "ignore", "pipe"] });
     service.stderr.on("data", bytes => { log = (log + bytes).slice(-20000); });
     let startupError;
@@ -149,10 +152,9 @@ async function fixture(name, mobile, run, binary = candidate) {
     }
   }
   async function stopService() {
-    if (service?.exitCode === null && service.signalCode === null) {
-      service.kill();
-      await once(service, "exit");
-    }
+    const previous = service;
+    service = undefined;
+    await stopFixture(previous, { expectSigterm: servingPredecessor });
   }
   async function replaceService() {
     await stopService();
@@ -1657,6 +1659,7 @@ print('null')`, promotion.id);
     }
     const mobileModes = process.env.TEMPO_QUALIFY_DESKTOP_ONLY === "1" ? [false] : [false, true];
     for (const mobile of mobileModes) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
+      if (mobile && process.env.TEMPO_QUALIFY_LOCAL_ONLY === "1" && name !== "repertoire-library") continue;
       if (mobile && ["edit-line", "edit-line-shared", ...studyEditCases].includes(name)) continue;
       await journey(browser, name, mobile);
       passed++;

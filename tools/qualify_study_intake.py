@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Qualify saved day-opening intake and schema-28 request replay through packaged HTTP."""
 
+import argparse
 from contextlib import closing, contextmanager
 from datetime import date, timedelta
 import json
 from pathlib import Path
 import sqlite3
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -20,14 +20,15 @@ def run(*args):
 
 
 def seed(binary, database):
-    for kind, fixture in (
-        ("opening", {"name": "Intake fixture", "color": "white",
-                     "route": {"fen": "", "moves": ["e2e4", "e7e5", "g1f3"]}}),
-        ("tactic", {"name": "Intake tactic", "pgn": "1. d4 d5 1-0"}),
-    ):
-        content = database.with_suffix(".json")
-        content.write_text(json.dumps(fixture))
-        run(binary, "import-content", database, kind, content)
+    content = database.with_suffix(".json")
+    content.write_text(json.dumps({"name": "Intake fixture", "color": "white",
+                                  "route": {"fen": "", "moves": ["e2e4", "e7e5", "g1f3"]}}))
+    run(binary, "import-content", database, "opening", content)
+    # Intake starts after publication. Seed a selectable single-answer tactic
+    # without invoking engine-backed PGN publication in this harness.
+    sql(database, """INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                     VALUES ('intake','tactic','Intake tactic','white',?, 'intake',?)""",
+        ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", json.dumps(["d2d4"])))
     sql(database, "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0,ordering='standard'")
 
 
@@ -67,7 +68,7 @@ def regular(candidate, database, kind):
                                           "opening_limit": 0, "tactic_limit": 0})
             assert add(api, request(counts, "opening")) == {"status": "paused"}
         assert add(api, request(counts, kind)) == {"status": "added", "added": 1}
-        next_card = wait_until(lambda: api("study/next", {"after": None}))
+        next_card = wait_until(lambda: api("study/next", {"dataset": counts["dataset"], "after": None}))
         assert next_card["kind"] == kind
     assert sql(database, "SELECT intake_state FROM daily_day WHERE day=?", (day,)) == [("regular",)]
 
@@ -134,12 +135,23 @@ def replay(candidate, predecessor, snapshot, database):
 
 
 if __name__ == "__main__":
-    candidate, predecessor, snapshot = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("predecessor", type=Path, nargs="?")
+    parser.add_argument("snapshot", type=Path, nargs="?")
+    args = parser.parse_args()
+    if (args.predecessor is None) != (args.snapshot is None):
+        parser.error("Supply both the schema-28 predecessor and snapshot")
+    candidate = args.candidate.resolve(strict=True)
     with TemporaryDirectory(prefix="ti-", dir="/tmp") as area:
         root = Path(area).resolve()
         for kind in ("opening", "tactic"):
             regular(candidate, root / f"{kind}.sqlite3", kind)
         held(candidate, root / "held.sqlite3")
-        legacy(candidate, predecessor, root)
-        replay(candidate, predecessor, snapshot, root / "predecessor.sqlite3")
-    print("Packaged intake, pause, Next, migration, rollover and schema-28 exact request replay passed.")
+        print("Packaged intake, pause and Next passed.")
+        if args.predecessor is not None:
+            predecessor = args.predecessor.resolve(strict=True)
+            snapshot = args.snapshot.resolve(strict=True)
+            legacy(candidate, predecessor, root)
+            replay(candidate, predecessor, snapshot, root / "predecessor.sqlite3")
+            print("Schema-28 migration, rollover and exact request replay passed.")

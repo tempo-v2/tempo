@@ -1,7 +1,8 @@
+const { spawnFixture, stopFixture } = require("./qualification_process.cjs");
 // Usage is documented in README.md. All server writes use disposable databases.
 const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
-const { spawn, execFileSync } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -72,7 +73,7 @@ async function withServer(binary, db, operation, env = process.env) {
   const port = socket.address().port;
   await new Promise(resolve => socket.close(resolve));
   const origin = "http://127.0.0.1:" + port;
-  const server = spawn(binary, ["serve", db, String(port), "--no-worker"], { stdio: ["ignore", "ignore", "inherit"], env });
+  const server = spawnFixture(binary, ["serve", db, String(port), "--no-worker"], { stdio: ["ignore", "ignore", "inherit"], env });
   const api = async (endpoint, body, expected = 200) => {
     const response = await fetch(origin + "/api/" + endpoint, body === undefined ? {} : {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -89,11 +90,7 @@ async function withServer(binary, db, operation, env = process.env) {
     }
     return await operation(origin, api);
   } finally {
-    if (server.exitCode === null && server.signalCode === null) {
-      const closed = once(server, "exit");
-      server.kill();
-      await closed;
-    }
+    await stopFixture(server, { expectSigterm: binary !== candidate });
   }
 }
 
@@ -781,7 +778,7 @@ async function reviewWinningMoves(browser, stockfish) {
     assert.equal(popups, 0);
     assert.equal(await page.getByRole("textbox", { name: "Paste PGN from Lichess" }).inputValue(), "");
 
-    const worker = spawn(path.join(path.dirname(candidate), "tempo-tactic-worker"),
+    const worker = spawnFixture(path.join(path.dirname(candidate), "tempo-tactic-worker"),
       ["watch", db, stockfish], { stdio: ["ignore", "ignore", "inherit"] });
     try {
       await waitFor(() => fs.existsSync(db.replace(/\.sqlite3$/, ".tq/engine")));
@@ -832,11 +829,7 @@ async function reviewWinningMoves(browser, stockfish) {
       assert.equal(sql(db, "SELECT count(*) FROM gap_save_receipt"), "1");
       assert.equal((await api("coverage/gaps/review", { report: "review", gap: 0 })).status, "covered");
     } finally {
-      if (worker.exitCode === null && worker.signalCode === null) {
-        const stopped = once(worker, "exit");
-        worker.kill();
-        await stopped;
-      }
+      await stopFixture(worker, { expectSigterm: true });
       await page.close();
     }
   });

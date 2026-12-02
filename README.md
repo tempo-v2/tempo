@@ -137,6 +137,9 @@ Study acceptance during a stalled Games provider.
 
 ### Targeted qualification
 
+The [verification contract](docs/verification.md) defines routine CI, exact-package
+qualification, required evidence and historical applicability.
+
 For mounted Chromium qualification, install the locked harness and its browser.
 On a new Linux host, add `-- --with-deps` to the browser install command if its
 system libraries are missing. The harness also uses the `sqlite3` CLI.
