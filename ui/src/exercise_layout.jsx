@@ -87,7 +87,7 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
   }, []);
   useImperativeHandle(viewportRef, () => ({ align: () => align(true) }), [align]);
   useLayoutEffect(() => {
-    if (!fitBoard) return;
+    if (!fitBoard || desktop) return;
     const region = boardRef.current;
     const resizeTarget = window.visualViewport ?? window;
     align(!viewportPaused);
@@ -110,15 +110,13 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
     };
   }, [align, desktop, fitBoard, viewportPaused, viewportRevision]);
 
-  const heading = top && <div className="study-top" ref={topRef}>{top}</div>;
-  const contextBlock = context && <div className="study-context" ref={contextRef}>{context}</div>;
   return <section className={top ? "study study-main" : "study"} aria-label={label}>
-    {!desktop && heading}
-    {!desktop && contextBlock}
+    {(top || context) && <div className="study-heading">
+      {top && <div className="study-top" ref={topRef}>{top}</div>}
+      {context && <div className="study-context" ref={contextRef}>{context}</div>}
+    </div>}
     <div className="study-board" ref={boardRef}>{board}</div>
     <div className="study-detail" ref={detailRef} tabIndex={desktop ? 0 : undefined} role="region" aria-label={label + " details"}>
-      {desktop && heading}
-      {desktop && contextBlock}
       <div className="study-panel">{children}</div>
       {boardNote && <div className="study-board-note">{boardNote}</div>}
     </div>

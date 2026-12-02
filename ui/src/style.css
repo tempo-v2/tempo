@@ -78,7 +78,7 @@ a { color: #305c40; }
 }
 .opening-instruction { min-block-size: 1.45em; }
 html:has(.study, .split) { scrollbar-gutter: stable; }
-.study-detail { display: contents; }
+.study-heading, .study-detail { display: contents; }
 .board-shell { width: min(100%, 570px); }
 .pack-theme { display: grid; gap: .25rem; }
 .pack-accordion { margin-block: .8rem; }
@@ -171,7 +171,19 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
     min-height: 0;
     grid-template: minmax(0, 1fr) / minmax(0, 1.4fr) minmax(16rem, 1fr);
   }
-  .study.study-main { grid-template-areas: "board panel"; }
+  .study.study-main {
+    grid-template-areas: "board heading" "board panel";
+    grid-template-rows: fit-content(50%) minmax(0, 1fr);
+  }
+  .study-heading {
+    display: block;
+    grid-area: heading;
+    min-height: 0;
+    min-width: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding-inline-end: .5rem;
+  }
   .study > .study-board, .split > :first-child {
     min-width: 0;
     height: 100%;
@@ -193,11 +205,6 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
   }
   .study-main .study-detail { grid-area: panel; }
   .study-main .study-context { width: auto; }
-  .study-main:has(.study-board-note), .study-main:has(.study-context),
-  .study-main:not(:has(.study-board)) {
-    grid-template-areas: "board panel";
-    grid-template-rows: minmax(0, 1fr);
-  }
   .study-board:empty { aspect-ratio: 1; }
 }
 

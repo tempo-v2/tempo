@@ -4611,6 +4611,48 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }, { width: 844, height: 390 }],
+  ["study_add_more_crosses_desktop_breakpoint", async (browser, surface) => {
+    if (surface.mobile) return;
+    let request;
+    const receipt = Promise.withResolvers();
+    const fixture = { card: single(), gets: {}, posts: {
+      "/api/study/add-new": (route, intent) => {
+        request = intent.request;
+        fixture.gets["/api/study/add-new/" + request] = async lookup => {
+          await receipt.promise;
+          return lookup.fulfill({ json: { status: "added", added: 2 } });
+        };
+        return route.fulfill({ json: { status: "pending" } });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      const addMore = button(page, "Add more").and(page.locator(":enabled"));
+      await addMore.focus();
+      await page.keyboard.press("Enter");
+      const input = page.getByLabel("Extra cards today");
+      await input.fill("2");
+      await input.focus();
+      await page.setViewportSize({ width: 700, height: 650 });
+      assert.equal(await input.count(), 1, "Crossing to compact keeps the open form");
+      assert.equal(await input.inputValue(), "2");
+      assert.ok(await input.evaluate(field => document.activeElement === field));
+      await page.setViewportSize({ width: 1280, height: 900 });
+      assert.equal(await input.inputValue(), "2");
+      assert.ok(await input.evaluate(field => document.activeElement === field));
+      const [pending] = await Promise.all([
+        page.waitForResponse(reply => reply.url() === origin + "/api/study/add-new"),
+        page.keyboard.press("Enter"),
+      ]);
+      assert.deepEqual(await pending.json(), { status: "pending" });
+      const lookup = page.waitForRequest(delivery => delivery.url() ===
+        origin + "/api/study/add-new/" + request);
+      await page.setViewportSize({ width: 700, height: 650 });
+      await lookup;
+      receipt.resolve();
+      await page.getByText("Added 2 opening moves.").waitFor();
+      assert.deepEqual(writes.map(([endpoint]) => endpoint), ["/api/study/add-new"]);
+    });
+  }],
   ["desktop_board_geometry", async (browser, surface) => {
     if (surface.mobile) return;
     const title = Promise.withResolvers();
@@ -4644,9 +4686,10 @@ const cases = [
       const pane = page.getByRole("region", { name: "Study details" });
       await pane.evaluate(element => {
         element.querySelector(".study-panel").style.minHeight = "1500px";
-        element.scrollTop = 350;
       });
-      assert.equal(await pane.evaluate(element => element.scrollTop), 350);
+      await pane.focus();
+      await page.keyboard.press("PageDown");
+      await page.waitForFunction(() => document.querySelector(".study-detail").scrollTop > 0);
       const afterScroll = await page.locator("cg-board").evaluate(board => {
         const { x, y, width, height } = board.getBoundingClientRect();
         return [x, y, width, height, window.scrollY];
@@ -4660,6 +4703,50 @@ const cases = [
           return box.width > 0 && box.bottom <= innerHeight && box.right <= pane.left;
         });
       }
+    });
+  }],
+  ["desktop_board_geometry_through_advance", async (browser, surface) => {
+    if (surface.mobile) return;
+    const successor = { ...single(), attempt: 8, fen: new Chess().fen(), legal: ["e2e4"] };
+    const releaseNext = Promise.withResolvers();
+    const fixture = { card: single(), posts: {
+      "/api/study/answer": route => {
+        const result = { ...singleResult(), rating: "Good" };
+        fixture.card = single(result);
+        return route.fulfill({ json: result });
+      },
+      "/api/study/next": async route => {
+        await releaseNext.promise;
+        fixture.card = successor;
+        return route.fulfill({ json: successor });
+      },
+    } };
+    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await page.evaluate(() => {
+        window.advanceFrames = [];
+        const sample = () => {
+          const box = document.querySelector("cg-board")?.getBoundingClientRect();
+          window.advanceFrames.push(box ? [box.x, box.y, box.width, box.height, window.scrollY] : null);
+          requestAnimationFrame(sample);
+        };
+        sample();
+      });
+      const next = page.waitForRequest(request => request.url() === origin + "/api/study/next");
+      await move(page, "c2b4");
+      await next;
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      releaseNext.resolve();
+      await boardMatches(page, new Chess(successor.fen));
+      const frames = await page.evaluate(() => window.advanceFrames);
+      for (const frame of frames) {
+        assert.ok(frame?.every((value, index) => Math.abs(value - frames[0][index]) <= .5),
+          JSON.stringify({ before: frames[0], frame }));
+      }
+      assert.deepEqual(writes, [
+        ["/api/study/answer", { dataset, attempt: 7, played: "c2b4" }],
+        ["/api/study/next", { dataset, after: 7 }],
+      ]);
     });
   }],
   ["opening_guided_correction", async (browser, surface) => {
