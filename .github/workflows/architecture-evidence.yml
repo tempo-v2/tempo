@@ -26,7 +26,7 @@ jobs:
           repository: tempo-v2/.planning
           # Keep an independently reviewed commit pin; never use the PR head.
           # The applicable Actions event policy must explicitly permit this trigger.
-          ref: b17403a0dc53978f9714461b0b0c9f993c4cba4f
+          ref: 0abb351fd884a40fc2a9136e9f86a3509b0e9f94
           path: architecture-checker
           persist-credentials: false
       - name: Test the immutable checker
