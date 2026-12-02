@@ -1836,6 +1836,8 @@ mod tests {
              INSERT INTO daily_due(day,generation,card_id,kind,ordinal,schedule_version)
              VALUES('2024-01-01',1,'retired','tactic',0,1);",
         )?;
+        // Open the observation connection before a writer can hold a pending lock.
+        let mut probe = Database::open_with_busy_timeout(&path, Duration::ZERO)?;
         let mut reader = Database::open(&path)?;
         let hold = reader.transaction()?;
         assert_eq!(
@@ -1853,7 +1855,6 @@ mod tests {
             );
         });
 
-        let mut probe = Database::open_with_busy_timeout(&path, Duration::ZERO)?;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match probe.transaction_with_behavior(Immediate) {
