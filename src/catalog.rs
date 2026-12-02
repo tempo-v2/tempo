@@ -891,95 +891,23 @@ fn publishable_retirement(db: &Connection, card: &str) -> Result<Option<bool>> {
     }
 }
 
-/// Maximum projection writes to publish this reply, including any retained
-/// Queue work released by a reactivation. Existing active replies cost zero.
-pub(super) fn publication_writes(db: &Connection, card: &str, budget: usize) -> Result<usize> {
-    let retired = publishable_retirement(db, card)?;
-    match retired {
-        None => Ok(OPENING_REPLY_WRITES),
-        Some(false) => Ok(0),
-        Some(true) => Ok(15 + crate::queue_store::cancellation_write_cost(db, card, budget)?),
-    }
+#[derive(Clone, Copy)]
+pub(crate) enum ReplyPublication {
+    New,
+    Current,
+    Restored,
 }
 
-pub enum OpeningBatch {
-    More(usize),
-    Finished(String),
-}
-
-pub fn apply_opening_batch(
-    db: &Connection,
-    plan: &OpeningPlan,
-    repertoire: &str,
-    offset: usize,
-) -> Result<OpeningBatch> {
-    ensure!(
-        offset < plan.cards.len(),
-        "Invalid opening batch checkpoint"
-    );
-    // Reserve rows for the line and possible repertoire choice, and for the
-    // final receipt and deletion of its predecessor's checkpoint.
-    const RESPONSES_PER_TURN: usize =
-        (ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 1 - 2) / (OPENING_REPLY_WRITES + 1);
-    let mut remaining = ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 2;
-    let mut end = offset;
-    for card in plan.cards[offset..].iter().take(RESPONSES_PER_TURN) {
-        let writes = 1 + publication_writes(db, &card.id(repertoire), remaining)?;
-        if writes > remaining {
-            break;
-        }
-        remaining -= writes;
-        end += 1;
-    }
-    ensure!(end > offset, OverBudget);
-    let next = (end < plan.cards.len()).then_some(end);
-    let (id, _) = apply_opening_cards(
-        db,
-        plan,
-        Some(repertoire),
-        Some(ONLINE_WRITE_LIMIT - 2),
-        &plan.cards[offset..end],
-        next.is_none(),
-    )?;
-    Ok(match next {
-        Some(next) => OpeningBatch::More(next),
-        None => OpeningBatch::Finished(id),
+pub(crate) fn reply_publication(db: &Connection, card: &str) -> Result<ReplyPublication> {
+    Ok(match publishable_retirement(db, card)? {
+        None => ReplyPublication::New,
+        Some(false) => ReplyPublication::Current,
+        Some(true) => ReplyPublication::Restored,
     })
 }
 
-pub fn apply_opening(
-    db: &Connection,
-    plan: &OpeningPlan,
-    inherited_book: Option<&str>,
-    online: bool,
-) -> Result<String> {
-    apply_opening_cards(
-        db,
-        plan,
-        inherited_book,
-        online.then_some(ONLINE_WRITE_LIMIT),
-        &plan.cards,
-        true,
-    )
-    .map(|(id, _)| id)
-}
-
-pub(super) fn apply_edited_line(
-    db: &Connection,
-    plan: &OpeningPlan,
-    repertoire: &str,
-    remaining: usize,
-) -> Result<String> {
-    apply_opening_cards(
-        db,
-        plan,
-        Some(repertoire),
-        Some(remaining),
-        &plan.cards,
-        true,
-    )
-    .map(|(id, _)| id)
-}
+#[cfg(test)]
+pub(crate) use crate::db::interactive::opening_authoring::{apply_opening, save_opening};
 
 /// Schema 17's hash is retained for completed Gaps batch prefixes. PGN
 /// parsing already emitted canonical UCI for every one of those input routes.
@@ -1032,14 +960,62 @@ pub(super) fn opening_destination(
     Ok((id, repertoire))
 }
 
-fn apply_opening_cards(
-    db: &Connection,
-    plan: &OpeningPlan,
-    inherited_book: Option<&str>,
-    budget: Option<usize>,
-    cards: &[OpeningCard],
+pub(crate) struct OpeningWrite<'a> {
+    plan: &'a OpeningPlan,
+    cards: &'a [OpeningCard],
     finish_line: bool,
-) -> Result<(String, String)> {
+    id: String,
+    repertoire: String,
+    pub(crate) base_writes: usize,
+    pub(crate) replies: Vec<ReplyWrite<'a>>,
+}
+
+pub(crate) struct ReplyWrite<'a> {
+    pub(crate) id: String,
+    pub(crate) publication: ReplyPublication,
+    payload: &'a OpeningCard,
+}
+
+impl OpeningWrite<'_> {
+    pub(crate) fn publish_reply(&self, db: &Connection, reply: &ReplyWrite<'_>) -> Result<()> {
+        insert_reply_payload(
+            db,
+            &self.plan.name,
+            &self.plan.color,
+            &self.repertoire,
+            &reply.id,
+            reply.payload,
+            false,
+        )?;
+        if matches!(reply.publication, ReplyPublication::Restored) {
+            restore_reply_metadata(db, &reply.id, &self.plan.name, &reply.payload.context)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, db: &Connection) -> Result<SavedOpening> {
+        membership(db, &self.id, &self.repertoire, self.cards)?;
+        if self.finish_line {
+            insert_line_payload(db, self.plan, &self.repertoire, &self.id, false)?;
+        }
+        Ok(SavedOpening {
+            id: self.id,
+            repertoire: RepertoireScope {
+                id: self.repertoire,
+                color: self.plan.color.clone(),
+            },
+        })
+    }
+}
+
+pub(crate) fn prepare_opening_write<'a>(
+    db: &Connection,
+    plan: &'a OpeningPlan,
+    inherited_book: Option<&str>,
+    bounded: bool,
+    cards: &'a [OpeningCard],
+    finish_line: bool,
+) -> Result<OpeningWrite<'a>> {
     let (id, repertoire) = opening_destination(db, plan, inherited_book)?;
     let new_choice = inherited_book.is_none()
         && !db.query_row(
@@ -1102,60 +1078,42 @@ fn apply_opening_cards(
             pending.insert(card.position.clone(), (card_id, card));
         }
     }
-    if let Some(limit) = budget {
+    let mut base_writes =
+        usize::from(finish_line) * OPENING_LINE_WRITES + 2 * usize::from(new_choice);
+    if bounded {
         let mut probe = db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM opening_reply_line WHERE card=?1 AND line=?2)",
         )?;
-        let mut writes =
-            usize::from(finish_line) * OPENING_LINE_WRITES + 2 * usize::from(new_choice);
-        for (id, _) in pending.values() {
-            writes += publication_writes(db, id, limit.saturating_sub(writes))?;
-            ensure!(writes <= limit, OverBudget);
-        }
         for card in cards
             .iter()
             .map(|card| card.id(&repertoire))
             .collect::<std::collections::BTreeSet<_>>()
         {
             if !probe.query_row((&card, &id), |row| row.get::<_, bool>(0))? {
-                writes += 1;
+                base_writes += 1;
             }
-            ensure!(writes <= limit, OverBudget);
-        }
-    } else {
-        for (card_id, _) in pending.values() {
-            publishable_retirement(db, card_id)?;
         }
     }
-    let before = db.total_changes();
-    for (card_id, card) in pending.into_values() {
-        let reactivating = publishable_retirement(db, &card_id)? == Some(true);
-        if reactivating {
-            crate::db::withdraw_opening_miss(db, &card_id)?;
-            crate::queue_store::cancel(db, &card_id)?;
-        }
-        insert_reply_payload(
-            db,
-            &plan.name,
-            &plan.color,
-            &repertoire,
-            &card_id,
-            card,
-            false,
-        )?;
-        if reactivating {
-            restore_reply_metadata(db, &card_id, &plan.name, &card.context)?;
-            crate::queue_store::activate_opening(db, &card_id)?;
-        }
-    }
-    membership(db, &id, &repertoire, cards)?;
-    if finish_line {
-        insert_line_payload(db, plan, &repertoire, &id, false)?;
-    }
-    if let Some(limit) = budget {
-        ensure!(db.total_changes() - before <= limit as u64, OverBudget);
-    }
-    Ok((id, repertoire))
+    let replies = pending
+        .into_values()
+        .map(|(id, payload)| {
+            let publication = reply_publication(db, &id)?;
+            Ok(ReplyWrite {
+                id,
+                publication,
+                payload,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(OpeningWrite {
+        plan,
+        cards,
+        finish_line,
+        id,
+        repertoire,
+        base_writes,
+        replies,
+    })
 }
 
 #[derive(Serialize)]
@@ -1254,49 +1212,6 @@ fn restore_reply_metadata(db: &Connection, card: &str, title: &str, context: &st
 pub(crate) enum OpeningDestination {
     New,
     Existing { repertoire_id: String },
-}
-
-pub(crate) fn apply_opening_in_destination(
-    db: &mut Connection,
-    plan: &OpeningPlan,
-    destination: Option<&OpeningDestination>,
-    source: Option<&str>,
-    online: bool,
-) -> Result<SavedOpening> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let repertoire = match (destination, source) {
-        (Some(OpeningDestination::Existing { repertoire_id }), None) => {
-            existing_repertoire(&tx, repertoire_id, &plan.color)?;
-            Some(repertoire_id.clone())
-        }
-        (Some(OpeningDestination::New) | None, None) => None,
-        (None, Some(source)) => Some(branch_repertoire(&tx, source, &plan.color)?),
-        (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
-    };
-    let (id, repertoire) = apply_opening_cards(
-        &tx,
-        plan,
-        repertoire.as_deref(),
-        online.then_some(ONLINE_WRITE_LIMIT),
-        &plan.cards,
-        true,
-    )?;
-    tx.commit()?;
-    Ok(SavedOpening {
-        id,
-        repertoire: RepertoireScope {
-            id: repertoire,
-            color: plan.color.clone(),
-        },
-    })
-}
-
-pub fn save_opening(
-    db: &Connection,
-    input: &OpeningInput,
-    inherited_book: Option<&str>,
-) -> Result<String> {
-    apply_opening(db, &prepare_opening(input)?, inherited_book, false)
 }
 
 /// The published standalone tactic and pack-review card types have no

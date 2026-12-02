@@ -1821,7 +1821,7 @@ async fn main() -> Result<()> {
                 "opening" => {
                     let request: SaveOpening = serde_json::from_reader(input)?;
                     let plan = catalog::prepare_opening(&request.opening)?;
-                    catalog::apply_opening_in_destination(
+                    db::interactive::opening_authoring::apply_in_destination(
                         &mut database,
                         &plan,
                         request.destination.as_ref(),
