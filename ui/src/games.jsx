@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, fileText, readView, visibleRead } from "./api.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { play, position, Replay } from "./board.jsx";
@@ -30,9 +30,13 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const cancelReplay = useRef(null);
   const boardHeading = useRef(null);
   const forkReviewPanel = useRef(null);
+  const reviewingFork = fork !== null;
   useLayoutEffect(() => {
-    if (fork) forkReviewPanel.current?.focus({ preventScroll: true });
-  }, [fork]);
+    if (reviewingFork) forkReviewPanel.current?.focus({ preventScroll: true });
+  }, [game, reviewingFork]);
+  const verifySelectedFork = useCallback(selection => {
+    setFork(current => current === selection ? { ...current, verified: true } : current);
+  }, []);
   const [replayFailure, setReplayFailure] = useState(null);
   function openReplay(selection) {
     cancelReplay.current?.();
@@ -172,13 +176,15 @@ export function Games({ jump, addOpening, settings, sounds }) {
   }
   const visibleGame = game && (!fork || fork.dataset === dataset);
   const scan = jobs.find(entry => entry.operation === "scan");
-  const forkRoute = useMemo(() => fork && game ? {
-    fen: game.route.fen, moves: [...game.route.moves.slice(0, fork.ply), fork.movement],
-  } : null, [fork, game]);
-  const forkSan = useMemo(() => forkRoute
-    ? play(position(game.route, fork.ply), fork.movement).san : "", [forkRoute]);
-  const playedSan = useMemo(() => fork && game
-    ? play(position(game.route, fork.ply), game.route.moves[fork.ply]).san : "", [fork, game]);
+  const forkPly = fork?.ply;
+  const forkMove = fork?.movement;
+  const forkRoute = useMemo(() => forkMove && game ? {
+    fen: game.route.fen, moves: [...game.route.moves.slice(0, forkPly), forkMove],
+  } : null, [forkMove, forkPly, game]);
+  const forkSan = useMemo(() => forkMove && game
+    ? play(position(game.route, forkPly), forkMove).san : "", [forkMove, forkPly, game]);
+  const playedSan = useMemo(() => forkPly !== undefined && game
+    ? play(position(game.route, forkPly), game.route.moves[forkPly]).san : "", [forkPly, game]);
   return <section aria-label="Games"><h1>Games</h1>
     <div className="split">
       <div>{visibleGame && <>
@@ -221,7 +227,8 @@ export function Games({ jump, addOpening, settings, sounds }) {
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
           : "Scanning archive…"}</p>}
         {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}
-          selected={fork} open={openReplay} onFilter={clearForkReview} onDatasetChanged={invalidateForkDataset} />}
+          selected={fork} open={openReplay} onFilter={clearForkReview} onDatasetChanged={invalidateForkDataset}
+          onVerified={verifySelectedFork} />}
         {mode === "forks" && !dataset && (context?.error
           ? <p role="alert">{context.error}{" "}<button onClick={() => {
             setContext(null); setContextRetry(n => n + 1);

@@ -12,7 +12,12 @@ export function forkLabel(piece) {
   return `${pieces.find(label => label.toLowerCase() === piece) ?? "Direct"} fork`;
 }
 
-export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged }) {
+function matchesFork(row, selection) {
+  return selection !== null && row.id === selection.id && row.ply === selection.ply &&
+    row.movement === selection.movement;
+}
+
+export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged, onVerified }) {
   const [filters, setFilters] = useState({});
   const [page, setPage] = useState(0);
   const [retry, setRetry] = useState(0);
@@ -70,6 +75,12 @@ export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged
   }
   const visible = result?.query === query ? result : null;
   const data = visible?.data;
+  useEffect(() => {
+    if (selected?.dataset === dataset && !selected.verified &&
+      data?.rows.some(row => row.verified && matchesFork(row, selected))) {
+      onVerified(selected);
+    }
+  }, [data, dataset, selected, onVerified]);
   return <section aria-label="Forks from imported games">
     <div className="fork-filters">
       {select("Forking piece", "piece", options(pieces))}
@@ -90,10 +101,9 @@ export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged
       <p role="status">{data.moves} fork {data.moves === 1 ? "move" : "moves"} · {data.games} {data.games === 1 ? "game" : "games"} · {data.verified} verified</p>
       {!data.rows.length && <p>No forks match these filters.</p>}
       <ul className="items fork-results">{data.rows.map(row => <li key={`${row.id}:${row.ply}:${row.movement}`}>
-        <button aria-pressed={selected?.id === row.id && selected?.ply === row.ply &&
-          selected?.movement === row.movement} onClick={() => open({ ...row, dataset })}>
+        <button aria-pressed={matchesFork(row, selected)} onClick={() => open({ ...row, dataset })}>
           <strong>{forkLabel(row.piece)} · {row.white} vs {row.black}</strong>{" "}
-          <small>{[row.played_on, `Ply ${row.ply + 1}`, sites[row.website], sources[row.source], row.learner_rating,
+          <small>{[row.played_on, `Ply ${row.ply + 1}`, row.movement, sites[row.website], sources[row.source], row.learner_rating,
             row.time_control, row.verified ? "Verified move" : "Detector candidate"].filter(Boolean).join(" · ")}</small>
         </button>
       </li>)}</ul>

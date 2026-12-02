@@ -498,7 +498,7 @@ async function forkReviewFlow(browser) {
   page.setDefaultTimeout(10000);
   const fork = '[White "Learner"]\n[Black "Visitor"]\n[Site "https://lichess.org/fixture"]\n' +
     '[WhiteElo "1250"]\n[TimeControl "300+3"]\n[SetUp "1"]\n' +
-    '[FEN "8/8/8/1Nn2r2/8/6k1/8/6K1 b - - 0 1"]\n\n1... Kf3 2. Nc7 Ke4 3. Nb5 1/2-1/2';
+    '[FEN "8/1r6/6k1/1N6/8/8/2r5/6K1 b - - 0 1"]\n\n1... Kf5 2. Nc7 Ke4 3. Nb5 1/2-1/2';
   await serve(candidate, db, async ({ origin, api }) => {
     await importGame(api, db, "Learner", fork);
     await drained(db);
@@ -510,8 +510,9 @@ async function forkReviewFlow(browser) {
       await chooseGame(page, /Learner vs Visitor/);
       await page.getByRole("button", { name: "Forks", exact: true }).click();
       const firstForkRead = () => requests.findIndex(url => url.pathname === "/api/games/forks");
+      const replayRead = url => /^\/api\/games\/archive\/[^/]+$/.test(url.pathname);
       const list = page.getByRole("region", { name: "Forks from imported games" });
-      await list.getByText("1 fork move · 1 game · 0 verified", { exact: true }).waitFor();
+      await list.getByText("2 fork moves · 1 game · 0 verified", { exact: true }).waitFor();
       const rookQuery = url => url.pathname === "/api/games/forks" && url.searchParams.get("piece") === "rook";
       await page.route(rookQuery, route => route.fulfill({
         status: 503, json: { code: "view_unavailable", error: "This view is temporarily unavailable." },
@@ -525,7 +526,10 @@ async function forkReviewFlow(browser) {
       await list.getByRole("combobox", { name: "Website" }).selectOption("lichess");
       await list.getByRole("combobox", { name: "Your rating band" }).selectOption("1200");
       await list.getByRole("combobox", { name: "Time control" }).selectOption("blitz");
-      const row = list.getByRole("button", { name: /Knight fork · Learner vs Visitor/ });
+      const row = list.getByRole("button", { name: /Knight fork · Learner vs Visitor.*Ply 2 · b5d4.*Detector candidate/ });
+      const alternative = list.getByRole("button", { name: /Knight fork · Learner vs Visitor.*Ply 2 · b5d6.*Detector candidate/ });
+      await alternative.waitFor();
+      assert.equal(requests.slice(firstForkRead()).filter(replayRead).length, 0);
       await row.click();
       await page.getByText("Position 1 of 4", { exact: true }).waitFor();
       const review = page.getByRole("region", { name: "Review fork" });
@@ -539,8 +543,23 @@ async function forkReviewFlow(browser) {
       await page.getByText("Position 3 of 4", { exact: true }).waitFor();
       await page.getByRole("button", { name: "Show fork candidate · Nd4+", exact: true }).click();
       await page.getByText("Position 2 of 2", { exact: true }).waitFor();
-      assert(requests.some(url => /^\/api\/games\/archive\/[^/]+$/.test(url.pathname)
+      assert(requests.some(url => replayRead(url)
         && url.searchParams.get("dataset") === initialDataset));
+
+      const afterCandidate = requests.length;
+      sql(db, "UPDATE fork_findings SET verified_move='b5d4' WHERE ply=1");
+      await list.getByText("2 fork moves · 1 game · 1 verified", { exact: true }).waitFor();
+      await alternative.waitFor();
+      const verified = review.getByRole("button", { name: "Correct fork · Nd4+", exact: true });
+      await verified.waitFor();
+      assert.equal(await verified.getAttribute("aria-pressed"), "true");
+      assert.equal(await verified.evaluate(button => button === document.activeElement), true);
+      await review.getByText("Verified fork move · Nd4+", { exact: true }).waitFor();
+      await page.getByText("Position 2 of 2", { exact: true }).waitFor();
+      assert.equal(requests.slice(afterCandidate).filter(replayRead).length, 0);
+
+      await alternative.click();
+      await review.getByText("Detector candidate · Nd6+", { exact: true }).waitFor();
 
       // Simulate dataset replacement while the browser cannot load fresh context.
       await page.route("**/api/context", route => route.fulfill({ status: 503, json: { error: "Context unavailable" } }));
@@ -552,12 +571,12 @@ async function forkReviewFlow(browser) {
       assert.equal(await page.getByRole("region", { name: "Review fork" }).count(), 0);
       await page.unroute("**/api/context");
       await page.getByRole("button", { name: "Retry", exact: true }).click();
-      await list.getByText("1 fork move · 1 game · 0 verified", { exact: true }).waitFor();
+      await list.getByText("2 fork moves · 1 game · 1 verified", { exact: true }).waitFor();
       assert(requests.some(url => url.pathname === "/api/games/forks" &&
         url.searchParams.get("dataset") === "replacement-fixture"));
       assert(firstForkRead() >= 0);
       assert.equal(requests.slice(firstForkRead()).filter(url => url.pathname === "/api/games").length, 0);
-      console.log("Mounted fork filters, replay, candidate label, and dataset cleanup passed.");
+      console.log("Mounted fork filters, distinct moves, replay, verification refresh, and dataset cleanup passed.");
     } finally {
       await page.close();
     }
