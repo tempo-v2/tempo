@@ -1836,6 +1836,8 @@ mod tests {
              INSERT INTO daily_due(day,generation,card_id,kind,ordinal,schedule_version)
              VALUES('2024-01-01',1,'retired','tactic',0,1);",
         )?;
+        // Open the observation connection before a writer can hold a pending lock.
+        let mut probe = Database::open_with_busy_timeout(&path, Duration::ZERO)?;
         let mut reader = Database::open(&path)?;
         let hold = reader.transaction()?;
         assert_eq!(
@@ -1853,8 +1855,7 @@ mod tests {
             );
         });
 
-        let mut probe = Database::open_with_busy_timeout(&path, Duration::ZERO)?;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        let claimed = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match probe.transaction_with_behavior(Immediate) {
                     Ok(transaction) => transaction.rollback()?,
@@ -1868,12 +1869,15 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await??;
+        .await;
         shutdown.send_replace(true);
-        cleanup.await?;
+        let cleanup = cleanup.await;
         writer.close();
         let stopped =
-            tokio::task::spawn_blocking(move || thread.join().expect("writer panicked")).await?;
+            tokio::task::spawn_blocking(move || thread.join().expect("writer panicked")).await;
+        claimed??;
+        cleanup?;
+        let stopped = stopped?;
         assert!(
             stopped
                 .unwrap_err()

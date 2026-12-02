@@ -62,6 +62,7 @@ jobs:
             failed_background_answer_leaves_other_receipts_recoverable \
             stale_background_recovery_fences_next \
             lost_response_recovery \
+            opening_run_replacement \
             settings_confirmation_does_not_shift_layout \
             keyboard_blind_recall_resume_leave \
             good_with_opponent_reply \
