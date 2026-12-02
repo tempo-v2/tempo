@@ -4,7 +4,7 @@ use crate::{
     game_pipeline::{self, FeedbackCursor},
     jobs::{Job, JobView, NewJob, valid_user},
     providers::Provider,
-    scanner::CaptureProgram,
+    scanner::TacticProgram,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -69,10 +69,10 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
         "WITH visible(id) AS (
             SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_visible_latest
-                WHERE operation NOT IN ('compare_all','capture_all','compare_game') ORDER BY id DESC LIMIT 12
+                WHERE operation NOT IN ('compare_all','capture_all','fork_all','compare_game') ORDER BY id DESC LIMIT 12
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_visible_failed
-                WHERE status='failed' AND operation NOT IN ('compare_all','capture_all','compare_game')
+                WHERE status='failed' AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game')
                 ORDER BY id DESC LIMIT 12
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_active_user
@@ -263,7 +263,7 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
     }
     let lanes = tx.execute(
         "UPDATE jobs SET status='queued',error=NULL
-         WHERE parent_id=?1 AND operation IN ('compare_all','capture_all') AND status='failed'
+         WHERE parent_id=?1 AND operation IN ('compare_all','capture_all','fork_all') AND status='failed'
            AND EXISTS(SELECT 1 FROM jobs p WHERE p.id=?1 AND p.status='failed')",
         [id],
     )?;
@@ -276,7 +276,7 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
         ensure!(
             tx.execute(
                 "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed'
-                 AND operation NOT IN ('compare_all','capture_all','compare_game')",
+                 AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game')",
                 [id],
             )? == 1,
             "the job is not waiting for retry"
@@ -287,20 +287,20 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// The public archive scan remains running while its two child lanes rotate.
+/// The public archive scan remains running while its child lanes rotate.
 fn refresh_scan_parent(db: &Connection, child: i64) -> Result<()> {
     db.execute(
         "UPDATE jobs SET
          status=CASE
            WHEN EXISTS(SELECT 1 FROM jobs lane WHERE lane.parent_id=jobs.id
-                        AND lane.operation IN ('compare_all','capture_all') AND lane.status='failed') THEN 'failed'
+                        AND lane.operation IN ('compare_all','capture_all','fork_all') AND lane.status='failed') THEN 'failed'
            WHEN NOT EXISTS(SELECT 1 FROM jobs lane WHERE lane.parent_id=jobs.id
-                            AND lane.operation IN ('compare_all','capture_all') AND lane.status!='done') THEN 'done'
+                            AND lane.operation IN ('compare_all','capture_all','fork_all') AND lane.status!='done') THEN 'done'
            ELSE 'running' END,
          error=(SELECT lane.error FROM jobs lane WHERE lane.parent_id=jobs.id
-                AND lane.operation IN ('compare_all','capture_all') AND lane.status='failed'
+                AND lane.operation IN ('compare_all','capture_all','fork_all') AND lane.status='failed'
                 ORDER BY lane.id LIMIT 1)
-         WHERE id=(SELECT parent_id FROM jobs WHERE id=?1 AND operation IN ('compare_all','capture_all'))",
+         WHERE id=(SELECT parent_id FROM jobs WHERE id=?1 AND operation IN ('compare_all','capture_all','fork_all'))",
         [child],
     )?;
     Ok(())
@@ -555,7 +555,7 @@ impl JobReads {
     pub fn capture_plan(
         &self,
         game: &str,
-        capture: CaptureProgram,
+        capture: TacticProgram,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
         game_pipeline::prepare_capture(&self.0, game, capture, deadline)
@@ -720,6 +720,10 @@ mod tests {
         db.execute_batch(include_str!("job_admission.sql"))?;
         db.execute_batch(include_str!("detectors.sql"))?;
         db.execute_batch(include_str!("game_feedback.sql"))?;
+        db.execute_batch(include_str!("card_availability.sql"))?;
+        db.execute_batch(include_str!("tactic_qualification.sql"))?;
+        db.execute_batch(include_str!("capture_status.sql"))?;
+        db.execute_batch(include_str!("fork_findings.sql"))?;
         assert_eq!(recover_running(&mut db)?, 1);
 
         assert_eq!(next(&mut db, None)?.unwrap().id, 1);

@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 45;
+pub(crate) const SCHEMA: i32 = 46;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -161,6 +161,9 @@ impl Database {
         if version >= 45 {
             db.execute_batch(include_str!("study_order.sql"))?;
         }
+        if version >= 46 {
+            db.execute_batch(include_str!("fork_findings.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -306,6 +309,8 @@ impl Database {
             if version < 45 {
                 tx.execute_batch(include_str!("study_order.sql"))?;
             }
+            crate::game_pipeline::recover_capture_positions(&tx)?;
+            tx.execute_batch(include_str!("fork_findings.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -382,6 +387,8 @@ impl Database {
         tx.execute_batch(include_str!("game_departure_refresh.sql"))?;
         crate::catalog::migrate_opening_membership(&tx)?;
         tx.execute_batch(include_str!("study_order.sql"))?;
+        crate::game_pipeline::recover_capture_positions(&tx)?;
+        tx.execute_batch(include_str!("fork_findings.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

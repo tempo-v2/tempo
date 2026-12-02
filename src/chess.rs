@@ -1,3 +1,5 @@
+pub mod forks;
+
 use anyhow::{Context, Result, bail, ensure};
 use pgn_reader::shakmaty::{
     CastlingMode, Chess, Color, EnPassantMode, Move, Position, Role, fen::Fen, uci::UciMove,

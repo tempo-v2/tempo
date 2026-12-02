@@ -518,12 +518,6 @@ pub fn accept_game(db: &Connection, candidate: &Candidate) -> Result<Acceptance>
     Ok(Acceptance::Added(game.id.clone()))
 }
 
-/// Used only by predecessor migrations before the archive table is converted.
-pub(crate) fn legacy_route(db: &Connection, id: &str) -> Result<Route> {
-    let route: String = db.query_row("SELECT route FROM games WHERE id=?1", [id], |r| r.get(0))?;
-    Ok(serde_json::from_str(&route)?)
-}
-
 pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("game_ir.sql"))?;
     {

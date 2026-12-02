@@ -26,6 +26,7 @@ fn assess(db: &Connection, assessment: Assessment, now: i64) -> Result<()> {
     db::save_review(db, &assessment.card, now, schedule)?;
     let receipt = study::AnswerReceipt::Versioned {
         v1: study::AnswerResultV1 {
+            feedback_title: None,
             action: assessment.action,
             rating: assessment.rating,
             repeat: study::RepeatDisposition::None,
