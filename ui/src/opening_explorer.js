@@ -1,4 +1,7 @@
 const maxBytes = 64 * 1024;
+const castlingUci = new Map([
+  ["e1h1", "e1g1"], ["e1a1", "e1c1"], ["e8h8", "e8g8"], ["e8a8", "e8c8"],
+]);
 
 export function explorerLink(fen, color) {
   const position = fen.split(" ").map(encodeURIComponent).join("_");
@@ -29,7 +32,8 @@ export async function mastersResults(fen, legal, signal) {
   const { moves } = JSON.parse(text + decoder.decode());
   if (!Array.isArray(moves) || moves.length > legal.size) throw new Error("Incomplete Masters results.");
   const results = new Map();
-  for (const { uci, white, draws, black } of moves) {
+  for (const { uci: providerUci, white, draws, black } of moves) {
+    const uci = legal.has(providerUci) ? providerUci : castlingUci.get(providerUci);
     if (!legal.has(uci) || results.has(uci) ||
         ![white, draws, black, white + draws + black].every(n => Number.isSafeInteger(n) && n >= 0)) {
       throw new Error("Invalid Masters results.");

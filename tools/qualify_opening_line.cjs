@@ -166,7 +166,7 @@ async function fixture(name, mobile, run, binary = candidate) {
     await api("settings/new-openings", { paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0 });
     const blackArrival = name === "retained-arrival";
     if (blackArrival) await api("settings/opening-playback", { delay_ms: 750 });
-    const route = name === "edit-move-review" ? [...piano.slice(0, 4), "d2d3", "g8f6", "f1e2"]
+    const route = name === "edit-move-review" ? [...piano.slice(0, 4), "d2d3", "g8f6", "f1e2", "f8e7", "e1g1"]
       : blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy
       : studyEditCases.includes(name) && !sharedEditCases.includes(name) ? piano.slice(0, 7) : piano;
     const saved = await api("openings", {
@@ -462,11 +462,13 @@ async function journey(browser, name, mobile) {
         });
         const reviewBoard = position(route, 4);
         const fen = reviewBoard.fen();
+        const castleFen = position(route, 8).fen();
         const requests = { engine: 0, similarity: 0, masters: 0, edits: [] };
         const heldEngine = Promise.withResolvers();
         await page.route("**/api/openings/engine-moves", async intercepted => {
-          if (++requests.engine === 1) await heldEngine.promise;
           const body = intercepted.request().postDataJSON();
+          if (body.fen === castleFen) return intercepted.fulfill({ json: { status: "unavailable" } });
+          if (++requests.engine === 1) await heldEngine.promise;
           assert.deepEqual(body, { fen, scored: true });
           const lines = reviewBoard.moves({ verbose: true }).map(({ lan }) => ({
             first_move: lan, score: { kind: "centipawns", white: lan === "d2d3" ? -8 : -50 },
@@ -475,14 +477,18 @@ async function journey(browser, name, mobile) {
           await intercepted.fulfill({ json: { status: "evaluated", engine: "Stockfish", depth: 10, lines } });
         });
         await page.route("**/api/openings/similar-moves", intercepted => {
-          requests.similarity++;
+          if (intercepted.request().postDataJSON().fen !== castleFen) requests.similarity++;
           return intercepted.continue();
         });
         await page.route("https://explorer.lichess.org/masters?*", async intercepted => {
           const url = new URL(intercepted.request().url());
-          assert.equal(url.searchParams.get("fen"), fen);
           assert.equal(url.searchParams.get("topGames"), "0");
           assert.equal(intercepted.request().headers().cookie, undefined);
+          if (url.searchParams.get("fen") === castleFen) {
+            return intercepted.fulfill({ headers: { "Access-Control-Allow-Origin": "*" },
+              json: { moves: [{ uci: "e1h1", white: 50, draws: 40, black: 10 }] } });
+          }
+          assert.equal(url.searchParams.get("fen"), fen);
           if (++requests.masters === 1) return intercepted.abort();
           await intercepted.fulfill({
             headers: { "Access-Control-Allow-Origin": "*" },
@@ -501,10 +507,15 @@ async function journey(browser, name, mobile) {
           await button(page, "Openings").click();
           await button(page, "Browse moves in Context qualification (white)").click();
           await button(page, "Edit line Context qualification").click();
-          await page.getByLabel("Board position").selectOption({ label: "After 2... Nc6" });
           assert.deepEqual(requests, { engine: 0, similarity: 0, masters: 0, edits: [] });
-          await button(page, "Review 3. d3").click();
           const review = page.getByRole("region", { name: "Move review" });
+          await button(page, "Review 5. O-O").click();
+          await button(review, "Load Masters games").click();
+          await review.getByRole("row").filter({ hasText: "O-O (saved)" })
+            .getByText("100 · 50.0% / 40.0% / 10.0%", { exact: true }).waitFor();
+          await page.getByLabel("Board position").selectOption({ label: "After 2... Nc6" });
+          assert.equal(await review.count(), 0);
+          await button(page, "Review 3. d3").click();
           await review.getByRole("heading", { name: "Review 3. d3" }).waitFor();
           await sameBoard(page, reviewBoard);
           await button(review, "Load Masters games").click();
