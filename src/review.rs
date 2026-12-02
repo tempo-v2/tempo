@@ -343,25 +343,56 @@ mod tests {
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
         let generation: i64 = db.query_row(
-            "SELECT head FROM study_order_state WHERE singleton=1", [],
+            "SELECT head FROM study_order_state WHERE singleton=1",
+            [],
             |row| row.get(0),
         )?;
-        let targets = db.prepare(
-            "SELECT card FROM study_order_entry WHERE generation=?1 ORDER BY ordinal",
-        )?.query_map([generation], |row| row.get::<_, String>(0))?
+        let targets = db
+            .prepare("SELECT card FROM study_order_entry WHERE generation=?1 ORDER BY ordinal")?
+            .query_map([generation], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         assert_eq!(targets.len(), 2);
         // Publish the opposite valid order for these equally due tactics.
-        db.execute("UPDATE study_order_entry SET ordinal=ordinal+2 WHERE generation=?1", [generation])?;
-        db.execute("UPDATE study_order_entry SET ordinal=3-ordinal WHERE generation=?1", [generation])?;
+        db.execute(
+            "UPDATE study_order_entry SET ordinal=ordinal+2 WHERE generation=?1",
+            [generation],
+        )?;
+        db.execute(
+            "UPDATE study_order_entry SET ordinal=3-ordinal WHERE generation=?1",
+            [generation],
+        )?;
 
+        // Inject a live aggregate read into the actual Next lookup on this
+        // connection only. The rejected attempt must leave the head intact.
+        db.execute_batch(
+            "CREATE TEMP VIEW study_order_entry AS
+             SELECT * FROM main.study_order_entry
+             WHERE (SELECT count(*) FROM main.daily_due_size)>=0;",
+        )?;
         db.flush_prepared_statement_cache();
         db.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read { table_name: "daily_due_size" | "daily_new_size", .. }
-                if context.accessor.is_none() => Authorization::Deny,
+            AuthAction::Read {
+                table_name: "daily_due_size" | "daily_new_size",
+                ..
+            } if matches!(context.accessor, None | Some("study_order_entry")) => {
+                Authorization::Deny
+            }
             _ => Authorization::Allow,
         }));
-        let result = next_at(&mut db, Next { after: None, dataset: None }, now)?;
+        let input = || Next {
+            after: None,
+            dataset: None,
+        };
+        let rejected = next_at(&mut db, input(), now)
+            .err()
+            .expect("forbidden read");
+        assert!(
+            rejected.to_string().contains("daily_due_size"),
+            "{rejected:#}"
+        );
+        db.execute_batch("DROP VIEW temp.study_order_entry")?;
+        db.flush_prepared_statement_cache();
+        let result = next_at(&mut db, input(), now)?;
         assert_eq!(result.expect("published target").title, targets[1]);
         Ok(())
     }
