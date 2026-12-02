@@ -18,6 +18,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const [contextRetry, setContextRetry] = useState(0);
   const dataset = context?.dataset;
   const [fork, setFork] = useState(null);
+  const visibleGame = game && (mode === "games" ? !fork : dataset && fork?.dataset === dataset);
   const [variation, setVariation] = useState(false);
   const [ply, setPly] = useState(0);
   const [repertoire, setRepertoire] = useState(null);
@@ -30,7 +31,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const cancelReplay = useRef(null);
   const boardHeading = useRef(null);
   const forkReviewPanel = useRef(null);
-  const reviewingFork = fork !== null;
+  const reviewingFork = Boolean(visibleGame && fork);
   useLayoutEffect(() => {
     if (reviewingFork) forkReviewPanel.current?.focus({ preventScroll: true });
   }, [game, reviewingFork]);
@@ -130,7 +131,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
     }, 5000);
   }, [mode, contextRetry]);
   useEffect(() => {
-    if (mode === "forks") clearForkReview();
+    if (mode === "forks") clearReplay();
   }, [dataset]);
   function reviewPosition(target) {
     setVariation(false);
@@ -149,32 +150,25 @@ export function Games({ jump, addOpening, settings, sounds }) {
     catch (error) { setError(error.message); }
     finally { setBusy(false); }
   }
-  function clearForkReview() {
-    cancelReplay.current?.();
-    setReplayFailure(null);
-    if (fork) {
-      setGame(null);
-      setFork(null);
-      setVariation(false);
-      setPly(0);
-    }
-  }
-  function invalidateForkDataset() {
+  function clearReplay() {
     cancelReplay.current?.();
     setReplayFailure(null);
     setGame(null);
     setFork(null);
     setVariation(false);
     setPly(0);
+  }
+  function invalidateForkDataset() {
+    clearReplay();
     setContext(null);
     setContextRetry(n => n + 1);
   }
   function chooseArchive(next) {
-    clearForkReview();
-    if (next !== mode) setContext(null);
+    if (next === mode) return;
+    clearReplay();
+    setContext(null);
     setMode(next);
   }
-  const visibleGame = game && (!fork || fork.dataset === dataset);
   const scan = jobs.find(entry => entry.operation === "scan");
   const forkPly = fork?.ply;
   const forkMove = fork?.movement;
@@ -213,7 +207,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
           </div>
         </section>}
         {visibleGame && <div ref={setControlsTarget} />}
-        {game && !fork && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
+        {visibleGame && !fork && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
         <h2>Game archive</h2>
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
@@ -227,7 +221,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
           : "Scanning archive…"}</p>}
         {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}
-          selected={fork} open={openReplay} onFilter={clearForkReview} onDatasetChanged={invalidateForkDataset}
+          selected={fork} open={openReplay} onFilter={clearReplay} onDatasetChanged={invalidateForkDataset}
           onVerified={verifySelectedFork} />}
         {mode === "forks" && !dataset && (context?.error
           ? <p role="alert">{context.error}{" "}<button onClick={() => {

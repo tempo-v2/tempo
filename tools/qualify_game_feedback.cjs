@@ -503,15 +503,51 @@ async function forkReviewFlow(browser) {
     await importGame(api, db, "Learner", fork);
     await drained(db);
     const initialDataset = (await api("context")).dataset;
+    const initialPage = await api("games/forks?" + new URLSearchParams({ dataset: initialDataset }));
     const requests = [];
     page.on("request", request => requests.push(new URL(request.url())));
     try {
       await enterGames(page, origin);
-      await chooseGame(page, /Learner vs Visitor/);
-      await page.getByRole("button", { name: "Forks", exact: true }).click();
+      const openOrdinary = () => chooseGame(page, /Learner vs Visitor/);
+      const forksTab = page.getByRole("button", { name: "Forks", exact: true });
+      const allGamesTab = page.getByRole("button", { name: "All games", exact: true });
+      const board = page.locator(".board-shell");
+      const author = page.getByRole("button", { name: "Add line from board position", exact: true });
+      const list = page.getByRole("region", { name: "Forks from imported games" });
+      const forkPage = (url, dataset) => url.pathname === "/api/games/forks" &&
+        url.searchParams.get("dataset") === dataset;
+      async function assertNoReplay() {
+        assert.equal(await board.count(), 0, "stale replay board");
+        assert.equal(await author.count(), 0, "stale replay authoring control");
+        assert.equal(await panel(page).count(), 0, "stale repertoire feedback");
+      }
+
+      await openOrdinary();
+      await author.waitFor();
+      await panel(page).waitFor();
+      await forksTab.click();
+      await list.getByText("2 fork moves · 1 game · 0 verified", { exact: true }).waitFor();
+
+      // Let context observe replacement first, without a fork-list 409 clearing the old board.
+      const oldForkPage = url => forkPage(url, initialDataset);
+      await page.route(oldForkPage, route => route.fulfill({ json: initialPage }));
+      const refreshedDataset = "refreshed-fixture";
+      const refreshed = page.waitForResponse(response => forkPage(new URL(response.url()), refreshedDataset)
+        && response.ok());
+      sql(db, "UPDATE metadata SET dataset='refreshed-fixture'");
+      await refreshed;
+      await assertNoReplay();
+      await page.unroute(oldForkPage);
+      await allGamesTab.click();
+      await assertNoReplay();
+      await openOrdinary();
+      await author.waitFor();
+      await allGamesTab.click();
+      assert.equal(await author.count(), 1, "ordinary replay remains open on the selected tab");
+      requests.length = 0;
+      await forksTab.click();
       const firstForkRead = () => requests.findIndex(url => url.pathname === "/api/games/forks");
       const replayRead = url => /^\/api\/games\/archive\/[^/]+$/.test(url.pathname);
-      const list = page.getByRole("region", { name: "Forks from imported games" });
       await list.getByText("2 fork moves · 1 game · 0 verified", { exact: true }).waitFor();
       const rookQuery = url => url.pathname === "/api/games/forks" && url.searchParams.get("piece") === "rook";
       await page.route(rookQuery, route => route.fulfill({
@@ -544,7 +580,7 @@ async function forkReviewFlow(browser) {
       await page.getByRole("button", { name: "Show fork candidate · Nd4+", exact: true }).click();
       await page.getByText("Position 2 of 2", { exact: true }).waitFor();
       assert(requests.some(url => replayRead(url)
-        && url.searchParams.get("dataset") === initialDataset));
+        && url.searchParams.get("dataset") === refreshedDataset));
 
       const afterCandidate = requests.length;
       sql(db, "UPDATE fork_findings SET verified_move='b5d4' WHERE ply=1");
@@ -576,7 +612,7 @@ async function forkReviewFlow(browser) {
         url.searchParams.get("dataset") === "replacement-fixture"));
       assert(firstForkRead() >= 0);
       assert.equal(requests.slice(firstForkRead()).filter(url => url.pathname === "/api/games").length, 0);
-      console.log("Mounted fork filters, distinct moves, replay, verification refresh, and dataset cleanup passed.");
+      console.log("Mounted fork filters, distinct moves, replay, verification refresh, and both dataset cleanup paths passed.");
     } finally {
       await page.close();
     }
