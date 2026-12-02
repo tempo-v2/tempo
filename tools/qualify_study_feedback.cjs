@@ -1875,43 +1875,82 @@ const cases = [
   ...[
     ["opening_heading_portrait_320", { width: 320, height: 568 }, "Caro-Kann"],
     ["opening_heading_portrait_360", { width: 360, height: 640 }, "Caro-Kann"],
+    ["opening_game_cue_portrait_320", { width: 320, height: 568 }, "Caro-Kann", true],
     ["opening_long_heading_portrait", { width: 320, height: 568 },
       "Caro-Kann Advance Variation with the early h-pawn, queenside knight setup and the main line following the bishop trade"],
     ["opening_maximum_heading_portrait", { width: 320, height: 568 }, "W".repeat(160)],
-  ].map(([name, viewport, label]) => [
+  ].map(([name, viewport, label, showGameCue]) => [
     name,
     async (browser, surface) => {
       const board = new Chess();
       play(board, "e2e4");
-      const card = { ...openingCard(board.fen()), color: "black" };
+      const card = { ...openingCard(board.fen(), showGameCue ? "teach" : "scheduled"), color: "black" };
       card.opening.repertoire_label = label;
       card.opening.prompts = 1;
       const movement = "c7c6";
+      if (showGameCue) {
+        card.attempt = card.opening.run = 8;
+        card.opening.guide = movement;
+      }
+      const cue = Promise.withResolvers();
       const reply = { ...card, fen: play(board, movement).after, legal: [],
-        opening: { ...card.opening, revision: 1, phase: "complete", role: null, assessment: 22,
+        opening: { ...card.opening, revision: 1, phase: "complete", role: null, guide: undefined, assessment: 22,
           feedback: { before: card.fen, correct: true, moves: [movement], shown: null, rating: "Good" } } };
-      const fixture = { card, posts: {
-        "/api/study/next": route => route.fulfill({ json: null }),
-        "/api/study/opening-line": (route, intent) => {
-          if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
-          assert.deepEqual(intent.action, { kind: "play", movement });
-          return route.fulfill({ json: { ...intent, view: reply } });
+      const previous = openingCard(new Chess().fen());
+      const afterE4 = new Chess(previous.fen);
+      play(afterE4, "e2e4");
+      const completed = { ...previous, fen: afterE4.fen(), legal: [],
+        opening: { ...previous.opening, prompts: 1, revision: 1, phase: "complete", role: null, assessment: 21,
+          feedback: { before: previous.fen, correct: true, moves: ["e2e4"], shown: null, rating: "Good" } } };
+      let handedOff = false;
+      const fixture = {
+        card: showGameCue ? completed : card,
+        openingLabel: route => route.fulfill({ json: label }),
+        departure: async route => {
+          if (new URL(route.request().url()).searchParams.get("run") !== "8") {
+            return route.fulfill({ body: "null", contentType: "application/json" });
+          }
+          await cue.promise;
+          return route.fulfill({ json: { day: "2026-11-24", movement: "e7e5" } });
         },
-      } };
+        posts: {
+          "/api/study/next": route => {
+            const successor = showGameCue && !handedOff ? card : null;
+            handedOff = true;
+            return route.fulfill({ json: successor });
+          },
+          "/api/study/opening-line": (route, intent) => {
+            if (intent.action.kind === "leave") return route.fulfill({ json: { ...intent, view: null } });
+            assert.deepEqual(intent.action, { kind: "play", movement });
+            return route.fulfill({ json: { ...intent, view: reply } });
+          },
+        },
+      };
       await mounted(browser, surface, fixture, async ({ page, writes }) => {
         const heading = page.getByRole("heading", { name: `${label}`, exact: true });
-        await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+        await button(page, showGameCue ? "Leave line" : "Reveal answer").and(page.locator(":enabled")).waitFor();
         await heading.waitFor();
         await boardMatches(page, new Chess(card.fen));
+        if (showGameCue) {
+          await status(page, "Practiced e4").waitFor();
+          cue.resolve();
+          await page.getByText("You played e5 here in your November 24, 2026 game.").waitFor();
+          await page.waitForFunction(() => {
+            const board = document.querySelector("cg-board").getBoundingClientRect();
+            return board.top >= 0 && board.bottom <= visualViewport.height;
+          }, undefined, { timeout: 2000 });
+        }
         const [headingBox, boardBox, view] = await Promise.all([
           heading.boundingBox(), page.locator("cg-board").boundingBox(),
           page.evaluate(() => ({ width: visualViewport.width, height: visualViewport.height, scrollY })),
         ]);
         const withinView = box => box && box.x >= 0 && box.y >= 0 &&
           box.x + box.width <= view.width && box.y + box.height <= view.height;
-        if (label === "Caro-Kann") assert.equal(view.scrollY, 0, "A standard heading fits the top of the page");
+        if (label === "Caro-Kann" && !showGameCue) assert.equal(view.scrollY, 0, "A standard heading fits the top of the page");
         assert.ok(withinView(boardBox), JSON.stringify({ boardBox, view }));
         assert.ok(withinView(headingBox), JSON.stringify({ headingBox, view }));
+        const helpBox = await page.getByText("Looking for a game miss?", { exact: true }).boundingBox();
+        assert.ok(helpBox && helpBox.y >= boardBox.y + boardBox.height, "Optional help follows the board in a compact viewport");
         assert.ok(headingBox.y + headingBox.height <= boardBox.y, "The single repertoire heading precedes its board");
         assert.equal(await heading.count(), 1);
         // Tap c7 and c6 in the measured viewport without Playwright auto-scrolling.
@@ -1919,7 +1958,7 @@ const cases = [
         await page.touchscreen.tap(x, boardBox.y + 6.5 * boardBox.height / 8);
         await page.touchscreen.tap(x, boardBox.y + 5.5 * boardBox.height / 8);
         await status(page, "Good").waitFor();
-        assert.equal(writes[0]?.[1]?.action?.movement, movement);
+        assert.equal(writes.find(([, intent]) => intent.action?.kind === "play")?.[1]?.action?.movement, movement);
         assert.equal(await page.evaluate(() => scrollY), view.scrollY, "The ready board accepts a move without additional scrolling");
       });
     },
@@ -4262,8 +4301,8 @@ const cases = [
       assert.equal(writes.length, 1, "A settled retired command cannot be re-delivered or rendered");
     });
   }],
-  ["keyboard_blind_recall", async (browser, surface) => {
-    const card = openingCard(new Chess().fen(), "recall");
+  ...[false, true].map(resume => [resume ? "keyboard_blind_recall_resume_leave" : "keyboard_blind_recall", async (browser, surface) => {
+    const card = openingCard(new Chess().fen(), "scheduled");
     card.opening.prompts = 1;
     const route = { fen: card.fen, moves: ["e2e4"] };
     const played = openingSuccess(card, route);
@@ -4271,13 +4310,30 @@ const cases = [
       ...played.opening, phase: "complete", assessment: 22,
       feedback: { ...played.opening.feedback, rating: "Good" },
     } };
-    const fixture = { card, posts: {
-      "/api/study/opening-line": (intercepted, intent) =>
-        intercepted.fulfill({ json: { ...intent, view: intent.action.kind === "leave" ? null : accepted } }),
-      "/api/study/next": intercepted => intercepted.fulfill({ json: null }),
+    let exhausted = false;
+    let leaves = 0;
+    const fixture = { card, counts: route => route.fulfill({ json: {
+      dataset, day: "2026-12-01", new: 0, reviews: exhausted ? 0 : 1,
+      preparing: false, opening_order: "standard",
+    } }), posts: {
+      "/api/study/opening-line": (intercepted, intent) => {
+        if (intent.action.kind === "play") fixture.card = accepted;
+        if (intent.action.kind === "leave" && ++leaves === 1 && resume) return intercepted.abort();
+        return intercepted.fulfill({ json: { ...intent, view: intent.action.kind === "leave" ? null : accepted } });
+      },
+      "/api/study/next": intercepted => {
+        exhausted = true;
+        return intercepted.fulfill({ json: null });
+      },
     } };
-    await mounted(browser, surface, fixture, async ({ page, writes }) => {
+    await mounted(browser, surface, fixture, async ({ page, writes, reads }) => {
       await page.getByText("Your move", { exact: true }).waitFor();
+      const help = page.getByText("Looking for a game miss?", { exact: true });
+      await help.click();
+      await page.getByText(/once the repertoire answer is visible/).waitFor();
+      assert.ok(!reads.includes("/api/study/game-departure"), "Help cannot read or disclose a game cue before an answer");
+      assert.deepEqual(writes, []);
+      await help.click();
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
       assert.equal(await page.getByText("Play e4", { exact: true }).count(), 0);
       const board = page.getByRole("group", { name: "Interactive chessboard" });
@@ -4292,8 +4348,18 @@ const cases = [
       assert.deepEqual(writes[0], ["/api/study/opening-line", {
         dataset, run: 7, revision: 0, action: { kind: "play", movement: "e2e4" },
       }]);
+      if (resume) {
+        await button(page, "Retry").waitFor();
+        await page.reload();
+      }
+      await status(page, "No study cards are ready now.").waitFor();
+      await status(page, "Practiced e4").waitFor({ timeout: 2000 });
+      const leave = ["/api/study/opening-line", { dataset, run: 7, revision: 1, action: { kind: "leave" } }];
+      assert.deepEqual(writes.slice(1), [
+        leave, ...(resume ? [leave] : []), ["/api/study/next", { dataset, after: null }],
+      ]);
     });
-  }],
+  }]),
   ...["Enter", "Space"].map(key => [`keyboard_teach_promotion_${key.toLowerCase()}`, async (browser, surface) => {
     const fen = "4k3/8/8/8/8/8/p6K/8 b - - 0 1";
     const card = { ...openingCard(fen, "teach"), color: "black" };
@@ -4352,7 +4418,7 @@ const cases = [
       route.fulfill({ json: { day: "2026-11-24", movement: "a2a1n" } }) }, async ({ page, writes }) => {
       await page.getByText(guided ? "Play a1=Q" : "Your repertoire move is a1=Q.", { exact: true }).waitFor();
       assert.equal(await button(page, "Reveal answer").count(), 0);
-      await page.getByText("On November 24, 2026, you played a1=N here.").waitFor();
+      await page.locator(".study-action").getByText("You played a1=N here in your November 24, 2026 game.").waitFor();
       await page.locator('svg.cg-shapes g[cgHash*="a1,red"] circle').waitFor({ state: "attached" });
       const lines = await page.locator('svg.cg-shapes g[cgHash*="a2,a1,"] line').evaluateAll(elements =>
         elements.map(line => ({
@@ -4379,7 +4445,7 @@ const cases = [
       : route.fulfill({ status: 503, json: { error: "Unavailable" } }) }, async ({ page, writes }) => {
       await page.getByText("Play Rbd5", { exact: true }).waitFor();
       assert.equal(await button(page, "Reveal answer").count(), 0);
-      const note = page.getByText("On November 24, 2026, you played Red5 here.");
+      const note = page.getByText("You played Red5 here in your November 24, 2026 game.");
       await note.waitFor();
       for (const [shape, element] of [["b5,d5,yellow","line"], ["e5,d5,red","line"], ["d5,red","circle"]])
         await page.locator(`svg.cg-shapes g[cgHash*="${shape}"] ${element}`).waitFor({ state: "attached" });
@@ -4408,7 +4474,7 @@ const cases = [
       await button(page, "Reveal answer").waitFor();
       assert.equal(cueReads, 0);
       await button(page, "Reveal answer").click();
-      await page.getByText("On November 24, 2026, you played Ne3 here.").waitFor();
+      await page.getByText("You played Ne3 here in your November 24, 2026 game.").waitFor();
       await page.locator('svg.cg-shapes g[cgHash*="c2,e3,red"] line').waitFor({ state: "attached" });
       await page.locator('svg.cg-shapes g[cgHash*="e3,red"] circle').waitFor({ state: "attached" });
       await status(page, "Marked for review").waitFor();

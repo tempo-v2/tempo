@@ -271,8 +271,7 @@ function useGameDeparture(card, visible) {
         if (date.toISOString().slice(0, 10) !== cue.day) return;
         const { san } = play(new Chess(before), cue.movement);
         if (controller.signal.aborted) return;
-        setResult({ query, before, movement: cue.movement,
-          note: `On ${gameDay.format(date)}, you played ${san} here.` });
+        setResult({ query, before, movement: cue.movement, san, day: gameDay.format(date) });
         expiry = setTimeout(refresh, 5000);
       } catch {
         // A missing or expired observation has no effect on the exercise.
@@ -311,6 +310,7 @@ export function OpeningLineBoard({
   const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
   const openingHeader = useRef(null);
+  const openingAction = useRef(null);
   const openingBoardRegion = useRef(null);
   const alignOpeningBoard = useCallback(() => {
     const boardRegion = openingBoardRegion.current;
@@ -356,12 +356,27 @@ export function OpeningLineBoard({
     const boardRegion = openingBoardRegion.current;
     if (locked || !boardRegion || document.hidden) return;
     alignOpeningBoard();
-    // A delayed repertoire label can resize the heading without resizing the board.
-    const observer = new ResizeObserver(() => {
-      if (!document.hidden) alignOpeningBoard();
+    // A delayed label can resize the heading without resizing the board.
+    const action = openingAction.current;
+    let actionHeight = action.getBoundingClientRect().height;
+    const observer = new ResizeObserver(entries => {
+      if (document.hidden) return;
+      const panel = action.getBoundingClientRect();
+      const growth = panel.height - actionHeight;
+      actionHeight = panel.height;
+      if (entries.some(entry => entry.target !== action)) {
+        alignOpeningBoard();
+        return;
+      }
+      // Keep a visible board in view if a game cue expands the panel above it.
+      const board = boardRegion.getBoundingClientRect();
+      const height = window.visualViewport?.height ?? window.innerHeight;
+      if (growth > 0 && panel.bottom <= board.top && board.bottom > height &&
+          board.bottom - growth <= height && board.top - growth >= 0) alignOpeningBoard();
     });
     observer.observe(boardRegion);
     if (openingHeader.current) observer.observe(openingHeader.current);
+    observer.observe(action);
     return () => observer.disconnect();
   }, [alignOpeningBoard, locked, line.revision]);
 
@@ -419,9 +434,13 @@ export function OpeningLineBoard({
     <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
   </div>;
   return <ExerciseLayout label="Study" top={heading} context={context}
-    board={<div ref={openingBoardRegion}>{board}</div>}>
-    <div className="study-action">
-      {isHandoff && !changed && !correction && (line.revision === 0 || replay || moving) &&
+    board={<div ref={openingBoardRegion}>{board}</div>}
+    boardNote={<details className="opening-game-help">
+      <summary>Looking for a game miss?</summary>
+      <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>
+    </details>}>
+    <div className="study-action" ref={openingAction}>
+      {isHandoff && !changed && !correction && !complete && (line.revision === 0 || replay || moving) &&
         <p className="study-action-state" role="status">Next opening move</p>}
       {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
       <div ref={setPromotionTarget} />
@@ -439,6 +458,9 @@ export function OpeningLineBoard({
           {leave}
         </div>
       </>}
+      {departure && <p className="opening-game-move">
+        You played <strong>{departure.san}</strong> here in your {departure.day} game.
+      </p>}
       {!complete && !correction && <>
         {blind && <p>Reveal shows the saved move and marks this move for review.</p>}
         {changed && <p role="status">Opening work changed. Return to Study to continue.</p>}
@@ -448,6 +470,5 @@ export function OpeningLineBoard({
         </div>
       </>}
     </div>
-    {departure && <p>{departure.note}</p>}
   </ExerciseLayout>;
 }

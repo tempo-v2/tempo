@@ -42,7 +42,12 @@ insufficient.
   a failed assessment.
 - Correct results retain automatic continuation and visibility, overlay,
   pending-command and failure holds. Space activates the available correction
-  or Next action. New and resumed results use the same presentation.
+  or Next action. New and resumed results use the same presentation. Study
+  displays the practised SAN for five seconds starting when Leave settles after
+  a Good opening result. The confirmation survives the handoff to the next card
+  or an empty queue. This applies to directly delivered and resumed Leave when
+  the accepted result is still available. It expires with the page and adds no
+  reads, commands or durable state.
 
 ## Verified game departures
 
@@ -74,7 +79,10 @@ failed or late read has zero Study effects. Only a displayed cue refreshes,
 after five seconds. Leaving the step, hiding the page or opening an overlay
 cancels its read. A red arrow and destination ring appear on the pre-move board.
 When promotions share both squares, the prepared color outlines the narrower
-red arrow. The dated sentence uses the historical move's legal SAN.
+red arrow. The dated sentence uses the historical move's legal SAN in the
+same panel as the prepared move or accepted result. Opening Study's help
+explains when this context can appear. It is the same across opening prompts
+and uses no observations or selection facts.
 
 ## Deleted paths
 

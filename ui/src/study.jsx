@@ -21,6 +21,7 @@ import { successPauseMs, useSuccessContinuation } from "./success_continuation.j
 
 const preparationRetryDelays = [300, 900, 1800];
 const recoveryPage = 8;
+const openingConfirmationMs = 5000;
 
 function studyDecision(card) {
   if (!card) return null;
@@ -283,6 +284,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     });
   }, [freshCounts]);
   const [openingHandoff, setOpeningHandoff] = useState(null);
+  const [completedOpening, setCompletedOpening] = useState(null);
+  useEffect(() => {
+    if (!completedOpening) return;
+    const timer = setTimeout(() => setCompletedOpening(null), openingConfirmationMs);
+    return () => clearTimeout(timer);
+  }, [completedOpening]);
   const [error, setError] = useState(null);
   const [pending, setPending] = useState(false);
   const [submitted, setSubmitted] = useState(null);
@@ -506,6 +513,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     return () => document.removeEventListener("visibilitychange", resume);
   }, [queuedNext, overlayOpen, pending]);
 
+  function confirmOpeningCompletion(active) {
+    const { phase, feedback } = active.opening;
+    if (phase === "complete" && feedback?.rating === "Good") {
+      const { san } = play(new Chess(feedback.before), feedback.moves[0]);
+      setCompletedOpening({ dataset: active.dataset, san });
+    }
+  }
+
   async function recoverDisplayed(active) {
     const { dataset } = active;
     let replay;
@@ -536,6 +551,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       const view = await replay();
       if (!mounted.current) return;
       if (active.activity_mode === "opening_line" && view === null) {
+        confirmOpeningCompletion(active);
         showCard(null);
         setQueuedNext({ leave: openingIntent });
         return;
@@ -824,6 +840,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           refreshCounts={invalidateCounts} />
       </div>
     </div>
+    {completedOpening && completedOpening.dataset === recoveryDataset && !staleDataset && <p
+      className="study-opening-confirmation" role="status">Practiced {completedOpening.san}</p>}
     {recoveryError && <div role="status">
       A saved Study command is still pending.{" "}
       <button disabled={pending || overlayOpen || Boolean(staleDataset)}
@@ -845,6 +863,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         const view = await deliver();
         if (!mounted.current) return;
         if (view === null) {
+          confirmOpeningCompletion(card);
           showCard(null);
           setLoaded(false);
           setQueuedNext({ leave: intent });
