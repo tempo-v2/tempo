@@ -43,25 +43,24 @@ attempts and Learning keep their existing identities.
 
 ## Review imported-game forks
 
-Games owns `GET /api/games/forks`. It filters direct-fork candidates by
+Games owns `GET /api/games/forks`. It filters verified direct forks by
 forking piece, first import source, source-link website, learner rating in
-200-point bands, time-control class and verified status. Time-control class
+200-point bands, and time-control class. Time-control class
 uses starting seconds plus 40 increments with cutoffs at 3, 8 and 25
 minutes. An absent or unsupported tag stays unknown. Schema 49 retains
 metadata on import and fills missing values on a compatible reimport.
 The stopped migration recovers source from the earliest retained import job.
 A website derives from the saved source link.
 
-The candidate list and totals use one read snapshot of the Games archive,
+The list and totals use one read snapshot of the Games archive,
 import details and detector roots. Store counts matching roots per game using
-compact indexes, orders those game totals, and resolves up to 25 addressed
-candidate rows from the games that overlap the requested page. Store reads the
-qualification owner's explicit verified move, committed with the existing
-verdict. The stopped migration recovers that move from the accepted evidence
-of qualifying findings, including a verified fork played in the game. The
-verified move must match a detector root. Candidates without a verified match
-remain reviewable with that status.
-Counts cover matching candidate moves, distinct games and verified moves.
+the compact partial verified-move index, orders those game totals, and
+resolves up to 25 addressed rows from the requested page. Store reads the
+qualification owner's explicit verified move, committed with the verdict.
+The schema 49 migration recovered that move from the accepted evidence of
+qualifying findings, including a verified fork played in the game. The
+verified move must match a detector root. Counts cover matching verified
+moves and distinct games.
 The browse operation performs no writes, decodes no mainline and makes no
 engine, provider or Study calls. It admits one read at a time using the
 250 ms, 2 million SQL-step and 2 MiB interactive-read limits and returns at
@@ -75,5 +74,31 @@ The view refreshes on return to visibility. The All games list stays idle in For
 row reads one addressed game through the normal replay endpoint. Both
 reads check the dataset in their own snapshot. A mismatch clears the
 selection and reloads context. The board opens before the finding. Played continuation uses the full
-archived route. The fork branch uses the same prefix and one detector move.
+archived route. The fork branch uses the same prefix and the verified move.
 Switching branches has no durable effects.
+
+## Better captures in game replay
+
+Every legal move competes for qualification. A root within 30 CP of the
+best move or with the same forced-mate winner makes the finding ambiguous.
+An immediate capture has the same standing as every other legal move. If a
+unique best root is a capture outside the proposed forks and differs from
+the played move, qualification owns a separate replay fact. The writer
+stores that fact with the addressed fork verdict. Study capture eligibility
+still uses the capture lane's own qualification and publication.
+
+Schema 51 recovers these facts under the stopped migration lock from
+retained completed fork verdicts. The same position identity, played-move,
+and all-legal-root evidence checks apply. Invalid evidence yields no fact.
+Existing verdicts, evidence, cards, queue state, attempts, and receipts stay
+intact. No engine analyses are launched by the migration.
+
+The visible, expanded Better captures section reads
+`GET /api/games/archive/{id}/better-captures?dataset=…` with the dataset from
+application context and confirmed against the game replay snapshot. The
+response carries the game and dataset identities and at most 512 addressed
+ply/move pairs. Games reads only the dataset and those immutable projections,
+using a separate 250 ms, 2 million SQL-step, 2 MiB one-reader lane. The mainline
+and archive reads are independent of this view. The panel refreshes while
+visible and discards stale responses. Repertoire feedback and Add line are
+unavailable while the alternate board branch is displayed.
