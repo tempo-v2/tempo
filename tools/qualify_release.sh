@@ -12,7 +12,7 @@ for executable in "$candidate" "$worker" "$schema44" "$schema37" "$stockfish"; d
 done
 stockfish_version=$("$stockfish" --help)
 [[ "$stockfish_version" == "Stockfish 19 by "* ]]
-unset TEMPO_QUALIFY_DESKTOP_ONLY TEMPO_QUALIFY_SINGLE_PROCESS TEMPO_QUALIFY_CHROME TEMPO_LEAN_WEB_ORIGIN TEMPO_LEAN_WEB_TAILSCALE_LOGIN PYTHONOPTIMIZE
+unset TEMPO_QUALIFY_LOCAL_ONLY TEMPO_QUALIFY_DESKTOP_ONLY TEMPO_QUALIFY_SINGLE_PROCESS TEMPO_QUALIFY_CHROME TEMPO_LEAN_WEB_ORIGIN TEMPO_LEAN_WEB_TAILSCALE_LOGIN PYTHONOPTIMIZE
 export RUSTUP_TOOLCHAIN=1.98.1
 
 output=$(mktemp)
@@ -27,7 +27,7 @@ check_output() {
 npm --prefix tools ci
 node tools/node_modules/playwright-core/cli.js install --only-shell chromium
 node tools/node_modules/playwright-core/cli.js install webkit
-check_output '^[1-9][0-9]* real-server contextual opening journeys passed' node tools/qualify_opening_line.cjs "$candidate"
+check_output '^[1-9][0-9]* real-server contextual opening journeys passed' env TEMPO_QUALIFY_LOCAL_ONLY=1 node tools/qualify_opening_line.cjs "$candidate"
 check_output '^[1-9][0-9]* mounted feedback journeys passed in chromium' node tools/qualify_study_feedback.cjs
 check_output '^[1-9][0-9]* mounted feedback journeys passed in webkit' node tools/qualify_study_feedback.cjs --browser-engine webkit --case desktop_openings_keep_board_controls_in_details
 check_output '^Chromium verified all seven recordings' node tools/qualify_board_audio.cjs

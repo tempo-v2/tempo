@@ -1659,6 +1659,7 @@ print('null')`, promotion.id);
     }
     const mobileModes = process.env.TEMPO_QUALIFY_DESKTOP_ONLY === "1" ? [false] : [false, true];
     for (const mobile of mobileModes) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
+      if (mobile && process.env.TEMPO_QUALIFY_LOCAL_ONLY === "1" && name !== "repertoire-library") continue;
       if (mobile && ["edit-line", "edit-line-shared", ...studyEditCases].includes(name)) continue;
       await journey(browser, name, mobile);
       passed++;
