@@ -1751,6 +1751,13 @@ mod preview_tests {
             assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
             lock.execute_batch("ROLLBACK")?;
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, accepted["view"]);
+            let revision = accepted["view"]["opening"]["revision"].as_i64().expect("accepted revision");
+            post("opening-line", json!({
+                "dataset":dataset,"run":run,"revision":revision,"action":{"kind":"leave"}
+            })).await?.error_for_status()?;
+            let preparing = post("next", json!({"after":null,"dataset":dataset})).await?;
+            assert_eq!(preparing.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(preparing.json::<Value>().await?["code"], "study_preparing");
             Ok(())
         }.await;
         server.abort();
