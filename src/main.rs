@@ -1718,6 +1718,12 @@ mod preview_tests {
             let run = issued["opening"]["run"].as_i64().expect("issued opening");
             assert_eq!(label_read(&dataset, run).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, issued);
+            client
+                .post(format!("http://127.0.0.1:{port}/api/settings/new-openings"))
+                .json(&json!({"paused":true,"ordering":"standard"}))
+                .send()
+                .await?
+                .error_for_status()?;
             let intent = json!({"dataset":dataset,"run":run,"revision":0,"action":{"kind":"play","movement":"e2e4"}});
             let accepted: Value = post("opening-line", intent.clone()).await?.error_for_status()?.json().await?;
             assert_ne!(accepted["view"]["opening"]["revision"], issued["opening"]["revision"]);
