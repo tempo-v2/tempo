@@ -366,13 +366,113 @@ mod tests {
             use AuthAction::*;
             use Authorization::{Allow, Deny};
 
-            // SQLite reports reads inside named schema triggers separately.
-            // These triggers maintain the addressed charge, lease and projection.
-            if context
-                .accessor
-                .is_some_and(|name| name != "study_order_entry")
-            {
-                return Allow;
+            // Schema maintenance is part of the addressed write capability.
+            // Permit only the trigger relations and columns used by issuance.
+            if let Some(trigger) = context.accessor.filter(|name| *name != "study_order_entry") {
+                let allowed = match trigger {
+                    "queue_issued_release" | "queue_issued_reserve" | "queue_pending_release" => {
+                        match context.action {
+                            Read {
+                                table_name: "prepared_queue" | "queue_issued" | "queue_pending",
+                                column_name: "card_id",
+                                ..
+                            }
+                            | Update {
+                                table_name: "prepared_queue",
+                                column_name: "reserved",
+                            }
+                            | Select => true,
+                            _ => false,
+                        }
+                    }
+                    "daily_due_removed" => match context.action {
+                        Read {
+                            table_name: "daily_day",
+                            column_name: "day",
+                            ..
+                        }
+                        | Read {
+                            table_name: "daily_due",
+                            column_name: "day" | "generation",
+                            ..
+                        }
+                        | Read {
+                            table_name: "daily_due_size",
+                            column_name: "day" | "generation" | "remaining",
+                            ..
+                        }
+                        | Update {
+                            table_name: "daily_due_size",
+                            column_name: "remaining",
+                        }
+                        | Delete {
+                            table_name: "daily_due_size",
+                        } => true,
+                        _ => false,
+                    },
+                    "daily_new_commit" => match context.action {
+                        Read {
+                            table_name,
+                            column_name,
+                            ..
+                        } => match table_name {
+                            "daily_day" => {
+                                matches!(column_name, "day" | "opening_charged" | "tactic_charged")
+                            }
+                            "daily_new" => matches!(
+                                column_name,
+                                "committed" | "day" | "generation" | "kind" | "waiting"
+                            ),
+                            "daily_new_size" => matches!(
+                                column_name,
+                                "day" | "generation" | "kind" | "ready" | "total"
+                            ),
+                            _ => false,
+                        },
+                        Update {
+                            table_name: "daily_day",
+                            column_name: "opening_charged" | "tactic_charged",
+                        }
+                        | Update {
+                            table_name: "daily_new_size",
+                            column_name: "ready" | "total",
+                        } => true,
+                        _ => false,
+                    },
+                    "study_order_due_removed"
+                    | "study_order_pending_delete"
+                    | "study_order_slot" => match context.action {
+                        Read {
+                            table_name,
+                            column_name,
+                            ..
+                        } => match table_name {
+                            "daily_clock" => column_name == "current_day",
+                            "daily_day" => matches!(
+                                column_name,
+                                "day" | "due_head" | "opening_new_head" | "tactic_new_head"
+                            ),
+                            "daily_due" => matches!(column_name, "day" | "generation"),
+                            "daily_new" => matches!(
+                                column_name,
+                                "committed" | "day" | "generation" | "kind" | "waiting"
+                            ),
+                            "study_order_state" => matches!(
+                                column_name,
+                                "basis" | "captured_revision" | "revision" | "singleton"
+                            ),
+                            _ => false,
+                        },
+                        Update {
+                            table_name: "study_order_state",
+                            column_name: "revision",
+                        }
+                        | Select => true,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                return if allowed { Allow } else { Deny };
             }
             let allowed = match context.action {
                 Read {
@@ -473,6 +573,15 @@ mod tests {
             db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
             db.execute_batch("DROP VIEW temp.study_order_entry")?;
         }
+        db.execute_batch(
+            "CREATE TEMP TRIGGER forbidden_issue_policy AFTER INSERT ON main.queue_issued
+             BEGIN SELECT count(*) FROM main.daily_due_size; END;",
+        )?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(guard));
+        assert!(next_at(&mut db, input(), now).is_err());
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        db.execute_batch("DROP TRIGGER temp.forbidden_issue_policy")?;
         db.flush_prepared_statement_cache();
         db.authorizer(Some(guard));
         let result = next_at(&mut db, input(), now)?;
