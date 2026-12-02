@@ -2484,30 +2484,33 @@ const cases = [
   ["opening_run_replacement", async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen);
+    delete card.opening.repertoire_label;
     const accepted = openingSuccess(card, route);
-    const replied = Promise.withResolvers();
     const firstLabel = Promise.withResolvers();
     const releaseLabel = Promise.withResolvers();
     const fixture = { card, delayMs: 500, openTactics: true, openingLabel: async (request, run) => {
-      if (run === 7) {
-        firstLabel.resolve();
-        await releaseLabel.promise;
-        return request.fulfill({ json: "Old repertoire" }).catch(() => {});
-      }
-      return request.fulfill({ json: "Replacement" });
+      assert.equal(run, 7, "The named replacement needs no label lookup");
+      firstLabel.resolve();
+      await releaseLabel.promise;
+      return request.fulfill({ json: "Old repertoire" }).catch(() => {});
     }, posts: { "/api/study/opening-line": async (intercepted, intent) => {
       assert.equal(intent.action.kind, "play");
       await intercepted.fulfill({ json: { ...intent, view: accepted } });
-      replied.resolve();
     } } };
     await mounted(browser, surface, fixture, async ({ page, writes }) => {
       await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
-      await firstLabel.promise;
+      await Promise.race([
+        firstLabel.promise,
+        page.waitForTimeout(5000).then(() => assert.fail("The unnamed predecessor must request its label")),
+      ]);
       try {
-        await move(page, "e2e4");
-        await replied.promise;
+        await Promise.all([
+          page.waitForResponse(reply => reply.url().endsWith("/api/study/opening-line") &&
+            reply.request().postDataJSON()?.action?.kind === "play", { timeout: 5000 }),
+          move(page, "e2e4"),
+        ]);
         await page.getByText("Playing the line", { exact: true }).waitFor();
-        fixture.card = { ...card, attempt: 8, opening: { ...card.opening, run: 8 } };
+        fixture.card = { ...card, attempt: 8, opening: { ...card.opening, run: 8, repertoire_label: "Replacement" } };
         await button(page, "Tactics").click();
         await button(page, "Study").click();
         await page.getByRole("heading", { name: "Replacement" }).waitFor();
