@@ -1,5 +1,6 @@
 // Usage: TEMPO_QUALIFY_CHROME=/path/to/chromium node tools/qualify_opening_line.cjs CANDIDATE [--case NAME]
 // The server, authored content, Learning fixtures and Queue reservations are disposable.
+// Set TEMPO_QUALIFY_DESKTOP_ONLY=1 when the private listener port is already in use.
 const assert = require("node:assert/strict");
 const { spawn, execFileSync } = require("node:child_process");
 const { once } = require("node:events");
@@ -799,7 +800,8 @@ print('null')`, promotion.id);
   const browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
   let passed = 0;
   try {
-    for (const mobile of [false, true]) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
+    const mobileModes = process.env.TEMPO_QUALIFY_DESKTOP_ONLY === "1" ? [false] : [false, true];
+    for (const mobile of mobileModes) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
       if (mobile && name === "edit-line") continue;
       await journey(browser, name, mobile);
       passed++;
