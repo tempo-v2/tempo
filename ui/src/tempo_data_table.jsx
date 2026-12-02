@@ -6,9 +6,9 @@ import React, { useState } from "react";
 export function TempoDataTable({ label, rows, rowKey, columns, columnOrder, sortBy = null,
   onSortChange, maxRows }) {
   if (!Number.isSafeInteger(maxRows) || maxRows < 1) throw new RangeError("maxRows must be a positive integer");
-  if (!columnOrder.length || new Set(columnOrder).size !== columnOrder.length ||
-      columnOrder.some(id => !Object.hasOwn(columns, id))) throw new Error("Invalid visible columns");
-  if (sortBy && (!columnOrder.includes(sortBy.column) || !columns[sortBy.column].compare ||
+  if (!Array.isArray(columnOrder) || !columnOrder.length || new Set(columnOrder).size !== columnOrder.length ||
+      [...columnOrder].some(id => typeof id !== "string" || !Object.hasOwn(columns, id))) throw new Error("Invalid visible columns");
+  if (sortBy !== null && (!columnOrder.includes(sortBy.column) || !columns[sortBy.column].compare ||
       !["ascending", "descending"].includes(sortBy.direction))) throw new Error("Invalid sort");
   const ordered = sortBy ? [...rows].sort((a, b) => columns[sortBy.column].compare(a, b) *
     (sortBy.direction === "ascending" ? 1 : -1)) : rows;
