@@ -651,7 +651,13 @@ fn tactic_draft(db: &Connection, day: &Day, version: i64) -> Result<Draft> {
                 bytes <= CAPTURE_BYTES,
                 "Daily tactics exceed their capture budget"
             );
-            rows.push((crate::catalog::daily_tactic_candidate(card), availability));
+            rows.push((
+                Candidate {
+                    card,
+                    prerequisites: daily_plan::Prerequisites::NoneRequired,
+                },
+                availability,
+            ));
         }
     }
     let (candidates, versions): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
