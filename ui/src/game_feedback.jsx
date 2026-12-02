@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, readView, visibleRead } from "./api.js";
+import { position } from "./board.jsx";
 
 const pollInterval = 2000;
 const stateLabels = {
@@ -144,6 +145,15 @@ function OpeningReview({ game, repertoire, ply, onPly, onAddLine }) {
     }, 5000);
   }, [game, repertoire, retry]);
 
+  const continuation = useMemo(() => {
+    if (view?.outcome !== "departure" || view.color === game.learner_color) return null;
+    try {
+      return position(game.route, view.ply + 1).moves().length > 0;
+    } catch {
+      return null;
+    }
+  }, [game, view]);
+
   if (error) return <p role="status">Opening review unavailable.{" "}
     <button onClick={() => setRetry(value => value + 1)}>Retry opening review</button></p>;
   if (!view) return <p role="status">Checking the opening…</p>;
@@ -162,10 +172,11 @@ function OpeningReview({ game, repertoire, ply, onPly, onAddLine }) {
       <button className="primary" onClick={() => onPly(target)}>
         {learner ? "Review missed move" : "Review uncovered reply"}
       </button>
-      {!learner && <button onClick={() => onAddLine(target, repertoire, played)}>
+      {continuation === true && <button onClick={() => onAddLine(target, repertoire, played)}>
         Add line for {view.played}
       </button>}
     </div>
+    {continuation === false && <p>No legal reply from this position.</p>}
     {ply === target && <p className="game-review-position">
       {learner ? "Board before your move." : "Board after the opponent’s reply."}
     </p>}

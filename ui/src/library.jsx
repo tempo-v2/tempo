@@ -254,7 +254,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     try {
       await api("openings", request);
       setCreating(true);
-      setNotice("Opening saved. New responses enter the next daily queue.");
+      setNotice("Line is in your repertoire. New responses enter the next daily queue.");
       setSavedRevision(revision => revision + 1);
       onSaved();
       await list.load();

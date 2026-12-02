@@ -141,8 +141,8 @@ async function openingReviewFlow(browser) {
   });
   const line = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3"];
   const reviewPath = (game, book) => "games/archive/" + game + "/opening-review/" + book;
-  const archive = (opponent, moves) =>
-    `[White "Alex"]\n[Black "${opponent}"]\n[Result "1/2-1/2"]\n\n${moves} 1/2-1/2`;
+  const archive = (opponent, moves, result = "1/2-1/2") =>
+    `[White "Alex"]\n[Black "${opponent}"]\n[Result "${result}"]\n\n${moves} ${result}`;
   let book;
   await serve(candidate, db, async ({ api }) => {
     await api("settings/new-openings", {
@@ -151,6 +151,7 @@ async function openingReviewFlow(browser) {
     await importGame(api, db, "Alex", archive("Morgan", "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6"));
     await importGame(api, db, "Alex", archive("Riley", "1. e4 e5 2. Nf3 Nf6 3. Nxe5 d6"));
     await importGame(api, db, "Alex", archive("Jordan", "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3"));
+    await importGame(api, db, "Alex", archive("Casey", "1. f3 e5 2. g4 Qh4#", "0-1"));
     await drained(db);
     book = await addLine(api, "Italian Game", "white", line);
   });
@@ -210,13 +211,13 @@ async function openingReviewFlow(browser) {
     const refreshed = page.waitForResponse(response =>
       response.url().includes("/opening-review/") && response.url().includes("known_basis="));
     await author.getByRole("button", { name: "Add line", exact: true }).click();
-    await author.getByText("Opening saved. New responses enter the next daily queue.").waitFor();
+    await author.getByText("Line is in your repertoire. New responses enter the next daily queue.").waitFor();
     await author.getByLabel("Line name (required)").fill("Duplicate name");
     const duplicate = author.waitForResponse(response => response.url() === origin + "/api/openings"
       && response.request().method() === "POST");
     await author.getByRole("button", { name: "Add line", exact: true }).click();
     assert.equal((await duplicate).status(), 200);
-    await author.getByText("Opening saved. New responses enter the next daily queue.").waitFor();
+    await author.getByText("Line is in your repertoire. New responses enter the next daily queue.").waitFor();
     const saved = await api("openings");
     assert.equal(saved.length, 2);
     assert.equal(saved.some(item => item.name === "Duplicate name"), false);
@@ -232,6 +233,14 @@ async function openingReviewFlow(browser) {
     await count(page, "Played the repertoire through the saved line or end of the game.");
     const riley = (await api("games")).find(game => game.black === "Riley");
     assert.equal((await api(reviewPath(riley.id, book))).outcome, "followed");
+
+    const terminal = await addLine(api, "Fool's mate sibling", "white", ["f2f3", "e7e5", "g2g4", "d7d6"]);
+    await chooseGame(page, /Alex vs Casey/);
+    await panel(page).getByRole("combobox", { name: "Repertoire", exact: true }).selectOption(terminal);
+    await count(page, "No legal reply from this position.");
+    assert.equal(await panel(page).getByRole("button", { name: /Add line for/ }).count(), 0);
+    await panel(page).getByRole("button", { name: "Review uncovered reply" }).click();
+    await page.getByText("Position 4 of 4", { exact: true }).waitFor();
     assert.equal(sql(db, "PRAGMA quick_check"), "ok");
   }, false);
   await page.close();
