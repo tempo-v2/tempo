@@ -1,4 +1,4 @@
-import { useDesktopBoard } from "./exercise_layout.jsx";
+import { useBoardDetails } from "./exercise_layout.jsx";
 import { EditOpening, deliverLineEdit, usePendingLineEdit } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
@@ -303,7 +303,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setError("");
     setEditing(line);
   }
-  const desktop = useDesktopBoard();
+  const { desktop, ref: details } = useBoardDetails(opening?.id ?? creating);
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     onReload={() => { setEditing(null); setOpening(null); list.load(); }}
     onSaved={updated => {
@@ -335,7 +335,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     {showGameDraft && !desktop && <h2 tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
     {(opening || creating) && <div className="split">
       <div>
-        {opening ? <><h2>{opening.name}</h2>
+        {opening ? <>{!desktop && <h2>{opening.name}</h2>}
           <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly} />
           <div className="controls">
             <button className="primary" disabled={Boolean(pendingEdit)} onClick={() => openEditor(opening)}>Edit line</button>
@@ -353,7 +353,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           </div>
         </>}
       </div>
-      <div tabIndex={0} role="region" aria-label="Opening details">
+      <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Opening details">
+        {desktop && opening && <h2>{opening.name}</h2>}
         {desktop && showGameDraft && <h2 tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
         {!opening && <form onSubmit={save}>
           <label>Repertoire<select required value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
@@ -435,6 +436,7 @@ export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, 
 function TacticLibrary({ openGame, sounds, captured }) {
   const list = useList("tactics");
   const [problem, setProblem] = useState(captured);
+  const { desktop, ref: details } = useBoardDetails(problem?.id);
   const [ply, setPly] = useState(0);
   const load = list.load;
   const lastCapture = useRef(captured);
@@ -449,14 +451,15 @@ function TacticLibrary({ openGame, sounds, captured }) {
   return <section aria-label="Puzzle library">
     <div className="split">
       <div>{problem && <>
-        <h2>{problem.name}</h2>
+        {!desktop && <h2>{problem.name}</h2>}
         <Replay sounds={sounds} route={problem.route} color={position(problem.route, 0).turn() === "w" ? "white" : "black"} ply={ply} onPly={setPly} />
         {problem.source_url && <a href={problem.source_url} target="_blank" rel="noreferrer">
           {problem.source_url.startsWith("https://lichess.org/") ? "Open on Lichess" : "Open on Chess.com"}
         </a>}
         {openGame && problem.source_game && <button onClick={() => openGame(problem.source_game, problem.source_ply)}>View source game</button>}
       </>}</div>
-      <div tabIndex={0} role="region" aria-label="Puzzle details">
+      <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Puzzle details">
+        {desktop && problem && <h2>{problem.name}</h2>}
         <h2>Puzzle library</h2>
         {!list.rows.length && <p>No puzzles saved yet.</p>}
         <ul className="items">{list.rows.map((row) => <li key={row.id}>

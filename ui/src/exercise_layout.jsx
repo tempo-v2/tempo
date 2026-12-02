@@ -12,12 +12,17 @@ export function useDesktopBoard() {
   return useSyncExternalStore(subscribeDesktopBoard, () => window.matchMedia(desktopBoardQuery).matches);
 }
 
-export function ExerciseLayout({ label, board, top, context, boardNote, viewportRef, viewportPaused, viewportRevision, detailIdentity, children }) {
+export function useBoardDetails(identity) {
   const desktop = useDesktopBoard();
-  const detailRef = useRef(null);
+  const ref = useRef(null);
   useLayoutEffect(() => {
-    if (desktop) detailRef.current.scrollTop = 0;
-  }, [desktop, detailIdentity]);
+    if (desktop && ref.current) ref.current.scrollTop = 0;
+  }, [desktop, identity]);
+  return { desktop, ref };
+}
+
+export function ExerciseLayout({ label, board, top, context, boardNote, viewportRef, viewportPaused, viewportRevision, detailIdentity, children }) {
+  const { desktop, ref: detailRef } = useBoardDetails(detailIdentity);
   const topRef = useRef(null);
   const boardRef = useRef(null);
   const contextRef = useRef(null);
