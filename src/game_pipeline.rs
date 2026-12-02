@@ -574,6 +574,187 @@ mod tests {
         Ok(())
     }
 
+    fn scan_forks(db: &mut Connection, game: &str, parent: i64, archive: bool) -> Result<()> {
+        use crate::capture_publication::test_support::test_deadline;
+        let scan = stage(db, parent, Detector::Fork.job(archive))?;
+        let bytes = prepare_capture(
+            db,
+            game,
+            scanner::tactic_program(Detector::Fork, 1)?,
+            test_deadline(),
+        )?;
+        let findings = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Observation>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(matches!(findings.as_slice(), [Observation::Fork { .. }]));
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
+        seal_detector(db, scan, game, "fixture")?;
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
+        apply_detector(
+            db,
+            &DetectorBatch {
+                job: scan,
+                game: game.to_owned(),
+                version: 1,
+                detector: Detector::Fork,
+                file: Some("fixture".into()),
+                before: 0,
+                after: bytes.len() as u64,
+                findings,
+                finished: true,
+                cursor: archive.then(|| "advanced".into()),
+                prefixes: Default::default(),
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_better_knight_capture_excludes_the_pawn_fork_and_stays_in_replay() -> Result<()> {
+        use crate::{
+            capture_publication::{
+                self,
+                test_support::{fixture_evidence, test_deadline},
+            },
+            db::Database,
+            tactic_worker_protocol::FindingKind,
+        };
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut db = Database::init(&path)?;
+        db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
+        let pgn = r#"[White "Learner"]
+[Black "Opponent"]
+[Result "1/2-1/2"]
+[SetUp "1"]
+[FEN "8/ppK2k2/5pb1/5n2/6P1/2P5/PP1B4/4R3 w - - 5 31"]
+
+31. Kxb7 1/2-1/2"#;
+        let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        archive_upload(&mut db, &saved, 1, 50)?;
+        scan_forks(&mut db, &saved.game.id, 1, false)?;
+        let dataset = crate::db::dataset(&db)?;
+        let forks = |db: &mut Connection| -> Result<serde_json::Value> {
+            Ok(serde_json::to_value(games::fork_review::browse(
+                db,
+                serde_json::from_value(serde_json::json!({"dataset": dataset}))?,
+            )?)?)
+        };
+        let hints = |db: &mut Connection| -> Result<serde_json::Value> {
+            Ok(serde_json::to_value(games::better_captures::read(
+                db,
+                saved.game.id.clone(),
+                serde_json::from_value(serde_json::json!({"dataset": dataset}))?,
+            )?)?)
+        };
+        let work = capture_publication::next(&db, 0)?.unwrap();
+        assert_eq!(work.kind, FindingKind::Fork);
+        assert_eq!(forks(&mut db)?["rows"], serde_json::json!([]));
+        assert_eq!(hints(&mut db)?["moves"], serde_json::json!([]));
+        let before = db.total_changes();
+        assert!(
+            capture_publication::submit(
+                &mut db,
+                &work,
+                &crate::tactic_qualification::Evidence::Terminal,
+                test_deadline(),
+            )
+            .is_err()
+        );
+        assert_eq!(db.total_changes(), before);
+
+        let evidence = fixture_evidence(&work, "g4f5")?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER reject_review_fact BEFORE INSERT ON game_better_captures
+             BEGIN SELECT RAISE(ABORT, 'simulated projection failure'); END;",
+        )?;
+        assert!(capture_publication::submit(&mut db, &work, &evidence, test_deadline()).is_err());
+        assert_eq!(
+            capture_publication::next(&db, 0)?.unwrap().token,
+            work.token
+        );
+        assert_eq!(hints(&mut db)?["moves"], serde_json::json!([]));
+        db.execute_batch("DROP TRIGGER reject_review_fact")?;
+        assert_eq!(
+            capture_publication::submit(&mut db, &work, &evidence, test_deadline())?,
+            "best_outside_candidates"
+        );
+        assert_eq!(forks(&mut db)?["rows"], serde_json::json!([]));
+        assert!(catalog::tactics(&db, "")?.is_empty());
+        drop(db);
+        let mut db = Database::read(&path)?;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "metadata",
+                column_name: "dataset",
+            }
+            | AuthAction::Read {
+                table_name: "game_better_captures",
+                column_name: "game_id" | "ply" | "movement",
+            }
+            | AuthAction::Select
+            | AuthAction::Transaction { .. } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+        let review = hints(&mut db)?;
+        assert_eq!(review["dataset"], dataset);
+        assert_eq!(review["game"], saved.game.id);
+        assert_eq!(
+            review["moves"],
+            serde_json::json!([{"ply": 0, "movement": "g4f5"}])
+        );
+        assert_eq!(db.total_changes(), 0);
+        let mut writer = Database::init(&path)?;
+        let before = writer.total_changes();
+        assert_eq!(
+            capture_publication::submit(&mut writer, &work, &evidence, test_deadline())?,
+            "best_outside_candidates"
+        );
+        assert_eq!(writer.total_changes(), before);
+
+        // Detector history is private to Games. Removing it in this disposable
+        // archive leaves the accepted review fact intact and supplies no work.
+        assert_eq!(
+            writer.execute(
+                "DELETE FROM fork_findings WHERE game_id=?1 AND ply=?2",
+                params![work.game, work.ply],
+            )?,
+            1
+        );
+        assert_eq!(hints(&mut db)?, review);
+        assert_eq!(db.total_changes(), 0);
+        assert!(capture_publication::next(&writer, 0)?.is_none());
+        let before = writer.total_changes();
+        let stale = capture_publication::submit(&mut writer, &work, &evidence, test_deadline())
+            .expect_err("removed detector work must not accept a late submission");
+        assert!(stale.is::<capture_publication::StaleWork>());
+        assert_eq!(writer.total_changes(), before);
+
+        // A separately archived occurrence gives the same legal fork a
+        // genuinely winning comparison against all alternatives, including
+        // the free pawn capture. It becomes a fork exercise.
+        let other = pgn.replace("Opponent", "Another opponent");
+        let saved = games::archive_game(chess::parse_pgn(&other, false, 1)?.remove(0)?, "Learner")?;
+        let upload = writer.query_row(
+            "INSERT INTO jobs(provider,username,operation,status)
+             VALUES ('pgn','Learner','upload','done') RETURNING id",
+            [],
+            |row| row.get(0),
+        )?;
+        archive_upload(&mut writer, &saved, upload, 50)?;
+        scan_forks(&mut writer, &saved.game.id, upload, false)?;
+        let work = capture_publication::next(&writer, 0)?.unwrap();
+        let evidence = fixture_evidence(&work, "c7b8")?;
+        assert_eq!(
+            capture_publication::submit(&mut writer, &work, &evidence, test_deadline())?,
+            "published",
+        );
+        assert_eq!(forks(&mut writer)?["rows"][0]["movement"], "c7b8");
+        assert_eq!(catalog::tactics(&writer, "")?[0].route.moves, ["c7b8"]);
+        Ok(())
+    }
+
     #[test]
     fn archived_fork_qualifies_once_and_study_uses_the_published_answer() -> Result<()> {
         use crate::{
@@ -598,37 +779,7 @@ mod tests {
             if parent == 10 {
                 db.execute("INSERT INTO jobs(id,provider,username,operation,status) VALUES (10,'archive','','scan','done')", [])?;
             }
-            let archive = parent == 10;
-            let scan = stage(&db, parent, Detector::Fork.job(archive))?;
-            let bytes = prepare_capture(
-                &db,
-                &saved.game.id,
-                scanner::tactic_program(Detector::Fork, 1)?,
-                test_deadline(),
-            )?;
-            let findings = serde_json::Deserializer::from_slice(&bytes)
-                .into_iter::<Observation>()
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            assert!(matches!(findings.as_slice(), [Observation::Fork { .. }]));
-            db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
-            seal_detector(&mut db, scan, &saved.game.id, "fixture")?;
-            db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
-            apply_detector(
-                &mut db,
-                &DetectorBatch {
-                    job: scan,
-                    game: saved.game.id.clone(),
-                    version: 1,
-                    detector: Detector::Fork,
-                    file: Some("fixture".into()),
-                    before: 0,
-                    after: bytes.len() as u64,
-                    findings,
-                    finished: true,
-                    cursor: archive.then(|| "advanced".into()),
-                    prefixes: Default::default(),
-                },
-            )?;
+            scan_forks(&mut db, &saved.game.id, parent, parent == 10)?;
         }
         let work = capture_publication::next(&db, 0)?.unwrap();
         assert_eq!(work.kind, FindingKind::Fork);
@@ -639,7 +790,11 @@ mod tests {
             lines[1].score = crate::tactic_qualification::Score::Centipawns { white: 1 };
         }
         assert_eq!(
-            crate::tactic_qualification::qualify(&work.fen, &["b5d4".into()], &ambiguous,)?,
+            crate::tactic_qualification::qualify(
+                &chess::position(&work.fen)?,
+                &["b5d4".into()],
+                &ambiguous,
+            )?,
             crate::tactic_qualification::Decision::EquivalentAlternatives
         );
         assert_eq!(
@@ -691,14 +846,13 @@ mod tests {
         let filters = |rating| {
             serde_json::from_value(serde_json::json!({
                 "dataset": dataset, "piece": "knight", "source": "pgn", "website": "lichess", "rating": rating,
-                "time": "blitz", "verified": true
+                "time": "blitz"
             }))
         };
         let matched =
             serde_json::to_value(games::fork_review::browse(&mut archived, filters(1200)?)?)?;
         assert_eq!(matched["moves"], 1);
         assert_eq!(matched["games"], 1);
-        assert_eq!(matched["verified"], 1);
         assert_eq!(matched["rows"][0]["id"], saved.game.id);
         assert_eq!(matched["rows"][0]["ply"], 0);
         assert_eq!(matched["rows"][0]["movement"], "b5d4");

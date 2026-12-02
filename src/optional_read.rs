@@ -74,11 +74,12 @@ pub enum Reader {
     ForkReview,
     GameOpeningReview,
     OpeningEditStatus,
+    BetterCaptures,
 }
 
 impl Reader {
     pub(super) fn slot(self) -> &'static Semaphore {
-        const LANES: usize = Reader::OpeningEditStatus as usize + 1;
+        const LANES: usize = Reader::BetterCaptures as usize + 1;
         static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
         &SLOTS[self as usize]
     }
