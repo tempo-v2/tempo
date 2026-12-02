@@ -440,8 +440,20 @@ async function journey(browser, name, mobile) {
         // Both trailing moves remain legal after d3. An explicit replacement
         // still discards them along with the older continuation.
         const notation = page.getByLabel("Line moves");
-        await notation.fill("1. e4 Nc6 2. Nf3 e5 3. Bc4 Bc5 4. d3 d6 5. Nc3");
+        const prefix = "1. e4 Nc6 2. Nf3 e5 3. Bc4 Bc5 4. ";
+        const savedNotation = await notation.inputValue();
+        assert.ok(savedNotation.startsWith(prefix + "c3 "));
+        const suffix = savedNotation.slice(prefix.length + "c3".length);
+        await notation.focus();
+        await notation.evaluate((input, start) => input.setSelectionRange(start, start + 2), prefix.length);
+        await notation.pressSequentially("d");
+        assert.equal(await notation.inputValue(), prefix + "d" + suffix, "Partial notation stays editable");
+        assert.ok(await button(page, "Save changes").isDisabled());
+        await notation.pressSequentially("3");
+        assert.equal(await notation.inputValue(), prefix + "d3", "An inline edit removes the old suffix");
+        await notation.fill(prefix + "d3 d6 5. Nc3");
         await page.getByText("Every saved line that uses this reply will end after d3.", { exact: true }).waitFor();
+        assert.equal(await notation.inputValue(), prefix + "d3", "The textarea ends at the replacement before Save");
         const admission = page.waitForResponse(response => response.url().endsWith("/api/openings/edit")
           && response.request().method() === "POST");
         await button(page, "Save changes").click();

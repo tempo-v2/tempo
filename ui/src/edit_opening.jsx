@@ -19,24 +19,29 @@ function notation(game) {
 
 function parseMoves(line, text, focus) {
   const game = new Chess(line.route.fen || undefined);
-  const tokens = text.replace(/(?:^|\s)\d+\.(?:\.\.)?/g, " ").trim().split(/\s+/).filter(Boolean);
+  const draft = { game, text };
+  // Keep original character offsets while scanning past move numbers.
+  const tokens = [...text.replace(/(?:^|\s)\d+\.(?:\.\.)?/g, number => " ".repeat(number.length)).matchAll(/\S+/g)];
   let firstChange;
-  for (const [ply, token] of tokens.entries()) {
-    if (ply === 1024) return { game, error: "A line can contain up to 1,024 half-moves." };
+  for (const [ply, match] of tokens.entries()) {
+    if (ply === 1024) return { ...draft, error: "A line can contain up to 1,024 half-moves." };
+    const [token] = match;
     let move;
     try { move = game.move(token, { strict: true }); }
-    catch { return { game, error: "Check the move “" + token + "”." }; }
+    catch { return { ...draft, error: "Check the move “" + token + "”." }; }
     const savedMove = line.route.moves[ply];
     if (move.lan !== savedMove && firstChange === undefined) {
-      if (focus !== null && ply < focus) return { game, error: "Keep the moves leading to this position." };
+      if (focus !== null && ply < focus) return { ...draft, error: "Keep the moves leading to this position." };
       if (ply >= line.start_at && savedMove && move.color === line.color[0]) {
-        return { game, replacement: { ply, movement: move.lan, san: move.san } };
+        const end = match.index + token.length;
+        return { ...draft, text: text.slice(end).trim() ? text.slice(0, end) : text,
+          replacement: { ply, movement: move.lan, san: move.san } };
       }
       firstChange = ply;
     }
     if (ply === focus) break;
   }
-  return { game };
+  return draft;
 }
 
 const rejectedEdits = new Set([
@@ -190,7 +195,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const [promotionTarget, setPromotionTarget] = useState(null);
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
   const [cursor, setCursor] = useState(initialPly);
-  const [text, setText] = useState(() => previous.join(" "));
+  const [draft, setDraft] = useState(() => parseMoves(line, previous.join(" "), initialPly));
   const [attempt, setAttempt] = useState(null);
   const [pendingCommand, setPendingCommand] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -203,7 +208,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
     return () => { mounted.current = false; };
   }, []);
   const focused = initialPly !== null;
-  const { game, error, replacement } = useMemo(() => parseMoves(line, text, initialPly), [line, text, initialPly]);
+  const { game, text, error, replacement } = draft;
   const moves = game.history({ verbose: true }).map(move => move.lan);
   const ply = Math.min(cursor ?? moves.length, moves.length);
   const board = cursor === null ? game : position({ fen: line.route.fen, moves }, ply);
@@ -220,7 +225,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
     return <>{labels.slice(0, firstChanged).join(" ")}{" "}
       <mark>{labels.slice(firstChanged).join(" ")}</mark></>;
   }
-  function change(value) { setCursor(null); setText(value); setFailure(""); }
+  function change(value) { setCursor(null); setDraft(parseMoves(line, value, initialPly)); setFailure(""); }
   function finish(result, entry) {
     if (!mounted.current) return;
     const route = entry.command.kind === "edit_route" ? { ...line.route, moves: entry.command.moves } : undefined;

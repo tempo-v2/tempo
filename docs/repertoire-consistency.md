@@ -32,8 +32,8 @@ normal bounded Lean writer queue. No schema migration is required.
 
 In Openings → Library, Edit line opens the selected route as numbered notation.
 The board follows the notation. Changing an existing learner reply at the
-first differing move selects a repertoire-wide replacement. The editor shows
-where the line ends after the new reply. Save changes applies that replacement
+first differing move selects a repertoire-wide replacement. The notation and
+board end at the replacement before Save. Save changes applies that replacement
 to every route through the same canonical position in the selected repertoire.
 Each affected route ends at the new reply. Study and Openings retain a reply
 from a discarded continuation only if a surviving route still supports it.
@@ -68,7 +68,9 @@ Gaps budgets reactivation of retained replies, including Queue projection
 effects, when previewing a save and when choosing its next batch prefix.
 When a removed reply loses its last authored line it leaves the current
 repertoire even if the version was quarantined. The historical hold and
-Learning remain recorded. Publishing that held version returns a conflict.
+Learning remain recorded. An ordinary add or import rejects a held version.
+An explicit reply replacement can reauthorize that exact historical version
+and retains the prior hold and Learning records as history.
 
 ## Correcting a repertoire move from Study
 
