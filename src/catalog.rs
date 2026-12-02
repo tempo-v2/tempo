@@ -58,15 +58,42 @@ pub fn name(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+#[cfg(test)]
 pub fn openings(db: &Connection, after: &str) -> Result<Vec<Opening>> {
-    let mut q = db.prepare(
+    opening_page(db, after, None)
+}
+
+pub fn repertoire_lines(
+    db: &Connection,
+    id: &str,
+    color: &str,
+    after: &str,
+) -> Result<Vec<Opening>> {
+    opening_page(db, after, Some((id, color)))
+}
+
+fn opening_page(
+    db: &Connection,
+    after: &str,
+    repertoire: Option<(&str, &str)>,
+) -> Result<Vec<Opening>> {
+    let scope = if repertoire.is_some() {
+        " AND o.repertoire_id=?2 AND o.color=?3"
+    } else {
+        ""
+    };
+    let mut q = db.prepare_cached(&format!(
         "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,o.route,o.start_at,
                 coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=o.repertoire_id),0),(SELECT dataset FROM metadata)
          FROM authored_openings o CROSS JOIN repertoire_choices r
          ON r.repertoire_id=o.repertoire_id AND r.color=o.color
-         WHERE o.id>?1 ORDER BY o.id LIMIT 100",
-    )?;
-    let rows = q.query_map([after], |r| {
+         WHERE o.id>?1{scope} ORDER BY o.id LIMIT 100",
+    ))?;
+    let parameters = match &repertoire {
+        Some((id, color)) => &[after, id, color][..],
+        None => &[after][..],
+    };
+    let rows = q.query_map(rusqlite::params_from_iter(parameters), |r| {
         Ok((
             r.get(0)?,
             r.get(1)?,
@@ -111,11 +138,12 @@ pub struct Repertoire {
     pub id: String,
     pub example_line: String,
     pub color: String,
+    pub name_revision: i64,
 }
 
 pub fn repertoires(db: &Connection, after: &str, color: &str) -> Result<Vec<Repertoire>> {
     let mut q = db.prepare(
-        "SELECT repertoire_id,example_line,color FROM repertoire_choices
+        "SELECT repertoire_id,example_line,color,name_revision FROM repertoire_choices
         WHERE (repertoire_id,color) > (?1,?2) ORDER BY repertoire_id,color LIMIT 50",
     )?;
     Ok(q.query_map((after, color), |r| {
@@ -123,6 +151,7 @@ pub fn repertoires(db: &Connection, after: &str, color: &str) -> Result<Vec<Repe
             id: r.get(0)?,
             example_line: r.get(1)?,
             color: r.get(2)?,
+            name_revision: r.get(3)?,
         })
     })?
     .collect::<rusqlite::Result<_>>()?)
@@ -131,17 +160,93 @@ pub fn repertoires(db: &Connection, after: &str, color: &str) -> Result<Vec<Repe
 pub fn repertoire(db: &Connection, id: &str, color: &str) -> Result<Option<Repertoire>> {
     Ok(db
         .query_row(
-            "SELECT example_line FROM repertoire_choices WHERE repertoire_id=?1 AND color=?2",
+            "SELECT example_line,name_revision FROM repertoire_choices WHERE repertoire_id=?1 AND color=?2",
             (id, color),
             |row| {
                 Ok(Repertoire {
                     id: id.into(),
                     color: color.into(),
                     example_line: row.get(0)?,
+                    name_revision: row.get(1)?,
                 })
             },
         )
         .optional()?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameRepertoire {
+    pub dataset: String,
+    pub request: String,
+    pub revision: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RenameResult {
+    Saved { name: String, revision: i64 },
+    Changed { name: String, revision: i64 },
+    Invalid,
+    Unavailable,
+}
+
+pub fn rename_repertoire(
+    db: &mut Connection,
+    (id, color, input): (String, String, RenameRepertoire),
+) -> Result<RenameResult> {
+    let Ok(name) = name(&input.name) else {
+        return Ok(RenameResult::Invalid);
+    };
+    if input.request.len() != 32 || !input.request.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(RenameResult::Invalid);
+    }
+    let tx = db.transaction()?;
+    if crate::db::dataset(&tx)? != input.dataset {
+        return Ok(RenameResult::Unavailable);
+    }
+    let receipt: Option<(String, String, String, i64)> = tx.query_row(
+        "SELECT repertoire_id,color,name,revision FROM repertoire_name_receipts WHERE request=?1",
+        [&input.request],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    if let Some((saved_id, saved_color, saved_name, revision)) = receipt {
+        if saved_id != id
+            || saved_color != color
+            || saved_name != name
+            || revision - 1 != input.revision
+        {
+            return Ok(RenameResult::Invalid);
+        }
+        return Ok(RenameResult::Saved {
+            name: saved_name,
+            revision,
+        });
+    }
+    let Some(current) = repertoire(&tx, &id, &color)? else {
+        return Ok(RenameResult::Unavailable);
+    };
+    if current.name_revision != input.revision {
+        return Ok(RenameResult::Changed {
+            name: current.example_line,
+            revision: current.name_revision,
+        });
+    }
+    let revision = current.name_revision + 1;
+    tx.execute(
+        "UPDATE repertoire_choices SET example_line=?3,name_revision=?4 WHERE repertoire_id=?1 AND color=?2",
+        (&id, &color, name, revision),
+    )?;
+    tx.execute(
+        "INSERT INTO repertoire_name_receipts(request,repertoire_id,color,name,revision) VALUES(?1,?2,?3,?4,?5)",
+        (&input.request, &id, &color, name, revision),
+    )?;
+    tx.commit()?;
+    Ok(RenameResult::Saved {
+        name: name.into(),
+        revision,
+    })
 }
 
 pub(crate) fn repertoire_label(db: &Connection, id: &str, color: &str) -> Result<Option<String>> {
@@ -163,7 +268,7 @@ pub const REPERTOIRE_PAGE: usize = 50;
 /// One bounded, color-filtered page, with a lookahead for availability.
 pub fn repertoires_for_color(db: &Connection, color: &str, after: &str) -> Result<Vec<Repertoire>> {
     let mut q = db.prepare_cached(
-        "SELECT repertoire_id,example_line FROM repertoire_choices
+        "SELECT repertoire_id,example_line,name_revision FROM repertoire_choices
          WHERE color=?1 AND repertoire_id>?2 ORDER BY repertoire_id LIMIT ?3",
     )?;
     Ok(q.query_map((color, after, REPERTOIRE_PAGE + 1), |r| {
@@ -171,6 +276,7 @@ pub fn repertoires_for_color(db: &Connection, color: &str, after: &str) -> Resul
             id: r.get(0)?,
             example_line: r.get(1)?,
             color: color.to_owned(),
+            name_revision: r.get(2)?,
         })
     })?
     .collect::<rusqlite::Result<_>>()?)
@@ -827,7 +933,7 @@ pub fn apply_opening_batch(
     }
     ensure!(end > offset, OverBudget);
     let next = (end < plan.cards.len()).then_some(end);
-    let id = apply_opening_cards(
+    let (id, _) = apply_opening_cards(
         db,
         plan,
         Some(repertoire),
@@ -855,6 +961,7 @@ pub fn apply_opening(
         &plan.cards,
         true,
     )
+    .map(|(id, _)| id)
 }
 
 pub(super) fn apply_edited_line(
@@ -871,6 +978,7 @@ pub(super) fn apply_edited_line(
         &plan.cards,
         true,
     )
+    .map(|(id, _)| id)
 }
 
 /// Schema 17's hash is retained for completed Gaps batch prefixes. PGN
@@ -931,7 +1039,7 @@ fn apply_opening_cards(
     budget: Option<usize>,
     cards: &[OpeningCard],
     finish_line: bool,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let (id, repertoire) = opening_destination(db, plan, inherited_book)?;
     let new_choice = inherited_book.is_none()
         && !db.query_row(
@@ -1047,7 +1155,19 @@ fn apply_opening_cards(
     if let Some(limit) = budget {
         ensure!(db.total_changes() - before <= limit as u64, OverBudget);
     }
-    Ok(id)
+    Ok((id, repertoire))
+}
+
+#[derive(Serialize)]
+pub(crate) struct RepertoireScope {
+    pub(crate) id: String,
+    pub(crate) color: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SavedOpening {
+    pub(crate) id: String,
+    pub(crate) repertoire: RepertoireScope,
 }
 
 pub(super) fn insert_reply_payload(
@@ -1142,7 +1262,7 @@ pub(crate) fn apply_opening_in_destination(
     destination: Option<&OpeningDestination>,
     source: Option<&str>,
     online: bool,
-) -> Result<String> {
+) -> Result<SavedOpening> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let repertoire = match (destination, source) {
         (Some(OpeningDestination::Existing { repertoire_id }), None) => {
@@ -1153,9 +1273,22 @@ pub(crate) fn apply_opening_in_destination(
         (None, Some(source)) => Some(branch_repertoire(&tx, source, &plan.color)?),
         (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
     };
-    let id = apply_opening(&tx, plan, repertoire.as_deref(), online)?;
+    let (id, repertoire) = apply_opening_cards(
+        &tx,
+        plan,
+        repertoire.as_deref(),
+        online.then_some(ONLINE_WRITE_LIMIT),
+        &plan.cards,
+        true,
+    )?;
     tx.commit()?;
-    Ok(id)
+    Ok(SavedOpening {
+        id,
+        repertoire: RepertoireScope {
+            id: repertoire,
+            color: plan.color.clone(),
+        },
+    })
 }
 
 pub fn save_opening(

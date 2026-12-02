@@ -646,10 +646,12 @@ impl std::error::Error for MissError {}
 
 pub fn check_miss_basis(db: &Connection, pair: &Pair, expected: MissBasis) -> Result<String> {
     let color = games::archived_learner_color(db, &pair.game)?.ok_or(MissError::InvalidScope)?;
-    ensure!(
-        catalog::repertoire(db, &pair.repertoire, &color)?.is_some(),
-        MissError::InvalidScope
-    );
+    if let Err(error) = catalog::existing_repertoire(db, &pair.repertoire, &color) {
+        if error.is::<catalog::MissingRepertoire>() {
+            return Err(MissError::InvalidScope.into());
+        }
+        return Err(error);
+    }
     let revision = catalog::authored_reply_revision(db, &pair.repertoire)?;
     let current = db
         .query_row(

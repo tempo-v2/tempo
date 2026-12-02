@@ -1,9 +1,10 @@
-import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
+import { readOpeningJournal, retryOpeningCleanup, settleOpeningJournal, useOpeningJournal } from "./opening_journal.js";
 
 function moveLabels(game) {
   return game.history({ verbose: true }).map((move, index) => {
@@ -48,25 +49,44 @@ const rejectedEdits = new Set([
   "invalid_opening_edit", "stale_opening_edit", "opening_edit_over_budget", "opening_reply_conflict",
   "superseded_opening_edit", "opening_edit_expired", "opening_edit_failed",
 ]);
-const journalKey = dataset => "tempo-line-edit:" + dataset;
+const journalEvent = "tempo-line-edit";
+const journalKey = dataset => journalEvent + ":" + dataset;
 const statusKey = dataset => "tempo-line-edit-status:" + dataset;
 
-function pendingLineEdit(dataset) {
-  return dataset ? localStorage.getItem(journalKey(dataset)) : null;
+function validLineEdit(entry, dataset) {
+  const command = entry?.command;
+  if (typeof entry?.name !== "string" || command?.dataset !== dataset ||
+      typeof command.line_id !== "string" || !command.line_id ||
+      !Number.isSafeInteger(command.revision) || command.revision < 0) return false;
+  if (command.kind === "replace_reply") {
+    return Number.isSafeInteger(command.ply) && command.ply >= 0 && command.ply < 1024 &&
+      typeof command.movement === "string" && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(command.movement) &&
+      typeof command.request === "string" && /^[a-f0-9-]{36}$/.test(command.request);
+  }
+  return (command.kind === undefined || command.kind === "edit_route") && Array.isArray(command.moves) &&
+    command.moves.length > 0 && command.moves.length <= 1024 && command.moves.every(move => typeof move === "string");
 }
 
 function watchPending(refresh) {
   window.addEventListener("storage", refresh);
-  window.addEventListener("tempo-line-edit", refresh);
+  window.addEventListener(journalEvent, refresh);
   return () => {
     window.removeEventListener("storage", refresh);
-    window.removeEventListener("tempo-line-edit", refresh);
+    window.removeEventListener(journalEvent, refresh);
   };
 }
 
 export function usePendingLineEdit(dataset) {
-  const entry = useSyncExternalStore(watchPending, () => pendingLineEdit(dataset));
-  return useMemo(() => entry && JSON.parse(entry), [entry]);
+  const valid = useCallback(entry => validLineEdit(entry, dataset), [dataset]);
+  return useOpeningJournal(dataset ? journalKey(dataset) : null, journalEvent, valid);
+}
+
+export function checkLineEditRecovery() {
+  window.dispatchEvent(new Event(journalEvent));
+}
+
+export function retryLineEditCleanup(dataset) {
+  return retryOpeningCleanup(journalKey(dataset), journalEvent);
 }
 
 function knownStatus(entry, serialized = JSON.stringify(entry)) {
@@ -85,17 +105,26 @@ function editJournal(entry, update) {
   const key = journalKey(dataset);
   const serialized = JSON.stringify(entry);
   return navigator.locks.request(key, () => update({ key, status: statusKey(dataset), serialized,
-    current: localStorage.getItem(key), announce: () => window.dispatchEvent(new Event("tempo-line-edit")) }));
+    current: localStorage.getItem(key), announce: checkLineEditRecovery }));
 }
 
-function clearLineEdit(entry) {
-  return editJournal(entry, ({ key, status, current, serialized, announce }) => {
-    if (current !== serialized) return false;
-    localStorage.removeItem(key);
-    localStorage.removeItem(status);
-    announce();
-    return true;
-  });
+function readLineEdit(entry) {
+  const { dataset } = entry.command;
+  return readOpeningJournal(journalKey(dataset), value => validLineEdit(value, dataset));
+}
+
+function entryPending(entry, current = readLineEdit(entry)) {
+  return current.kind === "pending" && JSON.stringify(current.entry) === JSON.stringify(entry);
+}
+
+function settleLineEdit(entry) {
+  const current = readLineEdit(entry);
+  const matched = entryPending(entry, current);
+  if (!matched && current.kind !== "unavailable") return false;
+  const { dataset } = entry.command;
+  settleOpeningJournal(journalKey(dataset), journalEvent, JSON.stringify(entry),
+    () => localStorage.removeItem(statusKey(dataset)));
+  return true;
 }
 
 function clearLineEditStatus(entry, command) {
@@ -138,10 +167,10 @@ export async function deliverLineEdit(entry) {
       return result;
     }
     if (!savedReceipt(result)) throw new Error("Save confirmation was incomplete. Retry this save.");
-    await clearLineEdit(entry);
+    settleLineEdit(entry);
     return result;
   } catch (problem) {
-    if (rejectedEdits.has(problem.code)) await clearLineEdit(entry);
+    if (rejectedEdits.has(problem.code)) settleLineEdit(entry);
     throw problem;
   }
 }
@@ -168,11 +197,11 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
         const status = await readView("openings/edit/status?" + query, signal);
         if (status?.kind === "pending") return read("");
         if (status?.kind === "saved" && savedReceipt(status.receipt)) {
-          const matched = await clearLineEdit(entry);
+          const matched = settleLineEdit(entry);
           settled = true;
           if (mounted.current && (matched || received)) saved(status.receipt, entry);
         } else if (status?.kind === "failed" && typeof status.code === "string" && typeof status.error === "string") {
-          const matched = await clearLineEdit(entry);
+          const matched = settleLineEdit(entry);
           settled = true;
           if (mounted.current && (matched || received)) rejected(Object.assign(new Error(status.error), { code: status.code }));
         } else if (status?.kind === "missing") {
@@ -202,6 +231,9 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const [stale, setStale] = useState(false);
   const [failure, setFailure] = useState("");
   const [statusError, setStatusError] = useState("");
+  const editRecovery = usePendingLineEdit(line.dataset);
+  const recoveryUnavailable = editRecovery.kind === "unavailable";
+  const cleanupBlockingSave = ["cleanup", "settling"].includes(editRecovery.kind);
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -260,7 +292,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
       }
     } catch (problem) {
       if (!mounted.current) return;
-      if (pendingLineEdit(line.dataset) === JSON.stringify(entry)) {
+      if (entryPending(entry)) {
         setAttempt(entry);
         setFailure(problem.message);
       } else {
@@ -306,8 +338,13 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
       {!replacement && canSave && !issue && <dl><dt>Previously saved</dt><dd>{comparison(previous)}</dd>
         <dt>After this edit</dt><dd>{comparison(moveLabels(game))}</dd></dl>}
       {(issue || failure) && <p role="alert" className="error">{issue || failure}</p>}
+      {recoveryUnavailable && <p role="alert" className="error">Saved line edit recovery is unavailable.{" "}
+        <button type="button" onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>}
+      {editRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved line edit recovery entry.{" "}
+        <button type="button" onClick={() => retryLineEditCleanup(line.dataset)}>Retry line edit cleanup</button></p>}
       {awaitingStatus && <p role="status">{statusError ? "Could not check this save yet. Tempo will retry." : "Saving the repertoire…"}</p>}
-      <div className="controls"><button className="primary" disabled={saving || awaitingStatus || stale || !!issue || !canSave}
+      <div className="controls"><button className="primary" disabled={saving || awaitingStatus || stale ||
+        recoveryUnavailable || cleanupBlockingSave || !!issue || !canSave}
         onClick={save}>{saving || awaitingStatus ? "Saving…" : attempt ? "Retry save" : saveLabel}</button>
         <button disabled={saving} onClick={stale || attempt ? onReload : onCancel}>{stale || attempt ? "Return to saved lines" : "Cancel"}</button></div>
     </div></div></section>;

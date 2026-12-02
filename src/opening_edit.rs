@@ -161,6 +161,15 @@ pub struct Prepared {
     removed: BTreeSet<String>,
 }
 
+impl Prepared {
+    pub(crate) fn repertoire_scope(&self) -> catalog::RepertoireScope {
+        catalog::RepertoireScope {
+            id: self.repertoire.clone(),
+            color: self.next.color.clone(),
+        }
+    }
+}
+
 impl Edit {
     fn command_id(&self, family: &str) -> Result<String> {
         Ok(chess::id(&[

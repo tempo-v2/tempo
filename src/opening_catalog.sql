@@ -152,7 +152,8 @@ DROP TRIGGER opening_line_archive;
 DROP TRIGGER opening_repertoire_choice;
 CREATE TRIGGER opening_repertoire_choice AFTER INSERT ON openings
 WHEN new.archived=0 BEGIN
-    INSERT OR IGNORE INTO repertoire_choices VALUES (new.repertoire_id,new.color,new.name);
+    INSERT OR IGNORE INTO repertoire_choices(repertoire_id,color,example_line)
+    VALUES(new.repertoire_id,new.color,new.name);
 END;
 CREATE TRIGGER opening_line_insert AFTER INSERT ON openings
 WHEN new.archived=0 AND new.alias_of IS NULL BEGIN

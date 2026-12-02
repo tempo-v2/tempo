@@ -447,8 +447,10 @@ fn execute(
             )?;
         }
         let revision = opening_replacement::revision(&tx, &plan.repertoire)?;
-        let receipt =
-            json!({"id":plan.line_id, "revision":revision, "requeued":usize::from(missed)});
+        let receipt = json!({
+            "id":plan.line_id, "revision":revision, "requeued":usize::from(missed),
+            "repertoire":{"id":plan.repertoire,"color":plan.color},
+        });
         opening_replacement::record_receipt(&tx, &command, &receipt)?;
         tx.execute(
             "UPDATE opening_reply_job SET state='saved',prune_generation=?2 WHERE command=?1",

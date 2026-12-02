@@ -4964,12 +4964,13 @@ const cases = [
     const line = { dataset, id: 14, revision: 0, name: "Promotion line", color: "white",
       start_at: 0, route: { fen, moves: ["a7a8n"] } };
     await mounted(browser, surface, { card: single(), gets: {
-      "/api/openings": route => route.fulfill({ json: [line] }),
-      "/api/openings/repertoires": route => route.fulfill({ json: [] }),
+      "/api/openings/repertoires/promotion/white/lines": route => route.fulfill({ json: [line] }),
+      "/api/openings/repertoires": route => route.fulfill({ json: [{ id: "promotion", example_line: "Promotion repertoire", color: "white" }] }),
     } }, async ({ page, writes }) => {
       await page.setViewportSize({ width: 761, height: 390 });
       await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Openings" }).click();
-      const savedLine = button(page, "Promotion line white");
+      await button(page, "Browse moves in Promotion repertoire (white)").click();
+      const savedLine = button(page, "Promotion line");
       const savedEdit = button(page, "Edit line Promotion line");
       await savedLine.focus();
       await page.keyboard.press("Enter");
@@ -5042,6 +5043,7 @@ const cases = [
       assert.ok(await button(page, "Save changes").isEnabled());
       await editPane.getByRole("button", { name: "Cancel", exact: true }).click();
 
+      await button(page, "All repertoires").click();
       await button(page, "Create a line").click();
       await page.getByText("Start from PGN or FEN", { exact: true }).click();
       await page.getByLabel("Opening PGN or FEN").fill(fen);
