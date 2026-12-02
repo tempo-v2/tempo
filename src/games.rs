@@ -1,3 +1,4 @@
+pub(crate) mod better_captures;
 pub(crate) mod fork_review;
 pub(crate) mod miss_counts;
 use crate::{
@@ -34,6 +35,7 @@ pub struct Candidate {
 
 #[derive(Serialize)]
 pub struct Replay {
+    dataset: String,
     id: String,
     white: String,
     black: String,
@@ -44,9 +46,10 @@ pub struct Replay {
 }
 
 impl Candidate {
-    fn replay(self) -> Replay {
+    fn replay(self, dataset: String) -> Replay {
         let [white, black] = self.game.players;
         Replay {
+            dataset,
             id: self.game.id,
             white,
             black,
@@ -253,7 +256,9 @@ const BROWSE_FIELDS: &str =
     "id,substr(white,1,256),substr(black,1,256),learner_color,game_ir,occurrence,outcome";
 
 pub fn archive(db: &Connection, after: &str, limit: usize) -> Result<Vec<Replay>> {
-    let mut query = db.prepare(&format!(
+    let snapshot = db.unchecked_transaction()?;
+    let dataset = crate::db::dataset(&snapshot)?;
+    let mut query = snapshot.prepare(&format!(
         "SELECT {BROWSE_FIELDS},{DISPLAY_FIELDS} FROM games WHERE id>?1 ORDER BY id LIMIT ?2",
     ))?;
     let mut rows = query.query(params![after, limit])?;
@@ -267,7 +272,7 @@ pub fn archive(db: &Connection, after: &str, limit: usize) -> Result<Vec<Replay>
                 source_url: row.get(7)?,
                 played_on: row.get(8)?,
             }
-            .replay(),
+            .replay(dataset.clone()),
         );
     }
     Ok(replays)
@@ -417,8 +422,9 @@ pub(crate) struct ReplayQuery {
 
 pub fn replay(db: &Connection, id: &str, query: ReplayQuery) -> Result<Replay> {
     let snapshot = db.unchecked_transaction()?;
-    if let Some(dataset) = query.dataset {
-        ensure!(crate::db::dataset(&snapshot)? == dataset, DatasetChanged);
+    let dataset = crate::db::dataset(&snapshot)?;
+    if let Some(expected) = query.dataset {
+        ensure!(dataset == expected, DatasetChanged);
     }
     let game = read_fields(&snapshot, id, BROWSE_FIELDS)?;
     let (source_url, played_on) = snapshot.query_row(
@@ -434,7 +440,7 @@ pub fn replay(db: &Connection, id: &str, query: ReplayQuery) -> Result<Replay> {
         source_url,
         played_on,
     }
-    .replay())
+    .replay(dataset))
 }
 
 #[derive(Clone, Copy)]

@@ -714,6 +714,14 @@ async fn fork_review(
     api.browse(filter).await
 }
 
+async fn better_captures(
+    State(api): State<application::BetterCaptures>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<games::better_captures::Query>,
+) -> ViewResult {
+    api.read(id, query).await
+}
+
 async fn read_game(
     State(api): State<application::ReadGame>,
     UrlPath(id): UrlPath<String>,
@@ -1542,6 +1550,10 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         .route("/api/games", get(archives))
         .route("/api/games/forks", get(fork_review))
         .route("/api/games/archive/{id}", get(read_game))
+        .route(
+            "/api/games/archive/{id}/better-captures",
+            get(better_captures),
+        )
         .route(
             "/api/games/archive/{id}/repertoires",
             get(feedback_repertoires),
