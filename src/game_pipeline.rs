@@ -536,6 +536,7 @@ mod tests {
         db.execute_batch(include_str!("capture_status.sql"))?;
         db.execute_batch(include_str!("game_feedback.sql"))?;
         db.execute_batch(include_str!("fork_findings.sql"))?;
+        db.execute_batch(include_str!("archived_capture_positions.sql"))?;
         db.execute("INSERT INTO metadata VALUES ('fixture')", [])?;
         Ok(())
     }
