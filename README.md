@@ -146,7 +146,7 @@ new allocations on the first local day after cutover.
 
 Run `tools/check.sh` for the development loop. It type-checks the locked
 Rust workspace and test targets. Run the specific tests affected by your
-change before merge. Record the tested integration tree and commands.
+change before merge, including `tools/check.sh boundary` before merging. Record the tested integration tree and commands.
 
 ### Targeted qualification
 

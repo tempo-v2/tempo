@@ -4,6 +4,9 @@ Tempo verifies changes locally. Use `tools/check.sh` for the Rust type check
 and run the tests that exercise the affected paths before merging. Record the
 PR head, live base, tested tree, commands and results. If the tree changes,
 rerun the affected checks.
+Before merging, run `tools/check.sh boundary`.
+It exercises real SQLite Answer replay and Queue ownership. Also run the
+specific consumer checks for the contract that changed.
 
 Install the UI dependencies once with `npm --prefix ui ci` and repeat when
 the lockfile changes. For UI changes, run `npm --prefix ui run build` and the
