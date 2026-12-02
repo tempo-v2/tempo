@@ -4636,9 +4636,19 @@ const cases = [
         element.scrollTop = 350;
       });
       assert.equal(await pane.evaluate(element => element.scrollTop), 350);
-      assert.equal(await page.evaluate(() => window.scrollY), 0);
-      await page.setViewportSize({ width: 1000, height: 500 });
-      await page.waitForFunction(() => document.querySelector("cg-board").getBoundingClientRect().bottom <= innerHeight);
+      const afterScroll = await page.locator("cg-board").evaluate(board => {
+        const { x, y, width, height } = board.getBoundingClientRect();
+        return [x, y, width, height, window.scrollY];
+      });
+      assert.deepEqual(afterScroll, frames[0]);
+      for (const width of [1000, 761]) {
+        await page.setViewportSize({ width, height: 500 });
+        await page.waitForFunction(() => {
+          const box = document.querySelector("cg-board").getBoundingClientRect();
+          const pane = document.querySelector(".study-detail").getBoundingClientRect();
+          return box.width > 0 && box.bottom <= innerHeight && box.right <= pane.left;
+        });
+      }
     });
   }],
   ["opening_guided_correction", async (browser, surface) => {
