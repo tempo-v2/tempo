@@ -235,6 +235,23 @@ mod tests {
         writer::Writer,
     };
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn count_sql_steps(db: &Connection) -> Arc<AtomicUsize> {
+        let steps = Arc::new(AtomicUsize::new(0));
+        let probe = steps.clone();
+        db.progress_handler(
+            100,
+            Some(move || {
+                probe.fetch_add(100, Ordering::Relaxed);
+                false
+            }),
+        );
+        steps
+    }
 
     #[tokio::test]
     async fn catalog_restore_has_no_direct_queue_access_and_save_reconciles_exact_work()
@@ -242,7 +259,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("opening-authoring.sqlite3");
         let db = Database::init(&path)?;
-        let plan = catalog::prepare_opening(&catalog::OpeningInput {
+        let mut input = catalog::OpeningInput {
             name: "Restorable line".into(),
             color: "white".into(),
             route: chess::Route {
@@ -250,7 +267,8 @@ mod tests {
                 moves: vec!["e2e4".into()],
             },
             start_at: 0,
-        })?;
+        };
+        let plan = catalog::prepare_opening(&input)?;
         let repertoire = apply_opening(&db, &plan, None, true)?;
         let card = plan.cards[0].id(&repertoire);
         db.execute("INSERT INTO learning VALUES(?1,4.0,2.0,100,200)", [&card])?;
@@ -267,6 +285,17 @@ mod tests {
             [&card],
         )?;
         assert!(!queue_store::can_repeat(&db, &card)?);
+        input.name = "Restored title".into();
+        let plan = catalog::prepare_opening(&input)?;
+        db.execute(
+            "WITH RECURSIVE old_generation(n) AS (
+                 VALUES(1000) UNION ALL SELECT n+1 FROM old_generation WHERE n<10999
+             )
+             INSERT INTO opening_catalog_reply
+             SELECT c.repertoire_id,c.color,n,c.id,c.position_id,0,n,NULL,NULL
+             FROM cards c CROSS JOIN old_generation WHERE c.id=?1",
+            [&card],
+        )?;
 
         // SQLite may run the existing Store projection triggers for a Catalog
         // write. Only the application command may address Queue or Learning
@@ -329,9 +358,27 @@ mod tests {
         );
         write.publish_reply(&tx, &write.replies[0])?;
         write.finish(&tx)?;
+
+        // The shipped metadata write is a controlled negative on the same
+        // Catalog state and exact one-row effect.
+        let old_steps = count_sql_steps(&tx);
+        assert_eq!(
+            tx.execute(
+                "UPDATE opening_catalog_reply AS m SET title=?2,context=?3
+             WHERE m.card=?1 AND (m.repertoire,m.color,m.generation)=(
+                 SELECT repertoire,color,generation FROM opening_catalog_head
+                 WHERE (repertoire,color)=(m.repertoire,m.color)
+             ) AND (coalesce(m.title,(SELECT title FROM cards WHERE id=?1)),
+                    coalesce(m.context,(SELECT context FROM cards WHERE id=?1))) IS NOT (?2,?3)",
+                (&card, "Legacy query negative", &plan.cards[0].context),
+            )?,
+            1
+        );
+        assert!(old_steps.load(Ordering::Relaxed) > 100_000);
         tx.rollback()?;
         drop(restricted);
 
+        let current_steps = count_sql_steps(&db);
         let writer = Writer::start(db, None)?;
         let saved = commands::save_opening(writer)
             .execute(commands::OpeningSave {
@@ -343,7 +390,17 @@ mod tests {
             })
             .await?;
         assert_eq!(saved.repertoire.id, repertoire);
+        let steps = current_steps.load(Ordering::Relaxed);
+        assert!(
+            steps < 20_000,
+            "Addressed restore used {steps} SQL VM steps"
+        );
         let read = Database::read(&path)?;
+        let title: String =
+            read.query_row("SELECT title FROM active_cards WHERE id=?1", [&card], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(title, "Restored title");
         assert!(queue_store::can_repeat(&read, &card)?);
         assert!(!db::has_opening_miss(&read, &card)?);
         assert!(!queue_store::has_opening_work(&read, &card)?);
