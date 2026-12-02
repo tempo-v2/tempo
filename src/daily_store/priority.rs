@@ -2,6 +2,7 @@ use super::{
     BATCH, Clock, Day, Draft, Openings, Preparation, allocate_stage, opening_rows, publish_slots,
     replace_with_staging_if_needed,
 };
+use crate::daily_openings::OpeningProjectionExpired;
 use crate::opening_priority::{
     self as goals, Basis, Goal, Graph, Proof, Resolution, Resolver, Update,
 };
