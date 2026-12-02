@@ -465,6 +465,10 @@ async function journey(browser, name, mobile) {
         const castleFen = position(route, 8).fen();
         const requests = { engine: 0, similarity: 0, masters: 0, edits: [] };
         const heldEngine = Promise.withResolvers();
+        const castleEngineStarted = Promise.withResolvers();
+        const releaseCastle = Promise.withResolvers();
+        const castleClosed = Promise.withResolvers();
+        let castleCalls = 0;
         const companion = net.createServer(socket => {
           socket.setEncoding("utf8");
           let message = "";
@@ -473,7 +477,15 @@ async function journey(browser, name, mobile) {
             message += bytes;
             if (!message.endsWith("\n")) return;
             const request = JSON.parse(message);
-            if (request.fen === castleFen) return socket.end('{"status":"unavailable"}\n');
+            if (request.fen === castleFen) {
+              if (++castleCalls === 1) {
+                socket.once("close", () => castleClosed.resolve());
+                castleEngineStarted.resolve();
+                await releaseCastle.promise;
+              }
+              if (!socket.destroyed) socket.end('{"status":"unavailable"}\n');
+              return;
+            }
             const lines = reviewBoard.moves({ verbose: true }).map(({ lan }) => ({
               first_move: lan, score: { kind: "centipawns", white: lan === "f1c4" ? 60 : lan === "d2d3" ? -8 : -50 },
             }));
@@ -521,6 +533,21 @@ async function journey(browser, name, mobile) {
           assert.deepEqual(requests, { engine: 0, similarity: 0, masters: 0, edits: [] });
           const review = page.getByRole("region", { name: "Move review" });
           await button(page, "Review 5. O-O").click();
+          await castleEngineStarted.promise;
+          const cancelled = page.waitForEvent("requestfailed", {
+            predicate: request => request.url().endsWith("/api/openings/engine-moves") &&
+              request.postDataJSON().fen === castleFen,
+          });
+          const notation = page.getByLabel("Line moves");
+          const savedNotation = await notation.inputValue();
+          await notation.fill(savedNotation.replace(/O-O$/, "a3"));
+          assert.ok(await button(page, "Save changes").isEnabled(), "Pending engine cannot gate the edit");
+          assert.equal(await review.count(), 0);
+          await cancelled;
+          releaseCastle.resolve();
+          await castleClosed.promise;
+          await notation.fill(savedNotation);
+          await button(page, "Review 5. O-O").click();
           await button(review, "Load Masters games").click();
           await review.getByRole("row").filter({ hasText: "O-O (saved)" })
             .getByText("100 · 50.0% / 40.0% / 10.0%", { exact: true }).waitFor();
@@ -558,6 +585,7 @@ async function journey(browser, name, mobile) {
             status: "ranked", first_moves: ["f1c4", "f1b5"],
           });
         } finally {
+          releaseCastle.resolve();
           heldEngine.resolve();
           await new Promise(resolve => companion.close(resolve));
         }
