@@ -127,7 +127,7 @@ async function main() {
     assert.equal(await pair.getByText(/Best legal move/).count(), 2);
     assert.equal(engineCalls, 2);
     assert.equal(engineMax, 1);
-    await stopFixture(worker, { expectSigterm: true });
+    await stopFixture(worker, { requireAcknowledgement: false });
     worker = null;
 
     await pair.getByRole("button", { name: "Preview e4 in both" }).click();
@@ -217,7 +217,7 @@ async function main() {
     console.log("Openings consistency: mounted structural scan, native Stockfish, engine-independent preview, exact interrupted-save replay");
   } finally {
     const cleanup = await Promise.allSettled([
-      browser?.close(), stopFixture(worker, { expectSigterm: true }), stopFixture(service),
+      browser?.close(), stopFixture(worker, { requireAcknowledgement: false }), stopFixture(service),
     ]);
     await rm(directory, { recursive: true, force: true });
     const failures = cleanup.filter(item => item.status === "rejected").map(item => item.reason);

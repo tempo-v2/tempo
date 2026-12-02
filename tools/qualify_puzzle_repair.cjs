@@ -138,7 +138,7 @@ async function qualify() {
     assert.equal(oldCaptureReceipt.id, oldCapture.split(":")[1]);
     await journal(page, [[staleKey, stale], [unrelatedKey, unrelated], [captureKey, historicCapture]]);
 
-    await stopFixture(server, { expectSigterm: servingPredecessor });
+    await stopFixture(server, { requireAcknowledgement: !servingPredecessor });
     server = undefined;
     execFileSync(candidate, ["migrate-games", db], { timeout: 15000 });
     const dryRun = execFileSync(candidate, ["repair-captured-puzzles", db, "dry-run"], { timeout: 15000 });
@@ -210,7 +210,7 @@ async function qualify() {
     console.log("Verified mounted Study replay of an old intermediate receipt, transient journal retention, permanent invalidation, oversized predecessor Capture receipt recovery, and corrected issuance after schema-37 repair.");
   } finally {
     await browser?.close();
-    await stopFixture(server, { expectSigterm: servingPredecessor });
+    await stopFixture(server, { requireAcknowledgement: !servingPredecessor });
     await rm(arena, { recursive: true, force: true });
   }
 }

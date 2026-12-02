@@ -15,8 +15,10 @@ stockfish_version=$("$stockfish" --help)
 unset TEMPO_QUALIFY_LOCAL_ONLY TEMPO_QUALIFY_DESKTOP_ONLY TEMPO_QUALIFY_SINGLE_PROCESS TEMPO_QUALIFY_CHROME TEMPO_LEAN_WEB_ORIGIN TEMPO_LEAN_WEB_TAILSCALE_LOGIN PYTHONOPTIMIZE
 export RUSTUP_TOOLCHAIN=1.98.1
 
-output=$(mktemp)
-trap 'rm -f "$output"' EXIT
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+output="$scratch/check.log"
+export UV_PROJECT_ENVIRONMENT="$scratch/python"
 check_output() {
   local marker="$1"
   shift
@@ -24,6 +26,8 @@ check_output() {
   grep -Eq -- "$marker" "$output"
 }
 
+node --test tools/qualification_process.test.cjs
+npm --prefix ui ci
 npm --prefix tools ci
 node tools/node_modules/playwright-core/cli.js install --only-shell chromium
 node tools/node_modules/playwright-core/cli.js install webkit

@@ -154,7 +154,7 @@ async function fixture(name, mobile, run, binary = candidate) {
   async function stopService() {
     const previous = service;
     service = undefined;
-    await stopFixture(previous, { expectSigterm: servingPredecessor });
+    await stopFixture(previous, { requireAcknowledgement: !servingPredecessor });
   }
   async function replaceService() {
     await stopService();

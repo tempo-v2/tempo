@@ -209,7 +209,7 @@ async function qualify() {
 
     const retry = dialog.getByRole("button", { name: "Retry save" });
     await retry.waitFor();
-    await stopFixture(worker, { expectSigterm: true });
+    await stopFixture(worker, { requireAcknowledgement: false });
     worker = undefined;
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await capture.click();
@@ -280,7 +280,7 @@ async function qualify() {
     console.log("Verified CLI solver-first publication, Capture suggestion, exactly-once correction, browser receipt replay and engine-independent Study.");
   } finally {
     const cleanup = await Promise.allSettled([
-      browser?.close(), stopFixture(worker, { expectSigterm: true }), stopFixture(server),
+      browser?.close(), stopFixture(worker, { requireAcknowledgement: false }), stopFixture(server),
     ]);
     await rm(arena, { recursive: true, force: true });
     const failures = cleanup.filter(item => item.status === "rejected").map(item => item.reason);

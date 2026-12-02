@@ -46,6 +46,7 @@ jobs:
       - run: tools/check.sh
         env:
           RUSTUP_TOOLCHAIN: '1.98.1'
+      - run: node --test tools/qualification_process.test.cjs
       - run: npm --prefix tools ci
       - run: node tools/node_modules/playwright-core/cli.js install --only-shell chromium
       - run: node tools/qualify_data_table.cjs

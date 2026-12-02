@@ -70,7 +70,7 @@ async function serve(binary, db, run, worker = true) {
     };
     await run({ origin, api });
   } finally {
-    await stopFixture(service, { expectSigterm: binary !== candidate });
+    await stopFixture(service, { requireAcknowledgement: binary === candidate });
   }
 }
 

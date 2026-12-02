@@ -95,7 +95,7 @@ async function withServer(binary, db, operation, env = process.env) {
     }
     return await operation(origin, api);
   } finally {
-    await stopFixture(server, { expectSigterm: binary !== candidate });
+    await stopFixture(server, { requireAcknowledgement: binary === candidate });
   }
 }
 
@@ -1023,7 +1023,7 @@ async function reviewWinningMoves(browser, stockfish) {
       assert.equal(sql(db, "SELECT count(*) FROM gap_save_receipt"), "1");
       assert.equal((await api("coverage/gaps/review", { report: "review", gap: 0 })).status, "covered");
     } finally {
-      await stopFixture(worker, { expectSigterm: true });
+      await stopFixture(worker, { requireAcknowledgement: false });
       await page.close();
     }
   });
