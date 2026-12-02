@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
@@ -152,6 +152,11 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
 export function StudyOpeningEditor({ target, sounds, onCancel, onSaved, onPendingSave }) {
   const [state, setState] = useState(null);
   const [load, setLoad] = useState(0);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => visibleRead(async signal => {
     const qs = new URLSearchParams({ dataset: target.dataset, card: target.card });
     try {
@@ -162,7 +167,11 @@ export function StudyOpeningEditor({ target, sounds, onCancel, onSaved, onPendin
     }
   }), [target, load]);
   if (state?.kind === "editable") return <EditOpening line={state} initialPly={state.ply} saveLabel="Save and return to Study"
-    sounds={sounds} onCancel={onCancel} onSaved={onSaved} onReload={onPendingSave} />;
+    sounds={sounds} onCancel={onCancel} onReload={onPendingSave}
+    onSaved={line => {
+      // Delivery settles the journal even if the editor that started it has closed.
+      if (mounted.current) onSaved(line);
+    }} />;
   const message = !state ? "Loading the saved line…"
     : state.kind === "shared" ? "This move is shared by multiple saved lines. Changing it here would leave those lines in conflict."
     : state.kind === "failed" ? state.message : "The saved line for this move is unavailable.";

@@ -20,7 +20,8 @@ const piano = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "
 const knights = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5", "e1g1", "d7d6", "b1c3"];
 const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6", "c1e3"];
 const exercisePath = "**/api/study/opening-line";
-const studyEditCases = ["study-edit", "study-edit-untitled", "study-edit-renamed", "study-edit-issued", "study-edit-unmissed"];
+const studyEditCases = ["study-edit", "study-edit-untitled", "study-edit-renamed", "study-edit-issued", "study-edit-unmissed",
+  "study-edit-late-receipt"];
 const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", ...studyEditCases];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
@@ -426,9 +427,12 @@ async function journey(browser, name, mobile) {
 }))`, { card: seed.targets[0] }), { pending: 0, issued: 1, miss: 1 });
         }
 
+        const { promise: responseReleased, resolve: releaseResponse } = Promise.withResolvers();
+        const delayReceipt = name === "study-edit-late-receipt";
         let verifySave;
         const saveVerified = new Promise((resolve, reject) => { verifySave = { resolve, reject }; });
         await page.route("**/api/openings/edit", async intercepted => {
+          if (intercepted.request().method() !== "POST") return intercepted.continue();
           const response = await intercepted.fetch();
           try {
             assert.ok(response.ok());
@@ -465,6 +469,7 @@ async function journey(browser, name, mobile) {
  "SELECT available_after-s.selected FROM queue_pending CROSS JOIN queue_state s WHERE card_id=?",
  (v['replacement'],)).fetchone()[0]))`, { replacement }), offset);
             verifySave.resolve();
+            if (delayReceipt) await responseReleased;
           } catch (error) {
             verifySave.reject(error);
           } finally {
@@ -473,6 +478,33 @@ async function journey(browser, name, mobile) {
         });
         await button(page, "Save and return to Study").click();
         await saveVerified;
+        if (delayReceipt) {
+          try {
+            await button(page, "Study").click();
+            await button(page, "Next card").click();
+            await page.getByRole("heading", { name: "Play d3", exact: true }).waitFor();
+            await button(page, "Edit repertoire move").click();
+            const notation = page.getByLabel("Line moves");
+            const newDraft = "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. O-O";
+            await notation.fill(newDraft);
+            assert.ok(await button(page, "Save and return to Study").isEnabled());
+
+            const key = "tempo-line-edit:" + original.dataset;
+            assert.ok(await page.evaluate(key => localStorage.getItem(key), key),
+              "The committed edit remains journaled while its response is held");
+            const commandsBeforeReceipt = commands.length;
+            releaseResponse();
+            await page.waitForFunction(key => localStorage.getItem(key) === null, key);
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            assert.equal(await notation.count(), 1, "The old receipt must leave the new editor open");
+            assert.equal(await notation.inputValue(), newDraft, "The old receipt must preserve the new draft");
+            assert.equal(commands.length, commandsBeforeReceipt, "The old receipt cannot advance the newer exercise");
+            assert.deepEqual(faults, []);
+            return;
+          } finally {
+            releaseResponse();
+          }
+        }
         const savedNotice = page.getByText(unmissed ? "Repertoire move saved."
           : "Repertoire move saved. Study reset the missed position and added it back to your queue.", { exact: true });
         await savedNotice.waitFor();
