@@ -6,7 +6,7 @@ export function explorerLink(fen, color) {
 }
 
 export async function mastersResults(fen, legal, signal) {
-  const url = new URL("https://explorer.lichess.ovh/masters");
+  const url = new URL("https://explorer.lichess.org/masters");
   url.search = new URLSearchParams({ fen, moves: legal.size, topGames: 0 });
   const response = await fetch(url, { signal, credentials: "omit", referrerPolicy: "no-referrer", redirect: "error" });
   if (!response.ok) throw new Error("Masters results unavailable.");

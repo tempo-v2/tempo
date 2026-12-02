@@ -178,6 +178,7 @@ pub enum EngineMode {
     #[default]
     TopFive,
     ScoredRoots,
+    LineReviewRoots,
     CompareReplies {
         moves: [String; 2],
     },

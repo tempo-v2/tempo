@@ -8,14 +8,15 @@ and side. Similarity excludes the exact position before ranking the nearest
 authored example for each legal move. The response still identifies the
 active reply at the exact position. A suggestion requires that reply to match
 the saved line and selects the closest match among Stockfish's top five legal
-moves at its reported depth. Scores are from White's side. The engine and
+moves at depth eight, within 30 centipawns of the best score from the side to
+move or matching the best mate score. Scores are displayed from White's side. The engine and
 similarity endpoints retain their previous default responses for other callers.
 
 The review reads authored replies within the existing similarity reader's
 repertoire, 16,384-reply and 8 MiB limits. Stockfish reads the position through
 Chess's bounded standard FEN parser and asks the existing companion for every
 legal root. The engine operation retains its existing no-wait admission and
-1.5-second quick-root deadline. The browser deadlines are two seconds for
+five-second engine deadline. The browser deadlines are 5.5 seconds for
 Stockfish and 1.5 seconds for similarity. The requests are read-only.
 
 Load Masters games sends just the selected standard FEN to Lichess's public

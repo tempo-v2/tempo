@@ -478,7 +478,7 @@ async function journey(browser, name, mobile) {
           requests.similarity++;
           return intercepted.continue();
         });
-        await page.route("https://explorer.lichess.ovh/masters?*", async intercepted => {
+        await page.route("https://explorer.lichess.org/masters?*", async intercepted => {
           const url = new URL(intercepted.request().url());
           assert.equal(url.searchParams.get("fen"), fen);
           assert.equal(url.searchParams.get("topGames"), "0");
