@@ -288,21 +288,24 @@ const repertoireName = value => typeof value === "string" ? value.trim() : "";
 
 function useOpeningLabel(dataset, run, overlay, issuedValue) {
   const issued = repertoireName(issuedValue);
-  const [result, setResult] = useState(null);
-  const fresh = result?.issued === issued ? result.label : null;
+  const [fallback, setFallback] = useState(null);
   useEffect(() => {
-    if (overlay || fresh !== null) return;
+    if (issued) {
+      setFallback(null);
+      return;
+    }
+    if (overlay || fallback !== null) return;
     const query = new URLSearchParams({ dataset, run });
     return visibleRead(async signal => {
       try {
         const value = await readView("study/opening-label?" + query, signal);
-        if (!signal.aborted) setResult({ issued, label: repertoireName(value) });
+        if (!signal.aborted) setFallback(repertoireName(value));
       } catch {
         // The issued board and color are sufficient to practise the line.
       }
     });
-  }, [dataset, run, overlay, issued, fresh]);
-  return fresh || issued;
+  }, [dataset, run, overlay, issued, fallback]);
+  return issued || fallback;
 }
 
 export function OpeningLineBoard({

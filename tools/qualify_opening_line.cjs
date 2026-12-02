@@ -467,15 +467,12 @@ async function journey(browser, name, mobile) {
     try {
       if (blackLabelCases[name]) {
         const [expected] = blackLabelCases[name];
-        const releaseLabel = Promise.withResolvers();
-        const heldLabel = Promise.withResolvers();
         const labelPath = "**/api/study/opening-label?*";
-        await context.route(labelPath, async request => {
-          const response = await request.fetch();
-          heldLabel.resolve(response);
-          await releaseLabel.promise;
-          await request.fulfill({ response }).catch(() => {});
-        }, { times: 1 });
+        let fallbackReads = 0;
+        await context.route(labelPath, request => {
+          fallbackReads += 1;
+          return request.fulfill({ status: 503, json: { code: "view_unavailable" } });
+        });
         await context.addInitScript(() => {
           const observer = new MutationObserver(() => {
             const reveal = [...document.querySelectorAll("button")]
@@ -488,36 +485,48 @@ async function journey(browser, name, mobile) {
           });
           observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
         });
-        async function assertReadyName() {
+        async function assertReadyName(label) {
           await page.waitForFunction(() => window.firstOpeningInput !== undefined);
-          assert.equal(await page.evaluate(() => window.firstOpeningInput), expected,
+          assert.equal(await page.evaluate(() => window.firstOpeningInput), label,
             "The correct issued repertoire is visible by the first enabled input");
           await page.getByText("Play as Black", { exact: true }).waitFor();
         }
-        try {
-          await page.goto(origin);
-          await assertReadyName();
-          const response = await Promise.race([
-            heldLabel.promise,
-            new Promise((_, reject) => setTimeout(() => reject(Error("Optional label never started")), 8000).unref()),
-          ]);
-          assert.equal(response.status(), 200);
-          assert.equal(await response.json(), expected);
-        } finally {
-          releaseLabel.resolve();
-        }
+        await page.goto(origin);
+        await assertReadyName(expected);
 
         const issued = await api("study");
         assert.equal(issued.opening.repertoire_label, expected);
         const staleLabel = new URLSearchParams({ dataset: issued.dataset, run: issued.opening.run + 1 });
         assert.equal(await api("study/opening-label?" + staleLabel), null);
-        await context.route(labelPath, request => request.fulfill({ status: 503, json: { code: "view_unavailable" } }));
+        // A retained run reads the current Catalog name, including when its
+        // owner renames it twice without any movement or change to the run.
+        const rename = (revision, name) =>
+          api(bookPath, { dataset: issued.dataset, request: randomUUID().replaceAll("-", ""), revision, name });
+        const renamed = "Renamed " + expected;
+        assert.deepEqual(await rename(0, renamed), { status: "saved", name: renamed, revision: 1 });
+        await page.reload();
+        await assertReadyName(renamed);
+        assert.deepEqual(await rename(1, expected), { status: "saved", name: expected, revision: 2 });
+        await page.reload();
+        await assertReadyName(expected);
+        assert.equal(fallbackReads, 0, "An issued name must not be fetched a second time");
+        assert.deepEqual(await api("study"), issued);
+
+        // Exercise the fallback against a real, unreadable retained label.
         const unavailable = page.waitForResponse(response =>
           response.url().includes("/api/study/opening-label?") && response.status() === 503);
+        sqlite(database, `
+con.execute("""UPDATE repertoire_choices SET example_line=CAST(X'80' AS TEXT)
+              WHERE (repertoire_id,color)=(SELECT repertoire_id,color FROM cards WHERE id=?)""",(v,))
+assert con.execute('SELECT changes()').fetchone()[0]==1
+print('null')`, seed.targets[0]);
         await page.reload();
-        await assertReadyName();
+        await assertReadyName("Opening line");
         await unavailable;
-        assert.deepEqual(await api("study"), issued);
+        assert.equal(fallbackReads, 1);
+        const withoutLabel = structuredClone(issued);
+        delete withoutLabel.opening.repertoire_label;
+        assert.deepEqual(await api("study"), withoutLabel);
         assert.deepEqual(snapshot(database), initial, "Loading a heading cannot grade or accept an opening move");
         assert.deepEqual(commands, []);
         assert.deepEqual(forbidden, []);

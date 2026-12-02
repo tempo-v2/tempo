@@ -251,9 +251,11 @@ pub fn rename_repertoire(
 
 pub(crate) fn repertoire_label(db: &Connection, id: &str, color: &str) -> Result<Option<String>> {
     const MAX_LABEL_BYTES: usize = 4096;
+    // SQLite can read octet_length of a column directly from the record
+    // metadata, including when the retained TEXT occupies overflow pages.
     Ok(db
         .query_row(
-            "SELECT CASE WHEN length(CAST(example_line AS BLOB)) <= ?3 THEN example_line END
+            "SELECT CASE WHEN octet_length(example_line) <= ?3 THEN example_line END
          FROM repertoire_choices WHERE repertoire_id=?1 AND color=?2",
             (id, color, MAX_LABEL_BYTES),
             |row| row.get::<_, Option<String>>(0),
@@ -1622,6 +1624,71 @@ pub fn comparison_reply_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_label_does_not_load_oversized_catalog_text() -> Result<()> {
+        fn misses(db: &Connection) -> i32 {
+            let (mut current, mut highwater) = (0, 0);
+            // SAFETY: The handle is open and exclusively used by this test.
+            // Both counters are valid writable pointers for this call.
+            let result = unsafe {
+                rusqlite::ffi::sqlite3_db_status(
+                    db.handle(),
+                    rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+                    &mut current,
+                    &mut highwater,
+                    0,
+                )
+            };
+            assert_eq!(result, rusqlite::ffi::SQLITE_OK);
+            current
+        }
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("labels.sqlite3");
+        let db = crate::db::Database::init(&database)?;
+        let permitted = "é".repeat(2048);
+        for (id, label) in [
+            ("oversized", "é".repeat(2 * 1024 * 1024)),
+            ("permitted", permitted.clone()),
+        ] {
+            db.execute(
+                "INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES(?1,'black',?2)",
+                (id, label),
+            )?;
+        }
+        drop(db);
+        let db = crate::db::Database::read(&database)?;
+        db.pragma_update(None, "cache_size", 16)?;
+        let before = misses(&db);
+        assert_eq!(repertoire_label(&db, "oversized", "black")?, None);
+        let bounded = misses(&db) - before;
+        assert!(bounded < 16, "oversized name read {bounded} pages");
+        assert_eq!(
+            repertoire_label(&db, "permitted", "black")?,
+            Some(permitted)
+        );
+        drop(db);
+
+        // The old predicate returns the same result but reads the text's
+        // overflow pages before it can decide to omit the name.
+        let db = crate::db::Database::read(&database)?;
+        db.pragma_update(None, "cache_size", 16)?;
+        let before = misses(&db);
+        let old: Option<String> = db.query_row(
+            "SELECT CASE WHEN length(CAST(example_line AS BLOB)) <= 4096 THEN example_line END
+             FROM repertoire_choices WHERE repertoire_id='oversized' AND color='black'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(old, None);
+        let unbounded = misses(&db) - before;
+        assert!(unbounded > 128, "old predicate read only {unbounded} pages");
+        eprintln!(
+            "Retained label page-cache misses: production {bounded}, old predicate {unbounded}"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn opening_save_explains_reply_conflicts_by_source() -> Result<()> {
