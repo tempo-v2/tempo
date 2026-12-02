@@ -713,6 +713,24 @@ mod tests {
         );
         assert_eq!(writer.total_changes(), before);
 
+        // Detector history is private to Games. Removing it in this disposable
+        // archive leaves the accepted review fact intact and supplies no work.
+        assert_eq!(
+            writer.execute(
+                "DELETE FROM fork_findings WHERE game_id=?1 AND ply=?2",
+                params![work.game, work.ply],
+            )?,
+            1
+        );
+        assert_eq!(hints(&mut db)?, review);
+        assert_eq!(db.total_changes(), 0);
+        assert!(capture_publication::next(&writer, 0)?.is_none());
+        let before = writer.total_changes();
+        let stale = capture_publication::submit(&mut writer, &work, &evidence, test_deadline())
+            .expect_err("removed detector work must not accept a late submission");
+        assert!(stale.is::<capture_publication::StaleWork>());
+        assert_eq!(writer.total_changes(), before);
+
         // A separately archived occurrence gives the same legal fork a
         // genuinely winning comparison against all alternatives, including
         // the free pawn capture. It becomes a fork exercise.
