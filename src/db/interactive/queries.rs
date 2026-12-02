@@ -161,6 +161,13 @@ query!(
     games::fork_review::browse
 );
 query!(
+    better_captures,
+    (String, games::better_captures::Query),
+    games::better_captures::Review,
+    BetterCaptures,
+    |db, (id, query)| games::better_captures::read(db, id, query)
+);
+query!(
     read_game,
     (String, games::ReplayQuery),
     games::Replay,

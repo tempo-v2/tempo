@@ -865,6 +865,22 @@ impl ForkReview {
     }
 }
 
+store_capability!(BetterCaptures, Query<(String, games::better_captures::Query), games::better_captures::Review>, queries::better_captures, database);
+
+impl BetterCaptures {
+    pub(super) async fn read(
+        &self,
+        id: String,
+        query: games::better_captures::Query,
+    ) -> ViewResult {
+        self.0
+            .execute((id, query))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
+    }
+}
+
 store_capability!(ReadGame, Query<(String, games::ReplayQuery), games::Replay>, queries::read_game, database);
 
 impl ReadGame {

@@ -4,8 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 51;
-const STUDY_ORDER_GRADE: &str = include_str!("study_order_grade.sql");
+pub(crate) const SCHEMA: i32 = 52;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -72,7 +71,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=50).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=51).contains(&version), "Unsupported test predecessor");
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
@@ -193,7 +192,10 @@ impl Database {
             upgrade_opening_catalog(&db)?;
         }
         if version >= 51 {
-            db.execute_batch(STUDY_ORDER_GRADE)?;
+            db.execute_batch(include_str!("qualified_game_forks.sql"))?;
+        }
+        if version >= 52 {
+            upgrade_study_order_grade(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -356,8 +358,11 @@ impl Database {
             if version < 50 {
                 upgrade_opening_catalog(&tx)?;
             }
-            tx.execute_batch(STUDY_ORDER_GRADE)?;
-            if version == 50 {
+            if version < 51 {
+                upgrade_qualified_game_forks(&tx)?;
+            }
+            upgrade_study_order_grade(&tx)?;
+            if (50..=51).contains(&version) {
                 tx.execute_batch(include_str!("opening_reply_projection_repair.sql"))?;
             }
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -442,7 +447,8 @@ impl Database {
         tx.execute_batch(include_str!("repertoire_names.sql"))?;
         tx.execute_batch(include_str!("fork_review.sql"))?;
         upgrade_opening_catalog(&tx)?;
-        tx.execute_batch(STUDY_ORDER_GRADE)?;
+        upgrade_qualified_game_forks(&tx)?;
+        upgrade_study_order_grade(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -462,6 +468,16 @@ impl Database {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
+}
+
+fn upgrade_study_order_grade(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("study_order_grade.sql"))?;
+    Ok(())
+}
+
+fn upgrade_qualified_game_forks(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("qualified_game_forks.sql"))?;
+    crate::capture_publication::recover_better_captures(db)
 }
 
 fn upgrade_opening_catalog(db: &Connection) -> Result<()> {
@@ -787,6 +803,73 @@ mod tests {
     }
 
     #[test]
+    fn schema_51_recovers_only_supported_retained_better_captures() -> Result<()> {
+        use crate::capture_publication::{self, test_support::fixture_evidence};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("predecessor.sqlite3");
+        let db = Database::create(&path, 50)?;
+        let dataset_id = dataset(&db)?;
+        let fen = "8/ppK2k2/5pb1/5n2/6P1/2P5/PP1B4/4R3 w - - 5 31";
+        let board = crate::chess::position(fen)?;
+        let position = crate::chess::position_id(&board);
+        db.execute_batch(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+             VALUES ('game','w','b','white',zeroblob(8),'fixture','*');",
+        )?;
+        let roots = r#"[{"movement":"c7b8","piece":"king","targets":["a7","b7"]}]"#;
+        for ply in [0, 2, 4, 6] {
+            db.execute(
+                "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+                 VALUES ('game',?1,1,?2,'c7b7',?3,?4)",
+                rusqlite::params![ply, position, fen, roots],
+            )?;
+        }
+        let work = capture_publication::next(&db, 0)?.unwrap();
+        let evidence = serde_json::to_string(&fixture_evidence(&work, "g4f5")?)?;
+        db.execute(
+            "UPDATE fork_findings SET evidence=?1,outcome='best_outside_candidates' WHERE ply<6",
+            [&evidence],
+        )?;
+        db.execute(
+            "UPDATE fork_findings SET evidence='malformed' WHERE ply=2",
+            [],
+        )?;
+        db.execute(
+            "UPDATE fork_findings SET position_id='wrong' WHERE ply=4",
+            [],
+        )?;
+        let findings = |db: &Connection| -> Result<Vec<_>> {
+            Ok(db.prepare(
+                "SELECT ply,position_id,outcome,evidence,verified_move FROM fork_findings ORDER BY ply",
+            )?.query_map([], |row| Ok((
+                row.get::<_, usize>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            )))?.collect::<rusqlite::Result<_>>()?)
+        };
+        let before = findings(&db)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let mut db = Database::read(&path)?;
+        assert_eq!(dataset(&db)?, dataset_id);
+        assert_eq!(findings(&db)?, before);
+        let review = crate::games::better_captures::read(
+            &mut db,
+            "game".into(),
+            serde_json::from_value(serde_json::json!({"dataset": dataset_id}))?,
+        )?;
+        assert_eq!(
+            serde_json::to_value(review)?["moves"],
+            serde_json::json!([{ "ply": 0, "movement": "g4f5" }])
+        );
+        assert_eq!(capture_publication::next(&db, 0)?.unwrap().ply, 6);
+        Ok(())
+    }
+
+    #[test]
     fn retained_archives_recover_only_verified_detector_roots_for_fork_review() -> Result<()> {
         for version in [47, 48, 49] {
             let directory = tempfile::tempdir()?;
@@ -865,10 +948,9 @@ mod tests {
             );
             let response = serde_json::to_value(crate::games::fork_review::browse(
                 &mut db,
-                serde_json::from_value(serde_json::json!({"dataset":dataset,"verified":true}))?,
+                serde_json::from_value(serde_json::json!({"dataset":dataset}))?,
             )?)?;
             assert_eq!(response["moves"], 3);
-            assert_eq!(response["verified"], 3);
             assert_eq!(
                 response["rows"]
                     .as_array()

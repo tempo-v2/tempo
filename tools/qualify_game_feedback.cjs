@@ -5,6 +5,7 @@ const { execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
+const net = require("node:net");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
@@ -489,6 +490,45 @@ async function predecessorFlow(browser) {
   await page.close();
 }
 
+function tacticWorkerRequest(db, request) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(db.replace(/\.sqlite3$/, ".tq") + "/io");
+    let reply = "";
+    socket.setEncoding("utf8");
+    socket.setTimeout(3000, () => socket.destroy(new Error("Tactic worker fixture timed out")));
+    socket.once("connect", () => socket.end(JSON.stringify(request)));
+    socket.on("data", chunk => { reply += chunk; });
+    socket.once("error", reject);
+    socket.once("end", () => {
+      try { resolve(JSON.parse(reply)); }
+      catch (error) { reject(error); }
+    });
+  });
+}
+async function qualifyFork(db, ranking) {
+  const { Chess } = require("../ui/node_modules/chess.js");
+  const work = await waitFor(async () => {
+    const response = await tacticWorkerRequest(db, { operation: "next" });
+    return response.status === "ok" && response.work;
+  }, "fork qualification input");
+  assert.equal(work.kind, "fork");
+  const board = new Chess(work.fen);
+  const sign = board.turn() === "w" ? 1 : -1;
+  const moves = board.moves({ verbose: true }).map(move => move.lan);
+  assert(ranking.every(move => moves.includes(move)));
+  const lines = [...ranking, ...moves.filter(move => !ranking.includes(move))].map((first_move, index) => ({
+    first_move, score: { kind: "centipawns", white: sign * (750 - 80 * index) },
+  }));
+  return waitFor(async () => {
+    const reply = await tacticWorkerRequest(db, {
+      operation: "submit", work, evidence: { status: "evaluated", engine: "fixture", depth: work.depth, lines },
+    });
+    if (reply.status === "unavailable") return false;
+    assert.equal(reply.status, "ok", JSON.stringify(reply));
+    return reply.outcome;
+  }, "fork qualification publication");
+}
+
 async function forkReviewFlow(browser) {
   const db = path.join(root, "fork-review.sqlite3");
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
@@ -523,7 +563,7 @@ async function forkReviewFlow(browser) {
       await author.waitFor();
       await panel(page).waitFor();
       await forksTab.click();
-      await list.getByText("2 fork moves · 1 game · 0 verified", { exact: true }).waitFor();
+      await list.getByText("0 fork moves · 0 games", { exact: true }).waitFor();
 
       // Let context observe replacement first, without a fork-list 409 clearing the old board.
       const oldForkPage = url => forkPage(url, initialDataset);
@@ -566,13 +606,13 @@ async function forkReviewFlow(browser) {
       await forksTab.click();
       const firstForkRead = () => requests.findIndex(url => url.pathname === "/api/games/forks");
       const replayRead = url => /^\/api\/games\/archive\/[^/]+$/.test(url.pathname);
-      await list.getByText("2 fork moves · 1 game · 0 verified", { exact: true }).waitFor();
+      await list.getByText("0 fork moves · 0 games", { exact: true }).waitFor();
       const rookQuery = url => url.pathname === "/api/games/forks" && url.searchParams.get("piece") === "rook";
       await page.route(rookQuery, route => route.fulfill({
         status: 503, json: { code: "view_unavailable", error: "This view is temporarily unavailable." },
       }), { times: 1 });
       await list.getByRole("combobox", { name: "Forking piece" }).selectOption("rook");
-      await list.getByText("0 fork moves · 0 games · 0 verified", { exact: true }).waitFor();
+      await list.getByText("0 fork moves · 0 games", { exact: true }).waitFor();
       assert.equal(requests.filter(rookQuery).length, 2, "one automatic retry for the busy read");
       assert.equal(await list.getByRole("alert").count(), 0);
       await list.getByRole("button", { name: "Clear filters" }).click();
@@ -580,9 +620,11 @@ async function forkReviewFlow(browser) {
       await list.getByRole("combobox", { name: "Website" }).selectOption("lichess");
       await list.getByRole("combobox", { name: "Your rating band" }).selectOption("1200");
       await list.getByRole("combobox", { name: "Time control" }).selectOption("blitz");
-      const row = list.getByRole("button", { name: /Knight fork · Learner vs Visitor.*Ply 2 · b5d4.*Detector candidate/ });
-      const alternative = list.getByRole("button", { name: /Knight fork · Learner vs Visitor.*Ply 2 · b5d6.*Detector candidate/ });
-      await alternative.waitFor();
+      assert.equal(await qualifyFork(db, ["b5d4", "b5d6"]), "published");
+      const row = list.getByRole("button", { name: /Knight fork · Learner vs Visitor.*Ply 2 · b5d4/ });
+      const alternative = list.getByRole("button", { name: /Knight fork · Learner vs Visitor.*Ply 2 · b5d6/ });
+      await list.getByText("1 fork move · 1 game", { exact: true }).waitFor();
+      assert.equal(await alternative.count(), 0);
       assert.equal(requests.slice(firstForkRead()).filter(replayRead).length, 0);
       await row.click();
       await page.getByText("Position 1 of 4", { exact: true }).waitFor();
@@ -592,28 +634,15 @@ async function forkReviewFlow(browser) {
         const replay = document.querySelector('[aria-label="Game moves"]');
         return panel.compareDocumentPosition(replay) & Node.DOCUMENT_POSITION_FOLLOWING;
       }));
-      await page.getByRole("button", { name: "Played continuation · Nc7", exact: true }).click();
+      await review.getByRole("button", { name: "Played continuation · Nc7", exact: true }).click();
       await page.getByRole("button", { name: "Next move", exact: true }).click();
       await page.getByText("Position 3 of 4", { exact: true }).waitFor();
-      await page.getByRole("button", { name: "Show fork candidate · Nd4+", exact: true }).click();
+      const verified = review.getByRole("button", { name: "Correct fork · Nd4+", exact: true });
+      await verified.click();
       await page.getByText("Position 2 of 2", { exact: true }).waitFor();
+      assert.equal(await verified.getAttribute("aria-pressed"), "true");
       assert(requests.some(url => replayRead(url)
         && url.searchParams.get("dataset") === refreshedDataset));
-
-      const afterCandidate = requests.length;
-      sql(db, "UPDATE fork_findings SET verified_move='b5d4' WHERE ply=1");
-      await list.getByText("2 fork moves · 1 game · 1 verified", { exact: true }).waitFor();
-      await alternative.waitFor();
-      const verified = review.getByRole("button", { name: "Correct fork · Nd4+", exact: true });
-      await verified.waitFor();
-      assert.equal(await verified.getAttribute("aria-pressed"), "true");
-      assert.equal(await verified.evaluate(button => button === document.activeElement), true);
-      await review.getByText("Verified fork move · Nd4+", { exact: true }).waitFor();
-      await page.getByText("Position 2 of 2", { exact: true }).waitFor();
-      assert.equal(requests.slice(afterCandidate).filter(replayRead).length, 0);
-
-      await alternative.click();
-      await review.getByText("Detector candidate · Nd6+", { exact: true }).waitFor();
 
       // Simulate dataset replacement while the browser cannot load fresh context.
       await page.route("**/api/context", route => route.fulfill({ status: 503, json: { error: "Context unavailable" } }));
@@ -625,22 +654,128 @@ async function forkReviewFlow(browser) {
       assert.equal(await page.getByRole("region", { name: "Review fork" }).count(), 0);
       await page.unroute("**/api/context");
       await page.getByRole("button", { name: "Retry", exact: true }).click();
-      await list.getByText("2 fork moves · 1 game · 1 verified", { exact: true }).waitFor();
+      await list.getByText("1 fork move · 1 game", { exact: true }).waitFor();
       assert(requests.some(url => url.pathname === "/api/games/forks" &&
         url.searchParams.get("dataset") === "replacement-fixture"));
       assert(firstForkRead() >= 0);
       assert.equal(requests.slice(firstForkRead()).filter(url => url.pathname === "/api/games").length, 0);
-      console.log("Mounted fork filters, distinct moves, replay, verification refresh, and both dataset cleanup paths passed.");
+      console.log("Mounted verified-only fork filters, replay, qualification refresh, and dataset cleanup passed.");
     } finally {
       await page.close();
     }
   });
 }
 
+async function betterCaptureFlow(browser) {
+  const db = path.join(root, "captures.sqlite3");
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(10000);
+  const fen = "8/ppK2k2/5pb1/5n2/6P1/2P5/PP1B4/4R3 w - - 5 31";
+  const pgn = '[White "Learner"]\n[Black "Capture fixture"]\n[SetUp "1"]\n' +
+    '[FEN "' + fen + '"]\n\n31. Kxb7 Nh4 1/2-1/2';
+  try {
+    await serve(candidate, db, async ({ origin, api }) => {
+      await importGame(api, db, "Learner", pgn);
+      await importGame(api, db, "WhiteFeedback", whitePgn);
+      await drained(db);
+      await addLine(api, "Capture review book", "white", ["c7b7", "a7a5", "b7a7"], { fen });
+
+      const requests = [];
+      page.on("request", request => requests.push(new URL(request.url())));
+      await enterGames(page, origin);
+      const openGame = () => chooseGame(page, /Learner vs Capture fixture/);
+      await openGame();
+      const summary = page.getByText("Better captures", { exact: true });
+      const better = page.getByRole("region", { name: "Better captures" });
+      const entry = better.getByRole("button", { name: "31. Kxb7 → gxf5", exact: true });
+      const alternate = better.getByRole("button", { name: "Better capture · gxf5", exact: true });
+      const author = page.getByRole("button", { name: "Add line from board position", exact: true });
+      const feedbackAuthor = panel(page).getByRole("button", { name: "Add line for Nh4", exact: true });
+      const captureRead = url => url.pathname.endsWith("/better-captures");
+      await summary.waitFor();
+      assert.equal(requests.filter(captureRead).length, 0);
+      await page.route(captureRead, route => route.fulfill({
+        status: 503, json: { code: "view_unavailable", error: "Better captures unavailable." },
+      }), { times: 1 });
+      await summary.click();
+      await better.getByText("Better captures unavailable.", { exact: false }).waitFor();
+      assert.equal(await author.isEnabled(), true);
+      await better.getByRole("button", { name: "Retry better captures" }).click();
+      await better.getByText("No better captures found in completed fork checks.").waitFor();
+      assert.equal(await qualifyFork(db, ["g4f5", "c7b8", "c7b7"]), "best_outside_candidates");
+      const dataset = (await api("context")).dataset;
+      const forks = await api("games/forks?" + new URLSearchParams({ dataset }));
+      assert.equal(forks.moves, 0);
+      assert.equal(sql(db, "SELECT count(*) FROM tactics WHERE game_id=" +
+        "(SELECT id FROM games WHERE black='Capture fixture')"), "0");
+
+      await entry.click();
+      await page.getByText("Position 0 of 2", { exact: true }).waitFor();
+      await feedbackAuthor.waitFor();
+      await alternate.click();
+      await page.getByText("Position 1 of 1", { exact: true }).waitFor();
+      assert.equal(await author.isDisabled(), true);
+      assert.equal(await feedbackAuthor.count(), 0);
+      await better.getByRole("button", { name: "Played continuation · Kxb7", exact: true }).click();
+      await page.getByText("Position 1 of 2", { exact: true }).waitFor();
+      assert.equal(await author.isEnabled(), true);
+      await feedbackAuthor.waitFor();
+
+      await page.getByRole("button", { name: "Next move", exact: true }).click();
+      await page.getByText("Position 2 of 2", { exact: true }).waitFor();
+      await summary.click();
+      await page.locator('section[aria-label="Better captures"]').waitFor({ state: "detached" });
+      await page.getByText("Position 2 of 2", { exact: true }).waitFor();
+      assert.equal(await author.isEnabled(), true);
+
+      await summary.click();
+      await entry.click();
+      await alternate.click();
+      await page.getByText("Position 1 of 1", { exact: true }).waitFor();
+      await summary.click();
+      await page.locator('section[aria-label="Better captures"]').waitFor({ state: "detached" });
+      await page.getByText("Position 0 of 2", { exact: true }).waitFor();
+      assert.equal(await author.isEnabled(), true);
+
+      // A reply from the prior selected game must not attach to the replacement.
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      const waiting = page.waitForRequest(request => captureRead(new URL(request.url())));
+      await page.route(captureRead, async route => {
+        const reply = await route.fetch();
+        await gate;
+        await route.fulfill({ response: reply }).catch(() => {});
+      }, { times: 1 });
+      await summary.click();
+      await waiting;
+      await chooseGame(page, /WhiteFeedback vs Guest/);
+      await page.getByText("Position 0 of 6", { exact: true }).waitFor();
+      release();
+      assert.equal(await better.count(), 0);
+      await openGame();
+
+      await summary.click();
+      await entry.click();
+      await alternate.click();
+      sql(db, "UPDATE metadata SET dataset='changed-capture-fixture'");
+      await better.getByText("The game archive changed.", { exact: false }).waitFor();
+      await page.getByText("Position 0 of 2", { exact: true }).waitFor();
+      assert.equal(await author.isEnabled(), true);
+      assert.equal(await entry.count(), 0);
+      console.log("Mounted pictured better capture, branch authoring, late reply, and same-game dataset replacement passed.");
+    });
+  } finally {
+    await page.close();
+  }
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
   try {
-    if (forkReviewOnly) await forkReviewFlow(browser);
+    if (forkReviewOnly) {
+      await forkReviewFlow(browser);
+      await betterCaptureFlow(browser);
+    }
     else await openingReviewFlow(browser);
     if (!openingReviewOnly && !forkReviewOnly) await fixtureFlow(browser);
     if (predecessor) await predecessorFlow(browser);
