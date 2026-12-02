@@ -4973,9 +4973,23 @@ const cases = [
       "/api/openings/repertoires/promotion/white/lines": route => route.fulfill({ json: [line] }),
       "/api/openings/repertoires": route => route.fulfill({ json: [{ id: "promotion", example_line: "Promotion repertoire", color: "white" }] }),
     } }, async ({ page, writes }) => {
+      // Some hosts mis-map Playwright WebKit's injected mouse coordinates even on plain HTML.
+      // Use native keyboard input for the WebKit focus/layout journey and keep Chromium mouse coverage.
+      const activate = control => engine === "webkit" ? control.press("Enter") : control.click();
+      const promote = async () => {
+        if (engine !== "webkit") {
+          await move(page, "a7a8");
+          return;
+        }
+        await page.getByRole("group", { name: "Interactive chessboard" }).focus();
+        for (let rank = 1; rank < 7; rank++) await page.keyboard.press("ArrowUp");
+        await page.keyboard.press("Enter");
+        await page.keyboard.press("ArrowUp");
+        await page.keyboard.press("Enter");
+      };
       await page.setViewportSize({ width: 761, height: 390 });
-      await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Openings" }).click();
-      await button(page, "Browse moves in Promotion repertoire (white)").click();
+      await activate(page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Openings" }));
+      await activate(button(page, "Browse moves in Promotion repertoire (white)"));
       const savedLine = button(page, "Promotion line");
       const savedEdit = button(page, "Edit line Promotion line");
       await savedLine.focus();
@@ -5020,7 +5034,7 @@ const cases = [
       await page.waitForFunction(() => document.querySelector(".openings-details").scrollTop > 0);
       assert.deepEqual(await boardGeometry(), replay);
 
-      await replayPane.getByRole("button", { name: "Edit line", exact: true }).click();
+      await activate(replayPane.getByRole("button", { name: "Edit line", exact: true }));
       const editPane = page.getByRole("region", { name: "Line details" });
       const positionPicker = editPane.getByLabel("Board position");
       await positionPicker.focus();
@@ -5031,7 +5045,7 @@ const cases = [
       await boardMatches(page, new Chess(fen));
       await settleDesktopLayout();
       const edit = await boardGeometry();
-      await move(page, "a7a8");
+      await promote();
       const chooserIn = pane => pane.getByRole("group", { name: "Piece to promote to" });
       const editCancel = chooserIn(editPane).getByRole("button", { name: "Cancel" });
       await editCancel.focus();
@@ -5047,17 +5061,17 @@ const cases = [
       assert.equal(await notation.inputValue(), "1.a8=Q+");
       await editPane.getByText("Every saved line that uses this reply will end after a8=Q+.", { exact: true }).waitFor();
       assert.ok(await button(page, "Save changes").isEnabled());
-      await editPane.getByRole("button", { name: "Cancel", exact: true }).click();
+      await activate(editPane.getByRole("button", { name: "Cancel", exact: true }));
 
-      await button(page, "All repertoires").click();
-      await button(page, "Create a line").click();
-      await page.getByText("Start from PGN or FEN", { exact: true }).click();
+      await activate(button(page, "All repertoires"));
+      await activate(button(page, "Create a line"));
+      await activate(page.getByText("Start from PGN or FEN", { exact: true }));
       await page.getByLabel("Opening PGN or FEN").fill(fen);
-      await button(page, "Load position").click();
+      await activate(button(page, "Load position"));
       await boardMatches(page, new Chess(fen));
       await page.locator("cg-board").focus();
       const create = await boardGeometry();
-      await move(page, "a7a8");
+      await promote();
       await chooserIn(replayPane).getByRole("button", { name: "Cancel" }).focus();
       assert.deepEqual(await boardGeometry(), create);
       await page.keyboard.press("Enter");
