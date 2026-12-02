@@ -1,13 +1,15 @@
-"""Exercise required Study preparation after an optional forecast worker exits."""
+"""Qualify packaged Study preparation and independent optional sources."""
 import argparse
 from datetime import date, timedelta
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 
-from qualify_game_ir import serve, sql, wait_until
+from qualify_game_ir import pgn, serve, sql, wait_until
 
 
 INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -109,10 +111,89 @@ def qualify(candidate, predecessor, database):
     print("Packaged rollover served one due review, one new tactic, and one fallback opening after the forecast worker exited.")
 
 
+def qualify_providers(candidate, predecessor, database):
+    seed_predecessor(predecessor, database)
+    sql(database, "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0")
+    entered, release, healthy = Event(), Event(), Event()
+
+    class Feed(BaseHTTPRequestHandler):
+        def do_GET(self):
+            lichess = self.path == "/lichess"
+            if lichess and not healthy.is_set():
+                entered.set()
+                if release.wait(timeout=10):
+                    self.send_error(503, "fixture provider unavailable")
+                return
+            link = ("https://lichess.org/fixture" if lichess
+                    else "https://www.chess.com/game/fixture")
+            body = pgn(f'[Round "1"]\n[Link "{link}"]\n',
+                       move="Kd2" if lichess else "Ke2").encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Feed) as feed:
+        thread = Thread(target=feed.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with serve(candidate, database, worker=False) as api:
+                api("settings", {"lichess": "Learner", "chesscom": "Learner"})
+                jobs = {}
+                for provider in ("chesscom", "lichess"):
+                    job = api("games/jobs", {"provider": provider, "operation": "all"})["id"]
+                    jobs[provider] = job
+                    # Freeze discovery at local feeds; decoding, intake and retry run normally.
+                    cursor = {"from": 0, "through": 1000, "next": 0,
+                              "windows": [f"http://127.0.0.1:{feed.server_port}/{provider}"]}
+                    sql(database, "UPDATE jobs SET cursor=? WHERE id=?", (json.dumps(cursor), job))
+
+            def status(provider, expected):
+                return sql(database, "SELECT status FROM jobs WHERE id=?", (jobs[provider],)) == [
+                    (expected,)]
+
+            with serve(candidate, database) as api:
+                assert entered.wait(timeout=10), "the Lichess request never reached the local feed"
+                try:
+                    assert api("health")["status"] == "ready"
+                    dataset = api("context")["dataset"]
+                    issued = wait_until(lambda: api("study/next", {"dataset": dataset}))
+                    assert issued["title"] == "Due tactic", issued
+                    command = {"attempt": issued["attempt"], "dataset": dataset, "played": "c2c4"}
+                    accepted = api("study/answer", command)
+                    assert accepted["rating"] == "Good", accepted
+                    assert api("games/jobs")
+                finally:
+                    release.set()
+                wait_until(lambda: status("chesscom", "done") and status("lichess", "failed"))
+                game, = api("games")
+                assert game["route"]["moves"] == ["e1e2"], game
+                assert api("study/answer", command) == accepted
+
+                healthy.set()
+                assert api(f"games/jobs/{jobs['lichess']}/retry", {}) == {"id": jobs["lichess"]}
+                wait_until(lambda: status("lichess", "done"))
+                assert {tuple(game["route"]["moves"]) for game in api("games")} == {
+                    ("e1e2",), ("e1d2",)}
+                assert api("study/answer", command) == accepted
+        finally:
+            release.set()
+            feed.shutdown()
+            thread.join(timeout=5)
+    assert sql(database, "SELECT count(*) FROM attempts WHERE result IS NOT NULL") == [(1,)]
+    print("Both game providers delivered through Games, and a held then failed provider left Study acceptance and replay independent.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("predecessor", type=Path)
     args = parser.parse_args()
-    with TemporaryDirectory(prefix="tempo-order-") as root:
-        qualify(args.candidate.resolve(), args.predecessor.resolve(), Path(root).resolve() / "tempo.sqlite3")
+    with TemporaryDirectory(prefix="tl-order-", dir="/tmp") as root:
+        candidate, predecessor = args.candidate.resolve(), args.predecessor.resolve()
+        fixture = Path(root).resolve()
+        qualify(candidate, predecessor, fixture / "tempo.sqlite3")
+        qualify_providers(candidate, predecessor, fixture / "providers.sqlite3")
