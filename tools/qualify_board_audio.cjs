@@ -184,7 +184,10 @@ async function qualify() {
       if (pathname === "/api/tactics/packs") {
         return route.fulfill({ json: { dataset: ordinary.dataset, revision: null, themes: [] } });
       }
-      if (pathname === "/api/openings") {
+      if (pathname === "/api/openings/repertoires") {
+        return route.fulfill({ json: [{ id: "audio", example_line: "Audio repertoire", color: "white" }] });
+      }
+      if (pathname === "/api/openings/repertoires/audio/white/lines") {
         return route.fulfill({ json: [{ id: "saved-opening", name: "Saved audio line", color: "white", route: solved.solution }] });
       }
       if (pathname.startsWith("/api/")) return route.fulfill({ json: null });
@@ -305,9 +308,10 @@ async function qualify() {
     }
 
     await page.getByRole("button", { name: "Openings", exact: true }).click();
-    const saved = page.getByRole("button", { name: "Saved audio line white" });
+    await page.getByRole("button", { name: "Browse moves in Audio repertoire (white)" }).click();
+    const saved = page.getByRole("button", { name: "Saved audio line", exact: true });
     await saved.waitFor();
-    await page.getByRole("button", { name: "Create a line", exact: true }).click();
+    await page.getByRole("button", { name: "Add a line", exact: true }).click();
     const earlier = await page.evaluate(() => {
       window.boardAudio.hold = true;
       window.boardAudio.stopped.length = 0;

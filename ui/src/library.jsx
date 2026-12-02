@@ -8,9 +8,10 @@ import { api, fileText, readView, visibleRead } from "./api.js";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
+import { deliverRename, repertoirePath, usePendingRename } from "./repertoire_name.js";
 
 export function useList(endpoint) {
-  const [rows, setRows] = useState([]);
+  const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [more, setMore] = useState(false);
@@ -18,6 +19,8 @@ export function useList(endpoint) {
   const load = useCallback((append = false) => controller.current?.(append), []);
 
   useEffect(() => {
+    if (!endpoint) return;
+    setError(null);
     let active = true;
     let request;
     let refresh = true;
@@ -36,7 +39,7 @@ export function useList(endpoint) {
         const page = await readView(endpoint + query, current.signal);
         if (!active || current.signal.aborted || refresh) return;
         tail = page.at(-1)?.id;
-        setRows((prior) => appendPage ? [...prior, ...page] : page);
+        setResult(prior => ({ endpoint, rows: appendPage ? [...prior.rows, ...page] : page }));
         setMore(page.length === (endpoint === "games" ? 50 : 100));
         setError(null);
       } catch (failure) {
@@ -69,7 +72,8 @@ export function useList(endpoint) {
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [endpoint]);
-  return { rows, busy, more, error, load };
+  const current = endpoint && result?.endpoint === endpoint;
+  return { rows: current ? result.rows : [], busy, more: Boolean(current && more), error, load };
 }
 
 export function More({ list }) {
@@ -119,19 +123,30 @@ function decodeOpeningPreview(body) {
 }
 
 export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
-  const list = useList("openings");
+  const [selectedRepertoire, setSelectedRepertoire] = useState(null);
+  const [rename, setRename] = useState(null);
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [renameError, setRenameError] = useState("");
+  const [renameNotice, setRenameNotice] = useState("");
+  const [nameRefreshFailure, setNameRefreshFailure] = useState(null);
+  const nameRefresh = useRef(null);
+  const list = useList(selectedRepertoire ? repertoirePath(selectedRepertoire) + "/lines" : null);
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
   } : initial);
   const [uncoveredReply, setUncoveredReply] = useState(fromGame?.uncoveredReply);
   const [creating, setCreating] = useState(Boolean(fromGame || beginCreate));
+  const [draftPaused, setDraftPaused] = useState(false);
   const [editing, setEditing] = useState(null);
   const [opening, setOpening] = useState(null);
   const { rows: repertoires, more: moreRepertoires, busy: loadingRepertoires,
-    error: repertoireFailure, load: loadRepertoires } = useRepertoirePages(undefined, creating && !opening && !editing);
+    error: repertoireFailure, load: loadRepertoires, updateName } = useRepertoirePages();
+  const selectedBook = repertoires.find(entry => repertoireKey(entry) === selectedRepertoire?.key)
+    ?? selectedRepertoire;
   const [destination, setDestination] = useState(fromGame?.destination ?? (fromGame ? null : "new"));
   const choiceKey = repertoireKey;
-  const saveDestination = destination === "new" ? null : destination;
+  const saveDestination = destination === "new" || !destination ? null
+    : repertoires.find(entry => choiceKey(entry) === choiceKey(destination)) ?? destination;
   const choices = saveDestination && !repertoires.some((entry) => choiceKey(entry) === choiceKey(saveDestination))
     ? [saveDestination, ...repertoires] : repertoires;
   const [name, setName] = useState("");
@@ -165,7 +180,11 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     sourceRequest.current?.abort();
     sourceRequest.current = null;
   }
-  useEffect(() => () => sourceRequest.current?.abort(), []);
+  useEffect(() => () => {
+    sourceRequest.current?.abort();
+    nameRefresh.current?.abort();
+  }, []);
+
 
   function beginSource() {
     cancelSource();
@@ -185,6 +204,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   }
   function addLine(source, branchAt) {
     setCreating(true);
+    setDraftPaused(false);
     setUncoveredReply(undefined);
     const branching = branchAt !== undefined;
     editDraft(branching ? {
@@ -275,7 +295,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   useEffect(() => visibleRead(async signal => {
     try {
       const context = await readView("context", signal);
-      if (!context?.dataset) throw new Error("Could not check for unconfirmed line edits.");
+      if (!context?.dataset) throw new Error("Could not check the current Tempo profile.");
       setDataset(context.dataset);
       setContextFailure("");
     } catch (failure) {
@@ -283,6 +303,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     }
   }), [contextAttempt]);
   const pendingEdit = usePendingLineEdit(dataset);
+  const pendingRename = usePendingRename(dataset);
   async function retryLineEdit() {
     setBusy(true);
     setError("");
@@ -303,8 +324,23 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setError("");
     setEditing(line);
   }
-  const { desktop, ref: details } = useBoardDetails(opening?.id ?? creating);
+  const drafting = creating && !draftPaused;
+  const { desktop, ref: details } = useBoardDetails(opening?.id ?? drafting);
   const [controlsTarget, setControlsTarget] = useState(null);
+  const replayHeading = useRef(null);
+  const focusReplay = useRef(false);
+  const savedHeading = useRef(null);
+  const focusSaved = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusSaved.current) return;
+    focusSaved.current = false;
+    savedHeading.current?.focus();
+  }, [opening, selectedBook]);
+  useLayoutEffect(() => {
+    if (!focusReplay.current) return;
+    focusReplay.current = false;
+    if (!desktop) replayHeading.current?.focus();
+  }, [desktop, opening, ply]);
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     onReload={() => { setEditing(null); setOpening(null); list.load(); }}
     onSaved={updated => {
@@ -316,21 +352,155 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       setSavedRevision(revision => revision + 1);
       onSaved();
     }} />;
-  const hasBoard = Boolean(opening || creating);
-  const showGameDraft = uncoveredReply && creating && !opening;
-  const savedLines = <section aria-label="Saved repertoire lines" className="saved-repertoire-lines">
-    <h2>Saved repertoire lines</h2>
+  const hasBoard = Boolean(opening || drafting);
+  const showGameDraft = uncoveredReply && drafting && !opening;
+  function browseRepertoire(entry) {
+    cancelSource();
+    setOpening(null);
+    setDraftPaused(creating);
+    setNotice("");
+    setError("");
+    setRename(null);
+    setRenameNotice("");
+    setRenameError("");
+    setSelectedRepertoire(entry ? { ...entry, key: repertoireKey(entry) } : null);
+  }
+  function beginRename(entry) {
+    setRenameNotice("");
+    setRenameError("");
+    setRename({ entry, name: entry.example_line });
+  }
+  async function saveRepertoireName(event) {
+    event.preventDefault();
+    if (!dataset || renameBusy || pendingRename || !rename.name.trim()) return;
+    const { id, color, name_revision } = rename.entry;
+    await sendRename({
+      id, color, command: {
+        dataset, request: crypto.randomUUID().replaceAll("-", ""), revision: name_revision, name: rename.name.trim(),
+      },
+    });
+  }
+  function applyName(entry, name, revision) {
+    updateName(entry, name, revision);
+    setSelectedRepertoire(current => current?.key === repertoireKey(entry) && current.name_revision <= revision
+      ? { ...current, example_line: name, name_revision: revision } : current);
+  }
+  async function refreshName(entry) {
+    nameRefresh.current?.abort();
+    const request = new AbortController();
+    nameRefresh.current = request;
+    setNameRefreshFailure(null);
+    try {
+      const current = await readView(repertoirePath(entry), request.signal);
+      if (!current) throw new Error("This repertoire is unavailable.");
+      applyName(entry, current.example_line, current.name_revision);
+    } catch {
+      if (!request.signal.aborted) setNameRefreshFailure(entry);
+    } finally {
+      if (nameRefresh.current === request) nameRefresh.current = null;
+    }
+  }
+  async function sendRename(entry, retry = false) {
+    setRenameBusy(true);
+    setRenameError("");
+    try {
+      const result = await deliverRename(entry);
+      if (result.status === "changed") {
+        applyName(entry, result.name, result.revision);
+        const matchingForm = rename && repertoireKey(rename.entry) === repertoireKey(entry);
+        if (matchingForm) {
+          setRename(current => ({ ...current, entry: {
+            ...current.entry, example_line: result.name, name_revision: result.revision,
+          } }));
+        }
+        setRenameError(matchingForm
+          ? `This repertoire is now named “${result.name}”. Review the name and save again.`
+          : `The pending rename expired. This repertoire is now named “${result.name}”.`);
+      } else if (result.status === "saved") {
+        if (retry) void refreshName(entry);
+        else applyName(entry, result.name, result.revision);
+        setRename(current => current && repertoireKey(current.entry) === repertoireKey(entry) ? null : current);
+        setRenameNotice(retry ? `Rename confirmed for “${result.name}”.`
+          : `Repertoire renamed to “${result.name}”.`);
+      } else {
+        setRenameError(result.status === "invalid"
+          ? "Enter a name of 1–160 characters."
+          : "This repertoire is unavailable. Reopen Openings and try again.");
+      }
+    } catch (problem) {
+      setRenameError(problem.message);
+    } finally {
+      setRenameBusy(false);
+    }
+  }
+  const renameForm = rename && <form className="repertoire-rename" onSubmit={saveRepertoireName}>
+    <label>Repertoire name<input autoFocus required maxLength={160} readOnly={renameBusy || Boolean(pendingRename)}
+      value={rename.name} onChange={e => setRename({ ...rename, name: e.target.value })} /></label>
+    <div className="controls">
+      <button className="primary" disabled={renameBusy || Boolean(pendingRename) || !dataset || !rename.name.trim()}>Save name</button>
+      <button type="button" disabled={renameBusy} onClick={() => setRename(null)}>Cancel rename</button>
+    </div>
+  </form>;
+  const savedLines = <section aria-label={selectedBook ? "Saved repertoire lines" : "Repertoires"} className="saved-repertoire-lines">
+    {renameNotice && <p role="status">{renameNotice}</p>}
+    {renameError && <p className="error" role="alert">{renameError}</p>}
+    {nameRefreshFailure && <p className="error" role="alert">Could not refresh the current repertoire name.{" "}
+      <button onClick={() => refreshName(nameRefreshFailure)}>Retry name refresh</button></p>}
+    {pendingRename && <p role="status">Rename confirmation pending for “{pendingRename.command.name}”.{" "}
+      <button disabled={renameBusy} onClick={() => sendRename(pendingRename, true)}>Retry rename</button></p>}
     {contextFailure && <p role="alert">{contextFailure}{" "}
-      <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry save recovery check</button></p>}
+      <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry profile check</button></p>}
     {pendingEdit && <p role="status">Save confirmation pending for {pendingEdit.name}.{" "}
       <button disabled={busy} onClick={retryLineEdit}>Retry save</button></p>}
-    {(!creating || opening) && <button onClick={() => { cancelSource(); setOpening(null); setCreating(true); setNotice(""); }}>Create a line</button>}
-    <ul className="items">{list.rows.map((line) => <li key={line.id}>
-      <button onClick={() => { cancelSource(); setNotice(""); setError(""); setOpening(line); setPly(0); }}>{line.name} <small>{line.color}</small></button>{" "}
-      <button disabled={Boolean(pendingEdit)} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
-      <LinePreview route={line.route} />
-    </li>)}</ul>
-    <More list={list} />
+    {selectedBook ? <>
+      <div className="controls">
+        <button disabled={renameBusy} onClick={() => browseRepertoire(null)}>All repertoires</button>
+        {!rename && <button disabled={Boolean(pendingRename)} onClick={() => beginRename(selectedBook)}>Rename</button>}
+      </div>
+      <h2>{selectedBook.example_line} <small>{selectedBook.color === "white" ? "White" : "Black"}</small></h2>
+      {renameForm}
+      <h3 tabIndex={-1} ref={savedHeading}>Saved lines</h3>
+      <ul className="items">{list.rows.map((line) => <li key={line.id}>
+        <button aria-pressed={opening?.id === line.id}
+          onClick={() => { cancelSource(); setNotice(""); setError(""); focusReplay.current = opening?.id !== line.id; setOpening(line); setPly(0); }}>
+          {line.name}</button>
+        <button disabled={Boolean(pendingEdit)} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
+        <LinePreview route={line.route} />
+      </li>)}</ul>
+      <More list={list} />
+    </> : <>
+      <h2>Repertoires</h2>
+      <ul className="items repertoire-list">{repertoires.map(entry => <li key={choiceKey(entry)}>
+        <div><strong>{entry.example_line}</strong> <small>{entry.color === "white" ? "White" : "Black"}</small></div>
+        {rename && choiceKey(rename.entry) === choiceKey(entry) ? renameForm : <div className="controls">
+          <button disabled={renameBusy} aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
+            onClick={() => browseRepertoire(entry)}>Browse moves</button>
+          <button disabled={renameBusy || Boolean(pendingRename)} aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
+            onClick={() => beginRename(entry)}>Rename</button>
+        </div>}
+      </li>)}</ul>
+      {repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
+      {(moreRepertoires || repertoireFailure) && <button disabled={loadingRepertoires}
+        onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
+        {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}</button>}
+    </>}
+    {creating && draftPaused && !opening && <button onClick={() => {
+      setOpening(null);
+      setDraftPaused(false);
+    }}>Resume line draft</button>}
+    {!creating && !opening && <button onClick={() => {
+      cancelSource();
+      setOpening(null);
+      setCreating(true);
+      setNotice("");
+      resetDraft(initial);
+      setUncoveredReply(undefined);
+      setStartingText("");
+      setName("");
+      setError("");
+      setDestination(selectedBook ?? "new");
+      setColor(selectedBook?.color ?? "white");
+    }}>{selectedBook ? "Add a line" : "Create a line"}</button>}
   </section>;
   const draftControls = <div className="controls">
     <button disabled={draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
@@ -338,30 +508,42 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     <span>{draft.moves.length - draft.start_at} continuation plies</span>
   </div>;
   return <section aria-label="Openings"><h1>Openings</h1>
-    <div className={hasBoard ? "split openings-layout" : undefined}>
+    <div className={hasBoard ? "split openings-layout" + (opening ? " opening-replay" : "") : undefined}>
       <div className="openings-board" hidden={!hasBoard}>
-        {opening ? <>{!desktop && <h2>{opening.name}</h2>}
+        {opening ? <>{!desktop && <>
+          <button onClick={() => {
+            focusSaved.current = true;
+            setDraftPaused(creating);
+            setOpening(null);
+          }}>Back to saved lines</button>
+          <h2 tabIndex={-1} ref={replayHeading}>{opening.name}</h2>
+        </>}
           <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly}
             controlsTarget={controlsTarget}>
             <div className="controls">
               <button className="primary" disabled={Boolean(pendingEdit)} onClick={() => openEditor(opening)}>Edit line</button>
-              <button onClick={() => addLine(opening)}>Add a line</button>
-              <button onClick={() => addLine(opening, ply)}>Branch here</button>
+              {creating ? <button onClick={() => {
+                setOpening(null);
+                setDraftPaused(false);
+              }}>Resume line draft</button> : <>
+                <button onClick={() => addLine(opening)}>Add a line</button>
+                <button onClick={() => addLine(opening, ply)}>Branch here</button>
+              </>}
             </div>
           </Replay>
-        </> : creating && <ChessBoard game={game} legal={legal} orientation={color} identity="opening-editor"
+        </> : drafting && <ChessBoard game={game} legal={legal} orientation={color} identity="opening-editor"
           promotionTarget={controlsTarget}
           onRejectedMove={() => sounds.play("illegal")}
           onMove={appendMove} />}
       </div>
       <div className="openings-details" ref={details} tabIndex={desktop && hasBoard ? 0 : undefined}
         role="region" aria-label="Opening details">
-        {desktop && opening && <h2>{opening.name}</h2>}
+        {desktop && opening && <h2 tabIndex={-1} ref={replayHeading}>{opening.name}</h2>}
         {showGameDraft && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
-          {!opening && draftControls}
-          {!opening && <form onSubmit={save}>
+          {!opening && drafting && draftControls}
+          {!opening && drafting && <form onSubmit={save}>
             <label>Repertoire<select required value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
               const next = e.target.value;
               const entry = choices.find((item) => choiceKey(item) === next);
@@ -395,6 +577,15 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
             <button className="primary" disabled={busy || !destination || draft.moves.length <= draft.start_at}>
               {saveDestination ? "Add line" : "Save opening"}
             </button>
+            <button type="button" disabled={busy} onClick={() => {
+              cancelSource();
+              setCreating(false);
+              setDraftPaused(false);
+              setNotice("");
+              setError("");
+              setReplyConflict(null);
+              setOfflineDraft(null);
+            }}>Discard line draft</button>
           </form>}
           {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
           {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}

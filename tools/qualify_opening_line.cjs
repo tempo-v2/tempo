@@ -23,7 +23,7 @@ const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6",
 const exercisePath = "**/api/study/opening-line";
 const studyEditCases = ["study-edit", "study-edit-untitled", "study-edit-renamed", "study-edit-issued", "study-edit-unmissed",
   "study-edit-late-receipt"];
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", ...studyEditCases];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", "repertoire-library", ...studyEditCases];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -78,7 +78,8 @@ async function fixture(name, mobile, run) {
   const env = { ...process.env };
   delete env.TEMPO_LEAN_WEB_ORIGIN;
   delete env.TEMPO_LEAN_WEB_TAILSCALE_LOGIN;
-  if (mobile) Object.assign(env, {
+  const privateSurface = mobile && name !== "repertoire-library";
+  if (privateSurface) Object.assign(env, {
     TEMPO_LEAN_WEB_ORIGIN: "https://lean.example.ts.net:10000",
     TEMPO_LEAN_WEB_TAILSCALE_LOGIN: "owner@example.com",
   });
@@ -108,11 +109,12 @@ async function fixture(name, mobile, run) {
     const saved = await api("openings", {
       name: "Context qualification", color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
     });
+    const bookPath = "openings/repertoires/" + encodeURIComponent(saved.id) + (blackArrival ? "/black" : "/white");
     if (name === "italian") await api("openings", {
       name: "Two Knights qualification", color: "white", route: { fen: "", moves: knights }, source_opening: saved.id,
     });
     if (name === "study-edit-renamed") {
-      const [line] = await api("openings");
+      const [line] = await api(bookPath + "/lines");
       const changed = await api("openings/edit", {
         dataset: line.dataset, line_id: line.id, revision: line.revision, moves: [...route.slice(0, 6), "d2d3"],
       });
@@ -148,8 +150,8 @@ print(json.dumps({'targets':[by_position[key] for key in v['targets']],'prefix':
       if (n === 600) throw new Error("Fixture queue did not prepare\n" + log);
       await pause(50);
     }
-    if (mobile) proxy = await privateProxy();
-    await run({ origin: proxy?.origin ?? origin, api, database, route, seed, initial: snapshot(database) });
+    if (privateSurface) proxy = await privateProxy();
+    await run({ origin: proxy?.origin ?? origin, api, database, route, seed, bookPath, initial: snapshot(database) });
   } catch (error) {
     error.message += "\nServer log:\n" + log;
     throw error;
@@ -258,7 +260,7 @@ async function cleanControls(page) {
 }
 
 async function journey(browser, name, mobile) {
-  await fixture(name, mobile, async ({ origin, database, route, seed, initial, api }) => {
+  await fixture(name, mobile, async ({ origin, database, route, seed, initial, api, bookPath }) => {
     const phoneViewport = name === "drill" ? { width: 320, height: 640 } : { width: 390, height: 844 };
     const context = await browser.newContext(mobile
       ? { viewport: phoneViewport, isMobile: true, hasTouch: true }
@@ -283,9 +285,96 @@ async function journey(browser, name, mobile) {
       if (view?.kind === "opening" && view.activity_mode !== "opening_line") wrongViews.push(view);
     });
     try {
+      if (name === "repertoire-library") {
+        const [white] = await api("openings/repertoires");
+        const sibling = await api("openings", {
+          name: "Two Knights", color: "white", route: { fen: "", moves: knights },
+          destination: { kind: "existing", repertoire_id: white.id },
+        });
+        const black = await api("openings", {
+          name: "Black repertoire", color: "black", route: { fen: "", moves: fantasy.slice(0, 2) },
+        });
+        const scoped = "openings/repertoires/" + encodeURIComponent(white.id) + "/white";
+        const savedLines = (await api(scoped + "/lines")).map(({ repertoire_example, ...line }) => line);
+        const before = snapshot(database);
+        await page.goto(origin);
+        await button(page, "Openings").click();
+        await button(page, "Rename Context qualification (white)").click();
+        await page.getByLabel("Repertoire name").fill("Italian repertoire");
+        const delivered = [];
+        await page.route("**/api/" + scoped, async intercepted => {
+          if (intercepted.request().method() !== "POST") return intercepted.continue();
+          delivered.push(intercepted.request().postDataJSON());
+          const response = await intercepted.fetch();
+          assert.equal((await response.json()).status, "saved");
+          if (delivered.length === 1) await intercepted.abort("failed");
+          else await intercepted.fulfill({ response });
+        });
+        await button(page, "Save name").click();
+        await page.getByRole("alert").waitFor();
+        assert.equal((await api(scoped)).example_line, "Italian repertoire");
+        const intervening = await api(scoped, { ...delivered[0], request: "a".repeat(32),
+          revision: 1, name: white.example_line });
+        assert.deepEqual(intervening, { status: "saved", name: white.example_line, revision: 2 });
+        await page.reload();
+        await button(page, "Openings").click();
+        const refresh = page.waitForResponse(response =>
+          response.url().endsWith("/api/" + scoped) && response.request().method() === "GET");
+        await button(page, "Retry rename").click();
+        await page.getByText("Rename confirmed for “Italian repertoire”.").waitFor();
+        assert.deepEqual((await (await refresh).json()).example_line, white.example_line);
+        assert.equal(delivered.length, 2);
+        assert.deepEqual(delivered[0], delivered[1]);
+        assert.equal((await api(scoped)).example_line, white.example_line);
+        const stale = await api(scoped, { ...delivered[0], request: "b".repeat(32), name: "Stale change" });
+        assert.deepEqual(stale, { status: "changed", name: white.example_line, revision: 2 });
+        assert.equal((await api(scoped, { ...delivered[0], dataset: "different" })).status, "unavailable");
+        await page.unroute("**/api/" + scoped);
+        await button(page, "Rename Context qualification (white)").click();
+        await page.getByLabel("Repertoire name").fill("Italian repertoire");
+        await button(page, "Save name").click();
+        await button(page, "Browse moves in Italian repertoire (white)").waitFor();
+        assert.equal((await api(scoped)).name_revision, 3);
+        const blackPath = "openings/repertoires/" + encodeURIComponent(black.id) + "/black";
+        assert.equal((await api(blackPath)).example_line, "Black repertoire");
+        await button(page, "Browse moves in Italian repertoire (white)").click();
+        await button(page, "Add a line").click();
+        await page.getByLabel("Line name (required)").fill("Draft for White");
+        await button(page, "All repertoires").click();
+        await button(page, "Browse moves in Black repertoire (black)").click();
+        await button(page, "Resume line draft").click();
+        assert.equal(await page.getByLabel("Line name (required)").inputValue(), "Draft for White");
+        assert.equal(await page.getByRole("combobox", { name: /^Repertoire/ }).inputValue(), white.id + "/white");
+        await button(page, "Discard line draft").click();
+        assert.deepEqual((await api(scoped + "/lines")).map(({ repertoire_example, ...line }) => line), savedLines);
+        await page.reload();
+        await button(page, "Openings").click();
+        // The unrelated route has no route fields. The global page cannot decode it.
+        sqlite(database, `con.execute("UPDATE openings SET canonical_route='{}' WHERE id=?",v)
+print('null')`, [black.id]);
+        await button(page, "Browse moves in Italian repertoire (white)").click();
+        await button(page, "Context qualification").click();
+        await button(page, "Next move").click();
+        await page.getByText("Position 1 of " + route.length, { exact: true }).waitFor();
+        if (mobile) await button(page, "Back to saved lines").click();
+        await button(page, "Two Knights").click();
+        await button(page, "d3").click();
+        await page.getByText("Position 7 of " + knights.length, { exact: true }).waitFor();
+        assert.equal((await api(scoped + "/lines?after=" + encodeURIComponent(savedLines[0].id)))[0].id, savedLines[1].id);
+        assert.ok(savedLines.some(line => line.id === sibling.id));
+        assert.deepEqual(new Set(forbidden.filter(endpoint => endpoint.endsWith("/lines"))),
+          new Set(["/api/" + scoped + "/lines", "/api/" + blackPath + "/lines"]));
+        assert.ok(!forbidden.includes("/api/openings"));
+        assert.deepEqual(commands, []);
+        assert.deepEqual(snapshot(database), before);
+        assert.deepEqual(faults, []);
+        return;
+      }
       if (name === "edit-line") {
+        const [repertoire] = await api("openings/repertoires");
+        const path = "**/api/openings/repertoires/" + encodeURIComponent(repertoire.id) + "/white/lines";
         // A failed optional preview for a sibling must leave this line editable.
-        await page.route("**/api/openings", async intercepted => {
+        await page.route(path, async intercepted => {
           const response = await intercepted.fetch();
           const rows = await response.json();
           await intercepted.fulfill({ json: [...rows, { ...rows[0], id: "other", name: "Other line",
@@ -293,6 +382,7 @@ async function journey(browser, name, mobile) {
         });
         await page.goto(origin);
         await button(page, "Openings").click();
+        await button(page, "Browse moves in Context qualification (white)").click();
         await page.getByText("Move preview unavailable").waitFor();
         await button(page, "Edit line Context qualification").click();
         const notation = page.getByLabel("Line moves");
@@ -300,7 +390,7 @@ async function journey(browser, name, mobile) {
         await notation.fill(before + " Qz9");
         assert.ok(await button(page, "Save changes").isDisabled());
         await button(page, "Cancel").click();
-        assert.deepEqual((await api("openings"))[0].route.moves, route);
+        assert.deepEqual((await api(bookPath + "/lines"))[0].route.moves, route);
 
         await button(page, "Edit line Context qualification").click();
         await notation.fill(before.replace(/cxd4$/, "e5"));
@@ -325,7 +415,7 @@ async function journey(browser, name, mobile) {
         await button(page, "Retry save").waitFor();
         await page.close();
         // The command is recoverable even when its line is off the visible list.
-        await context.route("**/api/openings", route => route.fulfill({ json: [] }));
+        await context.route(path, route => route.fulfill({ json: [] }));
         page = await context.newPage();
         await page.goto(origin);
         await button(page, "Openings").click();
@@ -340,12 +430,13 @@ async function journey(browser, name, mobile) {
         assert.equal(edits.length, 3);
         assert.deepEqual(edits[0], edits[2]);
         assert.deepEqual(edits[0], edits[1]);
-        await context.unroute("**/api/openings");
+        await context.unroute(path);
         await page.reload();
         await button(page, "Openings").click();
+        await button(page, "Browse moves in Context qualification (white)").click();
         await button(page, "Edit line Context qualification").click();
         assert.match(await page.getByLabel("Line moves").inputValue(), /e5$/);
-        const saved = await api("openings");
+        const saved = await api(bookPath + "/lines");
         assert.equal(saved.length, 1);
         assert.deepEqual(saved[0].route.moves, [...route.slice(0, -1), "e4e5"]);
         await page.getByLabel("Board position").selectOption("4");
@@ -354,9 +445,9 @@ async function journey(browser, name, mobile) {
         assert.equal(await page.getByLabel("Line moves").inputValue(), "1. e4 e5 2. Nf3 Nc6 3. Bb5");
         await button(page, "Save changes").click();
         await page.getByText("Context qualification saved.", { exact: true }).waitFor();
-        assert.deepEqual((await api("openings"))[0].route.moves, [...route.slice(0, 4), "f1b5"]);
+        assert.deepEqual((await api(bookPath + "/lines"))[0].route.moves, [...route.slice(0, 4), "f1b5"]);
         // The addressed dataset can conclusively reject a competing edit.
-        const current = (await api("openings"))[0];
+        const current = (await api(bookPath + "/lines"))[0];
         await button(page, "Edit line").click();
         await api("openings/edit", { dataset: current.dataset, line_id: current.id,
           revision: current.revision, moves: [...current.route.moves, "a7a6"] });
@@ -384,7 +475,7 @@ async function journey(browser, name, mobile) {
           });
         }
         await page.goto(origin);
-        const [original] = await api("openings");
+        const [original] = await api(bookPath + "/lines");
         for (const ply of [0, 2, 4]) await playPrefix(page, route[ply], false);
         let failed;
         const originalPrompt = unmissed ? "Play c3" : "Your repertoire move is c3.";
@@ -408,7 +499,7 @@ async function journey(browser, name, mobile) {
         await sameBoard(page, position(route, 6));
         await button(page, "Cancel").click();
         await page.getByText(originalPrompt, { exact: true }).waitFor();
-        assert.deepEqual((await api("openings"))[0], original);
+        assert.deepEqual((await api(bookPath + "/lines"))[0], original);
         await button(page, "Edit repertoire move").click();
         await page.getByLabel("Line moves").waitFor();
         await sameBoard(page, position(route, 6));
@@ -440,10 +531,10 @@ async function journey(browser, name, mobile) {
             const command = intercepted.request().postDataJSON();
             const receipt = await response.json();
             assert.equal(receipt.requeued, unmissed ? 0 : 1);
-            const [saved] = await api("openings");
+            const [saved] = await api(bookPath + "/lines");
             assert.deepEqual(saved.route.moves, [...route.slice(0, 6), "d2d3"]);
             assert.equal(saved.repertoire_id, original.repertoire_id);
-            assert.equal((await api("openings")).length, 1);
+            assert.equal((await api(bookPath + "/lines")).length, 1);
             const state = sqlite(database, `print(json.dumps({
  'retries':con.execute("SELECT c.id,c.answers,q.obligation,q.available_after-s.selected FROM queue_pending q "
    "JOIN active_cards c ON c.id=q.card_id CROSS JOIN queue_state s").fetchall(),
@@ -979,7 +1070,7 @@ print('null')`, promotion.id);
       if (mobile && ["edit-line", ...studyEditCases].includes(name)) continue;
       await journey(browser, name, mobile);
       passed++;
-      console.log(`PASS ${mobile ? "private-mobile" : "desktop"}: ${name}`);
+      console.log(`PASS ${mobile ? (name === "repertoire-library" ? "local-mobile" : "private-mobile") : "desktop"}: ${name}`);
     }
   } finally {
     await browser.close();

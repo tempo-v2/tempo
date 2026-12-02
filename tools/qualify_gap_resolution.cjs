@@ -659,7 +659,7 @@ async function boundedPickerAndOptionalReview(browser) {
     const held = "1. Nf3 Nc6 2. d4 *";
     for (const noise of [0, 120]) {
       if (noise) sql(db, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<${noise})
-        INSERT INTO repertoire_choices SELECT printf('!qualify-%04d',i),'white',printf('Other %d',i) FROM n;`);
+        INSERT INTO repertoire_choices(repertoire_id,color,example_line) SELECT printf('!qualify-%04d',i),'white',printf('Other %d',i) FROM n;`);
       const page = await browser.newPage();
       try {
         await page.addInitScript(({ key, repertoire, held }) => localStorage.setItem(key, JSON.stringify({

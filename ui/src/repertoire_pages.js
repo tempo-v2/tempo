@@ -67,5 +67,9 @@ export function useRepertoirePages(reload, enabled = true) {
     };
   }, [reload, enabled]);
 
-  return { rows, loaded, more, busy, error, load };
+  function updateName(entry, name, revision) {
+    setRows(prior => prior.map(row => repertoireKey(row) === repertoireKey(entry) && row.name_revision <= revision
+      ? { ...row, example_line: name, name_revision: revision } : row));
+  }
+  return { rows, loaded, more, busy, error, load, updateName };
 }

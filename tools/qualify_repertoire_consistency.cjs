@@ -67,7 +67,7 @@ async function main() {
       name: "Continuation to preserve", color: "white", destination,
       route: { fen: "", moves: ["g1f3", "g8f6", "d2d4", "g7g6", "c2c4"] },
     });
-    await api("openings", {
+    const unrelated = await api("openings", {
       name: "Unrelated repertoire", color: "white",
       route: { fen: "", moves: ["d2d4", "g8f6", "c2c4"] },
     });
@@ -75,7 +75,10 @@ async function main() {
     assert.match(target, /^[a-f0-9]{64}$/);
     sql("INSERT INTO learning VALUES('" + target + "',3,4,10,100)");
     const learning = sql("SELECT * FROM learning ORDER BY card_id");
-    const original = await api("openings");
+    const authored = async () => (await Promise.all([opening.id, unrelated.id].map(id =>
+      api("openings/repertoires/" + encodeURIComponent(id) + "/white/lines")
+    ))).flat();
+    const original = await authored();
     const dataset = (await api("openings/consistency/context")).dataset;
     const scope = { dataset, repertoire: opening.id, color: "white" };
     const report = await api("openings/consistency/scan", { selection: scope });
@@ -133,7 +136,7 @@ async function main() {
     await preview.getByText("Continuation to trim", { exact: true }).waitFor();
     await preview.getByText("Continuation to preserve", { exact: true }).waitFor();
     await preview.getByText(/becomes illegal/).waitFor();
-    assert.deepEqual(await api("openings"), original);
+    assert.deepEqual(await authored(), original);
     assert.equal(sql("SELECT count(*) FROM gap_save_receipt"), "0");
 
     let failedCommand;
@@ -150,7 +153,7 @@ async function main() {
     assert.equal(sql("SELECT count(*) FROM gap_save_receipt"), "1");
     assert.equal(sql("SELECT * FROM learning ORDER BY card_id"), learning);
     assert.equal(sql("SELECT opening_retired FROM cards WHERE id='" + target + "'"), "1");
-    const after = await api("openings");
+    const after = await authored();
     assert.equal(after.find(line => line.name === "Continuation to trim").route.moves.length, 4);
     assert.equal(after.find(line => line.name === "Continuation to preserve").route.moves.at(-1), "c2c4");
     assert.deepEqual(after.find(line => line.name === "Unrelated repertoire"),
@@ -164,7 +167,7 @@ async function main() {
     await retry.click();
     assert.deepEqual((await outgoing).postDataJSON(), failedCommand);
     await page.getByText(/Repertoire change saved/).waitFor();
-    assert.deepEqual(await api("openings"), after);
+    assert.deepEqual(await authored(), after);
     assert.equal(sql("SELECT count(*) FROM gap_save_receipt"), "1");
     const newReport = await api("openings/consistency/scan", { selection: scope });
     assert.ok(!newReport.pairs.some(pair => pair.address.positions.join("/") === targetPair.address.positions.join("/")));
