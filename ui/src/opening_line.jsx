@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
 import {
@@ -309,22 +309,7 @@ export function OpeningLineBoard({
   const auto = useRef(null);
   const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
-  const openingHeader = useRef(null);
-  const openingAction = useRef(null);
-  const openingBoardRegion = useRef(null);
-  const alignOpeningBoard = useCallback(() => {
-    const boardRegion = openingBoardRegion.current;
-    if (!boardRegion) return;
-    const height = window.visualViewport?.height ?? window.innerHeight;
-    const board = boardRegion.getBoundingClientRect();
-    const headingTop = openingHeader.current?.getBoundingClientRect().top ?? board.top;
-    if (board.bottom - headingTop <= height) {
-      const offset = board.bottom > height ? board.bottom - height : Math.min(0, headingTop);
-      if (offset) window.scrollBy({ top: offset, behavior: "instant" });
-    } else {
-      (board.height <= height ? boardRegion : openingHeader.current)?.scrollIntoView({ block: "nearest" });
-    }
-  }, []);
+  const exerciseViewport = useRef(null);
   const feedback = line.feedback;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
@@ -340,7 +325,7 @@ export function OpeningLineBoard({
   }, {
     pauseMs: playbackDelayMs ?? openingPause.min, overlay, blocked,
     onStep: step => {
-      alignOpeningBoard();
+      exerciseViewport.current?.align();
       if (step.move) sounds.play(moveCue(step.move, new Chess(step.fen),
         step.move.color === card.color[0] ? "move-self" : "move-opponent"));
     },
@@ -352,34 +337,6 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     if (held) sounds.cancel();
   }, [held, sounds]);
-  useLayoutEffect(() => {
-    const boardRegion = openingBoardRegion.current;
-    if (locked || !boardRegion || document.hidden) return;
-    alignOpeningBoard();
-    // A delayed label can resize the heading without resizing the board.
-    const action = openingAction.current;
-    let actionHeight = action.getBoundingClientRect().height;
-    const observer = new ResizeObserver(entries => {
-      if (document.hidden) return;
-      const panel = action.getBoundingClientRect();
-      const growth = panel.height - actionHeight;
-      actionHeight = panel.height;
-      if (entries.some(entry => entry.target !== action)) {
-        alignOpeningBoard();
-        return;
-      }
-      // Keep a visible board in view if a game cue expands the panel above it.
-      const board = boardRegion.getBoundingClientRect();
-      const height = window.visualViewport?.height ?? window.innerHeight;
-      if (growth > 0 && panel.bottom <= board.top && board.bottom > height &&
-          board.bottom - growth <= height && board.top - growth >= 0) alignOpeningBoard();
-    });
-    observer.observe(boardRegion);
-    if (openingHeader.current) observer.observe(openingHeader.current);
-    observer.observe(action);
-    return () => observer.disconnect();
-  }, [alignOpeningBoard, locked, line.revision]);
-
   useEffect(() => {
     if ((line.phase !== "accepted" && !replay) || blocked || held || moving ||
         auto.current === line.revision) return;
@@ -429,17 +386,17 @@ export function OpeningLineBoard({
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
     disabled={blocked || held || animating || motion.queued}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
-  const context = <div className="opening-board-heading" ref={openingHeader}>
+  const context = <div className="opening-board-heading">
     <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
     <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
   </div>;
-  return <ExerciseLayout label="Study" top={heading} context={context}
-    board={<div ref={openingBoardRegion}>{board}</div>}
+  return <ExerciseLayout label="Study" top={heading} context={context} board={board}
+    viewportRef={exerciseViewport} viewportPaused={locked} viewportRevision={line.revision}
     boardNote={<details className="opening-game-help">
       <summary>Looking for a game miss?</summary>
       <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>
     </details>}>
-    <div className="study-action" ref={openingAction}>
+    <div className="study-action">
       {isHandoff && !changed && !correction && !complete && (line.revision === 0 || replay || moving) &&
         <p className="study-action-state" role="status">Next opening move</p>}
       {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
