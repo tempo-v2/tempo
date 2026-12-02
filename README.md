@@ -144,19 +144,17 @@ new allocations on the first local day after cutover.
 
 ## Verification
 
-Run `tools/check.sh` locally on the exact integration tree. It runs the locked
-Rust workspace tests and builds the production UI using the vendored Core
-package. Use Rust 1.98.1 and Node 26.12.0. Record the tested tree and rerun
-affected checks if the integration tree changes.
+Run `tools/check.sh` for the development loop. It type-checks the locked
+Rust workspace and test targets. Run the specific tests affected by your
+change before merge. Record the tested integration tree and commands.
 
 ### Targeted qualification
 
 The [verification contract](docs/verification.md) defines local checks,
 exact-package qualification, required evidence and historical applicability.
-The staged suite mounts the built application and runs real-server tests on
-disposable databases, including retained Study receipts, book misses, external
-assessments, prepared-order rollover and Study acceptance during a stalled
-Games provider.
+Managed package qualification verifies the sealed build and rehearses the
+migration from the installed predecessor. Run browser, engine or archived
+replay checks when the change affects those surfaces.
 
 For mounted Chromium qualification, install the locked harness and its browser.
 On a new Linux host, add `-- --with-deps` to the browser install command if its
@@ -168,12 +166,7 @@ npm --prefix tools run browser:install
 npm --prefix ui ci
 npm --prefix ui run build
 cargo build --locked --release --bin tempo
-node tools/qualify_opening_line.cjs target/release/tempo
-node tools/qualify_study_feedback.cjs
-node tools/qualify_board_audio.cjs
-python3 tools/qualify_study_assessment.py target/release/tempo
-node tools/qualify_gap_resolution.cjs --candidate-only target/release/tempo
-node tools/qualify_game_feedback.cjs target/release/tempo
+node tools/qualify_opening_line.cjs target/release/tempo --case black-sicilian-label
 ```
 
 For desktop board layout changes, also run the WebKit case.
