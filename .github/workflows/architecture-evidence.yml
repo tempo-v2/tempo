@@ -26,9 +26,11 @@ jobs:
           repository: tempo-v2/.planning
           # Keep an independently reviewed commit pin; never use the PR head.
           # The applicable Actions event policy must explicitly permit this trigger.
-          ref: caf2238a90c1847c794dc5b678f4a0cce2f94ab7
+          ref: b17403a0dc53978f9714461b0b0c9f993c4cba4f
           path: architecture-checker
           persist-credentials: false
+      - name: Test the immutable checker
+        run: python3 -B -m unittest discover -s architecture-checker/scripts -p 'test_check_pr_architecture.py'
       - name: Validate the current PR evidence
         run: python3 architecture-checker/scripts/check_pr_architecture.py --github-event "$GITHUB_EVENT_PATH"
         env:
