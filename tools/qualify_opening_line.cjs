@@ -318,6 +318,7 @@ async function journey(browser, name, mobile) {
         assert.deepEqual(intervening, { status: "saved", name: white.example_line, revision: 2 });
         await page.reload();
         await button(page, "Openings").click();
+        await button(page, "Retry rename").waitFor();
         const nameReads = [];
         page.on("request", request => {
           if (request.url().endsWith("/api/" + scoped) && request.method() === "GET") nameReads.push(request.url());
