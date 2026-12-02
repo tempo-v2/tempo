@@ -241,7 +241,7 @@ async fn serve_engine(
                         options: Options {
                             coverage,
                             depth: if matches!(request.mode, EngineMode::LineReviewRoots) {
-                                wire::REPLY_COMPARISON_DEPTH
+                                wire::LINE_REVIEW_DEPTH
                             } else {
                                 Options::default().depth
                             },

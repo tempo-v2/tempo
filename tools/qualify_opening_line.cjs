@@ -465,17 +465,28 @@ async function journey(browser, name, mobile) {
         const castleFen = position(route, 8).fen();
         const requests = { engine: 0, similarity: 0, masters: 0, edits: [] };
         const heldEngine = Promise.withResolvers();
-        await page.route("**/api/openings/engine-moves", async intercepted => {
-          const body = intercepted.request().postDataJSON();
-          if (body.fen === castleFen) return intercepted.fulfill({ json: { status: "unavailable" } });
-          if (++requests.engine === 1) await heldEngine.promise;
-          assert.deepEqual(body, { fen, scored: true });
-          const lines = reviewBoard.moves({ verbose: true }).map(({ lan }) => ({
-            first_move: lan, score: { kind: "centipawns", white: lan === "d2d3" ? -8 : -50 },
-          })).filter(line => line.first_move !== "f1c4");
-          lines.unshift({ first_move: "f1c4", score: { kind: "centipawns", white: 60 } });
-          await intercepted.fulfill({ json: { status: "evaluated", engine: "Stockfish", depth: 10, lines } });
-        });
+        const companion = net.createServer(socket => {
+          socket.setEncoding("utf8");
+          let message = "";
+          socket.on("error", () => {});
+          socket.on("data", async bytes => {
+            message += bytes;
+            if (!message.endsWith("\n")) return;
+            const request = JSON.parse(message);
+            if (request.fen === castleFen) return socket.end('{"status":"unavailable"}\n');
+            const lines = reviewBoard.moves({ verbose: true }).map(({ lan }) => ({
+              first_move: lan, score: { kind: "centipawns", white: lan === "f1c4" ? 60 : lan === "d2d3" ? -8 : -50 },
+            }));
+            if (++requests.engine === 1) await heldEngine.promise;
+            if (socket.destroyed) return;
+            if (!("mode" in request)) {
+              return socket.end(JSON.stringify({ status: "ranked", first_moves: ["f1c4", "f1b5"] }) + "\n");
+            }
+            assert.deepEqual(request, { fen, mode: "line_review_roots" });
+            socket.end(JSON.stringify({ status: "evaluated", engine: "Stockfish", depth: 8, lines }) + "\n");
+          });
+        }).listen(path.join(path.dirname(database), "fixture.tq", "engine"));
+        await once(companion, "listening");
         await page.route("**/api/openings/similar-moves", intercepted => {
           if (intercepted.request().postDataJSON().fen !== castleFen) requests.similarity++;
           return intercepted.continue();
@@ -543,8 +554,12 @@ async function journey(browser, name, mobile) {
           assert.equal(requests.edits[0].kind, "replace_reply");
           assert.deepEqual(snapshot(database), initial);
           assert.deepEqual(faults, []);
+          assert.deepEqual(await api("openings/engine-moves", { fen }), {
+            status: "ranked", first_moves: ["f1c4", "f1b5"],
+          });
         } finally {
           heldEngine.resolve();
+          await new Promise(resolve => companion.close(resolve));
         }
         return;
       }

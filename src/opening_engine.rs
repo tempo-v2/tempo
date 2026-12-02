@@ -114,14 +114,21 @@ pub async fn browse(
             engine,
             depth,
             lines,
-        } if request.scored => match rank_roots(&board, lines) {
-            Ok(lines) => wire::EngineReply::Evaluated {
-                engine,
-                depth,
-                lines,
-            },
-            Err(_) => wire::EngineReply::Unavailable,
-        },
+        } if request.scored && depth == wire::LINE_REVIEW_DEPTH => {
+            match rank_roots(&board, lines) {
+                Ok(lines) => wire::EngineReply::Evaluated {
+                    engine,
+                    depth,
+                    lines,
+                },
+                Err(_) => wire::EngineReply::Unavailable,
+            }
+        }
+        wire::EngineReply::Evaluated { .. } | wire::EngineReply::Ranked { .. }
+            if request.scored =>
+        {
+            wire::EngineReply::Unavailable
+        }
         reply => reply,
     };
     Ok(Json(reply).into_response())

@@ -196,6 +196,7 @@ impl EngineMode {
     }
 }
 
+pub const LINE_REVIEW_DEPTH: u8 = 8;
 pub const REPLY_COMPARISON_DEPTH: u8 = 8;
 pub const REPLY_COMPARISON_PLIES: usize = 5;
 

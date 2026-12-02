@@ -19,8 +19,9 @@ legal root. The engine operation retains its existing no-wait admission and
 five-second engine deadline. The browser deadlines are 5.5 seconds for
 Stockfish and 1.5 seconds for similarity. The requests are read-only.
 
-Load Masters games sends just the selected standard FEN to Lichess's public
-Masters Explorer in a request with no credentials or referrer. A maximum of
+Load Masters games sends the selected standard FEN to Lichess's Masters
+Explorer. The browser sends its CORS Origin header and omits credentials and
+referrer. A maximum of
 one request runs per review, with a five-second deadline, a 64 KiB response
 limit and no sample game payloads. Counts are per move. Win, draw and loss
 rates are relative to the repertoire side. The Lichess Explorer link opens
