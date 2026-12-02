@@ -453,6 +453,7 @@ mod tests {
             )?;
             test_day(&mut db)?;
             pending(&db, &ordinary, 0)?;
+            daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let issued = next(
                 &mut db,
                 Next {
@@ -519,6 +520,7 @@ mod tests {
 
             test_day(&mut db)?;
             pending(&db, &card, 0)?;
+            daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let full = next(
                 &mut db,
                 Next {
@@ -661,6 +663,7 @@ mod tests {
                 finish.view.result.as_ref().unwrap().repeat,
                 RepeatDisposition::Deferred
             ));
+            daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let next_issued = next(
                 &mut db,
                 Next {
@@ -721,6 +724,7 @@ mod tests {
                  SELECT printf('unrelated%06d',i),'opening','','white','unused','unused','[]',1,'fixture' FROM n",
                 [noise],
             )?;
+            daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let steps = Arc::new(AtomicUsize::new(0));
             let count = steps.clone();
             db.progress_handler(
@@ -905,6 +909,7 @@ mod tests {
         test_day(&mut db)?;
         pending(&db, "a", 0)?;
         pending(&db, "b", 1)?;
+        daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
         let open = || Next {
             after: None,
             dataset: None,
@@ -1222,6 +1227,7 @@ mod tests {
         assert!(reply["view"].is_null());
         assert!(status.execute(step(revision + 1)).await.is_err());
         assert_eq!(status.execute(step(revision)).await?, b"false");
+        daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
         assert!(next(&mut db, next_command())?.is_some());
         assert_eq!(status.execute(step(revision)).await?, b"true");
         Ok(())
@@ -1289,6 +1295,7 @@ mod tests {
                 }
                 _ => (),
             }
+            daily_store::order::prepare_test(&mut db, now)?;
             let mut view = serde_json::to_value(
                 next_at(
                     &mut db,
@@ -1431,6 +1438,7 @@ mod tests {
         pending(&db, "first", 0)?;
         pending(&db, &opening, 1)?;
         pending(&db, "last", 2)?;
+        daily_store::order::prepare_test(&mut db, now)?;
         let first = next_at(
             &mut db,
             Next {
@@ -1559,6 +1567,7 @@ mod tests {
             now,
         )?;
         command(&mut db, &complete, json!({"kind":"leave"}), now)?;
+        daily_store::order::prepare_test(&mut db, now)?;
         let retry = open(&mut db, now)?;
         let success = command(
             &mut db,
