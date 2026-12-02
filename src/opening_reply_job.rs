@@ -722,6 +722,124 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replaced_then_restored_reply_cannot_revive_the_open_study_prompt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("reply-incarnation.sqlite3");
+        let mut db = Database::init(&path)?;
+        let root = save(&db, vec!["e2e4".into()], None)?;
+        let independent = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Independent continuation".into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: ["g1f3", "g8f6", "g2g3"].map(String::from).to_vec(),
+                },
+                start_at: 2,
+            },
+            Some(&root),
+        )?;
+        let now = chrono::Utc::now().timestamp();
+        let old: String = db.query_row(
+            "SELECT id FROM active_cards WHERE repertoire_id=?1 AND answers=json_array('e2e4')",
+            [&root],
+            |row| row.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO learning VALUES(?1,4.0,2.0,?2,?3)",
+            (&old, now - 172_800, now - 86_400),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let prompt = serde_json::to_value(
+            crate::review::next_at(
+                &mut db,
+                crate::study::Next {
+                    after: None,
+                    dataset: None,
+                },
+                now,
+            )?
+            .context("Expected Study prompt")?,
+        )?;
+        assert_eq!(prompt["opening"]["phase"], "prompt");
+        let run = prompt["opening"]["run"]
+            .as_i64()
+            .context("Expected opening run")?;
+        let study_revision = prompt["opening"]["revision"]
+            .as_i64()
+            .context("Expected Study revision")?;
+        let dataset = db::dataset(&db)?;
+        let writer = Writer::start(db, None)?;
+        let read = Database::read(&path)?;
+        let publish = async |line: &str, ply: usize, movement: &str| -> Result<String> {
+            let input = ReplaceReply {
+                dataset: dataset.clone(),
+                request: "5630cafe-0d11-4a12-8001-000000000009".into(),
+                line_id: line.into(),
+                revision: opening_replacement::revision(&read, &root)?,
+                ply,
+                movement: movement.into(),
+            };
+            let command = input.command_id();
+            assert!(matches!(
+                writer.foreground(move |db| submit(db, input, true)).await?,
+                Submission::Pending(_)
+            ));
+            assert!(run_worker(path.clone(), writer.clone()).await?);
+            let Status::Saved { receipt } = read_status(&read, &command)? else {
+                panic!("Replacement did not publish");
+            };
+            while run_worker(path.clone(), writer.clone()).await? {}
+            Ok(receipt["id"]
+                .as_str()
+                .context("Expected saved route")?
+                .to_owned())
+        };
+
+        // A generation change by itself does not expire an independently retained reply.
+        publish(&independent, 2, "c2c4").await?;
+        assert_eq!(
+            serde_json::to_value(crate::opening_line::current_at(&read, now)?)?["opening"]["phase"],
+            "prompt"
+        );
+        assert_eq!(opening_catalog::reply_epoch(&read, &old)?, Some(0));
+
+        let changed = publish(&root, 0, "d2d4").await?;
+        assert_eq!(opening_catalog::reply_epoch(&read, &old)?, None);
+        let restored = publish(&changed, 0, "e2e4").await?;
+        assert_eq!(restored, root);
+        assert!(opening_catalog::reply_epoch(&read, &old)?.is_some_and(|epoch| epoch > 0));
+        let passive = serde_json::to_value(crate::opening_line::current_at(&read, now)?)?;
+        let submit_play = async || {
+            let input = crate::opening_line::Command {
+                dataset: dataset.clone(),
+                run,
+                revision: study_revision,
+                action: json!({"kind":"play","movement":"e2e4"}),
+            };
+            writer
+                .foreground(move |db| crate::review::opening_command_at(db, input, now))
+                .await
+        };
+        let reply = submit_play().await?;
+        assert_eq!(reply["view"]["opening"]["phase"], "changed");
+        assert_eq!(passive["opening"]["phase"], "changed");
+        assert_eq!(reply["view"]["opening"]["assessment"], Value::Null);
+        assert_eq!(submit_play().await?, reply);
+        assert_eq!(
+            read.query_row(
+                "SELECT count(*) FROM attempts WHERE card_id=?1 AND result IS NOT NULL",
+                [&old],
+                |row| row.get::<_, usize>(0),
+            )?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn competing_authoring_closes_stale_job_without_partial_visibility() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("stale-edit.sqlite3");
