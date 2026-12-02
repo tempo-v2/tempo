@@ -16,16 +16,16 @@ negative probe and the passing result after restoring the corrected source.
 
 Follow the [required evidence contract](https://github.com/tempo-v2/.planning/blob/main/agent-guidance/pr-architecture-evidence.md).
 Every PR must account for the complete changed-file inventory and exact current
-base/head revisions. Include the before/after data-flow and dependency graphs,
-their computed edge delta, source/owner mappings, and authority for every changed
-edge. Identify workflow, checker, policy, template, capability/allowed-edge and
+base/head revisions and the tested proposed merge tree. Include the before/after data-flow and dependency graphs,
+their computed edge delta, source/owner mappings for dependency and data-flow edges, and authority for
+every changed dependency. Identify workflow, checker, policy, template, capability/allowed-edge and
 boundary-test changes in `guard_changes`, including tests embedded in source.
 
 Put the structured JSON record between `tempo-architecture-evidence` HTML-comment
 markers using the format in the contract. Generate the diagram block with
-`python3 .planning/scripts/check_pr_architecture.py --render RECORD.json` from the
-assembled workspace. Paste the complete generated block below the record. Do not
-redraw a different graph.
+`python3 .planning/scripts/check_pr_architecture.py --render RECORD.json` from an
+assembled workspace; inside Planning, omit the `.planning/` prefix. Paste the
+complete generated block below the record. Do not redraw a different graph.
 
 An unchanged-boundary claim still needs diagrams, an empty dependency delta and
 a file-by-file explanation. Documentation that changes authority or a guard is

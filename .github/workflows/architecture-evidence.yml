@@ -3,6 +3,7 @@ name: PR architecture
 on:
   # Load this definition from the trusted default branch. PR content is data.
   pull_request_target:
+    branches: [main]
     types: [opened, reopened, synchronize, edited, ready_for_review]
 
 permissions:
@@ -25,7 +26,7 @@ jobs:
           repository: tempo-v2/.planning
           # Keep an independently reviewed commit pin; never use the PR head.
           # The applicable Actions event policy must explicitly permit this trigger.
-          ref: 8dbb96c7c7a04f2c3b2ff5e693f4d2e9c6c79778
+          ref: caf2238a90c1847c794dc5b678f4a0cce2f94ab7
           path: architecture-checker
           persist-credentials: false
       - name: Validate the current PR evidence
