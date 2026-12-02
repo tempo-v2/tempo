@@ -12,16 +12,19 @@ export async function api(path, data, signal, { requireJson = data === undefined
   signal?.throwIfAborted();
   if (!response.ok) {
     const error = new Error(body?.error ?? `Request failed (${response.status}).`);
+    error.status = response.status;
     error.code = body?.code;
+    error.verification = body?.verification;
+    if (error.code === "opening_reply_conflict") error.replies = body.replies;
     throw error;
   }
   return body;
 }
 
-export function fileText(event, setter, setError, signal) {
+export function fileText(event, setter, setError, signal, maxMiB = 64) {
   const file = event.target.files?.[0];
   if (!file) return;
-  if (file.size > 64 * 1024 * 1024) { setError("Choose a PGN up to 64 MiB."); return; }
+  if (file.size > maxMiB * 1024 * 1024) { setError(`Choose a PGN up to ${maxMiB} MiB.`); return; }
   return file.text().then((text) => {
     if (!signal?.aborted) setter(text);
   }, (error) => {
@@ -35,19 +38,39 @@ export function readView(path, signal) {
   return api(path, undefined, signal ? AbortSignal.any([signal, deadline]) : deadline);
 }
 
-export function visibleRead(load) {
+export async function readViewWithRetry(path, signal) {
+  try {
+    return await readView(path, signal);
+  } catch (error) {
+    if (signal.aborted || error.status !== 503 || error.code !== "view_unavailable") throw error;
+  }
+  const retry = AbortSignal.any([signal, AbortSignal.timeout(300)]);
+  await new Promise(resolve => retry.addEventListener("abort", resolve, { once: true }));
+  signal.throwIfAborted();
+  return readView(path, signal);
+}
+
+export function visibleRead(load, refreshMs) {
   let request;
+  let timer;
   let settled = false;
   const refresh = () => {
     if (document.hidden) {
+      clearTimeout(timer);
       request?.abort();
+      if (refreshMs) settled = false;
     } else if (!request && !settled) {
       const current = new AbortController();
       request = current;
       void load(current.signal).finally(() => {
         request = undefined;
         settled = !current.signal.aborted;
-        if (!settled && active) refresh();
+        if (!active || document.hidden) return;
+        if (!settled) refresh();
+        else if (refreshMs) timer = setTimeout(() => {
+          settled = false;
+          refresh();
+        }, refreshMs);
       });
     }
   };
@@ -56,6 +79,7 @@ export function visibleRead(load) {
   refresh();
   return () => {
     active = false;
+    clearTimeout(timer);
     request?.abort();
     document.removeEventListener("visibilitychange", refresh);
   };

@@ -56,6 +56,74 @@ reads expose an expired unfinished exercise as changed, with no playable prompt,
 so yesterday's deep cursor cannot bypass today's contextual recall. Closing that
 exercise releases its target normally; the next exercise starts from its context.
 
+## Opening presentation
+
+Before this change, each action reply committed its final FEN to the imperative
+board. A parent layout effect then supplied an earlier position so the opponent
+reply could play, creating a backwards motion inside a single accepted segment.
+
+```mermaid
+flowchart TD
+    A["Study reply"] --> B["Commit final FEN"]
+    A --> C["Parent layout effect"]
+    C --> D["Commit earlier FEN"]
+    D --> E["Play forward"]
+    B --> D
+```
+
+The presentation cursor now supplies the only FEN that reaches the opening
+board. The component instance is keyed by dataset and run. Within it, revision
+and local stage distinguish arrival, an optimistic learner move, and each
+authoritative playback step. A contiguous successor can add up to two steps.
+An accepted learner move keeps its position and cue. An off-route or wrong move
+can be silently restored as an explicit correction stage. Only fresh issuance
+carries initial opponent playback. Current and Next resumption render the
+settled position directly, including on revision zero. When keyboard movement
+opens promotion choices, a held key cannot activate the newly focused piece.
+
+```mermaid
+flowchart TD
+    A["Issued exercise and receipt"] --> B["Presentation cursor"]
+    C["Addressed Catalog label read"] --> H["Opening heading"]
+    D["Local learner move"] --> B
+    B --> E["Commit one position"]
+    E --> F["Wait for visible motion"]
+    F --> B
+```
+
+| Boundary | Allowed inputs and work | Recovery |
+| --- | --- | --- |
+| Opening label, Study and Catalog | `GET /api/study/opening-label` takes a dataset and issued run. In one read snapshot Study resolves the active run's repertoire and color and Catalog returns its indexed display name, up to 4 KiB. | One dedicated slot with immediate admission, zero SQLite lock wait and a 250 ms deadline. Stale addresses or missing labels return null. The board uses the issued color and a generic heading while the optional read is pending or unavailable. |
+| Opening client | The cursor consumes the issued FEN, up to two accepted moves, the local move, dataset, run and revision. Study Current and command responses carry the exercise, and exact replay returns the stored reply. | A failed journal acknowledgement retries the local acknowledgement without reposting a known response in the open document. After reload the retained command resolves by its original identity. Command recovery that requires Current retries that read separately. A valid current-format receipt advances independently of its display metadata. |
+| Shared board playback | Study and Drill submit ordered plies to the same board interface. Core Components 0.2.7 renders staged FEN changes and mounts a retained position without a glide. Each stage captures the browser's piece glide duration for both the renderer and the cursor. The cursor waits a frame, that duration and a terminal frame before allowing another step or input. The saved opening move pause supplies a separate delay before each staged step. | Tab visibility and Capture hold playback and continuation. Cursor timers cancel when the opening run unmounts. A response rerender at the same settled revision adds no motion or sound. A piece glide change during a stage applies to later stages. |
+
+Study groups the repertoire and practice side above the board. The action panel
+contains the issued move instruction, blind Reveal, or the accepted correction
+and its **Play shown move** action. Teach displays its guide and uses the board.
+On narrow screens the panel precedes the board. Before playback or input, Study
+keeps the heading and board visible together when they fit. The header holds
+counts and Add more without moving the board as correction controls change.
+Only a delivered new run can show **Next opening move**. Its cue does not inspect
+Queue policy, and the same restored run returns without a new announcement.
+
+When content changes or the day expires before Advance, the accepted Changed
+receipt retains the current index and returns the original prefix position.
+The browser settles that receipt and any silent restoration before enabling
+Next. A Play that returns Changed and a passive Current read that discovers
+invalidation both settle any same-run board restoration before Next. Changed
+carries no feedback. Its board restoration uses neither a playback cue nor a
+repertoire label.
+
+The label reader runs only for the visible mounted opening run. It aborts on
+hide, overlay, or unmount and ignores a cancelled reply. The heading does not
+control the presentation cursor or command admission.
+
+The diagnosis and trajectory negative probe use Tempo PR 176 at
+`e73bbe52098e4c5fdd7d8d06a91b32fc47b4fe2e`. The current Planning guidance was
+read at `44593eab50b549365e07d3a290e8cc45436b1af9`. The installed baseline
+was verified separately from the source checkout by matching the launchd
+binary path and recorded binary and UI hashes, and reading SQLite schema 37.
+
 ## Retired features and cutover
 
 Schema 37 removes adaptive multi-target grouping, six-target claim windows,

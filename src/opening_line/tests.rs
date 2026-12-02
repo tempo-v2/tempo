@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog;
 use rusqlite::{
     TransactionBehavior::Immediate,
     hooks::{AuthAction, AuthContext, Authorization},
@@ -25,6 +26,7 @@ fn assess(db: &Connection, assessment: Assessment, now: i64) -> Result<()> {
     db::save_review(db, &assessment.card, now, schedule)?;
     let receipt = study::AnswerReceipt::Versioned {
         v1: study::AnswerResultV1 {
+            feedback_title: None,
             action: assessment.action,
             rating: assessment.rating,
             repeat: study::RepeatDisposition::None,
@@ -48,11 +50,19 @@ impl Fixture {
             INSERT INTO metadata VALUES('opening-test');
             CREATE TABLE cards(id TEXT PRIMARY KEY,kind TEXT NOT NULL,title TEXT NOT NULL,color TEXT NOT NULL,
                 fen TEXT NOT NULL,position_id TEXT NOT NULL,repertoire_id TEXT NOT NULL,
-                answer_version TEXT NOT NULL,answers TEXT NOT NULL,context TEXT,active INTEGER NOT NULL DEFAULT 1) STRICT;
+                answer_version TEXT NOT NULL,answers TEXT NOT NULL,context TEXT,active INTEGER NOT NULL DEFAULT 1,
+                epoch INTEGER NOT NULL DEFAULT 0) STRICT;
             CREATE UNIQUE INDEX opening_fact ON cards(repertoire_id,position_id) WHERE active=1;
             CREATE VIEW active_cards AS SELECT * FROM cards WHERE active=1;
+            CREATE VIEW current_opening_catalog_reply AS
+                SELECT id AS card,epoch FROM active_cards WHERE kind='opening';
+            CREATE VIEW active_opening_position AS
+                SELECT repertoire_id,color,position_id,id,answer_version,answers FROM active_cards WHERE kind='opening';
             CREATE TABLE learning(card_id TEXT PRIMARY KEY REFERENCES cards(id),stability REAL NOT NULL,
                 difficulty REAL NOT NULL,last_at INTEGER NOT NULL,due_at INTEGER NOT NULL) STRICT;
+            CREATE TABLE repertoire_choices(repertoire_id TEXT,color TEXT,example_line TEXT NOT NULL,
+                PRIMARY KEY(repertoire_id,color)) WITHOUT ROWID, STRICT;
+            INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES('italian','white','Italian repertoire');
             CREATE TABLE attempts(id INTEGER PRIMARY KEY,card_id TEXT NOT NULL REFERENCES cards(id),
                 issued_answers TEXT,submission TEXT,result TEXT) STRICT;
             CREATE TABLE opening_line_run(id INTEGER PRIMARY KEY) STRICT;
@@ -384,6 +394,53 @@ fn prefix_content_version_change_ends_run_without_grading_and_releases_ticket() 
 }
 
 #[test]
+fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Result<()> {
+    for expired in [false, true] {
+        let mut f = Fixture::new()?;
+        let cards = f.route(&GP)?;
+        let first = f.start(&cards[3])?;
+        let accepted = f.play(&first, "e2e4")?;
+        assert_eq!(
+            accepted["opening"]["feedback"]["moves"],
+            json!(["e2e4", "e7e5"])
+        );
+        assert_ne!(accepted["fen"], first["fen"]);
+
+        let schedules = f.schedules()?;
+        let coverage = f.count("opening_session_coverage")?;
+        let command = f.input(&accepted, json!({"kind":"advance"}));
+        if expired {
+            f.now += 86_400;
+        } else {
+            f.db.execute(
+                "UPDATE cards SET answer_version='changed' WHERE id=?1",
+                [&cards[1]],
+            )?;
+        }
+        let changed = f.command(command.clone())?;
+        let view = &changed.reply["view"];
+        assert_eq!(changed.finished, Some((1, false)));
+        assert_eq!(view["opening"]["phase"], "changed");
+        assert_eq!(view["opening"]["index"], accepted["opening"]["index"]);
+        assert_eq!(view["opening"]["revision"], 2);
+        assert_eq!(view["fen"], first["fen"]);
+        assert!(view["opening"]["feedback"].is_null());
+        assert!(view["opening"]["assessment"].is_null());
+        assert_eq!(view["legal"], json!([]));
+        assert_eq!(f.assessments()?, 0);
+        assert_eq!(f.schedules()?, schedules);
+        assert_eq!(f.count("opening_session_coverage")?, coverage);
+
+        let writes = f.db.total_changes();
+        let replay = f.command(command)?;
+        assert_eq!(replay.reply, changed.reply);
+        assert_eq!(replay.finished, None);
+        assert_eq!(f.db.total_changes(), writes);
+    }
+    Ok(())
+}
+
+#[test]
 fn exact_content_version_is_part_of_daily_coverage() -> Result<()> {
     let mut f = Fixture::new()?;
     let cards = f.route(&GP)?;
@@ -510,6 +567,56 @@ fn missing_or_wrong_context_never_issues_a_direct_position_fallback() -> Result<
 }
 
 #[test]
+fn predecessor_prompt_pins_context_incarnation_after_receipt_replay() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let cards = f.route(&GP)?;
+    let issued = f.start(&cards[3])?;
+    let run = issued["opening"]["run"].as_i64().unwrap();
+    f.db.execute(
+        "UPDATE opening_session_run SET exercise=json_remove(exercise,
+            '$.content[0].epoch','$.content[1].epoch','$.content[2].epoch','$.content[3].epoch')
+         WHERE id=?1",
+        [run],
+    )?;
+    assert_eq!(
+        serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?,
+        issued
+    );
+    let play = f.input(&issued, json!({"kind":"play","movement":"e2e4"}));
+    let accepted = f.command(play.clone())?.reply;
+    assert_eq!(accepted["view"]["opening"]["phase"], "accepted");
+
+    f.db.execute(
+        "UPDATE cards SET epoch=17 WHERE id IN (?1,?2)",
+        (&cards[0], &cards[1]),
+    )?;
+    let writes = f.db.total_changes();
+    assert_eq!(f.command(play)?.reply, accepted);
+    assert_eq!(f.db.total_changes(), writes);
+    let next = f.advance(&accepted["view"])?;
+    assert_eq!(next["opening"]["phase"], "changed");
+    assert_eq!(f.assessments()?, 0);
+    Ok(())
+}
+
+#[test]
+fn accepted_assessment_replays_after_catalog_incarnation_changes() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let cards = f.route(&["e2e4"])?;
+    let issued = f.start(&cards[0])?;
+    let play = f.input(&issued, json!({"kind":"play","movement":"e2e4"}));
+    let accepted = f.command(play.clone())?.reply;
+    assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(f.assessments()?, 1);
+    f.db.execute("UPDATE cards SET epoch=17 WHERE id=?1", [&cards[0]])?;
+    let writes = f.db.total_changes();
+    assert_eq!(f.command(play)?.reply, accepted);
+    assert_eq!(f.db.total_changes(), writes);
+    assert_eq!(f.assessments()?, 1);
+    Ok(())
+}
+
+#[test]
 fn adapter_commands_are_independent_of_selection_and_generation_storage() -> Result<()> {
     let mut f = Fixture::new()?;
     let cards = f.route(&GP)?;
@@ -561,5 +668,165 @@ fn assessment_failure_rolls_back_session_receipt_coverage_and_learning() -> Resu
         serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?,
         first
     );
+    Ok(())
+}
+
+#[test]
+fn departure_disclosure_requires_the_current_revealed_revision() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.now = chrono::Utc::now().timestamp();
+    let cards = f.route(&GP)?;
+    let blind = f.start(&cards[3])?;
+    let query = |view: &Value| StepQuery {
+        dataset: "opening-test".into(),
+        run: view["opening"]["run"].as_i64().unwrap(),
+        revision: view["opening"]["revision"].as_i64().unwrap(),
+    };
+    assert!(disclosed_step(&f.db, query(&blind))?.is_none());
+    let revealed = f.send(&blind, json!({"kind":"reveal"}))?;
+    assert!(disclosed_step(&f.db, query(&blind))?.is_none());
+    assert_eq!(
+        disclosed_step(&f.db, query(&revealed))?.unwrap().0,
+        cards[0]
+    );
+    let accepted = f.play(&revealed, "e2e4")?;
+    let next = f.advance(&accepted)?;
+    assert!(disclosed_step(&f.db, query(&accepted))?.is_none());
+    assert!(disclosed_step(&f.db, query(&next))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let mut board = chess::position("")?;
+    let context = serde_json::to_string(&chess::Route {
+        fen: chess::fen(&board),
+        moves: vec!["e2e4".into()],
+    })?;
+    board.play_unchecked(chess::parse_move(&board, "e2e4")?);
+    let fen = chess::fen(&board);
+    let position = chess::position_id(&board);
+    for (id, label, movement) in [("caro", "Caro-Kann", "c7c6"), ("e45", "E45", "e7e6")] {
+        f.db.execute(
+            "INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES(?1,'black',?2), (?1,'white','Wrong color')",
+            (id, label),
+        )?;
+        f.db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,repertoire_id,answer_version,answers,context)
+             VALUES(?1,'opening','Authored line title','black',?2,?3,?1,'v1',?4,?5)",
+            (id, &fen, &position, serde_json::to_string(&[movement])?, &context),
+        )?;
+        f.db.execute(
+            "INSERT INTO learning VALUES(?1,3,5,?2,?3)",
+            (id, f.now - 172_800, f.now - 86_400),
+        )?;
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = reads.clone();
+        f.db.flush_prepared_statement_cache();
+        f.db.authorizer(Some(move |event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "repertoire_choices",
+                ..
+            } => {
+                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let issued = f.start(id)?;
+        assert_eq!(issued["opening"]["arrival"]["moves"], json!(["e2e4"]));
+        // Retained run JSON from the former writer can still contain arrival.
+        f.db.execute(
+            "UPDATE opening_session_run SET exercise=json_set(exercise,'$.arrival',json(?2))
+             WHERE id=?1",
+            (
+                issued["opening"]["run"].as_i64().unwrap(),
+                issued["opening"]["arrival"].to_string(),
+            ),
+        )?;
+        let mut settled = issued.clone();
+        settled["opening"]
+            .as_object_mut()
+            .unwrap()
+            .remove("arrival");
+        let writes = f.db.total_changes();
+        let dataset = db::dataset(&f.db)?;
+        assert_eq!(
+            serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?,
+            settled
+        );
+        assert_eq!(
+            serde_json::to_value(
+                crate::review::next_at(
+                    &mut f.db,
+                    crate::study::Next {
+                        dataset: Some(dataset),
+                        after: None,
+                    },
+                    f.now,
+                )?
+                .unwrap()
+            )?,
+            settled
+        );
+        assert_eq!(f.db.total_changes(), writes);
+        let command = f.input(&issued, json!({"kind":"play","movement":movement}));
+        let accepted = f.command(command.clone())?.reply;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+        let writes = f.db.total_changes();
+        let current = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+        assert_eq!(accepted["view"], current);
+        assert_eq!(f.command(command)?.reply, accepted);
+        assert_eq!(f.db.total_changes(), writes);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+        f.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let query = RunQuery {
+            dataset: db::dataset(&f.db)?,
+            run: issued["opening"]["run"].as_i64().unwrap(),
+        };
+        let (repertoire, color) = label_address(&f.db, query)?.unwrap();
+        assert_eq!(
+            catalog::repertoire_label(&f.db, &repertoire, &color)?.as_deref(),
+            Some(label)
+        );
+        f.send(&current, json!({"kind":"leave"}))?;
+    }
+    assert_eq!(f.assessments()?, 2);
+    Ok(())
+}
+
+#[test]
+fn departure_disclosure_distinguishes_answered_prefix_from_show_and_replay() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.now = chrono::Utc::now().timestamp();
+    let cards = f.route(&GP)?;
+    for (role, action) in [
+        ("recall", json!({"kind":"play","movement":"e2e4"})),
+        ("replay", json!({"kind":"replay"})),
+        ("show", json!({"kind":"replay"})),
+    ] {
+        if role == "show" {
+            f.db.execute("DELETE FROM learning WHERE card_id=?1", [&cards[0]])?;
+        }
+        let prompt = f.start(&cards[3])?;
+        assert_eq!(prompt["opening"]["role"], role);
+        let command = f.input(&prompt, action);
+        let accepted = f.command(command.clone())?.reply;
+        assert_eq!(accepted["view"]["opening"]["phase"], "accepted");
+        let restored = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+        assert_eq!(restored, accepted["view"]);
+        assert_eq!(f.command(command)?.reply, accepted);
+        let step: StepQuery = serde_json::from_value(json!({
+            "dataset":restored["dataset"],"run":restored["opening"]["run"],
+            "revision":restored["opening"]["revision"]
+        }))?;
+        assert_eq!(
+            disclosed_step(&f.db, step)?.is_some(),
+            role == "recall",
+            "{role}"
+        );
+        f.send(&restored, json!({"kind":"leave"}))?;
+    }
     Ok(())
 }

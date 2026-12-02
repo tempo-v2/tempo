@@ -7,7 +7,11 @@ const os = require("node:os");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
-const [candidate, predecessor, snapshot] = process.argv.slice(2).map(value => path.resolve(value));
+const args = process.argv.slice(2);
+const openingReviewOnly = args[0] === "--opening-review-only";
+const forkReviewOnly = args[0] === "--fork-review-only";
+if (openingReviewOnly || forkReviewOnly) args.shift();
+const [candidate, predecessor, snapshot] = args.map(value => path.resolve(value));
 assert(candidate && Boolean(predecessor) === Boolean(snapshot), "Supply CANDIDATE [PREDECESSOR SNAPSHOT]");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "tempo-feedback-"));
 const start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -51,7 +55,9 @@ async function serve(binary, db, run, worker = true) {
           }),
         });
         const data = await reply.json();
-        if (body === undefined && data?.code === "view_unavailable" && attempt < 10) {
+        const readBusy = body === undefined && data?.code === "view_unavailable";
+        const uploadBusy = endpoint === "games/uploads" && data?.code === "staging_unavailable";
+        if ((readBusy || uploadBusy) && attempt < 10) {
           await new Promise(resolve => setTimeout(resolve, 50));
           continue;
         }
@@ -92,14 +98,22 @@ function panel(page) {
 function chooseGame(page, label) {
   return page.getByRole("button", { name: label }).first().click();
 }
-function chooseBook(page, value) {
-  return panel(page).getByRole("combobox", { name: "Repertoire", exact: true }).selectOption(value);
+async function openComparison(page) {
+  await panel(page).getByText("Your move comparison", { exact: true }).click();
+}
+async function chooseBook(page, value) {
+  const select = panel(page).getByRole("combobox", { name: "Repertoire", exact: true });
+  if (await select.inputValue() !== value) {
+    await select.selectOption(value);
+  }
+  if (!(await panel(page).locator("details").evaluate(node => node.open))) await openComparison(page);
 }
 function count(page, text) {
   return panel(page).getByText(text, { exact: true }).waitFor();
 }
 function studyState(db) {
-  return ["learning", "attempts", "study", "prepared_queue", "prepared_queue_state", "deck", "repeat_obligation"]
+  return ["learning", "attempts", "study", "study_work", "prepared_queue", "prepared_queue_state",
+    "queue_pending", "queue_issued", "daily_due", "daily_new"]
     .map(table => sql(db, "SELECT * FROM " + table + " ORDER BY rowid"));
 }
 
@@ -115,6 +129,132 @@ async function holdFeedbackRead(page, pathname) {
   }, { times: 1 });
   await intercepted;
   return release;
+}
+
+async function openingReviewFlow(browser) {
+  const db = path.join(root, "opening-review.sqlite3");
+  const page = await browser.newPage({ viewport: { width: 1130, height: 880 } });
+  page.setDefaultTimeout(6000);
+  const requests = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    requests.push([request.method(), url.pathname, url.search]);
+  });
+  const line = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3"];
+  const reviewPath = (game, book) => "games/archive/" + game + "/opening-review/" + book;
+  const archive = (opponent, moves, result = "1/2-1/2") =>
+    `[White "Alex"]\n[Black "${opponent}"]\n[Result "${result}"]\n\n${moves} ${result}`;
+  let book;
+  await serve(candidate, db, async ({ api }) => {
+    await api("settings/new-openings", {
+      paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0,
+    });
+    await importGame(api, db, "Alex", archive("Morgan", "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6"));
+    await importGame(api, db, "Alex", archive("Riley", "1. e4 e5 2. Nf3 Nf6 3. Nxe5 d6"));
+    await importGame(api, db, "Alex", archive("Jordan", "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3"));
+    await importGame(api, db, "Alex", archive("Casey", "1. f3 e5 2. g4 Qh4#", "0-1"));
+    await drained(db);
+    book = await addLine(api, "Italian Game", "white", line);
+  });
+
+  // Replay and opening review require no comparison report or running worker.
+  await serve(candidate, db, async ({ origin, api }) => {
+    const before = sql(db, "SELECT count(*) FROM jobs");
+    assert.equal(sql(db, "SELECT count(*) FROM repertoire_feedback"), "0");
+    await enterGames(page, origin);
+    requests.length = 0;
+    await chooseGame(page, /Alex vs Morgan/);
+    await panel(page).getByRole("heading", { name: "You missed a repertoire move" }).waitFor();
+    assert.match(await panel(page).innerText(), /You played 3\. Bb5\. Prepared: Bc4\./);
+    await panel(page).getByRole("button", { name: "Review missed move" }).click();
+    await page.getByText("Position 4 of 6", { exact: true }).waitFor();
+    await count(page, "Board before your move.");
+
+    await chooseGame(page, /Alex vs Riley/);
+    await panel(page).getByRole("heading", { name: "Opponent played an uncovered reply" }).waitFor();
+    assert.match(await panel(page).innerText(), /Opponent played 2\.\.\. Nf6\. Covered replies: Nc6\./);
+    await count(page, "Your moves followed the repertoire up to this reply.");
+    await panel(page).getByRole("button", { name: "Review uncovered reply" }).click();
+    await page.getByText("Position 4 of 6", { exact: true }).waitFor();
+    await count(page, "Board after the opponent’s reply.");
+    assert.equal(await page.getByRole("button", { name: "Nf6", exact: true }).getAttribute("class"), "selected");
+
+    await chooseGame(page, /Alex vs Jordan/);
+    await count(page, "Played the repertoire through the saved line or end of the game.");
+    assert.deepEqual(requests.filter(([method, route]) =>
+      method !== "GET" || route.includes("/feedback/")
+    ), []);
+    assert.equal(requests.filter(([, route, search]) => route.includes("/opening-review/") && !search).length, 3);
+    assert.equal(sql(db, "SELECT count(*) FROM jobs"), before);
+    assert.equal(sql(db, "SELECT count(*) FROM attempts"), "0");
+
+    // Revalidate the selected pair without leaving it after another client saves a line.
+    await chooseGame(page, /Alex vs Riley/);
+    await panel(page).getByRole("heading", { name: "Opponent played an uncovered reply" }).waitFor();
+    const beforeAuthoring = studyState(db);
+    const author = await browser.newPage({ viewport: { width: 1130, height: 880 } });
+    const authorRequests = [];
+    author.on("request", request => authorRequests.push(new URL(request.url()).pathname));
+    await enterGames(author, origin);
+    await chooseGame(author, /Alex vs Riley/);
+    await author.getByText("Position 0 of 6", { exact: true }).waitFor();
+    await panel(author).getByRole("button", { name: "Add line for Nf6" }).click({ timeout: 4000 });
+    const draftHeading = author.getByRole("heading", { name: "New line after 2... Nf6" });
+    await draftHeading.waitFor();
+    for (const viewport of [{ width: 700, height: 650 }, { width: 1130, height: 880 }]) {
+      assert.ok(await draftHeading.evaluate(heading => document.activeElement === heading),
+        "The authoring handoff focuses its heading");
+      await author.setViewportSize(viewport);
+      await author.waitForFunction(width => innerWidth === width, viewport.width);
+    }
+    assert.ok(await draftHeading.evaluate(heading => document.activeElement === heading),
+      "Resizing preserves the focused authoring heading");
+    assert.equal(await author.getByRole("combobox", { name: /^Repertoire/ }).inputValue(), book + "/white");
+    assert.equal(authorRequests.filter(path => path.endsWith("/similar-moves") || path.endsWith("/engine-moves")).length, 0);
+    assert.deepEqual(studyState(db), beforeAuthoring);
+    const board = await author.locator("cg-board").boundingBox();
+    for (const [file, rank] of [[5, 3], [4, 5]]) {
+      await author.mouse.click(board.x + (file + .5) * board.width / 8,
+        board.y + (8 - rank + .5) * board.height / 8);
+    }
+    await author.getByLabel("Line name (required)").fill("Petrov Defense");
+    const refreshed = page.waitForResponse(response =>
+      response.url().includes("/opening-review/") && response.url().includes("known_basis="));
+    await author.getByRole("button", { name: "Add line", exact: true }).click();
+    await author.getByText("Line is in your repertoire. New responses enter the next daily queue.").waitFor();
+    await author.getByLabel("Line name (required)").fill("Duplicate name");
+    const duplicate = author.waitForResponse(response => response.url() === origin + "/api/openings"
+      && response.request().method() === "POST");
+    await author.getByRole("button", { name: "Add line", exact: true }).click();
+    assert.equal((await duplicate).status(), 200);
+    await author.getByText("Line is in your repertoire. New responses enter the next daily queue.").waitFor();
+    const saved = await api("openings/repertoires/" + encodeURIComponent(book) + "/white/lines");
+    assert.equal(saved.length, 2);
+    assert.equal(saved.some(item => item.name === "Duplicate name"), false);
+    const addition = saved.find(line => line.name === "Petrov Defense");
+    assert.equal(addition.repertoire_id, book);
+    assert.equal(addition.start_at, 4);
+    assert.deepEqual(addition.route.moves, ["e2e4", "e7e5", "g1f3", "g8f6", "f3e5"]);
+    assert.deepEqual(saved.find(item => item.name === "Italian Game").route.moves, line);
+    assert.equal(sql(db, "SELECT count(*) FROM attempts"), "0");
+    assert.equal(sql(db, "SELECT count(*) FROM learning"), "0");
+    await author.close();
+    await refreshed;
+    await count(page, "Played the repertoire through the saved line or end of the game.");
+    const riley = (await api("games")).find(game => game.black === "Riley");
+    assert.equal((await api(reviewPath(riley.id, book))).outcome, "followed");
+
+    const terminal = await addLine(api, "Fool's mate sibling", "white", ["f2f3", "e7e5", "g2g4", "d7d6"]);
+    await chooseGame(page, /Alex vs Casey/);
+    await panel(page).getByRole("combobox", { name: "Repertoire", exact: true }).selectOption(terminal);
+    await count(page, "No legal reply from this position.");
+    assert.equal(await panel(page).getByRole("button", { name: /Add line for/ }).count(), 0);
+    await panel(page).getByRole("button", { name: "Review uncovered reply" }).click();
+    await page.getByText("Position 4 of 4", { exact: true }).waitFor();
+    assert.equal(sql(db, "PRAGMA quick_check"), "ok");
+  }, false);
+  await page.close();
+  console.log("Mounted Games reviews passed learner departure, opponent departure, authored branch change and worker independence.");
 }
 
 async function fixtureFlow(browser) {
@@ -157,6 +297,7 @@ async function fixtureFlow(browser) {
     assert.equal(sql(db, "SELECT count(*) FROM jobs WHERE operation='scan'"), "0");
 
     await chooseGame(page, /Guest vs BlackFeedback/);
+    await openComparison(page);
     await button("Compare game").waitFor();
     assert.equal(await select.inputValue(), black, "only applicable repertoire defaults");
     await button("Compare game").click();
@@ -179,7 +320,7 @@ async function fixtureFlow(browser) {
     await button("Unassessed").click();
     await panel(page).getByRole("button", { name: "View position at 3. Bb5", exact: true }).click();
     await page.getByText("Position 4 of 6", { exact: true }).waitFor();
-    assert.match(await panel(page).locator(".feedback-position").innerText(), /No repertoire reply at this position/);
+    assert.match(await panel(page).locator(".feedback-position").innerText(), /No move was prepared for you here/);
 
     const revealOldBook = await holdFeedbackRead(page, feedbackPath(whiteGame, italian));
     await chooseBook(page, empty);
@@ -190,6 +331,7 @@ async function fixtureFlow(browser) {
     assert.doesNotMatch(await panel(page).innerText(), /\d+\.\d%/);
 
     await chooseGame(page, /Guest vs BlackFeedback/);
+    await openComparison(page);
     await count(page, "0 of 1 repertoire decisions followed — 0.0%");
     await page.getByRole("button", { name: "Next move", exact: true }).click();
     await page.getByText("Position 1 of 3", { exact: true }).waitFor();
@@ -204,7 +346,7 @@ async function fixtureFlow(browser) {
     revealOldGame();
     await button("First repertoire mismatch").click();
     await page.getByText("Position 2 of 6", { exact: true }).waitFor();
-    await page.getByRole("button", { name: "Add opening line", exact: true }).click();
+    await page.getByRole("button", { name: "Add line from board position", exact: true }).click();
     await page.getByRole("heading", { name: "Openings", exact: true }).waitFor();
 
     await page.getByRole("button", { name: "Games", exact: true }).click();
@@ -270,6 +412,7 @@ async function fixtureFlow(browser) {
     assert.equal(sql(db, "SELECT count(*), sum(generation) FROM repertoire_feedback"), counts);
     assert.deepEqual(studyState(db), before, "feedback changed Study storage");
     await chooseGame(page, /AutoFeedback vs Guest/);
+    await openComparison(page);
     await count(page, "2 of 2 repertoire decisions followed — 100.0%");
     assert.equal(await panel(page).getByRole("combobox", { name: "Repertoire" }).inputValue(), italian);
   });
@@ -349,10 +492,160 @@ async function predecessorFlow(browser) {
   await page.close();
 }
 
+async function forkReviewFlow(browser) {
+  const db = path.join(root, "fork-review.sqlite3");
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(10000);
+  const fork = '[White "Learner"]\n[Black "Visitor"]\n[Site "https://lichess.org/fixture"]\n' +
+    '[WhiteElo "1250"]\n[TimeControl "300+3"]\n[SetUp "1"]\n' +
+    '[FEN "8/1r6/6k1/1N6/8/8/2r5/6K1 b - - 0 1"]\n\n1... Kf5 2. Nc7 Ke4 3. Nb5 1/2-1/2';
+  await serve(candidate, db, async ({ origin, api }) => {
+    await importGame(api, db, "Learner", fork);
+    await drained(db);
+    const initialDataset = (await api("context")).dataset;
+    const initialPage = await api("games/forks?" + new URLSearchParams({ dataset: initialDataset }));
+    const requests = [];
+    page.on("request", request => requests.push(new URL(request.url())));
+    try {
+      await enterGames(page, origin);
+      const openOrdinary = () => chooseGame(page, /Learner vs Visitor/);
+      const forksTab = page.getByRole("button", { name: "Forks", exact: true });
+      const allGamesTab = page.getByRole("button", { name: "All games", exact: true });
+      const board = page.locator(".board-shell");
+      const author = page.getByRole("button", { name: "Add line from board position", exact: true });
+      const list = page.getByRole("region", { name: "Forks from imported games" });
+      const forkPage = (url, dataset) => url.pathname === "/api/games/forks" &&
+        url.searchParams.get("dataset") === dataset;
+      async function assertNoReplay() {
+        assert.equal(await board.count(), 0, "stale replay board");
+        assert.equal(await author.count(), 0, "stale replay authoring control");
+        assert.equal(await panel(page).count(), 0, "stale repertoire feedback");
+      }
+
+      await openOrdinary();
+      await author.waitFor();
+      await panel(page).waitFor();
+      await forksTab.click();
+      await list.getByText("2 fork moves · 1 game · 0 verified", { exact: true }).waitFor();
+
+      // Let context observe replacement first, without a fork-list 409 clearing the old board.
+      const oldForkPage = url => forkPage(url, initialDataset);
+      await page.route(oldForkPage, route => route.fulfill({ json: initialPage }));
+      const refreshedDataset = "refreshed-fixture";
+      const refreshed = page.waitForResponse(response => forkPage(new URL(response.url()), refreshedDataset)
+        && response.ok());
+      sql(db, "UPDATE metadata SET dataset='refreshed-fixture'");
+      await refreshed;
+      await assertNoReplay();
+      await page.unroute(oldForkPage);
+
+      const replacement = '[White "Learner"]\n[Black "New opponent"]\n\n1. d4 d5 1/2-1/2';
+      await importGame(api, db, "Learner", replacement);
+      await drained(db);
+      const replacementRows = (await api("games")).filter(game => game.black === "New opponent");
+      assert.equal(replacementRows.length, 1);
+      const gameList = url => url.pathname === "/api/games";
+      await page.route(gameList, route => route.fulfill({
+        status: 503, json: { code: "view_unavailable", error: "Archive list unavailable" },
+      }));
+      await allGamesTab.click();
+      const retryList = page.getByRole("button", { name: "Retry list", exact: true });
+      await retryList.waitFor();
+      const oldRow = page.getByRole("button", { name: /Learner vs Visitor/ });
+      assert.equal(await oldRow.count(), 0, "stale archive row after replacement read failed");
+      await assertNoReplay();
+
+      await page.unroute(gameList);
+      await page.route(gameList, route => route.fulfill({ json: replacementRows }));
+      await retryList.click();
+      await chooseGame(page, /Learner vs New opponent/);
+      assert.equal(await oldRow.count(), 0, "replacement archive cannot reopen an old game");
+      await author.waitFor();
+      await page.getByText("Position 0 of 2", { exact: true }).waitFor();
+      await allGamesTab.click();
+      assert.equal(await author.count(), 1, "ordinary replay remains open on the selected tab");
+      await page.unroute(gameList);
+      requests.length = 0;
+      await forksTab.click();
+      const firstForkRead = () => requests.findIndex(url => url.pathname === "/api/games/forks");
+      const replayRead = url => /^\/api\/games\/archive\/[^/]+$/.test(url.pathname);
+      await list.getByText("2 fork moves · 1 game · 0 verified", { exact: true }).waitFor();
+      const rookQuery = url => url.pathname === "/api/games/forks" && url.searchParams.get("piece") === "rook";
+      await page.route(rookQuery, route => route.fulfill({
+        status: 503, json: { code: "view_unavailable", error: "This view is temporarily unavailable." },
+      }), { times: 1 });
+      await list.getByRole("combobox", { name: "Forking piece" }).selectOption("rook");
+      await list.getByText("0 fork moves · 0 games · 0 verified", { exact: true }).waitFor();
+      assert.equal(requests.filter(rookQuery).length, 2, "one automatic retry for the busy read");
+      assert.equal(await list.getByRole("alert").count(), 0);
+      await list.getByRole("button", { name: "Clear filters" }).click();
+      await list.getByRole("combobox", { name: "Import source" }).selectOption("pgn");
+      await list.getByRole("combobox", { name: "Website" }).selectOption("lichess");
+      await list.getByRole("combobox", { name: "Your rating band" }).selectOption("1200");
+      await list.getByRole("combobox", { name: "Time control" }).selectOption("blitz");
+      const row = list.getByRole("button", { name: /Knight fork · Learner vs Visitor.*Ply 2 · b5d4.*Detector candidate/ });
+      const alternative = list.getByRole("button", { name: /Knight fork · Learner vs Visitor.*Ply 2 · b5d6.*Detector candidate/ });
+      await alternative.waitFor();
+      assert.equal(requests.slice(firstForkRead()).filter(replayRead).length, 0);
+      await row.click();
+      await page.getByText("Position 1 of 4", { exact: true }).waitFor();
+      const review = page.getByRole("region", { name: "Review fork" });
+      assert.equal(await review.evaluate(panel => panel === document.activeElement), true);
+      assert.ok(await review.evaluate(panel => {
+        const replay = document.querySelector('[aria-label="Game moves"]');
+        return panel.compareDocumentPosition(replay) & Node.DOCUMENT_POSITION_FOLLOWING;
+      }));
+      await page.getByRole("button", { name: "Played continuation · Nc7", exact: true }).click();
+      await page.getByRole("button", { name: "Next move", exact: true }).click();
+      await page.getByText("Position 3 of 4", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "Show fork candidate · Nd4+", exact: true }).click();
+      await page.getByText("Position 2 of 2", { exact: true }).waitFor();
+      assert(requests.some(url => replayRead(url)
+        && url.searchParams.get("dataset") === refreshedDataset));
+
+      const afterCandidate = requests.length;
+      sql(db, "UPDATE fork_findings SET verified_move='b5d4' WHERE ply=1");
+      await list.getByText("2 fork moves · 1 game · 1 verified", { exact: true }).waitFor();
+      await alternative.waitFor();
+      const verified = review.getByRole("button", { name: "Correct fork · Nd4+", exact: true });
+      await verified.waitFor();
+      assert.equal(await verified.getAttribute("aria-pressed"), "true");
+      assert.equal(await verified.evaluate(button => button === document.activeElement), true);
+      await review.getByText("Verified fork move · Nd4+", { exact: true }).waitFor();
+      await page.getByText("Position 2 of 2", { exact: true }).waitFor();
+      assert.equal(requests.slice(afterCandidate).filter(replayRead).length, 0);
+
+      await alternative.click();
+      await review.getByText("Detector candidate · Nd6+", { exact: true }).waitFor();
+
+      // Simulate dataset replacement while the browser cannot load fresh context.
+      await page.route("**/api/context", route => route.fulfill({ status: 503, json: { error: "Context unavailable" } }));
+      const changed = page.waitForResponse(response =>
+        new URL(response.url()).pathname === "/api/games/forks" && response.status() === 409);
+      sql(db, "UPDATE metadata SET dataset='replacement-fixture'");
+      assert.equal((await (await changed).json()).code, "game_dataset_changed");
+      await page.getByText("Context unavailable", { exact: false }).waitFor();
+      assert.equal(await page.getByRole("region", { name: "Review fork" }).count(), 0);
+      await page.unroute("**/api/context");
+      await page.getByRole("button", { name: "Retry", exact: true }).click();
+      await list.getByText("2 fork moves · 1 game · 1 verified", { exact: true }).waitFor();
+      assert(requests.some(url => url.pathname === "/api/games/forks" &&
+        url.searchParams.get("dataset") === "replacement-fixture"));
+      assert(firstForkRead() >= 0);
+      assert.equal(requests.slice(firstForkRead()).filter(url => url.pathname === "/api/games").length, 0);
+      console.log("Mounted fork filters, distinct moves, replay, verification refresh, and both dataset cleanup paths passed.");
+    } finally {
+      await page.close();
+    }
+  });
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
   try {
-    await fixtureFlow(browser);
+    if (forkReviewOnly) await forkReviewFlow(browser);
+    else await openingReviewFlow(browser);
+    if (!openingReviewOnly && !forkReviewOnly) await fixtureFlow(browser);
     if (predecessor) await predecessorFlow(browser);
   } finally {
     await browser.close();

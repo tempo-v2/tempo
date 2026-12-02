@@ -3,10 +3,19 @@ import { Chess } from "chess.js";
 import { api } from "./api.js";
 import { ChessBoard } from "./board.jsx";
 
+import { TempoDataTable } from "./tempo_data_table.jsx";
+
 function evaluation(score) {
   if (score.kind === "mate") return `${score.winner === "white" ? "White" : "Black"} mates in ${score.moves}`;
   const value = (score.white / 100).toFixed(2);
   return score.white > 0 ? "+" + value : value;
+}
+
+function compareScores(a, b) {
+  const group = score => score.kind === "centipawns" ? 0 : score.winner === "white" ? 1 : -1;
+  if (group(a) !== group(b)) return group(a) - group(b);
+  if (a.kind === "centipawns") return a.white - b.white;
+  return (b.moves - a.moves) * group(a);
 }
 
 function decodeReview(reply, report, index, fen) {
@@ -39,6 +48,7 @@ function decodeReview(reply, report, index, fen) {
 }
 
 export function GapReview({ report, index, fen, color, start, staged, canReview, canStage, canRescan, onStage, onRescan }) {
+  const [sortBy, setSortBy] = useState(null);
   const [retry, setRetry] = useState(0);
   const [review, setReview] = useState(null);
   const [selection, setSelection] = useState(null);
@@ -56,6 +66,7 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
       }
     };
     document.addEventListener("visibilitychange", hide);
+    setSortBy(null);
     setReview(null);
     setSelection(null);
     setExample(false);
@@ -100,19 +111,20 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
       <p>{review.best.score.kind === "mate" && !review.winning_mate ? "Best defense" : "Stockfish best"} · {review.best.san} · {evaluation(review.best.score)}</p>
       {!choices.length && review.best.score.kind === "centipawns" && <p>No familiar moves within 30 CP.</p>}
       {!!choices.length && <>
-        <div className="gap-review-table">
-          <table aria-label="Candidate replies">
-            <thead><tr><th scope="col">Move</th><th scope="col">Similarity distance</th><th scope="col">Stockfish eval (White)</th></tr></thead>
-            <tbody>{choices.map((row, index) => <tr key={row.first_move}>
-              <td><button type="button" aria-pressed={selected?.first_move === row.first_move}
-                onClick={() => { setSelection(row.first_move); setExample(false); }}>
-                {row.san}
-              </button>{index === 0 && review.winning_mate && " · Recommended"}</td>
-              <td>{row.distance ?? (review.similarity_available ? "No saved example" : "Unavailable")}</td>
-              <td>{evaluation(row.score)}</td>
-            </tr>)}</tbody>
-          </table>
-        </div>
+        <TempoDataTable label="Candidate replies" rows={choices} rowKey={row => row.first_move}
+          columnOrder={["move", "distance", "evaluation"]} sortBy={sortBy} onSortChange={setSortBy} maxRows={8}
+          columns={{
+            move: { label: "Move", compare: (a, b) => a.san.localeCompare(b.san), render: row => <>
+              <button type="button" aria-pressed={selected?.first_move === row.first_move}
+                onClick={() => { setSelection(row.first_move); setExample(false); }}>{row.san}</button>
+              {row === choices[0] && review.winning_mate && " · Recommended"}
+            </> },
+            distance: { label: "Similarity distance",
+              compare: (a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity),
+              render: row => row.distance ?? (review.similarity_available ? "No saved example" : "Unavailable") },
+            evaluation: { label: "Stockfish eval (White)", compare: (a, b) => compareScores(a.score, b.score),
+              render: row => evaluation(row.score) },
+          }} />
         <div className="controls">
           {selected?.example && <button type="button" aria-pressed={!!savedFen} onClick={() => setExample(value => !value)}>
             {savedFen ? "Show gap position" : "Show closest saved position"}

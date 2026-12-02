@@ -1,6 +1,6 @@
 //! Read-only similarity evidence for one repertoire's authored replies.
 use crate::{catalog, chess, db};
-use pgn_reader::shakmaty::{ByColor, ByRole, Chess, Position, Role, san::SanPlus};
+use pgn_reader::shakmaty::{ByColor, ByRole, Chess, Position, san::SanPlus};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Read};
@@ -144,22 +144,217 @@ pub struct Example {
     pub answer_version: String,
 }
 
-fn distance(position: &Chess, example: &Chess) -> u32 {
-    let pieces: u32 = ByColor::new_with(|color| {
-        ByRole::new_with(|role| {
-            let a = position.board().by_piece(role.of(color));
-            let b = example.board().by_piece(role.of(color));
-            (a ^ b).count() as u32 * if role == Role::Pawn { 3 } else { 1 }
+struct Fingerprint {
+    pawns: [u64; 2],
+    pieces: [u64; 10],
+    castles: u64,
+    en_passant: Option<pgn_reader::shakmaty::Square>,
+}
+
+impl Fingerprint {
+    fn of(board: &Chess) -> Self {
+        let pieces = ByColor::new_with(|color| {
+            ByRole::new_with(|role| board.board().by_piece(role.of(color)).0)
+        });
+        let mut other = pieces.into_iter().flat_map(|roles| {
+            [
+                roles.knight,
+                roles.bishop,
+                roles.rook,
+                roles.queen,
+                roles.king,
+            ]
+        });
+        Self {
+            pawns: [pieces.white.pawn, pieces.black.pawn],
+            pieces: std::array::from_fn(|_| other.next().expect("two sets of five roles")),
+            castles: board.castles().castling_rights().0,
+            en_passant: board.legal_ep_square(),
+        }
+    }
+
+    fn pawn_distance(&self, other: &Self) -> u32 {
+        3 * ((self.pawns[0] ^ other.pawns[0]).count_ones()
+            + (self.pawns[1] ^ other.pawns[1]).count_ones())
+    }
+
+    fn other_distance(&self, other: &Self, limit: u32) -> u32 {
+        let mut distance = (self.castles ^ other.castles).count_ones()
+            + u32::from(self.en_passant != other.en_passant);
+        for i in 0..self.pieces.len() {
+            distance += (self.pieces[i] ^ other.pieces[i]).count_ones();
+            if distance > limit {
+                break;
+            }
+        }
+        distance
+    }
+
+    fn distance(&self, other: &Self) -> u32 {
+        self.pawn_distance(other) + self.other_distance(other, u32::MAX)
+    }
+}
+
+pub fn close_enough(first: &str, second: &str) -> Result<bool, Error> {
+    let first = PositionIr::parse(first)?;
+    let second = PositionIr::parse(second)?;
+    Ok(Fingerprint::of(&first.0).distance(&Fingerprint::of(&second.0)) <= MAX_DISTANCE)
+}
+
+const SCAN_REPLIES: usize = 8192;
+const SCAN_PAIRS: usize = 24;
+const MAX_DISTANCE: u32 = 8;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairCursor {
+    pub distance: u32,
+    pub positions: [String; 2],
+}
+
+pub struct SimilarReply {
+    pub position: String,
+    pub fen: String,
+    pub movement: String,
+}
+
+pub struct SimilarPair {
+    pub distance: u32,
+    pub replies: [SimilarReply; 2],
+}
+
+pub struct SimilarPairs {
+    pub positions: usize,
+    pub matches: usize,
+    pub next: Option<PairCursor>,
+    pub pairs: Vec<SimilarPair>,
+}
+
+pub fn scan_snapshot(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+) -> anyhow::Result<RepertoireIr> {
+    snapshot_with_limit(db, repertoire, color, SCAN_REPLIES)
+}
+
+/// Scan distinct authored positions with different replies in structural order.
+pub fn close_pairs(
+    input: RepertoireIr,
+    after: Option<PairCursor>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<SimilarPairs, Error> {
+    let mut positions = BTreeMap::new();
+    for reply in input.replies {
+        if stopped() {
+            return Err(Error::Unavailable);
+        }
+        let PositionIr(board) =
+            PositionIr::parse(&reply.fen).map_err(|_| Error::InvalidSnapshot)?;
+        let position = chess::position_id(&board);
+        if positions
+            .insert(position, (reply, Fingerprint::of(&board)))
+            .is_some()
+        {
+            return Err(Error::InvalidSnapshot);
+        }
+    }
+    let positions: Vec<_> = positions.into_iter().collect();
+    let after = after
+        .map(|cursor| {
+            let index = |position: &String| {
+                positions
+                    .binary_search_by(|(id, _)| id.cmp(position))
+                    .map_err(|_| Error::InvalidRequest)
+            };
+            let [left, right] = [index(&cursor.positions[0])?, index(&cursor.positions[1])?];
+            if left >= right || cursor.distance > MAX_DISTANCE {
+                return Err(Error::InvalidRequest);
+            }
+            Ok((cursor.distance, left, right))
         })
+        .transpose()?;
+    // Every pair of pawn structures has one pawn distance. Test this
+    // lower bound before crossing the position lists within those groups.
+    let mut by_pawns = BTreeMap::<_, Vec<usize>>::new();
+    for (index, (_, (_, features))) in positions.iter().enumerate() {
+        by_pawns.entry(features.pawns).or_default().push(index);
+    }
+    let groups: Vec<_> = by_pawns.into_values().collect();
+    let mut nearest = std::collections::BinaryHeap::new();
+    let mut matches = 0;
+    let mut remaining = 0;
+    for (left_group, a_group) in groups.iter().enumerate() {
+        if stopped() {
+            return Err(Error::Unavailable);
+        }
+        let a_features = &positions[a_group[0]].1.1;
+        for (offset, b_group) in groups[left_group..].iter().enumerate() {
+            let b_features = &positions[b_group[0]].1.1;
+            let pawns = a_features.pawn_distance(b_features);
+            if pawns > MAX_DISTANCE {
+                continue;
+            }
+            for (index, &a) in a_group.iter().enumerate() {
+                if stopped() {
+                    return Err(Error::Unavailable);
+                }
+                let (reply, features) = &positions[a].1;
+                let start = if offset == 0 { index + 1 } else { 0 };
+                for &b in &b_group[start..] {
+                    let (other_reply, other) = &positions[b].1;
+                    if reply.movement == other_reply.movement {
+                        continue;
+                    }
+                    let distance = pawns + features.other_distance(other, MAX_DISTANCE - pawns);
+                    if distance > MAX_DISTANCE {
+                        continue;
+                    }
+                    matches += 1;
+                    let candidate = (distance, a.min(b), a.max(b));
+                    if after.is_some_and(|cursor| candidate <= cursor) {
+                        continue;
+                    }
+                    remaining += 1;
+                    if nearest.len() < SCAN_PAIRS {
+                        nearest.push(candidate);
+                    } else if let Some(mut worst) = nearest.peek_mut()
+                        && candidate < *worst
+                    {
+                        *worst = candidate;
+                    }
+                }
+            }
+        }
+    }
+    let next = (remaining > SCAN_PAIRS).then(|| {
+        let &(distance, left, right) = nearest.peek().expect("full page");
+        PairCursor {
+            distance,
+            positions: [positions[left].0.clone(), positions[right].0.clone()],
+        }
+    });
+    let pairs = nearest
+        .into_sorted_vec()
         .into_iter()
-        .sum::<u32>()
+        .map(|(distance, left, right)| SimilarPair {
+            distance,
+            replies: [left, right].map(|index| {
+                let (position, (reply, _)) = &positions[index];
+                SimilarReply {
+                    position: position.clone(),
+                    fen: reply.fen.clone(),
+                    movement: reply.movement.clone(),
+                }
+            }),
+        })
+        .collect();
+    Ok(SimilarPairs {
+        positions: positions.len(),
+        matches,
+        next,
+        pairs,
     })
-    .into_iter()
-    .sum();
-    pieces
-        + (position.castles().castling_rights() ^ example.castles().castling_rights()).count()
-            as u32
-        + u32::from(position.legal_ep_square() != example.legal_ep_square())
 }
 
 pub fn analyze(
@@ -218,6 +413,7 @@ fn analyze_all(
         .into_iter()
         .map(|movement| (chess::uci(movement), movement))
         .collect();
+    let features = Fingerprint::of(&board);
     let mut best: BTreeMap<String, Candidate> = BTreeMap::new();
     let mut authored = BTreeMap::new();
     for mut reply in repertoire.replies {
@@ -248,7 +444,7 @@ fn analyze_all(
         let Some(&movement) = legal.get(&reply.movement) else {
             continue;
         };
-        let score = distance(&board, &example);
+        let score = features.distance(&Fingerprint::of(&example));
         reply.fen = chess::fen(&example);
         if best.get(&reply.movement).is_some_and(|old| {
             (old.distance, &old.example.position_id, &old.example.fen)
@@ -296,6 +492,15 @@ fn analyze_all(
 }
 
 pub fn snapshot(db: &Connection, repertoire_id: &str, color: &str) -> anyhow::Result<RepertoireIr> {
+    snapshot_with_limit(db, repertoire_id, color, MAX_REPLIES)
+}
+
+fn snapshot_with_limit(
+    db: &Connection,
+    repertoire_id: &str,
+    color: &str,
+    limit: usize,
+) -> anyhow::Result<RepertoireIr> {
     catalog::existing_repertoire(db, repertoire_id, color).map_err(|error| {
         if error.is::<catalog::MissingRepertoire>() {
             Error::InvalidRequest.into()
@@ -310,14 +515,15 @@ pub fn snapshot(db: &Connection, repertoire_id: &str, color: &str) -> anyhow::Re
         reply_revision: catalog::authored_reply_revision(db, repertoire_id)?,
     };
     let mut query = db.prepare(
-        "SELECT fen,answers,answer_version FROM cards
-         WHERE kind='opening' AND opening_retired=0 AND quarantined=0 AND repertoire_id=?1 AND color=?2
-         ORDER BY position_id LIMIT ?3",
+        "SELECT c.fen,p.answers,p.answer_version FROM active_opening_position p
+         CROSS JOIN cards c ON c.id=p.id
+         WHERE (p.repertoire_id,p.color)=(?1,?2)
+         ORDER BY p.position_id LIMIT ?3",
     )?;
-    let mut rows = query.query((repertoire_id, color, MAX_REPLIES + 1))?;
+    let mut rows = query.query((repertoire_id, color, limit + 1))?;
     let mut replies = Vec::new();
     while let Some(row) = rows.next()? {
-        if replies.len() == MAX_REPLIES {
+        if replies.len() == limit {
             return Err(Error::WorkLimit.into());
         }
         let fen = row.get_ref(0)?.as_str()?;

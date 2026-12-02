@@ -90,7 +90,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
             if matches!(
                 action.action,
                 AuthAction::Read {
-                    table_name: "authored_openings",
+                    table_name: "active_opening_routes",
                     ..
                 }
             ) {
@@ -248,5 +248,76 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     })?;
     ensure!(receipts == 1);
     server.abort();
+    Ok(())
+}
+
+#[test]
+fn games_checkpoints_a_held_provider_after_the_http_runtime_stops() -> Result<()> {
+    use std::io::Write;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("games.sqlite3");
+    let db = Database::init(&database)?;
+    let launcher = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let listener = launcher.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let window = format!("http://{}/held", listener.local_addr()?);
+    let cursor = json!({"from":0,"through":1000,"next":0,"windows":[window]});
+    db.execute(
+        "INSERT INTO jobs(provider,username,operation,status,cursor)
+         VALUES('lichess','Learner','all','queued',?1)",
+        [cursor.to_string()],
+    )?;
+    let job = db.last_insert_rowid();
+    let writer = writer::Writer::start(db, None)?;
+    let staging = uploads::Staging::start(&database)?;
+    let (shutdown, stop) = tokio::sync::watch::channel(false);
+    let (games, book) = {
+        let _entered = launcher.enter();
+        start_game_workers(&database, &writer, Some(&staging), stop, None)
+    };
+    let games = games.context("Games worker did not start")?.thread;
+    let request = launcher.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stream, _) = listener.accept().await?;
+            let mut request = BufReader::new(stream);
+            let mut line = String::new();
+            request.read_line(&mut line).await?;
+            ensure!(line.starts_with("GET /held "));
+            Ok::<_, anyhow::Error>(request.into_inner().into_std()?)
+        })
+        .await?
+    });
+    shutdown.send_replace(true);
+    book.context("Book worker did not start")?
+        .join()
+        .expect("Book worker panicked");
+    drop(listener);
+    drop(launcher);
+    let mut provider = request?;
+    provider.set_nonblocking(false)?;
+    provider.set_write_timeout(Some(Duration::from_secs(2)))?;
+    provider.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !games.is_finished() {
+        ensure!(
+            Instant::now() < deadline,
+            "Games did not finish its active turn"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    games
+        .join()
+        .expect("Games worker panicked after HTTP shutdown");
+    let saved: (String, i64) = Database::read(&database)?.query_row(
+        "SELECT status,json_extract(cursor,'$.next') FROM jobs WHERE id=?1",
+        [job],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(saved, ("queued".into(), 1));
     Ok(())
 }

@@ -145,6 +145,50 @@ impl Stockfish {
     ) -> Result<Analysis, Error> {
         let deadline = Instant::now() + DEADLINE;
         let (board, search) = Search::validate(request)?;
+        self.run(board, search, deadline, cancel).await
+    }
+
+    /// Quick all-root analysis under a deadline received from the operation owner.
+    pub async fn quick_roots_until(
+        &self,
+        fen: String,
+        deadline: Instant,
+        depth_range: std::ops::RangeInclusive<u8>,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Analysis, Error> {
+        let (board, search) = Search::quick(fen, &depth_range)?;
+        self.run(board, search, deadline, cancel).await
+    }
+
+    pub async fn quick_root_pair_until(
+        &self,
+        [first, second]: [String; 2],
+        deadline: Instant,
+        depth_range: std::ops::RangeInclusive<u8>,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<[Analysis; 2], Error> {
+        let positions = [
+            Search::quick(first, &depth_range)?,
+            Search::quick(second, &depth_range)?,
+        ];
+        if positions.iter().any(|(_, search)| search.lines == 0) {
+            return Err(Error::InvalidRequest {
+                reason: "expected two playable solver positions",
+            });
+        }
+        self.run_positions(positions, deadline, cancel).await
+    }
+
+    async fn run(
+        &self,
+        board: Chess,
+        search: Search,
+        deadline: Instant,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Analysis, Error> {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
         if search.lines == 0 {
             return Ok(Analysis::Terminal {
                 outcome: if board.is_check() {
@@ -155,6 +199,21 @@ impl Stockfish {
                     Terminal::Stalemate
                 },
             });
+        }
+        let [result] = self
+            .run_positions([(board, search)], deadline, cancel)
+            .await?;
+        Ok(result)
+    }
+
+    async fn run_positions<const N: usize>(
+        &self,
+        positions: [(Chess, Search); N],
+        deadline: Instant,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<[Analysis; N], Error> {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
         }
         let slot = self
             .slot
@@ -173,7 +232,7 @@ impl Stockfish {
                     .build()
                     .map_err(|_| Error::EngineUnavailable)
                     .and_then(|worker| {
-                        worker.block_on(uci::analyze(&executable, board, search, deadline, async {
+                        worker.block_on(uci::analyze(&executable, positions, deadline, async {
                             tokio::select! {
                                 _ = &mut cancelled => {}
                                 _ = reply.closed() => {}
@@ -201,9 +260,27 @@ struct Search {
     lines: usize,
     roots: HashSet<UciMove>,
     restricted: bool,
+    quick_min_depth: Option<u8>,
 }
 
 impl Search {
+    fn quick(fen: String, depth: &std::ops::RangeInclusive<u8>) -> Result<(Chess, Self), Error> {
+        if *depth.start() == 0 || depth.is_empty() {
+            return Err(Error::InvalidRequest {
+                reason: "invalid quick depth range",
+            });
+        }
+        let (board, mut search) = Self::validate(Request {
+            fen,
+            options: Options {
+                coverage: Coverage::All {},
+                depth: *depth.end(),
+            },
+        })?;
+        search.quick_min_depth = Some(*depth.start());
+        Ok((board, search))
+    }
+
     fn validate(Request { fen, options }: Request) -> Result<(Chess, Search), Error> {
         let invalid = |reason| Error::InvalidRequest { reason };
         let fields = fen.split_ascii_whitespace();
@@ -289,12 +366,16 @@ impl Search {
                 lines,
                 roots,
                 restricted,
+                quick_min_depth: None,
             },
         ))
     }
 
     fn command(&self) -> String {
         let mut command = format!("go depth {}", self.depth);
+        if self.quick_min_depth.is_some() {
+            command.push_str(" movetime 200 nodes 200000");
+        }
         if self.restricted {
             let mut roots: Vec<_> = self.roots.iter().map(ToString::to_string).collect();
             roots.sort_unstable();

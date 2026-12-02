@@ -1,4 +1,4 @@
-import { isMove } from "./answer-journal.js";
+import { admitStudyDecision, isMove, SavedStudyDecision } from "./answer-journal.js";
 
 function openJournal() {
   return new Promise((resolve, reject) => {
@@ -49,22 +49,39 @@ function commandKey(scope, command) {
   throw new Error("The saved puzzle command is invalid.");
 }
 
-export function savePuzzleCommand(scope, command) {
+function sameStartIntent(left, right) {
+  return left.puzzle === right.puzzle && left.revision === right.revision && left.practice === right.practice;
+}
+
+export async function savePuzzleCommand(scope, command, guardDecision = false, beforeInspect) {
   const key = commandKey(scope, command);
-  return pending("readwrite", (store, transaction) => {
+  let saved = guardDecision ? undefined : command;
+  await pending("readwrite", (store, transaction) => {
+    if (guardDecision) {
+      if (beforeInspect && !beforeInspect()) return;
+      admitStudyDecision(store, key.slice(0, 5), key, retained => {
+        if (!retained) store.put(command, key);
+        saved = retained ?? command;
+      });
+      return;
+    }
     const prior = store.get(key);
     prior.onsuccess = () => {
       if (!prior.result) {
         store.add(command, key);
-      } else if (command.kind === "start") {
-        const { puzzle, revision, practice } = prior.result.intent;
-        const intent = command.intent;
-        if (puzzle !== intent.puzzle || revision !== intent.revision || practice !== intent.practice) {
-          transaction.abort();
-        }
+      } else if (command.kind === "start" && !sameStartIntent(prior.result.intent, command.intent)) {
+        transaction.abort();
       }
+      if (prior.result) saved = prior.result;
     };
   });
+  if (!saved) throw new SavedStudyDecision();
+  return saved;
+}
+
+export function hasPendingPuzzleCommand(scope, command) {
+  return pending("readonly", store => store.getKey(commandKey(scope, command)))
+    .then(key => key !== undefined);
 }
 
 export function resolvePuzzleCommand(scope, command) {
@@ -72,23 +89,87 @@ export function resolvePuzzleCommand(scope, command) {
   return pending("readwrite", (store) => store.delete(key));
 }
 
-export async function nextPuzzleCommand(scope, after) {
+export async function nextPuzzleCommand(scope, after, dataset, decision, { first, last } = {}) {
   // The array prefix limits recovery to the mounting controller's surface.
-  const range = IDBKeyRange.bound(after ?? [scope], [scope, []], true, true);
+  const prefix = decision ? [scope, dataset, "move", decision.play] : dataset ? [scope, dataset] : [scope];
+  if (decision?.step !== undefined) prefix.push(decision.step);
+  if (after && last && indexedDB.cmp(after, last) >= 0) return null;
+  const range = IDBKeyRange.bound(after ?? first ?? prefix, last ?? [...prefix, []],
+    Boolean(after || !first), !last);
   const [command] = await pending("readonly", (store) => store.getAll(range, 1));
   return command ? { command, key: commandKey(scope, command) } : null;
 }
 
-export async function importPuzzleCommand(scope) {
-  const key = `tempo.lichess.v1.${scope}`;
-  const previous = sessionStorage.getItem(key);
+export async function savedPuzzleStart({ dataset, request, revision }) {
+  const key = ["tactics", dataset, "start", request];
+  const command = await pending("readonly", store => store.get(key));
+  if (command === undefined) return null;
+  if (indexedDB.cmp(key, commandKey("tactics", command)) !== 0 || command.intent.revision !== revision) {
+    throw new Error("The saved puzzle start does not match this request. Retry.");
+  }
+  return { command, key };
+}
+
+export function preparePuzzleCommandImport(scope, dataset, decision, start, onInspect) {
+  const scalar = `tempo.lichess.v1.${scope}`;
+  const previous = sessionStorage.getItem(scalar);
   if (!previous) return;
-  await savePuzzleCommand(scope, JSON.parse(previous));
-  if (sessionStorage.getItem(key) === previous) sessionStorage.removeItem(key);
+  onInspect?.();
+  let command;
+  try { command = JSON.parse(previous); }
+  catch (error) {
+    if (!decision && !start) throw error;
+    return;
+  }
+  if (dataset && command?.intent?.dataset !== dataset) return;
+  if (start && (command?.kind !== "start" || command.intent.request !== start.request)) return;
+  if (decision && (command.intent.play !== decision.play ||
+      (decision.step !== undefined && command.intent.step !== decision.step))) return;
+  return {
+    key: commandKey(scope, command),
+    command,
+    matchesMove: view => command.kind === "move" && command.intent.dataset === view.dataset &&
+      command.intent.play === view.play && command.intent.step === view.step,
+    save: beforeInspect => sessionStorage.getItem(scalar) === previous
+      ? savePuzzleCommand(scope, command, command.kind === "move", beforeInspect) : null,
+    checkDuplicate: retained => {
+      if (retained && command.kind === "start" && !sameStartIntent(retained.intent, command.intent)) {
+        throw new Error("Saved puzzle starts disagree for the same request. Retry.");
+      }
+    },
+    clear: () => { if (sessionStorage.getItem(scalar) === previous) sessionStorage.removeItem(scalar); },
+  };
+}
+
+export async function importPuzzleCommand(scope, dataset, decision, beforeInspect) {
+  const previous = preparePuzzleCommandImport(scope, dataset, decision);
+  if (!previous) return;
+  try { await previous.save(beforeInspect); }
+  catch (error) {
+    if (error instanceof SavedStudyDecision) return;
+    throw error;
+  }
+  previous.clear();
 }
 
 export function pendingTacticCapture(dataset) {
   return pending("readonly", (store) => store.get(["capture", dataset]));
+}
+
+export function editableTacticCapture(dataset) {
+  return pending("readonly", (store) => store.get(["capture-draft", dataset]));
+}
+
+export function saveEditableTacticCapture(dataset, draft) {
+  return pending("readwrite", (store) => {
+    const command = store.get(["capture", dataset]);
+    command.onsuccess = () => {
+      if (command.result) return;
+      const key = ["capture-draft", dataset];
+      if (draft) store.put(draft, key);
+      else store.delete(key);
+    };
+  });
 }
 
 export function saveTacticCapture(command) {
@@ -96,18 +177,23 @@ export function saveTacticCapture(command) {
   return pending("readwrite", (store, transaction) => {
     const prior = store.get(key);
     prior.onsuccess = () => {
-      if (!prior.result) store.add(command, key);
-      else if (prior.result.request !== command.request) transaction.abort();
+      if (!prior.result) {
+        store.add(command, key);
+        store.delete(["capture-draft", command.dataset]);
+      } else if (prior.result.request !== command.request) transaction.abort();
     };
   });
 }
 
-export function resolveTacticCapture(command) {
+export function resolveTacticCapture(command, draft) {
   const key = ["capture", command.dataset];
   return pending("readwrite", (store) => {
     const prior = store.get(key);
     prior.onsuccess = () => {
-      if (prior.result?.request === command.request) store.delete(key);
+      if (prior.result?.request === command.request) {
+        store.delete(key);
+        if (draft) store.put(draft, ["capture-draft", command.dataset]);
+      }
     };
   });
 }

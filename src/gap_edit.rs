@@ -1,3 +1,4 @@
+use crate::catalog::Stale;
 use crate::opening_replacement::receipt;
 use crate::{
     ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, prepare,
@@ -12,15 +13,6 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-
-#[derive(Debug)]
-pub struct Stale;
-impl std::fmt::Display for Stale {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The repertoire changed. Rescan and preview again.")
-    }
-}
-impl std::error::Error for Stale {}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Draft {
@@ -129,12 +121,18 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
     let mut pending_conflicts = Vec::new();
     let mut wanted_contexts = BTreeMap::new();
     let mut new_responses = 0;
+    let mut reply_writes: usize = 0;
     for (position, cards) in responses {
         let prior = catalog::current_opening_reply(c, &scan.repertoire, &position)?;
         let unanimous = cards.iter().all(|card| card.version == cards[0].version);
         let status = match &prior {
             None if unanimous => {
                 new_responses += 1;
+                reply_writes += catalog::publication_writes(
+                    c,
+                    &cards[0].id(&scan.repertoire),
+                    catalog::ONLINE_WRITE_LIMIT.saturating_sub(reply_writes),
+                )?;
                 "new"
             }
             Some(prior) if !prior.quarantined && unanimous && prior.version == cards[0].version => {
@@ -178,7 +176,8 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
         .collect::<Result<BTreeMap<_, _>>>()?;
     let batched = 1
         + catalog::OPENING_LINE_WRITES * plans.len()
-        + catalog::OPENING_REPLY_WRITES * new_responses
+        + plans.iter().map(|plan| plan.cards.len()).sum::<usize>()
+        + reply_writes
         > catalog::ONLINE_WRITE_LIMIT
         || has_checkpoint(c, &command)?;
     let preview = json!({
@@ -786,6 +785,7 @@ struct Batch {
     line: usize,
     card: usize,
     resolved_lines: Vec<String>,
+    indexed: usize,
 }
 
 // Read the predecessor's completed line IDs once, before writer admission.
@@ -824,7 +824,7 @@ fn predecessor_prefix(db: &Connection, edit: &Edit) -> Result<Vec<String>> {
 fn checkpoint(c: &Connection, edit: &Edit, predecessor_prefix: &[String]) -> Result<Option<Batch>> {
     let saved = c
         .query_row(
-            "SELECT revision,line,card,total,resolved_lines FROM gap_batch WHERE command=?1",
+            "SELECT revision,line,card,total,resolved_lines,indexed FROM gap_batch WHERE command=?1",
             [&edit.command],
             |row| {
                 Ok((
@@ -833,11 +833,12 @@ fn checkpoint(c: &Connection, edit: &Edit, predecessor_prefix: &[String]) -> Res
                     row.get::<_, usize>(2)?,
                     row.get::<_, usize>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_,usize>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((revision, line, card, total, resolved)) = saved else {
+    let Some((revision, line, card, total, resolved, indexed)) = saved else {
         return Ok(None);
     };
     ensure!(
@@ -857,6 +858,7 @@ fn checkpoint(c: &Connection, edit: &Edit, predecessor_prefix: &[String]) -> Res
         line,
         card,
         resolved_lines,
+        indexed,
     }))
 }
 
@@ -887,6 +889,7 @@ fn batch_turn(
         line: 0,
         card: 0,
         resolved_lines: Vec::new(),
+        indexed: 0,
     });
     if coverage::revision(&tx, &edit.repertoire)? != batch.revision {
         if batch.line != 0 || batch.card != 0 {
@@ -897,6 +900,22 @@ fn batch_turn(
     ensure!(!edit.has_conflicts, Conflicts);
     let before = tx.total_changes();
     let plan = &edit.plans[batch.line];
+    if batch.indexed < batch.card {
+        let end = catalog::index_predecessor_prefix(
+            &tx,
+            plan,
+            &edit.repertoire,
+            batch.indexed,
+            batch.card,
+        )?;
+        tx.execute(
+            "UPDATE gap_batch SET indexed=?2 WHERE command=?1",
+            (&edit.command, end),
+        )?;
+        catalog::check_opening_write_budget(&tx, before)?;
+        tx.commit()?;
+        return Ok(None);
+    }
     match catalog::apply_opening_batch(&tx, plan, &edit.repertoire, batch.card)? {
         catalog::OpeningBatch::More(next) => batch.card = next,
         catalog::OpeningBatch::Finished(id) => {
@@ -916,9 +935,9 @@ fn batch_turn(
     } else {
         let revision = coverage::revision(&tx, &edit.repertoire)?;
         tx.execute(
-            "INSERT INTO gap_batch(command,revision,line,card,total,resolved_lines) VALUES(?1,?2,?3,?4,?5,?6)
+            "INSERT INTO gap_batch(command,revision,line,card,total,resolved_lines,indexed) VALUES(?1,?2,?3,?4,?5,?6,?4)
              ON CONFLICT(command) DO UPDATE SET revision=excluded.revision,line=excluded.line,
-                card=excluded.card,resolved_lines=excluded.resolved_lines",
+                card=excluded.card,resolved_lines=excluded.resolved_lines,indexed=excluded.indexed",
             (&edit.command,revision,batch.line,batch.card,edit.plans.len(),serde_json::to_string(&batch.resolved_lines)?),
         )?;
         None
@@ -1058,6 +1077,7 @@ mod tests {
         // A historical accepted answer remains immutable after authoring changes.
         let receipt = serde_json::to_string(&crate::study::AnswerReceipt::Versioned {
             v1: crate::study::AnswerResultV1 {
+                feedback_title: None,
                 action: crate::study::AnswerAction::Play("f1b5".into()),
                 rating: crate::learning::Rating::Good,
                 repeat: crate::study::RepeatDisposition::None,
@@ -1118,7 +1138,10 @@ mod tests {
                 .unwrap()
                 .line
         );
-        c.execute("DELETE FROM openings WHERE id GLOB '!fixture-*'", [])?;
+        c.execute(
+            "UPDATE openings SET archived=1 WHERE id GLOB '!fixture-*'",
+            [],
+        )?;
 
         let clean = build(
             &c,
@@ -1301,6 +1324,76 @@ mod tests {
     }
 
     #[test]
+    fn preview_batches_restored_replies_and_resumes_after_checkpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("restore.db");
+        let mut db = Database::init(&path)?;
+        let pgn = "1. Nf3 d5 2. Ng5 Nd7 3. a3 f5 4. Ra2 Ngf6 5. h4 e6 6. Rh3 e5 7. a4 h5 8. Ne4 Ke7 9. g3 Ng4 10. Nd6 f4 11. d4 a5 12. Ra1 e4 13. b4 Rh7 14. Ne8 b6 15. Ba3 g5 *";
+        let line = catalog::OpeningInput {
+            name: "Saved opening".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::parse_gap_pgn(pgn)?.main,
+        };
+        let repertoire = catalog::save_opening(&db, &line, None)?;
+        // A previously replaced route with fifteen retained, retired replies.
+        db.execute("UPDATE openings SET archived=1 WHERE id=?1", [&repertoire])?;
+        assert_eq!(
+            db.execute(
+                "UPDATE cards SET opening_retired=1 WHERE repertoire_id=?1",
+                [&repertoire]
+            )?,
+            15
+        );
+        let fen = chess::fen(&chess::position("")?);
+        let scan = json!({"repertoire":repertoire,"color":"white","route":{"fen":fen,"moves":[]},"through":1});
+        let forecast = json!({"model":"maia3-5m-1500-history-v1","gaps":[{"fen":fen,"moves":[],"probability":1.0}],"reach":{},"paths":[],"ended":0.0,"conflict":0.0,"unresolved":0.0});
+        db.execute(
+            "INSERT INTO coverage_report VALUES('scan',?1,?2,?3,?4)",
+            (
+                &repertoire,
+                coverage::revision(&db, &repertoire)?,
+                scan.to_string(),
+                forecast.to_string(),
+            ),
+        )?;
+        coverage::backfill_views(&db)?;
+        let draft = Draft {
+            report: "scan".into(),
+            gap: 0,
+            pgn: pgn.into(),
+            anchor: None,
+        };
+        let edit = build(&db, draft.clone())?;
+        assert!(
+            edit.batched,
+            "Restoration must enter the bounded batch path"
+        );
+        let before = db.total_changes();
+        assert!(batch_turn(&mut db, &edit, &[])?.is_none());
+        assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+        let initial = checkpoint(&db, &edit, &[])?.unwrap();
+        assert!((1..15).contains(&initial.card));
+        drop(db);
+        let mut db = Database::init(&path)?;
+        let resumed = build(&db, draft)?;
+        let receipt = loop {
+            let before = db.total_changes();
+            let prior = checkpoint(&db, &resumed, &[])?.unwrap().card;
+            let outcome = batch_turn(&mut db, &resumed, &[])?;
+            assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+            if let Some(receipt) = outcome {
+                break receipt;
+            }
+            assert!(checkpoint(&db, &resumed, &[])?.unwrap().card > prior);
+        };
+        let before = db.total_changes();
+        assert_eq!(batch_turn(&mut db, &resumed, &[])?, Some(receipt));
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
     fn large_gap_batch_keeps_projection_writes_inside_each_turn() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut db = Database::init(&temp.path().join("batch.sqlite3"))?;
@@ -1350,19 +1443,131 @@ mod tests {
             recorded_moves: None,
             conflicts: BTreeMap::new(),
         };
-        assert!(batch_turn(&mut db, &edit, &[])?.is_none());
-        assert_eq!(checkpoint(&db, &edit, &[])?.unwrap().card, 24);
-        let first = db.total_changes() - baseline;
-        let before = db.total_changes();
-        let receipt = batch_turn(&mut db, &edit, &[])?.unwrap();
-        let final_turn = db.total_changes() - before;
-        assert_eq!((first, final_turn), (121, 115));
+        let mut turns = Vec::new();
+        let receipt = loop {
+            let before = db.total_changes();
+            let outcome = batch_turn(&mut db, &edit, &[])?;
+            turns.push(db.total_changes() - before);
+            if let Some(receipt) = outcome {
+                break receipt;
+            }
+            let checkpoint = checkpoint(&db, &edit, &[])?.unwrap();
+            assert_eq!(checkpoint.card, 17 * turns.len());
+        };
+        assert_eq!(turns.len(), 3);
+        assert_eq!(&turns[..2], &[120, 120]);
+        assert!(
+            turns
+                .into_iter()
+                .all(|writes| writes <= catalog::ONLINE_WRITE_LIMIT as u64)
+        );
         assert_eq!(batch_turn(&mut db, &edit, &[])?, Some(receipt));
         Ok(())
     }
 
+    #[test]
+    fn schema43_partial_first_line_preserves_progress_and_indexes_prefix_on_resume() -> Result<()> {
+        for stale in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("gap.db");
+            let old = Database::predecessor(&path, 43)?;
+            let source = catalog::OpeningInput {
+                name: "Knights".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["g1f3".into()],
+                },
+            };
+            let repertoire = catalog::save_opening(&old, &source, None)?;
+            let initial_revision = coverage::revision(&old, &repertoire)?;
+            let plan = catalog::prepare_opening(&catalog::OpeningInput {
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: ["g1f3", "g8f6", "f3g1", "f6g8"]
+                        .into_iter()
+                        .cycle()
+                        .take(52)
+                        .map(String::from)
+                        .collect(),
+                },
+                ..source
+            })?;
+            // These are the persisted effects of the first schema-43 writer
+            // turn: 24 accepted replies, a checkpoint, and no published line.
+            for card in &plan.cards[..24] {
+                old.execute("INSERT OR IGNORE INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version,context)
+                    VALUES(?1,'opening','Knights','white',?2,?3,?4,?5,?6,?7)",
+                    (&card.id(&repertoire),&card.fen,&card.position,&card.answers,&repertoire,&card.version,&card.context))?;
+            }
+            let confirmed = coverage::revision(&old, &repertoire)?;
+            old.execute(
+                "INSERT INTO gap_batch(command,revision,line,card,total,resolved_lines)
+                        VALUES('pending',?1,0,24,1,'[]')",
+                [confirmed],
+            )?;
+            drop(old);
+            Database::migrate_games(&path)?;
+            let mut db = Database::init(&path)?;
+            let edit = Edit {
+                repertoire,
+                revision: initial_revision,
+                command: "pending".into(),
+                plans: vec![plan],
+                batched: true,
+                has_conflicts: false,
+                preview: Value::Null,
+                anchor: String::new(),
+                recorded_moves: None,
+                conflicts: BTreeMap::new(),
+            };
+            let progress = checkpoint(&db, &edit, &[])?.unwrap();
+            assert_eq!((progress.line, progress.card, progress.indexed), (0, 24, 0));
+            if stale {
+                catalog::save_opening(
+                    &db,
+                    &catalog::OpeningInput {
+                        name: "Elsewhere".into(),
+                        color: "white".into(),
+                        start_at: 0,
+                        route: chess::Route {
+                            fen: String::new(),
+                            moves: ["g1f3", "d7d5", "d2d4"].map(String::from).to_vec(),
+                        },
+                    },
+                    Some(&edit.repertoire),
+                )?;
+                let before = db.total_changes();
+                let failure = batch_turn(&mut db, &edit, &[]).unwrap_err();
+                let interrupted = failure.downcast_ref::<Interrupted>().unwrap();
+                assert_eq!(
+                    (interrupted.0, interrupted.1),
+                    (0, confirmed - initial_revision)
+                );
+                assert_eq!(db.total_changes(), before);
+            } else {
+                assert!(batch_turn(&mut db, &edit, &[])?.is_none());
+                assert_eq!(coverage::revision(&db, &edit.repertoire)?, confirmed);
+                let indexed = checkpoint(&db, &edit, &[])?.unwrap();
+                assert_eq!((indexed.line, indexed.card, indexed.indexed), (0, 24, 24));
+                let accepted = batch_turn(&mut db, &edit, &[])?.unwrap();
+                let line = accepted["lines"][0].as_str().unwrap();
+                for card in &edit.plans[0].cards {
+                    assert!(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM opening_reply_line WHERE card=?1 AND line=?2)",
+                        (card.id(&edit.repertoire), line),
+                        |row| row.get::<_, bool>(0)
+                    )?);
+                }
+                assert_eq!(batch_turn(&mut db, &edit, &[])?, Some(accepted));
+            }
+        }
+        Ok(())
+    }
+
     fn test_checkpoints(path: &std::path::Path) -> Result<()> {
-        let mut c = Database::init(path)?;
+        let previous = Database::predecessor(path, 43)?;
         let opening = |name: &str, moves: &[&str]| catalog::OpeningInput {
             name: name.into(),
             color: "white".into(),
@@ -1372,11 +1577,11 @@ mod tests {
             },
             start_at: 0,
         };
-        let repertoire = catalog::save_opening(&c, &opening("Original", &["e2e4"]), None)?;
+        let repertoire = catalog::save_opening(&previous, &opening("Original", &["e2e4"]), None)?;
         let first = catalog::prepare_opening(&opening("First", &["e2e4", "e7e5", "g1f3"]))?;
         let second = catalog::prepare_opening(&opening("Second", &["e2e4", "c7c5", "g1f3"]))?;
         let edit = Edit {
-            revision: coverage::revision(&c, &repertoire)?,
+            revision: coverage::revision(&previous, &repertoire)?,
             repertoire,
             command: "fixture".into(),
             plans: vec![first, second],
@@ -1387,22 +1592,28 @@ mod tests {
             recorded_moves: None,
             conflicts: BTreeMap::new(),
         };
-        assert!(batch_turn(&mut c, &edit, &[])?.is_none());
-        assert!(receipt(&c, &edit.command)?.is_none());
-        let completed = checkpoint(&c, &edit, &[])?.unwrap();
-        assert_eq!(completed.line, 1);
+        // The predecessor persisted the first finished line and a cursor
+        // without a list of accepted line IDs.
+        let current_id =
+            catalog::apply_opening(&previous, &edit.plans[0], Some(&edit.repertoire), true)?;
         let predecessor_id = catalog::legacy_opening_id(&edit.plans[0], Some(&edit.repertoire));
-        assert_ne!(completed.resolved_lines[0], predecessor_id);
-        // Represent the predecessor's retained physical line and cursor, which
-        // lacked a list of accepted line IDs.
-        c.execute(
+        assert_ne!(current_id, predecessor_id);
+        previous.execute(
             "UPDATE openings SET id=?1 WHERE id=?2",
-            (&predecessor_id, &completed.resolved_lines[0]),
+            (&predecessor_id, current_id),
         )?;
-        c.execute(
-            "UPDATE gap_batch SET resolved_lines=NULL WHERE command=?1",
-            [&edit.command],
+        previous.execute(
+            "INSERT INTO gap_batch(command,revision,line,card,total,resolved_lines)
+             VALUES(?1,?2,1,0,2,NULL)",
+            (
+                &edit.command,
+                coverage::revision(&previous, &edit.repertoire)?,
+            ),
         )?;
+        drop(previous);
+        Database::migrate_games(path)?;
+        let mut c = Database::init(path)?;
+        assert!(receipt(&c, &edit.command)?.is_none());
         let prefix = predecessor_prefix(&c, &edit)?;
         assert_eq!(prefix.as_slice(), std::slice::from_ref(&predecessor_id));
         c.execute_batch(

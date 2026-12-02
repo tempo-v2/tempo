@@ -62,7 +62,7 @@ async function journey(db, desktop, web, phone) {
     page.on("pageerror", error => faults.push(error.message));
     const local = await browser.newPage({ hasTouch: phone });
     await local.goto(desktop);
-    assert.deepEqual(await local.locator("header nav button").allTextContents(), ["Study", "Openings", "Tactics", "Games", "Settings"]);
+    assert.deepEqual(await local.locator("header nav button").allTextContents(), ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"]);
     const initial = await fetch(desktop + "/api/study").then(response => response.json());
     assert.equal(initial.activity_mode, "single_answer");
     assert.equal(initial.result, null);
@@ -73,7 +73,7 @@ async function journey(db, desktop, web, phone) {
     await page.bringToFront();
     await page.goto(web);
     assert.equal((await (await study).json()).attempt, initial.attempt);
-    assert.deepEqual(await page.locator("header nav button").allTextContents(), ["Study", "Tactics", "Settings"]);
+    assert.deepEqual(await page.locator("header nav button").allTextContents(), ["Study", "Drill", "Tactics", "Settings"]);
     const settingsCalls = [];
     const recordSettingsCall = request => {
       if (new URL(request.url()).pathname.startsWith("/api/settings")) settingsCalls.push(request.url());
@@ -92,13 +92,19 @@ async function journey(db, desktop, web, phone) {
     assert.equal(await sounds.isChecked(), false);
     await peerSounds(false).waitFor();
     await peer.close();
-    assert.equal(await page.getByLabel("Opening playback speed").count(), 0);
+    assert.equal(await page.getByLabel("Opening move pause").count(), 0);
+    const glide = page.getByRole("slider", { name: "Piece glide duration" });
+    await glide.press("End");
+    await press(button(page, "Save piece glide duration"));
+    assert.equal(await glide.inputValue(), "500");
     assert.deepEqual(settingsCalls, []);
     page.off("request", recordSettingsCall);
     await page.reload();
     await press(button(page, "Settings"));
     assert.equal(await sounds.isChecked(), false);
+    assert.equal(await glide.inputValue(), "500");
     await press(button(local, "Settings"));
+    assert.equal(await local.getByRole("slider", { name: "Piece glide duration" }).inputValue(), "180");
     assert.equal(await local.getByRole("checkbox", { name: "Board sounds" }).isChecked(), true);
     await press(button(page, "Study"));
     assert.equal(grades(), first);

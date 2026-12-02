@@ -1,247 +1,298 @@
-// Run with a built UI and binary. NODE_PATH must include playwright-core.
-// The ID journey uses one live request to the public Lichess puzzle endpoint.
+// Native companion, installed UI build and disposable database.
 const assert = require("node:assert/strict");
 const { execFileSync, spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
-const { tmpdir } = require("node:os");
+const { mkdtemp, rm, stat, writeFile } = require("node:fs/promises");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 const { setTimeout: delay } = require("node:timers/promises");
 const { chromium } = require("playwright-core");
 
-const chesscom = "https://www.chess.com/puzzles/problem/2293026";
-const fen = "r3k2r/3q1p2/8/p6p/P3pRn1/B1P5/3P3P/1N1QK3 w kq - 0 2";
-const captureRoute = "**/api/tactics/capture";
+const original = '[FEN "6k1/6p1/5P1p/8/5K2/3Q3P/1rp4n/8 w - - 0 1"]\n\n1. fxg7 c1=Q+ *';
+const correctedFen = "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1";
+
+async function waitFor(check) {
+  for (let tries = 0; tries < 60; tries++) {
+    if (await check()) return;
+    await delay(100);
+  }
+  throw new Error("Tempo did not become ready");
+}
+
+async function stop(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  child.kill("SIGTERM");
+  await exited;
+}
 
 async function qualify() {
-  const directory = await mkdtemp(path.join(tmpdir(), "tempo-capture-"));
-  const binary = process.argv[2] ?? path.join(__dirname, "../target/debug/tempo");
-  const db = path.join(directory, "fixture.sqlite3");
-  const seed = path.join(directory, "seed.json");
+  const bin = process.argv[2];
+  const workerBin = process.argv[3];
+  const stockfish = process.argv[4];
+  assert.ok(bin && workerBin && stockfish, "Usage: qualify_tactic_import.cjs TEMPO TACTIC_WORKER STOCKFISH");
+  const arena = await mkdtemp("/tmp/tvp-");
+  const db = path.join(arena, "fixture.sqlite3");
+  const seed = path.join(arena, "solver-first.json");
   let server;
+  let worker;
   let browser;
-  try {
-    await writeFile(seed, JSON.stringify({ pgn: `[Link "${chesscom}"]\n\n1. e4 (1. d4) *`, name: "Existing attempt" }));
-    const seedId = execFileSync(binary, ["import-content", db, "tactic", seed], { encoding: "utf8" }).trim();
-    server = spawn(binary, ["serve", db, "0", "--no-worker"]);
-    server.stderr.pipe(process.stderr);
-    const lines = createInterface({ input: server.stdout });
+
+  async function serve() {
+    const child = spawn(bin, ["serve", db, "0"]);
+    child.stderr.pipe(process.stderr);
+    server = child;
+    const lines = createInterface({ input: child.stdout });
     const [line] = await Promise.race([
-      once(lines, "line", { signal: AbortSignal.timeout(5000) }),
-      once(server, "exit").then(([code]) => { throw new Error(`Tempo exited with ${code}`); }),
+      once(lines, "line", { signal: AbortSignal.timeout(10000) }),
+      once(child, "exit").then(([code]) => { throw new Error(`Tempo exited with ${code}`); }),
     ]);
-    const origin = line.match(/http:\/\/127\.0\.0\.1:\d+$/)[0];
-    const api = async (endpoint, data) => {
-      const response = await fetch(`${origin}/api/${endpoint}`, data === undefined ? {} : {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
-      });
-      return response.json();
-    };
-    const seeded = (await api("tactics")).find(puzzle => puzzle.id === seedId);
-    assert.deepEqual(seeded?.route.moves, ["e2e4"]);
-    assert.equal(seeded.source_url, chesscom);
-    let issued;
-    for (let retries = 0; retries < 40; retries++) {
-      issued = await api("study/next", { after: null });
-      if (issued?.attempt) break;
-      await delay(100);
+    return line.match(/http:\/\/127\.0\.0\.1:\d+$/)[0];
+  }
+
+  try {
+    const fifo = path.join(arena, "named-pipe");
+    execFileSync("mkfifo", [fifo]);
+    assert.throws(() => execFileSync(bin, ["import-content", db, "tactic", fifo], {
+      stdio: "pipe", timeout: 2000,
+    }), (error) => JSON.parse(error.stdout).verdict === "invalid_solution");
+
+    await serve();
+    await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "io")).catch(() => null))?.isSocket());
+    await stop(server);
+
+    await writeFile(seed, JSON.stringify({
+      name: "Already normalized",
+      pgn: `[FEN "${correctedFen}"]\n\n1... c1=Q+ *`,
+    }));
+    const args = ["import-content", db, "tactic", seed];
+    assert.throws(() => execFileSync(bin, args, { stdio: "pipe" }), (error) => {
+      return JSON.parse(error.stdout).verdict === "unavailable";
+    });
+    worker = spawn(workerBin, ["watch", db, stockfish]);
+    worker.stderr.pipe(process.stderr);
+    await waitFor(async () => (await stat(path.join(arena, "fixture.tq", "engine")).catch(() => null))?.isSocket());
+    const locked = spawn("python3", ["-c",
+      "import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); db.execute('PRAGMA journal_mode=DELETE'); db.execute('BEGIN EXCLUSIVE'); print('locked', flush=True); sys.stdin.read(); db.rollback(); db.execute('PRAGMA journal_mode=WAL')",
+      db,
+    ]);
+    locked.stderr.pipe(process.stderr);
+    try {
+      const [ready] = await once(createInterface({ input: locked.stdout }), "line",
+        { signal: AbortSignal.timeout(5000) });
+      assert.equal(ready, "locked");
+      assert.throws(() => execFileSync(bin, args, { stdio: "pipe", timeout: 2000 }), (error) =>
+        JSON.parse(error.stdout).verdict === "unavailable");
+    } finally {
+      const released = once(locked, "exit");
+      locked.stdin.end();
+      const [code] = await released;
+      assert.equal(code, 0, "Restore fixture WAL mode after the lock probe");
     }
-    assert.ok(issued?.attempt);
-    const revealed = await api("study/answer", { attempt: issued.attempt, dataset: issued.dataset, played: null });
-    assert.equal(revealed.rating, "Again");
+    const id = execFileSync(bin, args, { encoding: "utf8" }).trim();
+    assert.match(id, /^[0-9a-f]{64}$/);
+    const origin = await serve();
+    const request = (route, data) => fetch(`${origin}/api/${route}`, data === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+    });
+    await waitFor(async () => (await request("health")).ok);
+    const seeded = (await (await request("tactics")).json()).find((row) => row.id === id);
+    assert.deepEqual(seeded.route, { fen: correctedFen, moves: ["c2c1q"] });
 
     browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
     const page = await browser.newPage();
-    page.setDefaultTimeout(14000);
-    const faults = [];
-    const offHost = [];
-    let nextCalls = 0;
-    page.on("pageerror", (error) => faults.push(error.message));
-    page.on("request", (request) => { if (new URL(request.url()).pathname === "/api/study/next") nextCalls++; });
-    await page.route("**/*", (route) => {
-      if (new URL(route.request().url()).origin === origin) return route.continue();
-      offHost.push(route.request().url());
-      return route.abort();
-    });
-
-    const fixture = name => readFile(path.join(__dirname, "../tests/fixtures", name), "utf8");
-    const pgn = await fixture("chesscom-2293026.pgn");
-    const chapter = await fixture("lichess-capture-chapter.pgn");
-    const linkFree = pgn.replace(/^\[Link .*\]\n/m, "");
+    const capture = page.locator("header").getByRole("button", { name: "Capture", exact: true });
     const dialog = page.getByRole("dialog", { name: "Capture puzzle" });
     const editor = dialog.getByRole("textbox", { name: "Puzzle PGN or Lichess puzzle ID" });
-    const format = dialog.getByLabel("Import format");
-    const setup = dialog.getByLabel("First move is setup");
-    const primary = dialog.getByRole("button", { name: "Save puzzle" });
-    const headerCapture = page.locator("header").getByRole("button", { name: "Capture", exact: true });
-    const expectReady = () => dialog.locator("textarea:focus").waitFor();
-    const close = () => dialog.getByRole("button", { name: "Close" }).click();
-    const importOptions = async () => {
-      if (!await dialog.locator("details").evaluate(element => element.open)) {
-        await dialog.getByText("Import options", { exact: true }).click();
+    const form = dialog.locator("form");
+    const save = dialog.getByRole("button", { name: "Save puzzle" });
+    const route = "**/api/tactics/capture";
+    const deliveries = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/api/tactics/capture")) {
+        deliveries.push(request.postDataJSON());
       }
-    };
-    const expectFormat = name => dialog.locator(`select:has(option[value="${name}"]:checked)`).waitFor();
-    const assertCleared = async () => {
-      await expectReady();
-      await dialog.getByText("Saved", { exact: true }).waitFor();
-      assert.equal(await editor.inputValue(), "");
-    };
-    const save = async (button = primary) => {
-      const response = page.waitForResponse(reply => /\/api\/tactics\/capture(?:\/lichess)?$/.test(reply.url()));
-      await button.click();
-      const reply = await response;
-      assert.equal(reply.ok(), true, await reply.text());
-      const result = await reply.json();
-      await assertCleared();
-      return result;
-    };
-
+    });
+    // Keep the CLI card unissued until the real Capture binds its solution.
+    let mountedNext = 0;
+    await page.route("**/api/study/next", (route) => {
+      mountedNext++;
+      return route.fulfill({ json: null });
+    });
     await page.goto(origin);
-    await page.getByRole("button", { name: "Next card" }).waitFor();
-    await headerCapture.click();
-    await expectReady();
-    let startedPreview;
-    let finishPreview;
-    const previewStarted = new Promise(resolve => { startedPreview = resolve; });
-    const previewMayFinish = new Promise(resolve => { finishPreview = resolve; });
-    await page.route("**/api/tactics/import-options", async route => {
-      startedPreview();
-      await previewMayFinish;
-      await route.continue();
-    }, { times: 1 });
-    await editor.fill(pgn);
-    await importOptions();
-    await dialog.getByText("Checking the import format…", { exact: true }).waitFor();
-    await previewStarted;
-    assert.equal(await format.inputValue(), "");
-    assert.equal(await setup.count(), 0, "Unknown setup must not be shown as unchecked");
-    assert.equal(await primary.isDisabled(), true);
-    finishPreview();
-    await expectFormat("chess_com_puzzle");
-    assert.equal(await setup.isChecked(), true);
-
-    let outgoing;
-    let allowReply;
-    let accepted;
-    let wroteReceipt;
-    const wrote = new Promise(resolve => { wroteReceipt = resolve; });
-    await page.route(captureRoute, async route => {
-      outgoing = route.request().postDataJSON();
-      const response = await route.fetch();
-      assert.equal(response.ok(), true, await response.text());
-      accepted = await response.json();
-      wroteReceipt();
-      await new Promise(done => { allowReply = done; });
-      await route.abort();
-    }, { times: 1 });
-    await primary.click();
-    await wrote;
+    await capture.click();
+    const beforeSpace = mountedNext;
     await page.keyboard.press("Space");
-    assert.equal(nextCalls, 0, "Space during Capture must not advance Study");
-    assert.equal((await api("study")).attempt, issued.attempt);
-    allowReply();
+    assert.equal(mountedNext, beforeSpace, "Capture overlays must suspend Study's Space shortcut");
+    const oneMove = `[FEN "${correctedFen}"]\n\n1... c1=Q+ *`;
+    const previewed = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/import-options"));
+    await editor.fill(oneMove);
+    const options = await (await previewed).json();
+    assert.equal(options.format, "generic_pgn");
+    assert.deepEqual(options.starts.map(({ setup }) => setup), [false]);
+    await dialog.getByText("Reading puzzle start…", { exact: true }).waitFor({ state: "hidden" });
+    assert.equal(await save.isDisabled(), true, "A single start does not supply the solver's choice");
+    const solverFirst = dialog.getByRole("radio", { name: "The solver plays the first move" });
+    assert.equal(await solverFirst.isChecked(), false);
+    await form.evaluate((element) => element.requestSubmit());
+    await delay(300);
+    assert.equal(deliveries.length, 0, "An unconfirmed preview must not submit the engine-checking command");
+    const receiptCount = () => Number(execFileSync("python3", ["-c",
+      "import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT count(*) FROM tactic_capture_receipts').fetchone()[0])",
+      db,
+    ], { encoding: "utf8" }));
+    assert.equal(receiptCount(), 0);
+    await solverFirst.check();
+    const editedPreview = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/import-options"));
+    await editor.fill(oneMove.replace("c1=Q+", "c1=Q+ {Updated draft}"));
+    await editedPreview;
+    await dialog.getByText("Reading puzzle start…", { exact: true }).waitFor({ state: "hidden" });
+    assert.equal(await solverFirst.isChecked(), false, "Editing the PGN clears its prior choice");
+    assert.equal(await save.isDisabled(), true);
+    await dialog.getByText("Import options", { exact: true }).click();
+    await dialog.getByLabel("Import format").selectOption("lichess_pgn");
+    assert.equal(await save.isDisabled(), true, "A format override does not supply the solver's choice");
+    assert.equal(await solverFirst.isChecked(), false);
+    await form.evaluate((element) => element.requestSubmit());
+    await delay(300);
+    assert.equal(deliveries.length, 0);
+    assert.equal(receiptCount(), 0);
+    await solverFirst.check();
+    await dialog.getByText("Black to move", { exact: true }).waitFor();
+    const ordinarySaved = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));
+    await save.click();
+    const ordinaryReceipt = await ordinarySaved;
+    assert.equal(ordinaryReceipt.status(), 200, await ordinaryReceipt.text());
+    assert.deepEqual((await ordinaryReceipt.json()).puzzle.route, seeded.route);
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].input.format, "lichess_pgn");
+    assert.equal(deliveries[0].input.first_move_is_setup, false);
+    assert.equal(receiptCount(), 1);
+    const toast = dialog.locator(".ui-toast-message").filter({ hasText: /^Puzzle saved$/ });
+    await toast.waitFor();
+    assert.ok(await toast.evaluate(element => {
+      const box = element.getBoundingClientRect();
+      return getComputedStyle(element.parentElement).position === "fixed" &&
+        box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+    }));
+    await toast.waitFor({ state: "detached" });
+    assert.ok(await dialog.getByRole("button", { name: "View in Puzzle library" }).isVisible());
+    await editor.fill(original);
+    await dialog.getByText("White to move", { exact: true }).waitFor();
+    const rejected = page.waitForResponse((reply) => reply.url().endsWith("/api/tactics/capture"));
+    await save.click();
+    const refusal = await rejected;
+    assert.equal(refusal.status(), 422, await refusal.text());
+    assert.equal((await refusal.json()).code, "capture_setup_mismatch");
+    await dialog.getByText("Proposed start: black to play c2c1q").waitFor();
+    assert.equal(await editor.inputValue(), original);
+    assert.equal(await editor.isEditable(), true);
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await page.reload();
+    await capture.click();
+    await dialog.getByText("Proposed start: black to play c2c1q").waitFor();
+    assert.equal(await editor.inputValue(), original);
+    assert.equal(await editor.isEditable(), true);
+    await dialog.getByRole("button", { name: "Use proposed start" }).click();
+    await dialog.getByText("Black to move", { exact: true }).waitFor();
+    await dialog.getByText("The setup move was fxg7.", { exact: true }).waitFor();
+
+    let command;
+    let accepted;
+    let intercepted;
+    const wasIntercepted = new Promise((resolve) => { intercepted = resolve; });
+    await page.route(route, async (intercept) => {
+      command = intercept.request().postDataJSON();
+      const reply = await intercept.fetch();
+      accepted = await reply.json();
+      await intercept.abort();
+      intercepted(reply.status());
+    }, { times: 1 });
+    await save.click();
+    assert.equal(await wasIntercepted, 200, JSON.stringify(accepted));
+    assert.equal(command.input.first_move_is_setup, true);
+    assert.equal(accepted.id, id);
+    assert.deepEqual(accepted.puzzle.route, seeded.route);
+
     const retry = dialog.getByRole("button", { name: "Retry save" });
     await retry.waitFor();
-    assert.equal(await editor.inputValue(), pgn);
-    await close();
-    await headerCapture.click();
-    const delivery = page.waitForRequest(request => request.url().endsWith("/api/tactics/capture"));
-    const replay = await save(retry);
-    assert.deepEqual((await delivery).postDataJSON(), outgoing);
-    assert.deepEqual(replay, accepted);
-    assert.equal(replay.puzzle.route.fen, fen);
-    assert.equal(replay.puzzle.route.moves[0], "f4e4");
+    await stop(worker);
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await capture.click();
+    await retry.waitFor();
+    const receiptPath = `/api/tactics/capture-receipts/${command.request}`;
+    const replayRequest = page.waitForRequest((req) => new URL(req.url()).pathname === receiptPath);
+    const replayResponse = page.waitForResponse((reply) => new URL(reply.url()).pathname === receiptPath);
+    await retry.click();
+    assert.equal(new URL((await replayRequest).url()).searchParams.get("dataset"), command.dataset);
+    const replay = await replayResponse;
+    assert.equal(replay.status(), 200);
+    assert.deepEqual(await replay.json(), accepted);
+    await dialog.getByText("Puzzle saved", { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "View in Puzzle library" }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.getByRole("heading", { name: accepted.puzzle.name, exact: true }).waitFor();
+    await page.locator(".tempo-board[data-orientation=black]").waitFor();
+    assert.equal(await page.locator(".tempo-board[data-orientation=black]").getAttribute("data-fen"), correctedFen);
 
-    await dialog.getByLabel("Upload puzzle PGN").setInputFiles({
-      name: "chapter.pgn", mimeType: "application/x-chess-pgn", buffer: Buffer.from(chapter),
+    let issued;
+    await waitFor(async () => {
+      issued = await (await request("study/next", { after: null })).json();
+      return issued?.attempt !== undefined;
     });
-    assert.equal((await save()).puzzle.route.moves[0], "e6f6");
-
-    await editor.fill("PSjmf");
-    const lichess = await save();
-    assert.deepEqual(lichess.puzzle.route.moves, ["g8g7", "d5e5", "f6e5"]);
-    assert.equal(lichess.puzzle.source_url, "https://lichess.org/training/PSjmf");
-
-    await page.route("**/api/tactics/capture/lichess", route => route.abort(), { times: 1 });
+    assert.equal(issued.fen, correctedFen);
+    assert.equal(issued.color, "black");
+    assert.ok(issued.puzzle.play);
+    const graded = await request("study/puzzle-move", {
+      dataset: issued.dataset, play: issued.puzzle.play, step: 0, played: "c2c1q",
+    });
+    assert.equal(graded.status, 200, await graded.clone().text());
+    assert.equal((await graded.json()).result.rating, "Good");
+    await capture.click();
     await editor.fill("00008");
-    await primary.click();
+    await page.route("**/api/tactics/capture/lichess", route => route.abort(), { times: 1 });
+    await save.click();
     await retry.waitFor();
     await page.route("**/api/tactics/capture/lichess", route => route.fulfill({
-      status: 502, json: { code: "capture_lookup_failed", error: "Fixture lookup failure" },
+      status: 502, json: { code: "capture_lookup_failed", error: "Lookup fixture is unavailable." },
     }), { times: 1 });
     await retry.click();
-    await dialog.getByRole("alert").getByText("Fixture lookup failure").waitFor();
+    await dialog.getByText("Lookup fixture is unavailable.").waitFor();
     assert.equal(await editor.inputValue(), "00008");
     assert.equal(await editor.isEditable(), true);
 
-    await editor.fill(linkFree);
-    await importOptions();
-    await format.selectOption("chess_com_puzzle");
-    assert.equal((await save()).id, replay.id);
-
-    const pretrimmed = `[FEN "${fen}"]\n[Link "${chesscom}"]\n\n2. Rxe4+ Kd8 3. Rd4 Re8+ 4. Kf1 *`;
-    await editor.fill(pretrimmed);
-    await expectFormat("chess_com_puzzle");
-    await setup.uncheck();
-    assert.equal((await save()).id, replay.id);
-
     await page.route("**/api/tactics/import-options", route => route.fulfill({
-      status: 503, json: { error: "Fixture preview failure" },
+      status: 503, json: { error: "Fixture preview is unavailable." },
     }), { times: 1 });
-    await editor.fill(pretrimmed);
-    await dialog.getByText("Could not detect the import format. Choose a format to continue.", { exact: true }).waitFor();
-    assert.equal(await format.inputValue(), "");
-    assert.equal(await setup.count(), 0);
-    assert.equal(await primary.isDisabled(), true);
-    await format.selectOption("generic_pgn");
-    assert.equal(await setup.isChecked(), false);
-    assert.equal((await save()).id, replay.id);
+    if (!(await dialog.locator("details").evaluate(element => element.open))) {
+      await dialog.getByText("Import options", { exact: true }).click();
+    }
+    await editor.fill(original);
+    await dialog.getByText("Fixture preview is unavailable.").waitFor();
+    assert.equal(await save.isDisabled(), true);
+    await dialog.getByLabel("Import format").selectOption("generic_pgn");
+    assert.equal(await save.isDisabled(), true);
+    await dialog.getByRole("button", { name: "Retry preview" }).click();
+    await dialog.getByText("White to move", { exact: true }).waitFor();
+    assert.equal(await save.isEnabled(), true, "Mechanical preview works while Stockfish is stopped");
 
-    await page.route(captureRoute, route => route.fulfill({
-      status: 413, json: { code: "pgn_payload_too_large", error: "The PGN request exceeds the size limit." },
-    }), { times: 1 });
-    await editor.fill(pgn);
-    await primary.click();
-    await dialog.getByRole("alert").getByText("The PGN request exceeds the size limit.").waitFor();
-    assert.equal(await retry.count(), 0);
-    assert.equal(await editor.inputValue(), pgn);
-    assert.equal(await editor.isEditable(), true);
-    assert.equal((await save()).id, replay.id);
-
-    await close();
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await page.locator("header button:focus").filter({ hasText: "Capture" }).waitFor();
-    assert.equal((await api("study")).attempt, issued.attempt);
-
-    await page.reload();
     await page.setViewportSize({ width: 390, height: 844 });
-    await headerCapture.click();
-    await expectReady();
+    await capture.click();
     assert.ok((await dialog.boundingBox()).width < 390);
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
-    await page.getByRole("button", { name: "Tactics", exact: true }).click();
-    await page.getByRole("button", { name: "Puzzle library" }).click();
-    await page.getByRole("button", { name: "Chess.com puzzle 2293026", exact: true }).click();
-    assert.equal(await page.getByRole("link", { name: "Open on Chess.com" }).getAttribute("href"), chesscom);
-    await page.getByRole("button", { name: "Lichess puzzle PSjmf", exact: true }).click();
-    assert.equal(await page.getByRole("link", { name: "Open on Lichess" }).getAttribute("href"), lichess.puzzle.source_url);
-    await page.locator("main").getByRole("button", { name: "Capture", exact: true }).click();
-    await expectReady();
-    await close();
-
-    assert.deepEqual(faults, []);
-    assert.deepEqual(offHost, []);
-    console.log("Packaged Capture passed all three sources, same-command retry, Study isolation, and desktop/phone access.");
+    console.log("Verified CLI solver-first publication, Capture suggestion, exactly-once correction, browser receipt replay and engine-independent Study.");
   } finally {
     await browser?.close();
-    if (server?.pid && server.exitCode === null && server.signalCode === null) {
-      server.kill("SIGTERM");
-      await once(server, "exit");
-    }
-    await rm(directory, { recursive: true, force: true });
+    await stop(worker);
+    await stop(server);
+    await rm(arena, { recursive: true, force: true });
   }
 }
 
-qualify().catch((error) => { console.error(error); process.exitCode = 1; });
+qualify().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

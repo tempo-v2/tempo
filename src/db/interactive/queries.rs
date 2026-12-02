@@ -1,7 +1,8 @@
 use super::Query;
 use crate::{
     book_miss, catalog, db, full_line, full_line_store, game_feedback, games, job_store, jobs,
-    lichess_catalog, opening_miss, opening_playback, optional_read::Reader, queue, queue_store,
+    lichess_catalog, opening_edit, opening_miss, opening_playback, optional_read::Reader, queue,
+    queue_store,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -19,11 +20,25 @@ macro_rules! query {
 }
 
 query!(
-    openings,
-    String,
+    repertoire_lines,
+    (String, String, String),
     Vec<catalog::Opening>,
     Openings,
-    |db, after| catalog::openings(db, &after)
+    |db, (id, color, after)| catalog::repertoire_lines(db, &id, &color, &after)
+);
+query!(
+    opening_for_edit,
+    opening_edit::Locate,
+    opening_edit::Located,
+    OpeningForEdit,
+    opening_edit::locate
+);
+query!(
+    opening_edit_status,
+    crate::opening_reply_job::Lookup,
+    crate::opening_reply_job::Status,
+    OpeningEditStatus,
+    crate::opening_reply_job::status
 );
 query!(
     repertoires,
@@ -74,9 +89,18 @@ query!(
     Tactics,
     |db, after| catalog::tactics(db, &after)
 );
-query!(capture_context, (), Value, CaptureContext, |db, ()| Ok(
-    json!({"dataset":db::dataset(db)?})
-));
+fn dataset_view(db: &mut rusqlite::Connection, (): ()) -> anyhow::Result<Value> {
+    Ok(json!({"dataset":db::dataset(db)?}))
+}
+
+query!(
+    application_context,
+    (),
+    Value,
+    ApplicationContext,
+    dataset_view
+);
+query!(capture_context, (), Value, CaptureContext, dataset_view);
 query!(
     pack_index,
     (),
@@ -129,9 +153,20 @@ query!(
     GamesArchive,
     |db, after| games::archive(db, &after, 50)
 );
-query!(read_game, String, games::Replay, GameReplay, |db, id| {
-    games::replay(db, &id)
-});
+query!(
+    fork_review,
+    games::fork_review::Filter,
+    games::fork_review::Page,
+    ForkReview,
+    games::fork_review::browse
+);
+query!(
+    read_game,
+    (String, games::ReplayQuery),
+    games::Replay,
+    GameReplay,
+    |db, (id, query)| games::replay(db, &id, query)
+);
 query!(
     feedback_repertoires,
     (String, game_feedback::ChoicesQuery),
@@ -163,4 +198,12 @@ query!(
     opening_playback::Settings,
     OpeningPlaybackSettings,
     |db, ()| opening_playback::read(db)
+);
+
+query!(
+    capture_receipt,
+    (String, String),
+    Option<Value>,
+    CaptureReceipt,
+    |db, (request, dataset)| crate::tactic_capture::recover(db, &dataset, &request)
 );

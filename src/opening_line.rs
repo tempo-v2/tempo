@@ -62,6 +62,8 @@ pub struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_card: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub arrival: Option<chess::Route>,
 }
 
@@ -84,6 +86,9 @@ pub struct Applied {
 struct Content {
     card: String,
     version: String,
+    // Migration preserves the initial incarnation of every published reply.
+    #[serde(default)]
+    epoch: i64,
     position: String,
     answers: Vec<String>,
     introduced: bool,
@@ -97,7 +102,6 @@ struct Exercise {
     context_version: String,
     steps: Vec<session::Step>,
     content: Vec<Option<Content>>,
-    arrival: Option<chess::Route>,
 }
 
 struct Run {
@@ -116,13 +120,19 @@ fn rating(correct: bool) -> Rating {
     if correct { Rating::Good } else { Rating::Again }
 }
 
-fn read_content(db: &Connection, repertoire: &str, position: &str) -> Result<Option<Content>> {
+fn read_content(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    position: &str,
+) -> Result<Option<Content>> {
     let row = db
         .query_row(
             "SELECT c.id,c.answer_version,c.position_id,c.answers,
+             (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id),
              EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id)
-         FROM active_cards c WHERE c.kind='opening' AND c.repertoire_id=?1 AND c.position_id=?2",
-            (repertoire, position),
+         FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
+            (repertoire, color, position),
             |r| {
                 Ok((
                     r.get(0)?,
@@ -130,14 +140,16 @@ fn read_content(db: &Connection, repertoire: &str, position: &str) -> Result<Opt
                     r.get(2)?,
                     r.get::<_, String>(3)?,
                     r.get(4)?,
+                    r.get(5)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(card, version, position, answers, introduced)| {
+    row.map(|(card, version, position, answers, epoch, introduced)| {
         Ok(Content {
             card,
             version,
+            epoch,
             position,
             answers: serde_json::from_str(&answers)?,
             introduced,
@@ -148,10 +160,11 @@ fn read_content(db: &Connection, repertoire: &str, position: &str) -> Result<Opt
 
 /// Interpret only the already parsed, saved prefix for this addressed card.
 /// There is no repertoire scan and no source-specific routing policy here.
-fn hydrate(db: &Connection, card: &str) -> Result<Exercise> {
+fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route>)> {
     let row = db
         .query_row(
             "SELECT title,color,fen,position_id,repertoire_id,answer_version,answers,context,
+             (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id),
              EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id)
          FROM active_cards c WHERE id=?1 AND kind='opening'",
             [card],
@@ -165,13 +178,15 @@ fn hydrate(db: &Connection, card: &str) -> Result<Exercise> {
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
-                    r.get::<_, bool>(8)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, bool>(9)?,
                 ))
             },
         )
         .optional()?
         .ok_or(ContextUnavailable)?;
-    let (title, color, fen, position, repertoire, version, answers, context, introduced) = row;
+    let (title, color, fen, position, repertoire, version, answers, context, epoch, introduced) =
+        row;
     let context = context.ok_or(ContextUnavailable)?;
     ensure!(context.len() <= MAX_CONTEXT_BYTES, ContextUnavailable);
     let route: chess::Route = serde_json::from_str(&context).context(ContextUnavailable)?;
@@ -194,7 +209,7 @@ fn hydrate(db: &Connection, card: &str) -> Result<Exercise> {
         let movement_text = chess::uci(movement);
         ensure!(&movement_text == input, ContextUnavailable);
         if chess::color_name(board.turn()) == color {
-            let fact = read_content(db, &repertoire, &chess::position_id(&board))?;
+            let fact = read_content(db, &repertoire, &color, &chess::position_id(&board))?;
             steps.push(session::Step {
                 fen: chess::fen(&board),
                 movement: movement_text,
@@ -237,20 +252,23 @@ fn hydrate(db: &Connection, card: &str) -> Result<Exercise> {
     content.push(Some(Content {
         card: card.to_owned(),
         version,
+        epoch,
         position,
         answers,
         introduced,
     }));
     ensure!(steps.len() <= chess::MAX_PLIES / 2 + 1, ContextUnavailable);
-    Ok(Exercise {
-        title,
-        color,
-        repertoire,
-        context_version: chess::id(&[&context]),
-        steps,
-        content,
+    Ok((
+        Exercise {
+            title,
+            color,
+            repertoire,
+            context_version: chess::id(&[&context]),
+            steps,
+            content,
+        },
         arrival,
-    })
+    ))
 }
 
 fn covered(db: &Connection, exercise: &Exercise, index: usize, day: &str) -> Result<bool> {
@@ -287,7 +305,7 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
     ensure!(work > 0 && !has_current(db)?, Conflict::Attempt);
     // Hydration is fallible before any writes. A caller rollback also abandons
     // its selection ticket; missing context never becomes a direct-card test.
-    let exercise = hydrate(db, card)?;
+    let (exercise, arrival) = hydrate(db, card)?;
     let encoded = serde_json::to_string(&exercise)?;
     ensure!(encoded.len() <= MAX_EXERCISE_BYTES, ContextUnavailable);
     let day = learning::day_at(now)?;
@@ -319,6 +337,7 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
             assessment: None,
             settled: false,
         },
+        arrival,
     )
 }
 
@@ -347,7 +366,7 @@ fn load(db: &Connection) -> Result<Option<Run>> {
     .transpose()
 }
 
-fn project(db: &Connection, run: Run) -> Result<Review> {
+fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<Review> {
     let state = &run.state;
     let step = &run.exercise.steps[state.index];
     let mut board = chess::position(&step.fen)?;
@@ -362,6 +381,15 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
     let guide = (state.phase == Phase::Correction
         || state.phase == Phase::Prompt && matches!(state.role, Some(Role::Teach | Role::Show)))
     .then(|| step.movement.clone());
+    // Expose the authored reply reference only when its answer is already shown.
+    let edit_card = (state.phase == Phase::Correction
+        || state.phase == Phase::Prompt && state.role == Some(Role::Teach))
+    .then(|| {
+        run.exercise.content[state.index]
+            .as_ref()
+            .map(|content| content.card.clone())
+    })
+    .flatten();
     let feedback = state.feedback.as_ref().map(|f| Feedback {
         before: f.before.clone(),
         moves: f.moves.clone(),
@@ -393,12 +421,81 @@ fn project(db: &Connection, run: Run) -> Result<Review> {
                 feedback,
                 assessment: run.assessment,
                 guide,
-                arrival: (state.phase == Phase::Prompt && state.revision == 0)
-                    .then_some(run.exercise.arrival)
-                    .flatten(),
+                edit_card,
+                arrival,
             },
         },
     })
+}
+
+#[derive(Deserialize)]
+pub struct RunQuery {
+    pub dataset: String,
+    pub run: i64,
+}
+
+pub(crate) fn label_address(db: &Connection, query: RunQuery) -> Result<Option<(String, String)>> {
+    if query.run <= 0 || query.dataset.len() > 128 || db::dataset(db)? != query.dataset {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT json_extract(r.exercise, '$.repertoire'), json_extract(r.exercise, '$.color')
+         FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
+         WHERE c.singleton=1 AND c.run=?1",
+            [query.run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+#[derive(Deserialize)]
+pub struct StepQuery {
+    pub dataset: String,
+    pub run: i64,
+    pub revision: i64,
+}
+
+pub fn disclosed_step(
+    db: &Connection,
+    step: StepQuery,
+) -> Result<Option<(String, String, String)>> {
+    if step.dataset.len() > 128 || db::dataset(db)? != step.dataset {
+        return Ok(None);
+    }
+    let Some(run) = load(db)? else {
+        return Ok(None);
+    };
+    let state = &run.state;
+    if run.id != step.run || state.revision != step.revision {
+        return Ok(None);
+    }
+    let visible = match state.phase {
+        // Accepted includes automatic Replay/Show. Only a learner's Play
+        // receipt discloses a game cue for an answered prefix, even on resume.
+        Phase::Accepted => db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM opening_session_receipt
+                WHERE run=?1 AND revision=?2 AND json_extract(action,'$.kind')='play')",
+            (run.id, state.revision - 1),
+            |r| r.get(0),
+        )?,
+        Phase::Prompt => state.role == Some(Role::Teach),
+        Phase::Correction | Phase::Complete => true,
+        _ => false,
+    };
+    if !visible
+        || run.day != learning::day_at(chrono::Utc::now().timestamp())?
+        || !content_current(db, &run, state.index)?
+    {
+        return Ok(None);
+    }
+    Ok(run.exercise.content[state.index].as_ref().map(|fact| {
+        (
+            fact.card.clone(),
+            fact.position.clone(),
+            fact.version.clone(),
+        )
+    }))
 }
 
 pub fn current(db: &Connection) -> Result<Option<Review>> {
@@ -422,7 +519,7 @@ pub fn current_at(db: &Connection, now: i64) -> Result<Option<Review>> {
         run.state.feedback = None;
         run.assessment = None;
     }
-    project(db, run).map(Some)
+    project(db, run, None).map(Some)
 }
 
 pub fn has_current(db: &Connection) -> Result<bool> {
@@ -450,13 +547,22 @@ fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
         .expect("target content");
     let row = db
         .query_row(
-            "SELECT answer_version,context FROM active_cards WHERE id=?1 AND kind='opening'",
+            "SELECT c.answer_version,c.context,
+                (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id)
+             FROM active_cards c WHERE c.id=?1 AND c.kind='opening'",
             [&run.target],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
         )
         .optional()?;
-    if !row.is_some_and(|(version, context)| {
+    if !row.is_some_and(|(version, context, epoch)| {
         version == target.version
+            && epoch == target.epoch
             && context.is_some_and(|context| chess::id(&[&context]) == run.exercise.context_version)
     }) {
         return Ok(false);
@@ -464,10 +570,16 @@ fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     let Some(issued) = &run.exercise.content[index] else {
         return Ok(true);
     };
-    let current = read_content(db, &run.exercise.repertoire, &issued.position)?;
+    let current = read_content(
+        db,
+        &run.exercise.repertoire,
+        &run.exercise.color,
+        &issued.position,
+    )?;
     Ok(current.is_some_and(|current| {
         current.card == issued.card
             && current.version == issued.version
+            && current.epoch == issued.epoch
             && current.answers == issued.answers
             && (!issued.introduced || current.introduced)
     }))
@@ -487,6 +599,24 @@ fn replay(db: &Connection, input: &Command) -> Result<Option<Value>> {
         Ok(serde_json::from_str(&reply)?)
     })
     .transpose()
+}
+
+pub(crate) fn require_accepted_leave(db: &Connection, step: StepQuery) -> Result<()> {
+    ensure!(step.run > 0 && step.revision >= 0, Conflict::Attempt);
+    ensure!(step.dataset.len() <= 128, Conflict::Dataset);
+    study::check_dataset(Some(&step.dataset), &db::dataset(db)?)?;
+    let command = Command {
+        dataset: step.dataset,
+        run: step.run,
+        revision: step.revision,
+        action: serde_json::json!({"kind": "leave"}),
+    };
+    ensure!(
+        replay(db, &command)?
+            .is_some_and(|receipt| receipt.get("view").is_some_and(Value::is_null)),
+        Conflict::Attempt
+    );
+    Ok(())
 }
 
 pub fn apply(
@@ -609,7 +739,7 @@ pub fn apply(
         db.execute("DELETE FROM opening_session_current WHERE run=?1", [run.id])?;
         Value::Null
     } else {
-        serde_json::to_value(project(db, run)?)?
+        serde_json::to_value(project(db, run, None)?)?
     };
     let reply = serde_json::json!({ "dataset":input.dataset,"run":input.run,"revision":input.revision,
         "action":input.action,"view":view });

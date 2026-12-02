@@ -1,4 +1,4 @@
-use crate::{catalog, chess, gap_pgn};
+use crate::{catalog, chess, gap_pgn, opening_catalog};
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
@@ -321,7 +321,47 @@ pub fn plan(
         selected,
         incoming,
         &proposed,
+        None,
         &|| Ok(()),
+    )
+}
+
+pub struct RetainReply<'a> {
+    pub position: &'a str,
+    pub version: &'a str,
+}
+
+#[derive(Debug)]
+pub struct SourceWouldDisappear;
+
+impl std::fmt::Display for SourceWouldDisappear {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("This change would remove the other position from the repertoire.")
+    }
+}
+impl std::error::Error for SourceWouldDisappear {}
+
+/// Preview one changed reply in the current authored repertoire using the
+/// same continuation, retirement and write rules as PGN replacement.
+pub fn plan_reply(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    position: String,
+    movement: String,
+    retain: RetainReply<'_>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Replacement> {
+    let selected = Choices::from([(position, movement)]);
+    plan_changes(
+        db,
+        repertoire,
+        color,
+        &selected,
+        &[],
+        &Choices::new(),
+        Some(retain),
+        check,
     )
 }
 
@@ -333,6 +373,7 @@ fn plan_changes(
     selected: &Choices,
     incoming: &[catalog::OpeningPlan],
     proposed: &Choices,
+    retain: Option<RetainReply<'_>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Replacement> {
     let lines = saved_lines(db, repertoire, color, check)?;
@@ -419,6 +460,12 @@ fn plan_changes(
         );
     }
     supported.extend(installed.iter().cloned());
+    if let Some(retain) = retain {
+        ensure!(
+            supported.contains(&(retain.position.to_owned(), retain.version.to_owned())),
+            SourceWouldDisappear
+        );
+    }
     // Current card rows with no surviving authored occurrence are retired, but
     // only if an affected line previously owned that reply.
     let mut retired = BTreeSet::new();
@@ -428,10 +475,13 @@ fn plan_changes(
     };
     for (position, version) in removed.difference(&supported) {
         check()?;
-        if let Some(current) = active(position)?
-            && &current.version == version
-        {
-            retired.insert(current.id);
+        let card = catalog::opening_card_id(repertoire, position, version);
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1)",
+            [&card],
+            |row| row.get::<_, bool>(0),
+        )? {
+            retired.insert(card);
         }
     }
     for (position, movement) in selected {
@@ -445,14 +495,23 @@ fn plan_changes(
         );
         retired.insert(id);
     }
-    const RETIRE_WRITES: usize = 9;
+    const RETIRE_WRITES: usize = 10;
     let mut writes = 1
         + catalog::OPENING_LINE_WRITES * (archived.len() + rewritten.len() + incoming.len())
+        + rewritten
+            .iter()
+            .chain(incoming)
+            .map(|plan| plan.cards.len())
+            .sum::<usize>()
         + RETIRE_WRITES * retired.len();
     for (position, version) in installed {
         check()?;
         if !active(&position)?.is_some_and(|current| current.version == version) {
-            writes += catalog::OPENING_REPLY_WRITES;
+            writes += catalog::publication_writes(
+                db,
+                &catalog::opening_card_id(repertoire, &position, &version),
+                catalog::ONLINE_WRITE_LIMIT.saturating_sub(writes),
+            )?;
         }
     }
     let retired = retired.into_iter().collect::<Vec<_>>();
@@ -473,16 +532,11 @@ fn fits_budget(
     retired: &[String],
     limit: usize,
 ) -> Result<bool> {
-    let mut repeats = db.prepare_cached(
-        "SELECT count(*) FROM (SELECT 1 FROM queue_pending WHERE card_id=?1 UNION ALL SELECT 1 FROM queue_issued WHERE card_id=?1 LIMIT ?2)",
-    )?;
     for card in retired {
         if writes > limit {
             return Ok(false);
         }
-        writes += 3 * repeats.query_row(rusqlite::params![card, limit / 3 + 1], |row| {
-            row.get::<_, usize>(0)
-        })?;
+        writes += crate::queue_store::cancellation_write_cost(db, card, limit - writes)?;
     }
     Ok(writes <= limit)
 }
@@ -496,6 +550,21 @@ impl std::fmt::Display for OverBudget {
     }
 }
 impl std::error::Error for OverBudget {}
+
+pub(super) fn retire_reply(db: &Connection, id: &str, before: u64) -> Result<()> {
+    let used = (db.total_changes() - before) as usize;
+    let left = catalog::ONLINE_WRITE_LIMIT.saturating_sub(used);
+    ensure!(
+        left >= 10 && crate::queue_store::cancellation_write_cost(db, id, left - 10)? <= left - 10,
+        OverBudget
+    );
+    retire(db, id)
+}
+
+fn retire(db: &Connection, id: &str) -> Result<()> {
+    opening_catalog::retire_reply(db, id)?;
+    crate::queue_store::cancel(db, id)
+}
 
 pub fn apply(db: &Connection, repertoire: &str, replacement: &Replacement) -> Result<Vec<String>> {
     apply_with_limit(
@@ -523,16 +592,15 @@ pub fn apply_with_limit(
     ensure!(replacement.fits(db, limit)?, OverBudget);
     ensure!(
         revision(db, repertoire)? == replacement.line_revision,
-        crate::gap_edit::Stale
+        crate::catalog::Stale
     );
     for id in &replacement.archived {
         check()?;
-        db.execute("UPDATE openings SET archived=1 WHERE id=?1", [id])?;
+        opening_catalog::archive_line(db, id)?;
     }
     for id in &replacement.retired {
         check()?;
-        db.execute("UPDATE cards SET opening_retired=1 WHERE id=?1", [id])?;
-        crate::queue_store::cancel(db, id)?;
+        retire(db, id)?;
     }
     replacement
         .rewritten

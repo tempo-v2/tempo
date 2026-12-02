@@ -1,8 +1,9 @@
-import React, { useEffect, useId, useRef, useState } from "react";
-import { api, readView } from "./api.js";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { readView } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
-import { decodePuzzle, PuzzleBoard, recoverPuzzleActions, startPuzzle } from "./puzzle_play.jsx";
+import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
 
 const themeNames = {
   mix: "Healthy mix", mateIn5: "Mate in 5 or more", attackingF2F7: "Attacking f2 or f7",
@@ -19,6 +20,134 @@ const band = (pack) => pack.ceiling === null ? `${pack.band}+` : `${pack.band}�
 const packsUrl = "tactics/packs";
 const playsUrl = "tactics/plays";
 const startingPosition = position({ moves: [] });
+const maxActivationDecisions = 3;
+const moveDecision = ({ dataset, play, step }) => JSON.stringify([dataset, play, step]);
+
+function pendingStart(session) {
+  return typeof session?.dataset === "string" && typeof session.revision === "string" &&
+    typeof session.request === "string" && /^[a-f0-9-]{36}$/i.test(session.request) ? session : null;
+}
+
+// Durable deliveries outlive a Pack mount. A returning view can join an exact
+// receipt, while each lane keeps its slot until the underlying delivery settles.
+const recoveryLanes = { selected: null, unrelated: null };
+const packDeliveries = new Map();
+const packAdmissions = new Map();
+// Failed unrelated deliveries require a deliberate retry across Pack mounts.
+const parkedPackCommands = new Map();
+let packFailureNumber = 0;
+const packSettlementObservers = new Map();
+let packDeliveryRevision = 0;
+
+const packPlayKey = (dataset, play) => JSON.stringify(["play", dataset, play]);
+function packCommandKey({ kind, intent: { dataset, play, step, played, request } }) {
+  return kind === "start" ? JSON.stringify([dataset, "start", request]) :
+    JSON.stringify([dataset, "move", play, step, played]);
+}
+
+// A returning Pack must wait for an exact journal write already begun in this tab.
+async function admitPackCommand(command) {
+  const move = command.kind === "move";
+  const key = move ? moveDecision(command.intent) : packCommandKey(command);
+  while (packAdmissions.has(key)) await packAdmissions.get(key).catch(() => {});
+  const admission = savePuzzleCommand("tactics", command, move);
+  packAdmissions.set(key, admission);
+  try { return await admission; }
+  finally { packAdmissions.delete(key); }
+}
+
+function observePackSettlement(key, signal) {
+  const observers = packSettlementObservers.get(key) ?? new Set();
+  const observation = { step: -1, close };
+  function close() {
+    signal?.removeEventListener("abort", close);
+    observers.delete(observation);
+    if (!observers.size && packSettlementObservers.get(key) === observers) packSettlementObservers.delete(key);
+  }
+  if (!signal?.aborted) {
+    observers.add(observation);
+    packSettlementObservers.set(key, observers);
+    signal?.addEventListener("abort", close, { once: true });
+  }
+  return observation;
+}
+
+function notePackSettlement(key, step) {
+  for (const observer of packSettlementObservers.get(key) ?? []) {
+    observer.step = Math.max(observer.step, step);
+  }
+}
+
+function packMoveDeliveries(dataset, play) {
+  return [...packDeliveries.values()].filter(({ command }) =>
+    command.kind === "move" && command.intent.dataset === dataset && command.intent.play === play);
+}
+
+function observePackDelivery(record, command, onAccepted, signal) {
+  if (!onAccepted || record.listeners.has(onAccepted)) return;
+  if (record.reply) {
+    onAccepted(record.reply, command);
+    return;
+  }
+  function detach() {
+    signal.removeEventListener("abort", detach);
+    record.listeners.delete(onAccepted);
+  }
+  record.listeners.set(onAccepted, detach);
+  signal.addEventListener("abort", detach, { once: true });
+}
+
+async function deliverPackRecovery(lane, command, onAccepted, signal, authorized) {
+  const { dataset, play, step } = command.intent;
+  const key = packCommandKey(command);
+  let journalPending;
+  let checkedRevision;
+  while (!signal.aborted && authorized()) {
+    const exact = packDeliveries.get(key);
+    if (exact) {
+      observePackDelivery(exact, command, onAccepted, signal);
+      return exact.delivery;
+    }
+    if (journalPending === false) {
+      parkedPackCommands.delete(key);
+      return null;
+    }
+    const busy = recoveryLanes[lane];
+    if (busy) {
+      await busy.catch(() => {});
+      journalPending = undefined;
+      continue;
+    }
+    // Context and slot waits can outlive the journal entry. Check the exact
+    // key before a fresh POST, then revisit the live deliveries after the read.
+    if (journalPending === undefined || checkedRevision !== packDeliveryRevision) {
+      checkedRevision = packDeliveryRevision;
+      journalPending = await hasPendingPuzzleCommand("tactics", command);
+      continue;
+    }
+    const record = { command, reply: null, settled: false, listeners: new Map() };
+    packDeliveryRevision += 1;
+    observePackDelivery(record, command, onAccepted, signal);
+    const delivery = deliverPuzzleCommand("tactics", command, reply => {
+      record.reply = reply;
+      if (command.kind === "start") rememberAcceptedStart(reply, command);
+      for (const accepted of record.listeners.keys()) accepted(reply, command);
+    }).then(reply => {
+      record.settled = true;
+      parkedPackCommands.delete(key);
+      if (command.kind === "move") notePackSettlement(packPlayKey(dataset, play), step);
+      return reply;
+    }).finally(() => {
+      for (const detach of record.listeners.values()) detach();
+      packDeliveries.delete(key);
+      recoveryLanes[lane] = null;
+    });
+    record.delivery = delivery;
+    packDeliveries.set(key, record);
+    recoveryLanes[lane] = delivery;
+    return delivery;
+  }
+}
 
 const packSessionKey = "tempo.tactic-pack-session";
 
@@ -43,13 +172,21 @@ function rememberAcceptedStart(reply, { intent }) {
   const session = savedPackSession();
   if (session?.request === intent.request && session.dataset === intent.dataset &&
       session.revision === intent.revision) {
-    savePackSession({ ...session, play: reply.play, request: null });
+    savePackSession({ ...session, play: reply.play, request: null, acceptedRequest: intent.request });
   }
 }
 
 function nextUnfinished(members, exclude = null) {
   const available = member => member.puzzle !== exclude && !member.done;
   return members?.find(member => available(member) && member.resume) ?? members?.find(available);
+}
+
+function restoredSelection(saved, catalog) {
+  if (saved && catalog && saved.dataset === catalog.dataset && saved.revision === catalog.revision &&
+      catalog.themes.some(({ key }) => key === saved.theme)) {
+    return { theme: saved.theme, band: Number.isSafeInteger(saved.band) ? saved.band : null };
+  }
+  return null;
 }
 
 export function TacticPacks({ sounds, overlayOpen = false }) {
@@ -64,11 +201,36 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const [pendingPlays, setPendingPlays] = useState([]);
   const [view, setView] = useState(null);
   const [issue, setIssue] = useState("");
+  const [recoveryIssue, setRecoveryIssue] = useState(null);
+  const [playIssue, setPlayIssue] = useState(null);
+  const [startIssue, setStartIssue] = useState(null);
+  const [recovering, setRecovering] = useState(false);
+  const [checkingDecision, setCheckingDecision] = useState(null);
+  const [pendingSuccessor, setPendingSuccessor] = useState(() => pendingStart(savedPackSession()));
   const [packsIssue, setPacksIssue] = useState("");
   const [membersIssue, setMembersIssue] = useState("");
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
   const mounted = useRef(false);
+  const recoveryRequest = useRef(null);
+  const recoveryVisibility = useRef(null);
+  const covered = useRef(overlayOpen);
+  useLayoutEffect(() => {
+    covered.current = overlayOpen;
+    recoveryVisibility.current?.();
+  }, [overlayOpen]);
+  const playRequest = useRef(null);
+  const startRequest = useRef(null);
+  const manualResume = useRef(null);
+  const restoreAddressedPlay = useRef(null);
+  const releaseRecoveryClaims = useRef(null);
+  const foregroundDelivery = useRef(null);
+  const restoreRecoveredSelection = useRef(true);
+  const restoringSelection = useRef(false);
+  const catalogBasis = useRef(null);
+  const contextDataset = useRef(null);
+  const manualReads = useRef(null);
+  const catalogRetry = useRef(null);
   const currentView = useRef(view);
   currentView.current = view;
   const retry = useRef(null);
@@ -80,31 +242,39 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const themePicker = useRef(null);
   const returnFocus = useRef(false);
   const playing = Boolean(view);
+  const successorPending = view && pendingSuccessor?.dataset === view.dataset && pendingSuccessor.play === view.play;
+  const packStartPending = !view && index && pendingSuccessor?.dataset === index.dataset &&
+    pendingSuccessor.revision === index.revision && pendingSuccessor.theme === theme && pendingSuccessor.band === selected;
 
-  async function readIndex(signal) {
+  async function readIndex(signal = manualReads.current?.signal) {
     const next = await readView(packsUrl, signal);
     if (index && (index.dataset !== next.dataset || index.revision !== next.revision)) {
       const session = savedPackSession();
       savePackSession(session?.dataset === next.dataset && (session.play || session.request)
         ? { ...session, band: null } : null);
-      if (currentView.current && currentView.current.dataset !== next.dataset) setView(null);
       setSelected(null); setPacks(null); setRestoredPack(null); setMorePacks(false); setMembers(null);
     }
+    catalogBasis.current = next;
     setIndex(next);
     return next;
   }
   async function resume(id, dataset, signal) {
-    const reply = await api(`${playsUrl}/${id}`, undefined, signal);
-    const resumed = decodePuzzle(reply, "tactics", { dataset: reply?.dataset, play: id });
-    if (dataset !== undefined && resumed.dataset !== dataset) {
-      const error = new Error("This puzzle belongs to a different Tempo dataset.");
-      error.code = "stale_dataset";
-      throw error;
+    const observation = observePackSettlement(packPlayKey(dataset, id), signal);
+    try {
+      const reply = await readView(`${playsUrl}/${id}`, signal);
+      const resumed = decodePuzzle(reply, "tactics", { dataset: reply?.dataset, play: id });
+      if (dataset !== undefined && resumed.dataset !== dataset) {
+        const error = new Error("This puzzle belongs to a different Tempo dataset.");
+        error.code = "stale_dataset";
+        throw error;
+      }
+      return { view: resumed, deliveries: packMoveDeliveries(dataset, id), settledStep: observation.step };
+    } finally {
+      observation.close();
     }
-    return resumed;
   }
-  async function readPending(after = 0, signal) {
-    const page = await api(`${playsUrl}?after=${after}`, undefined, signal);
+  async function readPending(after = 0, signal = manualReads.current?.signal) {
+    const page = await readView(`${playsUrl}?after=${after}`, signal);
     setPendingPlays((old) => after ? [...old, ...page] : page);
   }
   async function run(work) {
@@ -114,100 +284,516 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     setBusy(true);
     setIssue("");
     try { await work(); retry.current = null; }
-    catch (error) { if (mounted.current) setIssue(error.message); }
+    catch (error) { if (mounted.current && error.name !== "AbortError") setIssue(error.message); }
     finally { running.current = false; if (mounted.current) setBusy(false); }
   }
-  async function restoreCatalog(saved, resumed, signal, retryOnce = false) {
-    const selectedFirstPlay = resumed?.mode === "first" && saved?.dataset === resumed.dataset &&
-      Number.isSafeInteger(saved.band);
+  async function restoreCatalog(saved, signal, retryOnce = false) {
+    catalogRetry.current = null;
     let basis;
     try {
       basis = await readView(packsUrl, signal);
-    } catch (error) {
-      if (!mounted.current) return;
-      if (selectedFirstPlay && retryOnce) {
-        await restoreCatalog(saved, resumed, signal);
-      } else {
-        setIndexIssue({
-          message: error.message,
-          selectedFirstPlay,
-          retry: () => restoreCatalog(saved, currentView.current, signal),
-        });
+      if (contextDataset.current && basis.dataset !== contextDataset.current) {
+        if (retryOnce) return restoreCatalog(saved, signal);
+        throw new Error("Tempo changed datasets while loading puzzle packs. Retry.");
       }
+    } catch (error) {
+      if (signal.aborted) return;
+      const selectedFirstPlay = Number.isSafeInteger(saved?.band) && Boolean(saved.play || saved.request) &&
+        currentView.current?.mode !== "practice";
+      if (selectedFirstPlay && retryOnce) {
+        if (currentView.current?.mode === "first") return restoreCatalog(saved, signal);
+        if (!currentView.current) catalogRetry.current = { saved, signal };
+      }
+      setIndexIssue({
+        message: error.message,
+        selectedFirstPlay,
+        retry: () => restoreCatalog(savedPackSession(), signal),
+      });
       return;
     }
-    if (!mounted.current) return;
-    const sameDataset = saved && saved.dataset === basis.dataset;
-    const selectedTheme = sameDataset && saved.revision === basis.revision &&
-      basis.themes.some(({ key }) => key === saved.theme);
-    const band = selectedTheme && Number.isSafeInteger(saved.band) ? saved.band : null;
-    const play = resumed?.dataset === basis.dataset ? resumed.play : null;
-    if (resumed && play === null) setView(null);
+    if (signal.aborted) return;
+    catalogBasis.current = basis;
+    const selection = restoredSelection(savedPackSession(), basis);
     setIndex(basis);
     setIndexIssue(null);
-    if (selectedTheme) setTheme(saved.theme);
-    setSelected(band);
-    savePackSession((band !== null || play !== null) ? {
-      dataset: basis.dataset, revision: basis.revision, theme: selectedTheme ? saved.theme : theme,
-      band, play,
-    } : null);
+    if (selection) setTheme(selection.theme);
+    setSelected(selection?.band ?? null);
   }
   useEffect(() => {
     mounted.current = true;
-    const request = new AbortController();
-    let recovered = null;
-    let multiple = false;
-    let recoveredStart = null;
-    const saved = savedPackSession();
-    async function readAfterRecovery() {
-      const savedPlay = saved?.dataset && Number.isSafeInteger(saved.play) && saved.play > 0 ? saved : null;
-      const address = recoveredStart ?? savedPlay ?? (!saved && !multiple ? recovered : null);
-      let resumed = null;
-      if (address) {
-        try {
-          resumed = await resume(address.play, address.dataset, request.signal);
-        } catch (error) {
-          if (!["stale_attempt", "stale_dataset"].includes(error.code)) throw error;
-        }
-      }
-      if (!mounted.current) return;
-      if (resumed) {
-        // The play response is fenced by its own dataset and play address.
-        // Catalog availability affects the pack continuation, not this board.
-        setView(resumed);
-        savePackSession({
-          dataset: resumed.dataset, revision: saved?.revision ?? null, theme: saved?.theme ?? theme,
-          band: saved?.band ?? null, play: resumed.play,
-        });
-      }
+    const initialSession = savedPackSession();
+    const catalogRequest = new AbortController();
+    manualReads.current = catalogRequest;
+    let contextRequest = new AbortController();
+    const visible = () => mounted.current && !document.hidden && !covered.current;
+    restoringSelection.current = Number.isSafeInteger(initialSession?.band);
+    void restoreCatalog(initialSession, catalogRequest.signal, true);
 
-      await restoreCatalog(saved, resumed, request.signal, true);
-    }
-    void run(async () => {
-      await recoverPuzzleActions("tactics", (reply, command) => {
-        if (command.kind === "start" && command.intent.request === saved?.request &&
-            command.intent.dataset === saved.dataset && command.intent.revision === saved.revision) {
-          rememberAcceptedStart(reply, command);
-          recoveredStart = reply;
+    let contextRead;
+    function readContext() {
+      if (contextRead) return contextRead;
+      const request = contextRequest;
+      contextRead = readView("context", request.signal).then(({ dataset }) => {
+        request.signal.throwIfAborted();
+        if (typeof dataset !== "string" || !dataset) throw new Error("Tempo could not identify its current dataset. Retry.");
+        contextDataset.current = dataset;
+        if (currentView.current && currentView.current.dataset !== dataset) showRecoveredPlay(null, request.signal);
+        if (catalogBasis.current && catalogBasis.current.dataset !== dataset) {
+          catalogBasis.current = null;
+          setIndex(null); setSelected(null); setPacks(null); setRestoredPack(null); setMorePacks(false); setMembers(null);
+          void restoreCatalog(savedPackSession(), catalogRequest.signal);
         }
-        multiple ||= Boolean(recovered && (recovered.play !== reply.play || recovered.dataset !== reply.dataset));
-        recovered = reply;
-      });
+        return dataset;
+      }).finally(() => { if (contextRequest === request) contextRead = null; });
+      return contextRead;
+    }
+    async function readPlay(address, signal) {
+      try { return await resume(address.play, address.dataset, signal); }
+      catch (error) {
+        if (!["stale_attempt", "stale_dataset"].includes(error.code)) throw error;
+        return { view: null, deliveries: [] };
+      }
+    }
+    function showRecoveredPlay(play, signal) {
+      if (signal.aborted) return null;
+      const dataset = contextDataset.current;
+      const displayed = play && (!dataset || dataset === play.dataset) ? play : null;
+      currentView.current = displayed;
+      setView(displayed);
+      const followup = catalogRetry.current;
+      if (displayed && followup?.saved.dataset === displayed.dataset &&
+          (!followup.saved.play || followup.saved.play === displayed.play)) {
+        catalogRetry.current = null;
+        if (displayed.mode === "first") void restoreCatalog(followup.saved, followup.signal);
+      }
+      return displayed;
+    }
+    async function deliverAuthorized(lane, command, onAccepted, signal) {
+      const dataset = command.intent.dataset;
+      const authorized = () => visible() && contextDataset.current === dataset;
+      try { return await deliverPackRecovery(lane, command, onAccepted, signal, authorized); }
+      catch (error) {
+        if (error.code === "stale_dataset" && contextDataset.current === dataset) contextDataset.current = null;
+        throw error;
+      }
+    }
+    async function deliverAddressed(command, onAccepted, signal, foreground = false) {
+      const dataset = contextDataset.current ?? await readContext();
+      if (signal.aborted) return null;
+      if (dataset !== command.intent.dataset) {
+        if (foreground) throw new Error("This puzzle belongs to a different Tempo dataset.");
+        return null;
+      }
+      const reply = await deliverAuthorized("selected", command, onAccepted, signal);
+      if (!reply && foreground && !signal.aborted && contextDataset.current !== dataset) {
+        throw new Error("This puzzle belongs to a different Tempo dataset.");
+      }
+      return reply;
+    }
+    foregroundDelivery.current = () => {
+      const { signal } = contextRequest;
+      return async command => {
+        const requireVisible = () => {
+          signal.throwIfAborted();
+          if (!visible()) throw new DOMException("Puzzle delivery was suspended.", "AbortError");
+        };
+        requireVisible();
+        try { return await deliverAddressed(command, undefined, signal, true); }
+        finally { requireVisible(); }
+      };
+    };
+    function discardUnavailablePlay(address) {
+      const session = savedPackSession();
+      if (session?.dataset === address.dataset && session.play === address.play && !session.request) {
+        savePackSession(Number.isSafeInteger(session.band) ? { ...session, play: null } : null);
+      }
+    }
+
+    function changedDuringRead({ view, deliveries, settledStep }) {
+      return view && (settledStep >= view.step || deliveries.some(({ command, reply, settled }) =>
+        (reply || settled) && command.intent.step >= view.step));
+    }
+
+    let claimedPlay;
+    async function restorePlay(address, pending = null, onResumed, hydrated) {
+      if (!address || !visible()) return;
+      playRequest.current?.abort();
+      if (claimedPlay && (claimedPlay.dataset !== address.dataset || claimedPlay.play !== address.play)) {
+        releaseClaims(null, currentView.current);
+      }
+      const request = new AbortController();
+      playRequest.current = request;
+      const { signal } = request;
+      let finishRead;
+      const claim = { dataset: address.dataset, play: address.play, step: undefined,
+        ready: new Promise(resolve => { finishRead = resolve; }) };
+      const manual = manualResume.current?.address === address;
+      // A not-yet-selected browser result can observe other Move settlement
+      // during its first read. Its decision becomes selected when validated.
+      claimedPlay = manual ? undefined : claim;
+      let decision = pending ? moveDecision(pending) : null;
+      const previous = currentView.current;
+      if (previous && previous.dataset === address.dataset && previous.play === address.play) {
+        decision = moveDecision(previous);
+        setCheckingDecision(decision);
+      }
+      setPlayIssue(null);
+      try {
+        if (hydrated?.verifyStart) {
+          const issued = showRecoveredPlay(hydrated.view, signal);
+          if (issued) {
+            decision = moveDecision(issued);
+            setCheckingDecision(decision);
+          }
+        }
+        let read = hydrated;
+        if (!hydrated || hydrated.verifyStart) {
+          read = manual ? await resume(address.play, address.dataset, signal) : await readPlay(address, signal);
+        }
+        for (let checked = 0; !signal.aborted; checked += 1) {
+          claimedPlay = claim;
+          const active = showRecoveredPlay(read.view, signal);
+          claim.step = pending?.step ?? (active && !active.result ? active.step : null);
+          finishRead();
+          if (sweep?.waitingForPlay && sweep.dataset === claim.dataset && sweep.deferredPlay === claim.play) {
+            sweep.waitingForPlay = false;
+            complete = false;
+            scheduleRecovery();
+          }
+          onResumed?.(active);
+          onResumed = undefined;
+          if (!active) {
+            discardUnavailablePlay(address);
+            return;
+          }
+          if (active.result && !pending) return;
+          pending ??= active;
+          decision = moveDecision(active);
+          setCheckingDecision(decision);
+          if (checked === maxActivationDecisions) {
+            throw new Error("The puzzle kept changing while its saved moves were recovering. Retry.");
+          }
+          await packAdmissions.get(moveDecision(pending));
+          if (signal.aborted) return;
+          let failure;
+          const settled = await recoverPuzzleActions("tactics", {
+            dataset: active.dataset, active: pending, signal,
+            deliverCommand: (command, onAccepted) => deliverAddressed(command, onAccepted, signal),
+            onFailure: error => { failure ??= error; },
+          });
+          if (signal.aborted) return;
+          if (failure) throw failure;
+          const refresh = settled || changedDuringRead(read);
+          const checkedDecision = moveDecision(pending);
+          pending = null;
+          if (!refresh) {
+            if (checkedDecision !== decision) continue;
+            return;
+          }
+          read = await readPlay(active, signal);
+          if (read.view && !read.view.result &&
+              (moveDecision(read.view) !== decision || changedDuringRead(read))) continue;
+          const displayed = showRecoveredPlay(read.view, signal);
+          if (!displayed && !signal.aborted) discardUnavailablePlay(address);
+          return;
+        }
+      } catch (error) {
+        if (!signal.aborted) setPlayIssue({ message: error.message, decision, retry: () => restorePlay(address, pending, onResumed) });
+      } finally {
+        if (signal.aborted && claim.step === undefined) claim.step = null;
+        finishRead();
+        if (playRequest.current === request) {
+          playRequest.current = null;
+          setCheckingDecision(null);
+        }
+      }
+    }
+
+    restoreAddressedPlay.current = restorePlay;
+
+    async function restoreStart(saved) {
+      const start = pendingStart(saved);
+      if (!start || !visible() || startRequest.current) return;
+      const request = new AbortController();
+      startRequest.current = request;
+      const { signal } = request;
+      let accepted;
+      let failure;
+      setStartIssue(null);
+      try {
+        await packAdmissions.get(packCommandKey({ kind: "start", intent: start }));
+        if (signal.aborted) return;
+        const dataset = contextDataset.current ?? await readContext();
+        if (signal.aborted) return;
+        if (dataset !== start.dataset) {
+          setPendingSuccessor(null);
+          return;
+        }
+        const settled = await recoverPuzzleActions("tactics", {
+          dataset, start, signal,
+          onAccepted: reply => { accepted = reply; },
+          onFailure: error => { failure ??= error; },
+          deliverCommand: (command, onAccepted) => deliverAddressed(command, onAccepted, signal),
+        });
+        if (signal.aborted) return;
+        if (failure) throw failure;
+        if (!accepted && settled) {
+          const session = savedPackSession();
+          if (session?.dataset === start.dataset && session.revision === start.revision) {
+            if (session.acceptedRequest === start.request && Number.isSafeInteger(session.play) && session.play > 0) {
+              accepted = session;
+            } else if (session.request === start.request) {
+              savePackSession({ ...session, request: null });
+            }
+          }
+        }
+        if (accepted) void restorePlay(accepted, null, () => setPendingSuccessor(null));
+        else if (settled) setPendingSuccessor(null);
+      } catch (error) {
+        if (!signal.aborted) setStartIssue({ message: error.message, retry: () => restoreStart(start) });
+      } finally {
+        if (startRequest.current === request) startRequest.current = null;
+      }
+    }
+
+    let sweep;
+    let retryParked;
+    let timer;
+    let wasVisible = false;
+    let complete = false;
+    const settlingDeselected = new Set();
+
+    function rescanRecovery() {
       if (!mounted.current) return;
-      retry.current = readAfterRecovery;
-      await readAfterRecovery();
-    });
+      if (sweep) retryParked = { dataset: sweep.dataset, through: sweep.retryThrough };
+      sweep = undefined;
+      complete = false;
+      recoveryRequest.current?.abort();
+      scheduleRecovery();
+    }
+
+    function recoverAfterSettlement(command, operation) {
+      const key = packCommandKey(command);
+      if (settlingDeselected.has(key)) return;
+      settlingDeselected.add(key);
+      function settled() {
+        settlingDeselected.delete(key);
+        rescanRecovery();
+      }
+      void operation.then(settled, settled);
+    }
+
+    function retryRecovery() {
+      if (!visible() || recoveryRequest.current) return;
+      retryParked = { dataset: sweep?.dataset, through: packFailureNumber };
+      contextDataset.current = null;
+      sweep = undefined;
+      complete = false;
+      scheduleRecovery();
+    }
+
+    function scheduleRecovery() {
+      if (!visible() || complete || recoveryRequest.current || timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        void recoverPage();
+      }, 0);
+    }
+
+    async function recoverPage() {
+      if (!visible()) return;
+      const request = new AbortController();
+      const { signal } = request;
+      recoveryRequest.current = request;
+      setRecovering(true);
+      try {
+        const dataset = contextDataset.current ?? await readContext();
+        if (signal.aborted) return;
+        if (sweep?.dataset !== dataset) {
+          sweep = { dataset, saved: savedPackSession(), page: {},
+            retryThrough: retryParked?.dataset === dataset ? retryParked.through : 0 };
+          retryParked = undefined;
+        }
+        const scan = sweep;
+        const canPresent = () => !signal.aborted && restoreRecoveredSelection.current;
+        const pendingDeferredClaim = () => scan.deferredPlay !== undefined &&
+          claimedPlay?.dataset === dataset && claimedPlay.play === scan.deferredPlay &&
+          claimedPlay.step === undefined ? claimedPlay : null;
+        const pendingClaim = pendingDeferredClaim();
+        if (pendingClaim) {
+          await pendingClaim.ready;
+          if (!signal.aborted && pendingDeferredClaim() === pendingClaim) {
+            // Keep this range until an addressed retry establishes the active step.
+            scan.waitingForPlay = true;
+            complete = true;
+          }
+          return;
+        }
+        function skip(command, key) {
+          const { kind, intent } = command;
+          const commandKey = packCommandKey(command);
+          if (settlingDeselected.has(commandKey)) return true;
+          if (kind === "start") {
+            const selected = pendingStart(savedPackSession());
+            if (intent.dataset === selected?.dataset && intent.request === selected.request) {
+              scan.skippedStart = commandKey;
+              return true;
+            }
+          }
+          if (kind === "move" && intent.dataset === claimedPlay?.dataset && intent.play === claimedPlay.play) {
+            if (claimedPlay.step === undefined) {
+              if (scan.deferredPlay === undefined) {
+                if (scan.deferred?.play !== claimedPlay.play) scan.deferred = { play: claimedPlay.play, first: key, last: key };
+                else {
+                  if (indexedDB.cmp(key, scan.deferred.first) < 0) scan.deferred.first = key;
+                  if (indexedDB.cmp(key, scan.deferred.last) > 0) scan.deferred.last = key;
+                }
+              }
+              return true;
+            }
+            if (claimedPlay.step !== null && intent.step >= claimedPlay.step) {
+              scan.skippedPlay = intent.play;
+              return true;
+            }
+          }
+          const parked = parkedPackCommands.get(commandKey);
+          if (parked && parked.number > scan.retryThrough) {
+            scan.failure ??= parked.error;
+            return true;
+          }
+          return false;
+        }
+        const done = await recoverPuzzleActions("tactics", {
+          dataset, skip, signal, page: scan.page, play: scan.deferredPlay,
+          authorized: () => visible() && contextDataset.current === dataset && !pendingDeferredClaim(),
+          onAccepted: reply => {
+            if (!canPresent()) return;
+            scan.multiple ||= Boolean(scan.recovered && scan.recovered.play !== reply.play);
+            scan.recovered = reply;
+          },
+          onFailure: (error, command) => {
+            if (command) parkedPackCommands.set(packCommandKey(command), { error, number: ++packFailureNumber });
+            scan.failure ??= error;
+          },
+          deliverCommand: (command, onAccepted) => deliverAuthorized("unrelated", command, onAccepted, signal),
+        });
+        if (signal.aborted) return;
+        if (scan.failure) setRecoveryIssue({ message: scan.failure.message, retry: retryRecovery });
+        if (!done) return;
+        // Revisit only the addressed play after its read has determined the active step.
+        if (scan.deferred && scan.deferredPlay === undefined) {
+          const { play, first, last } = scan.deferred;
+          scan.deferredPlay = play;
+          scan.page = { first, last };
+          return;
+        }
+        complete = true;
+        if (!scan.failure) setRecoveryIssue(null);
+        if (canPresent() && !scan.saved && !scan.multiple && scan.recovered) {
+          const basis = catalogBasis.current;
+          savePackSession({
+            dataset, revision: basis?.dataset === dataset ? basis.revision : null, theme, band: null,
+            play: scan.recovered.play,
+          });
+          void restorePlay(scan.recovered);
+          scan.recovered = null;
+        }
+      } catch (error) {
+        if (!signal.aborted) {
+          complete = true;
+          setRecoveryIssue({ message: error.message, retry: retryRecovery });
+        }
+      } finally {
+        recoveryRequest.current = null;
+        if (mounted.current) setRecovering(false);
+        scheduleRecovery();
+      }
+    }
+
+    function visibilityChanged() {
+      const showing = visible();
+      if (showing === wasVisible) return;
+      wasVisible = showing;
+      if (!showing) {
+        clearTimeout(timer);
+        timer = undefined;
+        recoveryRequest.current?.abort();
+        contextRequest.abort();
+        contextRequest = new AbortController();
+        contextRead = null;
+        contextDataset.current = null;
+        playRequest.current?.abort();
+        playRequest.current = null;
+        startRequest.current?.abort();
+        startRequest.current = null;
+        return;
+      }
+      // A completed pass is a snapshot of the work it saw. Other tabs may
+      // have since added an earlier journal key.
+      if (complete || sweep?.deferred) sweep = undefined;
+      complete = false;
+      const saved = savedPackSession();
+      const explicit = manualResume.current;
+      const address = explicit?.address ?? (saved?.acceptedRequest ? saved : currentView.current ?? saved);
+      if (address?.dataset && Number.isSafeInteger(address.play) && address.play > 0) {
+        void restorePlay(address, null, explicit?.onResumed ?? (() => {
+          if (address === saved && saved.acceptedRequest) {
+            setPendingSuccessor(pending => pending?.request === saved.acceptedRequest ? null : pending);
+          }
+        }));
+      }
+      void restoreStart(saved);
+      scheduleRecovery();
+    }
+    function releaseClaims(start, view) {
+      const play = claimedPlay;
+      claimedPlay = undefined;
+      const scan = sweep;
+      let rescan = Boolean(play && scan?.dataset === play.dataset &&
+        (scan.skippedPlay === play.play || scan.deferred?.play === play.play));
+      if (start) {
+        const command = { kind: "start", intent: start };
+        const key = packCommandKey(command);
+        const settling = packDeliveries.get(key)?.delivery ?? packAdmissions.get(key);
+        if (settling) recoverAfterSettlement(command, settling);
+        else rescan ||= scan?.skippedStart === key;
+      }
+      if (play) {
+        for (const { command, delivery } of packMoveDeliveries(play.dataset, play.play)) {
+          if (delivery === recoveryLanes.selected) recoverAfterSettlement(command, delivery);
+        }
+      }
+      if (rescan) rescanRecovery();
+      const admission = view && packAdmissions.get(moveDecision(view));
+      if (admission) {
+        void admission.then(rescanRecovery, rescanRecovery);
+      }
+    }
+    releaseRecoveryClaims.current = releaseClaims;
+    recoveryVisibility.current = visibilityChanged;
+    document.addEventListener("visibilitychange", visibilityChanged);
+    visibilityChanged();
     return () => {
       mounted.current = false;
-      request.abort();
+      recoveryVisibility.current = null;
+      document.removeEventListener("visibilitychange", visibilityChanged);
+      clearTimeout(timer);
+      catalogRequest.abort();
+      contextRequest.abort();
+      startRequest.current?.abort();
+      playRequest.current?.abort();
+      restoreAddressedPlay.current = null;
+      releaseRecoveryClaims.current = null;
+      foregroundDelivery.current = null;
+      recoveryRequest.current?.abort();
     };
   }, []);
   useEffect(() => {
-    if (!index?.revision || playing) return;
+    if (!index?.revision || playing || !index.themes.some(({ key }) => key === theme)) return;
     const request = new AbortController();
     setPacksIssue("");
     async function load() {
-      const next = await api(`${packsUrl}/${encodeURIComponent(theme)}`, undefined, request.signal);
+      const next = await readView(`${packsUrl}/${encodeURIComponent(theme)}`, request.signal);
       if (next.revision !== index.revision) { await readIndex(request.signal); return; }
       const last = next.packs.at(-1)?.band;
       setPacks((old) => [...next.packs, ...(old ?? []).filter((pack) => pack.band > last)]);
@@ -216,8 +802,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       // addressed row separate so More packs still visits every intervening band.
       if (selected !== null && next.packs.length === 50 && selected > last &&
           !packs?.some(pack => pack.band === selected)) {
-        const addressed = await api(`${packsUrl}/${encodeURIComponent(theme)}?after=${selected - 1}`,
-          undefined, request.signal);
+        const addressed = await readView(`${packsUrl}/${encodeURIComponent(theme)}?after=${selected - 1}`, request.signal);
         if (addressed.revision !== index.revision) { await readIndex(request.signal); return; }
         setRestoredPack(addressed.packs.find(pack => pack.band === selected) ?? null);
       }
@@ -254,19 +839,62 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     (expandedHeader.current ?? themePicker.current)?.focus();
   }, [playing, selected, packs, restoredPack, packsIssue]);
   function remember(play, selectedBand = selected, request = null) {
-    savePackSession(index?.revision ? {
+    const session = index?.revision ? {
       dataset: index.dataset, revision: index.revision, theme, band: selectedBand, play, request,
-    } : null);
+    } : null;
+    savePackSession(session);
+    return session;
   }
-  function choose(band) {
-    remember(null, band);
+  function cancelPresentation(keepStart = false) {
+    restoreRecoveredSelection.current = false;
+    catalogRetry.current = null;
+    manualResume.current = null;
+    playRequest.current?.abort();
+    startRequest.current?.abort();
+    startRequest.current = null;
+    playRequest.current = null;
+    const abandonedStart = !keepStart && pendingStart(savedPackSession());
+    if (abandonedStart) savePackSession({ ...abandonedStart, request: null });
+    releaseRecoveryClaims.current?.(abandonedStart, currentView.current);
+    setStartIssue(null);
+    setPlayIssue(null);
+    setCheckingDecision(null);
+    if (!keepStart) setPendingSuccessor(null);
+  }
+  function choose(band, abandonStart = false) {
+    const keepStart = !abandonStart && Boolean(issue && pendingSuccessor && pendingSuccessor.theme === theme &&
+      (band === null || band === pendingSuccessor.band));
+    cancelPresentation(keepStart);
+    if (!keepStart) remember(null, band);
+    selectBand(band);
+    if (!keepStart) setIssue("");
+  }
+  function selectBand(band) {
     setSelected(band);
     setMembers(null);
     setMembersIssue("");
+  }
+  function resumePending(item) {
+    cancelPresentation();
     setIssue("");
+    const address = { dataset: index.dataset, play: item.play };
+    const selection = {
+      address,
+      onResumed: view => {
+        if (manualResume.current !== selection) return;
+        manualResume.current = null;
+        if (!view) return;
+        const belongsToPack = !members || members.some(member => member.puzzle === view.puzzle);
+        if (!belongsToPack) selectBand(null);
+        remember(view.play, belongsToPack ? selected : null);
+      },
+    };
+    manualResume.current = selection;
+    void restoreAddressedPlay.current?.(address, null, selection.onResumed);
   }
   function showView(next) {
-    if (currentView.current?.play !== next.play) remember(next.play);
+    if (currentView.current?.dataset !== next.dataset || currentView.current.play !== next.play) remember(next.play);
+    currentView.current = next;
     setView(next);
     if (next.mode !== "first" || !next.result) return;
     if (members?.some((item) => item.puzzle === next.puzzle && !item.done)) {
@@ -275,20 +903,39 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     setMembers((old) => old && old.map((item) => item.puzzle === next.puzzle ? { ...item, done: true, resume: false } : item));
     setPendingPlays((old) => old.filter((item) => item.play !== next.play));
   }
+  function activatePuzzle(read, selectedBand = selected) {
+    remember(read.view.play, selectedBand);
+    return restoreAddressedPlay.current?.(read.view, null, undefined, read);
+  }
   async function loadMorePacks() {
-    const next = await api(`${packsUrl}/${encodeURIComponent(theme)}?after=${packs.at(-1).band}`);
-    if (next.revision !== index.revision) { await readIndex(); return; }
+    cancelPresentation();
+    const signal = manualReads.current?.signal;
+    const next = await readView(`${packsUrl}/${encodeURIComponent(theme)}?after=${packs.at(-1).band}`, signal);
+    if (next.revision !== index.revision) { await readIndex(signal); return; }
     setPacks((old) => [...old, ...next.packs]);
     setMorePacks(next.packs.length === 50);
   }
+  function beginSelectedDelivery() {
+    return foregroundDelivery.current?.() ?? (() => {
+      throw new DOMException("Puzzle delivery was suspended.", "AbortError");
+    });
+  }
   function tryPuzzle(member) {
+    if (blocked || successorPending || packStartPending) return;
+    let send = beginSelectedDelivery();
+    cancelPresentation();
     const intent = { puzzle: member.puzzle, practice: member.done, request: crypto.randomUUID(),
       dataset: index.dataset, revision: index.revision };
     void run(async () => {
-      remember(view?.play ?? null, selected, intent.request);
-      const reply = await startPuzzle(intent, rememberAcceptedStart);
+      const deliver = send ?? beginSelectedDelivery();
+      send = undefined;
+      setPendingSuccessor(remember(view?.play ?? null, selected, intent.request));
+      const saved = await admitPackCommand({ kind: "start", intent });
+      const reply = await deliver(saved);
       if (!mounted.current) return;
-      if (reply) showView(reply);
+      setPendingSuccessor(null);
+      // The receipt credits Start. Input resumes after reading that play's current view.
+      if (reply) void activatePuzzle({ view: reply, verifyStart: true });
       else {
         remember(null);
         setView(null);
@@ -309,8 +956,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const selectedPack = visiblePacks?.find((pack) => pack.band === selected);
   const nextPack = selectedPack && packs?.find((pack) => pack.band > selected && pack.done < 20);
   function returnToPacks() {
-    remember(null);
+    const keepStart = Boolean(successorPending && issue);
+    cancelPresentation(keepStart);
+    if (!keepStart) remember(null);
     returnFocus.current = true;
+    currentView.current = null;
     setView(null);
     setRefresh((value) => value + 1);
   }
@@ -319,30 +969,43 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     choose(nextPack.band);
   }
   function continueSolved() {
-    if (running.current || currentView.current !== view) return;
+    if (running.current || successorPending || currentView.current !== view) return;
     if (view.mode === "first" && following) tryPuzzle(following);
     else returnToPacks();
   }
   const awaitingSelectedPack = view?.mode === "first" &&
-    (indexIssue?.selectedFirstPlay || (selected !== null && !members));
+    (indexIssue?.selectedFirstPlay || (!index && restoringSelection.current) || (selected !== null && !members));
   const indexRecovery = indexIssue && <p role="alert">{indexIssue.message} <button disabled={busy}
     onClick={() => run(indexIssue.retry)}>Retry</button></p>;
+  const commandRecovery = recoveryIssue && <p role="alert">{recoveryIssue.message} <button disabled={recovering || busy}
+    onClick={() => void recoveryIssue.retry()}>Retry</button></p>;
+  const playRecovery = playIssue && <p role="alert">{playIssue.message} <button onClick={playIssue.retry}>Retry</button></p>;
+  const startRecovery = startIssue && <p role="alert">{startIssue.message} <button onClick={startIssue.retry}>Retry</button></p>;
+  const displayedDecision = view && moveDecision(view);
+  const blocked = view && (checkingDecision === displayedDecision || playIssue?.decision === displayedDecision);
   const nextPackButton = nextPack && <button disabled={busy} onClick={openNextPack}>Open next pack {band(nextPack)}</button>;
   if (view) return <PuzzleBoard key={view.play} view={view} scope="tactics" sounds={sounds} onView={showView}
-    onRefresh={async () => {
-      const next = await resume(view.play, view.dataset);
-      if (mounted.current && currentView.current === view) showView(next);
+    beginDelivery={beginSelectedDelivery}
+    admitMove={admitPackCommand}
+    onRefresh={() => {
+      if (currentView.current && moveDecision(currentView.current) === displayedDecision) {
+        return restoreAddressedPlay.current?.(view);
+      }
     }}
-    onSolved={!busy && !issue && !awaitingSelectedPack ? continueSolved : undefined}
+    onSolved={!busy && !issue && !blocked && !successorPending && !awaitingSelectedPack ? continueSolved : undefined}
+    blocked={blocked}
     holdContinuation={overlayOpen}
     heading={<>
       <button disabled={busy} onClick={returnToPacks}>{selected !== null ? "Back to pack" : "Back to packs"}</button>
       <h2>Lichess puzzle</h2>
     </>}
     continuation={view.result?.rating === "Again" && view.mode === "first" && members && (following
-      ? <button disabled={busy} onClick={() => tryPuzzle(following)}>Next puzzle</button>
+      ? <button disabled={busy || blocked || successorPending} onClick={() => tryPuzzle(following)}>Next puzzle</button>
       : nextPackButton)}>
     {indexRecovery}
+    {commandRecovery}
+    {playRecovery}
+    {startRecovery}
     {awaitingSelectedPack && membersIssue && <p role="alert">{membersIssue} <button disabled={busy}
       onClick={() => setRetryMembers((value) => value + 1)}>Retry</button></p>}
     {issue && <p role="alert">{issue} <button disabled={busy} onClick={() => run(retry.current)}>Retry</button></p>}
@@ -351,6 +1014,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     board={<ChessBoard game={startingPosition} orientation="white" identity="tactics-pack-browser" />}>
     {issue && <p role="alert">{issue} <button disabled={busy} onClick={() => run(retry.current)}>Retry</button></p>}
     {indexRecovery}
+    {commandRecovery}
+    {playRecovery}
+    {startRecovery}
     {!index && !issue && !indexIssue && <p role="status">Loading puzzle packs…</p>}
     {index?.revision === null && <p>Puzzle packs have not been imported.</p>}
     {index?.revision && <>
@@ -358,7 +1024,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         <label htmlFor={`${panelPrefix}-theme`}>Theme</label>
         <select id={`${panelPrefix}-theme`} ref={themePicker} value={theme} disabled={busy} onChange={(event) => {
           setTheme(event.target.value);
-          choose(null);
+          choose(null, true);
           savePackSession(null);
           setPacks(null);
           setRestoredPack(null);
@@ -371,17 +1037,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       {pendingPlays.length > 0 && <details className="pack-progress">
         <summary>In progress</summary>
         <ul className="items">{pendingPlays.map((item) => <li key={item.play}>
-          <button disabled={busy} onClick={() => run(async () => {
-            const resumed = await resume(item.play, index.dataset);
-            if (!mounted.current) return;
-            if (members && !members.some(member => member.puzzle === resumed.puzzle)) {
-              choose(null);
-              remember(resumed.play, null);
-              setView(resumed);
-            } else {
-              showView(resumed);
-            }
-          })}>Resume {item.puzzle}</button>
+          <button disabled={busy} onClick={() => resumePending(item)}>Resume {item.puzzle}</button>
         </li>)}</ul>
         {pendingPlays.length % 50 === 0 && <button disabled={busy} onClick={() => run(() => readPending(pendingPlays.at(-1).play))}>More in-progress puzzles</button>}
       </details>}
@@ -402,10 +1058,10 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             {!members && !membersIssue && <p role="status">Loading puzzles…</p>}
             {members && <>
               {nextMember
-                ? <button className="primary" disabled={busy} onClick={() => tryPuzzle(nextMember)}>{nextMember.resume ? "Resume puzzle" : "Play next puzzle"}</button>
+                ? <button className="primary" disabled={busy || packStartPending} onClick={() => tryPuzzle(nextMember)}>{nextMember.resume ? "Resume puzzle" : "Play next puzzle"}</button>
                 : nextPackButton}
               <ul className="items">{members.map((member, offset) => <li key={member.puzzle}>
-                <button disabled={busy || (!member.done && member.puzzle !== nextMember?.puzzle)}
+                <button disabled={busy || packStartPending || (!member.done && member.puzzle !== nextMember?.puzzle)}
                   onClick={() => tryPuzzle(member)}>
                   Puzzle {offset + 1} <small>{member.rating}{member.done ? " · Practice" : ""}</small>
                 </button>

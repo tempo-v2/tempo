@@ -1,0 +1,713 @@
+//! Queue's bounded published order. Only the background builder reads lane policy.
+use super::{Day, Preparation, Preparing, day, day_at, ready_work};
+use crate::{
+    daily_plan::{self, Group},
+    queue_store,
+};
+use anyhow::{Result, ensure};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{collections::VecDeque, time::Instant};
+
+const WINDOW: usize = 64;
+
+#[derive(Debug)]
+pub(crate) struct Entry {
+    pub card: String,
+    pub kind: String,
+    pub availability: i64,
+    pub schedule: i64,
+    pub balance: Option<i64>,
+    pub pending_after: Option<i64>,
+    pub pending_accepted_at: Option<i64>,
+    pub obligation: Option<i64>,
+    pub generation: i64,
+    pub ordinal: i64,
+}
+
+pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
+    let (generation, cursor, size, complete): (i64, i64, i64, bool) = db
+        .query_row(
+            "SELECT head,cursor,size,complete FROM study_order_state
+         WHERE singleton=1 AND day=?1 AND basis=revision AND head IS NOT NULL",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or(Preparing)?;
+    if cursor == size {
+        ensure!(complete, Preparing);
+        return Ok(None);
+    }
+    let entry = db.query_row(
+        "SELECT card,kind,availability,schedule,balance,pending_after,pending_accepted_at,obligation FROM study_order_entry
+         WHERE generation=?1 AND ordinal=?2",
+        (generation,cursor), |r| Ok(Entry { card:r.get(0)?, kind:r.get(1)?, availability:r.get(2)?,
+            schedule:r.get(3)?, balance:r.get(4)?, pending_after:r.get(5)?, pending_accepted_at:r.get(6)?,
+            obligation:r.get(7)?, generation, ordinal:cursor }),
+    ).optional()?.ok_or(Preparing)?;
+    Ok(Some(entry))
+}
+
+pub(crate) fn advance(db: &Connection, key: &str, entry: &Entry) -> Result<()> {
+    // The exact effects of this head were included in the published successors.
+    // This runs in the same writer transaction as committing the slot and lease.
+    let moved = db.execute(
+        "UPDATE study_order_state SET cursor=cursor+1,basis=revision
+        WHERE singleton=1 AND head=?1 AND cursor=?2 AND day=?3",
+        (entry.generation, entry.ordinal, key),
+    )?;
+    ensure!(moved == 1, Preparing);
+    if let Some(balance) = entry.balance {
+        db.execute(
+            "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
+            (key, balance),
+        )?;
+    }
+    Ok(())
+}
+
+struct Pending {
+    entry: Entry,
+    after: i64,
+    review: i64,
+    intro: i64,
+}
+
+struct Input {
+    revision: i64,
+    key: String,
+    selected: i64,
+    last: Option<String>,
+    balance: i64,
+    reviews: i64,
+    introductions: i64,
+    lanes_ready: bool,
+    review: [VecDeque<Entry>; 2],
+    intro: [VecDeque<Entry>; 2],
+    pending: VecDeque<Pending>,
+}
+
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
+    Ok(Entry {
+        card: r.get(0)?,
+        kind: r.get(1)?,
+        availability: r.get(2)?,
+        schedule: r.get(3)?,
+        balance: None,
+        pending_after: None,
+        pending_accepted_at: None,
+        obligation: None,
+        generation: 0,
+        ordinal: 0,
+    })
+}
+
+fn charge_capture(row: &rusqlite::Row<'_>, remaining: &mut usize) -> Result<()> {
+    use rusqlite::types::ValueRef;
+
+    let bytes = |column| match row.get_ref(column) {
+        Ok(ValueRef::Text(value)) => Ok(value.len()),
+        _ => Err(anyhow::anyhow!("Invalid prepared Queue identity")),
+    };
+    let cost = std::mem::size_of::<Pending>() + bytes(0)? + bytes(1)?;
+    ensure!(
+        cost <= *remaining,
+        "Study order capture exceeds its byte budget"
+    );
+    *remaining -= cost;
+    Ok(())
+}
+
+fn read_lane(
+    db: &Connection,
+    day: &Day,
+    kind: &str,
+    review: bool,
+    remaining: &mut usize,
+) -> Result<VecDeque<Entry>> {
+    let (sql, generation) = if review {
+        (
+            "SELECT d.card_id,d.kind,p.availability_version,p.schedule_version
+          FROM daily_due d CROSS JOIN prepared_queue p ON p.card_id=d.card_id
+          WHERE d.day=?1 AND d.kind=?2 AND d.generation=?3 AND p.active=1 AND p.reserved=0
+            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
+            AND p.schedule_version=d.schedule_version ORDER BY d.ordinal LIMIT ?4",
+            day.due_head,
+        )
+    } else {
+        ("SELECT n.card_id,n.kind,p.availability_version,p.schedule_version
+          FROM daily_new n CROSS JOIN prepared_queue p ON p.card_id=n.card_id
+          WHERE n.day=?1 AND n.kind=?2 AND n.generation=?3 AND n.committed=0 AND n.waiting=0
+            AND p.active=1 AND p.reserved=0 AND p.due_at IS NULL
+            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
+            AND p.availability_version=n.availability_version ORDER BY n.ordinal,n.card_id LIMIT ?4",
+            Some(day.head(kind)))
+    };
+    let mut statement = db.prepare_cached(sql)?;
+    let mut rows = statement.query((&day.key, kind, generation, WINDOW + 1))?;
+    let mut entries = VecDeque::new();
+    while let Some(value) = rows.next()? {
+        charge_capture(value, remaining)?;
+        entries.push_back(row(value)?);
+    }
+    Ok(entries)
+}
+
+fn capture(
+    db: &Connection,
+    key: &str,
+    replacement: Option<LaneReplacement>,
+) -> Result<Option<Input>> {
+    if !queue_store::prepared(db)? {
+        return Ok(None);
+    }
+    let revision = db.query_row(
+        "SELECT revision FROM study_order_state WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let Some(mut day) = day(db, key)? else {
+        return Ok(None);
+    };
+    match replacement {
+        Some(LaneReplacement::Opening(head)) => day.opening_head = head,
+        Some(LaneReplacement::Due(head)) => day.due_head = Some(head),
+        None => {}
+    }
+    let work = ready_work(db, &day)?;
+    let (selected, last) = db.query_row(
+        "SELECT selected,last_kind FROM queue_state WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    // Charge text before copying it out of SQLite. All five streams share
+    // this budget, including alternate lane captures for rank publication.
+    let mut remaining = super::CAPTURE_BYTES - std::mem::size_of::<Input>() - key.len();
+    let mut pending_stmt = db.prepare_cached(
+        "SELECT q.card_id,q.kind,p.availability_version,p.schedule_version,q.available_after,
+          EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
+          EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
+            AND n.generation=CASE q.kind WHEN 'opening' THEN ?3 ELSE ?4 END
+            AND CASE q.kind WHEN 'opening' THEN ?5 ELSE ?6 END
+            AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id),
+          q.accepted_at,q.obligation
+         FROM queue_pending q INDEXED BY queue_pending_order
+         CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+         WHERE p.active=1 AND p.availability_version=q.availability
+           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
+         ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7",
+    )?;
+    let mut pending_rows = pending_stmt.query((
+        &day.key,
+        day.due_head,
+        day.opening_head,
+        day.tactic_head,
+        work.openings,
+        work.tactics,
+        WINDOW + 1,
+    ))?;
+    let mut pending = VecDeque::new();
+    while let Some(value) = pending_rows.next()? {
+        charge_capture(value, &mut remaining)?;
+        let mut entry = row(value)?;
+        entry.pending_after = value.get(4)?;
+        entry.pending_accepted_at = value.get(7)?;
+        entry.obligation = value.get(8)?;
+        pending.push_back(Pending {
+            entry,
+            after: value.get(4)?,
+            review: value.get(5)?,
+            intro: value.get(6)?,
+        });
+    }
+    Ok(Some(Input {
+        revision,
+        key: key.to_owned(),
+        selected,
+        last,
+        balance: day.mix_balance,
+        reviews: work.reviews,
+        introductions: work.introductions,
+        lanes_ready: day.due_head.is_some() && !work.openings_pending && !work.tactics_pending,
+        review: [
+            read_lane(db, &day, "opening", true, &mut remaining)?,
+            read_lane(db, &day, "tactic", true, &mut remaining)?,
+        ],
+        intro: [
+            if work.openings {
+                read_lane(db, &day, "opening", false, &mut remaining)?
+            } else {
+                VecDeque::new()
+            },
+            if work.tactics {
+                read_lane(db, &day, "tactic", false, &mut remaining)?
+            } else {
+                VecDeque::new()
+            },
+        ],
+        pending,
+    }))
+}
+
+impl Input {
+    fn pop_pending(&mut self) -> Option<Entry> {
+        self.pending.pop_front().map(|pending| {
+            self.reviews -= pending.review;
+            self.introductions -= pending.intro;
+            pending.entry
+        })
+    }
+
+    fn choose(&mut self, selected: i64) -> Option<Entry> {
+        if self
+            .pending
+            .front()
+            .is_some_and(|pending| pending.after <= selected)
+        {
+            return self.pop_pending();
+        }
+        let (preferred, balance) =
+            daily_plan::mix(&self.key, self.balance, self.reviews, self.introductions);
+        let first = usize::from(self.last.as_deref() == Some("opening"));
+        for group in [preferred, preferred.other()] {
+            let (lanes, count) = match group {
+                Group::Review => (&mut self.review, &mut self.reviews),
+                Group::Introduction => (&mut self.intro, &mut self.introductions),
+            };
+            for kind in [first, 1 - first] {
+                if let Some(mut entry) = lanes[kind].pop_front() {
+                    *count -= 1;
+                    self.balance = if group == preferred { balance } else { 0 };
+                    entry.balance = Some(self.balance);
+                    return Some(entry);
+                }
+            }
+        }
+        if self.lanes_ready {
+            self.pop_pending()
+        } else {
+            None
+        }
+    }
+
+    fn build(&mut self) -> (Vec<Entry>, bool) {
+        let mut entries = Vec::with_capacity(WINDOW);
+        while entries.len() < WINDOW {
+            let Some(entry) = self.choose(self.selected + entries.len() as i64) else {
+                return (entries, self.lanes_ready);
+            };
+            self.last = Some(entry.kind.clone());
+            entries.push(entry);
+        }
+        (entries, false)
+    }
+}
+
+fn needs_plan(db: &Connection, key: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT head IS NULL OR day IS NOT ?1 OR basis IS NOT revision
+             OR (cursor=size AND size=?2 AND complete=0)
+         FROM study_order_state WHERE singleton=1",
+        (key, WINDOW),
+        |row| row.get(0),
+    )?)
+}
+
+fn reserve(
+    db: &Connection,
+    key: &str,
+    replace_lane: bool,
+    forecast: bool,
+) -> Result<Option<(i64, i64)>> {
+    Ok(db
+        .query_row(
+            "UPDATE study_order_state
+         SET generation=generation+1,captured_revision=revision,
+           required_stage=CASE WHEN ?4 THEN required_stage ELSE generation+1 END,
+           forecast_stage=CASE WHEN ?4 THEN generation+1 ELSE forecast_stage END
+         WHERE singleton=1
+           AND (SELECT current_day FROM daily_clock)=?1
+           AND (?3 OR head IS NULL OR day IS NOT ?1 OR basis IS NOT revision
+              OR (cursor=size AND size=?2 AND complete=0))
+         RETURNING generation,revision",
+            (key, WINDOW, replace_lane, forecast),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn stage(db: &mut Connection, generation: i64, entries: &[Entry]) -> Result<()> {
+    let tx = db.transaction()?;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO study_order_entry VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        )?;
+        for (ordinal, entry) in entries.iter().enumerate() {
+            insert.execute(params![
+                generation,
+                ordinal,
+                entry.card,
+                entry.kind,
+                entry.availability,
+                entry.schedule,
+                entry.balance,
+                entry.pending_after,
+                entry.pending_accepted_at,
+                entry.obligation
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn publish(
+    db: &Connection,
+    generation: i64,
+    revision: i64,
+    selected: i64,
+    key: &str,
+    size: usize,
+    complete: bool,
+) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE study_order_state SET head=?1,basis=?2,day=?3,cursor=0,size=?4,complete=?5
+         WHERE singleton=1 AND (required_stage IS ?1 OR forecast_stage IS ?1) AND revision=?2
+         AND (SELECT current_day FROM daily_clock)=?3
+         AND (SELECT selected FROM queue_state WHERE singleton=1)=?6
+         AND (SELECT count(*) FROM study_order_entry WHERE generation=?1)=?4",
+        params![generation, revision, key, size, complete, selected],
+    )? == 1)
+}
+
+pub(super) fn prune(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM study_order_entry WHERE (generation,ordinal) IN (
+           SELECT generation,ordinal FROM study_order_entry
+           WHERE generation < (SELECT generation FROM study_order_state)
+             AND generation IS NOT (SELECT head FROM study_order_state)
+             AND generation IS NOT (SELECT required_stage FROM study_order_state)
+             AND generation IS NOT (SELECT forecast_stage FROM study_order_state)
+           ORDER BY generation,ordinal LIMIT ?1)",
+        [WINDOW],
+    )?;
+    Ok(())
+}
+
+pub(super) fn prepare(
+    db: &Connection,
+    preparation: Preparation<'_>,
+    key: &str,
+    read_deadline: Instant,
+    deadline: Instant,
+) -> Result<bool> {
+    if !needs_plan(db, key)? {
+        return Ok(false);
+    }
+    let reserve_key = key.to_owned();
+    let Some((generation, revision)) =
+        preparation.write(deadline, move |db| reserve(db, &reserve_key, false, false))?
+    else {
+        return Ok(false);
+    };
+    let tx = db.unchecked_transaction()?;
+    let input = capture(&tx, key, None)?;
+    tx.commit()?;
+    let Some(mut input) = input.filter(|input| input.revision == revision) else {
+        return Ok(false);
+    };
+    let (entries, complete) = input.build();
+    ensure!(Instant::now() < read_deadline, Preparing);
+    let size = entries.len();
+    let selected = input.selected;
+    preparation.write(deadline, move |db| stage(db, generation, &entries))?;
+    let key = key.to_owned();
+    preparation.write(deadline, move |db| {
+        if day_at(Utc::now().timestamp())? == key {
+            publish(db, generation, revision, selected, &key, size, complete)?;
+        }
+        prune(db)?;
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
+    let key = day_at(now)?;
+    let Some((generation, revision)) = reserve(db, &key, false, false)? else {
+        return Ok(());
+    };
+    let Some(mut input) = capture(db, &key, None)? else {
+        return Ok(());
+    };
+    assert_eq!(revision, input.revision);
+    let (entries, complete) = input.build();
+    stage(db, generation, &entries)?;
+    publish(
+        db,
+        generation,
+        input.revision,
+        input.selected,
+        &key,
+        entries.len(),
+        complete,
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LaneReplacement {
+    Opening(i64),
+    Due(i64),
+}
+
+pub(super) struct StagedOrder {
+    revision: i64,
+    selected: i64,
+    generation: i64,
+    size: usize,
+    complete: bool,
+    due_size: Option<(i64, i64)>,
+}
+
+impl StagedOrder {
+    pub(super) fn stage(
+        path: &std::path::Path,
+        preparation: Preparation<'_>,
+        key: &str,
+        replacement: LaneReplacement,
+        deadline: Instant,
+    ) -> Result<Option<Self>> {
+        let capture_deadline = deadline.min(Instant::now() + super::READ_BUDGET);
+        ensure!(Instant::now() < capture_deadline, Preparing);
+        let forecast = matches!(preparation, Preparation::Forecast(_));
+        let reserve_key = key.to_owned();
+        let Some((generation, revision)) = preparation.write(capture_deadline, move |db| {
+            reserve(db, &reserve_key, true, forecast)
+        })?
+        else {
+            return Ok(None);
+        };
+        let db = super::capture_before(path, capture_deadline, preparation.shutdown())?;
+        let tx = db.unchecked_transaction()?;
+        let input = capture(&tx, key, Some(replacement))?;
+        let due_size = if let LaneReplacement::Due(head) = replacement {
+            Some((head, staged_due_size(&tx, key, head)?))
+        } else {
+            None
+        };
+        tx.commit()?;
+        let Some(mut input) = input.filter(|input| input.revision == revision) else {
+            return Ok(None);
+        };
+        let (entries, complete) = input.build();
+        ensure!(Instant::now() < capture_deadline, Preparing);
+        let size = entries.len();
+        let selected = input.selected;
+        preparation.write(deadline, move |db| stage(db, generation, &entries))?;
+        Ok(Some(Self {
+            revision,
+            selected,
+            generation,
+            size,
+            complete,
+            due_size,
+        }))
+    }
+
+    pub(super) fn current(&self, db: &Connection, key: &str) -> Result<bool> {
+        if let Some((generation, captured)) = self.due_size
+            && staged_due_size(db, key, generation)? != captured
+        {
+            return Ok(false);
+        }
+        Ok(db.query_row(
+            "SELECT (required_stage IS ?1 OR forecast_stage IS ?1) AND revision=?2 AND
+                (SELECT selected FROM queue_state WHERE singleton=1)=?3
+             FROM study_order_state WHERE singleton=1",
+            (self.generation, self.revision, self.selected),
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(super) fn activate(&self, db: &Connection, key: &str) -> Result<()> {
+        let revision = db.query_row(
+            "SELECT revision FROM study_order_state WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            publish(
+                db,
+                self.generation,
+                revision,
+                self.selected,
+                key,
+                self.size,
+                self.complete
+            )?,
+            Preparing
+        );
+        Ok(())
+    }
+}
+
+fn staged_due_size(db: &Connection, key: &str, generation: i64) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT remaining FROM daily_due_size WHERE day=?1 AND generation=?2),0)",
+        (key, generation),
+        |row| row.get(0),
+    )?)
+}
+
+#[cfg(test)]
+pub(super) fn peek_test(db: &Connection, now: i64) -> Result<Option<(String, String)>> {
+    let key = day_at(now)?;
+    let Some(mut input) = capture(db, &key, None)? else {
+        return Err(Preparing.into());
+    };
+    let selected = input.selected;
+    let Some(entry) = input.choose(selected) else {
+        ensure!(input.lanes_ready, Preparing);
+        return Ok(None);
+    };
+    Ok(Some((entry.card, entry.kind)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+
+    #[test]
+    fn changed_membership_between_capture_and_publication_rejects_stale_rows() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut db = Database::init(&temp.path().join("queue.db"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        let (generation, revision) = reserve(&db, &key, true, false)?.unwrap();
+        let mut input = capture(&db, &key, None)?.unwrap();
+        let (entries, complete) = input.build();
+        stage(&mut db, generation, &entries)?;
+        db.execute("UPDATE new_opening_settings SET paused=1", [])?;
+        db.execute("UPDATE new_opening_settings SET paused=0", [])?;
+        assert!(!publish(
+            &db,
+            generation,
+            revision,
+            input.selected,
+            &key,
+            entries.len(),
+            complete
+        )?);
+        assert!(head(&db, &key).unwrap_err().is::<Preparing>());
+        prepare_test(&mut db, now)?;
+        assert!(head(&db, &key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reserving_optional_rank_leaves_required_order_publishable() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut db = Database::init(&temp.path().join("queue.db"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        let (required, revision) = reserve(&db, &key, true, false)?.unwrap();
+        let mut input = capture(&db, &key, None)?.unwrap();
+        let (entries, complete) = input.build();
+        let (forecast, _) = reserve(&db, &key, true, true)?.unwrap();
+        assert_ne!(required, forecast);
+        stage(&mut db, required, &entries)?;
+        assert!(publish(
+            &db,
+            required,
+            revision,
+            input.selected,
+            &key,
+            entries.len(),
+            complete
+        )?);
+        assert!(head(&db, &key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_replacement_capture_does_not_reserve_either_stage() -> Result<()> {
+        let writer = crate::writer::Writer::start(Connection::open_in_memory()?, None)?;
+        let (_running, stop) = tokio::sync::watch::channel(false);
+        for (replacement, preparation) in [
+            (LaneReplacement::Opening(1), Preparation::Forecast(&writer)),
+            (
+                LaneReplacement::Due(1),
+                Preparation::Required(&writer, &stop),
+            ),
+        ] {
+            let result = StagedOrder::stage(
+                std::path::Path::new("unavailable"),
+                preparation,
+                "2000-01-01",
+                replacement,
+                Instant::now(),
+            );
+            assert!(result.err().expect("expired capture").is::<Preparing>());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn variable_width_queue_rows_share_the_capture_budget() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let mut statement =
+            db.prepare("SELECT 'known-id', 'tactic' UNION ALL SELECT 'next-id', 'opening'")?;
+        let mut rows = statement.query([])?;
+        let mut remaining = std::mem::size_of::<Pending>() + "known-id".len() + "tactic".len();
+        charge_capture(rows.next()?.unwrap(), &mut remaining)?;
+        assert_eq!(remaining, 0);
+        assert!(charge_capture(rows.next()?.unwrap(), &mut remaining).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_window_refills_without_returning_false_empty() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut db = Database::init(&temp.path().join("queue.db"))?;
+        let now = Utc::now().timestamp();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<=?1)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             SELECT printf('card%05d',i),'tactic','Due','white',?2,printf('card%05d',i),'[\"e2e4\"]'
+             FROM n",
+            (WINDOW, crate::chess::fen(&crate::chess::position("")?)),
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,?1,?1 FROM cards",
+            [now - 1],
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        for index in 1..=WINDOW {
+            let selection = queue_store::select(&db, now)?.unwrap();
+            assert_eq!(selection.card, format!("card{index:05}"));
+            queue_store::finish(&db, selection.work, true, now)?;
+        }
+        assert!(queue_store::select(&db, now).unwrap_err().is::<Preparing>());
+        prepare_test(&mut db, now)?;
+        prune(&db)?;
+        let retained: usize =
+            db.query_row("SELECT count(*) FROM study_order_entry", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(retained, 1, "one cleanup turn must reclaim the old window");
+        let selection = queue_store::select(&db, now)?.unwrap();
+        assert_eq!(selection.card, format!("card{:05}", WINDOW + 1));
+        queue_store::finish(&db, selection.work, true, now)?;
+        assert!(queue_store::select(&db, now)?.is_none());
+        Ok(())
+    }
+}

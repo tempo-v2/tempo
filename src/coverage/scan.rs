@@ -115,7 +115,7 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
     let mut input = serde_json::to_vec(scan)?;
     input.pop(); // Extend the serialized scan object with its card array.
     input.extend_from_slice(br#","cards":["#);
-    let mut query=tx.prepare("SELECT id,fen,answers,quarantined FROM cards WHERE kind='opening' AND opening_retired=0 AND repertoire_id=?1 AND color=?2")?;
+    let mut query=tx.prepare("SELECT id,fen,answers,quarantined FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2")?;
     let mut rows = query.query((&scan.repertoire, &scan.color))?;
     while let Some(row) = rows.next()? {
         life.check()?;
@@ -211,7 +211,8 @@ fn run(
     command
         .arg("-c")
         .arg(include_str!("../../tools/coverage.py"))
-        .arg(&root);
+        .arg(&root)
+        .arg(crate::coverage::saved::CONTRACT);
     let runtime = tokio::runtime::Handle::current();
     // The service reactor can stop after the client disconnects during shutdown.
     // Keep a process driver alive until this physical worker reaps its child.
@@ -232,7 +233,7 @@ fn run(
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
             revision(&tx, &scan.repertoire)? == expected,
-            crate::gap_edit::Stale
+            crate::catalog::Stale
         );
         let before = tx.total_changes();
         if tx.execute(

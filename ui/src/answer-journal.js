@@ -57,40 +57,90 @@ export function answerPayload(intent) {
   return { dataset: intent.dataset, attempt: intent.attempt, played };
 }
 
-function identity(intent) {
+export function answerKey(intent) {
   const { dataset, attempt, played } = answerPayload(intent);
   return [dataset, attempt, played ?? "reveal"];
 }
 
-export function saveAnswer(intent) {
-  const key = identity(intent);
-  return journal(["pending"], "readwrite", (tx) => tx.objectStore("pending").put(intent, key));
+export class SavedStudyDecision extends Error {
+  constructor() {
+    super("A command for this Study decision is already saved. Retry to recover it.");
+  }
+}
+
+// Decide inside the same transaction that saves the command. Another tab may
+// have journaled a different move after this tab read the issued board.
+export function admitStudyDecision(store, prefix, key, admit) {
+  const match = store.getAllKeys(journalRange(prefix), 1);
+  match.onsuccess = () => {
+    const [existing] = match.result;
+    if (!existing) {
+      admit();
+    } else if (indexedDB.cmp(existing, key) === 0) {
+      const retained = store.get(existing);
+      retained.onsuccess = () => admit(retained.result);
+    }
+  };
+}
+
+export async function saveAnswer(intent) {
+  const key = answerKey(intent);
+  let saved;
+  await journal(["pending"], "readwrite", tx => {
+    const store = tx.objectStore("pending");
+    admitStudyDecision(store, key.slice(0, 2), key, retained => {
+      if (!retained) store.put(intent, key);
+      saved = retained ?? intent;
+    });
+  });
+  if (!saved) throw new SavedStudyDecision();
+  return saved;
+}
+
+export function hasPendingAnswer(intent) {
+  return journal(["pending"], "readonly", tx => tx.objectStore("pending").getKey(answerKey(intent)))
+    .then(key => key !== undefined);
 }
 
 export function resolveAnswer(intent) {
-  const key = identity(intent);
+  const key = answerKey(intent);
   return journal(["pending"], "readwrite", (tx) => tx.objectStore("pending").delete(key));
 }
 
-export function nextSavedAnswer(after) {
-  return journal(["pending"], "readonly", (tx) =>
-    tx.objectStore("pending").getAll(after ? IDBKeyRange.lowerBound(identity(after), true) : null, 1)
-  ).then(([intent]) => intent);
+function journalRange(prefix, after) {
+  return IDBKeyRange.bound(after ?? prefix, [...prefix, []], Boolean(after), true);
 }
 
-export async function importPredecessorAnswer() {
+export function nextSavedAnswer(dataset, after, attempt) {
+  const prefix = attempt === undefined ? [dataset] : [dataset, attempt];
+  return journal(["pending"], "readonly", tx => tx.objectStore("pending").getAll(
+    journalRange(prefix, after && answerKey(after)), 1
+  )).then(([intent]) => intent);
+}
+
+export async function importPredecessorAnswer(dataset, attempt, beforeInspect) {
   const raw = localStorage.getItem(predecessorKey);
   if (!raw) return;
   // Read only. An older tab could write a new scalar while this transaction runs.
-  const intent = answerIntent(JSON.parse(raw));
-  const key = identity(intent);
+  let previous;
+  try { previous = JSON.parse(raw); }
+  catch (error) {
+    if (attempt === undefined) throw error;
+    return;
+  }
+  if (previous?.dataset !== dataset || (attempt !== undefined && previous.attempt !== attempt)) return;
+  const intent = answerIntent(previous);
+  const key = answerKey(intent);
   await journal(["pending", "metadata"], "readwrite", (tx) => {
     const metadata = tx.objectStore("metadata");
     const previous = metadata.get(predecessorKey);
     previous.onsuccess = () => {
-      if (previous.result === raw) return;
-      tx.objectStore("pending").put(intent, key);
-      metadata.put(raw, predecessorKey);
+      if (previous.result === raw || beforeInspect && !beforeInspect()) return;
+      const store = tx.objectStore("pending");
+      admitStudyDecision(store, key.slice(0, 2), key, retained => {
+        if (!retained) store.put(intent, key);
+        metadata.put(raw, predecessorKey);
+      });
     };
   });
 }
@@ -104,7 +154,7 @@ const openingSettledPrefix = "opening-line-settled-v1";
 // Study retains closed runs and allocates increasing run IDs within a dataset.
 const compareOpeningLeaves = (a, b) => a.run - b.run || a.revision - b.revision;
 
-function openingKey(intent) {
+export function openingKey(intent) {
   const { dataset, run, revision, action } = intent;
   if (typeof dataset !== "string" || !dataset || !Number.isSafeInteger(run) || run < 1 ||
       !Number.isSafeInteger(revision) || revision < 0 ||
@@ -121,38 +171,55 @@ export async function saveOpeningAction(entry) {
   if (!["play", "reveal", "advance", "replay", "leave"].includes(intent.action.kind)) {
     throw new Error("The opening command is unsupported.");
   }
-  if (intent.action.kind !== "leave") {
-    await journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").put(entry, key));
-    return "pending";
-  }
-  let status = "settled";
+  const prefix = key.slice(0, 4);
+  let status;
+  let saved = entry;
   await journal(["metadata"], "readwrite", tx => {
     const store = tx.objectStore("metadata");
+    const save = () => admitStudyDecision(store, prefix, key, retained => {
+      if (!retained) store.put(entry, key);
+      saved = retained ?? entry;
+      status = "pending";
+    });
+    if (intent.action.kind !== "leave") {
+      save();
+      return;
+    }
     const settled = store.get([openingSettledPrefix, intent.dataset]);
     const handoff = store.get([openingNextPrefix, intent.dataset]);
     handoff.onsuccess = () => {
-      if (settled.result && compareOpeningLeaves(intent, settled.result) <= 0) return;
-      const order = handoff.result ? compareOpeningLeaves(intent, handoff.result) : 1;
-      if (order <= 0) {
-        if (order === 0) status = "handoff";
+      if (settled.result && compareOpeningLeaves(intent, settled.result) <= 0) {
+        status = "settled";
         return;
       }
-      store.put(entry, key);
-      status = "pending";
+      const order = handoff.result ? compareOpeningLeaves(intent, handoff.result) : 1;
+      if (order <= 0) {
+        status = order === 0 ? "handoff" : "settled";
+        return;
+      }
+      save();
     };
   });
-  return status;
+  if (!status) throw new SavedStudyDecision();
+  return { status, saved };
+}
+
+export function hasPendingOpeningAction(intent) {
+  return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getKey(openingKey(intent)))
+    .then(key => key !== undefined);
 }
 
 export function resolveOpeningAction(intent) {
   return journal(["metadata"], "readwrite", tx => tx.objectStore("metadata").delete(openingKey(intent)));
 }
 
-export function nextOpeningAction(after) {
-  const lower = after ? openingKey(after.intent) : [openingPrefix];
+export function nextOpeningAction(dataset, after, decision) {
+  const prefix = decision
+    ? [openingPrefix, dataset, decision.run, decision.revision]
+    : [openingPrefix, dataset];
   return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getAll(
-    IDBKeyRange.bound(lower, [openingPrefix, []], Boolean(after), true), 1
-  )).then(([intent]) => intent);
+    journalRange(prefix, after && openingKey(after.intent)), 1
+  )).then(([entry]) => entry);
 }
 
 export async function hasPendingOpeningLeave(intent) {
@@ -201,10 +268,9 @@ export async function acknowledgeOpeningLeave(intent) {
   return hasHandoff;
 }
 
-export function savedOpeningLeave() {
-  return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").getAll(
-    IDBKeyRange.bound([openingNextPrefix], [openingNextPrefix, []], false, true), 1
-  )).then(([leave]) => leave);
+export function savedOpeningLeave(dataset) {
+  return journal(["metadata"], "readonly", tx =>
+    tx.objectStore("metadata").get([openingNextPrefix, dataset]));
 }
 
 export async function hasOpeningLeave(leave) {

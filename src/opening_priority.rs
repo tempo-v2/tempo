@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
-    time::Instant,
 };
 
 const ACTIVE: &str = "('preparing','pending','blocked')";
@@ -494,14 +493,19 @@ impl Resolver {
         frame.next_parent = 0;
     }
 
-    pub fn resume(&mut self, root: &str, graph: &Graph<'_>, deadline: Instant) -> Resolution {
+    pub fn resume(
+        &mut self,
+        root: &str,
+        graph: &Graph<'_>,
+        stopped: impl Fn() -> bool,
+    ) -> Resolution {
         if self.stack.is_empty()
             && let Err(reason) = self.enter(root, graph)
         {
             return Resolution::Blocked(reason);
         }
         loop {
-            if Instant::now() >= deadline {
+            if stopped() {
                 return Resolution::More;
             }
             let frame = self.stack.last_mut().unwrap();

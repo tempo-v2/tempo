@@ -443,10 +443,12 @@ pub struct Batch {
     through: usize,
     bytes: Vec<u8>,
     report: Report,
+    prefixes: games::miss_counts::Prefixes,
 }
 
 impl Batch {
     pub fn decode(
+        db: &Connection,
         job: i64,
         claim: Claim,
         file: String,
@@ -488,7 +490,15 @@ impl Batch {
             "invalid saved comparison counts"
         );
         let through = (before + MAX_FINDINGS_PER_APPLY).min(report.decisions.len());
+        let prefixes = games::miss_counts::prefixes(
+            db,
+            &claim.pair.game,
+            report.decisions[before..through].iter().filter_map(|d| {
+                matches!(d.outcome, RepertoireOutcome::Differed { .. }).then_some(d.ply)
+            }),
+        )?;
         Ok(Batch {
+            prefixes,
             job,
             claim,
             file,
@@ -543,6 +553,7 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
                     played: &decision.played.uci,
                     detector_version: REPERTOIRE_VERSION,
                 },
+                &batch.prefixes,
             )?;
         }
     }
@@ -635,10 +646,12 @@ impl std::error::Error for MissError {}
 
 pub fn check_miss_basis(db: &Connection, pair: &Pair, expected: MissBasis) -> Result<String> {
     let color = games::archived_learner_color(db, &pair.game)?.ok_or(MissError::InvalidScope)?;
-    ensure!(
-        catalog::repertoire(db, &pair.repertoire, &color)?.is_some(),
-        MissError::InvalidScope
-    );
+    if let Err(error) = catalog::existing_repertoire(db, &pair.repertoire, &color) {
+        if error.is::<catalog::MissingRepertoire>() {
+            return Err(MissError::InvalidScope.into());
+        }
+        return Err(error);
+    }
     let revision = catalog::authored_reply_revision(db, &pair.repertoire)?;
     let current = db
         .query_row(

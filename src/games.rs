@@ -1,3 +1,5 @@
+pub(crate) mod fork_review;
+pub(crate) mod miss_counts;
 use crate::{
     chess::{self, Pgn, Route},
     game_ir::Mainline,
@@ -23,6 +25,8 @@ pub struct Game {
 
 /// Source links and display facts are retained alongside the authoritative game.
 pub struct Candidate {
+    learner_rating: Option<u16>,
+    time_control: Option<(u32, u32)>,
     pub game: Game,
     source_url: Option<String>,
     played_on: Option<String>,
@@ -176,7 +180,21 @@ pub fn archive_game(pgn: Pgn, username: &str) -> Result<Candidate> {
         .get("UTCDate")
         .or_else(|| pgn.tags.get("Date"))
         .cloned();
+    let learner_rating = pgn
+        .tags
+        .get(if plays_white { "WhiteElo" } else { "BlackElo" })
+        .and_then(|value| value.parse().ok())
+        .filter(|rating| (1..4000).contains(rating));
+    let time_control = pgn.tags.get("TimeControl").and_then(|value| {
+        let (base, increment) = value.split_once('+').unwrap_or((value.as_str(), "0"));
+        let base: u32 = base.parse().ok()?;
+        let increment = increment.parse().ok()?;
+        (base <= 86400 && increment <= 3600 && (base > 0 || increment > 0))
+            .then_some((base, increment))
+    });
     Ok(Candidate {
+        learner_rating,
+        time_control,
         game: Game {
             id: format!("{:032x}", rand::random::<u128>()),
             mainline: Mainline::validate(&pgn.main)?,
@@ -243,6 +261,8 @@ pub fn archive(db: &Connection, after: &str, limit: usize) -> Result<Vec<Replay>
     while let Some(row) = rows.next()? {
         replays.push(
             Candidate {
+                learner_rating: None,
+                time_control: None,
                 game: decode(stored(row)?)?,
                 source_url: row.get(7)?,
                 played_on: row.get(8)?,
@@ -257,6 +277,16 @@ pub fn read(db: &Connection, id: &str) -> Result<Game> {
     read_fields(db, id, FIELDS)
 }
 
+/// Chess facts required for an addressed whole-book comparison.
+pub fn book_game(db: &Connection, id: &str) -> Result<(Mainline, Color)> {
+    let (ir, learner): (Vec<u8>, String) = db.query_row(
+        "SELECT game_ir, learner_color FROM games WHERE id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((Mainline::decode(&ir)?, color(&learner)?))
+}
+
 pub fn archived_learner_color(db: &Connection, id: &str) -> Result<Option<String>> {
     Ok(db
         .query_row("SELECT learner_color FROM games WHERE id=?1", [id], |row| {
@@ -268,6 +298,12 @@ pub fn archived_learner_color(db: &Connection, id: &str) -> Result<Option<String
 #[derive(Serialize)]
 pub struct MissOrigin {
     pub source_url: Option<String>,
+    #[serde(flatten)]
+    pub chronology: MissChronology,
+}
+
+#[derive(Serialize)]
+pub struct MissChronology {
     pub source_date: Option<String>,
     pub source_time: Option<String>,
     pub precision: Option<&'static str>,
@@ -276,38 +312,75 @@ pub struct MissOrigin {
 
 /// Read only archived chronology and provenance. The date may be only a PGN date.
 pub fn miss_origin(db: &Connection, id: &str) -> Result<MissOrigin> {
-    let (source_url, played_on, occurrence): (Option<String>, Option<String>, String) = db
-        .query_row(
-            &format!("SELECT {DISPLAY_FIELDS},occurrence FROM games WHERE id=?1"),
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-    let Occurrence([utc, time, date, _]) = serde_json::from_str(&occurrence)?;
+    let (source_url, played_on, utc, time, date) = db.query_row(
+        &format!(
+            "SELECT {DISPLAY_FIELDS},json_extract(occurrence,'$[0]'),
+                 json_extract(occurrence,'$[1]'),json_extract(occurrence,'$[2]')
+             FROM games WHERE id=?1"
+        ),
+        [id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    Ok(MissOrigin {
+        source_url,
+        chronology: miss_chronology(played_on, utc, time, date),
+    })
+}
+
+/// Read the archived source date for cue refresh.
+pub fn archived_source_day(db: &Connection, id: &str) -> Result<Option<NaiveDate>> {
+    let (played_on, utc, date): (Option<String>, Option<String>, Option<String>) = db.query_row(
+        "SELECT substr(played_on,1,64),json_extract(occurrence,'$[0]'),
+                json_extract(occurrence,'$[2]') FROM games WHERE id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(match utc.or(date) {
+        Some(day) => day.parse().ok(),
+        None => archived_display_date(played_on.as_deref()),
+    })
+}
+
+fn archived_display_date(played_on: Option<&str>) -> Option<NaiveDate> {
+    let played_on = played_on?;
+    NaiveDate::parse_from_str(played_on, "%Y.%m.%d")
+        .or_else(|_| NaiveDate::parse_from_str(played_on, "%Y-%m-%d"))
+        .ok()
+}
+
+fn miss_chronology(
+    played_on: Option<String>,
+    utc: Option<String>,
+    time: Option<String>,
+    date: Option<String>,
+) -> MissChronology {
     let (source_date, source_time, origin) = if let Some(utc) = utc {
         (Some(utc), time, "pgn_utc_date")
     } else if let Some(date) = date {
         (Some(date), None, "pgn_date")
     } else {
-        let parsed = played_on.as_deref().and_then(|value| {
-            NaiveDate::parse_from_str(value, "%Y.%m.%d")
-                .or_else(|_| NaiveDate::parse_from_str(value, "%Y-%m-%d"))
-                .ok()
-                .map(|date| date.to_string())
-        });
-        (parsed, None, "archive_display")
+        let day = archived_display_date(played_on.as_deref()).map(|date| date.to_string());
+        (day, None, "archive_display")
     };
     let precision = if source_time.is_some() {
         Some("second")
     } else {
         source_date.as_ref().map(|_| "date")
     };
-    Ok(MissOrigin {
-        source_url,
+    MissChronology {
         source_date,
         source_time,
         precision,
         origin,
-    })
+    }
 }
 
 pub fn learner_color(db: &Connection, id: &str) -> Result<String> {
@@ -326,8 +399,27 @@ fn read_fields(db: &Connection, id: &str, fields: &str) -> Result<Game> {
     decode(row)
 }
 
-pub fn replay(db: &Connection, id: &str) -> Result<Replay> {
+#[derive(Debug)]
+pub(crate) struct DatasetChanged;
+
+impl std::fmt::Display for DatasetChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The game archive changed. Reloading archive context.")
+    }
+}
+
+impl std::error::Error for DatasetChanged {}
+
+#[derive(Deserialize)]
+pub(crate) struct ReplayQuery {
+    pub(crate) dataset: Option<String>,
+}
+
+pub fn replay(db: &Connection, id: &str, query: ReplayQuery) -> Result<Replay> {
     let snapshot = db.unchecked_transaction()?;
+    if let Some(dataset) = query.dataset {
+        ensure!(crate::db::dataset(&snapshot)? == dataset, DatasetChanged);
+    }
     let game = read_fields(&snapshot, id, BROWSE_FIELDS)?;
     let (source_url, played_on) = snapshot.query_row(
         &format!("SELECT {DISPLAY_FIELDS} FROM games WHERE id=?1"),
@@ -336,11 +428,57 @@ pub fn replay(db: &Connection, id: &str) -> Result<Replay> {
     )?;
     snapshot.commit()?;
     Ok(Candidate {
+        learner_rating: None,
+        time_control: None,
         game,
         source_url,
         played_on,
     }
     .replay())
+}
+
+#[derive(Clone, Copy)]
+pub enum ImportSource {
+    Pgn,
+    ChessCom,
+    Lichess,
+}
+
+pub fn record_import(
+    db: &Connection,
+    id: &str,
+    candidate: &Candidate,
+    source: ImportSource,
+) -> Result<()> {
+    let source = match source {
+        ImportSource::Pgn => "pgn",
+        ImportSource::ChessCom => "chesscom",
+        ImportSource::Lichess => "lichess",
+    };
+    let time_class = candidate
+        .time_control
+        .map(|(base, increment)| match base + 40 * increment {
+            0..=179 => "bullet",
+            180..=479 => "blitz",
+            480..=1499 => "rapid",
+            _ => "classical",
+        });
+    let clock = candidate
+        .time_control
+        .map(|(base, increment)| format!("{base}+{increment}"));
+    db.execute(
+        "INSERT INTO game_import_details(game_id,source,learner_rating,time_class,time_control)
+         VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(game_id) DO UPDATE SET
+           source=coalesce(source,excluded.source),
+           learner_rating=coalesce(learner_rating,excluded.learner_rating),
+           time_class=coalesce(time_class,excluded.time_class),
+           time_control=coalesce(time_control,excluded.time_control)
+         WHERE source IS NULL OR (learner_rating IS NULL AND excluded.learner_rating IS NOT NULL)
+           OR (time_control IS NULL AND excluded.time_control IS NOT NULL)",
+        params![id, source, candidate.learner_rating, time_class, clock],
+    )?;
+    Ok(())
 }
 
 pub enum Acceptance {
@@ -462,12 +600,6 @@ pub fn accept_game(db: &Connection, candidate: &Candidate) -> Result<Acceptance>
         &game.occurrence,
     )?;
     Ok(Acceptance::Added(game.id.clone()))
-}
-
-/// Used only by predecessor migrations before the archive table is converted.
-pub(crate) fn legacy_route(db: &Connection, id: &str) -> Result<Route> {
-    let route: String = db.query_row("SELECT route FROM games WHERE id=?1", [id], |r| r.get(0))?;
-    Ok(serde_json::from_str(&route)?)
 }
 
 pub(crate) fn upgrade(db: &Connection) -> Result<()> {

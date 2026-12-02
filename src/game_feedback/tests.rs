@@ -89,7 +89,7 @@ fn make_batch(
     bytes: Vec<u8>,
 ) -> Result<Batch> {
     assert_eq!(job_store::next(db, None)?.unwrap().id, job);
-    Batch::decode(job, claim(db, job)?, file.into(), before, bytes)
+    Batch::decode(db, job, claim(db, job)?, file.into(), before, bytes)
 }
 
 fn complete(db: &mut Connection, pair: &Pair) -> Result<View> {
@@ -143,6 +143,34 @@ fn scores_occurrences_and_keeps_repertoires_separate() -> Result<()> {
     };
     let view = complete(&mut db, &pair)?;
     assert!(view.status.current);
+    let basis = db.query_row(
+        "SELECT completed_generation,repertoire_revision,comparator_version FROM repertoire_feedback
+         WHERE game_id=?1 AND repertoire_id=?2",
+        (&pair.game, &pair.repertoire),
+        |row| Ok(MissBasis {
+            report_generation: row.get(0)?,
+            repertoire_revision: row.get(1)?,
+            comparator_version: row.get(2)?,
+        }),
+    )?;
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|ctx: AuthContext| match ctx.action {
+        AuthAction::Read {
+            table_name: "repertoire_choices",
+            column_name: "example_line" | "name_revision",
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    assert!(
+        catalog::repertoire(&db, &pair.repertoire, "white").is_err(),
+        "The former repertoire label read fails under the acceptance permission check"
+    );
+    let validated = check_miss_basis(&db, &pair, basis);
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(
+        validated?, "white",
+        "Accepting a Games miss does not need the repertoire name"
+    );
     let report = view.report.unwrap();
     assert_eq!(
         (report.followed, report.differed, report.unassessed),
@@ -499,6 +527,7 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
         } => Authorization::Deny,
         _ => Authorization::Allow,
     }));
+    crate::daily_store::order::prepare_test(&mut db, chrono::Utc::now().timestamp())?;
     let after = matches!(first.activity, crate::study::Activity::SingleAnswer { .. })
         .then_some(first.attempt);
     let second = review::next(
@@ -610,5 +639,106 @@ fn coalesces_before_admission_and_keeps_import_capacity_separate() -> Result<()>
         }),
         &crate::jobs::Admission::Enabled,
     )?;
+    Ok(())
+}
+
+#[test]
+fn drill_signal_requires_exact_route_and_current_reply_including_backfill() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut db = Database::init(&temp.path().join("drill"))?;
+    let pair = Pair {
+        game: game(&db, "1. Nf3 Nf6 2. g3 g6 3. d4")?,
+        repertoire: opening(
+            &db,
+            "Flank",
+            "white",
+            &["g1f3", "g8f6", "g2g3", "g7g6", "f1g2"],
+        )?,
+    };
+    let job = start(&mut db, &pair)?;
+    let bytes = seal(&mut db, &pair, job, "prefix")?;
+    let batch = make_batch(&mut db, job, "prefix", 0, bytes)?;
+    // Controlled negative: attempt the former archive-payload read during aggregate apply.
+    db.execute_batch(
+        "CREATE TEMP TRIGGER probe_archive_access BEFORE INSERT ON drill_game_misses
+        BEGIN SELECT game_ir FROM games LIMIT 1; END;",
+    )?;
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read {
+            table_name: "games",
+            column_name: "game_ir",
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    let error = apply(&mut db, &batch).unwrap_err();
+    assert!(error.to_string().contains("prohibited"), "{error}");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM mismatches", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    db.execute_batch("DROP TRIGGER probe_archive_access")?;
+    apply(&mut db, &batch)?;
+    assert!(apply(&mut db, &batch).is_err());
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    db.execute(
+        "INSERT INTO learning SELECT id,1,1,1,2 FROM active_cards WHERE repertoire_id=?1",
+        [&pair.repertoire],
+    )?;
+    let matching = ["g1f3", "g8f6", "g2g3"].map(String::from);
+    let transposed = ["g2g3", "g8f6", "g1f3"].map(String::from);
+    let count = |db: &Connection, prefix: &[String]| -> Result<u64> {
+        use crate::drill_routes::{self, RootPage};
+        let root = match drill_routes::root_page(db, &pair.repertoire, "white", None)? {
+            RootPage::Done(Some(root)) => root,
+            RootPage::Done(None) => return Ok(0),
+            RootPage::More(_) => anyhow::bail!("expected one authored root"),
+        };
+        let choices = drill_routes::moves(db, &pair.repertoire, &root, &matching)?;
+        let Some(reply) = choices.into_iter().find(|movement| movement.uci == "g7g6") else {
+            return Ok(0);
+        };
+        crate::drill_signals::branches(db, &pair.repertoire, &root.fen, prefix, &[reply])?[0]
+            .misses
+            .context("fixture Games counts must be available")
+    };
+    assert_eq!(count(&db, &matching)?, 1);
+    assert_eq!(count(&db, &transposed)?, 0);
+    // Recompare this archived game after an independent edit of the repertoire.
+    db.execute(
+        "UPDATE cards SET answers=answers WHERE repertoire_id=?1",
+        [&pair.repertoire],
+    )?;
+    complete(&mut db, &pair)?;
+    assert_eq!(count(&db, &matching)?, 1);
+    db.execute_batch("DROP TABLE drill_game_misses")?;
+    games::miss_counts::upgrade(&db)?;
+    assert_eq!(count(&db, &matching)?, 1);
+    assert_eq!(count(&db, &transposed)?, 0);
+    let version = chess::id(&["answer-v1", "f1g2"]);
+    db.execute(
+        "UPDATE cards SET opening_retired=1 WHERE repertoire_id=?1 AND answer_version=?2",
+        (&pair.repertoire, &version),
+    )?;
+    assert_eq!(count(&db, &matching)?, 0);
+    db.execute(
+        "UPDATE cards SET opening_retired=0 WHERE repertoire_id=?1 AND answer_version=?2",
+        (&pair.repertoire, &version),
+    )?;
+    assert_eq!(count(&db, &matching)?, 1);
+    change_expected_move(&db, &pair.repertoire, "f1g2", "d2d4")?;
+    assert_eq!(count(&db, &matching)?, 0);
+    let root_fen = chess::fen(&chess::position("")?);
+    let prefix = games::miss_counts::prefix_key(&root_fen, &matching);
+    let new_version = chess::id(&["answer-v1", "d2d4"]);
+    assert_eq!(
+        games::miss_counts::count(&db, &pair.repertoire, &prefix, "g7g6", &new_version)?,
+        0
+    );
+    assert_eq!(
+        games::miss_counts::count(&db, &pair.repertoire, &prefix, "g7g6", &version)?,
+        1
+    );
     Ok(())
 }

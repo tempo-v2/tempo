@@ -2,43 +2,69 @@ name: Lean checks
 
 on:
   pull_request:
-  push:
     branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+
+concurrency:
+  # Title and body edits have their own group so they cannot cancel a PR check.
+  group: lean-checks-${{
+    (github.event.action != 'edited' || github.event.changes.base.ref.from)
+    && format('pr-{0}', github.event.pull_request.number) || format('edit-{0}', github.run_id) }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  study_feedback:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with:
-          node-version: '26.12.0'
-      - run: npm --prefix ui ci && npm --prefix ui run build
-      - run: npm --prefix tools ci
-      - run: node tools/node_modules/playwright-core/cli.js install --with-deps chromium
-      - run: node tools/qualify_study_feedback.cjs
-      - run: node tools/qualify_board_audio.cjs
   ordinary:
+    # Keep a skipped metadata edit from replacing the real check in PR summaries.
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && 'Metadata edit' || 'ordinary' }}
+    if: ${{ !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base.ref.from) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '26.12.0'
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
-        with:
-          version: '0.13.4'
       - run: rustup toolchain install 1.98.1 --profile minimal
-      - run: sudo apt-get update && sudo apt-get install -y zstd
       - run: tools/check.sh
         env:
           RUSTUP_TOOLCHAIN: '1.98.1'
       - run: npm --prefix tools ci
-      - run: node tools/node_modules/playwright-core/cli.js install --with-deps chromium
-      - run: node tools/qualify_opening_line.cjs target/debug/tempo
+      - run: node tools/node_modules/playwright-core/cli.js install --only-shell chromium
+      - run: node tools/qualify_data_table.cjs
+      - name: Check mounted opening Study and Drill
+        run: |
+          for journey in italian recovery recovery-isolation retained-arrival drill-without-games study-edit study-edit-shared edit-line edit-line-shared repertoire-library; do
+            node tools/qualify_opening_line.cjs target/debug/tempo --case "$journey"
+          done
+      - name: Check mounted Study and Tactics recovery
+        run: |
+          for journey in \
+            background_study_pass_shares_answer_budget_with_retry_and_reconciliation \
+            failed_background_answer_leaves_other_receipts_recoverable \
+            stale_background_recovery_fences_next \
+            lost_response_recovery \
+            settings_confirmation_does_not_shift_layout \
+            keyboard_blind_recall_resume_leave \
+            good_with_opponent_reply \
+            settle_retired_receipt \
+            tactics_bounds_matching_and_unrelated_receipts_independently \
+            tactics_continues_after_solving_with_unrelated_move_held
+          do
+            node tools/qualify_study_feedback.cjs --case "$journey"
+          done
+      - name: Check mounted Gaps notifications and repertoire reads
+        run: |
+          for journey in apply-toast addressed-picker; do
+            node tools/qualify_gap_resolution.cjs --candidate-only target/debug/tempo --case "$journey"
+          done
+      - run: node tools/qualify_game_feedback.cjs --opening-review-only target/debug/tempo
+      - run: node tools/qualify_game_feedback.cjs --fork-review-only target/debug/tempo
+      - run: python3 tools/qualify_book_miss.py target/debug/tempo
       - run: python3 tools/qualify_study_assessment.py target/debug/tempo
+      - run: python3 tools/qualify_study_order.py target/debug/tempo

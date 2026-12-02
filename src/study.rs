@@ -109,6 +109,8 @@ pub struct AnswerResultV1 {
     pub action: AnswerAction,
     pub rating: Rating,
     pub repeat: RepeatDisposition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_title: Option<String>,
     pub answers: Vec<String>,
 }
 
@@ -126,7 +128,7 @@ impl AnswerReceipt {
         original: Option<&str>,
         played_in_game: Option<String>,
     ) -> anyhow::Result<AcceptedView> {
-        let (result, played) = match self {
+        let (result, played, feedback_title) = match self {
             Self::Versioned { v1 } => {
                 let played = v1.action.played().map(str::to_owned);
                 let repeat_after = match v1.repeat {
@@ -141,6 +143,7 @@ impl AnswerReceipt {
                         played_in_game,
                     },
                     played,
+                    v1.feedback_title,
                 )
             }
             Self::Legacy(result) => {
@@ -148,10 +151,12 @@ impl AnswerReceipt {
                     .map(serde_json::from_str::<Option<String>>)
                     .transpose()?
                     .flatten();
-                (result, played)
+                (result, played, None)
             }
         };
-        Ok(accepted_view(result, fen, played.as_deref()))
+        let mut view = accepted_view(result, fen, played.as_deref());
+        view.feedback_title = feedback_title;
+        Ok(view)
     }
 
     pub fn verify(
@@ -215,6 +220,8 @@ pub struct AcceptedView {
     #[serde(flatten)]
     result: Accepted,
     display_move: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feedback_title: Option<String>,
 }
 
 pub(crate) fn accepted_view(result: Accepted, fen: &str, played: Option<&str>) -> AcceptedView {
@@ -231,6 +238,7 @@ pub(crate) fn accepted_view(result: Accepted, fen: &str, played: Option<&str>) -
     AcceptedView {
         result,
         display_move,
+        feedback_title: None,
     }
 }
 
@@ -240,10 +248,10 @@ pub enum NextState {
 }
 
 pub struct IssuedAnswer {
+    pub feedback_title: Option<String>,
     pub card: String,
     pub fen: String,
     pub answers: Vec<String>,
-    pub played_in_game: Option<String>,
     pub action: AnswerAction,
 }
 

@@ -1,7 +1,8 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Board } from "@tempo-v2/core-components";
 import { createPortal } from "react-dom";
 import { Chess } from "chess.js";
+import { PieceGlideContext } from "./piece_glide.js";
 import { moveCue } from "./sounds.js";
 
 const promotions = {
@@ -21,9 +22,133 @@ export function position(route, ply = route.moves.length) {
   return game;
 }
 
-export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes, promotionTarget, locked = false, retainMoveOnLock = false }) {
+// The board owns staging and settlement. Features provide accepted position
+// facts and decide what their own commands may do when the board is ready.
+function boardSteps(playback, endFen) {
+  if (typeof playback?.before !== "string" ||
+      !Array.isArray(playback.moves) || playback.moves.length > 2) return null;
+  try {
+    const game = new Chess(playback.before);
+    const before = game.fen();
+    const steps = playback.moves.map(uci => {
+      if (typeof uci !== "string" || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) throw new Error("Invalid move");
+      return boardStep(game, uci);
+    });
+    return game.fen() === endFen ? { before, steps } : null;
+  } catch {
+    return null;
+  }
+}
+
+function boardStep(game, uci) {
+  const move = play(game, uci);
+  return { fen: game.fen(), lastMove: [move.from, move.to], move };
+}
+
+function presentBoard(view, previous) {
+  if (!view?.fen) return { view, fen: null, steps: [], duration: null, previewed: false };
+  const fen = new Chess(view.fen).fen();
+  const playback = boardSteps(view.playback, fen);
+  const sameBoard = previous?.fen && previous.view.identity === view.identity;
+  const contiguous = sameBoard && view.revision === previous.view.revision + 1;
+  if (!sameBoard || view.playback?.reset && contiguous) {
+    const arrival = view.playback?.reset ? playback : null;
+    return {
+      view, fen: arrival?.before ?? fen, steps: arrival?.steps ?? [],
+      key: JSON.stringify([view.identity, view.revision]),
+      lastMove: arrival?.steps.length ? null : view.lastMove, duration: null, previewed: false,
+    };
+  }
+  let steps = [];
+  if (contiguous && playback && !view.playback.reset) {
+    if (playback.before === previous.fen) steps = playback.steps;
+    else if (playback.steps[0]?.fen === previous.fen) steps = playback.steps.slice(1);
+  }
+  if (!steps.length && previous.fen !== fen) {
+    // Drill can adopt a newer position without inventing moves when the
+    // response lacks valid playback. A confirmed wrong move restores locally.
+    if (!view.restore && view.instant) {
+      return { view, fen, key: JSON.stringify([view.identity, view.revision]),
+        lastMove: view.lastMove, steps, duration: null, previewed: false };
+    }
+    steps.push({ fen, lastMove: view.lastMove ?? null });
+  }
+  return { ...previous, view, steps, previewed: false };
+}
+
+function sameBoardView(a, b) {
+  return a?.identity === b?.identity && a?.revision === b?.revision &&
+    a?.version === b?.version && a?.fen === b?.fen;
+}
+
+export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = true, onStep }) {
+  const [cursor, setCursor] = useState(() => presentBoard(view));
+  const [visible, setVisible] = useState(() => !document.hidden);
+  const pieceGlideMs = useContext(PieceGlideContext);
+  const held = !visible || overlay;
+  const animating = cursor.duration !== null;
+  const moving = animating || cursor.steps.length > 0;
+  const duration = cursor.duration ?? pieceGlideMs;
+  const notify = useEffectEvent(step => onStep?.(step));
+
+  useEffect(() => {
+    const update = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (held || (!animating && (!canStage || !cursor.steps.length || blocked))) return;
+    let frame;
+    let timer;
+    if (animating) {
+      // Core applies the FEN in a child layout effect. Let it render before
+      // timing the move and wait for the final frame before unlocking.
+      frame = requestAnimationFrame(() => {
+        timer = setTimeout(() => {
+          frame = requestAnimationFrame(() => setCursor(current =>
+            current === cursor ? { ...current, duration: null } : current));
+        }, duration);
+      });
+    } else {
+      timer = setTimeout(() => {
+        if (document.hidden) return;
+        const [step, ...steps] = cursor.steps;
+        notify(step);
+        setCursor(current => current === cursor ? { ...current, ...step, steps, duration } : current);
+      }, pauseMs);
+    }
+    return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
+  }, [animating, blocked, canStage, cursor, duration, held, pauseMs]);
+
+  // React rerenders before committing children. The reply's final FEN never
+  // reaches Core ahead of the staged position.
+  if (!sameBoardView(cursor.view, view) || cursor.previewed && cursor.view.source !== view?.source) {
+    setCursor(presentBoard(view, cursor));
+  }
+
+  function preview(uci) {
+    if (held || blocked || moving || cursor.previewed || document.hidden || !cursor.fen) return false;
+    const step = boardStep(new Chess(cursor.fen), uci);
+    onStep?.(step);
+    setCursor({ ...cursor, ...step, duration, previewed: true });
+    return true;
+  }
+
+  return {
+    held, moving, animating, queued: cursor.steps.length > 0, preview, previewed: cursor.previewed, fen: cursor.fen,
+    boardProps: cursor.fen && {
+      key: cursor.key, identity: cursor.view.identity, game: new Chess(cursor.fen),
+      lastMove: cursor.lastMove, animationDurationMs: duration,
+    },
+  };
+}
+
+export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes, promotionTarget, locked = false, retainMoveOnLock = false, animationDurationMs }) {
+  const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const ref = useRef(null);
+  const firstPromotion = useRef(null);
   const fen = game.fen();
   const destinations = useMemo(() => {
     const result = new Map();
@@ -37,25 +162,46 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   }, [legal]);
   const key = identity + fen;
   const choices = !locked && onMove && promotion?.key === key ? promotion.choices : null;
+  const defaultPromotion = choices?.find(move => move[4] === "q") ?? choices?.[0];
+  const promotionSpaceTarget = useRef(null);
   useLayoutEffect(() => {
     if (locked || !onMove) setPromotion(null);
   }, [locked, Boolean(onMove)]);
+  useLayoutEffect(() => {
+    promotionSpaceTarget.current = null;
+    if (choices) firstPromotion.current?.focus();
+  }, [choices]);
   const turn = game.turn() === "w" ? "white" : "black";
-  const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to">
+  const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to"
+    onKeyDown={event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      // The board can open these controls and move focus during keydown.
+      if (event.repeat) event.preventDefault();
+      else if (event.key === " ") promotionSpaceTarget.current = event.target;
+    }}
+    onKeyUp={event => {
+      if (event.key !== " ") return;
+      if (promotionSpaceTarget.current !== event.target) event.preventDefault();
+      promotionSpaceTarget.current = null;
+    }}>
     {choices.map((move) => {
       const { role, label } = promotions[move[4]];
-      return <button key={move} onClick={() => {
+      return <button key={move} ref={move === defaultPromotion ? firstPromotion : undefined} onClick={() => {
         ref.current?.previewPromotion(move.slice(2, 4), role);
         setPromotion(null);
         onMove(move);
       }}>{label}</button>;
     })}
-    <button onClick={() => { setPromotion(null); ref.current?.clearInput(); }}>Cancel</button>
+    <button onClick={() => {
+      setPromotion(null);
+      ref.current?.clearInput();
+      ref.current?.focus();
+    }}>Cancel</button>
   </div>;
   return <div className="board-shell">
-    <Board ref={ref} positionIdentity={key} positionRevision={0} fen={fen}
+    <Board ref={ref} animationDurationMs={animationDurationMs ?? pieceGlideMs} positionIdentity={key} positionRevision={0} fen={fen}
       orientation={orientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
-      mode="legal" readOnly={!onMove} locked={locked || Boolean(choices)}
+      mode="legal" keyboardMoves={Boolean(onMove)} readOnly={!onMove} locked={locked || Boolean(choices)}
       retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={570}
       destinations={destinations}
       onRejectedMove={onRejectedMove}
@@ -69,7 +215,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   </div>;
 }
 
-export function Replay({ route, color, ply, onPly, sounds }) {
+export function Replay({ route, color, ply, onPly, sounds, controlsTarget, children }) {
   const forward = useRef(null);
   useLayoutEffect(() => sounds.cancel, [sounds]);
   useLayoutEffect(() => {
@@ -109,6 +255,7 @@ export function Replay({ route, color, ply, onPly, sounds }) {
       {timeline.map(({ san }, index) => <button className={index + 1 === ply ? "selected" : ""} key={index}
         onClick={() => seek(index + 1)}>{san}</button>)}
     </div>
+    {children}
   </>;
-  return <>{board}{controls}</>;
+  return <>{board}{controlsTarget ? createPortal(controls, controlsTarget) : controls}</>;
 }

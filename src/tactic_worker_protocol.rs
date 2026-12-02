@@ -8,6 +8,10 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const LIMIT: usize = 64 * 1024;
+pub const ENGINE_REQUEST_BYTES: usize = 1024;
+pub const QUICK_MIN_DEPTH: u8 = 6;
+pub const QUICK_MAX_DEPTH: u8 = 12;
+pub const QUICK_MAX_MILLIS: u16 = 1500;
 
 pub fn socket_path(database: &Path) -> PathBuf {
     database.with_extension("tq").join("io")
@@ -32,8 +36,24 @@ pub fn status_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("status")
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    #[default]
+    Capture,
+    Fork,
+}
+
+impl FindingKind {
+    fn is_capture(&self) -> bool {
+        *self == Self::Capture
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "FindingKind::is_capture")]
+    pub kind: FindingKind,
     pub game: String,
     pub ply: usize,
     pub token: String,
@@ -146,17 +166,50 @@ pub struct EngineRequest {
     pub mode: EngineMode,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineMode {
     #[default]
     TopFive,
     ScoredRoots,
+    CompareReplies {
+        moves: [String; 2],
+    },
+    QuickRoots {
+        remaining_ms: u16,
+    },
+    QuickRootPair {
+        second_fen: String,
+        remaining_ms: u16,
+    },
 }
 impl EngineMode {
     fn is_default(&self) -> bool {
         matches!(self, Self::TopFive)
     }
+}
+
+pub const REPLY_COMPARISON_DEPTH: u8 = 8;
+pub const REPLY_COMPARISON_PLIES: usize = 5;
+
+#[derive(Deserialize, Serialize)]
+pub struct ReplyLine {
+    pub first_move: String,
+    pub score: Score,
+    pub variation: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReplyComparison {
+    Evaluated {
+        engine: String,
+        depth: u8,
+        best: Root,
+        lines: Vec<ReplyLine>,
+    },
+    Busy,
+    Unavailable,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -173,4 +226,28 @@ pub enum EngineReply {
     Terminal,
     Busy,
     Unavailable,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuickRootsReply {
+    Evaluated {
+        engine: String,
+        depth: u8,
+        lines: Vec<Root>,
+    },
+    // Empty struct variants apply deny_unknown_fields to status-only replies.
+    Busy {},
+    Unavailable {},
+    Incomplete {},
+    Malformed {},
+    TimedOut {},
+    Invalid {},
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum QuickRootPairReply {
+    Compared { frames: [QuickRootsReply; 2] },
+    Failure(QuickRootsReply),
 }

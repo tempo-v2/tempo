@@ -1,7 +1,7 @@
 //! Games-owned workflow for one archived window and subsequent accepted games.
 use crate::{
     db,
-    games::{self, MissOrigin},
+    games::{self, MissChronology},
     job_store,
     opening_book::{Cache, Decision},
     opening_miss::{self, Apply},
@@ -105,9 +105,7 @@ fn run(db: &Connection) -> Result<Option<Run>> {
         .optional()?)
 }
 
-fn authoring(db: &Connection) -> Result<i64> {
-    Ok(db.query_row("SELECT authoring FROM daily_clock", [], |r| r.get(0))?)
-}
+use crate::opening_book::revision as authoring;
 
 fn check_dataset(db: &Connection, expected: &str) -> Result<()> {
     ensure!(db::dataset(db)? == expected, Conflict("stale_dataset"));
@@ -291,11 +289,12 @@ pub fn status(db: &Connection, input: StatusQuery) -> Result<Value> {
 }
 
 struct Chronology {
+    source_day: NaiveDate,
     day: String,
     timestamp: Option<i64>,
 }
 
-fn chronology(origin: &MissOrigin) -> Option<Chronology> {
+fn chronology(origin: &MissChronology) -> Option<Chronology> {
     let day = origin.source_date.as_deref()?.parse::<NaiveDate>().ok()?;
     let utc = origin
         .source_time
@@ -303,6 +302,7 @@ fn chronology(origin: &MissOrigin) -> Option<Chronology> {
         .and_then(|time| time.parse::<NaiveTime>().ok())
         .map(|time| day.and_time(time).and_utc());
     Some(Chronology {
+        source_day: day,
         day: utc
             .map_or(day, |time| time.with_timezone(&Local).date_naive())
             .to_string(),
@@ -338,7 +338,17 @@ impl Chronology {
     }
 }
 
+struct VerifiedDeparture {
+    source_day: String,
+    book: i64,
+    target: Box<crate::catalog::MissTarget>,
+    ply: usize,
+    played: String,
+}
+
 struct Item {
+    evaluated: bool,
+    departure: Option<VerifiedDeparture>,
     ordinal: i64,
     game_id: String,
     day: String,
@@ -360,8 +370,10 @@ impl Item {
     ) -> Result<Self> {
         ensure!(!stopping(), "Opening miss preparation stopped");
         let origin = games::miss_origin(tx, &game.id)?;
-        let date = chronology(&origin);
+        let date = chronology(&origin.chronology);
         let mut item = Self {
+            evaluated: false,
+            departure: None,
             ordinal: game.ordinal,
             game_id: game.id,
             day: date.as_ref().map_or("", |d| &d.day).into(),
@@ -375,9 +387,11 @@ impl Item {
             item.result = reason;
             return Ok(item);
         }
-        let game = games::read(tx, &item.game_id)?;
+        let (mainline, learner) = games::book_game(tx, &item.game_id)?;
         let current = book.current(tx, revision, stopping)?;
-        match current.evaluate(&game.mainline, game.learner, stopping)? {
+        let decision = current.evaluate(&mainline, learner, stopping)?;
+        item.evaluated = true;
+        match decision {
             Decision::NoMiss { reason, ply } => {
                 item.result = reason;
                 item.detail["ply"] = json!(ply);
@@ -405,6 +419,13 @@ impl Item {
                 item.detail["ply"] = json!(ply);
                 item.detail["played_uci"] = json!(played);
                 item.detail["target"] = json!(target);
+                item.departure = Some(VerifiedDeparture {
+                    source_day: date.source_day.to_string(),
+                    book: revision,
+                    target,
+                    ply,
+                    played,
+                });
                 item.detail["planned_effect"] = json!(if introduced {
                     "again"
                 } else {
@@ -421,11 +442,15 @@ impl Item {
     }
 
     fn persist(&self, db: &Connection, run: &str, cohort: &str) -> Result<()> {
+        let departure = self.departure.as_ref();
         db.execute(
-            "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,played_at,result,preview,detail)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,played_at,result,preview,detail,
+                verified_book,verified_card,verified_position,verified_version,verified_ply,verified_move,verified_source_day,evaluated)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             params![run,cohort,self.ordinal,self.game_id,self.day,self.played_at,self.result,self.preview,
-                serde_json::to_string(&self.detail)?],
+                serde_json::to_string(&self.detail)?,departure.map(|d| d.book),departure.map(|d| &d.target.card_id),
+                departure.map(|d| &d.target.position_id),departure.map(|d| &d.target.answer_version),
+                departure.map(|d| d.ply),departure.map(|d| &d.played), departure.map(|d| &d.source_day), self.evaluated],
         )?;
         Ok(())
     }
@@ -440,15 +465,54 @@ pub fn start(
     shutdown: watch::Receiver<bool>,
     #[cfg(test)] configure_reader: Option<ReaderSetup>,
 ) -> std::io::Result<JoinHandle<()>> {
+    start_worker(
+        path,
+        writer,
+        shutdown,
+        "tempo-book-recovery",
+        recover,
+        #[cfg(test)]
+        configure_reader,
+    )
+}
+
+pub fn start_refresh(
+    path: PathBuf,
+    writer: Writer,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<JoinHandle<()>> {
+    start_worker(
+        path,
+        writer,
+        shutdown,
+        "tempo-book-cues",
+        refresh_departures,
+        #[cfg(test)]
+        None,
+    )
+}
+
+type Work = fn(&Connection, &mut Cache, &Turn<'_>) -> Result<bool>;
+
+fn start_worker(
+    path: PathBuf,
+    writer: Writer,
+    shutdown: watch::Receiver<bool>,
+    name: &'static str,
+    work: Work,
+    #[cfg(test)] configure_reader: Option<ReaderSetup>,
+) -> std::io::Result<JoinHandle<()>> {
     let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
-        .name("tempo-book-recovery".into())
+        .name(name.into())
         .spawn(move || {
             let _runtime = runtime.enter();
             worker(
                 path,
                 writer,
                 shutdown,
+                name,
+                work,
                 #[cfg(test)]
                 configure_reader,
             );
@@ -459,6 +523,8 @@ fn worker(
     path: PathBuf,
     writer: Writer,
     mut shutdown: watch::Receiver<bool>,
+    name: &str,
+    work: Work,
     #[cfg(test)] mut configure_reader: Option<ReaderSetup>,
 ) {
     let runtime = tokio::runtime::Handle::current();
@@ -479,14 +545,14 @@ fn worker(
                 }
                 read = Some(connection);
             }
-            turn.read(read.as_ref().expect("opened recovery reader"), &mut book)
+            turn.read(read.as_ref().expect("opened book reader"), &mut book, work)
         })();
         let delay = match result {
             Ok(true) => continue,
             Ok(false) => IDLE_WAIT,
             Err(_) if *shutdown.borrow() => break,
             Err(error) => {
-                eprintln!("Opening miss recovery: {error:#}");
+                eprintln!("{name}: {error:#}");
                 RETRY_WAIT
             }
         };
@@ -507,13 +573,13 @@ impl Turn<'_> {
         Instant::now() >= self.deadline || *self.shutdown.borrow()
     }
 
-    fn read(&self, db: &Connection, book: &mut Cache) -> Result<bool> {
+    fn read(&self, db: &Connection, book: &mut Cache, work: Work) -> Result<bool> {
         let (deadline, shutdown) = (self.deadline, self.shutdown.clone());
         db.progress_handler(
             1_000,
             Some(move || Instant::now() >= deadline || *shutdown.borrow()),
         );
-        let result = turn(db, book, self);
+        let result = work(db, book, self);
         db.progress_handler(0, None::<fn() -> bool>);
         result
     }
@@ -527,7 +593,7 @@ impl Turn<'_> {
     }
 }
 
-fn turn(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
+fn recover(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
     let tx = db.unchecked_transaction()?;
     let Some(saved) = run(&tx)? else {
         return Ok(false);
@@ -558,6 +624,121 @@ fn turn(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
         }
         _ => Ok(false),
     }
+}
+
+fn refresh_cursor(db: &Connection) -> Result<(i64, i64)> {
+    Ok(db.query_row(
+        "SELECT book,after_row FROM game_departure_refresh WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+fn refresh_departures(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
+    let tx = db.unchecked_transaction()?;
+    let revision = authoring(&tx)?;
+    let cursor = refresh_cursor(&tx)?;
+    let after = if cursor.0 == revision { cursor.1 } else { 0 };
+    // Keep the seek bounded even if many retained rows were excluded from verification.
+    let mut page = tx.prepare(
+        "SELECT rowid,game_id,
+        evaluated=1 AND verified_book IS NOT ?2
+        FROM book_miss_item WHERE rowid>?1 ORDER BY rowid LIMIT 12",
+    )?;
+    let rows = page
+        .query_map((after, revision), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(page);
+    let Some(last) = rows.last().map(|entry| entry.0) else {
+        return Ok(false);
+    };
+    let mut updates = Vec::new();
+    for (row, id, needs_check) in rows {
+        if !needs_check {
+            continue;
+        }
+        ensure!(!turn.stopping(), "Opening departure refresh stopped");
+        let departure = if let Some(source_day) = games::archived_source_day(&tx, &id)? {
+            let (mainline, learner) = games::book_game(&tx, &id)?;
+            match book.current(&tx, revision, &|| turn.stopping())?.evaluate(
+                &mainline,
+                learner,
+                &|| turn.stopping(),
+            )? {
+                Decision::Miss {
+                    ply,
+                    played,
+                    target,
+                } => Some(VerifiedDeparture {
+                    book: revision,
+                    target,
+                    ply,
+                    played,
+                    source_day: source_day.to_string(),
+                }),
+                Decision::NoMiss { .. } => None,
+            }
+        } else {
+            None
+        };
+        updates.push((row, departure));
+    }
+    tx.commit()?;
+    let deadline = turn.deadline;
+    let shutdown = turn.shutdown.clone();
+    turn.write(move |db| {
+        let stopping = || Instant::now() >= deadline || *shutdown.borrow();
+        publish_refresh(db, revision, cursor, last, &updates, &stopping)
+    })
+}
+
+fn publish_refresh(
+    db: &mut Connection,
+    revision: i64,
+    cursor: (i64, i64),
+    last: i64,
+    updates: &[(i64, Option<VerifiedDeparture>)],
+    stopping: &dyn Fn() -> bool,
+) -> Result<bool> {
+    if stopping() {
+        return Ok(false);
+    }
+    // A claimed optional job must not spend the writer's ordinary busy timeout
+    // waiting for an external SQLite writer. Restore the connection policy
+    // before returning it to durable command processing.
+    let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    db.busy_timeout(Duration::ZERO)?;
+    let result = (|| {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        if revision != authoring(&tx)? || cursor != refresh_cursor(&tx)? {
+            return Ok(false);
+        }
+        for (row, departure) in updates {
+            let result = departure.as_ref();
+            tx.execute("UPDATE book_miss_item SET verified_book=?2,verified_card=?3,verified_position=?4,
+                verified_version=?5,verified_ply=?6,verified_move=?7,verified_source_day=?8 WHERE rowid=?1",
+                params![row,result.map(|d| d.book),result.map(|d| &d.target.card_id),result.map(|d| &d.target.position_id),
+                    result.map(|d| &d.target.answer_version),result.map(|d| d.ply),result.map(|d| &d.played),
+                    result.map(|d| &d.source_day)])?;
+        }
+        tx.execute(
+            "UPDATE game_departure_refresh SET book=?1,after_row=?2 WHERE singleton=1",
+            (revision, last),
+        )?;
+        if stopping() {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    })();
+    db.busy_timeout(Duration::from_millis(wait))?;
+    result
 }
 
 fn prepare_page(
@@ -762,6 +943,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_completed_evaluations_are_eligible_after_migration() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("predecessor.sqlite3");
+        let db = db::Database::predecessor(&path, 42)?;
+        let pgn =
+            "[White \"Learner\"]\n[Black \"Peer\"]\n[Result \"1-0\"]\n\n1. d4 d5 2. Nf3 Nc6 1-0\n";
+        let record = crate::providers::upload_record(std::io::Cursor::new(pgn), 0, "Learner")?
+            .unwrap()
+            .0
+            .unwrap();
+        let games::Acceptance::Added(game) = games::accept_game(&db, &record)? else {
+            panic!("expected new archived game");
+        };
+        db.execute("INSERT INTO book_miss_preparations VALUES ('retained')", [])?;
+        for (index, result) in [
+            "followed_book",
+            "needs_review",
+            "again",
+            "ambiguous_departure",
+            "unknown_date",
+            "outside_window",
+            "indeterminate_activation_day",
+            "unrecognized",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.execute(
+                "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,result,detail)
+                VALUES ('retained','backfill',?1,?2,'2026-11-20',?3,'{}')",
+                (index + 1, &game, result),
+            )?;
+        }
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        db::Database::migrate_games(&path)?;
+        let db = db::Database::open(&path)?;
+        let ready = db
+            .prepare("SELECT evaluated FROM book_miss_item ORDER BY ordinal")?
+            .query_map([], |row| row.get::<_, bool>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(ready, [true, true, true, true, false, false, false, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn optional_publication_fails_fast_under_lock_and_rolls_back_on_expiry() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("publication.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let revision = authoring(&db)?;
+        let cursor = refresh_cursor(&db)?;
+        let mut competing = db::Database::open(&path)?;
+        let lock = competing.transaction_with_behavior(Immediate)?;
+        let now = Instant::now();
+        let error = publish_refresh(&mut db, revision, cursor, 1, &[], &|| false).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(code, _)) if code.code == rusqlite::ErrorCode::DatabaseBusy
+        ));
+        assert!(now.elapsed() < Duration::from_secs(1));
+        drop(lock);
+        assert_eq!(
+            db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?,
+            2_000
+        );
+        let calls = std::cell::Cell::new(0);
+        let stopping = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        assert!(!publish_refresh(
+            &mut db,
+            revision,
+            cursor,
+            1,
+            &[],
+            &stopping
+        )?);
+        assert_eq!(refresh_cursor(&db)?, cursor);
+        assert!(!publish_refresh(
+            &mut db,
+            revision - 1,
+            cursor,
+            1,
+            &[],
+            &|| false
+        )?);
+        assert_eq!(refresh_cursor(&db)?, cursor);
+        assert!(publish_refresh(&mut db, revision, cursor, 1, &[], &|| {
+            false
+        })?);
+        assert_eq!(refresh_cursor(&db)?, (revision, 1));
+        Ok(())
+    }
+
+    #[test]
     fn only_provably_later_games_on_activation_day_are_automatic() {
         let now = Utc::now().timestamp();
         let day = Local::now().date_naive().to_string();
@@ -785,6 +1063,7 @@ mod tests {
             (None, Some("indeterminate_activation_day")),
         ] {
             let game = Chronology {
+                source_day: day.parse().unwrap(),
                 day: day.clone(),
                 timestamp,
             };

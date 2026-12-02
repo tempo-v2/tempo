@@ -1,23 +1,60 @@
 import {
-  decodeOpeningLine, finishOpeningHandoff, openingActionDelivery, OpeningLineBoard, recoverOpeningActions,
-  recoverOpeningLeaveAcknowledgements, settledOpeningLeave,
+  decodeOpeningLine, deliverOpeningAction, finishOpeningHandoff, openingActionDelivery, OpeningLineBoard,
+  settledOpeningLeave,
 } from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
-import { decodePuzzle, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard } from "./puzzle_play.jsx";
+import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView } from "./api.js";
 import {
-  answerIntent, answerPayload, hasOpeningLeave, importPredecessorAnswer, isMove, nextSavedAnswer, resolveAnswer,
-  saveAnswer, savedOpeningLeave,
+  answerIntent, answerKey, answerPayload, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
+  isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
+  saveAnswer, savedOpeningLeave, SavedStudyDecision,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { successPauseMs, useSuccessContinuation } from "./success_continuation.js";
+import { useNotifications } from "./notifications.jsx";
 
 const preparationRetryDelays = [300, 900, 1800];
+const recoveryPage = 8;
+const openingConfirmationMs = 5000;
+
+function studyDecision(card) {
+  if (!card) return null;
+  if (card.opening) return [card.dataset, "opening", card.opening.run, card.opening.revision].join("/");
+  if (card.puzzle) return [card.dataset, "puzzle", card.puzzle.play, card.puzzle.step, card.puzzle.result?.rating].join("/");
+  return [card.dataset, "answer", card.attempt, card.result?.rating].join("/");
+}
+
+function sameHandoff(left, right) {
+  return left?.dataset === right.dataset && left.run === right.run && left.revision === right.revision;
+}
+
+function openingDecision(card, intent) {
+  return card?.dataset === intent.dataset && card.opening?.run === intent.run &&
+    card.opening.revision === intent.revision;
+}
+
+function puzzleDecision(card, intent) {
+  return card?.dataset === intent.dataset && card.puzzle?.play === intent.play &&
+    card.puzzle.step === intent.step && !card.puzzle.result;
+}
+
+function answerDecision(card, intent) {
+  return card?.dataset === intent.dataset && card.activity_mode === "single_answer" &&
+    card.attempt === intent.attempt && !card.result;
+}
+
+async function studyDataset() {
+  const context = await readView("context");
+  if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Study context was unavailable. Retry.");
+  return context.dataset;
+}
 
 function validStudyCount(value) {
   return (Number.isSafeInteger(value) && value >= 0) ||
@@ -27,12 +64,6 @@ function validStudyCount(value) {
 function formatStudyCount(value) {
   return typeof value === "number" ? String(value) : `${value.at_least.toLocaleString("en-US")}+`;
 }
-
-const dailyOpeningOrder = {
-  maia: "New openings use today’s Maia order.",
-  saved: "New openings use the last saved Maia order.",
-  standard: "New openings use Standard order.",
-};
 
 function useStudyCounts(dataset) {
   const [snapshot, setSnapshot] = useState(null);
@@ -54,8 +85,7 @@ function useStudyCounts(dataset) {
         const valid = [totals?.new, totals?.reviews].every(validStudyCount) &&
           typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&
-          /^\d{4}-\d{2}-\d{2}$/.test(totals.day) &&
-          Object.hasOwn(dailyOpeningOrder, totals.opening_order);
+          /^\d{4}-\d{2}-\d{2}$/.test(totals.day);
         if (active && !dirty && valid) {
           setSnapshot(previous => ({
             latest: totals,
@@ -158,7 +188,7 @@ function decodeStudyReply(body, dataset) {
 }
 
 // A typed terminal reply ends this exact intent. Transport failure keeps it pending.
-async function deliverAnswer(intent, fen) {
+async function deliverAnswer(intent, fen, onStaleDataset) {
   let result;
   try {
     const body = await api("study/answer", answerPayload(intent));
@@ -172,19 +202,96 @@ async function deliverAnswer(intent, fen) {
       await resolveAnswer(intent);
       return null;
     }
-    if (!["stale_dataset", "stale_attempt", "answer_conflict"].includes(error.code)) throw error;
+    if (error.code === "stale_dataset") {
+      onStaleDataset?.(intent.dataset);
+      return null;
+    }
+    if (!["stale_attempt", "answer_conflict"].includes(error.code)) throw error;
   }
   // A failed journal cleanup can cause an exact replay. Acceptance stays authoritative.
   void resolveAnswer(intent).catch(() => {});
   return result;
 }
 
-export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
+function waitForCurrent(signal, delay) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = delay === undefined ? undefined : setTimeout(finish, delay);
+    function finish() {
+      signal.removeEventListener("abort", cancel);
+      document.removeEventListener("visibilitychange", visible);
+      clearTimeout(timer);
+      if (signal.aborted) reject(signal.reason);
+      else resolve();
+    }
+    function cancel() { finish(); }
+    function visible() { if (!document.hidden) finish(); }
+    signal.addEventListener("abort", cancel, { once: true });
+    if (timer === undefined) document.addEventListener("visibilitychange", visible);
+  });
+}
+
+async function readCurrent(signal) {
+  for (;;) {
+    if (document.hidden) await waitForCurrent(signal);
+    signal.throwIfAborted();
+    const visibility = new AbortController();
+    const visibleSignal = AbortSignal.any([signal, visibility.signal]);
+    const onVisibility = () => { if (document.hidden) visibility.abort(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    try {
+      try {
+        return await readView("study", visibleSignal);
+      } catch (error) {
+        if (visibleSignal.aborted || error.status !== 503 || error.code !== "view_unavailable") throw error;
+      }
+      await waitForCurrent(visibleSignal, 300);
+      return await readView("study", visibleSignal);
+    } catch (error) {
+      if (!visibility.signal.aborted || signal.aborted) throw error;
+    } finally {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
+  }
+}
+
+export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onEditOpening, openingEdited }) {
+  const { notify, dismiss } = useNotifications();
   const [card, setCard] = useState(null);
-  const [counts, invalidateCounts] = useStudyCounts(card?.dataset);
+  const pendingEditNotice = useRef(openingEdited);
+  const noticeId = useRef(null);
+  useLayoutEffect(() => () => {
+    if (noticeId.current !== null) dismiss(noticeId.current);
+  }, [dismiss]);
+  const editedReturn = useRef(openingEdited?.dataset ?? null);
+  const shownCard = useRef(null);
+  const [recoveryDataset, setRecoveryDataset] = useState(null);
+  const recoveryBasis = useRef(null);
+  const staleBasis = useRef(null);
+  const [staleDataset, setStaleDataset] = useState(null);
+  const recoveryCursors = useRef({});
+  const [recoveryError, setRecoveryError] = useState(null);
+  const recoveryPass = useRef(false);
+  const recoveryRequested = useRef(false);
+  const confirmedHandoff = useRef(null);
+  const attemptedHandoff = useRef(null);
+  const [counts, invalidateCounts] = useStudyCounts(card?.dataset ?? editedReturn.current);
   const confirmedCounts = counts?.ready;
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [loaded, setLoaded] = useState(false);
+  const [emptyResult, setEmptyResult] = useState(null);
+  useLayoutEffect(() => {
+    if (!freshCounts) return;
+    setEmptyResult(empty => {
+      if (empty?.dataset !== freshCounts.dataset) return empty;
+      const dayAdvanced = empty.day && freshCounts.day > empty.day;
+      const sameDay = !empty.day || freshCounts.day === empty.day;
+      const readyWork = sameDay && !freshCounts.preparing && (freshCounts.new !== 0 || freshCounts.reviews !== 0);
+      if (dayAdvanced || readyWork) return null;
+      return empty.day ? empty : { ...empty, day: freshCounts.day };
+    });
+  }, [freshCounts]);
+  const [openingHandoff, setOpeningHandoff] = useState(null);
   const [error, setError] = useState(null);
   const [pending, setPending] = useState(false);
   const [submitted, setSubmitted] = useState(null);
@@ -197,8 +304,14 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
     currentRead.current?.abort();
     const request = new AbortController();
     currentRead.current = request;
+    const staleAtStart = staleBasis.current;
     try {
-      return decodeStudyReply(await readView("study", request.signal));
+      const payload = await readCurrent(request.signal);
+      request.signal.throwIfAborted();
+      if (payload?.dataset) requireEditedDataset(payload.dataset);
+      const view = decodeStudyReply(payload);
+      if (view && mounted.current) confirmDataset(view.dataset, staleAtStart);
+      return view;
     } finally {
       if (currentRead.current === request) currentRead.current = null;
     }
@@ -218,7 +331,11 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
     setError(previous => previous?.studyNext ? previous : null);
     setPending(true);
     try { await op(); retry.current = null; setError(null); }
-    catch (error) { setError(error); setEpoch((n) => n + 1); }
+    catch (error) {
+      if (error instanceof SavedStudyDecision) retry.current = refreshOpening;
+      setError(error);
+      setEpoch((n) => n + 1);
+    }
     finally { waiting.current = false; setPending(false); }
   }
   const retryPreparation = useEffectEvent(() => { void run(retry.current); });
@@ -247,61 +364,165 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
       document.removeEventListener("visibilitychange", schedule);
     };
   }, [error, preparationIdentity, pending, overlayOpen]);
+  function dismissStudyNotice() {
+    if (noticeId.current === null) return;
+    dismiss(noticeId.current);
+    noticeId.current = null;
+  }
+  function invalidateDataset(dataset, autoRefresh = false) {
+    if (!mounted.current || recoveryBasis.current !== dataset) return;
+    const known = staleBasis.current;
+    if (known?.dataset === dataset && (!autoRefresh || known.autoRefresh)) return;
+    const stale = { dataset, autoRefresh };
+    staleBasis.current = stale;
+    dismissStudyNotice();
+    setStaleDataset(stale);
+  }
+  function clearStaleDataset() {
+    staleBasis.current = null;
+    setStaleDataset(null);
+  }
+  function setDataset(dataset) {
+    if (recoveryBasis.current === dataset) return;
+    clearStaleDataset();
+    dismissStudyNotice();
+    recoveryBasis.current = dataset;
+    recoveryCursors.current = {};
+    setRecoveryDataset(dataset);
+    setRecoveryError(null);
+    setQueuedNext(queued => (queued?.leave?.dataset ?? queued?.dataset) === dataset ? queued : null);
+    const edit = pendingEditNotice.current;
+    if (edit?.dataset === dataset) {
+      pendingEditNotice.current = null;
+      noticeId.current = notify(edit.requeued
+        ? "Repertoire move saved. Study reset the missed position and added it back to your queue."
+        : "Repertoire move saved.");
+    }
+  }
+  function confirmDataset(dataset, staleAtStart) {
+    if (staleAtStart && staleBasis.current === staleAtStart) clearStaleDataset();
+    setDataset(dataset);
+  }
   function showCard(view) {
+    if (view) setDataset(view.dataset);
+    shownCard.current = view;
     setCard(view);
     setLoaded(true);
     invalidateCounts.current?.();
+  }
+  async function adoptView(view, resolvedDecision) {
+    if (!mounted.current) return;
+    showCard(view);
+    if (view && studyDecision(view) !== resolvedDecision) {
+      retry.current = () => recoverDisplayed(view);
+      await retry.current();
+    }
+    if (shownCard.current && !returningFromEdit(shownCard.current)) editedReturn.current = null;
+  }
+  function requireEditedDataset(dataset) {
+    if (editedReturn.current && dataset !== editedReturn.current) {
+      throw new Error("Repertoire move saved. The edited dataset is no longer active. Select Study to use the current dataset.");
+    }
+  }
+  async function refreshDataset() {
+    const staleAtStart = staleBasis.current;
+    const dataset = await studyDataset();
+    requireEditedDataset(dataset);
+    if (mounted.current) confirmDataset(dataset, staleAtStart);
+    return dataset;
+  }
+  async function refreshOpening(resolvedDecision) {
+    const view = await loadCurrent();
+    await adoptView(view, resolvedDecision);
+    if (view === null && mounted.current) await refreshDataset();
   }
   async function requestNext(payload) {
     try {
       const body = await api("study/next", payload, undefined, { requireJson: true });
       return decodeStudyReply(body, payload.dataset);
     } catch (error) {
+      if (error.code === "stale_dataset") invalidateDataset(payload.dataset);
       error.studyNext = payload;
       throw error;
     }
   }
+  function hasCurrentDataset(dataset) {
+    return dataset === recoveryBasis.current && staleBasis.current?.dataset !== dataset;
+  }
+  function recordNextResult(view, dataset) {
+    if (view === null) editedReturn.current = null;
+    const day = counts?.latest.dataset === dataset ? counts.latest.day : null;
+    setEmptyResult(view === null ? { dataset, day } : null);
+  }
   async function loadNext(payload) {
-    const view = await requestNext(payload);
-    if (mounted.current) showCard(view);
+    if (!hasCurrentDataset(payload.dataset)) {
+      await resumeStudy();
+      return;
+    }
+    let view;
+    try {
+      view = await requestNext(payload);
+    } catch (error) {
+      if (error.code === "stale_dataset") retry.current = resumeStudy;
+      throw error;
+    }
+    if (mounted.current) {
+      recordNextResult(view, payload.dataset);
+      if (payload.after != null && view?.opening) {
+        setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
+      }
+    }
+    await adoptView(view);
   }
   async function loadOpeningNext(leave) {
-    const requeue = () => setQueuedNext({ leave });
-    retry.current = requeue;
+    retry.current = () => loadOpeningNext(leave);
     const stillPending = await hasOpeningLeave(leave);
     if (!mounted.current) return;
+    if (!hasCurrentDataset(leave.dataset)) {
+      await resumeStudy();
+      return;
+    }
     if (!stillPending) {
-      showCard(null);
+      retry.current = refreshOpening;
+      await refreshOpening();
       return;
     }
     if (document.hidden || covered.current) {
-      requeue();
+      setQueuedNext({ leave });
       return;
     }
-    retry.current = () => loadOpeningNext(leave);
+    attemptedHandoff.current = leave;
     let view;
-    let staleDataset;
     try {
       view = await requestNext({ after: null, dataset: leave.dataset });
     } catch (error) {
       if (error.code !== "stale_dataset") throw error;
-      staleDataset = error;
+      attemptedHandoff.current = null;
+      retry.current = resumeStudy;
+      throw error;
     }
-    // Once Next is resolved, a journal error only retries cleanup.
-    async function finishNext() {
-      await finishOpeningHandoff(leave);
-      if (!mounted.current) return;
-      if (staleDataset) {
-        retry.current = resumeStudy;
-        throw staleDataset;
+    confirmedHandoff.current = leave;
+    void cleanHandoff(leave);
+    if (mounted.current) {
+      recordNextResult(view, leave.dataset);
+      if (view?.opening && view.opening.run !== leave.run) {
+        setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
       }
-      showCard(view);
     }
-    retry.current = finishNext;
-    await finishNext();
+    await adoptView(view);
+  }
+  async function cleanHandoff(leave) {
+    try {
+      await finishOpeningHandoff(leave);
+    } catch (failure) {
+      if (mounted.current && recoveryBasis.current === leave.dataset) {
+        recoveryCursors.current.failedLeave = leave;
+        setRecoveryError(failure);
+      }
+    }
   }
   function next(after = null) {
-    const payload = { after, dataset: card?.dataset };
+    const payload = { after, dataset: card?.dataset ?? recoveryDataset };
     return run(() => loadNext(payload));
   }
   const resumeQueuedNext = useEffectEvent(({ leave, ...payload }) => {
@@ -317,34 +538,267 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
     return () => document.removeEventListener("visibilitychange", resume);
   }, [queuedNext, overlayOpen, pending]);
 
-  async function resumeCurrent() {
+  function confirmOpeningCompletion(active) {
+    const { phase, feedback } = active.opening;
+    if (phase === "complete" && feedback?.rating && recoveryBasis.current === active.dataset && !staleBasis.current) {
+      const { san } = play(new Chess(feedback.before), feedback.moves[0]);
+      noticeId.current = notify(feedback.rating === "Again"
+        ? `Opening review complete. ${san} is marked for review.`
+        : `Practiced ${san}`, openingConfirmationMs);
+    }
+  }
+
+  async function recoverDisplayed(active) {
+    const { dataset } = active;
+    let replay;
+    let openingIntent;
+    if (active.activity_mode === "opening_line") {
+      const entry = await nextOpeningAction(dataset, undefined, active.opening);
+      if (entry) {
+        openingIntent = entry.intent;
+        replay = () => deliverOpeningAction(entry, true, invalidateDataset);
+      }
+    } else if (active.activity_mode === "full_line" && !active.puzzle.result) {
+      let entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
+      if (!entry) {
+        await importPuzzleCommand("study", dataset, active.puzzle);
+        entry = await nextPuzzleCommand("study", undefined, dataset, active.puzzle);
+      }
+      if (entry) replay = () => deliverPuzzleCommand("study", entry.command, undefined, invalidateDataset);
+    } else if (active.activity_mode === "single_answer" && !active.result) {
+      let entry = await nextSavedAnswer(dataset, undefined, active.attempt);
+      if (!entry) {
+        await importPredecessorAnswer(dataset, active.attempt);
+        entry = await nextSavedAnswer(dataset, undefined, active.attempt);
+      }
+      if (entry) replay = () => deliverAnswer(entry, active.fen, invalidateDataset);
+    }
+    if (!mounted.current || !replay) return;
+    retry.current = async () => {
+      const view = await replay();
+      if (!mounted.current) return;
+      if (active.activity_mode === "opening_line" && view === null) {
+        confirmOpeningCompletion(active);
+        showCard(null);
+        setQueuedNext({ leave: openingIntent });
+        return;
+      }
+      retry.current = () => refreshOpening(studyDecision(active));
+      await retry.current();
+    };
+    await retry.current();
+  }
+
+  function returningFromEdit(active) {
+    return active?.dataset === editedReturn.current && active?.opening?.phase === "changed";
+  }
+
+  async function resumeStudy() {
     const active = await loadCurrent();
     if (!mounted.current) return;
-    if (active !== null) showCard(active);
-    else setQueuedNext({ after: null });
-  }
-  async function resumeStudy() {
-    const knownLeave = await recoverOpeningLeaveAcknowledgements();
-    await importPredecessorAnswer();
-    let intent;
-    while ((intent = await nextSavedAnswer(intent))) {
-      await deliverAnswer(intent);
+    if (active) {
+      await adoptView(active);
+      if (returningFromEdit(active) && shownCard.current === active) {
+        await applyOpeningAction(active, { kind: "leave" });
+      }
+      return;
     }
-    await recoverPuzzleActions("study");
-    const recoveredLeave = await recoverOpeningActions();
-    const leave = await savedOpeningLeave();
+    showCard(null);
+    const dataset = await refreshDataset();
     if (!mounted.current) return;
-    if (leave) {
-      setQueuedNext({ leave });
-      return;
-    }
-    if (knownLeave || recoveredLeave) {
-      showCard(null);
-      return;
-    }
-    retry.current = resumeCurrent;
-    await resumeCurrent();
+    // The accepted Leave handoff uses this same dataset-fenced Next envelope.
+    // Current can be empty even while a local journal transaction is unavailable.
+    setQueuedNext({ after: null, dataset });
   }
+
+  const recoverOtherCommands = useEffectEvent(async () => {
+    const dataset = recoveryDataset;
+    const canDeliver = () => mounted.current && recoveryBasis.current === dataset && staleBasis.current?.dataset !== dataset &&
+      !waiting.current && !document.hidden && !covered.current;
+    if (!dataset || !canDeliver()) return;
+    if (recoveryPass.current) {
+      recoveryRequested.current = true;
+      return;
+    }
+    recoveryPass.current = true;
+    const cursors = recoveryCursors.current;
+    const parked = cursors.parked ??= new Map();
+    const completed = cursors.completed ??= new Set();
+    const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
+    // Scanning, explicit retry and peer reconciliation share each family’s budget.
+    const remaining = { answer: recoveryPage, puzzle: recoveryPage, opening: recoveryPage };
+    let failure = null;
+    let scanComplete = false;
+    let moreCommands = false;
+    let moreReconciliation = false;
+    async function visitParked(cursor, limit, retry = false) {
+      let visited = 0;
+      while (visited < limit && canDeliver()) {
+        let next = cursor.next ?? cursor.entries.next();
+        if (next.done && retry) {
+          cursor.entries = parked.entries();
+          next = cursor.entries.next();
+        }
+        if (next.done) break;
+        const [key, entry] = next.value;
+        if (!remaining[entry.kind]) {
+          cursor.next = next;
+          break;
+        }
+        cursor.next = null;
+        remaining[entry.kind] -= 1;
+        visited += 1;
+        try {
+          if (!(await entry.pending())) parked.delete(key);
+          else if (retry && canDeliver() && !entry.applies()) {
+            try { await entry.deliver(); }
+            catch { /* Failed delivery stays parked for another deliberate retry. */ }
+          }
+        } catch (error) { failure ??= error; }
+      }
+      return visited;
+    }
+    async function reconcileParked() {
+      const cursor = cursors.reconciliation ??= { entries: parked.entries(), remaining: parked.size };
+      cursor.remaining -= await visitParked(cursor, Math.min(recoveryPage, cursor.remaining));
+    }
+    const retryRequested = cursors.retryRequested;
+    const reconcileFirst = cursors.reconcileFirst && !retryRequested;
+    try {
+      if (retryRequested) {
+        cursors.retryRequested = false;
+        cursors.reconciliation = undefined;
+        cursors.retryPosition ??= { entries: parked.entries() };
+        await visitParked(cursors.retryPosition, Math.min(recoveryPage, parked.size), true);
+      }
+      if (reconcileFirst) await reconcileParked();
+      const recover = async (kind, read, { keyFor, applies, deliver, pending, prepare }) => {
+        if (!canDeliver() || completed.has(kind)) return;
+        if (!remaining[kind]) {
+          moreCommands = true;
+          return;
+        }
+        let prepared = true;
+        try {
+          if (prepare) {
+            await prepare(() => {
+              // Metadata-only checks do not touch the pending journal.
+              if (!canDeliver() || !remaining[kind]) return false;
+              remaining[kind] -= 1;
+              return true;
+            });
+          }
+        } catch (error) {
+          failure ??= error;
+          prepared = false;
+        }
+        try {
+          while (remaining[kind] && canDeliver()) {
+            const entry = await read(cursors[kind]);
+            if (!canDeliver()) return;
+            cursors[kind] = entry;
+            if (!entry) {
+              if (prepared) completed.add(kind);
+              return;
+            }
+            remaining[kind] -= 1;
+            if (applies(entry)) continue;
+            const key = JSON.stringify([kind, keyFor(entry)]);
+            if (parked.has(key)) continue;
+            try { await deliver(entry); }
+            catch {
+              parked.set(key, {
+                kind,
+                applies: () => applies(entry),
+                deliver: () => deliver(entry),
+                pending: () => pending(entry),
+              });
+              if (cursors.reconciliation) cursors.reconciliation.remaining += 1;
+            }
+          }
+          if (canDeliver()) moreCommands = true;
+        } catch (error) { failure ??= error; }
+      };
+      await recover("answer", after => nextSavedAnswer(dataset, after), {
+        keyFor: answerKey,
+        applies: entry => answerDecision(shownCard.current, entry),
+        deliver: entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery),
+        pending: hasPendingAnswer,
+        prepare: beforeInspect => importPredecessorAnswer(dataset, undefined, beforeInspect),
+      });
+      await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
+        keyFor: entry => entry.key,
+        applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
+        deliver: entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
+        pending: entry => hasPendingPuzzleCommand("study", entry.command),
+        prepare: beforeInspect => importPuzzleCommand("study", dataset, undefined, beforeInspect),
+      });
+      await recover("opening", after => nextOpeningAction(dataset, after), {
+        keyFor: entry => openingKey(entry.intent),
+        applies: entry => openingDecision(shownCard.current, entry.intent),
+        deliver: entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery),
+        pending: entry => hasPendingOpeningAction(entry.intent),
+      });
+      // Reconciliation visits each parked entry once per sweep. If a scan
+      // used its budget, give reconciliation the first turn on the next pass.
+      if (!reconcileFirst && canDeliver()) await reconcileParked();
+      moreReconciliation = Boolean(cursors.reconciliation?.remaining);
+      if (canDeliver()) {
+        const leave = await savedOpeningLeave(dataset);
+        if (!canDeliver()) return;
+        scanComplete = completed.size === 3;
+        if (leave && sameHandoff(cursors.failedLeave, leave) && !retryRequested) return;
+        cursors.failedLeave = undefined;
+        if (!leave) return;
+        if (sameHandoff(confirmedHandoff.current, leave)) {
+          await cleanHandoff(leave);
+          return;
+        }
+        if (sameHandoff(attemptedHandoff.current, leave)) return;
+        // Use the addressed acknowledgement's own reader. A parked
+        // recovery probe cannot occupy the foreground Study reader.
+        const successor = await readView("study/opening-handoff?" + new URLSearchParams({ dataset, run: leave.run, revision: leave.revision }));
+        if (!canDeliver()) return;
+        if (typeof successor !== "boolean") throw new Error("Opening handoff status was incomplete.");
+        if (successor) await cleanHandoff(leave);
+        else setQueuedNext({ leave });
+      }
+    } catch (error) {
+      if (error.code === "stale_dataset") refreshDatasetAfterRecovery(dataset);
+      else failure ??= error;
+    } finally {
+      recoveryPass.current = false;
+      cursors.reconcileFirst = moreReconciliation && !reconcileFirst;
+      if (mounted.current && recoveryBasis.current === dataset && cursors === recoveryCursors.current) {
+        // An interrupted or partial scan cannot acknowledge an earlier scan failure.
+        cursors.scanFailed = Boolean(failure || cursors.scanFailed && !(scanComplete && canDeliver()));
+        setRecoveryError(Boolean(cursors.scanFailed || parked.size || cursors.failedLeave));
+      }
+      if ((moreCommands || moreReconciliation) && canDeliver()) {
+        queueMicrotask(() => { void recoverOtherCommands(); });
+      } else {
+        completed.clear();
+        if (!moreReconciliation) cursors.reconciliation = undefined;
+        if (mounted.current && recoveryRequested.current) {
+          recoveryRequested.current = false;
+          if (!failure || cursors.retryRequested || recoveryBasis.current !== dataset) queueMicrotask(() => { void recoverOtherCommands(); });
+        }
+      }
+    }
+  });
+  useEffect(() => {
+    if (!recoveryDataset) return;
+    const recover = () => { void recoverOtherCommands(); };
+    window.addEventListener("focus", recover);
+    document.addEventListener("visibilitychange", recover);
+    return () => {
+      window.removeEventListener("focus", recover);
+      document.removeEventListener("visibilitychange", recover);
+    };
+  }, [recoveryDataset]);
+  useEffect(() => {
+    if (!pending && !queuedNext && !overlayOpen) void recoverOtherCommands();
+  }, [recoveryDataset, pending, queuedNext, overlayOpen]);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {
@@ -353,8 +807,12 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
     };
   }, []);
   useEffect(() => { void run(resumeStudy); }, []);
+  const refreshStaleDataset = useEffectEvent(() => { void run(resumeStudy); });
+  useEffect(() => {
+    if (staleDataset?.autoRefresh && !pending && !error) refreshStaleDataset();
+  }, [staleDataset, pending, error]);
   const correctSingle = card?.result?.rating === "Good";
-  useSuccessContinuation(correctSingle ? attemptKey : null, pending || overlayOpen || Boolean(error),
+  useSuccessContinuation(correctSingle ? attemptKey : null, pending || overlayOpen || Boolean(error || staleDataset),
     () => next(card.attempt));
 
   useEffect(() => {
@@ -375,30 +833,30 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
   function answer(played) {
     if (waiting.current) return;
     const intent = answerIntent({ attempt: card.attempt, dataset: card.dataset, played });
-    if (played) {
-      const board = new Chess(card.fen);
-      sounds.play(moveCue(play(board, played), board));
-    }
+    let saved;
     run(async () => {
-      // Render the drop in the same update that locks the board.
-      if (played) setSubmitted({ key: attemptKey, move: played });
-      await saveAnswer(intent);
-      const result = await deliverAnswer(intent, card.fen);
+      if (!saved) {
+        if (played) setSubmitted({ key: attemptKey, move: played });
+        try {
+          saved = await saveAnswer(intent);
+        } catch (error) {
+          setSubmitted(current => current?.key === attemptKey ? null : current);
+          throw error;
+        }
+        if (played) {
+          const board = new Chess(card.fen);
+          sounds.play(moveCue(play(board, played), board));
+        }
+      }
+      const result = await deliverAnswer(saved, card.fen, invalidateDataset);
       if (!mounted.current) return;
       if (!result) {
         setSubmitted(null);
-        async function refreshCurrent() {
-          const current = await loadCurrent();
-          if (!mounted.current) return;
-          setCard(current);
-          invalidateCounts.current?.();
-        }
-        retry.current = refreshCurrent;
-        await refreshCurrent();
+        retry.current = () => refreshOpening(studyDecision(card));
+        await retry.current();
         return;
       }
-      setCard((old) => ({ ...old, result }));
-      invalidateCounts.current?.();
+      showCard({ ...card, result });
       if (result.display_move && result.display_move !== played) {
         const board = new Chess(card.fen);
         const move = play(board, result.display_move);
@@ -407,59 +865,64 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
     });
   }
 
+  async function applyOpeningAction(active, action) {
+    const intent = { dataset: active.dataset, run: active.opening.run, revision: active.opening.revision, action };
+    retry.current = () => applyOpeningAction(active, action);
+    const view = await openingActionDelivery(intent, active, invalidateDataset)();
+    if (!mounted.current) return;
+    if (view === null) {
+      confirmOpeningCompletion(active);
+      showCard(null);
+      setLoaded(false);
+      setQueuedNext({ leave: intent });
+    } else if (view === undefined || view === settledOpeningLeave) {
+      retry.current = () => refreshOpening(studyDecision(active));
+      await retry.current();
+    } else {
+      await adoptView(view);
+    }
+  }
+
   const heading = <>
-    <h1>Study</h1>
-    <div className="study-queue-summary">
-      <p>{confirmedCounts && `${formatStudyCount(confirmedCounts.new)} new · ${formatStudyCount(confirmedCounts.reviews)} ${confirmedCounts.reviews === 1 ? "review" : "reviews"}`}</p>
-      <small>{counts?.latest.preparing ? "Preparing today’s queue…"
-        : confirmedCounts && dailyOpeningOrder[confirmedCounts.opening_order]}</small>
+    <div className="study-title-row">
+      <h1>Study</h1>
+      <div className="study-queue-summary">
+        {confirmedCounts && <span>{formatStudyCount(confirmedCounts.new)} new · {formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>}
+        {!editedReturn.current && <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset}
+          ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
+      </div>
     </div>
-    <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset} ready={Boolean(freshCounts)}
-      refreshCounts={invalidateCounts} />
+    {recoveryError && <div role="status">
+      A saved Study command is still pending.{" "}
+      <button disabled={pending || overlayOpen || Boolean(staleDataset)}
+        onClick={() => { recoveryCursors.current.retryRequested = true; void recoverOtherCommands(); }}>Retry saved command</button>
+    </div>}
   </>;
   const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;
+  if (pending && returningFromEdit(card)) return <ExerciseLayout label="Study" top={heading}>
+    <p role="status">Returning to Study…</p>
+  </ExerciseLayout>;
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
-    card={card} heading={heading} sounds={sounds} blocked={pending || Boolean(error)}
+    card={card} heading={heading} sounds={sounds}
+    isHandoff={openingHandoff?.dataset === card.dataset && openingHandoff?.run === card.opening.run}
+    blocked={pending || Boolean(staleDataset || error)}
     overlay={overlayOpen} nextButton={nextButton}
-    playbackSpeed={playbackSpeed} completionPauseMs={successPauseMs}
-    send={action => {
-      const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
-      const deliver = openingActionDelivery(intent, card);
-      return run(async () => {
-        const view = await deliver();
-        if (!mounted.current) return;
-        if (view === null) {
-          setCard(null);
-          setLoaded(false);
-          invalidateCounts.current?.();
-          setQueuedNext({ leave: intent });
-        } else if (view === undefined) {
-          const refresh = async () => {
-            const current = await loadCurrent();
-            if (mounted.current) showCard(current);
-          };
-          retry.current = refresh;
-          await refresh();
-        } else {
-          showCard(view === settledOpeningLeave ? null : view);
-        }
-      });
-    }}>
+    playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
+    onEdit={onEditOpening && (() => onEditOpening({ dataset: card.dataset, card: card.opening.edit_card }))}
+    send={action => run(() => applyOpeningAction(card, action))}>
     {error && <div role="alert">{error.message} {retryControl}</div>}
   </OpeningLineBoard>;
-  if (card?.activity_mode === "full_line") return <PuzzleBoard key={card.puzzle.play} view={card.puzzle} scope="study" sounds={sounds}
-    onView={(puzzle) => showCard({ ...card, puzzle })}
-    onRefresh={async () => {
-      const current = await loadCurrent();
-      if (mounted.current) showCard(current);
-    }}
+  if (card?.activity_mode === "full_line") return <PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds}
+    onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
+    onRefresh={() => run(refreshOpening)}
+    onStaleDataset={invalidateDataset}
     heading={heading}
     onSolved={() => next(card.attempt)}
-    holdContinuation={pending || overlayOpen || Boolean(error)}
+    blocked={pending || Boolean(error || staleDataset)} holdContinuation={overlayOpen}
     continuation={card.puzzle.result?.rating === "Again" &&
       <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
-        disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next card</button>}>
+        disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}>
     {error && <div role={preparingNext ? "status" : "alert"}>{error.message} {retryControl}</div>}
   </PuzzleBoard>;
 
@@ -472,26 +935,33 @@ export function Study({ sounds, playbackSpeed, overlayOpen = false }) {
   const lastMove = boardMove ? [boardMove.slice(0, 2), boardMove.slice(2, 4)] : undefined;
   if (boardMove && !feedback) play(game, boardMove);
   const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color}
-    identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error) || Boolean(card.result) || Boolean(awaitingResult)}
+    identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
     lastMove={lastMove} shapes={feedback?.shapes ?? []} promotionTarget={promotionTarget}
+    retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
-  return <ExerciseLayout label="Study" board={board}>
-    {heading}
+  return <ExerciseLayout label="Study" board={board} top={heading} detailIdentity={card?.attempt}>
     {error && <div className="error" role={error.code === "study_preparing" ? "status" : "alert"}>{error.message} {retryControl}</div>}
-    {!loaded && !error && <p>Loading your deck…</p>}
-    {loaded && !card && !error && <>
-      {freshCounts && !freshCounts.preparing && freshCounts.new === 0 && freshCounts.reviews === 0 &&
-        <p>No cards are ready in today’s queue.</p>}
-      <button onClick={() => next()} disabled={pending}>Check deck</button></>}
+    {!loaded && !error && <p role="status">{pending ? "Checking for study cards…" : "Loading Study…"}</p>}
+    {loaded && !card && !error && <div className="study-action">
+      <p role="status">{pending ? "Checking for study cards…" : counts?.latest.preparing
+        ? "Preparing today’s study cards…" : emptyResult?.dataset === recoveryDataset
+          ? "No study cards are ready now." : "Check whether study cards are ready."}</p>
+      <div className="controls">
+        <button onClick={() => next()} disabled={pending || Boolean(staleDataset)}>Check again</button>
+        {onAddOpening && <button onClick={onAddOpening}>Add an opening</button>}
+        {onBrowseTactics && <button onClick={onBrowseTactics}>Browse tactics</button>}
+        {onCapture && <button onClick={onCapture}>Capture puzzle</button>}
+      </div>
+    </div>}
     {card && <>
-      <h2>{card.result ? card.title : movePrompt}</h2>
+      <h2>{card.result ? (card.result.feedback_title || card.title) : movePrompt}</h2>
       <div ref={setPromotionTarget} />
       {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {!correctSingle && <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
-          disabled={pending || Boolean(error)} onClick={() => next(card.attempt)}>Next card</button>}
+          disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}
       </ExerciseFeedback> : <div className="controls">
-        <button disabled={pending || Boolean(error)} onClick={() => answer(null)}>Reveal answer</button>
+        <button disabled={pending || Boolean(error || staleDataset)} onClick={() => answer(null)}>Reveal answer</button>
       </div>}
     </>}
   </ExerciseLayout>;

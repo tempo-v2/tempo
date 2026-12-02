@@ -7,6 +7,15 @@ use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug)]
+pub struct Stale;
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The repertoire changed. Rescan and preview again.")
+    }
+}
+impl std::error::Error for Stale {}
+
 #[derive(Debug, Deserialize)]
 pub struct OpeningInput {
     pub name: String,
@@ -18,6 +27,8 @@ pub struct OpeningInput {
 
 #[derive(Serialize)]
 pub struct Opening {
+    pub dataset: String,
+    pub revision: i64,
     pub id: String,
     pub repertoire_id: String,
     pub repertoire_example: String,
@@ -47,14 +58,42 @@ pub fn name(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+#[cfg(test)]
 pub fn openings(db: &Connection, after: &str) -> Result<Vec<Opening>> {
-    let mut q = db.prepare(
-        "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,o.route,o.start_at
+    opening_page(db, after, None)
+}
+
+pub fn repertoire_lines(
+    db: &Connection,
+    id: &str,
+    color: &str,
+    after: &str,
+) -> Result<Vec<Opening>> {
+    opening_page(db, after, Some((id, color)))
+}
+
+fn opening_page(
+    db: &Connection,
+    after: &str,
+    repertoire: Option<(&str, &str)>,
+) -> Result<Vec<Opening>> {
+    let scope = if repertoire.is_some() {
+        " AND o.repertoire_id=?2 AND o.color=?3"
+    } else {
+        ""
+    };
+    let mut q = db.prepare_cached(&format!(
+        "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,o.route,o.start_at,
+                coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=o.repertoire_id),0),(SELECT dataset FROM metadata)
          FROM authored_openings o CROSS JOIN repertoire_choices r
          ON r.repertoire_id=o.repertoire_id AND r.color=o.color
-         WHERE o.id>?1 ORDER BY o.id LIMIT 100",
-    )?;
-    let rows = q.query_map([after], |r| {
+         WHERE o.id>?1{scope} ORDER BY o.id LIMIT 100",
+    ))?;
+    let parameters = match &repertoire {
+        Some((id, color)) => &[after, id, color][..],
+        None => &[after][..],
+    };
+    let rows = q.query_map(rusqlite::params_from_iter(parameters), |r| {
         Ok((
             r.get(0)?,
             r.get(1)?,
@@ -63,11 +102,25 @@ pub fn openings(db: &Connection, after: &str) -> Result<Vec<Opening>> {
             r.get(4)?,
             r.get::<_, String>(5)?,
             r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
         ))
     })?;
     rows.map(|r| {
-        let (id, repertoire_id, repertoire_example, name, color, route, start_at) = r?;
+        let (
+            id,
+            repertoire_id,
+            repertoire_example,
+            name,
+            color,
+            route,
+            start_at,
+            revision,
+            dataset,
+        ) = r?;
         Ok(Opening {
+            dataset,
+            revision,
             id,
             repertoire_id,
             repertoire_example,
@@ -85,11 +138,12 @@ pub struct Repertoire {
     pub id: String,
     pub example_line: String,
     pub color: String,
+    pub name_revision: i64,
 }
 
 pub fn repertoires(db: &Connection, after: &str, color: &str) -> Result<Vec<Repertoire>> {
     let mut q = db.prepare(
-        "SELECT repertoire_id,example_line,color FROM repertoire_choices
+        "SELECT repertoire_id,example_line,color,name_revision FROM repertoire_choices
         WHERE (repertoire_id,color) > (?1,?2) ORDER BY repertoire_id,color LIMIT 50",
     )?;
     Ok(q.query_map((after, color), |r| {
@@ -97,6 +151,7 @@ pub fn repertoires(db: &Connection, after: &str, color: &str) -> Result<Vec<Repe
             id: r.get(0)?,
             example_line: r.get(1)?,
             color: r.get(2)?,
+            name_revision: r.get(3)?,
         })
     })?
     .collect::<rusqlite::Result<_>>()?)
@@ -105,17 +160,107 @@ pub fn repertoires(db: &Connection, after: &str, color: &str) -> Result<Vec<Repe
 pub fn repertoire(db: &Connection, id: &str, color: &str) -> Result<Option<Repertoire>> {
     Ok(db
         .query_row(
-            "SELECT example_line FROM repertoire_choices WHERE repertoire_id=?1 AND color=?2",
+            "SELECT example_line,name_revision FROM repertoire_choices WHERE repertoire_id=?1 AND color=?2",
             (id, color),
             |row| {
                 Ok(Repertoire {
                     id: id.into(),
                     color: color.into(),
                     example_line: row.get(0)?,
+                    name_revision: row.get(1)?,
                 })
             },
         )
         .optional()?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameRepertoire {
+    pub dataset: String,
+    pub request: String,
+    pub revision: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RenameResult {
+    Saved { name: String, revision: i64 },
+    Changed { name: String, revision: i64 },
+    Invalid,
+    Unavailable,
+}
+
+pub fn rename_repertoire(
+    db: &mut Connection,
+    (id, color, input): (String, String, RenameRepertoire),
+) -> Result<RenameResult> {
+    let Ok(name) = name(&input.name) else {
+        return Ok(RenameResult::Invalid);
+    };
+    if input.request.len() != 32 || !input.request.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(RenameResult::Invalid);
+    }
+    let tx = db.transaction()?;
+    if crate::db::dataset(&tx)? != input.dataset {
+        return Ok(RenameResult::Unavailable);
+    }
+    let receipt: Option<(String, String, String, i64)> = tx.query_row(
+        "SELECT repertoire_id,color,name,revision FROM repertoire_name_receipts WHERE request=?1",
+        [&input.request],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    if let Some((saved_id, saved_color, saved_name, revision)) = receipt {
+        if saved_id != id
+            || saved_color != color
+            || saved_name != name
+            || revision - 1 != input.revision
+        {
+            return Ok(RenameResult::Invalid);
+        }
+        return Ok(RenameResult::Saved {
+            name: saved_name,
+            revision,
+        });
+    }
+    let Some(current) = repertoire(&tx, &id, &color)? else {
+        return Ok(RenameResult::Unavailable);
+    };
+    if current.name_revision != input.revision {
+        return Ok(RenameResult::Changed {
+            name: current.example_line,
+            revision: current.name_revision,
+        });
+    }
+    let revision = current.name_revision + 1;
+    tx.execute(
+        "UPDATE repertoire_choices SET example_line=?3,name_revision=?4 WHERE repertoire_id=?1 AND color=?2",
+        (&id, &color, name, revision),
+    )?;
+    tx.execute(
+        "INSERT INTO repertoire_name_receipts(request,repertoire_id,color,name,revision) VALUES(?1,?2,?3,?4,?5)",
+        (&input.request, &id, &color, name, revision),
+    )?;
+    tx.commit()?;
+    Ok(RenameResult::Saved {
+        name: name.into(),
+        revision,
+    })
+}
+
+pub(crate) fn repertoire_label(db: &Connection, id: &str, color: &str) -> Result<Option<String>> {
+    const MAX_LABEL_BYTES: usize = 4096;
+    Ok(db
+        .query_row(
+            "SELECT CASE WHEN length(CAST(example_line AS BLOB)) <= ?3 THEN example_line END
+         FROM repertoire_choices WHERE repertoire_id=?1 AND color=?2",
+            (id, color, MAX_LABEL_BYTES),
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .filter(|label| !label.trim().is_empty()))
 }
 
 pub const REPERTOIRE_PAGE: usize = 50;
@@ -123,7 +268,7 @@ pub const REPERTOIRE_PAGE: usize = 50;
 /// One bounded, color-filtered page, with a lookahead for availability.
 pub fn repertoires_for_color(db: &Connection, color: &str, after: &str) -> Result<Vec<Repertoire>> {
     let mut q = db.prepare_cached(
-        "SELECT repertoire_id,example_line FROM repertoire_choices
+        "SELECT repertoire_id,example_line,name_revision FROM repertoire_choices
          WHERE color=?1 AND repertoire_id>?2 ORDER BY repertoire_id LIMIT ?3",
     )?;
     Ok(q.query_map((color, after, REPERTOIRE_PAGE + 1), |r| {
@@ -131,6 +276,7 @@ pub fn repertoires_for_color(db: &Connection, color: &str, after: &str) -> Resul
             id: r.get(0)?,
             example_line: r.get(1)?,
             color: color.to_owned(),
+            name_revision: r.get(2)?,
         })
     })?
     .collect::<rusqlite::Result<_>>()?)
@@ -161,8 +307,8 @@ pub fn current_opening_reply(
     position: &str,
 ) -> Result<Option<CurrentOpeningReply>> {
     let mut query = db.prepare_cached(
-        "SELECT id,answer_version,quarantined,answers FROM cards
-         WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND opening_retired=0
+        "SELECT id,answer_version,quarantined,answers FROM current_opening_cards
+         WHERE repertoire_id=?1 AND position_id=?2
          ORDER BY quarantined LIMIT 1",
     )?;
     Ok(query
@@ -175,6 +321,38 @@ pub fn current_opening_reply(
             })
         })
         .optional()?)
+}
+
+pub struct AuthoredReplyPosition {
+    pub fen: String,
+    pub movement: String,
+    pub version: String,
+}
+
+/// The unambiguous authored reply at one canonical position.
+pub fn authored_reply_position(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    position: &str,
+) -> Result<Option<AuthoredReplyPosition>> {
+    let row: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT fen,answers,answer_version FROM current_opening_cards
+         WHERE repertoire_id=?1 AND position_id=?2 AND color=?3 AND quarantined=0",
+            (repertoire, position, color),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(fen, answers, version)| {
+        let [movement] = serde_json::from_str::<[String; 1]>(&answers)?;
+        Ok(AuthoredReplyPosition {
+            fen,
+            movement,
+            version,
+        })
+    })
+    .transpose()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -255,7 +433,17 @@ pub fn reply_contexts(
     db: &Connection,
     repertoire: &str,
     color: &str,
+    wanted: std::collections::BTreeMap<String, String>,
+) -> Result<ReplyContexts> {
+    reply_contexts_until(db, repertoire, color, wanted, &|| Ok(()))
+}
+
+pub fn reply_contexts_until(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
     mut wanted: std::collections::BTreeMap<String, String>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<ReplyContexts> {
     const LINE_LIMIT: usize = 2000;
     let mut found = ReplyContexts {
@@ -266,13 +454,14 @@ pub fn reply_contexts(
         return Ok(found);
     }
     let mut query = db.prepare(
-        "SELECT route,start_at FROM authored_openings
+        "SELECT route,start_at FROM active_opening_routes
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
     let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
     let mut moves_left = 100_000usize;
     let mut checked = 0;
     while let Some(row) = rows.next()? {
+        check()?;
         if checked == LINE_LIMIT {
             found.limited = true;
             break;
@@ -287,6 +476,7 @@ pub fn reply_contexts(
         moves_left = remaining;
         let mut board = chess::position(&route.fen)?;
         for (ply, played) in route.moves.iter().enumerate() {
+            check()?;
             let movement = chess::parse_move(&board, played)?;
             if ply >= start_at && chess::color_name(board.turn()) == color {
                 let position = chess::position_id(&board);
@@ -310,6 +500,57 @@ pub fn reply_contexts(
         }
     }
     Ok(found)
+}
+
+pub fn game_review_revision(db: &Connection, repertoire: &str, color: &str) -> Result<i64> {
+    existing_repertoire(db, repertoire, color)?;
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=?1),0)",
+        [repertoire],
+        |row| row.get(0),
+    )?)
+}
+
+/// Visit the current canonical lines of one selected repertoire for Games.
+/// False means the scan could not cover the whole repertoire within its bounds.
+pub fn visit_game_review_routes(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    stopped: &dyn Fn() -> bool,
+    mut visit: impl FnMut(Route) -> Result<()>,
+) -> Result<bool> {
+    const LINE_LIMIT: usize = 2_000;
+    let mut query = db.prepare(
+        "SELECT CASE WHEN length(CAST(coalesce(o.canonical_route,o.route) AS BLOB))<=16384
+                    THEN coalesce(o.canonical_route,o.route) END
+         FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
+         ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+         CROSS JOIN openings o ON o.id=m.line
+         WHERE (h.repertoire,h.color)=(?1,?2) ORDER BY m.line LIMIT ?3",
+    )?;
+    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
+    let mut moves_left = 100_000usize;
+    let mut bytes_left = 4 * 1024 * 1024usize;
+    for line in 0..=LINE_LIMIT {
+        let Some(row) = rows.next()? else {
+            return Ok(true);
+        };
+        let Ok(route) = row.get_ref(0)?.as_str() else {
+            return Ok(false);
+        };
+        if stopped() || line == LINE_LIMIT || route.len() > bytes_left {
+            return Ok(false);
+        }
+        bytes_left -= route.len();
+        let route: Route = serde_json::from_str(route)?;
+        let Some(remaining) = moves_left.checked_sub(route.moves.len()) else {
+            return Ok(false);
+        };
+        moves_left = remaining;
+        visit(route)?;
+    }
+    Ok(false)
 }
 
 pub fn authored_reply_revision(c: &Connection, rep: &str) -> Result<i64> {
@@ -344,11 +585,20 @@ pub fn existing_repertoire(db: &Connection, id: &str, color: &str) -> Result<()>
 }
 
 #[derive(Debug)]
-pub struct OpeningConflict(String);
+pub struct OpeningConflict {
+    message: String,
+    pub replies: Option<ConflictingReplies>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConflictingReplies {
+    saved: String,
+    proposed: String,
+}
 
 impl std::fmt::Display for OpeningConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -358,9 +608,9 @@ pub fn branch_repertoire(db: &Connection, source: &str, color: &str) -> Result<S
     let (repertoire, saved_color): (String, String) = db
         .query_row(
             "SELECT a.repertoire_id,a.color FROM openings o
-             CROSS JOIN authored_openings a ON a.id=coalesce(o.alias_of,o.id)
+             CROSS JOIN active_opening_routes a ON a.id=coalesce(o.alias_of,o.id)
                AND a.repertoire_id=o.repertoire_id AND a.color=o.color
-             WHERE o.id=?1 AND o.archived=0",
+             WHERE o.id=?1 AND (o.alias_of IS NULL OR o.archived=0)",
             [source],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -383,10 +633,10 @@ impl std::fmt::Display for OverBudget {
 impl std::error::Error for OverBudget {}
 
 pub const ONLINE_WRITE_LIMIT: usize = 128;
-// Reply, prepared membership, availability stamp, queue revision and Coverage revision.
-pub const OPENING_REPLY_WRITES: usize = 5;
-// Authored line, line revision and daily opening revision.
-pub const OPENING_LINE_WRITES: usize = 3;
+// Reply, catalog membership, prepared membership, availability stamp, and revisions.
+pub const OPENING_REPLY_WRITES: usize = 6;
+// Route payload, catalog membership, line and daily revisions, and a restored label.
+pub const OPENING_LINE_WRITES: usize = 5;
 
 pub fn check_opening_write_budget(db: &Connection, before: u64) -> Result<()> {
     ensure!(
@@ -398,7 +648,7 @@ pub fn check_opening_write_budget(db: &Connection, before: u64) -> Result<()> {
 
 pub struct OpeningPlan {
     pub color: String,
-    name: String,
+    pub(super) name: String,
     fen: String,
     moves: String,
     route: String,
@@ -407,6 +657,7 @@ pub struct OpeningPlan {
     pub(crate) cards: Vec<OpeningCard>,
 }
 
+#[derive(Clone)]
 pub(crate) struct OpeningCard {
     ply: std::num::NonZeroU32,
     pub(crate) position: String,
@@ -414,6 +665,20 @@ pub(crate) struct OpeningCard {
     pub(crate) fen: String,
     pub(crate) answers: String,
     pub(crate) context: String,
+}
+
+fn reply_san(fen: &str, answers: &str) -> Option<String> {
+    let [movement]: [String; 1] = serde_json::from_str(answers).ok()?;
+    let board = chess::position(fen).ok()?;
+    let movement = chess::parse_move(&board, &movement).ok()?;
+    Some(pgn_reader::SanPlus::from_move(board, movement).to_string())
+}
+
+fn conflicting_replies(card: &OpeningCard, saved: &str) -> Option<ConflictingReplies> {
+    Some(ConflictingReplies {
+        saved: reply_san(&card.fen, saved)?,
+        proposed: reply_san(&card.fen, &card.answers)?,
+    })
 }
 
 fn canonical_opening_route(
@@ -444,6 +709,26 @@ fn opening_line_key(color: &str, route: &str, start_at: usize) -> String {
     chess::id(&["authored-opening-v2", color, route, &start_at.to_string()])
 }
 
+fn visit_opening_replies(
+    route: &Route,
+    start_at: usize,
+    color: &str,
+    mut visit: impl FnMut(&Chess, &Route, &str, String, String) -> Result<()>,
+) -> Result<Route> {
+    canonical_opening_route(route, start_at, |board, ply, prefix, movement| {
+        if ply >= start_at && chess::color_name(board.turn()) == color {
+            visit(
+                board,
+                prefix,
+                movement,
+                chess::position_id(board),
+                chess::id(&["answer-v1", movement]),
+            )?;
+        }
+        Ok(())
+    })
+}
+
 pub fn prepare_opening(input: &OpeningInput) -> Result<OpeningPlan> {
     let name = name(&input.name)?.to_owned();
     ensure!(
@@ -451,20 +736,19 @@ pub fn prepare_opening(input: &OpeningInput) -> Result<OpeningPlan> {
         "select a practice color"
     );
     let mut cards = Vec::new();
-    let route = canonical_opening_route(
+    let route = visit_opening_replies(
         &input.route,
         input.start_at,
-        |board, ply, prefix, normalized| {
-            if ply >= input.start_at && chess::color_name(board.turn()) == input.color {
-                cards.push(OpeningCard {
-                    ply: board.fullmoves(),
-                    position: chess::position_id(board),
-                    version: chess::id(&["answer-v1", normalized]),
-                    fen: chess::fen(board),
-                    answers: serde_json::to_string(&[normalized])?,
-                    context: serde_json::to_string(prefix)?,
-                });
-            }
+        &input.color,
+        |board, prefix, movement, position, version| {
+            cards.push(OpeningCard {
+                ply: board.fullmoves(),
+                position,
+                version,
+                fen: chess::fen(board),
+                answers: serde_json::to_string(&[movement])?,
+                context: serde_json::to_string(prefix)?,
+            });
             Ok(())
         },
     )?;
@@ -520,6 +804,104 @@ pub fn migrate_opening_identities(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub const GAP_MEMBERSHIP_CURSOR: &str = "ALTER TABLE gap_batch ADD COLUMN indexed INTEGER NOT NULL DEFAULT 0 CHECK(indexed BETWEEN 0 AND card)";
+
+/// Only an unfinished predecessor line can have an accepted prefix without
+/// its schema-44 membership. Backfill that prefix in bounded writer turns.
+pub(super) fn index_predecessor_prefix(
+    db: &Connection,
+    plan: &OpeningPlan,
+    repertoire: &str,
+    indexed: usize,
+    card: usize,
+) -> Result<usize> {
+    ensure!(
+        indexed < card && card <= plan.cards.len(),
+        "Invalid saved opening checkpoint"
+    );
+    let end = card.min(indexed + ONLINE_WRITE_LIMIT - 1);
+    let (line, _) = opening_destination(db, plan, Some(repertoire))?;
+    membership(db, &line, repertoire, &plan.cards[indexed..end])?;
+    Ok(end)
+}
+
+fn membership(db: &Connection, line: &str, repertoire: &str, cards: &[OpeningCard]) -> Result<()> {
+    let mut insert =
+        db.prepare_cached("INSERT OR IGNORE INTO opening_reply_line(card,line) VALUES(?1,?2)")?;
+    for card in cards {
+        insert.execute((card.id(repertoire), line))?;
+    }
+    Ok(())
+}
+
+/// Stopped migration. Stream published lines and index exactly the replies
+/// they own. Archived lines acquire their references on reactivation.
+pub fn migrate_opening_membership(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("opening_membership.sql"))?;
+    db.execute_batch(include_str!("opening_line_label.sql"))?;
+    db.execute_batch(GAP_MEMBERSHIP_CURSOR)?;
+    let mut scan =
+        db.prepare("SELECT id,repertoire_id,color,route,start_at FROM authored_openings")?;
+    let mut rows = scan.query([])?;
+    let mut insert =
+        db.prepare("INSERT OR IGNORE INTO opening_reply_line(card,line) VALUES(?1,?2)")?;
+    while let Some(row) = rows.next()? {
+        let line = row.get_ref(0)?.as_str()?;
+        let repertoire = row.get_ref(1)?.as_str()?;
+        let color = row.get_ref(2)?.as_str()?;
+        let route = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+        visit_opening_replies(&route, row.get(4)?, color, |_, _, _, position, version| {
+            insert.execute((opening_card_id(repertoire, &position, &version), line))?;
+            Ok(())
+        })
+        .with_context(|| format!("Index saved opening {line}"))?;
+    }
+    Ok(())
+}
+
+pub(super) fn opening_card_id(repertoire: &str, position: &str, version: &str) -> String {
+    chess::id(&["opening-card-v1", repertoire, position, version])
+}
+
+impl OpeningCard {
+    pub(super) fn id(&self, repertoire: &str) -> String {
+        opening_card_id(repertoire, &self.position, &self.version)
+    }
+}
+
+/// Eligibility belongs to the exact saved reply version. Removing its last
+/// owner retires it for authoring without releasing a pre-existing hold.
+fn publishable_retirement(db: &Connection, card: &str) -> Result<Option<bool>> {
+    let state = db
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1),
+             coalesce((SELECT quarantined FROM current_opening_cards WHERE id=?1),quarantined)
+             FROM cards WHERE id=?1",
+            [card],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    match state {
+        Some((_, true)) => Err(OpeningConflict {
+            message: "This reply version is quarantined after a saved repertoire conflict.".into(),
+            replies: None,
+        }
+        .into()),
+        other => Ok(other.map(|(retired, _)| retired)),
+    }
+}
+
+/// Maximum projection writes to publish this reply, including any retained
+/// Queue work released by a reactivation. Existing active replies cost zero.
+pub(super) fn publication_writes(db: &Connection, card: &str, budget: usize) -> Result<usize> {
+    let retired = publishable_retirement(db, card)?;
+    match retired {
+        None => Ok(OPENING_REPLY_WRITES),
+        Some(false) => Ok(0),
+        Some(true) => Ok(15 + crate::queue_store::cancellation_write_cost(db, card, budget)?),
+    }
+}
+
 pub enum OpeningBatch {
     More(usize),
     Finished(String),
@@ -538,14 +920,24 @@ pub fn apply_opening_batch(
     // Reserve rows for the line and possible repertoire choice, and for the
     // final receipt and deletion of its predecessor's checkpoint.
     const RESPONSES_PER_TURN: usize =
-        (ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 1 - 2) / OPENING_REPLY_WRITES;
-    let end = (offset + RESPONSES_PER_TURN).min(plan.cards.len());
+        (ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 1 - 2) / (OPENING_REPLY_WRITES + 1);
+    let mut remaining = ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 2;
+    let mut end = offset;
+    for card in plan.cards[offset..].iter().take(RESPONSES_PER_TURN) {
+        let writes = 1 + publication_writes(db, &card.id(repertoire), remaining)?;
+        if writes > remaining {
+            break;
+        }
+        remaining -= writes;
+        end += 1;
+    }
+    ensure!(end > offset, OverBudget);
     let next = (end < plan.cards.len()).then_some(end);
-    let id = apply_opening_cards(
+    let (id, _) = apply_opening_cards(
         db,
         plan,
         Some(repertoire),
-        true,
+        Some(ONLINE_WRITE_LIMIT - 2),
         &plan.cards[offset..end],
         next.is_none(),
     )?;
@@ -561,7 +953,32 @@ pub fn apply_opening(
     inherited_book: Option<&str>,
     online: bool,
 ) -> Result<String> {
-    apply_opening_cards(db, plan, inherited_book, online, &plan.cards, true)
+    apply_opening_cards(
+        db,
+        plan,
+        inherited_book,
+        online.then_some(ONLINE_WRITE_LIMIT),
+        &plan.cards,
+        true,
+    )
+    .map(|(id, _)| id)
+}
+
+pub(super) fn apply_edited_line(
+    db: &Connection,
+    plan: &OpeningPlan,
+    repertoire: &str,
+    remaining: usize,
+) -> Result<String> {
+    apply_opening_cards(
+        db,
+        plan,
+        Some(repertoire),
+        Some(remaining),
+        &plan.cards,
+        true,
+    )
+    .map(|(id, _)| id)
 }
 
 /// Schema 17's hash is retained for completed Gaps batch prefixes. PGN
@@ -578,7 +995,7 @@ pub fn legacy_opening_id(plan: &OpeningPlan, inherited_book: Option<&str>) -> St
     ])
 }
 
-fn opening_destination(
+pub(super) fn opening_destination(
     db: &Connection,
     plan: &OpeningPlan,
     inherited_book: Option<&str>,
@@ -619,10 +1036,10 @@ fn apply_opening_cards(
     db: &Connection,
     plan: &OpeningPlan,
     inherited_book: Option<&str>,
-    online: bool,
+    budget: Option<usize>,
     cards: &[OpeningCard],
     finish_line: bool,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let (id, repertoire) = opening_destination(db, plan, inherited_book)?;
     let new_choice = inherited_book.is_none()
         && !db.query_row(
@@ -630,78 +1047,206 @@ fn apply_opening_cards(
             (&repertoire, &plan.color),
             |row| row.get::<_, bool>(0),
         )?;
-    let mut pending = std::collections::HashMap::new();
+    let mut pending: std::collections::HashMap<String, (String, &OpeningCard)> =
+        std::collections::HashMap::new();
     for card in cards {
-        let card_id = chess::id(&[
-            "opening-card-v1",
-            &repertoire,
-            &card.position,
-            &card.version,
-        ]);
+        let card_id = card.id(&repertoire);
         let prior = db.query_row(
-            "SELECT id,quarantined FROM cards WHERE kind='opening' AND repertoire_id=?1 AND position_id=?2 AND opening_retired=0
+            "SELECT id,quarantined,answers FROM current_opening_cards WHERE repertoire_id=?1 AND position_id=?2
              ORDER BY quarantined LIMIT 1",
             params![repertoire,card.position],
-            |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?)),
+            |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?,row.get::<_,String>(2)?)),
         ).optional()?;
-        if prior.as_ref().is_some_and(|(_, quarantined)| *quarantined) {
-            return Err(OpeningConflict(format!(
-                "Move {}: this repertoire has conflicting replies at this position awaiting resolution.", card.ply
-            )).into());
-        }
-        let earlier = prior
+        if prior
             .as_ref()
-            .map(|(id, _)| id)
-            .or_else(|| pending.get(&card.position).map(|(id, _)| id));
-        if let Some(earlier) = earlier {
-            if earlier != &card_id {
-                return Err(OpeningConflict(format!(
-                    "Move {}: this repertoire already has a different reply at this position.",
-                    card.ply
-                ))
+            .is_some_and(|(_, quarantined, _)| *quarantined)
+        {
+            return Err(OpeningConflict {
+                message: format!("Move {}: this repertoire has conflicting replies at this position awaiting resolution.", card.ply),
+                replies: None,
+            }.into());
+        }
+        if let Some((saved_id, _, answers)) = prior {
+            if saved_id != card_id {
+                return Err(OpeningConflict {
+                    message: format!(
+                        "Move {}: this repertoire already has a different reply at this position.",
+                        card.ply
+                    ),
+                    replies: conflicting_replies(card, &answers),
+                }
+                .into());
+            }
+        } else if let Some((earlier_id, earlier)) = pending.get(&card.position) {
+            if *earlier_id != card_id {
+                let message = match (
+                    reply_san(&card.fen, &earlier.answers),
+                    reply_san(&card.fen, &card.answers),
+                ) {
+                    (Some(earlier), Some(proposed)) => format!(
+                        "Move {} returns to a position where this line played {earlier}. This move proposes {proposed}.",
+                        card.ply
+                    ),
+                    _ => format!(
+                        "Move {}: the submitted line has two different replies at this position.",
+                        card.ply
+                    ),
+                };
+                return Err(OpeningConflict {
+                    message,
+                    replies: None,
+                }
                 .into());
             }
         } else {
             pending.insert(card.position.clone(), (card_id, card));
-            ensure!(
-                !online
-                    || pending.len() * OPENING_REPLY_WRITES
-                        + OPENING_LINE_WRITES
-                        + usize::from(new_choice)
-                        <= ONLINE_WRITE_LIMIT,
-                OverBudget
-            );
+        }
+    }
+    if let Some(limit) = budget {
+        let mut probe = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM opening_reply_line WHERE card=?1 AND line=?2)",
+        )?;
+        let mut writes =
+            usize::from(finish_line) * OPENING_LINE_WRITES + 2 * usize::from(new_choice);
+        for (id, _) in pending.values() {
+            writes += publication_writes(db, id, limit.saturating_sub(writes))?;
+            ensure!(writes <= limit, OverBudget);
+        }
+        for card in cards
+            .iter()
+            .map(|card| card.id(&repertoire))
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if !probe.query_row((&card, &id), |row| row.get::<_, bool>(0))? {
+                writes += 1;
+            }
+            ensure!(writes <= limit, OverBudget);
+        }
+    } else {
+        for (card_id, _) in pending.values() {
+            publishable_retirement(db, card_id)?;
         }
     }
     let before = db.total_changes();
     for (card_id, card) in pending.into_values() {
-        db.execute(
-            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version,context)
-             VALUES (?1,'opening',?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(id) DO UPDATE SET opening_retired=0 WHERE cards.opening_retired=1",
-            params![card_id,plan.name,plan.color,card.fen,card.position,card.answers,repertoire,card.version,card.context],
+        let reactivating = publishable_retirement(db, &card_id)? == Some(true);
+        if reactivating {
+            crate::db::withdraw_opening_miss(db, &card_id)?;
+            crate::queue_store::cancel(db, &card_id)?;
+        }
+        insert_reply_payload(
+            db,
+            &plan.name,
+            &plan.color,
+            &repertoire,
+            &card_id,
+            card,
+            false,
         )?;
+        if reactivating {
+            restore_reply_metadata(db, &card_id, &plan.name, &card.context)?;
+            crate::queue_store::activate_opening(db, &card_id)?;
+        }
     }
+    membership(db, &id, &repertoire, cards)?;
     if finish_line {
+        insert_line_payload(db, plan, &repertoire, &id, false)?;
+    }
+    if let Some(limit) = budget {
+        ensure!(db.total_changes() - before <= limit as u64, OverBudget);
+    }
+    Ok((id, repertoire))
+}
+
+#[derive(Serialize)]
+pub(crate) struct RepertoireScope {
+    pub(crate) id: String,
+    pub(crate) color: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SavedOpening {
+    pub(crate) id: String,
+    pub(crate) repertoire: RepertoireScope,
+}
+
+pub(super) fn insert_reply_payload(
+    db: &Connection,
+    name: &str,
+    color: &str,
+    repertoire: &str,
+    id: &str,
+    card: &OpeningCard,
+    staging: bool,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version,context,opening_retired)
+         VALUES (?1,'opening',?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(id) DO UPDATE SET opening_retired=0
+         WHERE NOT excluded.opening_retired AND NOT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1)",
+        params![id,name,color,card.fen,card.position,card.answers,repertoire,card.version,card.context,staging],
+    )?;
+    Ok(())
+}
+
+pub(super) fn insert_line_payload(
+    db: &Connection,
+    plan: &OpeningPlan,
+    repertoire: &str,
+    id: &str,
+    staging: bool,
+) -> Result<()> {
+    if staging {
         db.execute(
-            "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?5)
-             ON CONFLICT(id) DO UPDATE SET archived=0 WHERE openings.archived=1",
-            params![
-                id,
-                repertoire,
-                plan.name,
-                plan.color,
-                plan.route,
-                plan.start_at,
-                plan.line_key,
-            ],
+            "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route,archived,draft_payload)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?5,1,1) ON CONFLICT(id) DO NOTHING",
+            params![id,repertoire,plan.name,plan.color,plan.route,plan.start_at,plan.line_key],
         )?;
+        return Ok(());
     }
-    if online {
-        check_opening_write_budget(db, before)?;
+    let restoring = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM openings WHERE id=?1)
+           AND NOT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    db.execute(
+        "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route,archived)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?5,0)
+         ON CONFLICT(id) DO UPDATE SET archived=0
+         WHERE NOT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
+        params![id,repertoire,plan.name,plan.color,plan.route,plan.start_at,plan.line_key],
+    )?;
+    if restoring {
+        record_line_label(db, repertoire, id, &plan.name)?;
     }
-    Ok(id)
+    Ok(())
+}
+
+/// A fresh authoring intent gives a reactivated route its label. The archived
+/// payload's creation label and the previously authorized labels remain intact.
+fn record_line_label(db: &Connection, repertoire: &str, line: &str, name: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO opening_line_label(line,revision,name)
+         SELECT ?2,revision,?3 FROM opening_line_revision WHERE repertoire=?1",
+        (repertoire, line, name),
+    )?;
+    Ok(())
+}
+
+/// A reactivated version takes current display and context from its authoring
+/// intent. The original payload remains available for accepted attempts.
+fn restore_reply_metadata(db: &Connection, card: &str, title: &str, context: &str) -> Result<()> {
+    db.execute(
+        "UPDATE opening_catalog_reply AS m SET title=?2,context=?3
+         WHERE m.card=?1 AND (m.repertoire,m.color,m.generation)=(
+             SELECT repertoire,color,generation FROM opening_catalog_head
+             WHERE (repertoire,color)=(m.repertoire,m.color)
+         ) AND (coalesce(m.title,(SELECT title FROM cards WHERE id=?1)),
+                coalesce(m.context,(SELECT context FROM cards WHERE id=?1))) IS NOT (?2,?3)",
+        (card, title, context),
+    )?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -717,7 +1262,7 @@ pub(crate) fn apply_opening_in_destination(
     destination: Option<&OpeningDestination>,
     source: Option<&str>,
     online: bool,
-) -> Result<String> {
+) -> Result<SavedOpening> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let repertoire = match (destination, source) {
         (Some(OpeningDestination::Existing { repertoire_id }), None) => {
@@ -728,9 +1273,22 @@ pub(crate) fn apply_opening_in_destination(
         (None, Some(source)) => Some(branch_repertoire(&tx, source, &plan.color)?),
         (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
     };
-    let id = apply_opening(&tx, plan, repertoire.as_deref(), online)?;
+    let (id, repertoire) = apply_opening_cards(
+        &tx,
+        plan,
+        repertoire.as_deref(),
+        online.then_some(ONLINE_WRITE_LIMIT),
+        &plan.cards,
+        true,
+    )?;
     tx.commit()?;
-    Ok(id)
+    Ok(SavedOpening {
+        id,
+        repertoire: RepertoireScope {
+            id: repertoire,
+            color: plan.color.clone(),
+        },
+    })
 }
 
 pub fn save_opening(
@@ -781,6 +1339,9 @@ pub fn apply_authored_tactic(
     source_url: Option<&str>,
 ) -> Result<Tactic> {
     let id = apply_tactic(db, plan)?;
+    let saved = authored_tactic_revision(db, &id)?.ok_or(AuthoredTacticConflict)?;
+    ensure!(!saved.retired, RetiredTactic);
+    ensure!(plan.matches_authored(&saved)?, AuthoredTacticConflict);
     if let Some(source_url) = source_url {
         db.execute(
             "UPDATE tactics SET source_url=?2 WHERE id=?1 AND source_url IS NULL",
@@ -788,6 +1349,84 @@ pub fn apply_authored_tactic(
         )?;
     }
     authored_tactic(db, &id)
+}
+
+#[derive(Debug)]
+pub struct RetiredTactic;
+
+impl std::fmt::Display for RetiredTactic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This puzzle was retired after its starting position was corrected.")
+    }
+}
+
+impl std::error::Error for RetiredTactic {}
+
+#[derive(Debug)]
+pub struct AuthoredTacticConflict;
+
+impl std::fmt::Display for AuthoredTacticConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This puzzle identity already has a different stored start or solution.")
+    }
+}
+
+impl std::error::Error for AuthoredTacticConflict {}
+
+/// Immutable authored content and its catalog-owned availability, by exact ID.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AuthoredTacticRevision {
+    pub route: Route,
+    pub fen: String,
+    pub color: String,
+    pub position: String,
+    pub answers: Vec<String>,
+    pub retired: bool,
+    pub capture_order: Option<i64>,
+}
+
+pub(crate) fn authored_tactic_revision(
+    db: &Connection,
+    id: &str,
+) -> Result<Option<AuthoredTacticRevision>> {
+    let row: Option<(String, String, String, String, String, bool, bool, Option<i64>)> = db
+        .query_row(
+            "SELECT t.route,c.fen,c.color,c.position_id,c.answers,t.retired,c.retired,c.capture_order
+             FROM tactics t JOIN cards c ON c.id=t.id WHERE t.id=?1 AND t.game_id IS NULL
+             AND t.game_ply IS NULL AND c.kind='tactic' AND c.source_game_id IS NULL AND c.source_ply IS NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )
+        .optional()?;
+    row.map(
+        |(route, fen, color, position, answers, retired, projected, capture_order)| {
+            ensure!(
+                retired == projected,
+                "Disagreeing tactic retirement for {id}"
+            );
+            Ok(AuthoredTacticRevision {
+                route: serde_json::from_str(&route)?,
+                fen,
+                color,
+                position,
+                answers: serde_json::from_str(&answers)?,
+                retired,
+                capture_order,
+            })
+        },
+    )
+    .transpose()
+}
+
+pub(crate) fn retire_authored_tactic(db: &Connection, id: &str) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE tactics SET retired=1 WHERE id=?1 AND game_id IS NULL AND retired=0",
+            [id],
+        )? == 1,
+        "Expected an active authored tactic to retire"
+    );
+    Ok(())
 }
 
 pub fn authored_tactic(db: &Connection, id: &str) -> Result<Tactic> {
@@ -814,6 +1453,21 @@ pub struct TacticPlan {
     position: String,
     answers: String,
     source: Option<(String, usize, String)>,
+}
+
+impl TacticPlan {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn matches_authored(&self, saved: &AuthoredTacticRevision) -> Result<bool> {
+        Ok(self.source.is_none()
+            && serde_json::from_str::<Route>(&self.route)? == saved.route
+            && self.fen == saved.fen
+            && self.color == saved.color
+            && self.position == saved.position
+            && serde_json::from_str::<Vec<String>>(&self.answers)? == saved.answers)
+    }
 }
 
 pub fn prepare_tactic(input: TacticInput<'_>) -> Result<TacticPlan> {
@@ -898,8 +1552,49 @@ pub fn apply_tactic(db: &Connection, plan: &TacticPlan) -> Result<String> {
     Ok(plan.id.clone())
 }
 
-/// Apply an already qualified answer or retire the game occurrence. The caller
-/// commits this with its qualification receipt under the same writer transaction.
+pub enum GameTacticQualification {
+    Absent,
+    Published,
+    Kept,
+    Narrowed,
+    Removed { card: String },
+}
+
+/// Discovery always preserves an occupied occurrence, including a retired card.
+pub fn discover_game_tactic(
+    db: &Connection,
+    game: &str,
+    ply: usize,
+    fen: &str,
+    played: &str,
+    answer: &str,
+    label: &str,
+) -> Result<bool> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2)",
+        params![game, ply],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
+    let route = Route {
+        fen: fen.to_owned(),
+        moves: vec![answer.to_owned()],
+    };
+    let plan = prepare_tactic(TacticInput {
+        name: label,
+        route: &route,
+        answers: &route.moves,
+        source: Some((game, ply, played)),
+    })?;
+    let id = apply_tactic(db, &plan)?;
+    db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
+    db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
+    Ok(true)
+}
+
+/// Apply already-qualified catalog content. The caller routes any addressed
+/// lifecycle effects through their owners before accepting the qualification.
 pub fn qualify_game_tactic(
     db: &Connection,
     game: &str,
@@ -907,10 +1602,10 @@ pub fn qualify_game_tactic(
     fen: &str,
     played: &str,
     answer: Option<&str>,
-) -> Result<&'static str> {
+) -> Result<GameTacticQualification> {
     let existing = db
         .query_row(
-            "SELECT t.id,c.fen,c.played_move,c.answers FROM tactics t JOIN cards c ON c.id=t.id
+            "SELECT t.id,c.fen,c.played_move,c.answers,t.game_discovery FROM tactics t JOIN cards c ON c.id=t.id
          WHERE t.game_id=?1 AND t.game_ply=?2",
             params![game, ply],
             |r| {
@@ -919,11 +1614,12 @@ pub fn qualify_game_tactic(
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, saved_fen, saved_played, saved_answers)) = existing else {
+    let Some((id, saved_fen, saved_played, saved_answers, discovery)) = existing else {
         if let Some(answer) = answer {
             let route = Route {
                 fen: fen.to_owned(),
@@ -936,18 +1632,24 @@ pub fn qualify_game_tactic(
                 source: Some((game, ply, played)),
             })?;
             apply_tactic(db, &plan)?;
-            return Ok("published");
+            return Ok(GameTacticQualification::Published);
         }
-        return Ok("absent");
+        return Ok(GameTacticQualification::Absent);
     };
     ensure!(
         fen == saved_fen && played == saved_played,
         "Published tactic position changed"
     );
+    if discovery {
+        return Ok(if answer.is_some() {
+            GameTacticQualification::Kept
+        } else {
+            GameTacticQualification::Absent
+        });
+    }
     let Some(answer) = answer else {
         db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&id])?;
-        crate::queue_store::cancel(db, &id)?;
-        return Ok("removed");
+        return Ok(GameTacticQualification::Removed { card: id });
     };
     let original: Vec<String> = serde_json::from_str(&saved_answers)?;
     ensure!(
@@ -955,13 +1657,8 @@ pub fn qualify_game_tactic(
         "Published tactic candidates changed"
     );
     if original.len() == 1 {
-        return Ok("kept");
+        return Ok(GameTacticQualification::Kept);
     }
-    db.execute(
-        "UPDATE attempts SET issued_answers=?2
-         WHERE id=(SELECT active FROM study) AND card_id=?1 AND result IS NULL AND issued_answers IS NULL",
-        params![id,saved_answers],
-    )?;
     let route = Route {
         fen: saved_fen,
         moves: vec![answer.to_owned()],
@@ -974,7 +1671,7 @@ pub fn qualify_game_tactic(
         "UPDATE cards SET answers=?2 WHERE id=?1",
         params![id, serde_json::to_string(&route.moves)?],
     )?;
-    Ok("narrowed")
+    Ok(GameTacticQualification::Narrowed)
 }
 
 /// Interpret the existing single-active-reply policy for Games. Missing or
@@ -986,8 +1683,8 @@ pub fn comparison_reply_at(
     color: &str,
 ) -> Result<AuthoredReply> {
     let mut q = db.prepare_cached(
-        "SELECT answer_version,quarantined,answers FROM cards
-         WHERE kind='opening' AND opening_retired=0 AND repertoire_id=?1 AND position_id=?2
+        "SELECT answer_version,quarantined,answers FROM current_opening_cards
+         WHERE repertoire_id=?1 AND position_id=?2
            AND color=?3 ORDER BY quarantined LIMIT 1",
     )?;
     let row = q
@@ -1015,6 +1712,77 @@ pub fn comparison_reply_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn opening_save_explains_reply_conflicts_by_source() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("openings.sqlite3");
+        let db = crate::db::Database::init(&database)?;
+        let observer = crate::db::Database::read(&database)?;
+        let data_version =
+            || observer.pragma_query_value(None, "data_version", |row| row.get::<_, u64>(0));
+        let runtime = std::sync::Arc::new(crate::Runtime::new(
+            database,
+            crate::writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(
+            axum::serve(listener, crate::router(directory.path(), port, runtime)).into_future(),
+        );
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()?;
+            let endpoint = format!("http://127.0.0.1:{port}/api/openings");
+            let post = |body: serde_json::Value| client.post(&endpoint).json(&body).send();
+            let mut draft = serde_json::json!({
+                "name": "Return to the starting position",
+                "color": "white",
+                "route": {"fen": "", "moves": ["g1f3", "g8f6", "f3g1", "f6g8", "e2e4"]},
+                "destination": {"kind": "new"}
+            });
+            let before = data_version()?;
+            let conflict = post(draft.clone()).await?;
+            assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+            let conflict: serde_json::Value = conflict.json().await?;
+            assert_eq!(conflict["code"], "opening_reply_conflict");
+            assert_eq!(
+                conflict["error"],
+                "Move 3 returns to a position where this line played Nf3. This move proposes e4."
+            );
+            assert!(conflict.get("replies").is_none());
+            assert_eq!(data_version()?, before);
+
+            let saved: serde_json::Value = post(serde_json::json!({
+                "name": "Saved repertoire",
+                "color": "white",
+                "route": {"fen": "", "moves": ["e2e4"]},
+                "destination": {"kind": "new"}
+            }))
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+            draft["destination"] =
+                serde_json::json!({"kind": "existing", "repertoire_id": saved["id"]});
+            let before = data_version()?;
+            let conflict = post(draft).await?;
+            assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+            let conflict: serde_json::Value = conflict.json().await?;
+            assert_eq!(conflict["code"], "opening_reply_conflict");
+            assert_eq!(
+                conflict["replies"],
+                serde_json::json!({"saved": "e4", "proposed": "Nf3"})
+            );
+            assert_eq!(data_version()?, before);
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
 
     #[test]
     fn opening_replay_uses_canonical_moves_and_preserves_the_saved_title() -> Result<()> {

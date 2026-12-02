@@ -3,7 +3,7 @@ use shakmaty::{Chess, Color, EnPassantMode, Position, fen::Fen, uci::UciMove};
 use std::{collections::HashSet, future::Future, path::Path, process::Stdio, time::Instant};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout_at,
 };
 
@@ -11,13 +11,12 @@ const MAX_LINE_BYTES: usize = 8 * 1024;
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VARIATION_PLIES: usize = 256;
 
-pub(super) async fn analyze(
+pub(super) async fn analyze<const N: usize>(
     executable: &Path,
-    board: Chess,
-    search: Search,
+    positions: [(Chess, Search); N],
     deadline: Instant,
     cancel: impl Future<Output = ()>,
-) -> Result<Analysis, Error> {
+) -> Result<[Analysis; N], Error> {
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
@@ -31,17 +30,20 @@ pub(super) async fn analyze(
     let result = tokio::select! {
         biased;
         () = cancel => Err(Error::Cancelled),
-        result = timeout_at(deadline.into(), exchange(&mut child, board, search)) => {
+        result = timeout_at(deadline.into(), exchange(&mut child, positions)) => {
             result.unwrap_or(Err(Error::Timeout))
         }
     };
-    // Each request owns a fresh engine. Wait for OS acknowledgement even on timeout.
+    // Each request owns one engine. Wait for OS acknowledgement even on timeout.
     let _ = child.start_kill();
     child.wait().await.map_err(|_| Error::Protocol)?;
     result
 }
 
-async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Analysis, Error> {
+async fn exchange<const N: usize>(
+    child: &mut Child,
+    positions: [(Chess, Search); N],
+) -> Result<[Analysis; N], Error> {
     let mut input = child.stdin.take().ok_or(Error::Protocol)?;
     let mut output = Output {
         reader: BufReader::new(child.stdout.take().ok_or(Error::Protocol)?),
@@ -66,10 +68,31 @@ async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Ana
         }
     }
     let engine = engine.ok_or(Error::Protocol)?;
-    let configure = format!(
-        "setoption name Threads value 1\nsetoption name Hash value 16\nsetoption name MultiPV value {}\nisready\n",
-        search.lines
-    );
+    input
+        .write_all(b"setoption name Threads value 1\nsetoption name Hash value 16\n")
+        .await
+        .map_err(|_| Error::Protocol)?;
+    let mut results = Vec::with_capacity(N);
+    for (index, (board, search)) in positions.into_iter().enumerate() {
+        if index != 0 {
+            input
+                .write_all(b"ucinewgame\n")
+                .await
+                .map_err(|_| Error::Protocol)?;
+        }
+        results.push(search_position(&mut input, &mut output, &engine, board, search).await?);
+    }
+    results.try_into().map_err(|_| Error::Protocol)
+}
+
+async fn search_position(
+    input: &mut ChildStdin,
+    output: &mut Output,
+    engine: &str,
+    board: Chess,
+    search: Search,
+) -> Result<Analysis, Error> {
+    let configure = format!("setoption name MultiPV value {}\nisready\n", search.lines);
     input
         .write_all(configure.as_bytes())
         .await
@@ -83,6 +106,8 @@ async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Ana
         .map_err(|_| Error::Protocol)?;
 
     let mut frame = Vec::with_capacity(search.lines);
+    let mut frame_depth = 0;
+    let mut complete = None;
     loop {
         let line = output.next().await?;
         if let Some(rest) = line.strip_prefix("bestmove ") {
@@ -90,35 +115,67 @@ async fn exchange(child: &mut Child, board: Chess, search: Search) -> Result<Ana
                 .split_ascii_whitespace()
                 .next()
                 .ok_or(Error::Protocol)?;
-            if frame.len() != search.lines {
-                return Err(Error::Incomplete);
+            if search.quick_min_depth.is_some() {
+                // With time and node stopping, bestmove can come from a deeper,
+                // partial search. It is not evidence in this complete frame.
+                let best = best.parse::<UciMove>().map_err(|_| Error::Protocol)?;
+                if !search.roots.contains(&best) {
+                    return Err(Error::Protocol);
+                }
+                let (depth, lines) = complete.ok_or(Error::Incomplete)?;
+                return Ok(Analysis::Evaluated {
+                    engine: engine.to_owned(),
+                    depth,
+                    lines,
+                });
             }
-            let lines = frame
-                .into_iter()
-                .collect::<Option<Vec<Line>>>()
-                .ok_or(Error::Incomplete)?;
-            let unique: HashSet<_> = lines.iter().map(|line| &line.first_move).collect();
-            if unique.len() != lines.len()
-                || lines.first().is_none_or(|line| line.first_move != best)
-            {
+            let lines = complete_frame(frame, search.lines)?;
+            if lines.first().is_none_or(|line| line.first_move != best) {
                 return Err(Error::Protocol);
             }
             return Ok(Analysis::Evaluated {
-                engine,
+                engine: engine.to_owned(),
                 depth: search.depth,
                 lines,
             });
         }
-        if let Some((rank, line)) = parse_line(line, &board, &search)? {
+        if let Some((depth, rank, line)) = parse_line(line, &board, &search)? {
             if rank == 1 {
                 frame.clear();
+                frame_depth = depth;
             }
-            if rank != frame.len() + 1 {
-                return Err(Error::Protocol);
+            if rank != frame.len() + 1 || depth != frame_depth {
+                if search.quick_min_depth.is_none() {
+                    return Err(Error::Protocol);
+                }
+                frame.clear();
+                continue;
             }
             frame.push(line);
+            if search.quick_min_depth.is_some()
+                && frame.len() == search.lines
+                && complete.as_ref().is_none_or(|(saved, _)| depth >= *saved)
+                && let Ok(lines) = complete_frame(std::mem::take(&mut frame), search.lines)
+            {
+                complete = Some((depth, lines));
+            }
         }
     }
+}
+
+fn complete_frame(frame: Vec<Option<Line>>, expected: usize) -> Result<Vec<Line>, Error> {
+    if frame.len() != expected {
+        return Err(Error::Incomplete);
+    }
+    let lines: Vec<_> = frame
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or(Error::Incomplete)?;
+    let unique: HashSet<_> = lines.iter().map(|line| &line.first_move).collect();
+    if unique.len() != lines.len() {
+        return Err(Error::Protocol);
+    }
+    Ok(lines)
 }
 
 struct Output {
@@ -149,7 +206,7 @@ fn parse_line(
     line: &str,
     board: &Chess,
     search: &Search,
-) -> Result<Option<(usize, Option<Line>)>, Error> {
+) -> Result<Option<(u8, usize, Option<Line>)>, Error> {
     let Some(info) = line.strip_prefix("info depth ") else {
         return Ok(None);
     };
@@ -158,7 +215,8 @@ fn parse_line(
         .next()
         .and_then(|field| field.parse::<u8>().ok())
         .ok_or(Error::Protocol)?;
-    if depth != search.depth || fields.peek() == Some(&"currmove") {
+    let minimum = search.quick_min_depth.unwrap_or(search.depth);
+    if !(minimum..=search.depth).contains(&depth) || fields.peek() == Some(&"currmove") {
         return Ok(None);
     }
     let mut rank = None;
@@ -175,7 +233,13 @@ fn parse_line(
             "score" => score = Some(parse_score(fields.next(), fields.next(), board.turn())?),
             "lowerbound" | "upperbound" => bounded = true,
             "pv" => {
-                variation = Some(parse_variation(board, fields)?);
+                let roots_only = search.quick_min_depth.is_some();
+                let limit = if roots_only {
+                    1
+                } else {
+                    MAX_VARIATION_PLIES + 1
+                };
+                variation = Some(parse_variation(board, fields.take(limit))?);
                 break;
             }
             _ => {}
@@ -185,7 +249,7 @@ fn parse_line(
         .filter(|rank| (1..=search.lines).contains(rank))
         .ok_or(Error::Protocol)?;
     if bounded {
-        return Ok(Some((rank, None)));
+        return Ok(Some((depth, rank, None)));
     }
     let score = score.ok_or(Error::Protocol)?;
     let (root, variation) = variation.ok_or(Error::Protocol)?;
@@ -193,6 +257,7 @@ fn parse_line(
         return Err(Error::Protocol);
     }
     Ok(Some((
+        depth,
         rank,
         Some(Line {
             first_move: root.to_string(),

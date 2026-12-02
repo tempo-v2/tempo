@@ -1,14 +1,15 @@
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api } from "./api.js";
+import { api, readView, visibleRead } from "./api.js";
 import {
-  acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningLeave, isMove, nextOpeningAction, resolveOpeningAction,
+  acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningAction, hasPendingOpeningLeave, isMove,
+  resolveOpeningAction,
   resolveOpeningLeave, saveOpeningAction,
 } from "./answer-journal.js";
-import { ChessBoard, play } from "./board.jsx";
+import { ChessBoard, play, useBoardPlayback } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
-import { openingPlaybackDelay } from "./opening_playback.js";
+import { openingPause } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
 
 const phases = ["prompt", "accepted", "correction", "complete", "changed"];
@@ -19,10 +20,15 @@ const terminal = ["stale_attempt", "stale_dataset", "answer_conflict", "illegal_
 // read a pending Leave before its acknowledgement committed. A hard reload
 // before that commit can only recover the immutable pending command.
 const acceptedOpeningLeaves = new Map();
-const openingLeaveDeliveries = new Map();
+// An interrupted local acknowledgement can outlive the Study mount. Retain
+// its resolved outcome until the journal commits and join in-flight deliveries.
+const resolvedOpeningActions = new Map();
+const openingDeliveries = new Map();
 export const settledOpeningLeave = Symbol("settled opening Leave");
+const staleOpeningDataset = Symbol("stale opening dataset");
 
 const leaveIdentity = ({ dataset, run, revision }) => JSON.stringify([dataset, run, revision]);
+const sameBoard = (a, b) => new Chess(a).fen() === new Chess(b).fen();
 const knownOpeningLeave = intent => intent.action?.kind === "leave" && acceptedOpeningLeaves.has(leaveIdentity(intent));
 
 function settleOpeningLeave(intent) {
@@ -56,6 +62,7 @@ export function decodeOpeningLine(body, dataset) {
   const prompt = line?.phase === "prompt";
   const automatic = ["replay", "show"].includes(line?.role);
   const correction = line?.phase === "correction";
+  const changed = line?.phase === "changed";
   const guided = correction || ["teach", "show"].includes(line?.role);
   if (body?.activity_mode !== "opening_line" || body.kind !== "opening" || body.result !== null ||
       typeof body.fen !== "string" || !body.fen || typeof body.dataset !== "string" || !body.dataset ||
@@ -81,29 +88,27 @@ export function decodeOpeningLine(body, dataset) {
       for (const movement of line.arrival.moves) play(arrival, movement);
       if (arrival.fen() !== board.fen()) throw invalid();
     }
-    if (prompt && (feedback !== null || line.assessment !== null || board.turn() !== body.color[0])) throw invalid();
+    if ((prompt || changed) && (feedback !== null || line.assessment !== null)) throw invalid();
+    if (prompt && board.turn() !== body.color[0]) throw invalid();
     const playable = new Set(board.moves({ verbose: true }).map(move => move.lan));
     if (guided && !playable.has(line.guide)) throw invalid();
     if (prompt && !automatic || correction) {
       if (!body.legal.length || body.legal.length !== playable.size ||
           new Set(body.legal).size !== playable.size || body.legal.some(move => !playable.has(move))) throw invalid();
     } else if (body.legal.length) throw invalid();
-    if (!prompt) {
-      if (!feedback && !(line.phase === "changed" && line.assessment === null)) throw invalid();
-      if (feedback) {
-        if (typeof feedback.before !== "string" || !feedback.before ||
-            typeof feedback.correct !== "boolean" || !Array.isArray(feedback.moves) ||
-            feedback.moves.length > 2 || !feedback.moves.every(isMove) ||
-            !(feedback.rating === null || ["Good", "Again"].includes(feedback.rating)) ||
-            ((feedback.rating === null) !== (line.assessment === null)) ||
-            !(feedback.shown === null || isMove(feedback.shown)) ||
-            (correction ? feedback.moves.length || line.guide !== feedback.shown
-              : !feedback.moves.length)) throw invalid();
-        const prior = new Chess(feedback.before);
-        if (feedback.shown) play(new Chess(feedback.before), feedback.shown);
-        for (const movement of feedback.moves) play(prior, movement);
-        if (prior.fen() !== board.fen()) throw invalid();
-      }
+    if (!prompt && !changed) {
+      if (!feedback || typeof feedback.before !== "string" || !feedback.before ||
+          typeof feedback.correct !== "boolean" || !Array.isArray(feedback.moves) ||
+          feedback.moves.length > 2 || !feedback.moves.every(isMove) ||
+          !(feedback.rating === null || ["Good", "Again"].includes(feedback.rating)) ||
+          ((feedback.rating === null) !== (line.assessment === null)) ||
+          !(feedback.shown === null || isMove(feedback.shown)) ||
+          (correction ? feedback.moves.length || line.guide !== feedback.shown
+            : !feedback.moves.length)) throw invalid();
+      const prior = new Chess(feedback.before);
+      if (feedback.shown) play(new Chess(feedback.before), feedback.shown);
+      for (const movement of feedback.moves) play(prior, movement);
+      if (prior.fen() !== board.fen()) throw invalid();
     }
   } catch {
     throw invalid();
@@ -127,10 +132,12 @@ function openingReceipt(body, { version, intent, issued }) {
   const view = decodeOpeningLine(body.view, dataset);
   const { opening: line } = view;
   const feedback = line.feedback;
-  const sameBoard = (a, b) => new Chess(a).fen() === new Chess(b).fen();
   if (line.run !== run || line.revision !== revision + 1 || line.prompts !== issued.prompts) throw invalid();
   if (line.phase === "changed") {
-    if (line.index !== issued.index || feedback || !sameBoard(view.fen, issued.fen)) throw invalid();
+    // Invalidating Advance keeps the current index but clears its feedback,
+    // so the server projects the prefix position before the accepted playback.
+    const matchesIssued = action.kind === "advance" ? issued.phase === "accepted" : sameBoard(view.fen, issued.fen);
+    if (line.index !== issued.index || !matchesIssued) throw invalid();
     return view;
   }
   if (action.kind === "advance") {
@@ -155,249 +162,274 @@ function openingReceipt(body, { version, intent, issued }) {
 }
 
 async function postOpeningAction(entry) {
-  const { intent } = entry;
-  let view;
   try {
-    const body = await api("study/opening-line", intent, undefined, { requireJson: true });
-    view = openingReceipt(body, entry);
+    const body = await api("study/opening-line", entry.intent, undefined, { requireJson: true });
+    return openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;
+    return error.code === "stale_dataset" ? staleOpeningDataset : undefined;
   }
-  if (view === null) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
-  void resolveOpeningAction(intent).catch(() => {});
-  return view;
 }
 
-async function deliverOpeningLeave(entry) {
+async function deliverOpeningLeave(entry, key) {
   const { intent } = entry;
   if (knownOpeningLeave(intent)) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
   // A journal cursor can outlive the entry it read during another mount.
-  if (!await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
-  return postOpeningAction(entry);
+  if (!resolvedOpeningActions.has(key) && !await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
+  return settleOpeningAction(entry, key, false);
 }
 
-function deliverOpeningAction(entry) {
-  if (entry.intent.action?.kind !== "leave") return postOpeningAction(entry);
-  const key = leaveIdentity(entry.intent);
-  let delivery = openingLeaveDeliveries.get(key);
+async function settleOpeningAction(entry, key, recovering) {
+  const { intent } = entry;
+  if (!resolvedOpeningActions.has(key)) {
+    // Recovery may have read an entry while another mount was settling it.
+    if (recovering && !await hasPendingOpeningAction(intent)) return undefined;
+    resolvedOpeningActions.set(key, await postOpeningAction(entry));
+  }
+  const view = resolvedOpeningActions.get(key);
+  if (view === staleOpeningDataset) {
+    resolvedOpeningActions.delete(key);
+    return view;
+  }
+  if (view === null) {
+    resolvedOpeningActions.delete(key);
+    return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
+  }
+  try {
+    await resolveOpeningAction(intent);
+  } catch (cause) {
+    throw new Error("Tempo received the opening response. Retry to finish saving it.", { cause });
+  }
+  resolvedOpeningActions.delete(key);
+  return view;
+}
+
+export async function deliverOpeningAction(entry, recovering = false, onStaleDataset) {
+  const { dataset, run, revision, action } = entry.intent;
+  const key = JSON.stringify([dataset, run, revision, action.kind, action.movement ?? ""]);
+  let delivery = openingDeliveries.get(key);
   if (!delivery) {
-    delivery = deliverOpeningLeave(entry).finally(() => {
-      if (openingLeaveDeliveries.get(key) === delivery) openingLeaveDeliveries.delete(key);
-    });
-    openingLeaveDeliveries.set(key, delivery);
+    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key)
+      : settleOpeningAction(entry, key, recovering);
+    delivery = operation.finally(() => openingDeliveries.delete(key));
+    openingDeliveries.set(key, delivery);
   }
-  return delivery;
+  const view = await delivery;
+  if (view !== staleOpeningDataset) return view;
+  onStaleDataset?.(dataset);
+  return undefined;
 }
 
-export async function recoverOpeningLeaveAcknowledgements() {
-  const hadAcceptedLeave = acceptedOpeningLeaves.size > 0;
-  for (const { intent } of acceptedOpeningLeaves.values()) await settleOpeningLeave(intent);
-  return hadAcceptedLeave;
-}
-
-export async function recoverOpeningActions() {
-  let handledLeave = false;
-  let entry;
-  while ((entry = await nextOpeningAction(entry))) {
-    const result = await deliverOpeningAction(entry);
-    if (result === null || result === settledOpeningLeave) handledLeave = true;
-  }
-  return handledLeave;
-}
-
-export function openingActionDelivery(intent, card) {
+export function openingActionDelivery(intent, card, onStaleDataset) {
   const { index, phase, prompts, role, guide } = card.opening;
-  const entry = { version: 2, intent, issued: {
+  let entry = { version: 2, intent, issued: {
     index, phase, prompts, role, guide, fen: card.fen,
   } };
   let saved = false;
   return async () => {
     if (!saved) {
-      const status = await saveOpeningAction(entry);
+      const result = await saveOpeningAction(entry);
+      entry = result.saved;
+      const { status } = result;
       if (status === "settled") return settledOpeningLeave;
       if (status === "handoff") return null;
       saved = true;
     }
-    return deliverOpeningAction(entry);
+    return deliverOpeningAction(entry, false, onStaleDataset);
   };
 }
 
-function arraysEqual(a, b) {
-  return a?.length === b?.length && a.every((value, index) => value === b[index]);
+function departureShapes(guideShapes, movement) {
+  const [played, ring] = moveShapes(movement, "red");
+  const guide = guideShapes[0];
+  if (guide?.orig === played.orig && guide.dest === played.dest) {
+    // Alternative promotions share the entire path. The wider prepared
+    // arrow outlines the historical move, including its arrowhead.
+    return [{ ...guide, modifiers: { lineWidth: 14 } },
+      { ...played, modifiers: { lineWidth: 6 } }, ring];
+  }
+  return [played, ring, ...guideShapes.filter(shape => shape.dest || shape.orig !== played.dest)];
 }
 
-const roleLabels = {
-  scheduled: "Scheduled review",
-  recall: "Recall · a miss schedules a review",
-  show: "Following the moves before this review",
-  replay: "Reviewing the moves already covered today",
-};
+const gameDay = new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeZone: "UTC" });
+
+function useGameDeparture(card, visible) {
+  const { run, revision, feedback } = card.opening;
+  const before = feedback?.before ?? card.fen;
+  const query = visible ? new URLSearchParams({ dataset: card.dataset, run, revision }).toString() : null;
+  const [result, setResult] = useState(null);
+  useEffect(() => {
+    if (!query) { setResult(null); return; }
+    const controller = new AbortController();
+    let expiry;
+    async function refresh() {
+      setResult(null);
+      try {
+        const cue = await readView("study/game-departure?" + query, controller.signal);
+        if (!cue || !isMove(cue.movement) || !/^\d{4}-\d{2}-\d{2}$/.test(cue.day)) return;
+        const date = new Date(cue.day + "T00:00:00Z");
+        if (date.toISOString().slice(0, 10) !== cue.day) return;
+        const { san } = play(new Chess(before), cue.movement);
+        if (controller.signal.aborted) return;
+        setResult({ query, before, movement: cue.movement, san, day: gameDay.format(date) });
+        expiry = setTimeout(refresh, 5000);
+      } catch {
+        // A missing or expired observation has no effect on the exercise.
+      }
+    }
+    void refresh();
+    return () => { controller.abort(); clearTimeout(expiry); };
+
+  }, [query, before]);
+  return query && result?.query === query && result.before === before ? result : null;
+}
+
+function useOpeningLabel(dataset, run, overlay) {
+  const [label, setLabel] = useState(null);
+  useEffect(() => {
+    if (overlay || label !== null) return;
+    const query = new URLSearchParams({ dataset, run });
+    return visibleRead(async signal => {
+      try {
+        const value = await readView("study/opening-label?" + query, signal);
+        if (!signal.aborted) setLabel(typeof value === "string" ? value.trim() : "");
+      } catch {
+        // The issued board and color are sufficient to practise the line.
+      }
+    });
+  }, [dataset, run, overlay, label]);
+  return label;
+}
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, playbackSpeed, completionPauseMs, children,
+  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, isHandoff, onEdit, children,
 }) {
   const line = card.opening;
   const [promotionTarget, setPromotionTarget] = useState(null);
-  const [staged, setStaged] = useState(null);
-  const [animation, setAnimation] = useState(null);
-  const [arrived, setArrived] = useState(false);
-  const [visible, setVisible] = useState(!document.hidden);
-  const [lastRoleLabel, setLastRoleLabel] = useState(null);
-  const previous = useRef(line);
   const auto = useRef(null);
-  const submittedRevision = useRef(null);
-  const pendingAnimation = useRef(null);
-  const lastMove = useRef(null);
+  const replayResultRevision = useRef(null);
+  const submittedCard = useRef(null);
+  const exerciseViewport = useRef(null);
   const feedback = line.feedback;
-  const displayedAnimation = animation?.revision === line.revision ? animation : null;
-  const submitted = staged?.revision === line.revision ? staged : null;
-  const held = !visible || overlay;
-  const arrival = !arrived && line.arrival;
   const correction = line.phase === "correction";
+  const changed = line.phase === "changed";
   const replay = ["replay", "show"].includes(line.role);
+  const blind = line.phase === "prompt" && !replay && line.role !== "teach";
   const interactive = line.phase === "prompt" && !replay || correction;
-  const locked = held || blocked || Boolean(arrival) || !interactive || Boolean(submitted);
-  const playbackDelay = openingPlaybackDelay(playbackSpeed, 100);
+  const { arrival } = line;
+  const motion = useBoardPlayback({
+    identity: `opening/${card.dataset}/${line.run}`, revision: line.revision,
+    version: line.phase, source: card, fen: card.fen,
+    playback: arrival ? { before: arrival.fen, moves: arrival.moves, reset: true }
+      : feedback ? { before: feedback.before, moves: feedback.moves, reset: false } : null,
+  }, {
+    pauseMs: playbackDelayMs ?? openingPause.min, overlay, blocked,
+    onStep: step => {
+      exerciseViewport.current?.align();
+      if (step.move) sounds.play(moveCue(step.move, new Chess(step.fen),
+        step.move.color === card.color[0] ? "move-self" : "move-opponent"));
+    },
+  });
+  const { held, moving, animating } = motion;
+  const label = useOpeningLabel(card.dataset, line.run, overlay);
+  const locked = held || blocked || moving || !interactive || motion.previewed;
 
-  useEffect(() => {
-    const update = () => setVisible(!document.hidden);
-    document.addEventListener("visibilitychange", update);
-    return () => document.removeEventListener("visibilitychange", update);
-  }, []);
   useLayoutEffect(() => {
     if (held) sounds.cancel();
   }, [held, sounds]);
-
-  useLayoutEffect(() => {
-    if (!arrival || held || blocked) return;
-    const timer = setTimeout(() => {
-      if (document.hidden) return;
-      const board = new Chess(arrival.fen);
-      const movement = play(board, arrival.moves[0]);
-      lastMove.current = [movement.from, movement.to];
-      sounds.play(moveCue(movement, board, "move-opponent"));
-      setArrived(true);
-    }, playbackDelay);
-    return () => clearTimeout(timer);
-  }, [arrival, held, blocked, playbackDelay, sounds]);
-
-  useLayoutEffect(() => {
-    const prior = previous.current;
-    previous.current = line;
-    if (!feedback?.moves.length || arraysEqual(prior.feedback?.moves ?? [], feedback.moves)) return;
-    if (["replay", "show"].includes(prior.role)) {
-      pendingAnimation.current = line.revision;
-      setAnimation({ revision: line.revision, fen: feedback.before,
-        own: feedback.moves[0], opponent: feedback.moves[1] });
-      return;
-    }
-    const board = new Chess(feedback.before);
-    const own = play(board, feedback.moves[0]);
-    lastMove.current = [own.from, own.to];
-    if (prior.phase === "correction" && !held) sounds.play(moveCue(own, board));
-    if (feedback.moves.length === 2) {
-      // Passive effects for this render may run before React displays the
-      // animation state set here. Hold continuation synchronously.
-      pendingAnimation.current = line.revision;
-      setAnimation({ revision: line.revision, fen: board.fen(), opponent: feedback.moves[1] });
-    }
-  }, [line, feedback, held, sounds]);
-  useLayoutEffect(() => {
-    if (!displayedAnimation || held) return;
-    const timer = setTimeout(() => {
-      if (document.hidden) return;
-      const board = new Chess(displayedAnimation.fen);
-      const move = play(board, displayedAnimation.own ?? displayedAnimation.opponent);
-      lastMove.current = [move.from, move.to];
-      sounds.play(moveCue(move, board, displayedAnimation.own ? undefined : "move-opponent"));
-      if (displayedAnimation.own && displayedAnimation.opponent) {
-        setAnimation({ revision: line.revision, fen: board.fen(), opponent: displayedAnimation.opponent });
-      } else {
-        pendingAnimation.current = null;
-        setAnimation(null);
-      }
-    }, playbackDelay);
-    return () => clearTimeout(timer);
-  }, [displayedAnimation, held, line.revision, playbackDelay, sounds]);
-
   useEffect(() => {
-    if ((line.phase !== "accepted" && !replay) || blocked || held || arrival || displayedAnimation ||
-        pendingAnimation.current === line.revision || auto.current === line.revision) return;
+    if ((line.phase !== "accepted" && !replay) || blocked || held || moving ||
+        auto.current === line.revision) return;
     auto.current = line.revision;
+    if (replay) replayResultRevision.current = line.revision + 1;
     send({ kind: replay ? "replay" : "advance" });
-  }, [line, replay, arrival, held, blocked, displayedAnimation, send]);
+  }, [line, replay, held, blocked, moving, send]);
 
   const complete = line.phase === "complete";
-  const completionReady = complete && !blocked && !held && !displayedAnimation;
+  const completionReady = complete && !blocked && !held && !moving;
   const leaveCompleted = useEffectEvent(revision => {
-    if (!completionReady || document.hidden || line.revision !== revision ||
-        pendingAnimation.current === revision || auto.current === revision) return;
+    if (!completionReady || document.hidden || line.revision !== revision || auto.current === revision) return;
     auto.current = revision;
     send({ kind: "leave" });
   });
   useLayoutEffect(() => {
     const { revision } = line;
-    if (!completionReady || pendingAnimation.current === revision || auto.current === revision) return;
+    if (!completionReady || auto.current === revision) return;
     const timer = setTimeout(() => leaveCompleted(revision), completionPauseMs);
     return () => clearTimeout(timer);
   }, [completionReady, completionPauseMs, line.revision]);
 
-  const game = new Chess(arrival?.fen ?? displayedAnimation?.fen ?? card.fen);
-  if (submitted) play(game, submitted.movement);
+  const answeredPrefix = line.phase === "accepted" && line.revision !== replayResultRevision.current;
+  const departure = useGameDeparture(card, !held && !moving && !motion.previewed &&
+    (correction || line.role === "teach" || answeredPrefix || complete));
+
   const acceptMove = movement => {
-    if (locked || submittedRevision.current === line.revision || (correction && movement !== line.guide)) return;
-    submittedRevision.current = line.revision;
-    const after = new Chess(card.fen);
-    sounds.play(moveCue(play(after, movement), after));
-    setStaged({ revision: line.revision, movement });
+    if (locked || submittedCard.current === card || (correction && movement !== line.guide) ||
+        !motion.preview(movement)) return;
+    submittedCard.current = card;
     send({ kind: "play", movement });
   };
   const shown = line.guide ?? feedback?.shown;
-  const directed = line.role === "teach" || line.phase === "correction";
-  const roleLabel = line.role === "teach" ? "Guided move" : roleLabels[line.role];
-  const instruction = line.phase === "correction" ? null : directed
+  const directed = line.role === "teach" || correction;
+  const instruction = moving || replay ? "Playing the line" : line.role === "teach"
     ? `Play ${play(new Chess(card.fen), shown).san}`
-    : roleLabel;
-  useLayoutEffect(() => {
-    if (line.phase === "prompt" || line.phase === "correction") setLastRoleLabel(roleLabel);
-  }, [line.phase, roleLabel]);
-  const shapes = shown && !arrival && (line.phase === "correction" || line.role === "teach")
+    : line.phase === "prompt" ? "Your move" : null;
+  const drawDeparture = departure && !moving && sameBoard(motion.fen, feedback?.before ?? card.fen);
+  const guideShapes = shown && !moving && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
-  const board = <ChessBoard game={game} legal={correction ? [line.guide] : card.legal} orientation={card.color}
-    identity={`opening/${card.dataset}/${line.run}`} locked={locked}
-    lastMove={submitted ? [submitted.movement.slice(0, 2), submitted.movement.slice(2, 4)] : lastMove.current}
+  const shapes = drawDeparture ? departureShapes(guideShapes, departure.movement) : guideShapes;
+  const { key, ...boardProps } = motion.boardProps;
+  const board = <ChessBoard key={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color}
+    locked={locked}
     promotionTarget={promotionTarget} shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
-  const changed = line.phase === "changed";
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
-    disabled={blocked || held || Boolean(displayedAnimation)}
+    disabled={blocked || held || animating || motion.queued}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
-  return <ExerciseLayout label="Study" board={board}>
-    {heading}
-    <h2>Opening line</h2>
-    {!changed && <p className="opening-instruction">
-      {arrival ? null : instruction ?? (line.phase === "accepted" ? lastRoleLabel : null)}
-    </p>}
-    <div ref={setPromotionTarget} />
-    {children}
-    {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&
-      <ExerciseFeedback fen={feedback.before} answers={[feedback.moves[0]]} rating={feedback.rating} />}
-    {!complete && (line.phase === "correction"
-      ? <ExerciseFeedback fen={card.fen} answers={[shown]} guide
-        rating={feedback.rating ?? (feedback.correct ? "Accepted reply" : "Try this move")}>
-        {feedback.correct && <span>Play the saved move to continue.</span>}
-        <button ref={nextButton} aria-keyshortcuts="Space" disabled={locked}
-          onClick={() => acceptMove(shown)}>
-          Play shown move
-        </button>
-        {leave}
-      </ExerciseFeedback>
-      : <div className="controls">
-      {line.phase === "prompt" && !replay && <>
-        <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal answer</button>
+  const edit = onEdit && (correction || line.role === "teach") && /^[0-9a-f]{64}$/.test(line.edit_card ?? "") &&
+    <button disabled={blocked || held || moving} onClick={onEdit}>Edit repertoire move</button>;
+  const context = <div className="opening-board-heading">
+    <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
+    <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
+  </div>;
+  return <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}
+    viewportRef={exerciseViewport} viewportPaused={locked} viewportRevision={line.revision}
+    boardNote={<details className="opening-game-help">
+      <summary>Looking for a game miss?</summary>
+      <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>
+    </details>}>
+    <div className="study-action">
+      {isHandoff && !changed && !correction && !complete && (line.revision === 0 || replay || moving) &&
+        <p className="study-action-state" role="status">Next opening move</p>}
+      {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
+      <div ref={setPromotionTarget} />
+      {children}
+      {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&
+        <ExerciseFeedback fen={feedback.before} answers={[feedback.moves[0]]} rating={feedback.rating} />}
+      {correction && <>
+        <strong className="study-action-state" role="status">
+          {feedback.rating === "Again" ? "Marked for review" : feedback.rating ?? (feedback.correct ? "Accepted reply" : "Try this move")}
+        </strong>
+        <h3>Your repertoire move is {play(new Chess(card.fen), shown).san}.</h3>
+        <div className="controls">
+          <button className="primary" disabled={locked} ref={nextButton} aria-keyshortcuts="Space"
+            onClick={() => acceptMove(shown)}>Play shown move</button>
+          {edit}
+          {leave}
+        </div>
       </>}
-      {changed && <span role="status">Opening work changed. Return to Study to continue.</span>}
-      {leave}
-    </div>)}
+      {departure && <p className="opening-game-move">
+        You played <strong>{departure.san}</strong> here in your {departure.day} game.
+      </p>}
+      {!complete && !correction && <>
+        {blind && <p>Reveal shows the saved move and marks this move for review.</p>}
+        {changed && <p role="status">Opening work changed. Continue to the next card.</p>}
+        <div className="controls">
+          {blind && <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal answer</button>}
+          {edit}
+          {leave}
+        </div>
+      </>}
+    </div>
   </ExerciseLayout>;
 }

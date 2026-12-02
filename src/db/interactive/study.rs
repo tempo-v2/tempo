@@ -55,6 +55,48 @@ pub(crate) fn current(database: PathBuf) -> Query<(), Option<Review>> {
     }
 }
 
+pub(crate) fn opening_label(database: PathBuf) -> Query<opening_line::RunQuery, Option<String>> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningLabel,
+        read: |db, query| {
+            let tx = db.transaction()?;
+            let Some((repertoire, color)) = opening_line::label_address(&tx, query)? else {
+                return Ok(None);
+            };
+            crate::catalog::repertoire_label(&tx, &repertoire, &color)
+        },
+    }
+}
+
+pub(crate) fn opening_handoff(database: PathBuf) -> Query<opening_line::StepQuery, bool> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningHandoff,
+        read: |db, step| {
+            let tx = db.transaction()?;
+            opening_line::require_accepted_leave(&tx, step)?;
+            Ok(opening_line::has_current(&tx)? || study_store::state(&tx)?.is_some())
+        },
+    }
+}
+
+pub(crate) fn game_departure(
+    database: PathBuf,
+) -> Query<crate::opening_line::StepQuery, Option<crate::game_departure::Cue>> {
+    Query {
+        database,
+        slot: optional_read::Reader::GameDeparture,
+        read: |db, step| {
+            let tx = db.transaction()?;
+            let Some((card, position, version)) = opening_line::disclosed_step(&tx, step)? else {
+                return Ok(None);
+            };
+            crate::game_departure::latest(&tx, &card, &position, &version)
+        },
+    }
+}
+
 pub(crate) fn counts(database: PathBuf) -> Query<(), Option<Value>> {
     Query {
         database,

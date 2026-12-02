@@ -1,23 +1,27 @@
 import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { api, readView, visibleRead } from "./api.js";
-import { openingPlaybackSpeeds } from "./opening_playback.js";
+import { pieceGlideRange } from "./piece_glide.js";
+import { openingPause } from "./opening_playback.js";
+import { useNotifications } from "./notifications.jsx";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
-export function Settings({ sounds, openingPlayback, privateAccess }) {
+export function Settings({ sounds, pieceGlide, openingPlayback, privateAccess }) {
   const soundEnabled = useSyncExternalStore(sounds.subscribe, sounds.getEnabled);
   return <section className="settings-page"><h1>Settings</h1>
     <label className="settings-toggle">
       <input type="checkbox" checked={soundEnabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
       Board sounds
     </label>
+    <TimingSetting label="Piece glide duration" description="Applies in this browser."
+      range={pieceGlideRange} value={pieceGlide.duration} save={pieceGlide.save} />
     {!privateAccess && <InstallationSettings openingPlayback={openingPlayback} />}
   </section>;
 }
 
 function InstallationSettings({ openingPlayback }) {
+  const { notify } = useNotifications();
   const [names, setNames] = useState({ chesscom: "", lichess: "" });
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [ready, setReady] = useState(false);
   const [readAttempt, retryRead] = useState(0);
@@ -34,15 +38,17 @@ function InstallationSettings({ openingPlayback }) {
   }), [readAttempt]);
   const [readError, setReadError] = useState("");
   return <>
-    <OpeningPlaybackSettings preference={openingPlayback} />
+    <TimingSetting label="Opening move pause" description="Wait before each automatic opening move in Study and Drill."
+      range={openingPause} value={openingPlayback.delay} save={openingPlayback.save}
+      saving={openingPlayback.saving} readError={openingPlayback.readError} reload={openingPlayback.reload} />
     <DailyQueueSettings />
     <BookMissSettings />
     <section aria-labelledby="game-account-settings">
       <h2 id="game-account-settings">Game accounts</h2>
       <form onSubmit={async (e) => {
         e.preventDefault();
-        setMessage(""); setError("");
-        try { await api("settings", names); setMessage("Saved."); }
+        setError("");
+        try { await api("settings", names); notify("Saved."); }
         catch (error) { setError(error.message); }
       }}>
         {["chesscom", "lichess"].map((provider) => <label key={provider}>{labels[provider]} username
@@ -50,7 +56,6 @@ function InstallationSettings({ openingPlayback }) {
         </label>)}
         <button className="primary" disabled={!ready}>Save settings</button>
       </form>
-      {message && <p role="status">{message}</p>}
       {readError && <p className="error" role="alert">{readError}{" "}
         <button onClick={() => retryRead((n) => n + 1)}>Retry usernames</button></p>}
       {error && <p className="error" role="alert">{error}</p>}
@@ -59,22 +64,22 @@ function InstallationSettings({ openingPlayback }) {
   </>;
 }
 
-function OpeningPlaybackSettings({ preference }) {
-  const { speed, readError, reload, save, saving } = preference;
+function TimingSetting({ label, description, range, value, save, saving = false, readError, reload }) {
+  const { notify } = useNotifications();
+  const id = React.useId();
   const [draft, setDraft] = useState(null);
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const selected = draft ?? speed;
+  const selected = draft ?? value;
+  const canSave = value !== null && !saving && (selected !== value || Boolean(error));
 
   async function submit(event) {
     event.preventDefault();
-    if (selected === null || selected === speed || saving) return;
-    setMessage("");
+    if (!canSave) return;
     setError("");
     try {
       await save(selected);
       setDraft(null);
-      setMessage("Opening playback speed saved.");
+      notify("Saved.");
     } catch (failure) {
       setError(failure.message);
     }
@@ -82,22 +87,22 @@ function OpeningPlaybackSettings({ preference }) {
 
   return <section>
     <form onSubmit={submit}>
-      <label>Opening playback speed
-        <select value={selected ?? ""} disabled={speed === null || saving} onChange={(event) => {
-          setDraft(event.target.value);
-          setMessage("");
-          setError("");
-        }}>
-          {speed === null && <option value="">Loading…</option>}
-          {Object.entries(openingPlaybackSpeeds).map(([value, { label }]) =>
-            <option key={value} value={value}>{label}</option>)}
-        </select>
-      </label>
-      <button className="primary" disabled={speed === null || saving || selected === speed}>Save playback speed</button>
+      <label htmlFor={id}>{label}</label>
+      <small id={id + "-description"}>{description}</small>
+      <div className="timing-range">
+        <input id={id} type="range" {...range} value={selected ?? range.min}
+          aria-describedby={id + "-description"}
+          aria-valuetext={selected === null ? "Loading" : selected + " milliseconds"}
+          disabled={value === null || saving} onChange={(event) => {
+            setDraft(event.target.valueAsNumber);
+            setError("");
+          }} />
+        <output htmlFor={id}>{selected === null ? "Loading…" : selected + " ms"}</output>
+      </div>
+      <button className="primary" disabled={!canSave}>Save {label.toLowerCase()}</button>
     </form>
-    {message && <p role="status">{message}</p>}
     {readError && <p className="error" role="alert">{readError}{" "}
-      <button onClick={reload}>Reload playback speed</button></p>}
+      <button onClick={reload}>Reload {label.toLowerCase()}</button></p>}
     {error && <p className="error" role="alert">{error}</p>}
   </section>;
 }
@@ -184,8 +189,8 @@ function BookMissSettings() {
 }
 
 function DailyQueueSettings() {
+  const { notify } = useNotifications();
   const [settings, setSettings] = useState(null);
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -205,11 +210,10 @@ function DailyQueueSettings() {
   async function save(event) {
     event.preventDefault();
     setSaving(true);
-    setMessage("");
     setError("");
     try {
       setSettings(await api("settings/new-openings", settings));
-      setMessage("Daily queue settings saved.");
+      notify("Daily queue settings saved.");
     } catch (error) {
       setError(error.message);
     } finally {
@@ -237,13 +241,12 @@ function DailyQueueSettings() {
         <select value={settings.ordering} disabled={saving}
           onChange={(event) => setSettings({ ...settings, ordering: event.target.value })}>
           <option value="maia">Maia · likelihood of seeing the opening in a game</option>
-          <option value="standard">Standard</option>
+          <option value="standard">Standard · Tempo’s built-in order</option>
         </select>
       </label>
       <small>Limits and order apply to the next study day. Pausing takes effect immediately for uncommitted new openings.</small>
       <button className="primary" disabled={saving}>Save daily queue settings</button>
     </form>}
-    {message && <p role="status">{message}</p>}
     {readError && <p className="error" role="alert">{readError}{" "}
       <button onClick={() => retryRead((n) => n + 1)}>Retry daily queue settings</button></p>}
     {error && <p className="error" role="alert">{error}</p>}

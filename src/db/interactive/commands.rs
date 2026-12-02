@@ -82,22 +82,65 @@ command!(
     |db, settings| opening_playback::save(db, settings)
 );
 
+#[derive(Clone)]
+pub(crate) struct EditOpeningPreparation(PathBuf);
+
+impl EditOpeningPreparation {
+    pub(crate) fn new(database: PathBuf) -> Self {
+        Self(database)
+    }
+    pub(crate) fn execute(
+        &self,
+        input: crate::opening_edit::Edit,
+    ) -> Result<crate::opening_edit::Prepared> {
+        input.prepare_route(&db::Database::read(&self.0)?)
+    }
+    pub(crate) fn replay_predecessor(&self, input: crate::opening_edit::Edit) -> Result<Value> {
+        input.replay_predecessor(&db::Database::read(&self.0)?)
+    }
+}
+
+command!(
+    edit_opening,
+    crate::opening_edit::Prepared,
+    Value,
+    crate::opening_edit::apply
+);
+
+command!(
+    replace_opening_reply,
+    (crate::opening_reply_edit::ReplaceReply, bool),
+    crate::opening_reply_job::Submission,
+    |db, (input, available)| crate::opening_reply_job::submit(db, input, available)
+);
+
 pub(crate) struct OpeningSave {
     pub(crate) plan: catalog::OpeningPlan,
     pub(crate) destination: Option<catalog::OpeningDestination>,
     pub(crate) source: Option<String>,
 }
 
-command!(save_opening, OpeningSave, Value, |db, input| {
-    let id = catalog::apply_opening_in_destination(
-        db,
-        &input.plan,
-        input.destination.as_ref(),
-        input.source.as_deref(),
-        true,
-    )?;
-    Ok(json!({"id":id}))
-});
+command!(
+    rename_repertoire,
+    (String, String, catalog::RenameRepertoire),
+    catalog::RenameResult,
+    catalog::rename_repertoire
+);
+
+command!(
+    save_opening,
+    OpeningSave,
+    catalog::SavedOpening,
+    |db, input| {
+        catalog::apply_opening_in_destination(
+            db,
+            &input.plan,
+            input.destination.as_ref(),
+            input.source.as_deref(),
+            true,
+        )
+    }
+);
 
 #[derive(Clone)]
 pub(crate) struct OpeningMissPreparation(PathBuf);

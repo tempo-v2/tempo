@@ -93,6 +93,7 @@ async fn evaluate(
         .arg(include_str!("../tools/daily_forecast.py"))
         .arg(&root)
         .arg(include_str!("../tools/coverage.py"))
+        .arg(crate::coverage::saved::CONTRACT)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)

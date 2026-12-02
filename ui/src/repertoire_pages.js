@@ -3,16 +3,18 @@ import { readView } from "./api.js";
 
 export const repertoireKey = ({ id, color }) => id + "/" + color;
 
-export function useRepertoirePages(reload) {
+export function useRepertoirePages(reload, enabled = true) {
   const [rows, setRows] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const controller = useRef(null);
+  const inFlightNames = useRef(null);
   const load = useCallback((append = false) => controller.current?.(append), []);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let request;
     let refresh = true;
@@ -23,6 +25,8 @@ export function useRepertoirePages(reload) {
       if (request || document.hidden || (append && !tail)) return;
       const current = new AbortController();
       request = current;
+      const confirmed = new Map();
+      inFlightNames.current = confirmed;
       const appendPage = append && !refresh;
       refresh = false;
       setBusy(true);
@@ -31,7 +35,19 @@ export function useRepertoirePages(reload) {
         const page = await readView("openings/repertoires" + query, current.signal);
         if (!active || current.signal.aborted || refresh) return;
         tail = page.at(-1);
-        setRows(prior => appendPage ? [...prior, ...page] : page);
+        setRows(prior => {
+          const displayed = new Map(prior.map(entry => [repertoireKey(entry), entry]));
+          const freshPage = page.map(entry => {
+            const key = repertoireKey(entry);
+            const known = displayed.get(key);
+            const saved = confirmed.get(key);
+            const latest = known?.name_revision > saved?.name_revision ? known : saved ?? known;
+            return latest?.name_revision > entry.name_revision
+              ? { ...entry, example_line: latest.example_line, name_revision: latest.name_revision }
+              : entry;
+          });
+          return appendPage ? [...prior, ...freshPage] : freshPage;
+        });
         setLoaded(true);
         setMore(page.length === 50);
         setError(null);
@@ -41,6 +57,7 @@ export function useRepertoirePages(reload) {
         }
       } finally {
         request = undefined;
+        if (inFlightNames.current === confirmed) inFlightNames.current = null;
         if (active) {
           setBusy(false);
           if (refresh && !document.hidden) void read();
@@ -64,7 +81,15 @@ export function useRepertoirePages(reload) {
       request?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [reload]);
+  }, [reload, enabled]);
 
-  return { rows, loaded, more, busy, error, load };
+  function updateName(entry, name, revision) {
+    const key = repertoireKey(entry);
+    const confirmed = inFlightNames.current;
+    const update = { example_line: name, name_revision: revision };
+    if (confirmed && !(confirmed.get(key)?.name_revision > revision)) confirmed.set(key, update);
+    setRows(prior => prior.map(row => repertoireKey(row) === key && row.name_revision <= revision
+      ? { ...row, ...update } : row));
+  }
+  return { rows, loaded, more, busy, error, load, updateName };
 }

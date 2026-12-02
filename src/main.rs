@@ -9,10 +9,15 @@ mod daily_openings;
 mod daily_plan;
 mod daily_store;
 mod db;
+mod drill;
+mod drill_routes;
+mod drill_signals;
 mod full_line;
 mod full_line_store;
+mod game_departure;
 mod game_feedback;
 mod game_ir;
+mod game_opening_review;
 mod game_pipeline;
 mod games;
 mod gap_edit;
@@ -25,6 +30,8 @@ mod legacy;
 mod lichess_catalog;
 mod lichess_play;
 mod opening_book;
+mod opening_catalog;
+mod opening_edit;
 mod opening_engine;
 mod opening_line;
 use opening_study as opening_session;
@@ -33,16 +40,21 @@ mod opening_playback;
 mod opening_priority;
 mod opening_rank;
 mod opening_replacement;
+mod opening_reply_edit;
+mod opening_reply_job;
 mod optional_read;
 mod private_web;
 mod providers;
+mod puzzle_repair;
 mod queue;
 mod queue_store;
+mod repertoire_consistency;
 mod repertoire_similarity;
 mod review;
 mod scanner;
 mod study;
 mod study_store;
+mod tactic_audit;
 mod tactic_capture;
 mod tactic_import;
 mod tactic_qualification;
@@ -83,6 +95,13 @@ type ApiResult = std::result::Result<Json<Value>, ApiError>;
 struct ApiError(anyhow::Error);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(e) = self.0.downcast_ref::<drill::Conflict>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":e.code(), "error":e.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<opening_line::ContextUnavailable>() {
             return (
                 StatusCode::CONFLICT,
@@ -121,6 +140,38 @@ impl IntoResponse for ApiError {
             };
             return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
         }
+        if let Some(error) = self.0.downcast_ref::<tactic_import::Rejection>() {
+            use tactic_import::Verdict::*;
+            let status = match error.verdict {
+                InvalidSolution => StatusCode::BAD_REQUEST,
+                Inconclusive | SetupMismatch => StatusCode::UNPROCESSABLE_ENTITY,
+                Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                Verified => unreachable!("verified is not a rejection"),
+            };
+            return (
+                status,
+                Json(json!({
+                    "code": error.code(), "error": error.reason, "verification": error
+                })),
+            )
+                .into_response();
+        }
+        if self.0.is::<catalog::RetiredTactic>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code": "capture_retired", "error": self.0.to_string()
+                })),
+            )
+                .into_response();
+        }
+        if self.0.is::<catalog::AuthoredTacticConflict>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"capture_identity_conflict","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<tactic_capture::Rejected>() {
             use tactic_capture::Rejected::*;
             let (status, code) = match error {
@@ -151,7 +202,33 @@ impl IntoResponse for ApiError {
             return (status, Json(json!({"code":error,"error":message}))).into_response();
         }
 
-        if self.0.is::<gap_edit::Stale>() {
+        if let Some(error) = self.0.downcast_ref::<repertoire_consistency::Rejected>() {
+            use repertoire_consistency::Rejected::*;
+            let (status, code) = match error {
+                Invalid => (StatusCode::BAD_REQUEST, "invalid_repertoire_review"),
+                Stale => (StatusCode::CONFLICT, "stale_repertoire_review"),
+            };
+            return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
+        }
+        if let Some(error) = self.0.downcast_ref::<opening_edit::Rejected>() {
+            let (status, code) = match error {
+                opening_edit::Rejected::OtherDataset => {
+                    (StatusCode::CONFLICT, "other_opening_dataset")
+                }
+                opening_edit::Rejected::Invalid(_) => {
+                    (StatusCode::BAD_REQUEST, "invalid_opening_edit")
+                }
+                opening_edit::Rejected::Stale => (StatusCode::CONFLICT, "stale_opening_edit"),
+                opening_edit::Rejected::Superseded => {
+                    (StatusCode::CONFLICT, "superseded_opening_edit")
+                }
+                opening_edit::Rejected::OverBudget => {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "opening_edit_over_budget")
+                }
+            };
+            return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
+        }
+        if self.0.is::<catalog::Stale>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"stale_gap","error":self.0.to_string()})),
@@ -190,6 +267,13 @@ impl IntoResponse for ApiError {
                 })),
             ).into_response();
         }
+        if self.0.is::<opening_replacement::SourceWouldDisappear>() {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"code":"review_source_would_disappear","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<opening_replacement::OverBudget>() {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -212,6 +296,13 @@ impl IntoResponse for ApiError {
                 Json(json!({
                     "code":"study_preparing", "error":self.0.to_string()
                 })),
+            )
+                .into_response();
+        }
+        if self.0.is::<games::DatasetChanged>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"game_dataset_changed","error":self.0.to_string()})),
             )
                 .into_response();
         }
@@ -259,7 +350,14 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if self.0.is::<catalog::OpeningConflict>() || self.0.is::<gap_edit::Conflicts>() {
+        if let Some(conflict) = self.0.downcast_ref::<catalog::OpeningConflict>() {
+            let mut reply = json!({"code":"opening_reply_conflict","error":conflict.to_string()});
+            if let Some(replies) = &conflict.replies {
+                reply["replies"] = json!(replies);
+            }
+            return (StatusCode::CONFLICT, Json(reply)).into_response();
+        }
+        if self.0.is::<gap_edit::Conflicts>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"opening_reply_conflict","error":self.0.to_string()})),
@@ -304,9 +402,6 @@ struct Page {
     after: String,
 }
 
-async fn openings(State(api): State<application::Openings>, Query(q): Query<Page>) -> ViewResult {
-    api.openings(q).await
-}
 #[derive(Deserialize)]
 struct SaveOpening {
     #[serde(flatten)]
@@ -337,6 +432,43 @@ async fn repertoire(
     api.repertoire(id, color).await
 }
 
+async fn repertoire_lines(
+    State(api): State<application::RepertoireLines>,
+    UrlPath((id, color)): UrlPath<(String, String)>,
+    Query(page): Query<Page>,
+) -> ViewResult {
+    api.lines(id, color, page).await
+}
+
+async fn rename_repertoire(
+    State(api): State<application::RenameRepertoire>,
+    UrlPath((id, color)): UrlPath<(String, String)>,
+    Json(input): Json<catalog::RenameRepertoire>,
+) -> ApiResult {
+    api.rename(id, color, input).await
+}
+
+async fn opening_for_edit(
+    State(api): State<application::OpeningForEdit>,
+    Query(input): Query<opening_edit::Locate>,
+) -> ViewResult {
+    api.locate(input).await
+}
+
+async fn edit_opening(
+    State(api): State<application::EditOpeningOperation>,
+    Json(input): Json<application::OpeningEditInput>,
+) -> std::result::Result<Response, ApiError> {
+    api.edit_opening(input).await
+}
+
+async fn opening_edit_status(
+    State(api): State<application::OpeningEditStatus>,
+    Query(input): Query<opening_reply_job::Lookup>,
+) -> ViewResult {
+    api.read(input).await
+}
+
 async fn save_opening(
     State(api): State<application::SaveOpeningOperation>,
     Json(input): Json<SaveOpening>,
@@ -353,6 +485,7 @@ static OPENING_PREVIEW: Semaphore = Semaphore::const_new(1);
 static TACTIC_IMPORT_PREVIEW: Semaphore = Semaphore::const_new(1);
 const PGN_DEADLINE: Duration = Duration::from_secs(10);
 const PGN_BODY_LIMIT: usize = jobs::MAX_PGN * 2 + 4096;
+const TACTIC_PGN_BODY_LIMIT: usize = tactic_import::MAX_PGN + 4096;
 
 async fn preview_opening(request: Request) -> Response {
     let deadline = Instant::now() + PGN_DEADLINE;
@@ -420,29 +553,34 @@ async fn tactics(State(api): State<application::Tactics>, Query(q): Query<Page>)
 #[derive(Clone, Copy)]
 struct PgnReceiveDeadline(Instant);
 
-async fn puzzle_import_options(
-    Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
-    request: Request,
-) -> Response {
+async fn puzzle_import_options(request: Request) -> Response {
+    let deadline = Instant::now() + PGN_DEADLINE;
     let Ok(permit) = TACTIC_IMPORT_PREVIEW.try_acquire() else {
         return ApiError(optional_read::Unavailable.into()).into_response();
     };
+    let request = match buffer_pgn_with_limit(request, deadline, TACTIC_PGN_BODY_LIMIT).await {
+        Ok(request) => request,
+        Err(error) => return error.into_response(),
+    };
     let runtime = tokio::runtime::Handle::current();
     let reply = run_preview(permit, deadline, move || {
-        let Json(input) = match runtime.block_on(Json::<tactic_import::OptionsInput>::from_request(
+        let Json(input) = match runtime.block_on(Json::<tactic_import::PreviewInput>::from_request(
             request,
             &(),
         )) {
             Ok(input) => input,
             Err(error) => return Ok(error.into_response()),
         };
-        tactic_import::ensure_pgn_size(&input.pgn)?;
+        tactic_import::ensure_pgn_size(&input.source.pgn)?;
+        if input.include_starts {
+            return Ok(Json(tactic_import::start_options(&input.source, deadline)?).into_response());
+        }
         let options = tactic_import::options(
             PreviewInput {
-                bytes: input.pgn.as_bytes(),
+                bytes: input.source.pgn.as_bytes(),
                 deadline,
             },
-            input.puzzle_url.as_deref(),
+            input.source.puzzle_url.as_deref(),
         )?;
         Ok(Json(options).into_response())
     })
@@ -452,13 +590,24 @@ async fn puzzle_import_options(
 
 async fn save_tactic(
     State(api): State<application::SaveTactic>,
+    Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
     Json(input): Json<tactic_import::Input>,
 ) -> ApiResult {
-    api.save_tactic(input).await
+    api.save_tactic(input, deadline - tactic_import::DELIVERY_TIME)
+        .await
 }
 
 async fn capture_context(State(api): State<application::CaptureContext>) -> ViewResult {
-    api.capture_context().await
+    api.read().await
+}
+
+async fn application_context(
+    State(api): State<application::ApplicationContext>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.application_context().await.into_response(),
+    )
 }
 
 async fn prepare_book_misses(
@@ -533,9 +682,19 @@ async fn cancel_opening_priority(
 
 async fn save_pgn_capture(
     State(api): State<application::SavePgnCapture>,
+    Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
     Json(command): Json<tactic_capture::Command<tactic_import::Input>>,
 ) -> ApiResult {
-    api.save_pgn_capture(command).await
+    api.save_pgn_capture(command, deadline - tactic_import::DELIVERY_TIME)
+        .await
+}
+
+async fn capture_receipt(
+    State(api): State<application::CaptureReceipt>,
+    UrlPath(request): UrlPath<String>,
+    Query(query): Query<tactic_capture::ReceiptQuery>,
+) -> ViewResult {
+    api.capture_receipt(request, query.dataset).await
 }
 
 async fn save_lichess_capture(
@@ -548,11 +707,19 @@ async fn save_lichess_capture(
 async fn archives(State(api): State<application::Archives>, Query(q): Query<Page>) -> ViewResult {
     api.archives(q).await
 }
+async fn fork_review(
+    State(api): State<application::ForkReview>,
+    Query(filter): Query<games::fork_review::Filter>,
+) -> ViewResult {
+    api.browse(filter).await
+}
+
 async fn read_game(
     State(api): State<application::ReadGame>,
     UrlPath(id): UrlPath<String>,
+    Query(query): Query<games::ReplayQuery>,
 ) -> ViewResult {
-    api.read_game(id).await
+    api.read_game(id, query).await
 }
 async fn feedback_repertoires(
     State(api): State<application::FeedbackRepertoires>,
@@ -560,6 +727,13 @@ async fn feedback_repertoires(
     Query(query): Query<game_feedback::ChoicesQuery>,
 ) -> ViewResult {
     api.feedback_repertoires(game, query).await
+}
+async fn game_opening_review(
+    State(api): State<application::GameOpeningReview>,
+    UrlPath((game, repertoire)): UrlPath<(String, String)>,
+    Query(query): Query<game_opening_review::Query>,
+) -> ViewResult {
+    api.read(game, repertoire, query).await
 }
 async fn feedback_view(
     State(api): State<application::FeedbackView>,
@@ -654,8 +828,39 @@ async fn save_opening_playback_settings(
     api.save(settings).await
 }
 
-async fn current(State(api): State<application::Current>) -> ViewResult {
-    api.current().await
+async fn current(State(api): State<application::Current>) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.current().await.into_response(),
+    )
+}
+
+async fn opening_label(
+    State(api): State<application::OpeningLabel>,
+    Query(query): Query<opening_line::RunQuery>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(query).await.into_response(),
+    )
+}
+async fn opening_handoff(
+    State(api): State<application::OpeningHandoff>,
+    Query(step): Query<opening_line::StepQuery>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(step).await.into_response(),
+    )
+}
+async fn game_departure(
+    State(api): State<application::GameDeparture>,
+    Query(step): Query<opening_line::StepQuery>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(step).await.into_response(),
+    )
 }
 async fn study_counts(State(api): State<application::StudyCounts>) -> impl IntoResponse {
     api.study_counts().await
@@ -744,6 +949,31 @@ async fn study_puzzle_move(
 type ViewResult = std::result::Result<Response, ApiError>;
 
 async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next: Next) -> Response {
+    receive_pgn_with_limit(
+        slot,
+        request,
+        next,
+        TACTIC_PGN_BODY_LIMIT,
+        tactic_import::DELIVERY_TIME,
+    )
+    .await
+}
+
+async fn receive_games_pgn(
+    State(slot): State<Arc<Semaphore>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    receive_pgn_with_limit(slot, request, next, PGN_BODY_LIMIT, PGN_DEADLINE).await
+}
+
+async fn receive_pgn_with_limit(
+    slot: Arc<Semaphore>,
+    request: Request,
+    next: Next,
+    limit: usize,
+    duration: Duration,
+) -> Response {
     let Ok(_permit) = slot.try_acquire() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -754,8 +984,8 @@ async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next:
         )
             .into_response();
     };
-    let deadline = Instant::now() + PGN_DEADLINE;
-    match buffer_pgn(request, deadline).await {
+    let deadline = Instant::now() + duration;
+    match buffer_pgn_with_limit(request, deadline, limit).await {
         Ok(mut request) => {
             request
                 .extensions_mut()
@@ -790,14 +1020,20 @@ impl IntoResponse for PgnBufferError {
 }
 
 async fn buffer_pgn(request: Request, deadline: Instant) -> Result<Request, PgnBufferError> {
+    buffer_pgn_with_limit(request, deadline, PGN_BODY_LIMIT).await
+}
+
+async fn buffer_pgn_with_limit(
+    request: Request,
+    deadline: Instant,
+    limit: usize,
+) -> Result<Request, PgnBufferError> {
     let (parts, body) = request.into_parts();
-    if axum::body::HttpBody::size_hint(&body).lower() > PGN_BODY_LIMIT as u64 {
+    if axum::body::HttpBody::size_hint(&body).lower() > limit as u64 {
         return Err(PgnBufferError::TooLarge);
     }
     let bytes =
-        match tokio::time::timeout_at(deadline.into(), axum::body::to_bytes(body, PGN_BODY_LIMIT))
-            .await
-        {
+        match tokio::time::timeout_at(deadline.into(), axum::body::to_bytes(body, limit)).await {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error))
                 if std::error::Error::source(&error)
@@ -861,19 +1097,27 @@ fn start_game_workers(
         let worker_writer = writer.clone();
         let worker_staging = staging.clone();
         let game_shutdown = shutdown.clone();
-        let runtime = tokio::runtime::Handle::current();
         let (mark_ready, ready) = tokio::sync::watch::channel(false);
         match std::thread::Builder::new()
             .name("games-worker".into())
             .spawn(move || {
-                let _runtime = runtime.enter();
-                if let Err(error) = jobs::worker(
-                    &worker_db,
-                    worker_writer,
-                    worker_staging,
-                    game_shutdown,
-                    mark_ready,
-                ) {
+                // A provider request may outlive the HTTP server's graceful stop.
+                // Its writer admission timer must live as long as the Games turn.
+                let run = || -> Result<()> {
+                    let timer = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .enable_time()
+                        .build()?;
+                    let _timer = timer.enter();
+                    jobs::worker(
+                        &worker_db,
+                        worker_writer,
+                        worker_staging,
+                        game_shutdown,
+                        mark_ready,
+                    )
+                };
+                if let Err(error) = run() {
                     eprintln!("Games worker stopped: {error:#}");
                 }
             }) {
@@ -933,18 +1177,27 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     let plan_writer = writer.clone();
     let plan_db = db.clone();
     let plan_runtime = tokio::runtime::Handle::current();
-    let (shutdown, plan_shutdown) = tokio::sync::watch::channel(false);
-    std::thread::Builder::new()
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let (shutdown, mut plan_shutdown) = tokio::sync::watch::channel(false);
+    let preparation = std::thread::Builder::new()
         .name("tempo-prepare-study".into())
         .spawn(move || {
             let _runtime = plan_runtime.enter();
             while !*plan_shutdown.borrow() {
-                match plan_writer.background(queue_store::seed_batch) {
+                let retry = Duration::from_secs(2);
+                match plan_writer.recovery_until(
+                    Instant::now() + retry,
+                    &plan_shutdown,
+                    queue_store::seed_batch,
+                ) {
                     Ok(true) => break,
                     Ok(false) => {}
+                    Err(_) if *plan_shutdown.borrow() => return,
                     Err(error) => {
                         eprintln!("Study queue preparation failed: {error:#}");
-                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        plan_runtime.block_on(async {
+                            let _ = tokio::time::timeout(retry, plan_shutdown.changed()).await;
+                        });
                     }
                 }
             }
@@ -958,7 +1211,6 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             None
         }
     };
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (games, recovery) = if without_worker {
         (None, None)
     } else {
@@ -971,8 +1223,29 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             None,
         )
     };
+    let departure_refresh = if without_worker {
+        None
+    } else {
+        match book_miss::start_refresh(db.clone(), writer.clone(), shutdown.subscribe()) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                eprintln!("Could not start opening departure refresh: {error:#}");
+                None
+            }
+        }
+    };
     let staging = staging.filter(|_| without_worker || games.is_some());
-    let runtime = Runtime::new(db, writer, staging).with_workers(shutdown.clone());
+    let (edit_wake, edit_worker) =
+        match opening_reply_job::start(db.clone(), writer.clone(), shutdown.subscribe()) {
+            Ok((wake, worker)) => (Some(wake), Some(worker)),
+            Err(error) => {
+                eprintln!("Could not start opening edit worker: {error:#}");
+                (None, None)
+            }
+        };
+    let runtime = Runtime::new(db, writer, staging)
+        .with_opening_reply_worker(edit_wake.clone())
+        .with_workers(shutdown.clone());
     let runtime = Arc::new(match games {
         Some(RunningGames {
             ready,
@@ -1004,14 +1277,26 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         }
     );
     shutdown.send_replace(true);
-    if let Some(worker) = recovery
-        && !matches!(
-            tokio::task::spawn_blocking(move || worker.join()).await,
-            Ok(Ok(()))
-        )
-    {
-        eprintln!("Opening miss recovery stopped unexpectedly");
+    if let Some(wake) = edit_wake {
+        wake.notify();
     }
+    let workers = [Some(preparation), recovery, departure_refresh, edit_worker];
+    tokio::task::spawn_blocking(move || {
+        let mut failed = Vec::new();
+        for thread in workers.into_iter().flatten() {
+            let name = thread.thread().name().unwrap_or("worker").to_owned();
+            if thread.join().is_err() {
+                failed.push(name);
+            }
+        }
+        ensure!(
+            failed.is_empty(),
+            "Workers failed during shutdown: {}",
+            failed.join(", ")
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
     served.map(|_| ()).map_err(Into::into)
 }
 
@@ -1020,7 +1305,6 @@ async fn wait_for_shutdown(mut signal: tokio::sync::watch::Receiver<bool>) {
 }
 
 fn router(path: &Path, port: u16, app: App) -> Router {
-    let pgn_body_limit = DefaultBodyLimit::max(PGN_BODY_LIMIT);
     common_routes(&app)
         .route("/api/coverage", post(http_analysis::start_coverage))
         .route("/api/coverage/{id}", get(http_analysis::coverage_report))
@@ -1054,9 +1338,48 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             "/api/coverage/save/{command}",
             get(http_analysis::gap_save_progress),
         )
-        .route("/api/openings", get(openings).post(save_opening))
-        .route("/api/openings/repertoires", get(repertoires))
-        .route("/api/openings/repertoires/{id}/{color}", get(repertoire))
+        .route("/api/openings", post(save_opening))
+        .route(
+            "/api/openings/edit",
+            get(opening_for_edit)
+                .post(edit_opening)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/openings/edit/status", get(opening_edit_status))
+        .route(
+            "/api/openings/consistency/context",
+            get(http_analysis::repertoire_review_context),
+        )
+        .route(
+            "/api/openings/consistency/scan",
+            post(http_analysis::repertoire_review_scan).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/routes",
+            post(http_analysis::repertoire_review_routes).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/engine",
+            post(http_analysis::repertoire_review_engine).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/preview",
+            post(http_analysis::repertoire_review_preview).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/save",
+            post(http_analysis::repertoire_review_save).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/repertoires/{id}/{color}",
+            get(repertoire)
+                .post(rename_repertoire)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/openings/repertoires/{id}/{color}/lines",
+            get(repertoire_lines),
+        )
         .route(
             "/api/openings/similar-moves",
             post(http_analysis::browse_similar_moves),
@@ -1067,7 +1390,7 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         )
         .route(
             "/api/openings/pgn",
-            post(preview_opening).layer(pgn_body_limit),
+            post(preview_opening).layer(DefaultBodyLimit::max(PGN_BODY_LIMIT)),
         )
         .route("/api/openings/book-backfill", get(book_miss_status))
         .route(
@@ -1096,13 +1419,14 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         .merge(
             Router::new()
                 .route("/api/tactics", post(save_tactic))
-                .layer(pgn_body_limit)
+                .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
                 .layer(middleware::from_fn_with_state(
                     app.tactics_pgn_receive(),
                     receive_pgn,
                 )),
         )
         .route("/api/games", get(archives))
+        .route("/api/games/forks", get(fork_review))
         .route("/api/games/archive/{id}", get(read_game))
         .route(
             "/api/games/archive/{id}/repertoires",
@@ -1112,14 +1436,18 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             "/api/games/archive/{id}/feedback/{repertoire}",
             get(feedback_view).post(request_feedback),
         )
+        .route(
+            "/api/games/archive/{id}/opening-review/{repertoire}",
+            get(game_opening_review),
+        )
         .route("/api/games/jobs", get(job_views).post(start_job))
         .route(
             "/api/games/uploads",
             post(upload_games)
-                .layer(pgn_body_limit)
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
                 .layer(middleware::from_fn_with_state(
                     app.games_pgn_receive(),
-                    receive_pgn,
+                    receive_games_pgn,
                 )),
         )
         .route("/api/games/jobs/{id}/retry", post(retry_job))
@@ -1154,6 +1482,8 @@ fn private_router(path: &Path, access: private_web::Access, app: App) -> Router 
 
 fn common_routes(app: &App) -> Router<App> {
     Router::new()
+        .merge(drill::routes())
+        .route("/api/openings/repertoires", get(repertoires))
         .route(
             "/api/settings/opening-playback",
             get(opening_playback_settings),
@@ -1163,16 +1493,24 @@ fn common_routes(app: &App) -> Router<App> {
             get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),
         )
         .route("/api/tactics", get(tactics))
+        .route("/api/context", get(application_context))
         .route("/api/tactics/capture-context", get(capture_context))
+        .route(
+            "/api/tactics/capture-receipts/{request}",
+            get(capture_receipt),
+        )
         .route(
             "/api/tactics/capture/lichess",
             post(save_lichess_capture).layer(DefaultBodyLimit::max(16 * 1024)),
         )
-        .merge(
-            Router::new()
-                .route("/api/tactics/capture", post(save_pgn_capture))
-                .route("/api/tactics/import-options", post(puzzle_import_options))
-                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
+        .route(
+            "/api/tactics/import-options",
+            post(puzzle_import_options).layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT)),
+        )
+        .route(
+            "/api/tactics/capture",
+            post(save_pgn_capture)
+                .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
                 .layer(middleware::from_fn_with_state(
                     app.tactics_pgn_receive(),
                     receive_pgn,
@@ -1186,6 +1524,9 @@ fn common_routes(app: &App) -> Router<App> {
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
+        .route("/api/study/opening-handoff", get(opening_handoff))
+        .route("/api/study/opening-label", get(opening_label))
+        .route("/api/study/game-departure", get(game_departure))
         .route("/api/study/counts", get(study_counts))
         .route(
             "/api/study/add-new",
@@ -1207,6 +1548,90 @@ fn print_similarity(result: Result<impl Serialize, repertoire_similarity::Error>
     };
     println!("{value}");
     Ok(())
+}
+
+fn bounded_file(path: &str, limit: usize) -> Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut input = Vec::new();
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "Input must be a regular file.");
+    file.take(limit as u64 + 1).read_to_end(&mut input)?;
+    ensure!(
+        input.len() <= limit,
+        "Input exceeds the operation size limit."
+    );
+    Ok(input)
+}
+
+fn tactic_engine_endpoint(path: &Path) -> Option<opening_engine::Endpoint> {
+    tactic_worker_protocol::private_directory_owner(path)
+        .ok()
+        .map(|owner| opening_engine::Endpoint::new(path, owner))
+}
+
+async fn print_tactic_audit(path: &str, after: &str) -> Result<()> {
+    let path = Path::new(path);
+    let page = tactic_audit::load(&mut Database::read(path)?, after)?;
+    let endpoint = tactic_engine_endpoint(path);
+    let report = tactic_audit::evaluate(page, endpoint.as_ref()).await;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+async fn import_tactic_file(path: &Path, input: String) -> Result<String> {
+    let started = Instant::now();
+    let verification_deadline = (started + tactic_import::VERIFICATION_TIME).into();
+    let parsed = application::prepare_tactic(verification_deadline, move || {
+        let parse = || {
+            let bytes = bounded_file(&input, TACTIC_PGN_BODY_LIMIT)?;
+            tactic_import::parse(serde_json::from_slice(&bytes)?, true)
+        };
+        Ok(parse().map_err(tactic_import::Rejection::invalid)?)
+    })
+    .await
+    .map_err(|error| error.0)?;
+    let endpoint = tactic_engine_endpoint(path);
+    let decision = parsed
+        .check(endpoint.as_ref(), verification_deadline)
+        .await?;
+    let prepared = application::prepare_tactic(verification_deadline, move || {
+        Ok(parsed
+            .prepared(decision, None)
+            .map_err(tactic_import::Rejection::invalid)?)
+    })
+    .await
+    .map_err(|error| error.0)?;
+    let apply = || -> Result<String> {
+        let _lock = lock_database(path)
+            .map_err(|error| tactic_import::Rejection::unavailable(error.to_string()))?;
+        let mut database = Database::open_with_busy_timeout(path, Duration::ZERO)?;
+        ensure!(
+            Database::version(&database)? == db::SCHEMA,
+            "Migrate the Tempo database before importing tactics."
+        );
+        ensure!(
+            Instant::now() < started + tactic_import::DELIVERY_TIME,
+            tactic_import::Rejection::unavailable("Puzzle import timed out.")
+        );
+        Ok(tactic_import::apply_authored(&mut database, &prepared)?.id)
+    };
+    apply().map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqliteFailure(detail, _))
+            if matches!(
+                detail.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            tactic_import::Rejection::unavailable(
+                "The puzzle library is busy. Retry the same draft.",
+            )
+            .into()
+        }
+        _ => error,
+    })
 }
 
 #[tokio::main]
@@ -1239,6 +1664,36 @@ async fn main() -> Result<()> {
             let _lock = lock_database(Path::new(dest))?;
             legacy::import(Path::new(source), Path::new(dest))
         }
+        [command, db, mode] if command == "repair-captured-puzzles" && mode == "dry-run" => {
+            let manifest = puzzle_repair::dry_run(&mut Database::read(Path::new(db))?)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        [command, db, mode, input] if command == "repair-captured-puzzles" && mode == "apply" => {
+            let manifest = serde_json::from_slice(&bounded_file(input, 64 * 1024)?)?;
+            let path = Path::new(db);
+            let _lock = lock_database(path)?;
+            let mut db = Database::open(path)?;
+            let receipts = puzzle_repair::apply(&mut db, &manifest)?;
+            println!("{}", serde_json::to_string_pretty(&receipts)?);
+            Ok(())
+        }
+        [command, db] if command == "audit-authored-puzzles" => print_tactic_audit(db, "").await,
+        [command, db, after] if command == "audit-authored-puzzles" => {
+            print_tactic_audit(db, after).await
+        }
+        [command, db, kind, input] if command == "import-content" && kind == "tactic" => {
+            match import_tactic_file(Path::new(db), input.clone()).await {
+                Ok(id) => println!("{id}"),
+                Err(error) => {
+                    if let Some(rejection) = error.downcast_ref::<tactic_import::Rejection>() {
+                        println!("{}", serde_json::to_string(rejection)?);
+                    }
+                    return Err(error);
+                }
+            }
+            Ok(())
+        }
         [command, db, kind, input] if command == "import-content" => {
             let _lock = lock_database(Path::new(db))?;
             let mut database = Database::init(Path::new(db))?;
@@ -1254,6 +1709,7 @@ async fn main() -> Result<()> {
                         request.source_opening.as_deref(),
                         false,
                     )?
+                    .id
                 }
                 "gap" => {
                     println!(
@@ -1261,13 +1717,6 @@ async fn main() -> Result<()> {
                         gap_edit::import(&mut database, serde_json::from_reader(input)?)?
                     );
                     return Ok(());
-                }
-                "tactic" => {
-                    tactic_import::apply_authored(
-                        &mut database,
-                        &tactic_import::prepare_authored(serde_json::from_reader(input)?)?,
-                    )?
-                    .id
                 }
                 _ => anyhow::bail!("choose opening, tactic, or gap"),
             };
@@ -1288,7 +1737,7 @@ async fn main() -> Result<()> {
             )
         }
         _ => anyhow::bail!(
-            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-openings OLD_DB NEW_DB | tempo repertoire-similarity | tempo repertoire-similarity-input DB REPERTOIRE COLOR"
+            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-openings OLD_DB NEW_DB | tempo import-content DB opening|tactic|gap INPUT | tempo audit-authored-puzzles DB [AFTER] | tempo repair-captured-puzzles DB dry-run|apply [MANIFEST] | tempo repertoire-similarity | tempo repertoire-similarity-input DB REPERTOIRE COLOR"
         ),
     }
 }
@@ -1302,6 +1751,157 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    // These HTTP tests share the process-wide preview permit.
+    static TACTIC_PREVIEW_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn study_current_and_opening_label_have_independent_admission() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let mut db = Database::init(&database)?;
+        // Force a real reader lock on the disposable database after the journey.
+        db.pragma_update(None, "journal_mode", "DELETE")?;
+        let dataset = db::dataset(&db)?;
+        catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Fixture",
+                "color":"white",
+                "route":{"fen":"", "moves":["e2e4", "e7e5", "g1f3"]}
+            }))?,
+            None,
+        )?;
+        queue_store::seed_batch(&mut db)?;
+        daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        let app = Arc::new(Runtime::new(
+            database.clone(),
+            writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(
+            axum::serve(listener, router(root.path(), port, app.clone())).into_future(),
+        );
+        let phone = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let private_label = format!("http://{}/api/study/opening-label", phone.local_addr()?);
+        const HOST: &str = "lean.example.ts.net:10000";
+        const ORIGIN: &str = "https://lean.example.ts.net:10000";
+        const LOGIN: &str = "owner@example.com";
+        let private_server = tokio::spawn(
+            axum::serve(
+                phone,
+                private_router(root.path(), private_web::Access::new(ORIGIN, LOGIN)?, app),
+            )
+            .into_future(),
+        );
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+            let origin = format!("http://127.0.0.1:{port}/api/study");
+            let current = || client.get(&origin).send();
+            let post = |path, body: Value| client.post(format!("{origin}/{path}")).json(&body).send();
+            let label_read = |dataset: &str, run: i64| {
+                client.get(format!("{origin}/opening-label")).query(&[("dataset", dataset), ("run", &run.to_string())]).send()
+            };
+            let label_slot = optional_read::Reader::OpeningLabel.slot().acquire().await?;
+            for path in ["health", "context", "games/jobs"] {
+                client
+                    .get(format!("http://127.0.0.1:{port}/api/{path}"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+            }
+            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, Value::Null);
+            let issued: Value = post("next", json!({"after":null,"dataset":dataset}))
+                .await?.error_for_status()?.json().await?;
+            let run = issued["opening"]["run"].as_i64().expect("issued opening");
+            assert_eq!(label_read(&dataset, run).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, issued);
+            client
+                .post(format!("http://127.0.0.1:{port}/api/settings/new-openings"))
+                .json(&json!({"paused":true,"ordering":"standard"}))
+                .send()
+                .await?
+                .error_for_status()?;
+            let intent = json!({"dataset":dataset,"run":run,"revision":0,"action":{"kind":"play","movement":"e2e4"}});
+            let accepted: Value = post("opening-line", intent.clone()).await?.error_for_status()?.json().await?;
+            assert_ne!(accepted["view"]["opening"]["revision"], issued["opening"]["revision"]);
+            assert_eq!(post("opening-line", intent).await?.error_for_status()?.json::<Value>().await?, accepted);
+            drop(label_slot);
+
+            assert_eq!(label_read(&dataset, run).await?.error_for_status()?.json::<Value>().await?, "Fixture");
+            assert_eq!(label_read("other-dataset", run).await?.error_for_status()?.json::<Value>().await?, Value::Null);
+            assert_eq!(label_read(&dataset, run + 1).await?.error_for_status()?.json::<Value>().await?, Value::Null);
+
+            let private = client.get(private_label)
+                .header("host", HOST)
+                .header("x-forwarded-host", HOST)
+                .header("x-forwarded-proto", "https")
+                .header("tailscale-user-login", LOGIN)
+                .query(&[("dataset", &dataset), ("run", &run.to_string())])
+                .send().await?.error_for_status()?;
+            assert_eq!(private.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+            assert_eq!(private.json::<Value>().await?, "Fixture");
+
+            let lock = Database::open(&database)?;
+            lock.execute_batch("BEGIN EXCLUSIVE")?;
+            let response = current().await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
+            lock.execute_batch("ROLLBACK")?;
+            assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, accepted["view"]);
+            let revision = accepted["view"]["opening"]["revision"].as_i64().expect("accepted revision");
+            post("opening-line", json!({
+                "dataset":dataset,"run":run,"revision":revision,"action":{"kind":"leave"}
+            })).await?.error_for_status()?;
+            let preparing = post("next", json!({"after":null,"dataset":dataset})).await?;
+            assert_eq!(preparing.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(preparing.json::<Value>().await?["code"], "study_preparing");
+            Ok(())
+        }.await;
+        server.abort();
+        private_server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn capture_context_cannot_occupy_application_context_capacity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("application-context.sqlite3");
+        let connection = Database::init(&database)?;
+        let dataset = db::dataset(&connection)?;
+        let writer = writer::Writer::start(connection, None)?;
+        let app = Arc::new(Runtime::new(database, writer, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let capture = optional_read::Reader::CaptureContext.slot().try_acquire()?;
+            let http = reqwest::Client::new();
+            let origin = format!("http://127.0.0.1:{port}");
+            let response = http.get(format!("{origin}/api/context")).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().await?, json!({"dataset":dataset}));
+            let response = http
+                .get(format!("{origin}/api/tactics/capture-context"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            drop(capture);
+            let response = http
+                .get(format!("{origin}/api/tactics/capture-context"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().await?, json!({"dataset":dataset}));
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
 
     #[tokio::test]
     async fn games_worker_readiness_gates_only_new_games_work() -> Result<()> {
@@ -1485,20 +2085,146 @@ mod preview_tests {
         Ok(())
     }
 
+    /// Exercise typed companion requests at the HTTP boundary with controlled scores.
+    async fn fixture_engine(
+        path: &Path,
+    ) -> Result<(
+        u32,
+        Arc<std::sync::atomic::AtomicU8>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        use std::{
+            os::unix::fs::{MetadataExt, PermissionsExt},
+            sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+        };
+        use tactic_worker_protocol as wire;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let socket = wire::engine_path(path);
+        let parent = socket.parent().context("socket parent")?;
+        std::fs::create_dir(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        let owner = std::fs::metadata(path)?.uid();
+        let listener = tokio::net::UnixListener::bind(socket)?;
+        let behavior = Arc::new(AtomicU8::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (mode, count) = (behavior.clone(), calls.clone());
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut input = String::new();
+                if BufReader::new(&mut stream)
+                    .read_line(&mut input)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let request: wire::EngineRequest = serde_json::from_str(&input).unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                use wire::QuickRootsReply::*;
+                let reply = |fen: &str| match mode.load(Ordering::SeqCst) {
+                    1 => Busy {},
+                    2 => TimedOut {},
+                    3 => Incomplete {},
+                    4 => Malformed {},
+                    _ => {
+                        let board = chess::position(fen).unwrap();
+                        let lines = chess::legal(&board)
+                            .into_iter()
+                            .map(|first_move| {
+                                let white = if first_move == "h7h5" {
+                                    850
+                                } else if first_move == "e8d8" && fen.contains("R3") {
+                                    500
+                                } else {
+                                    0
+                                };
+                                wire::Root {
+                                    first_move,
+                                    score: wire::Score::Centipawns { white },
+                                }
+                            })
+                            .collect();
+                        Evaluated {
+                            engine: "Stockfish deterministic fixture".into(),
+                            depth: 9,
+                            lines,
+                        }
+                    }
+                };
+                match request.mode {
+                    wire::EngineMode::QuickRoots { .. } => {
+                        if mode.load(Ordering::SeqCst) == 5
+                            && request.fen.starts_with("6k1/6P1/7p/")
+                        {
+                            continue;
+                        }
+                        let _ = wire::send(&mut stream, &reply(&request.fen)).await;
+                    }
+                    wire::EngineMode::QuickRootPair { second_fen, .. } => {
+                        if mode.load(Ordering::SeqCst) == 5 {
+                            continue;
+                        }
+                        if mode.load(Ordering::SeqCst) == 1 {
+                            use tokio::io::AsyncWriteExt;
+                            let _ = stream.write_all(br#"{"status":"busy"}"#).await;
+                            continue;
+                        }
+                        let response: wire::QuickRootPairReply = match reply(&request.fen) {
+                            first @ Evaluated { .. } => wire::QuickRootPairReply::Compared {
+                                frames: [first, reply(&second_fen)],
+                            },
+                            failure => wire::QuickRootPairReply::Failure(failure),
+                        };
+                        if mode.load(Ordering::SeqCst) == 6 {
+                            let mut contradictory = serde_json::to_value(response).unwrap();
+                            contradictory["status"] = json!("busy");
+                            let _ = wire::send(&mut stream, &contradictory).await;
+                        } else {
+                            let _ = wire::send(&mut stream, &response).await;
+                        }
+                    }
+                    _ => panic!("unexpected verification request"),
+                }
+            }
+        });
+        Ok((owner, behavior, calls, server))
+    }
+
+    fn deny_import_provenance(
+        context: rusqlite::hooks::AuthContext<'_>,
+    ) -> rusqlite::hooks::Authorization {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        match context.action {
+            AuthAction::Read {
+                table_name: "tactic_import_provenance",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }
+    }
+
     #[tokio::test]
     async fn authored_pgn_import_normalizes_then_uses_the_existing_study_card() -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
         const PGN: &str = include_str!("../tests/fixtures/chesscom-2293026.pgn");
         const URL: &str = "https://www.chess.com/puzzles/problem/2293026";
         const FEN: &str = "r3k2r/3q1p2/8/p6p/P3pRn1/B1P5/3P3P/1N1QK3 w kq - 0 2";
-        let directory = tempfile::tempdir()?;
+        let directory = tempfile::Builder::new().prefix("tpi").tempdir_in("/tmp")?;
         let database = directory.path().join("fixture.sqlite3");
         let mut db = Database::init(&database)?;
         queue_store::seed_batch(&mut db)?;
-        let app = Arc::new(Runtime::new(
-            database.clone(),
-            writer::Writer::start(db, None)?,
-            Some(uploads::Staging::start(&database)?),
-        ));
+        let (owner, engine_behavior, engine_calls, engine) = fixture_engine(&database).await?;
+        let app = Arc::new(
+            Runtime::new(
+                database.clone(),
+                writer::Writer::start(db, None)?,
+                Some(uploads::Staging::start(&database)?),
+            )
+            .with_test_engine(owner),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let server = tokio::spawn(
@@ -1521,7 +2247,52 @@ mod preview_tests {
             detected,
             json!({"format":"chess_com_puzzle","source_url":URL})
         );
+        let single: Value = post(
+            "tactics/import-options",
+            json!({"pgn":"1. d4 *","include_starts":true}),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+        assert_eq!(single["format"], "generic_pgn");
+        assert_eq!(single["starts"].as_array().unwrap().len(), 1);
+        assert_eq!(single["starts"][0]["setup"], false);
+        assert_eq!(engine_calls.load(SeqCst), 0);
         drop(writes_busy);
+        let read = Database::read(&database)?;
+        let dataset = db::dataset(&read)?;
+        for format in [
+            None,
+            Some("generic_pgn"),
+            Some("lichess_pgn"),
+            Some("chess_com_puzzle"),
+        ] {
+            let refused = post(
+                "tactics/capture",
+                json!({
+                    "dataset":dataset,
+                    "request":"00000000-0000-4000-8000-000000000014",
+                    "input":{"pgn":"1. d4 *","format":format}
+                }),
+            )
+            .await?;
+            let status = refused.status();
+            let body: Value = refused.json().await?;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{format:?}: {body}"
+            );
+            assert_eq!(body["code"], "capture_inconclusive");
+        }
+        assert_eq!(engine_calls.load(SeqCst), 0);
+        assert_eq!(
+            read.query_row("SELECT count(*) FROM tactic_capture_receipts", [], |row| {
+                row.get::<_, i64>(0)
+            })?,
+            0
+        );
         let saved: Value = post(
             "tactics",
             json!({"name":"Chess.com fixture","pgn":PGN,"format":"chess_com_puzzle"}),
@@ -1540,6 +2311,15 @@ mod preview_tests {
             json!(["f4e4", "e8d8", "e4d4", "h8e8", "e1f1"])
         );
 
+        let calls_before_study = engine_calls.load(SeqCst);
+        engine_behavior.store(1, SeqCst);
+        app.test_writer()
+            .submit(true, |db| {
+                db.authorizer(Some(deny_import_provenance));
+                Ok(())
+            })?
+            .wait()
+            .await?;
         app.test_writer()
             .submit(true, |db| {
                 daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())
@@ -1561,6 +2341,18 @@ mod preview_tests {
             .json()
             .await?;
         assert_eq!(graded["rating"], "Good");
+
+        assert_eq!(engine_calls.load(SeqCst), calls_before_study);
+        app.test_writer()
+            .submit(true, |db| {
+                db.authorizer(
+                    None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+                );
+                Ok(())
+            })?
+            .wait()
+            .await?;
+        engine_behavior.store(0, SeqCst);
 
         let trimmed = format!(
             "[SetUp \"1\"]\n[FEN \"{FEN}\"]\n[Link \"{URL}\"]\n\n2. Rxe4+ Kd8 3. Rd4 Re8+ 4. Kf1 *"
@@ -1720,15 +2512,310 @@ mod preview_tests {
         assert_eq!(listed.len(), 4);
         assert!(listed.contains(puzzle));
         assert!(listed.contains(&annotated["puzzle"]));
+        let wrong = post(
+            "tactics",
+            json!({"name":"Wrong side","pgn":PGN,"first_move_is_setup":false}),
+        )
+        .await?;
+        assert_eq!(wrong.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let mismatch: Value = wrong.json().await?;
+        assert_eq!(mismatch["code"], "capture_setup_mismatch");
+        assert_eq!(mismatch["verification"]["proposed"]["fen"], FEN);
+        assert_eq!(mismatch["verification"]["current"]["move_uci"], "h7h5");
+
+        let calls_before_invalid = engine_calls.load(SeqCst);
+        let invalid_pgn = r#"[FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
+
+1... c1=Q+ Kh9 *"#;
+        let invalid = post(
+            "tactics/capture",
+            json!({
+                "dataset":db::dataset(&read)?,
+                "request":"00000000-0000-4000-8000-000000000010",
+                "input":{"pgn":invalid_pgn,"first_move_is_setup":false}
+            }),
+        )
+        .await?;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(invalid.json::<Value>().await?["code"], "capture_invalid");
+        assert_eq!(engine_calls.load(SeqCst), calls_before_invalid);
+        let command = json!({
+            "dataset": db::dataset(&read)?,
+            "request": "00000000-0000-4000-8000-000000000011",
+            "input": {"pgn": PGN}
+        });
+        let before_pair = read.query_row(
+            "SELECT (SELECT count(*) FROM cards), (SELECT count(*) FROM tactic_import_provenance)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        engine_behavior.store(6, SeqCst);
+        let response = post(
+            "tactics/capture",
+            json!({
+                "dataset": command["dataset"],
+                "request": "00000000-0000-4000-8000-000000000013",
+                "input": {"pgn":"1. e4 e5 *","first_move_is_setup":false}
+            }),
+        )
+        .await?;
+        let status = response.status();
+        let body: Value = response.json().await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "capture_inconclusive");
+        assert_eq!(
+            read.query_row(
+                "SELECT (SELECT count(*) FROM cards), (SELECT count(*) FROM tactic_import_provenance)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?,
+            before_pair
+        );
+        for (mode, status, code) in [
+            (
+                1,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "capture_verification_unavailable",
+            ),
+            (
+                2,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "capture_verification_unavailable",
+            ),
+            (3, StatusCode::UNPROCESSABLE_ENTITY, "capture_inconclusive"),
+            (4, StatusCode::UNPROCESSABLE_ENTITY, "capture_inconclusive"),
+        ] {
+            engine_behavior.store(mode, SeqCst);
+            let response = post("tactics/capture", command.clone()).await?;
+            assert_eq!(response.status(), status);
+            assert_eq!(response.json::<Value>().await?["code"], code);
+            assert_eq!(
+                read.query_row("SELECT count(*) FROM tactic_capture_receipts", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+        }
+        engine_behavior.store(0, SeqCst);
+        let capture = post("tactics/capture", command.clone())
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(capture["id"], id);
+        let solver_first = r#"[ChapterURL "https://lichess.org/study/iu5BCtnV/Es7tMPbS"]
+[FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
+
+1... c1=Q+ *"#;
+        post(
+            "tactics/capture",
+            json!({
+                "dataset": command["dataset"],
+                "request":"00000000-0000-4000-8000-000000000013",
+                "input":{"pgn":solver_first}
+            }),
+        )
+        .await?
+        .error_for_status()?;
+        let clock_conflict = post(
+            "tactics/capture",
+            json!({
+                "dataset": command["dataset"],
+                "request":"00000000-0000-4000-8000-000000000014",
+                "input":{"pgn":solver_first.replace("b - - 0 1","b - - 99 1")}
+            }),
+        )
+        .await?;
+        assert_eq!(clock_conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            clock_conflict.json::<Value>().await?["code"],
+            "capture_identity_conflict"
+        );
+        app.test_writer()
+            .submit(true, |db| {
+                daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())?;
+                db.authorizer(Some(deny_import_provenance));
+                Ok(())
+            })?
+            .wait()
+            .await?;
+        engine_behavior.store(5, SeqCst);
+        let audit = tactic_import::audit_route(
+            &chess::Route {
+                fen: "6k1/6p1/5P1p/8/5K2/3Q3P/1rp4n/8 w - - 0 1".into(),
+                moves: vec!["f6g7".into(), "c2c1q".into()],
+            },
+            &[],
+            Some(&opening_engine::Endpoint::new(&database, owner)),
+        )
+        .await?;
+        assert_eq!(audit["verdict"], "unavailable");
+        assert!(audit["evidence"][0].is_object(), "{audit}");
+        assert!(audit["evidence"][1].is_null(), "{audit}");
+        engine_behavior.store(0, SeqCst);
+
+        let calls_after_save = engine_calls.load(SeqCst);
+        engine.abort(); // The companion is absent when the accepted delivery is replayed.
+        let captured = post(
+            "study/next",
+            json!({"after":attempt["attempt"],"dataset":attempt["dataset"]}),
+        )
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+        assert_eq!(captured["activity_mode"], "full_line", "{captured}");
+        let move_reply = post("study/puzzle-move", json!({
+            "dataset":captured["dataset"],"play":captured["puzzle"]["play"],"step":0,"played":"c2c1q"
+        })).await?.error_for_status()?.json::<Value>().await?;
+        assert_eq!(move_reply["result"]["rating"], "Good");
+        assert_eq!(engine_calls.load(SeqCst), calls_after_save);
+        let replay = post("tactics/capture", command.clone())
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(replay, capture);
+        assert_eq!(engine_calls.load(SeqCst), calls_after_save);
+        let fresh = json!({
+            "dataset": command["dataset"],
+            "request": "00000000-0000-4000-8000-000000000012",
+            "input": {"pgn": PGN}
+        });
+        let refused = post("tactics/capture", fresh).await?;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            refused.json::<Value>().await?["code"],
+            "capture_verification_unavailable"
+        );
+        assert_eq!(
+            read.query_row("SELECT count(*) FROM tactic_capture_receipts", [], |r| r
+                .get::<_, i64>(0))?,
+            2
+        );
+        let oversized = json!({
+            "dataset": command["dataset"], "request": command["request"],
+            "input": {"pgn": format!("{PGN}\n{{{}}}", "x".repeat(2 * 1024 * 1024))}
+        });
+        assert_eq!(
+            post("tactics/capture", oversized).await?.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let receipt = client
+            .get(format!(
+                "{base}/tactics/capture-receipts/{}",
+                command["request"].as_str().unwrap()
+            ))
+            .query(&[("dataset", command["dataset"].as_str().unwrap())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(receipt, capture);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drill_commands_share_ingress_deadline_and_fence_session_replacement() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fixture.sqlite3");
+        let db = Database::init(&database)?;
+        let app = Arc::new(Runtime::new(
+            database,
+            writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(Path::new("."), port, app)).into_future());
+        let origin = format!("http://127.0.0.1:{port}/api");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let post = |path, body: &Value| {
+            client
+                .post(format!("{origin}/drill/{path}"))
+                .json(body)
+                .send()
+        };
+        let start = json!({"session_id":"11223344556677881122334455667788","color":"white","repertoire_id":"example"});
+
+        // Hold one incomplete request. The slot spans body reception for all
+        // commands, including stop, while the health route remains available.
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        stream.write_all(format!("POST /api/drill/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{").as_bytes()).await?;
+        let lane = optional_read::Reader::Drill.slot();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while lane.available_permits() == 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("Drill must acquire its slot before reading the whole body")?;
+        assert_eq!(
+            post("start", &start).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        client
+            .get(format!("{origin}/health"))
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut reply = String::new();
+        tokio::time::timeout(Duration::from_secs(1), stream.read_to_string(&mut reply)).await??;
+        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+
+        let first: Value = post("start", &start)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut old = json!({"session_id":first["session_id"],"incarnation":first["incarnation"],"revision":first["revision"]});
+        let advanced: Value = post("restart", &old)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(post("stop", &old).await?.status(), StatusCode::CONFLICT);
+        old["revision"] = advanced["revision"].clone();
+        post("stop", &old).await?.error_for_status()?;
+        post("stop", &old).await?.error_for_status()?;
+        let replacement: Value = post("start", &start)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_ne!(replacement["incarnation"], first["incarnation"]);
+        old["revision"] = replacement["revision"].clone();
+        for op in ["restart", "stop"] {
+            let response = post(op, &old).await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.json::<Value>().await?["code"],
+                "drill_session_expired"
+            );
+        }
+        assert_eq!(
+            post("start", &start).await?.json::<Value>().await?,
+            replacement
+        );
         server.abort();
         Ok(())
     }
 
     #[tokio::test]
     async fn incomplete_pgn_receive_uses_only_its_route_slot() -> Result<()> {
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("fixture.sqlite3");
         let db = Database::init(&database)?;
+        let capture = json!({
+            "dataset":db::dataset(&db)?,
+            "request":"00000000-0000-4000-8000-000000000001",
+            "input":{"pgn":"1. d4 d5 *","first_move_is_setup":false}
+        });
         let app = Arc::new(Runtime::new(
             database.clone(),
             writer::Writer::start(db, None)?,
@@ -1759,6 +2846,21 @@ mod preview_tests {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .build()?;
+        let large_game = json!({
+            "username":"Learner",
+            "pgn": format!("[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 {{{}}} e5 1-0",
+                "x".repeat(2 * 1024 * 1024))
+        });
+        let large_response = client
+            .post(format!("{origin}/games/uploads"))
+            .json(&large_game)
+            .send()
+            .await?;
+        assert!(
+            large_response.status().is_success(),
+            "{}",
+            large_response.text().await?
+        );
         let tactic = json!({"name":"Puzzle","pgn":"1. d4 d5 1-0"});
         let upload = json!({"username":"Learner",
             "pgn":"[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 e5 1-0"});
@@ -1767,7 +2869,7 @@ mod preview_tests {
             (
                 "games/uploads",
                 &upload,
-                "tactics",
+                "tactics/import-options",
                 &tactic,
                 &app.games_pgn_receive(),
             ),
@@ -1794,9 +2896,16 @@ mod preview_tests {
             assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(refused.json::<Value>().await?["code"], "pgn_receive_busy");
             if path == "tactics" {
+                let refused = post("tactics/capture", &capture).await?;
+                assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(refused.json::<Value>().await?["code"], "pgn_receive_busy");
                 let preview = post("tactics/import-options", &tactic).await?;
-                assert_eq!(preview.status(), StatusCode::SERVICE_UNAVAILABLE);
-                assert_eq!(preview.json::<Value>().await?["code"], "pgn_receive_busy");
+                assert_eq!(
+                    preview.status(),
+                    StatusCode::OK,
+                    "{}",
+                    preview.text().await?
+                );
             }
             client
                 .get(format!("{origin}/health"))
@@ -1821,12 +2930,62 @@ mod preview_tests {
             drop(stream);
             drop(tokio::time::timeout(Duration::from_secs(1), slot.acquire()).await??);
         }
+
+        let mut preview = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let body = serde_json::to_vec(&json!({"pgn":"1. d4 *","include_starts":true}))?;
+        let headers = format!(
+            "POST /api/tactics/import-options HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        preview.write_all(headers.as_bytes()).await?;
+        preview.write_all(&body[..1]).await?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while TACTIC_IMPORT_PREVIEW.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(tactic_import::DELIVERY_TIME + Duration::from_millis(50)).await;
+
+        let competing = post("tactics/import-options", &tactic).await?;
+        assert_eq!(competing.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(competing.json::<Value>().await?["code"], "view_unavailable");
+        for (path, command) in [("tactics/capture", &capture), ("tactics", &tactic)] {
+            let delivery = post(path, command).await?;
+            assert_eq!(delivery.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                delivery.json::<Value>().await?["code"],
+                "capture_verification_unavailable"
+            );
+        }
+        post("games/uploads", &upload).await?.error_for_status()?;
+        assert_eq!(
+            Database::read(&database)?.query_row(
+                "SELECT count(*) FROM tactic_capture_receipts",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?,
+            0
+        );
+        preview.write_all(&body[1..]).await?;
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            preview.read_to_string(&mut response),
+        )
+        .await??;
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(
+            response.contains("\"format\":\"generic_pgn\""),
+            "{response}"
+        );
         server.abort();
         Ok(())
     }
 
     #[tokio::test]
     async fn preparation_slots_keep_preview_staging_and_commands_independent() -> Result<()> {
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
         let directory =
             std::env::temp_dir().join(format!("tempo-preview-{:x}", rand::random::<u128>()));
         std::fs::create_dir(&directory)?;
@@ -1884,7 +3043,7 @@ mod preview_tests {
                 .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))?;
         assert_eq!(jobs, 0);
         for (route, payload) in [
-            ("tactics", json!({"name":"Puzzle","pgn":"1. d4 d5 1-0"})),
+            ("tactics/import-options", json!({"pgn":"1. d4 d5 1-0"})),
             (
                 "openings",
                 json!({"name":"Line","color":"white",

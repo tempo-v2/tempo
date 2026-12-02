@@ -99,3 +99,46 @@ pub(super) async fn browse_similar_moves(
 ) -> crate::ViewResult {
     app.call(request).await
 }
+
+use crate::repertoire_consistency;
+
+pub(super) async fn repertoire_review_context(
+    State(app): State<application::RepertoireReviewContext>,
+) -> ViewResult {
+    app.call().await
+}
+
+pub(super) async fn repertoire_review_scan(
+    State(app): State<application::RepertoireReviewScan>,
+    Json(request): Json<repertoire_consistency::ScanRequest>,
+) -> ViewResult {
+    app.call(request).await
+}
+
+pub(super) async fn repertoire_review_routes(
+    State(app): State<application::RepertoireReviewRoutes>,
+    Json(address): Json<repertoire_consistency::Address>,
+) -> ViewResult {
+    app.call(address).await
+}
+
+pub(super) async fn repertoire_review_engine(
+    State(app): State<application::RepertoireReviewEngine>,
+    Json(address): Json<repertoire_consistency::Address>,
+) -> ViewResult {
+    app.call(address).await
+}
+
+pub(super) async fn repertoire_review_preview(
+    State(app): State<application::RepertoireReviewPreview>,
+    Json(edit): Json<repertoire_consistency::Edit>,
+) -> ViewResult {
+    app.call(edit).await
+}
+
+pub(super) async fn repertoire_review_save(
+    State(app): State<application::RepertoireReviewSave>,
+    Json(input): Json<repertoire_consistency::Confirm>,
+) -> ApiResult {
+    app.call(input).await
+}

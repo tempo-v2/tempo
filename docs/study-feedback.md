@@ -42,17 +42,60 @@ insufficient.
   a failed assessment.
 - Correct results retain automatic continuation and visibility, overlay,
   pending-command and failure holds. Space activates the available correction
-  or Next action. New and resumed results use the same presentation.
+  or Next action. New and resumed results use the same presentation. Study
+  displays the practised SAN in the shared bottom-right toast for five seconds
+  starting when Leave settles after an opening result. For Again, it confirms
+  the review finished and the corrected move is marked for review. A prefix
+  correction has no completion notice. The toast survives the handoff to the
+  next card or an empty queue and applies to directly delivered and resumed
+  Leave when the accepted result is still available. Study exit or dataset
+  invalidation dismisses it. Display adds zero reads, commands or durable state.
+
+## Verified game departures
+
+For an opening in Teach, correction or answered feedback, the visible board may
+read `GET /api/study/game-departure?dataset=…&run=…&revision=…`. Study authorizes
+the active issued step and the verifier supplies at most one dated move for its
+card, position, answer version and current whole-book revision. The verifier
+publishes its first unambiguous learner departure in its ordinary result write.
+The offline schema-41 migration reads retained verifier records in 24-row pages.
+
+On startup and after an authored-book change, the Games verifier revisits
+retained game rows marked by a completed whole-book evaluation. A revision
+change immediately invalidates the old cue. A separate background worker seeks
+at most 12 rows per 15-second turn and publishes only if the authoring revision
+and cursor still match. It stores its cursor with its cue updates so a restart resumes the
+unfinished revision. Each turn uses the existing bounded book capture and one
+archive mainline per selected row. Games supplies the recorded day and learner side.
+Each publication uses zero SQLite lock wait and checks expiry before commit.
+A failed turn retries after two seconds.
+New, ambiguous or removed departures follow the current whole-book verdict.
+The worker writes only cue columns and its cursor, with its own slot and no
+dependency on the automatic Learning setting or the recovery worker.
+
+The read uses one dedicated optional slot, the 250 ms server deadline and one
+indexed latest occurrence. It orders and displays the archived source date.
+An automatic Show or Replay produces no cue. For an accepted prefix, Study
+checks the Play receipt for the immediately preceding run revision. Same-day ties use game identity then ply. A null,
+failed or late read has zero Study effects. Only a displayed cue refreshes,
+after five seconds. Leaving the step, hiding the page or opening an overlay
+cancels its read. A red arrow and destination ring appear on the pre-move board.
+When promotions share both squares, the prepared color outlines the narrower
+red arrow. The dated sentence uses the historical move's legal SAN in the
+same panel as the prepared move or accepted result. Opening Study's help
+explains when this context can appear. It is the same across opening prompts
+and uses no observations or selection facts.
 
 ## Deleted paths
 
-Study has no repertoire editor, engine review panel, source-game reader,
-source-game navigation button, opponent-context fetch or automatic provenance
-read. Their components, callers and state are removed. Editing and browsing in
-the explicit Openings and Games pages remain separate operations.
+The former Study editor, engine review panel, source-game reader, source-game
+navigation button, and opponent-context fetch are removed. The explicit desktop
+Study shortcut opens the [Openings-owned editor](repertoire-consistency.md#correcting-a-repertoire-move-from-study).
+Its save toast appears after the existing dataset check. Replay and browsing
+remain separate operations.
 
 The opening wire has one run model: `run`, `revision`, `phase`, `role`, `index`,
-`prompts`, `feedback`, `assessment`, and optional `guide`/`arrival`. It has no
+`prompts`, `feedback`, `assessment`, and optional `guide` and `arrival`. It has no
 rooted/full-route modes, Practice mode, Repeat command, claim windows or remaining
 review counts. Opening Advance does not wait for Queue preparation or replenish
 claims. Queue readiness is considered only when requesting the next exercise.
@@ -64,10 +107,18 @@ feedback fallback. No preference, flag or error branch restores retired paths.
 
 ## Sources, identity and recovery
 
-The Study page reads the current exercise and Queue counts. Count polling is
+On entry, Study reads Current. HTTP 503 with `view_unavailable` gets one
+retry after 300 ms, with a one-second client deadline per delivery. Navigation and
+tab hiding cancel the delivery and the retry delay. A visible return resumes a
+cancelled Current read. A second failure exposes manual Retry. Only a valid
+empty response can begin Next.
+
+The opening heading reads its optional repertoire label separately once per
+visible run. It defaults to Opening line and the issued practice color.
+The Study page also reads Queue counts. Count polling is
 visible-only, every 15 seconds, refreshed on focus and accepted commands; reads
 are aborted on unmount. **Add more** is a separate Queue command with its own
-request receipt. The application reads the saved playback speed. These page
+request receipt. The application reads the saved opening move pause. These page
 controls do not supply exercise content or grading facts.
 
 Exercise commands are limited to ordinary `study/answer`, tactical
@@ -93,13 +144,30 @@ replay must cause no additional server effect. Showing or restoring feedback
 sends no additional grading command; the user's guided correction is an explicit
 progression command against the existing run revision.
 
+Tactics checks a restored play's exact dataset, play and step in the journal
+before enabling input. If a replay's fresh play read advances to a different
+unfinished step, activation checks that step as well. An activation checks up
+to three addressed decisions. It makes a bounded initial play read and at
+most one exact replay and one bounded read per checked decision. A play read
+observes settlements for its addressed play throughout the request. An accepted
+Start preserves its receipt and prompts a bounded read of the exact returned
+play before enabling input. A failed view read retries that address
+without resending Start. If a Move settles while a view response is
+outstanding, the per-decision read refreshes the snapshot without resending
+the settled command.
+If the play advances again after the third decision, the latest board stays
+visible with input held and an explicit Retry. Catalog and unrelated recovery
+stay available independently. Leaving cancels further addressed reads and
+board updates while a sent command can still settle its journal. Retry
+preserves the original saved commands.
+
 ## Verification
 
 `node tools/qualify_study_feedback.cjs` mounts the built production client with
 controlled HTTP responses on desktop and private mobile layouts. It checks
 immediate answers, restored results, later-step misses, malformed-response
 recovery, immutable command replay, opening corrections, rejection of ordinary
-opening payloads and zero optional context reads. Its retired-command case
+opening payloads, and disclosure and expiration of verified game cues. Its retired-command case
 returns an intentionally unrenderable old view and verifies settlement followed
 by Current, without a second delivery.
 

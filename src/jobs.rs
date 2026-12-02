@@ -253,6 +253,11 @@ fn detector_turn(
             job: id,
             detector,
             version,
+            prefixes: if detector == Detector::Repertoire {
+                db.mismatch_prefixes(&game, version, &findings)?
+            } else {
+                Default::default()
+            },
             game,
             file: Some(file),
             before: job.window_offset,
@@ -307,7 +312,7 @@ fn detector_turn(
         })?;
         return Ok(true);
     }
-    let bytes = db.capture_plan(&game, scanner::capture_program(version)?, deadline)?;
+    let bytes = db.capture_plan(&game, scanner::tactic_program(detector, version)?, deadline)?;
     if bytes.is_empty() {
         let batch = game_pipeline::DetectorBatch {
             job: id,
@@ -318,6 +323,7 @@ fn detector_turn(
             before: job.window_offset,
             after: 0,
             findings: Vec::new(),
+            prefixes: Default::default(),
             finished: true,
             cursor: next_cursor,
         };
@@ -363,7 +369,7 @@ fn feedback_turn(
                 .take((game_feedback::MAX_REPORT_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)
                 .context("Could not read the sealed comparison. Retry to resume it.")?;
-            game_feedback::Batch::decode(
+            db.decode_feedback(
                 id,
                 claim,
                 file.clone(),
@@ -467,7 +473,13 @@ fn run(
                 Some((Some(game), next)) => {
                     return writer.background_until(deadline, move |db| {
                         if replay {
-                            game_pipeline::archive_staged_record(db, &game, id, next)
+                            game_pipeline::archive_staged_record(
+                                db,
+                                &game,
+                                crate::games::ImportSource::Pgn,
+                                id,
+                                next,
+                            )
                         } else {
                             game_pipeline::archive_upload(db, &game, id, next)
                         }
@@ -705,8 +717,12 @@ fn provider_turn(
         let input = staging.open(file, deadline)?;
         match providers::upload_record(input, job.window_offset, &job.username)? {
             Some((Some(game), offset)) => {
+                let source = match provider {
+                    Provider::ChessCom => crate::games::ImportSource::ChessCom,
+                    Provider::Lichess => crate::games::ImportSource::Lichess,
+                };
                 writer.background_until(deadline, move |db| {
-                    game_pipeline::archive_staged_record(db, &game, id, offset)
+                    game_pipeline::archive_staged_record(db, &game, source, id, offset)
                 })?;
                 return Ok(());
             }

@@ -331,7 +331,8 @@ fn current_expected(db: &Connection, target: &MissTarget) -> Result<Expected> {
             "SELECT p.availability_version,p.schedule_version,
           EXISTS(SELECT 1 FROM learning WHERE card_id=p.card_id),c.authoring
          FROM prepared_queue p CROSS JOIN daily_clock c
-         WHERE p.card_id=?1 AND p.active=1 AND p.kind='opening'",
+         WHERE p.card_id=?1 AND p.active=1 AND p.kind='opening'
+           AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)",
             [&target.card_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?, r.get(3)?)),
         )
@@ -892,12 +893,8 @@ mod tests {
             source: None,
         })?;
         let tactic = crate::catalog::apply_tactic(&db, &tactic)?;
-        let other: i64 = db.query_row(
-            "INSERT INTO attempts(card_id) VALUES(?1) RETURNING id",
-            [&tactic],
-            |r| r.get(0),
-        )?;
-        db.execute("UPDATE study SET active=?1 WHERE singleton=1", [other])?;
+        study_store::issue(&db, Some((&tactic, "tactic")))?;
+        let other = study_store::state(&db)?.expect("issued tactic");
         let active = study_store::state(&db)?;
         let r1 = submit(&mut db, &first)?["receipt"].clone();
         let accepted = r1["accepted_at"].as_i64().unwrap();

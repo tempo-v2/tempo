@@ -7,10 +7,16 @@ use super::{
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
     job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
-    queue, study, tactic_capture, tactic_import, tactic_worker_socket, uploads, writer,
+    opening_reply_job, queue, study, tactic_capture, tactic_import, tactic_worker_socket, uploads,
+    writer,
 };
 use anyhow::Result;
-use axum::{Json, extract::FromRef, response::IntoResponse};
+use axum::{
+    Json,
+    extract::FromRef,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use db::interactive::{Command, Query, commands, queries, study as study_storage};
 use serde::Serialize;
 use serde_json::Value;
@@ -23,11 +29,13 @@ static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
 pub(super) type App = Arc<Runtime>;
 pub(super) struct Runtime {
     database: PathBuf,
+    pub(super) drill: crate::drill::Service,
     opening_engine: Option<opening_engine::Endpoint>,
     shutdown: tokio::sync::watch::Sender<bool>,
     writer: writer::Writer,
     staging: Option<uploads::Staging>,
     game_jobs: jobs::Admission,
+    opening_reply_worker: Option<opening_reply_job::Wake>,
     content_preparation: Arc<Semaphore>,
     games_upload_staging: Arc<Semaphore>,
     games_pgn_receive: Arc<Semaphore>,
@@ -41,6 +49,7 @@ impl Runtime {
         staging: Option<uploads::Staging>,
     ) -> Self {
         Self {
+            drill: crate::drill::Service::new(database.clone()),
             database,
             opening_engine: None,
             shutdown: tokio::sync::watch::channel(false).0,
@@ -50,12 +59,21 @@ impl Runtime {
             } else {
                 jobs::Admission::Unavailable
             },
+            opening_reply_worker: None,
             staging,
             content_preparation: Arc::new(Semaphore::new(2)),
             games_upload_staging: Arc::new(Semaphore::new(2)),
             games_pgn_receive: Arc::new(Semaphore::new(1)),
             tactics_pgn_receive: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    pub(super) fn with_opening_reply_worker(
+        mut self,
+        worker: Option<opening_reply_job::Wake>,
+    ) -> Self {
+        self.opening_reply_worker = worker;
+        self
     }
 
     pub(super) fn with_games_worker(mut self, ready: tokio::sync::watch::Receiver<bool>) -> Self {
@@ -80,6 +98,12 @@ impl Runtime {
 
     pub(super) fn tactics_pgn_receive(&self) -> Arc<Semaphore> {
         self.tactics_pgn_receive.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_engine(mut self, owner: u32) -> Self {
+        self.opening_engine = Some(opening_engine::Endpoint::new(&self.database, owner));
+        self
     }
 
     #[cfg(test)]
@@ -155,15 +179,19 @@ macro_rules! store_capability {
     };
 }
 
-store_capability!(Openings, Query<String, Vec<catalog::Opening>>, queries::openings, database);
+store_capability!(OpeningForEdit, Query<crate::opening_edit::Locate, crate::opening_edit::Located>, queries::opening_for_edit, database);
 
-impl Openings {
-    pub(super) async fn openings(&self, q: Page) -> ViewResult {
-        self.0
-            .execute(q.after)
-            .await
-            .map(json_view)
-            .map_err(ApiError)
+impl OpeningForEdit {
+    pub(super) async fn locate(&self, input: crate::opening_edit::Locate) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(OpeningEditStatus, Query<opening_reply_job::Lookup, opening_reply_job::Status>, queries::opening_edit_status, database);
+
+impl OpeningEditStatus {
+    pub(super) async fn read(&self, input: opening_reply_job::Lookup) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -191,8 +219,121 @@ impl Repertoire {
     }
 }
 
+store_capability!(RepertoireLines, Query<(String, String, String), Vec<catalog::Opening>>, queries::repertoire_lines, database);
+
+impl RepertoireLines {
+    pub(super) async fn lines(&self, id: String, color: String, page: Page) -> ViewResult {
+        self.0
+            .execute((id, color, page.after))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
+    }
+}
+
+store_capability!(RenameRepertoire, Command<(String, String, catalog::RenameRepertoire), catalog::RenameResult>, commands::rename_repertoire, writer);
+
+impl RenameRepertoire {
+    pub(super) async fn rename(
+        &self,
+        id: String,
+        color: String,
+        input: catalog::RenameRepertoire,
+    ) -> ApiResult {
+        command_json(self.0.execute((id, color, input)).await.map_err(ApiError)?)
+    }
+}
+
+pub(super) struct EditOpeningOperation {
+    save: Command<crate::opening_edit::Prepared, Value>,
+    replace:
+        Command<(crate::opening_reply_edit::ReplaceReply, bool), opening_reply_job::Submission>,
+    worker: Option<opening_reply_job::Wake>,
+    source: commands::EditOpeningPreparation,
+    content_preparation: Arc<Semaphore>,
+}
+
+impl FromRef<App> for EditOpeningOperation {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            save: commands::edit_opening(app.writer.clone()),
+            replace: commands::replace_opening_reply(app.writer.clone()),
+            worker: app.opening_reply_worker.clone(),
+            source: commands::EditOpeningPreparation::new(app.database.clone()),
+            content_preparation: app.content_preparation.clone(),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum OpeningEditInput {
+    Current(OpeningEdit),
+    Predecessor(crate::opening_edit::Edit),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum OpeningEdit {
+    EditRoute(crate::opening_edit::Edit),
+    ReplaceReply(crate::opening_reply_edit::ReplaceReply),
+}
+
+impl EditOpeningOperation {
+    pub(super) async fn edit_opening(self, input: OpeningEditInput) -> Result<Response, ApiError> {
+        let busy = || ApiError(writer::Unavailable.into());
+        match input {
+            OpeningEditInput::Predecessor(input) => {
+                let receipt = prepare(&self.content_preparation, busy, move || {
+                    self.source.replay_predecessor(input)
+                })
+                .await?;
+                Ok(Json(receipt).into_response())
+            }
+            OpeningEditInput::Current(OpeningEdit::EditRoute(input)) => {
+                let prepared = prepare(&self.content_preparation, busy, move || {
+                    self.source.execute(input)
+                })
+                .await?;
+                let repertoire = serde_json::json!(prepared.repertoire_scope());
+                let mut receipt = self.save.execute(prepared).await.map_err(ApiError)?;
+                if let Some(fields) = receipt.as_object_mut() {
+                    fields.insert("repertoire".into(), repertoire);
+                }
+                Ok(Json(receipt).into_response())
+            }
+            OpeningEditInput::Current(OpeningEdit::ReplaceReply(input)) => {
+                let worker = self.worker.filter(opening_reply_job::Wake::ready);
+                let reply = self
+                    .replace
+                    .execute((input, worker.is_some()))
+                    .await
+                    .map_err(ApiError)?;
+                Ok(match reply {
+                    opening_reply_job::Submission::Pending(command) => {
+                        if let Some(worker) = worker {
+                            worker.notify();
+                        }
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({"kind":"pending", "command":command})),
+                        )
+                            .into_response()
+                    }
+                    opening_reply_job::Submission::Saved(receipt) => Json(receipt).into_response(),
+                    opening_reply_job::Submission::Failed { code, error } => (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"code":code, "error":error})),
+                    )
+                        .into_response(),
+                })
+            }
+        }
+    }
+}
+
 pub(super) struct SaveOpeningOperation {
-    save: Command<commands::OpeningSave, Value>,
+    save: Command<commands::OpeningSave, catalog::SavedOpening>,
     content_preparation: Arc<Semaphore>,
 }
 
@@ -344,44 +485,121 @@ impl Tactics {
     }
 }
 
+static TACTIC_PARSE: Semaphore = Semaphore::const_new(1);
+
+pub(super) async fn prepare_tactic<T: Send + 'static>(
+    deadline: tokio::time::Instant,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    let unavailable = || {
+        ApiError(
+            tactic_import::Rejection::unavailable(
+                "Puzzle verification is busy or timed out. Retry the same draft.",
+            )
+            .into(),
+        )
+    };
+    let permit = TACTIC_PARSE.try_acquire().map_err(|_| unavailable())?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            tactic_import::Rejection::unavailable(
+                "Puzzle verification timed out. Retry the same draft."
+            )
+        );
+        let result = work();
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            tactic_import::Rejection::unavailable(
+                "Puzzle verification timed out. Retry the same draft."
+            )
+        );
+        result
+    });
+    tokio::time::timeout_at(deadline, task)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?
+        .map_err(ApiError)
+}
+
 pub(super) struct SaveTactic {
     save: Command<tactic_import::Prepared, Value>,
-    content_preparation: Arc<Semaphore>,
+    engine: Option<opening_engine::Endpoint>,
 }
 
 impl FromRef<App> for SaveTactic {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::save_tactic(app.writer.clone()),
-            content_preparation: app.content_preparation.clone(),
+            engine: app.opening_engine.clone(),
         }
     }
 }
 
 impl SaveTactic {
-    pub(super) async fn save_tactic(&self, input: tactic_import::Input) -> ApiResult {
-        let prepared = prepare(
-            &self.content_preparation,
-            || ApiError(writer::Unavailable.into()),
-            move || tactic_import::prepare_authored(input),
-        )
+    pub(super) async fn save_tactic(
+        &self,
+        input: tactic_import::Input,
+        started: Instant,
+    ) -> ApiResult {
+        let deadline = (started + tactic_import::VERIFICATION_TIME).into();
+        let parsed = prepare_tactic(deadline, move || {
+            Ok(tactic_import::parse(input, true).map_err(tactic_import::Rejection::invalid)?)
+        })
         .await?;
-        command_json(self.save.execute(prepared).await.map_err(ApiError)?)
+        let decision = parsed
+            .check(self.engine.as_ref(), deadline)
+            .await
+            .map_err(|error| ApiError(error.into()))?;
+        let prepared = prepare_tactic(deadline, move || {
+            Ok(parsed
+                .prepared(decision, None)
+                .map_err(tactic_import::Rejection::invalid)?)
+        })
+        .await?;
+        command_json(
+            self.save
+                .execute_before(prepared, started + tactic_import::DELIVERY_TIME)
+                .await
+                .map_err(ApiError)?,
+        )
+    }
+}
+
+store_capability!(ApplicationContext, Query<(), Value>, queries::application_context, database);
+
+impl ApplicationContext {
+    pub(super) async fn application_context(&self) -> ViewResult {
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
 store_capability!(CaptureContext, Query<(), Value>, queries::capture_context, database);
 
 impl CaptureContext {
-    pub(super) async fn capture_context(&self) -> ViewResult {
+    pub(super) async fn read(&self) -> ViewResult {
         self.0.execute(()).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(CaptureReceipt, Query<(String, String), Option<Value>>, queries::capture_receipt, database);
+
+impl CaptureReceipt {
+    pub(super) async fn capture_receipt(&self, request: String, dataset: String) -> ViewResult {
+        self.0
+            .execute((request, dataset))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
 pub(super) struct SavePgnCapture {
     save: Command<commands::Capture, Value>,
     receipts: commands::CaptureReceipts,
-    content_preparation: Arc<Semaphore>,
+    engine: Option<opening_engine::Endpoint>,
 }
 
 impl FromRef<App> for SavePgnCapture {
@@ -389,7 +607,7 @@ impl FromRef<App> for SavePgnCapture {
         Self {
             save: commands::capture(app.writer.clone()),
             receipts: commands::CaptureReceipts::new(app.database.clone()),
-            content_preparation: app.content_preparation.clone(),
+            engine: app.opening_engine.clone(),
         }
     }
 }
@@ -398,33 +616,45 @@ impl SavePgnCapture {
     pub(super) async fn save_pgn_capture(
         &self,
         command: tactic_capture::Command<tactic_import::Input>,
+        started: Instant,
     ) -> ApiResult {
+        let deadline = (started + tactic_import::VERIFICATION_TIME).into();
         let receipts = self.receipts.clone();
-        let prepared = prepare(
-            &self.content_preparation,
-            || ApiError(writer::Unavailable.into()),
-            move || {
-                let key = command.key("capture-pgn-v1")?;
-                if let Some(reply) = receipts.delivered(&key)? {
-                    return Ok(Err(reply));
-                }
-                let puzzle = tactic_import::prepare(command.input)
-                    .map_err(|error| tactic_capture::Rejected::Invalid(error.to_string()))?;
-                Ok(Ok((key, puzzle)))
-            },
-        )
-        .await?;
-        match prepared {
-            Ok((key, puzzle)) => {
-                let capture = commands::Capture {
-                    key,
-                    puzzle,
-                    permit: None,
-                };
-                command_json(self.save.execute(capture).await.map_err(ApiError)?)
+        let pending = prepare_tactic(deadline, move || {
+            let key = command.key("capture-pgn-v1")?;
+            if let Some(reply) = receipts.delivered(&key)? {
+                return Ok(Err(reply));
             }
-            Err(reply) => Ok(Json(reply)),
-        }
+            let parsed = tactic_import::parse(command.input, false)
+                .map_err(tactic_import::Rejection::invalid)?;
+            Ok(Ok((key, parsed)))
+        })
+        .await?;
+        let (key, parsed) = match pending {
+            Ok(pending) => pending,
+            Err(reply) => return Ok(Json(reply)),
+        };
+        let decision = parsed
+            .check(self.engine.as_ref(), deadline)
+            .await
+            .map_err(|error| ApiError(error.into()))?;
+        let capture = prepare_tactic(deadline, move || {
+            let puzzle = parsed
+                .prepared(decision, Some(key.request()))
+                .map_err(tactic_import::Rejection::invalid)?;
+            Ok(commands::Capture {
+                key,
+                puzzle,
+                permit: None,
+            })
+        })
+        .await?;
+        command_json(
+            self.save
+                .execute_before(capture, started + tactic_import::DELIVERY_TIME)
+                .await
+                .map_err(ApiError)?,
+        )
     }
 }
 
@@ -469,7 +699,7 @@ impl SaveLichessCapture {
         }
         let puzzle = tokio::time::timeout_at(
             deadline.into(),
-            tactic_capture::download_lichess(&command.input),
+            tactic_capture::download_lichess(&command.input, key.request()),
         )
         .await
         .map_err(|_| {
@@ -611,11 +841,27 @@ impl Archives {
     }
 }
 
-store_capability!(ReadGame, Query<String, games::Replay>, queries::read_game, database);
+store_capability!(ForkReview, Query<games::fork_review::Filter, games::fork_review::Page>, queries::fork_review, database);
+
+impl ForkReview {
+    pub(super) async fn browse(&self, filter: games::fork_review::Filter) -> ViewResult {
+        self.0
+            .execute(filter)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
+    }
+}
+
+store_capability!(ReadGame, Query<(String, games::ReplayQuery), games::Replay>, queries::read_game, database);
 
 impl ReadGame {
-    pub(super) async fn read_game(&self, id: String) -> ViewResult {
-        self.0.execute(id).await.map(json_view).map_err(ApiError)
+    pub(super) async fn read_game(&self, id: String, query: games::ReplayQuery) -> ViewResult {
+        self.0
+            .execute((id, query))
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 
@@ -649,6 +895,39 @@ impl FeedbackView {
             .await
             .map(json_view)
             .map_err(ApiError)
+    }
+}
+
+pub(super) struct GameOpeningReview(PathBuf);
+
+impl FromRef<App> for GameOpeningReview {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
+
+impl GameOpeningReview {
+    pub(super) async fn read(
+        &self,
+        game: String,
+        repertoire: String,
+        query: crate::game_opening_review::Query,
+    ) -> ViewResult {
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::GameOpeningReview,
+            self.0.clone(),
+            move |db, stopped| {
+                crate::game_opening_review::read(
+                    db,
+                    game_feedback::Pair { game, repertoire },
+                    query,
+                    stopped,
+                )
+            },
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
     }
 }
 
@@ -859,6 +1138,29 @@ impl Current {
     }
 }
 
+store_capability!(OpeningLabel, study_storage::Query<crate::opening_line::RunQuery, Option<String>>, study_storage::opening_label, database);
+
+impl OpeningLabel {
+    pub(super) async fn read(&self, query: crate::opening_line::RunQuery) -> ViewResult {
+        self.0.execute(query).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(OpeningHandoff, study_storage::Query<crate::opening_line::StepQuery, bool>, study_storage::opening_handoff, database);
+
+impl OpeningHandoff {
+    pub(super) async fn read(&self, step: crate::opening_line::StepQuery) -> ViewResult {
+        self.0.execute(step).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(GameDeparture, study_storage::Query<crate::opening_line::StepQuery, Option<crate::game_departure::Cue>>, study_storage::game_departure, database);
+impl GameDeparture {
+    pub(super) async fn read(&self, step: crate::opening_line::StepQuery) -> ViewResult {
+        self.0.execute(step).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(StudyCounts, study_storage::Query<(), Option<serde_json::Value>>, study_storage::counts, database);
 
 impl StudyCounts {
@@ -968,3 +1270,10 @@ owned_operation!(SaveGap { database: PathBuf, writer: writer::Writer, content_pr
 owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
 owned_operation!(BrowseSimilarMoves { database: PathBuf }, crate::repertoire_similarity::browse, (request: crate::repertoire_similarity::BrowseRequest) -> crate::ViewResult);
+
+owned_operation!(RepertoireReviewContext { database: PathBuf }, crate::repertoire_consistency::context, () -> ViewResult);
+owned_operation!(RepertoireReviewScan { database: PathBuf }, crate::repertoire_consistency::scan, (request: crate::repertoire_consistency::ScanRequest) -> ViewResult);
+owned_operation!(RepertoireReviewRoutes { database: PathBuf }, crate::repertoire_consistency::routes, (address: crate::repertoire_consistency::Address) -> ViewResult);
+owned_operation!(RepertoireReviewEngine { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::repertoire_consistency::analyze, (address: crate::repertoire_consistency::Address) -> ViewResult);
+owned_operation!(RepertoireReviewPreview { database: PathBuf }, crate::repertoire_consistency::preview, (edit: crate::repertoire_consistency::Edit) -> ViewResult);
+owned_operation!(RepertoireReviewSave { database: PathBuf, writer: writer::Writer }, crate::repertoire_consistency::save, (input: crate::repertoire_consistency::Confirm) -> ApiResult);

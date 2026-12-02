@@ -8,11 +8,12 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tempo_stockfish_analysis::{Error, Options, Request, Stockfish};
+use tempo_stockfish_analysis::{Analysis, Error, Options, Request, Stockfish};
 use tokio::time::{sleep, timeout};
 
+const THREE_ROOTS: &str = "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1";
 const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 fn cli(engine: &Path, request: Value) -> (bool, Value) {
@@ -287,6 +288,170 @@ done"#,
     );
     assert_eq!(roots(&reply), HashSet::from(["e2e4"]));
     assert_eq!(reply["lines"][0]["score"]["white"], 25);
+}
+
+fn quick_fixture(frames: &str) -> Fixture {
+    Fixture::new(&format!(
+        r#"printf 'id name Stockfish fixture
+uciok
+'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok
+' ;;
+        'go depth 12 movetime 200 nodes 200000')
+            cat <<'FRAMES'
+{frames}
+bestmove g7h8
+FRAMES
+            ;;
+        go*) exit 1 ;;
+    esac
+done"#
+    ))
+}
+
+async fn quick(engine: &Stockfish) -> Result<Analysis, Error> {
+    engine
+        .quick_roots_until(
+            THREE_ROOTS.into(),
+            Instant::now() + Duration::from_secs(3),
+            6..=12,
+            std::future::pending(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn quick_roots_use_deepest_exact_complete_frame() {
+    let engine = quick_fixture(
+        "info depth 6 multipv 1 score cp 20 pv d8g5
+info depth 6 multipv 2 score cp 15 pv g7f6
+info depth 6 multipv 3 score cp 9 pv g7h8
+info depth 7 multipv 1 score cp 37 pv g7f6
+info depth 7 multipv 2 score cp 17 pv d8g5
+info depth 7 multipv 3 score mate -3 pv g7h8
+info depth 8 multipv 1 score cp 40 pv d8g5
+info depth 7 multipv 2 score cp 18 pv g7f6
+info depth 8 multipv 3 score mate -2 pv g7h8
+info depth 9 multipv 1 score cp 42 lowerbound pv g7h8
+info depth 9 multipv 2 score cp 18 pv d8g5
+info depth 9 multipv 3 score cp 13 pv g7f6
+info depth 10 multipv 1 score cp 48 pv g7h8",
+    );
+    let Analysis::Evaluated { depth, lines, .. } = quick(&engine.stockfish()).await.unwrap() else {
+        panic!("nonterminal position did not produce evidence");
+    };
+    assert_eq!(depth, 7);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].first_move, "g7f6");
+    assert_eq!(
+        lines[0].score,
+        tempo_stockfish_analysis::Score::Centipawns { white: -37 }
+    );
+    assert_dead(&engine.pid().await);
+}
+
+#[tokio::test]
+async fn quick_roots_reject_shallow_mixed_depth_missing_or_duplicate_roots() {
+    for frame in [
+        "info depth 5 multipv 1 score cp 41 pv d8g5
+info depth 5 multipv 2 score cp 17 pv g7f6
+info depth 5 multipv 3 score cp 13 pv g7h8",
+        "info depth 8 multipv 1 score cp 41 pv d8g5
+info depth 7 multipv 2 score cp 17 pv g7f6
+info depth 8 multipv 3 score cp 13 pv g7h8",
+        "info depth 8 multipv 1 score cp 41 pv d8g5
+info depth 8 multipv 2 score cp 17 pv g7f6",
+        "info depth 8 multipv 1 score cp 41 pv d8g5
+info depth 8 multipv 2 score cp 17 pv d8g5
+info depth 8 multipv 3 score cp 13 pv g7h8",
+    ] {
+        let engine = quick_fixture(frame);
+        assert_eq!(quick(&engine.stockfish()).await, Err(Error::Incomplete));
+        assert_dead(&engine.pid().await);
+    }
+}
+
+#[tokio::test]
+async fn quick_roots_share_the_physical_slot_and_reap_on_deadline() {
+    let engine = Fixture::new("exec /bin/sleep 30");
+    let stockfish = engine.stockfish();
+    let other_caller = stockfish.clone();
+    let work = tokio::spawn(async move { quick(&other_caller).await });
+    let pid = engine.pid().await;
+    assert_eq!(stockfish.analyze(start()).await, Err(Error::Busy));
+    assert_eq!(work.await.unwrap(), Err(Error::Timeout));
+    assert_dead(&pid);
+}
+
+#[tokio::test]
+async fn quick_pair_uses_one_process_and_holds_slot_through_second_search_cancellation() {
+    let fixture = Fixture::new(
+        r#"printf '%s\n' "$$" >> "${0%/*}/starts"
+printf 'id name Stockfish fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        ucinewgame) next=1 ;;
+        go*)
+            if [ "$next" = 1 ]; then
+                printf '%s\n' "$$" > "${0%/*}/second"
+                exec /bin/sleep 30
+            fi
+            printf 'info depth 6 multipv 1 score cp 20 pv d8g5\n'
+            printf 'info depth 6 multipv 2 score cp 15 pv g7f6\n'
+            printf 'info depth 6 multipv 3 score cp 9 pv g7h8\n'
+            printf 'bestmove d8g5\n'
+            ;;
+    esac
+done"#,
+    );
+    let stockfish = fixture.stockfish();
+    let worker = stockfish.clone();
+    let (stop, cancelled) = tokio::sync::oneshot::channel();
+    let pair = tokio::spawn(async move {
+        worker
+            .quick_root_pair_until(
+                [THREE_ROOTS.into(), THREE_ROOTS.into()],
+                Instant::now() + Duration::from_secs(3),
+                6..=12,
+                async { cancelled.await.unwrap() },
+            )
+            .await
+    });
+    let first_pid = fixture.pid().await;
+    let second_pid = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(contents) = fs::read_to_string(fixture.path.join("second"))
+                && !contents.trim().is_empty()
+            {
+                break contents.trim().to_string();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        second_pid, first_pid,
+        "Both searches must use the same engine"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.path.join("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(quick(&stockfish).await, Err(Error::Busy));
+    stop.send(()).unwrap();
+    assert_eq!(pair.await.unwrap(), Err(Error::Cancelled));
+    assert_dead(&first_pid);
+    assert!(matches!(
+        quick(&stockfish).await,
+        Ok(Analysis::Evaluated { depth: 6, .. })
+    ));
 }
 
 fn start() -> Request {
