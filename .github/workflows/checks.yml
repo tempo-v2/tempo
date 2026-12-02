@@ -3,10 +3,13 @@ name: Lean checks
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
 
 concurrency:
-  group: lean-checks-pr-${{ github.event.pull_request.number }}
+  # Title and body edits have their own group so they cannot cancel a PR check.
+  group: lean-checks-${{
+    (github.event.action != 'edited' || github.event.changes.base.ref.from)
+    && format('pr-{0}', github.event.pull_request.number) || format('edit-{0}', github.run_id) }}
   cancel-in-progress: true
 
 permissions:
@@ -14,7 +17,7 @@ permissions:
 
 jobs:
   ordinary:
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base.ref.from) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
