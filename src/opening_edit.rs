@@ -1,11 +1,12 @@
 //! Replace one saved line. Authored routes and reply identities are immutable:
 //! archive the old route and publish its replacement in the same transaction.
-use crate::{catalog, chess, db, opening_replacement};
+use crate::{catalog, chess, db, opening_replacement, queue_store};
 use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
 pub enum Rejected {
@@ -31,6 +32,107 @@ impl std::fmt::Display for Rejected {
 impl std::error::Error for Rejected {}
 
 #[derive(Deserialize)]
+pub struct Locate {
+    dataset: String,
+    card: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Located {
+    Unavailable,
+    Shared,
+    Editable {
+        dataset: String,
+        id: String,
+        revision: i64,
+        name: String,
+        color: String,
+        route: chess::Route,
+        start_at: usize,
+        ply: usize,
+    },
+}
+
+// This is an explicit authoring read. It has no access to Study's runs or attempts.
+pub fn locate(db: &mut Connection, input: Locate) -> Result<Located> {
+    if input.dataset.len() > 64 || input.card.len() != 64 {
+        return Ok(Located::Unavailable);
+    }
+    let tx = db.transaction()?;
+    if db::dataset(&tx)? != input.dataset {
+        return Ok(Located::Unavailable);
+    }
+    let Some(position) = tx
+        .query_row(
+            "SELECT position_id FROM active_cards WHERE id=?1 AND kind='opening'",
+            [&input.card],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(Located::Unavailable);
+    };
+    let mut references = tx.prepare(
+        "SELECT o.id FROM (SELECT line FROM opening_reply_line WHERE card=?1 LIMIT 65) m
+         LEFT JOIN authored_openings o ON o.id=m.line",
+    )?;
+    let mut rows = references.query([&input.card])?;
+    let mut line = None;
+    let mut checked = 0;
+    while let Some(row) = rows.next()? {
+        checked += 1;
+        if checked > 64 {
+            return Ok(Located::Unavailable);
+        }
+        if let Some(id) = row.get::<_, Option<String>>(0)? {
+            if line.replace(id).is_some() {
+                return Ok(Located::Shared);
+            }
+        }
+    }
+    let Some(id) = line else {
+        return Ok(Located::Unavailable);
+    };
+    let (repertoire, name, color, route, start_at) = tx.query_row(
+        "SELECT repertoire_id,name,color,route,start_at FROM saved_opening_versions WHERE id=?1",
+        [&id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, usize>(4)?,
+            ))
+        },
+    )?;
+    let route: chess::Route = serde_json::from_str(&route)?;
+    ensure!(
+        route.moves.len() <= chess::MAX_PLIES,
+        "Invalid saved line length"
+    );
+    let mut board = chess::position(&route.fen)?;
+    for (ply, movement) in route.moves.iter().enumerate() {
+        if ply >= start_at && chess::position_id(&board) == position {
+            return Ok(Located::Editable {
+                dataset: input.dataset,
+                id,
+                revision: opening_replacement::revision(&tx, &repertoire)?,
+                name,
+                color,
+                route,
+                start_at,
+                ply,
+            });
+        }
+        let movement = chess::parse_move(&board, movement)?;
+        board.play_unchecked(movement);
+    }
+    Ok(Located::Unavailable)
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     dataset: String,
@@ -46,7 +148,7 @@ pub struct Prepared {
     repertoire: String,
     revision: i64,
     next: catalog::OpeningPlan,
-    removed: BTreeSet<String>,
+    removed: BTreeMap<String, Option<String>>,
 }
 
 impl Edit {
@@ -89,12 +191,20 @@ impl Edit {
             &self.revision.to_string(),
             &serde_json::to_string(&input.route.moves)?,
         ]);
-        let retained: BTreeSet<_> = next.cards.iter().map(|card| card.id(&repertoire)).collect();
+        let replies: BTreeMap<_, _> = next
+            .cards
+            .iter()
+            .map(|card| (card.position.as_str(), card.id(&repertoire)))
+            .collect();
+        let retained: BTreeSet<_> = replies.values().collect();
         let removed = old
             .cards
             .iter()
-            .map(|card| card.id(&repertoire))
-            .filter(|id| !retained.contains(id))
+            .filter_map(|card| {
+                let old_id = card.id(&repertoire);
+                (!retained.contains(&old_id))
+                    .then(|| (old_id, replies.get(card.position.as_str()).cloned()))
+            })
             .collect();
         Ok(Prepared {
             dataset: self.dataset,
@@ -117,6 +227,10 @@ pub fn apply(db: &mut Connection, edit: Prepared) -> Result<Value> {
         }
     })
 }
+
+// Reserve the bounded Learning reset and addressed Queue projection/retry
+// effects before publishing any replacement rows.
+const CORRECTED_WORK_WRITES: usize = 32;
 
 fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -158,7 +272,7 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     // Bounded indexed probes over only cards the edit removes. Ignore
     // unpublished batch references and archived lines when checking support.
     let mut remaining = 2048usize;
-    for card in &edit.removed {
+    for (card, replacement) in &edit.removed {
         let mut support = tx.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM authored_openings WHERE id=m.line)
              FROM opening_reply_line m WHERE m.card=?1 AND m.line<>?2 LIMIT ?3",
@@ -173,16 +287,30 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
             }
         }
         if !shared {
-            retire.push(card.as_str());
+            let correction = if let Some(replacement) = replacement {
+                let missed = db::has_opening_miss(&tx, card)?;
+                (missed || queue_store::has_opening_work(&tx, card)?).then_some((
+                    card.as_str(),
+                    replacement.as_str(),
+                    missed,
+                ))
+            } else {
+                None
+            };
+            retire.push((card.as_str(), correction));
         }
     }
     tx.execute("UPDATE openings SET archived=1 WHERE id=?1", [&edit.line])?;
-    for card in retire {
+    let mut corrected = Vec::new();
+    for (card, correction) in retire {
         opening_replacement::retire_reply(&tx, card, before)?;
+        corrected.extend(correction);
     }
     let used = (tx.total_changes() - before) as usize;
     let remaining = catalog::ONLINE_WRITE_LIMIT
-        .checked_sub(used + 1 + usize::from(target.is_some()))
+        .checked_sub(
+            used + 1 + usize::from(target.is_some()) + corrected.len() * CORRECTED_WORK_WRITES,
+        )
         .ok_or(Rejected::OverBudget)?;
     let id = catalog::apply_edited_line(&tx, &edit.next, &edit.repertoire, remaining)?;
     let revision = opening_replacement::revision(&tx, &edit.repertoire)?;
@@ -192,7 +320,17 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
             (&id, revision, &edit.next.name),
         )?;
     }
-    let receipt = json!({"id":id,"revision":revision});
+    let mut requeued = 0;
+    let now = chrono::Utc::now().timestamp();
+    for (old, replacement, missed) in corrected {
+        if missed {
+            db::reset_review(&tx, old)?;
+            db::reset_review(&tx, replacement)?;
+            requeued += 1;
+        }
+        queue_store::requeue_corrected_opening(&tx, replacement, missed, now)?;
+    }
+    let receipt = json!({"id":id,"revision":revision,"requeued":requeued});
     opening_replacement::record_receipt(&tx, &edit.command, &receipt)?;
     catalog::check_opening_write_budget(&tx, before)?;
     tx.commit()?;
@@ -447,7 +585,7 @@ mod tests {
             let tx = db.transaction()?;
             let before = tx.total_changes();
             tx.execute("UPDATE openings SET archived=1 WHERE id=?1", [&id])?;
-            for card in &probe.removed {
+            for card in probe.removed.keys() {
                 opening_replacement::retire_reply(&tx, card, before)?;
             }
             catalog::apply_opening(&tx, &probe.next, Some(&id), true)?;
@@ -498,7 +636,8 @@ mod tests {
         let original = exercise(&db)?;
         let rev = opening_replacement::revision(&db, &id)?;
         let change = command(&db, &id, rev, "d2d4")?;
-        apply(&mut db, change)?;
+        let saved = apply(&mut db, change)?;
+        assert_eq!(saved["requeued"], 0);
         assert_eq!(exercise(&db)?, original);
         let action = crate::opening_line::Command {
             dataset: db::dataset(&db)?,

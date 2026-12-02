@@ -20,7 +20,9 @@ const piano = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "
 const knights = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5", "e1g1", "d7d6", "b1c3"];
 const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6", "c1e3"];
 const exercisePath = "**/api/study/opening-line";
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line"];
+const studyEditCases = ["study-edit", "study-edit-untitled", "study-edit-renamed", "study-edit-issued", "study-edit-unmissed",
+  "study-edit-late-receipt"];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", ...studyEditCases];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -101,13 +103,25 @@ async function fixture(name, mobile, run) {
     await api("settings/new-openings", { paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0 });
     const blackArrival = name === "retained-arrival";
     if (blackArrival) await api("settings/opening-playback", { delay_ms: 750 });
-    const route = blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy : piano;
+    const route = blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy : studyEditCases.includes(name) ? piano.slice(0, 7) : piano;
     const saved = await api("openings", {
       name: "Context qualification", color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
     });
     if (name === "italian") await api("openings", {
       name: "Two Knights qualification", color: "white", route: { fen: "", moves: knights }, source_opening: saved.id,
     });
+    if (name === "study-edit-renamed") {
+      const [line] = await api("openings");
+      const changed = await api("openings/edit", {
+        dataset: line.dataset, line_id: line.id, revision: line.revision, moves: [...route.slice(0, 6), "d2d3"],
+      });
+      await api("openings/edit", { dataset: line.dataset, line_id: changed.id, revision: changed.revision, moves: route });
+      sqlite(database, `now=int(time.time())
+con.execute("INSERT INTO learning SELECT id,4,5,?,? FROM cards WHERE opening_retired=1 AND answers=json_array('d2d3')",
+            (now-172800,now+86400))
+assert con.execute('SELECT changes()').fetchone()[0]==1
+print(json.dumps(None))`);
+    }
     const routes = name === "italian" ? [piano, knights] : [route];
     const targets = routes.map(moves => positionKey(position(moves, blackArrival ? 1 : 6).fen()));
     const prefixPlies = blackArrival ? [1] : [0, 2, 4, 6];
@@ -126,7 +140,8 @@ con.execute('UPDATE daily_day SET high_water=(SELECT sequence FROM daily_clock),
 first=by_position[v['targets'][0]]
 con.execute("INSERT INTO queue_pending SELECT card_id,kind,availability_version,0,0,NULL FROM prepared_queue WHERE card_id=?",(first,))
 print(json.dumps({'targets':[by_position[key] for key in v['targets']],'prefix':[by_position[key] for key in v['learned'] if key not in v['targets']]}))`,
-      { learned, targets, unknown: name === "unknown-prefix" ? learned[0] : null });
+      { learned, targets, unknown: name === "unknown-prefix" ? learned[0]
+        : name === "study-edit-unmissed" ? targets[0] : null });
     for (let n = 0; ; n++) {
       if ((await api("study/counts"))?.preparing === false) break;
       if (n === 600) throw new Error("Fixture queue did not prepare\n" + log);
@@ -349,6 +364,165 @@ async function journey(browser, name, mobile) {
         await button(page, "Return to saved lines").waitFor();
         assert.equal(await page.evaluate(key => localStorage.getItem(key),
           "tempo-line-edit:" + current.dataset), null);
+        assert.deepEqual(faults, []);
+        return;
+      }
+      if (studyEditCases.includes(name)) {
+        const unmissed = name === "study-edit-unmissed";
+        if (name === "study-edit-untitled" || name === "study-edit-renamed") {
+          await page.route(/\/api\/study(?:\/(?:next|opening-line))?$/, async intercepted => {
+            const response = await intercepted.fetch();
+            if (!response.ok()) return intercepted.fulfill({ response });
+            const body = await response.json();
+            const view = body && Object.hasOwn(body, "view") ? body.view : body;
+            if (view?.activity_mode === "opening_line") {
+              if (name === "study-edit-untitled") delete view.title;
+              else view.title = "A different display title";
+            }
+            await intercepted.fulfill({ response, json: body });
+          });
+        }
+        await page.goto(origin);
+        const [original] = await api("openings");
+        for (const ply of [0, 2, 4]) await playPrefix(page, route[ply], false);
+        let failed;
+        const originalPrompt = unmissed ? "Play c3" : "Your repertoire move is c3.";
+        if (!unmissed) {
+          await ready(page, "Your move");
+          assert.equal(await button(page, "Edit repertoire move").count(), 0);
+          const missed = openingResponse(page, "play");
+          await move(page, "d2d3", false);
+          failed = (await (await missed).json()).view;
+          assert.equal(failed.opening.feedback.rating, "Again");
+          const retryBefore = sqlite(database, `print(json.dumps(con.execute(
+ "SELECT obligation FROM queue_pending WHERE card_id=?", (v['card'],)).fetchone()))`,
+            { card: seed.targets[0] });
+          assert.deepEqual(retryBefore, [failed.opening.assessment]);
+        }
+        await page.getByText(originalPrompt, { exact: true }).waitFor();
+        assert.deepEqual(forbidden, [], "Studying a line never loads the editor's sources");
+        await button(page, "Edit repertoire move").click();
+        await page.getByRole("heading", { name: "Edit line", exact: true }).waitFor();
+        await page.getByLabel("Line moves").waitFor();
+        await sameBoard(page, position(route, 6));
+        await button(page, "Cancel").click();
+        await page.getByText(originalPrompt, { exact: true }).waitFor();
+        assert.deepEqual((await api("openings"))[0], original);
+        await button(page, "Edit repertoire move").click();
+        await page.getByLabel("Line moves").waitFor();
+        await sameBoard(page, position(route, 6));
+        await move(page, "d2d3", false);
+        await page.waitForFunction(() =>
+          document.querySelector("textarea")?.value === "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. d3");
+
+        if (name === "study-edit-issued") {
+          await api("study/opening-line", { dataset: failed.dataset, run: failed.opening.run,
+            revision: failed.opening.revision, action: { kind: "leave" } });
+          const peer = await api("study/next", { dataset: failed.dataset, after: null });
+          assert.notEqual(peer.opening.run, failed.opening.run);
+          assert.deepEqual(sqlite(database, `print(json.dumps({
+ 'pending':con.execute("SELECT count(*) FROM queue_pending WHERE card_id=?", (v['card'],)).fetchone()[0],
+ 'issued':con.execute("SELECT count(*) FROM queue_issued WHERE card_id=?", (v['card'],)).fetchone()[0],
+ 'miss':con.execute("SELECT count(*) FROM opening_next_study_day WHERE card=?", (v['card'],)).fetchone()[0]
+}))`, { card: seed.targets[0] }), { pending: 0, issued: 1, miss: 1 });
+        }
+
+        const { promise: responseReleased, resolve: releaseResponse } = Promise.withResolvers();
+        const delayReceipt = name === "study-edit-late-receipt";
+        let verifySave;
+        const saveVerified = new Promise((resolve, reject) => { verifySave = { resolve, reject }; });
+        await page.route("**/api/openings/edit", async intercepted => {
+          if (intercepted.request().method() !== "POST") return intercepted.continue();
+          const response = await intercepted.fetch();
+          try {
+            assert.ok(response.ok());
+            const command = intercepted.request().postDataJSON();
+            const receipt = await response.json();
+            assert.equal(receipt.requeued, unmissed ? 0 : 1);
+            const [saved] = await api("openings");
+            assert.deepEqual(saved.route.moves, [...route.slice(0, 6), "d2d3"]);
+            assert.equal(saved.repertoire_id, original.repertoire_id);
+            assert.equal((await api("openings")).length, 1);
+            const state = sqlite(database, `print(json.dumps({
+ 'retries':con.execute("SELECT c.id,c.answers,q.obligation,q.available_after-s.selected FROM queue_pending q "
+   "JOIN active_cards c ON c.id=q.card_id CROSS JOIN queue_state s").fetchall(),
+ 'old':con.execute("SELECT result FROM attempts WHERE id=?", (v['attempt'],)).fetchone(),
+ 'remaining_miss':con.execute("SELECT count(*) FROM opening_next_study_day WHERE card=?", (v['old_card'],)).fetchone()[0],
+ 'corrected_learning':con.execute("SELECT count(*) FROM learning JOIN active_cards c ON c.id=learning.card_id "
+   "WHERE c.answers=json_array('d2d3')").fetchone()[0],
+ 'archived':con.execute("SELECT archived FROM openings WHERE id=?", (v['line'],)).fetchone()[0]
+}))`, { attempt: failed?.opening.assessment ?? null, old_card: seed.targets[0], line: original.id });
+            assert.equal(state.archived, 1);
+            assert.equal(state.remaining_miss, 0);
+            if (unmissed) assert.equal(state.old, null);
+            else assert.equal(JSON.parse(state.old[0]).v1.rating, "Again");
+            assert.equal(state.corrected_learning, 0);
+            assert.equal(state.retries.length, 1);
+            const [[replacement, answers, obligation, offset]] = state.retries;
+            assert.notEqual(replacement, seed.targets[0]);
+            assert.deepEqual(JSON.parse(answers), ["d2d3"]);
+            assert.equal(obligation, null, "The corrected version has no unearned assessment");
+            if (unmissed) assert.equal(offset, 0);
+            else assert.ok(offset >= 5 && offset <= 20, "The corrected position receives normal repeat spacing");
+            assert.deepEqual(await api("openings/edit", command), receipt);
+            assert.equal(sqlite(database, `print(json.dumps(con.execute(
+ "SELECT available_after-s.selected FROM queue_pending CROSS JOIN queue_state s WHERE card_id=?",
+ (v['replacement'],)).fetchone()[0]))`, { replacement }), offset);
+            verifySave.resolve();
+            if (delayReceipt) await responseReleased;
+          } catch (error) {
+            verifySave.reject(error);
+          } finally {
+            await intercepted.fulfill({ response });
+          }
+        });
+        await button(page, "Save and return to Study").click();
+        await saveVerified;
+        if (delayReceipt) {
+          try {
+            await button(page, "Study").click();
+            await button(page, "Next card").click();
+            await page.getByRole("heading", { name: "Play d3", exact: true }).waitFor();
+            await button(page, "Edit repertoire move").click();
+            const notation = page.getByLabel("Line moves");
+            const newDraft = "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. O-O";
+            await notation.fill(newDraft);
+            assert.ok(await button(page, "Save and return to Study").isEnabled());
+
+            const key = "tempo-line-edit:" + original.dataset;
+            assert.ok(await page.evaluate(key => localStorage.getItem(key), key),
+              "The committed edit remains journaled while its response is held");
+            const commandsBeforeReceipt = commands.length;
+            releaseResponse();
+            await page.waitForFunction(key => localStorage.getItem(key) === null, key);
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            assert.equal(await notation.count(), 1, "The old receipt must leave the new editor open");
+            assert.equal(await notation.inputValue(), newDraft, "The old receipt must preserve the new draft");
+            assert.equal(commands.length, commandsBeforeReceipt, "The old receipt cannot advance the newer exercise");
+            assert.deepEqual(faults, []);
+            return;
+          } finally {
+            releaseResponse();
+          }
+        }
+        const savedNotice = page.getByText(unmissed ? "Repertoire move saved."
+          : "Repertoire move saved. Study reset the missed position and added it back to your queue.", { exact: true });
+        await savedNotice.waitFor();
+        await page.getByRole("heading", { name: "Study", exact: true }).waitFor();
+        const teach = page.getByRole("heading", { name: "Play d3", exact: true });
+        await teach.waitFor();
+        assert.equal(await button(page, "Next card").count(), 0);
+        await sameBoard(page, position(route, 6));
+        const accepted = openingResponse(page, "play");
+        await move(page, "d2d3", false);
+        const completed = (await (await accepted).json()).view;
+        assert.equal(completed.opening.phase, "complete");
+        assert.equal(completed.opening.feedback.rating, "Good");
+        assert.deepEqual(completed.opening.feedback.moves, ["d2d3"]);
+        await page.getByText("Practiced d3", { exact: true }).waitFor();
+        assert.equal(await savedNotice.count(), 0);
+        assert.deepEqual(forbidden, ["/api/openings/edit", "/api/openings/edit", "/api/openings/edit"]);
+        assert.deepEqual(wrongViews, []);
         assert.deepEqual(faults, []);
         return;
       }
@@ -800,7 +974,7 @@ print('null')`, promotion.id);
   let passed = 0;
   try {
     for (const mobile of [false, true]) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
-      if (mobile && name === "edit-line") continue;
+      if (mobile && ["edit-line", ...studyEditCases].includes(name)) continue;
       await journey(browser, name, mobile);
       passed++;
       console.log(`PASS ${mobile ? "private-mobile" : "desktop"}: ${name}`);

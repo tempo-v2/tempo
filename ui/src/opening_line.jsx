@@ -302,7 +302,7 @@ function useOpeningLabel(dataset, run, overlay) {
 }
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, isHandoff, children,
+  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, isHandoff, onEdit, children,
 }) {
   const line = card.opening;
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -386,6 +386,8 @@ export function OpeningLineBoard({
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
     disabled={blocked || held || animating || motion.queued}
     onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
+  const edit = onEdit && (correction || line.role === "teach") && /^[0-9a-f]{64}$/.test(line.edit_card ?? "") &&
+    <button disabled={blocked || held || moving} onClick={onEdit}>Edit repertoire move</button>;
   const context = <div className="opening-board-heading">
     <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
     <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
@@ -412,6 +414,7 @@ export function OpeningLineBoard({
         <div className="controls">
           <button className="primary" disabled={locked} ref={nextButton} aria-keyshortcuts="Space"
             onClick={() => acceptMove(shown)}>Play shown move</button>
+          {edit}
           {leave}
         </div>
       </>}
@@ -420,9 +423,10 @@ export function OpeningLineBoard({
       </p>}
       {!complete && !correction && <>
         {blind && <p>Reveal shows the saved move and marks this move for review.</p>}
-        {changed && <p role="status">Opening work changed. Return to Study to continue.</p>}
+        {changed && <p role="status">Opening work changed. Continue to the next card.</p>}
         <div className="controls">
           {blind && <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal answer</button>}
+          {edit}
           {leave}
         </div>
       </>}

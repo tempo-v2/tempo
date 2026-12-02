@@ -63,3 +63,41 @@ effects, when previewing a save and when choosing its next batch prefix.
 When a removed reply loses its last authored line it leaves the current
 repertoire even if the version was quarantined. The historical hold and
 Learning remain recorded. Publishing that held version returns a conflict.
+
+## Correcting a repertoire move from Study
+
+Desktop Study offers **Edit repertoire move** after the saved answer is shown.
+Openings resolves the exact published reply against the active dataset and
+opens the existing editor on the board before that move. The lookup uses
+`GET /api/openings/edit`, one read slot with immediate admission, a 250 ms
+deadline, two million SQL steps, at most 65 indexed line references and one
+saved route of at most 1,024 plies. It considers up to 64 references for editing
+and returns unavailable if it reaches the 65th. A reply shared by several
+active lines requires a coordinated repertoire edit. Missing or stale content
+leaves the editor unavailable. The lookup reads authored content and its
+revision. It writes nothing, has no Study or Learning read, and starts only
+when the editor opens. Leaving the editor cancels the disposable read. There
+is no polling.
+
+Save uses the same versioned command, write limit and recovery journal as the
+Library. For each replaced reply at the same canonical position, Learning
+checks the retired version's outstanding accepted miss independently of
+whether Queue already issued its retry. A miss resets the schedules for both
+versions and retires the old miss. Queue admits the correction with normal
+repeat spacing. An already queued or issued unmissed position transfers
+without a reset or repeat delay. Both cases use the edit receipt as authority
+for ungraded work. The route, Learning and Queue effects commit with that
+receipt. The old assessment and route remain historical, unaffected replies
+keep their progress, and replay does not draw again. A removed position with
+no replacement creates no new work. The receipt reports how many missed
+positions were reset and requeued.
+
+After the save is confirmed, Study resumes in the addressed dataset. If Current
+reports a changed exercise, Study closes that revision through the existing
+journaled Leave operation and takes the normal Next path. A usable current
+exercise resumes as usual. A corrected position can come back immediately
+when no other prepared work is ready. If Current or context identifies a
+different active dataset, Study keeps the save confirmed and stops its
+automatic return before adopting an exercise or issuing work in that dataset.
+The Study tab opens the active dataset on request. Cancel returns to the
+original exercise.
