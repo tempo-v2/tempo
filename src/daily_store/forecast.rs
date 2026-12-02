@@ -130,19 +130,12 @@ pub fn claim_today(
     let result = materialize_claim(path, &ticket, budget, stop);
     if !matches!(result, Ok(Some(_))) {
         // The day stays claimed even when this optional status write cannot be admitted.
-        if let Err(error) = writer.forecast(budget, stop, move |db| {
+        let _ = writer.forecast(budget, stop, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             ticket.finish(&tx, "without_rank")?;
             tx.commit()?;
             Ok(())
-        }) {
-            if stop.is_some_and(|stop| *stop.borrow()) && crate::writer::storage_failed(&error) {
-                return Err(error);
-            }
-            if !error.is::<crate::writer::Unavailable>() {
-                eprintln!("Daily forecast could not record no rank: {error:#}");
-            }
-        }
+        });
     }
     result
 }

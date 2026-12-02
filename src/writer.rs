@@ -25,38 +25,30 @@ impl std::fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
-#[derive(Debug)]
-struct ClaimedStorageFailure(String);
+type Apply =
+    Box<dyn FnOnce(&mut Connection, bool, &watch::Receiver<bool>) -> Option<String> + Send>;
 
-impl std::fmt::Display for ClaimedStorageFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
+fn deliver<T>(
+    send: oneshot::Sender<Result<T>>,
+    outcome: Result<T>,
+    stopping: &watch::Receiver<bool>,
+) -> Option<String> {
+    // This runs on the physical writer even if the requester already dropped
+    // its receiver. Domain rejections and cooperative interrupts are ordinary.
+    let failure = if *stopping.borrow() {
+        outcome.as_ref().err().and_then(|error| {
+            let code = error
+                .downcast_ref::<rusqlite::Error>()?
+                .sqlite_error_code()?;
+            (code != rusqlite::ErrorCode::OperationInterrupted).then(|| format!("{error:#}"))
+        })
+    } else {
+        None
+    };
+    let _ = send.send(outcome);
+    failure
 }
 
-pub fn storage_failed(error: &anyhow::Error) -> bool {
-    error.is::<ClaimedStorageFailure>()
-}
-
-fn mark_storage_failure<T>(result: Result<T>) -> Result<T> {
-    result.map_err(|error| {
-        // An interrupt from an operation's progress handler can retire a
-        // tentative write. A read outside the writer never gets this marker.
-        if error
-            .downcast_ref::<rusqlite::Error>()
-            .is_some_and(|sqlite| {
-                sqlite.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted)
-            })
-        {
-            let message = error.to_string();
-            error.context(ClaimedStorageFailure(message))
-        } else {
-            error
-        }
-    })
-}
-
-type Apply = Box<dyn FnOnce(&mut Connection, bool) + Send>;
 const WAITING_FOR_CLAIM: u8 = 0;
 const CLAIMED: u8 = 1;
 const EXPIRED: u8 = 2;
@@ -151,13 +143,15 @@ impl Writer {
 
     #[cfg(test)]
     pub fn start(db: Connection, ownership: Option<File>) -> Result<Self> {
-        Ok(Self::start_joinable(db, ownership)?.0)
+        let (_stop, shutdown) = watch::channel(false);
+        Ok(Self::start_joinable(db, ownership, shutdown)?.0)
     }
 
     pub fn start_joinable(
         db: Connection,
         ownership: Option<File>,
-    ) -> Result<(Self, std::thread::JoinHandle<()>)> {
+        stopping: watch::Receiver<bool>,
+    ) -> Result<(Self, std::thread::JoinHandle<Result<()>>)> {
         let mailbox = Arc::new((Mutex::new(Waiting::default()), Condvar::new()));
         let worker = mailbox.clone();
         let thread = std::thread::Builder::new()
@@ -166,6 +160,7 @@ impl Writer {
                 let _ownership = ownership;
                 let mut db = db;
                 let (lock, ready) = &*worker;
+                let mut shutdown_failure = None;
                 loop {
                     let proposal = {
                         let mut state = ready
@@ -207,7 +202,16 @@ impl Writer {
                             )
                             .is_ok();
                     drop(shutdown);
-                    (proposal.apply)(&mut db, claimed);
+                    let failure = (proposal.apply)(&mut db, claimed, &stopping);
+                    if shutdown_failure.is_none() {
+                        shutdown_failure = failure;
+                    }
+                }
+                match shutdown_failure {
+                    Some(error) => {
+                        anyhow::bail!("Claimed database write failed during shutdown: {error}")
+                    }
+                    None => Ok(()),
                 }
             })?;
         Ok((Self(Arc::new(Clients { mailbox })), thread))
@@ -267,13 +271,13 @@ impl Writer {
             deadline,
             claim: claim.clone(),
             shutdown: shutdown.clone(),
-            apply: Box::new(move |db, timely| {
+            apply: Box::new(move |db, timely, stop| {
                 let result = if timely {
-                    mark_storage_failure(apply(db))
+                    apply(db)
                 } else {
                     Err(Unavailable.into())
                 };
-                let _ = send.send(result);
+                deliver(send, result, stop)
             }),
         };
         if background {
@@ -321,12 +325,13 @@ impl Writer {
                 deadline,
                 claim: claim.clone(),
                 shutdown: shutdown.cloned(),
-                apply: Box::new(move |db, timely| {
-                    let _ = send.send(if timely {
-                        mark_storage_failure(apply(db))
+                apply: Box::new(move |db, timely, stop| {
+                    let result = if timely {
+                        apply(db)
                     } else {
                         Err(Unavailable.into())
-                    });
+                    };
+                    deliver(send, result, stop)
                 }),
             });
             ready.notify_one();
@@ -428,21 +433,51 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn marks_storage_errors_only_after_the_writer_claims_work() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        let absent = "INSERT INTO missing_table VALUES ('fixture')";
-        let read_side = db.execute(absent, []).unwrap_err();
-        let original = read_side.to_string();
-        assert!(!storage_failed(&read_side.into()));
+    async fn shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("writer.sqlite3");
+        let db = Connection::open(&path)?;
+        db.busy_timeout(Duration::from_millis(400))?;
+        db.execute_batch("CREATE TABLE accepted (receipt TEXT PRIMARY KEY);")?;
+        let mut reader = Connection::open(&path)?;
+        let hold = reader.transaction()?;
+        assert_eq!(
+            hold.query_row("SELECT COUNT(*) FROM accepted", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
 
-        let writer = Writer::start(db, None)?;
-        let error = writer
-            .foreground(move |db| Ok(db.execute(absent, [])?))
-            .await
-            .unwrap_err();
-        assert!(storage_failed(&error));
-        assert_eq!(error.to_string(), original);
-        assert!(error.is::<rusqlite::Error>());
+        let (shutdown, stop) = watch::channel(false);
+        let (writer, thread) = Writer::start_joinable(db, None, stop)?;
+        let (claimed, entered) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let admission = writer.submit(false, move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("INSERT INTO accepted VALUES ('exact receipt')", [])?;
+            claimed.send(()).unwrap();
+            gate.recv_timeout(WAIT_LIMIT)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        tokio::time::timeout(WAIT_LIMIT, entered).await??;
+        shutdown.send_replace(true);
+        drop(admission);
+        release.send(())?;
+        writer.close();
+        let stopped =
+            tokio::task::spawn_blocking(move || thread.join().expect("writer panicked")).await?;
+        let error = stopped.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Claimed database write failed during shutdown"),
+            "{error:#}"
+        );
+        hold.rollback()?;
+        assert_eq!(
+            reader.query_row("SELECT COUNT(*) FROM accepted", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
         Ok(())
     }
 

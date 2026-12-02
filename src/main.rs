@@ -1139,10 +1139,7 @@ fn start_game_workers(
     staging: Option<&uploads::Staging>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     #[cfg(test)] configure_recovery_reader: Option<book_miss::ReaderSetup>,
-) -> (
-    Option<RunningGames>,
-    Option<std::thread::JoinHandle<Result<()>>>,
-) {
+) -> (Option<RunningGames>, Option<std::thread::JoinHandle<()>>) {
     let games = staging.and_then(|staging| start_games(db, writer, staging, shutdown.clone()));
     let recovery = match book_miss::start(
         db.to_owned(),
@@ -1191,11 +1188,12 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     let connection = Database::init(&db)?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let (writer, writer_thread) = writer::Writer::start_joinable(connection, Some(database_lock))?;
+    let (shutdown, mut plan_shutdown) = tokio::sync::watch::channel(false);
+    let (writer, writer_thread) =
+        writer::Writer::start_joinable(connection, Some(database_lock), shutdown.subscribe())?;
     let plan_writer = writer.clone();
     let plan_db = db.clone();
     let plan_runtime = tokio::runtime::Handle::current();
-    let (shutdown, mut plan_shutdown) = tokio::sync::watch::channel(false);
     let preparation = std::thread::Builder::new()
         .name("tempo-prepare-study".into())
         .spawn(move || -> Result<()> {
@@ -1328,18 +1326,21 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         Some(handoff) => handoff.join().await,
         None => Ok(()),
     };
-    let workers = [
-        Some(preparation),
-        recovery,
-        departure_refresh,
-        edit_worker,
-        forecast,
-        games_thread,
-        cleaner,
-    ];
     tokio::task::spawn_blocking(move || {
         let mut failed = Vec::new();
-        for thread in workers.into_iter().flatten() {
+        for thread in [recovery, departure_refresh, edit_worker, forecast]
+            .into_iter()
+            .flatten()
+        {
+            let name = thread.thread().name().unwrap_or("worker").to_owned();
+            if thread.join().is_err() {
+                failed.push(format!("{name} panicked"));
+            }
+        }
+        for thread in [Some(preparation), games_thread, cleaner]
+            .into_iter()
+            .flatten()
+        {
             let name = thread.thread().name().unwrap_or("worker").to_owned();
             match thread.join() {
                 Ok(Ok(())) => {}
@@ -1348,8 +1349,10 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             }
         }
         writer.close();
-        if writer_thread.join().is_err() {
-            failed.push("tempo-writer panicked".into());
+        match writer_thread.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failed.push(format!("tempo-writer: {error:#}")),
+            Err(_) => failed.push("tempo-writer panicked".into()),
         }
         ensure!(
             failed.is_empty(),

@@ -187,9 +187,6 @@ pub fn worker(
                     Err(error) if error.is::<providers::Stopping>() => return Ok(()),
                     result => result,
                 };
-                if *shutdown.borrow() && result.as_ref().is_err_and(crate::writer::storage_failed) {
-                    return result.context("Games job write failed while stopping");
-                }
                 failed = result.err().map(|error| {
                     eprintln!(
                         "Games job {} failed at its last checkpoint: {error:#}",

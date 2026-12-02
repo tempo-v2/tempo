@@ -4,24 +4,18 @@ pub fn start(
     path: PathBuf,
     writer: crate::writer::Writer,
     shutdown: watch::Receiver<bool>,
-) -> std::io::Result<std::thread::JoinHandle<Result<()>>> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tempo-forecast".into())
         .spawn(move || {
-            let stop = shutdown.clone();
             let result = (|| -> Result<()> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
                 runtime.block_on(serve(path, writer, shutdown))
             })();
-            match result {
-                Err(error) if *stop.borrow() && crate::writer::storage_failed(&error) => Err(error),
-                Err(error) => {
-                    eprintln!("Daily forecast unavailable: {error:#}");
-                    Ok(())
-                }
-                Ok(()) => Ok(()),
+            if let Err(error) = result {
+                eprintln!("Daily forecast unavailable: {error:#}");
             }
         })
 }
@@ -65,9 +59,6 @@ async fn serve(
         if stream.peer_cred().is_ok_and(|cred| cred.uid() == dir.uid())
             && let Err(error) = handle(stream, path.clone(), writer.clone(), &mut shutdown).await
         {
-            if *shutdown.borrow() && crate::writer::storage_failed(&error) {
-                return Err(error).context("Daily forecast write failed while stopping");
-            }
             eprintln!("Daily forecast handoff: {error:#}");
         }
     }
@@ -116,11 +107,7 @@ async fn handle(
         };
         Ok::<_, anyhow::Error>(serde_json::to_vec(&reply)?)
     })
-    .await;
-    let reply = match reply {
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        result => result??,
-    };
+    .await??;
     tokio::select! {
         _ = shutdown.wait_for(|done| *done) => Ok(()),
         result = write_frame(&mut stream, &reply, Instant::now() + FRAME_TIME) => result,
