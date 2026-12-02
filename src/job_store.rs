@@ -4,7 +4,7 @@ use crate::{
     game_pipeline::{self, FeedbackCursor},
     jobs::{Job, JobView, NewJob, valid_user},
     providers::Provider,
-    scanner::CaptureProgram,
+    scanner::TacticProgram,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -555,7 +555,7 @@ impl JobReads {
     pub fn capture_plan(
         &self,
         game: &str,
-        capture: CaptureProgram,
+        capture: TacticProgram,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
         game_pipeline::prepare_capture(&self.0, game, capture, deadline)

@@ -5,7 +5,7 @@ use crate::{
     game_feedback::{self, Admission, Pair},
     games::{self, Acceptance, Candidate},
     job_store,
-    scanner::{self, CaptureProgram, Detector, Observation},
+    scanner::{self, Detector, Observation, TacticProgram},
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
@@ -126,15 +126,14 @@ pub fn start_scan(db: &mut Connection, job: i64, cursor: &str) -> Result<()> {
 pub fn prepare_capture(
     db: &Connection,
     game: &str,
-    capture: CaptureProgram,
+    capture: TacticProgram,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
-    let snapshot = db.unchecked_transaction()?;
-    let archived = games::read(&snapshot, game)?;
+    let (mainline, learner) = games::book_game(db, game)?;
     let mut bytes = Vec::new();
-    for decision in scanner::decisions(&archived.mainline, archived.learner)? {
+    for decision in scanner::decisions(&mainline, learner)? {
         ensure!(Instant::now() < deadline, "Games turn timed out.");
-        if let Some(finding) = capture(&decision) {
+        for finding in capture(&decision, deadline)? {
             let encoded = serde_json::to_vec(&finding)?;
             ensure!(
                 bytes.len() + encoded.len() < 32 * 1024 * 1024,
@@ -144,7 +143,6 @@ pub fn prepare_capture(
             bytes.push(b'\n');
         }
     }
-    snapshot.commit()?;
     Ok(bytes)
 }
 
@@ -237,6 +235,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
         tx.execute(
             "UPDATE jobs SET window_offset=?6,
                 upload_file=CASE WHEN ?7 THEN NULL ELSE upload_file END,
+                detector_version=CASE WHEN ?9 THEN 2 ELSE detector_version END,
                 detector_game=CASE WHEN ?7 THEN NULL ELSE detector_game END
              WHERE id=?1 AND detector_game IS ?2 AND upload_file IS ?3
                AND window_offset=?4 AND detector_version=?5 AND status='running' AND operation=?8",
@@ -249,6 +248,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 batch.after,
                 batch.finished,
                 batch.detector.job(batch.cursor.is_some()),
+                batch.finished && batch.detector == Detector::Capture && batch.version == 1,
             ],
         )? == 1,
         "detector checkpoint changed"
@@ -281,6 +281,29 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                     &batch.prefixes,
                 )?;
             }
+            Observation::Fork {
+                ply,
+                position,
+                fen,
+                played,
+                roots,
+            } => {
+                ensure!(batch.version == 2, "fork finding requires a fork scan");
+                found += tx.execute(
+                    "INSERT OR IGNORE INTO fork_findings
+                       (game_id,ply,detector_version,position_id,played_move,fen,roots)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        batch.game,
+                        ply,
+                        batch.version,
+                        position,
+                        played,
+                        fen,
+                        serde_json::to_string(roots)?
+                    ],
+                )?;
+            }
             Observation::Capture {
                 ply,
                 position,
@@ -291,7 +314,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 found += tx.execute(
                     "INSERT OR IGNORE INTO missed_captures(game_id,ply,position_id,played_move,captures,fen,detector_version)
                      VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                    params![batch.game,ply,position,played,serde_json::to_string(captures)?,fen,batch.version],
+                    params![batch.game,ply,position,played,serde_json::to_string(captures)?,fen,if batch.version == 2 { 1 } else { batch.version }],
                 )?;
             }
         }
@@ -452,6 +475,39 @@ pub fn feed_feedback(
     Ok(())
 }
 
+/// Complete the archived finding once under the stopped migration fence.
+pub fn recover_capture_positions(db: &Connection) -> Result<()> {
+    let mut query = db.prepare(
+        "SELECT game_id,ply,position_id,played_move FROM missed_captures
+         WHERE fen IS NULL GROUP BY game_id,ply,position_id,played_move ORDER BY game_id,ply",
+    )?;
+    let mut rows = query.query([])?;
+    let mut last_game = None;
+    let mut route = None;
+    while let Some(row) = rows.next()? {
+        let game: String = row.get(0)?;
+        let ply: usize = row.get(1)?;
+        let position: String = row.get(2)?;
+        let played: String = row.get(3)?;
+        if last_game.as_ref() != Some(&game) {
+            route = Some(games::book_game(db, &game)?.0.route());
+            last_game = Some(game.clone());
+        }
+        let route = route.as_ref().expect("loaded archive mainline");
+        let board = chess::board_at(route, ply)?;
+        ensure!(
+            chess::position_id(&board) == position && route.moves.get(ply) == Some(&played),
+            "archived capture identity changed for game {game} at ply {ply}"
+        );
+        db.execute(
+            "UPDATE missed_captures SET fen=?5 WHERE game_id=?1 AND ply=?2
+             AND position_id=?3 AND played_move=?4 AND fen IS NULL",
+            params![game, ply, position, played, chess::fen(&board)],
+        )?;
+    }
+    Ok(())
+}
+
 /// Transfer unfinished pre-split work in the schema upgrade transaction.
 pub fn recover_legacy(db: &Connection) -> Result<()> {
     let mut query = db.prepare(
@@ -503,7 +559,105 @@ mod tests {
         db.execute_batch(include_str!("card_availability.sql"))?;
         db.execute_batch(include_str!("tactic_qualification.sql"))?;
         db.execute_batch(include_str!("capture_status.sql"))?;
+        db.execute_batch(include_str!("fork_findings.sql"))?;
         db.execute("INSERT INTO metadata VALUES ('fixture')", [])?;
+        Ok(())
+    }
+
+    #[test]
+    fn archived_fork_qualifies_once_and_study_uses_the_published_answer() -> Result<()> {
+        use crate::{
+            capture_publication::{
+                self,
+                test_support::{fixture_evidence, test_deadline},
+            },
+            db::Database,
+            review,
+            study::{AnswerAction, AnswerIntentV1},
+            study_store,
+            tactic_worker_protocol::FindingKind,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut db = Database::init(&path)?;
+        db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
+        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        archive_upload(&mut db, &saved, 1, 50)?;
+        for parent in [1, 10] {
+            if parent == 10 {
+                db.execute("INSERT INTO jobs(id,provider,username,operation,status) VALUES (10,'archive','','scan','done')", [])?;
+            }
+            let archive = parent == 10;
+            let scan = stage(&db, parent, Detector::Capture.job(archive))?;
+            let bytes = prepare_capture(
+                &db,
+                &saved.game.id,
+                scanner::capture_program(2)?,
+                test_deadline(),
+            )?;
+            let findings = serde_json::Deserializer::from_slice(&bytes)
+                .into_iter::<Observation>()
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            assert!(matches!(findings.as_slice(), [Observation::Fork { .. }]));
+            db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
+            seal_detector(&mut db, scan, &saved.game.id, "fixture")?;
+            db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
+            apply_detector(
+                &mut db,
+                &DetectorBatch {
+                    job: scan,
+                    game: saved.game.id.clone(),
+                    version: 2,
+                    detector: Detector::Capture,
+                    file: Some("fixture".into()),
+                    before: 0,
+                    after: bytes.len() as u64,
+                    findings,
+                    finished: true,
+                    cursor: archive.then(|| "advanced".into()),
+                    prefixes: Default::default(),
+                },
+            )?;
+        }
+        let work = capture_publication::next(&db, 0)?.unwrap();
+        assert_eq!(work.kind, FindingKind::Fork);
+        assert!(catalog::tactics(&db, "")?.is_empty());
+        let evidence = fixture_evidence(&work, "b5d4")?;
+        let mut ambiguous = fixture_evidence(&work, "b5d4")?;
+        if let crate::tactic_qualification::Evidence::Evaluated { lines, .. } = &mut ambiguous {
+            lines[1].score = crate::tactic_qualification::Score::Centipawns { white: 1 };
+        }
+        assert_eq!(
+            crate::tactic_qualification::qualify(&work.fen, &["b5d4".into()], &ambiguous,)?,
+            crate::tactic_qualification::Decision::EquivalentAlternatives
+        );
+        assert_eq!(
+            capture_publication::submit(&mut db, &work, &evidence, test_deadline())?,
+            "published"
+        );
+        drop(db);
+        let mut db = Database::init(&path)?;
+        assert_eq!(
+            capture_publication::submit(&mut db, &work, &evidence, test_deadline())?,
+            "published"
+        );
+        assert_eq!(capture_publication::status(&db)?["forks"]["found"], 1);
+        let cards = catalog::tactics(&db, "")?;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].route.moves, ["b5d4"]);
+        assert!(crate::queue_store::seed_batch(&mut db)?);
+        study_store::issue(&db, Some((&cards[0].id, "tactic")))?;
+        let view = study_store::current(&db)?.unwrap();
+        let answer = review::answer(
+            &mut db,
+            AnswerIntentV1 {
+                attempt: view.attempt,
+                dataset: view.dataset,
+                action: AnswerAction::Play("b5d4".into()),
+            },
+        )?;
+        assert_eq!(serde_json::to_value(answer)?["rating"], "Good");
         Ok(())
     }
 
@@ -548,7 +702,7 @@ mod tests {
             &DetectorBatch {
                 job: capture,
                 detector: Detector::Capture,
-                version: 1,
+                version: 2,
                 game,
                 file: Some("fixture".into()),
                 before: 0,
@@ -593,7 +747,7 @@ mod tests {
         let batch = DetectorBatch {
             job: scan,
             detector: Detector::Capture,
-            version: 1,
+            version: 2,
             game: game.game.id.clone(),
             file: Some("fixture".into()),
             before: 0,
@@ -621,12 +775,14 @@ mod tests {
 
         // Substitute a detector using the same addressed game and persisted
         // apply path. This version keeps a single candidate from the result.
-        let program: CaptureProgram = |decision| {
-            let mut finding = scanner::capture(decision)?;
+        let program: TacticProgram = |decision, _| {
+            let Some(mut finding) = scanner::capture(decision) else {
+                return Ok(Vec::new());
+            };
             if let Observation::Capture { captures, .. } = &mut finding {
                 captures.truncate(1);
             }
-            Some(finding)
+            Ok(vec![finding])
         };
         let replacement = prepare_capture(
             &db,
@@ -641,7 +797,7 @@ mod tests {
         let parent = db.last_insert_rowid();
         let second = stage(&db, parent, Detector::Capture.job(false))?;
         db.execute(
-            "UPDATE jobs SET status='running',detector_version=2 WHERE id=?1",
+            "UPDATE jobs SET status='running',detector_version=3 WHERE id=?1",
             [second],
         )?;
         seal_detector(&mut db, second, &game.game.id, "replacement")?;
@@ -651,7 +807,7 @@ mod tests {
             &DetectorBatch {
                 job: second,
                 detector: Detector::Capture,
-                version: 2,
+                version: 3,
                 game: game.game.id,
                 file: Some("replacement".into()),
                 before: 0,
@@ -668,7 +824,7 @@ mod tests {
         let lengths = versions
             .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(lengths, [(1, 2), (2, 1)]);
+        assert_eq!(lengths, [(1, 2), (3, 1)]);
         assert_eq!(
             db.query_row("SELECT id,route FROM tactics", [], |row| Ok((
                 row.get(0)?,

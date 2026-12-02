@@ -253,7 +253,11 @@ fn detector_turn(
             job: id,
             detector,
             version,
-            prefixes: db.mismatch_prefixes(&game, version, &findings)?,
+            prefixes: if detector == Detector::Repertoire {
+                db.mismatch_prefixes(&game, version, &findings)?
+            } else {
+                Default::default()
+            },
             game,
             file: Some(file),
             before: job.window_offset,

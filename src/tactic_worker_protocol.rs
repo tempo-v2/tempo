@@ -36,8 +36,24 @@ pub fn status_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("status")
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    #[default]
+    Capture,
+    Fork,
+}
+
+impl FindingKind {
+    fn is_capture(&self) -> bool {
+        *self == Self::Capture
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "FindingKind::is_capture")]
+    pub kind: FindingKind,
     pub game: String,
     pub ply: usize,
     pub token: String,

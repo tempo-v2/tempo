@@ -3,7 +3,7 @@ use crate::{
     catalog::{self, GameTacticQualification},
     chess, db, queue_store,
     tactic_qualification::{self, Decision, Evidence},
-    tactic_worker_protocol::{Failure, Work},
+    tactic_worker_protocol::{Failure, FindingKind, Work},
     writer::Unavailable,
 };
 use anyhow::{Result, ensure};
@@ -27,39 +27,74 @@ struct Candidate {
     work: Work,
     position: String,
     played: String,
-    captures: Vec<String>,
+    roots: Vec<String>,
+    forks: Vec<chess::forks::ForkRoot>,
     result: Option<String>,
 }
 
-fn candidate(db: &Connection, game: &str, ply: usize) -> Result<Option<Candidate>> {
-    let row = db.query_row(
-        "SELECT m.detector_version,q.policy_version,coalesce(m.fen,c.fen),m.position_id,m.played_move,m.captures,q.outcome
-         FROM capture_qualification q JOIN missed_captures m USING(game_id,ply,detector_version)
-         LEFT JOIN tactics t ON t.game_id=m.game_id AND t.game_ply=m.ply
-         LEFT JOIN cards c ON c.id=t.id AND c.source_game_id=m.game_id AND c.source_ply=m.ply
-           AND c.position_id=m.position_id AND c.played_move=m.played_move
-         WHERE q.game_id=?1 AND q.ply=?2",
-        params![game, ply],
-        |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, Option<String>>(2)?,
-            r.get::<_, String>(3)?,r.get::<_, String>(4)?,r.get::<_, String>(5)?,r.get::<_, Option<String>>(6)?)),
-    ).optional()?;
-    let Some((version, policy, fen, position, played, captures, result)) = row else {
+fn table(kind: FindingKind) -> &'static str {
+    match kind {
+        FindingKind::Capture => "capture_qualification",
+        FindingKind::Fork => "fork_findings",
+    }
+}
+
+fn candidate(
+    db: &Connection,
+    kind: FindingKind,
+    game: &str,
+    ply: usize,
+) -> Result<Option<Candidate>> {
+    let sql = match kind {
+        FindingKind::Capture =>
+            "SELECT m.detector_version,q.policy_version,m.fen,m.position_id,m.played_move,m.captures,q.outcome
+             FROM capture_qualification q JOIN missed_captures m USING(game_id,ply,detector_version)
+             WHERE q.game_id=?1 AND q.ply=?2",
+        FindingKind::Fork =>
+            "SELECT detector_version,1,fen,position_id,played_move,roots,outcome
+             FROM fork_findings WHERE game_id=?1 AND ply=?2",
+    };
+    let row = db
+        .query_row(sql, params![game, ply], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })
+        .optional()?;
+    let Some((version, policy, fen, position, played, payload, result)) = row else {
         return Ok(None);
     };
-    let fen = fen.unwrap_or_default();
-    let token = chess::id(&[
-        &db::dataset(db)?,
-        game,
-        &ply.to_string(),
-        &version.to_string(),
-        &policy.to_string(),
-        &fen,
-        &position,
-        &played,
-        &captures,
-    ]);
+    let fen = fen.ok_or_else(|| anyhow::anyhow!("Missing archived tactic position"))?;
+    let dataset = db::dataset(db)?;
+    let version = version.to_string();
+    let policy = policy.to_string();
+    let ordinal = ply.to_string();
+    let identity = [
+        &*dataset, game, &ordinal, &version, &policy, &fen, &position, &played, &payload,
+    ];
+    let (token, roots, forks) = match kind {
+        FindingKind::Capture => (
+            chess::id(&identity),
+            serde_json::from_str(&payload)?,
+            Vec::new(),
+        ),
+        FindingKind::Fork => {
+            let forks: Vec<chess::forks::ForkRoot> = serde_json::from_str(&payload)?;
+            let roots = forks.iter().map(|root| root.movement.clone()).collect();
+            let mut identity = identity.to_vec();
+            identity.push("fork");
+            (chess::id(&identity), roots, forks)
+        }
+    };
     Ok(Some(Candidate {
         work: Work {
+            kind,
             game: game.to_owned(),
             ply,
             token,
@@ -68,24 +103,35 @@ fn candidate(db: &Connection, game: &str, ply: usize) -> Result<Option<Candidate
         },
         position,
         played,
-        captures: serde_json::from_str(&captures)?,
+        roots,
+        forks,
         result,
     }))
 }
 
 pub fn next(db: &Connection, now: i64) -> Result<Option<Work>> {
-    let key: Option<(String, usize)> = db
-        .query_row(
-            "SELECT game_id,ply FROM capture_qualification WHERE outcome IS NULL AND retry_at<=?1
-         ORDER BY retry_at,game_id,ply LIMIT 1",
-            [now],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((game, ply)) = key else {
-        return Ok(None);
+    let head = |kind| -> Result<Option<(i64, String, usize)>> {
+        Ok(db
+            .query_row(
+                &format!(
+                    "SELECT retry_at,game_id,ply FROM {} WHERE outcome IS NULL AND retry_at<=?1
+             ORDER BY retry_at,game_id,ply LIMIT 1",
+                    table(kind)
+                ),
+                [now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
     };
-    Ok(candidate(db, &game, ply)?.map(|candidate| candidate.work))
+    let capture = head(FindingKind::Capture)?;
+    let fork = head(FindingKind::Fork)?;
+    let (kind, key) = match (capture, fork) {
+        (Some(capture), Some(fork)) if fork < capture => (FindingKind::Fork, fork),
+        (Some(capture), _) => (FindingKind::Capture, capture),
+        (None, Some(fork)) => (FindingKind::Fork, fork),
+        (None, None) => return Ok(None),
+    };
+    Ok(candidate(db, kind, &key.1, key.2)?.map(|candidate| candidate.work))
 }
 
 #[derive(Debug)]
@@ -98,7 +144,7 @@ impl std::fmt::Display for StaleWork {
 impl std::error::Error for StaleWork {}
 
 fn addressed(db: &Connection, work: &Work) -> Result<Candidate> {
-    let candidate = candidate(db, &work.game, work.ply)?.ok_or(StaleWork)?;
+    let candidate = candidate(db, work.kind, &work.game, work.ply)?.ok_or(StaleWork)?;
     ensure!(
         work.token == candidate.work.token
             && work.fen == candidate.work.fen
@@ -147,9 +193,12 @@ fn record_retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> 
     let candidate = addressed(tx, work)?;
     if candidate.result.is_none() {
         tx.execute(
-            "UPDATE capture_qualification
+            &format!(
+                "UPDATE {}
              SET retry_at=?3+min(3600,60*(1<<min(failures,6))),failures=failures+1,last_error=?4
              WHERE game_id=?1 AND ply=?2 AND outcome IS NULL AND retry_at<=?3",
+                table(work.kind)
+            ),
             params![
                 work.game,
                 work.ply,
@@ -184,39 +233,45 @@ fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<Str
         chess::legal(&board).contains(&candidate.played),
         "Invalid played move"
     );
-    let decision = tactic_qualification::qualify(&work.fen, &candidate.captures, evidence)
+    let decision = tactic_qualification::qualify(&work.fen, &candidate.roots, evidence)
         .map_err(InvalidEvidence)?;
     let before = tx.total_changes();
     let answer = match decision {
         Decision::Unique(best) if best != candidate.played => Some(best),
         _ => None,
     };
-    let qualification = catalog::qualify_game_tactic(
-        tx,
-        &work.game,
-        work.ply,
-        &work.fen,
-        &candidate.played,
-        answer,
-    )?;
-    let outcome = match qualification {
-        GameTacticQualification::Published => "published",
-        GameTacticQualification::Kept => "kept",
-        GameTacticQualification::Narrowed => "narrowed",
-        GameTacticQualification::Absent | GameTacticQualification::Removed { .. } => {
-            if let GameTacticQualification::Removed { card } = qualification {
-                queue_store::cancel(tx, &card)?;
+    let outcome = match work.kind {
+        FindingKind::Fork => match answer {
+            Some(answer) => {
+                let fork = candidate
+                    .forks
+                    .iter()
+                    .find(|fork| fork.movement == answer)
+                    .expect("qualified fork root");
+                if catalog::discover_game_tactic(
+                    tx,
+                    &work.game,
+                    work.ply,
+                    &work.fen,
+                    &candidate.played,
+                    answer,
+                    fork.piece.label(),
+                )? {
+                    "published"
+                } else {
+                    "kept"
+                }
             }
-            match decision {
-                Decision::EquivalentAlternatives => "equivalent",
-                Decision::BestOutsideCandidates => "best_outside_candidates",
-                Decision::Unique(_) => "played_best",
-            }
-        }
+            None => rejection(decision),
+        },
+        FindingKind::Capture => apply_capture(tx, work, &candidate, decision, answer)?,
     };
     tx.execute(
-        "UPDATE capture_qualification SET outcome=?3,evidence=?4,last_error=NULL
+        &format!(
+            "UPDATE {} SET outcome=?3,evidence=?4,last_error=NULL
          WHERE game_id=?1 AND ply=?2",
+            table(work.kind)
+        ),
         params![
             work.game,
             work.ply,
@@ -226,22 +281,60 @@ fn publish(tx: &Transaction<'_>, work: &Work, evidence: &Evidence) -> Result<Str
     )?;
     ensure!(
         tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
-        "Capture qualification exceeds its transaction row budget"
+        "Tactic qualification exceeds its transaction row budget"
     );
     Ok(outcome.to_owned())
 }
 
+fn rejection(decision: Decision<'_>) -> &'static str {
+    match decision {
+        Decision::EquivalentAlternatives => "equivalent",
+        Decision::BestOutsideCandidates => "best_outside_candidates",
+        Decision::Unique(_) => "played_best",
+    }
+}
+
+fn apply_capture(
+    tx: &Transaction<'_>,
+    work: &Work,
+    candidate: &Candidate,
+    decision: Decision<'_>,
+    answer: Option<&str>,
+) -> Result<&'static str> {
+    let qualification = catalog::qualify_game_tactic(
+        tx,
+        &work.game,
+        work.ply,
+        &work.fen,
+        &candidate.played,
+        answer,
+    )?;
+    Ok(match qualification {
+        GameTacticQualification::Published => "published",
+        GameTacticQualification::Kept => "kept",
+        GameTacticQualification::Narrowed => "narrowed",
+        GameTacticQualification::Absent | GameTacticQualification::Removed { .. } => {
+            if let GameTacticQualification::Removed { card } = qualification {
+                queue_store::cancel(tx, &card)?;
+            }
+            rejection(decision)
+        }
+    })
+}
+
 pub fn status(db: &Connection) -> Result<Value> {
     Ok(db.query_row(
-        "SELECT kept,narrowed,published,removed,rejected_unpublished,unresolved,retrying
-         FROM capture_status WHERE singleton=1",
+        "SELECT kept,narrowed,capture_status.published,removed,rejected_unpublished,capture_status.unresolved,retrying,
+           f.found,f.published,f.unresolved
+         FROM capture_status JOIN fork_status f USING(singleton) WHERE singleton=1",
         [],
         |r| {
             Ok(json!({
                 "kept":r.get::<_,u64>(0)?, "narrowed":r.get::<_,u64>(1)?,
                 "published":r.get::<_,u64>(2)?, "removed":r.get::<_,u64>(3)?,
                 "rejected_unpublished":r.get::<_,u64>(4)?, "unresolved":r.get::<_,u64>(5)?,
-                "retrying":r.get::<_,u64>(6)?
+                "retrying":r.get::<_,u64>(6)?,
+                "forks":{"found":r.get::<_,u64>(7)?, "published":r.get::<_,u64>(8)?, "unresolved":r.get::<_,u64>(9)?}
             }))
         },
     )?)
@@ -276,7 +369,10 @@ pub mod test_support {
 
     pub fn publish_fixture(db: &mut Connection) -> Result<()> {
         let work = next(db, 0)?.unwrap();
-        let best = candidate(db, &work.game, work.ply)?.unwrap().captures[0].clone();
+        let best = candidate(db, work.kind, &work.game, work.ply)?
+            .unwrap()
+            .roots[0]
+            .clone();
         let evidence = fixture_evidence(&work, &best)?;
         db.execute_batch("CREATE TRIGGER fail_publish BEFORE INSERT ON tactics BEGIN SELECT raise(abort,'fixture failure'); END;")?;
         assert!(submit(db, &work, &evidence, test_deadline()).is_err());
@@ -530,11 +626,31 @@ mod tests {
     }
 
     #[test]
+    fn next_work_reads_the_finding_without_catalog_access() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let db = Database::init(&path)?;
+        existing(&db, Some(FEN))?;
+        drop(db);
+        let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+        reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "cards" | "tactics",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert_eq!(next(&reader, 0)?.unwrap().fen, FEN);
+        Ok(())
+    }
+
+    #[test]
     fn narrowing_retains_the_issued_answer_set_and_exact_replay() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
         let mut db = Database::init(&path)?;
-        let id = existing(&db, None)?;
+        let id = existing(&db, Some(FEN))?;
         assert!(crate::queue_store::seed_batch(&mut db)?);
         study_store::issue(&db, Some((&id, "tactic")))?;
         let view = study_store::current(&db)?.unwrap();

@@ -2,6 +2,7 @@ use crate::{chess, game_ir::Mainline};
 use anyhow::Result;
 use pgn_reader::shakmaty::{Chess, Color, Move, Position, san::SanPlus};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Observation {
@@ -11,6 +12,13 @@ pub enum Observation {
         repertoire: String,
         answer_version: String,
         played: String,
+    },
+    Fork {
+        ply: usize,
+        position: String,
+        fen: String,
+        played: String,
+        roots: Vec<chess::forks::ForkRoot>,
     },
     Capture {
         ply: usize,
@@ -77,11 +85,12 @@ pub enum Detector {
     Capture,
 }
 
-pub type CaptureProgram = fn(&Decision) -> Option<Observation>;
+pub type TacticProgram = fn(&Decision, Instant) -> Result<Vec<Observation>>;
 
-pub fn capture_program(version: i64) -> Result<CaptureProgram> {
+pub fn capture_program(version: i64) -> Result<TacticProgram> {
     match version {
-        1 => Ok(capture),
+        1 => Ok(|decision, _| Ok(capture(decision).into_iter().collect())),
+        2 => Ok(tactics),
         _ => anyhow::bail!("unsupported capture detector version"),
     }
 }
@@ -90,7 +99,7 @@ impl Detector {
     pub fn current_version(self) -> i64 {
         match self {
             Self::Repertoire => REPERTOIRE_VERSION,
-            Self::Capture => 1,
+            Self::Capture => 2,
         }
     }
 
@@ -117,7 +126,10 @@ impl Detector {
         matches!(
             (self, observation),
             (Self::Repertoire, Observation::Repertoire { .. })
-                | (Self::Capture, Observation::Capture { .. })
+                | (
+                    Self::Capture,
+                    Observation::Capture { .. } | Observation::Fork { .. }
+                )
         )
     }
 }
@@ -204,4 +216,19 @@ pub fn capture(decision: &Decision) -> Option<Observation> {
         played: decision.uci.clone(),
         captures,
     })
+}
+
+fn tactics(decision: &Decision, deadline: Instant) -> Result<Vec<Observation>> {
+    let mut findings: Vec<_> = capture(decision).into_iter().collect();
+    let roots = chess::forks::roots(&decision.board, deadline)?;
+    if !roots.is_empty() {
+        findings.push(Observation::Fork {
+            ply: decision.ply,
+            position: decision.position.clone(),
+            fen: chess::fen(&decision.board),
+            played: decision.uci.clone(),
+            roots,
+        });
+    }
+    Ok(findings)
 }
