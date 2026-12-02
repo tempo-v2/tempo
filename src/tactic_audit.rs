@@ -1,4 +1,5 @@
-//! Explicit batch inspection of authored publication. No writer capability.
+//! Keyset pages of authored Catalog content, immutable publication and retained
+//! evidence. A page holds its read snapshot only while loading addressed facts.
 use crate::{
     catalog, chess, db, full_line_store, opening_engine, puzzle_repair, tactic_capture,
     tactic_import,
@@ -7,24 +8,30 @@ use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 const PAGE: usize = 16;
-const FIELD_LIMIT: usize = 1024 * 1024;
+const ROUTE_LIMIT: usize = 16 * 1024;
+const PROVENANCE_LIMIT: usize = 4;
 
 struct Saved {
     id: String,
-    color: String,
+    color: Option<String>,
     fen: Option<String>,
     route: Option<String>,
     answers: Option<String>,
+    position: Option<String>,
     source: Option<String>,
-    decision: Option<String>,
+    catalog_binding: bool,
+    active: bool,
     retired: bool,
     publication: Option<full_line_store::CardPublication>,
-    publication_invalid: bool,
+    publication_error: Option<String>,
     expects_capture_publication: bool,
-    repaired: bool,
+    decisions: Vec<(String, Option<String>)>,
+    repair: Option<(String, String)>,
+    repair_verified: bool,
+    repair_error: Option<String>,
 }
 
 pub struct Page {
@@ -35,10 +42,7 @@ pub struct Page {
 }
 
 pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
-    ensure!(
-        after.is_empty() || (after.len() == 64 && after.bytes().all(|b| b.is_ascii_hexdigit())),
-        "Invalid authored puzzle audit cursor."
-    );
+    ensure!(after.len() <= 1024, "Invalid authored puzzle audit cursor.");
     let deadline = std::time::Instant::now() + Duration::from_millis(250);
     db.busy_timeout(Duration::from_millis(100))?;
     db.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
@@ -50,29 +54,39 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
         "Authored puzzle audit requires the current schema."
     );
     let mut statement = tx.prepare(
-        "SELECT t.id,c.color,CASE WHEN length(t.route)<=?2 THEN t.route END,
-                CASE WHEN length(c.answers)<=?2 THEN c.answers END,t.source_url,
-                (SELECT CASE WHEN length(p.decision)<=?2 THEN p.decision END
-                 FROM tactic_import_provenance p WHERE p.card_id=t.id ORDER BY p.decision_id LIMIT 1),
-                t.retired,CASE WHEN length(c.fen)<=256 THEN c.fen END
-         FROM tactics t JOIN cards c ON c.id=t.id
+        "SELECT t.id, CASE WHEN length(c.color)<=8 THEN c.color END,
+                CASE WHEN length(CAST(c.fen AS BLOB))<=256 THEN c.fen END,
+                CASE WHEN length(CAST(t.route AS BLOB))<=?2 THEN t.route END,
+                CASE WHEN length(CAST(c.answers AS BLOB))<=?2 THEN c.answers END,
+                CASE WHEN length(c.position_id)<=64 THEN c.position_id END,
+                CASE WHEN length(CAST(t.source_url AS BLOB))<=4096 THEN t.source_url END,
+                COALESCE(c.kind='tactic' AND c.retired=t.retired AND t.game_ply IS NULL
+                         AND c.source_game_id IS NULL AND c.source_ply IS NULL,0),
+                COALESCE(c.quarantined=0 AND c.retired=0 AND c.opening_retired=0,0),
+                t.retired
+         FROM tactics t LEFT JOIN cards c ON c.id=t.id
          WHERE t.game_id IS NULL AND t.id>?1 ORDER BY t.id LIMIT ?3",
     )?;
     let mut rows = statement
-        .query_map(rusqlite::params![after, FIELD_LIMIT, PAGE + 1], |row| {
+        .query_map(rusqlite::params![after, ROUTE_LIMIT, PAGE + 1], |row| {
             Ok(Saved {
                 id: row.get(0)?,
                 color: row.get(1)?,
-                fen: row.get(7)?,
-                route: row.get(2)?,
-                answers: row.get(3)?,
-                source: row.get(4)?,
-                decision: row.get(5)?,
-                retired: row.get(6)?,
+                fen: row.get(2)?,
+                route: row.get(3)?,
+                answers: row.get(4)?,
+                position: row.get(5)?,
+                source: row.get(6)?,
+                catalog_binding: row.get(7)?,
+                active: row.get(8)?,
+                retired: row.get(9)?,
                 publication: None,
-                publication_invalid: false,
+                publication_error: None,
                 expects_capture_publication: false,
-                repaired: false,
+                decisions: vec![],
+                repair: None,
+                repair_verified: false,
+                repair_error: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -83,29 +97,42 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
         None
     };
     drop(statement);
+    let mut decisions = tx.prepare(
+        "SELECT decision_id, CASE WHEN length(CAST(decision AS BLOB))<=?2 THEN decision END
+         FROM tactic_import_provenance WHERE card_id=?1 ORDER BY decision_id LIMIT ?3",
+    )?;
     for row in &mut rows {
         match full_line_store::card_publication(&tx, &row.id) {
             Ok(publication) => row.publication = publication,
             Err(error)
                 if error.is::<serde_json::Error>()
-                    || matches!(
-                        error.downcast_ref::<rusqlite::Error>(),
-                        Some(rusqlite::Error::InvalidColumnType(..))
-                    ) =>
+                    || error.is::<full_line_store::InvalidCardPublication>() =>
             {
-                row.publication_invalid = true;
+                row.publication_error = Some(error.to_string());
             }
             Err(error) => return Err(error),
         }
-        if let Some(route) = row
-            .route
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-        {
-            row.repaired = puzzle_repair::confirms_destination(&tx, &row.id, &route)?;
+        row.repair = puzzle_repair::audit_mapping(&tx, &row.id)?;
+        if let Some((old, corrected)) = &row.repair {
+            match puzzle_repair::verifies_mapping(&tx, old, corrected) {
+                Ok(verified) => row.repair_verified = verified,
+                Err(error)
+                    if error.is::<serde_json::Error>()
+                        || error.is::<puzzle_repair::InvalidRepairReceipt>() =>
+                {
+                    row.repair_error = Some(error.to_string());
+                }
+                Err(error) => return Err(error),
+            }
         }
         row.expects_capture_publication =
-            row.repaired || tactic_capture::requires_publication(&tx, &row.id)?;
+            row.repair.is_some() || tactic_capture::requires_publication(&tx, &row.id)?;
+        row.decisions = decisions
+            .query_map(
+                rusqlite::params![row.id, tactic_import::MAX_PGN, PROVENANCE_LIMIT + 1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
     }
     Ok(Page {
         dataset,
@@ -115,130 +142,157 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
     })
 }
 
-pub async fn evaluate(page: Page, endpoint: Option<&opening_engine::Endpoint>) -> Value {
-    let mut counts = json!({
-        "verified_solver_first":0, "confirmed_malformed":0, "suspicious_unresolved":0,
-        "unavailable_inconclusive":0
+async fn evaluate_row(
+    saved: &Saved,
+    route: Option<&chess::Route>,
+    answers: Option<&[String]>,
+    endpoint: Option<&opening_engine::Endpoint>,
+) -> (&'static str, Value) {
+    let (Some(route), Some(answers)) = (route, answers) else {
+        let reason = if saved.route.is_none() || saved.answers.is_none() {
+            "The authored route or answers are missing or exceed the field byte limit."
+        } else {
+            "The authored route or answers could not be decoded."
+        };
+        return ("structural_invalid", json!({"reason":reason}));
+    };
+    let catalog_matches = saved.catalog_binding
+        && chess::position(&route.fen).ok().is_some_and(|board| {
+            saved.fen.as_deref() == Some(chess::fen(&board).as_str())
+                && saved.color.as_deref() == Some(chess::color_name(board.turn()))
+                && saved.position.as_deref() == Some(chess::position_id(&board).as_str())
+        })
+        && chess::validate_solver_route(route.clone()).is_ok_and(|canonical| canonical == *route)
+        && catalog::prepare_tactic(catalog::TacticInput {
+            name: "Audit",
+            route,
+            answers,
+            source: None,
+        })
+        .is_ok_and(|plan| plan.id() == saved.id);
+    let exact_capture = saved.publication.as_ref().is_some_and(|entry| {
+        entry.puzzle == format!("capture:{}", saved.id)
+            && entry.version == "1"
+            && entry.route == *route
     });
+    let publication_matches = saved.publication_error.is_none()
+        && if saved.expects_capture_publication {
+            exact_capture
+        } else {
+            saved
+                .publication
+                .as_ref()
+                .is_none_or(|entry| entry.route == *route)
+        };
+    if !catalog_matches || !publication_matches {
+        return (
+            "structural_invalid",
+            json!({
+                "reason": if !catalog_matches { "The catalog card does not match its legal authored identity." }
+                    else { "The immutable published route is missing, unreadable or differs from the catalog binding." },
+            }),
+        );
+    }
+    if exact_capture && puzzle_repair::confirms(&saved.id, route) {
+        let repaired = saved.retired && saved.repair_verified;
+        return (
+            if repaired {
+                "retired_confirmed_original"
+            } else {
+                "strong_setup_mismatch"
+            },
+            json!({"policy":"exact-incident-repair-v1","whole_route_legal":true}),
+        );
+    }
+    if saved.repair_verified && exact_capture {
+        return (
+            "verified_retained_repair",
+            json!({
+                "policy":"exact-incident-repair-v1","whole_route_legal":true,
+                "whole_solution_engine_checked":false,
+            }),
+        );
+    }
+    if saved.repair.is_some() && !saved.repair_verified {
+        return (
+            "structural_invalid",
+            json!({
+                "reason":"The recorded repair disagrees with the current original or destination.",
+                "whole_route_legal":true,
+            }),
+        );
+    }
+    for (id, decision) in saved.decisions.iter().take(PROVENANCE_LIMIT) {
+        let Some(decision) = decision.as_deref().and_then(|decision| {
+            tactic_import::matches_retained_decision(
+                &saved.id,
+                route,
+                answers,
+                saved.color.as_deref().unwrap_or_default(),
+                id,
+                decision,
+            )
+        }) else {
+            continue;
+        };
+        return (
+            "verified_retained_provenance",
+            json!({
+                "policy":decision["policy"],"decision_id":id,"evidence":decision["evidence"],
+                "start":decision["start"],"whole_route_legal":true,"whole_solution_engine_checked":false,
+            }),
+        );
+    }
+    let detail = match tactic_import::audit_route(route, answers, endpoint).await {
+        Ok(detail) => detail,
+        Err(error) => return ("structural_invalid", json!({"reason":error.to_string()})),
+    };
+    let status = match detail["verdict"].as_str() {
+        Some("verified") => "verified_fresh_engine",
+        Some("setup_mismatch") => "strong_setup_mismatch",
+        Some("invalid_solution") => "structural_invalid",
+        _ if detail["current_solver_checkmated"] == true => "strong_setup_mismatch",
+        _ if !detail["engine_outcome"].is_null() => "engine_inconclusive",
+        _ => "ambiguous",
+    };
+    (status, detail)
+}
+
+pub async fn evaluate(page: Page, endpoint: Option<&opening_engine::Endpoint>) -> Value {
+    let mut counts = BTreeMap::new();
     let mut puzzles = Vec::with_capacity(page.rows.len());
     for saved in page.rows {
-        let provenance = saved
-            .decision
-            .as_deref()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok());
-        let decoded = saved
+        let route: Option<chess::Route> = saved
             .route
             .as_deref()
-            .zip(saved.answers.as_deref())
-            .and_then(|(route, answers)| {
-                Some((
-                    serde_json::from_str::<chess::Route>(route).ok()?,
-                    serde_json::from_str::<Vec<String>>(answers).ok()?,
-                ))
-            });
-        let (status, detail) = match decoded {
-            Some((route, answers)) => {
-                let catalog_matches = chess::position(&route.fen).ok().is_some_and(|board| {
-                    saved.fen.as_deref() == Some(chess::fen(&board).as_str())
-                        && saved.color == chess::color_name(board.turn())
-                }) && catalog::prepare_tactic(catalog::TacticInput {
-                    name: "Audit",
-                    route: &route,
-                    answers: &answers,
-                    source: None,
-                })
-                .is_ok_and(|plan| plan.id() == saved.id);
-                let publication_matches = !saved.publication_invalid
-                    && if saved.expects_capture_publication {
-                        saved.publication.as_ref().is_some_and(|entry| {
-                            entry.puzzle == format!("capture:{}", saved.id)
-                                && entry.version == "1"
-                                && entry.route == route
-                        })
-                    } else {
-                        saved
-                            .publication
-                            .as_ref()
-                            .is_none_or(|entry| entry.route == route)
-                    };
-                if !catalog_matches || !publication_matches {
-                    counts["suspicious_unresolved"] =
-                        json!(counts["suspicious_unresolved"].as_u64().unwrap_or_default() + 1);
-                    puzzles.push(report_row(saved, provenance.is_some(), "suspicious_unresolved", json!({
-                        "verdict":"invalid_solution", "current":route,
-                        "reason": if !catalog_matches { "The catalog card does not match its legal authored identity." }
-                            else { "The immutable published route is missing, unreadable or differs from the catalog binding." },
-                    })));
-                    continue;
-                }
-                let confirmed = saved.publication.as_ref().is_some_and(|published| {
-                    published.puzzle == format!("capture:{}", saved.id)
-                        && published.version == "1"
-                        && published.route == route
-                }) && puzzle_repair::confirms(&saved.id, &route);
-                let saved_evidence = provenance.as_ref().filter(|decision| {
-                    decision["normalized_id"] == saved.id
-                        && decision["solver_start_verified"] == true
-                        && decision["start"]["fen"] == route.fen
-                        && decision["start"]["solver"] == saved.color
-                        && route
-                            .moves
-                            .first()
-                            .is_some_and(|first| decision["start"]["move_uci"] == *first)
-                });
-                let detail = if saved.repaired
-                    && saved
-                        .publication
-                        .as_ref()
-                        .is_some_and(|publication| publication.route == route)
-                {
-                    json!({"verdict":"verified", "policy":"exact-incident-repair-v1",
-                        "current":{"fen":route.fen,"solver":saved.color,"move_uci":route.moves.first()},
-                        "whole_route_legal":true, "whole_solution_engine_checked":false, "evidence":[]})
-                } else if let Some(evidence) = saved_evidence {
-                    json!({"verdict":"verified", "current":evidence["start"],
-                        "evidence":evidence["evidence"], "policy":evidence["policy"]})
-                } else {
-                    tactic_import::audit_route(&route, &answers, endpoint).await.unwrap_or_else(|error| {
-                        json!({"verdict":"invalid_solution", "reason":error.to_string()})
-                    })
-                };
-                let status = if confirmed {
-                    "confirmed_malformed"
-                } else if detail["current_solver_checkmated"] == true
-                    || matches!(
-                        detail["verdict"].as_str(),
-                        Some("setup_mismatch" | "invalid_solution")
-                    )
-                {
-                    "suspicious_unresolved"
-                } else if detail["verdict"] == "verified" {
-                    "verified_solver_first"
-                } else {
-                    "unavailable_inconclusive"
-                };
-                (status, detail)
-            }
-            None => (
-                "unavailable_inconclusive",
-                json!({"reason":"Saved route or answers exceed the audit limit or could not be decoded."}),
-            ),
-        };
-        counts[status] = json!(counts[status].as_u64().unwrap_or_default() + 1);
-        puzzles.push(report_row(saved, provenance.is_some(), status, detail));
+            .and_then(|text| serde_json::from_str(text).ok());
+        let answers: Option<Vec<String>> = saved
+            .answers
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok());
+        let (status, detail) =
+            evaluate_row(&saved, route.as_ref(), answers.as_deref(), endpoint).await;
+        *counts.entry(status).or_insert(0) += 1;
+        puzzles.push(json!({
+            "card_id":saved.id, "solver":saved.color, "active":saved.active, "retired":saved.retired,
+            "status":status, "route":route, "first_answer":route.as_ref().and_then(|r| r.moves.first()),
+            "accepted_answers":answers, "published":saved.publication.map(|p| json!({"key":p.puzzle,"version":p.version})),
+            "publication_error":saved.publication_error, "source_url":saved.source,
+            "repair_error":saved.repair_error,
+            "provenance":saved.decisions.iter().take(PROVENANCE_LIMIT).map(|(id, text)| {
+                let summary = text.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok());
+                json!({"decision_id":id,"policy":summary.as_ref().and_then(|s| s["policy"].as_str()),
+                    "readable":summary.is_some()})
+            }).collect::<Vec<_>>(),
+            "provenance_limit_reached":saved.decisions.len() > PROVENANCE_LIMIT,
+            "repair": saved.repair.map(|(old, corrected)| json!({
+                "original":old, "corrected":corrected, "verified":saved.repair_verified,
+            })),
+            "verification":detail,
+        }));
     }
     json!({"dataset":page.dataset,"schema":page.schema,"next":page.next,"counts":counts,"puzzles":puzzles})
 }
-
-fn report_row(saved: Saved, provenance: bool, status: &str, detail: Value) -> Value {
-    json!({
-        "card_id":saved.id, "solver":saved.color, "retired":saved.retired, "status":status,
-        "published":saved.publication.map(|published| json!({"key":published.puzzle,"version":published.version})),
-        "source_url":saved.source, "import_provenance_available":provenance,
-        "verification":detail
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,14 +306,25 @@ mod tests {
         let path = directory.path().join("audit.sqlite3");
         let mut db = Database::init(&path)?;
         let mut imported = Vec::new();
-        for (number, pgn) in [(1, "1. e4 *"), (2, "1. d4 *")] {
+        for (number, pgn) in [(1, "1. e4 e5 *"), (2, "1. d4 d5 *")] {
             let command = tactic_capture::Command::<tactic_import::Input> {
                 dataset: db::dataset(&db)?,
                 request: format!("00000000-0000-4000-8000-{number:012}"),
                 input: serde_json::from_value(json!({"pgn":pgn}))?,
             };
             let key = command.key("capture-pgn-v1")?;
-            let prepared = tactic_import::fixture(command.input)?;
+            let source = chess::parse_tactic_pgn(pgn)?.main;
+            let route = chess::Route {
+                fen: chess::fen(&chess::board_at(&source, 1)?),
+                moves: source.moves[1..].to_vec(),
+            };
+            let prepared = tactic_import::prepare_lichess_provider(
+                "Fixture",
+                &route,
+                &source,
+                "https://lichess.org/training/Ab123".into(),
+                &command.request,
+            )?;
             let reply = key.apply(&mut db, &prepared)?;
             imported.push(reply["id"].as_str().unwrap().to_owned());
         }
@@ -269,20 +334,60 @@ mod tests {
                 params![replacement, format!("capture:{}", imported[0])],
             )?;
             let report = evaluate(load(&mut Database::read(&path)?, "")?, None).await;
-            assert_eq!(report["counts"]["verified_solver_first"], 1);
-            assert_eq!(report["counts"]["suspicious_unresolved"], 1);
+            assert_eq!(report["counts"]["verified_retained_provenance"], 1);
+            assert_eq!(report["counts"]["structural_invalid"], 1);
             let rows = report["puzzles"].as_array().unwrap();
             assert_eq!(rows.len(), 2);
             let damaged = rows
                 .iter()
                 .find(|row| row["card_id"] == imported[0])
                 .unwrap();
-            assert_eq!(damaged["status"], "suspicious_unresolved");
+            assert_eq!(damaged["status"], "structural_invalid");
         }
+        db.execute(
+            "UPDATE lichess_versions SET moves=?1 WHERE puzzle=?2",
+            params![
+                format!("[\"{}\"]", "x".repeat(20_000)),
+                format!("capture:{}", imported[0])
+            ],
+        )?;
+        let report = evaluate(load(&mut Database::read(&path)?, "")?, None).await;
+        assert_eq!(report["counts"]["verified_retained_provenance"], 1);
+        assert_eq!(report["counts"]["structural_invalid"], 1);
+
         db.execute("DELETE FROM lichess_cards WHERE card=?1", [&imported[0]])?;
         let report = evaluate(load(&mut Database::read(&path)?, "")?, None).await;
-        assert_eq!(report["counts"]["verified_solver_first"], 1);
-        assert_eq!(report["counts"]["suspicious_unresolved"], 1);
+        assert_eq!(report["counts"]["verified_retained_provenance"], 1);
+        assert_eq!(report["counts"]["structural_invalid"], 1);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_and_retained_evidence_cover_later_plies() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("audit.sqlite3");
+        let mut db = Database::init(&path)?;
+        let prepared =
+            tactic_import::fixture(serde_json::from_value(json!({"pgn":"1. e4 e5 2. Nf3 *"}))?)?;
+        let import = tactic_import::apply_authored(&mut db, &prepared)?;
+        // Keep the first answer legal and corrupt a later ply.
+        let route = serde_json::to_string(&chess::Route {
+            fen: import.route.fen,
+            moves: vec!["e2e4".into(), "e7e5".into(), "g1g8".into()],
+        })?;
+        db.execute(
+            "UPDATE tactics SET route=?1 WHERE id=?2",
+            params![route, import.id],
+        )?;
+        let report = evaluate(load(&mut Database::read(&path)?, "")?, None).await;
+        assert_eq!(report["puzzles"][0]["first_answer"], "e2e4");
+        assert_eq!(report["puzzles"][0]["status"], "structural_invalid");
+
+        // The authored population is keyed by tactics, including unbound rows.
+        db.execute("PRAGMA foreign_keys=OFF", [])?;
+        db.execute("DELETE FROM cards WHERE id=?1", [&import.id])?;
+        let report = evaluate(load(&mut Database::read(&path)?, "")?, None).await;
+        assert_eq!(report["puzzles"][0]["card_id"], import.id);
+        assert_eq!(report["puzzles"][0]["status"], "structural_invalid");
         Ok(())
     }
 }

@@ -73,6 +73,15 @@ retries, making it suitable for a separately managed LaunchAgent. One worker
 per database takes one engine request at a time. If the companion is stopped,
 Games import and Study continue and new capture candidates remain pending.
 
+The engine socket permits two concurrent handshakes or requests and one
+physical engine admission. Discovering available generated work uses the
+server's read-only endpoint before acquiring that admission. Overload can
+reject a socket before reading its request. The accept loop uses one inline
+response with a 25 ms delivery deadline. It writes the typed Busy frame and
+closes the write side within that budget, or drops the socket on transport
+failure. The client recognizes a complete Busy frame even when the early
+close races its request write.
+
 Tempo compares every legal root at depth 10. The best move must be a detector
 candidate and have no equivalent alternative within 30 centipawns, inclusive.
 Moves preserving the same forced mate count as equivalent across mate distances.

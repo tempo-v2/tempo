@@ -786,6 +786,16 @@ fn prepare_catalog(
     })
 }
 
+fn provider_route_matches(route: &chess::Route, original: &chess::Route) -> Result<bool> {
+    let Some((setup, solution)) = original.moves.split_first() else {
+        return Ok(false);
+    };
+    let mut before = chess::position(&original.fen)?;
+    let setup = chess::parse_move(&before, setup)?;
+    before.play_unchecked(setup);
+    Ok(solution == route.moves && chess::fen(&before) == route.fen)
+}
+
 /// The official structured provider supplies a checked setup ply and the complete
 /// solver route. Its verification claim is structural and has zero engine coverage.
 pub fn prepare_lichess_provider(
@@ -796,11 +806,16 @@ pub fn prepare_lichess_provider(
     capture_request: &str,
 ) -> Result<Prepared> {
     ensure!(
+        provider_route_matches(route, original)?,
+        "Provider provenance does not match its normalized route."
+    );
+    let first = route.moves.first().context("Missing provider solution")?;
+    ensure!(
         !solver_mated(route)?,
         "The Lichess route checkmates its solver."
     );
     Prepared::new(
-        prepare_catalog(name, route, &route.moves[..1])?,
+        prepare_catalog(name, route, std::slice::from_ref(first))?,
         Some(source_url),
         json!({
             "verdict": Verdict::Verified, "policy": "lichess-provider-start-v1",
@@ -813,6 +828,72 @@ pub fn prepare_lichess_provider(
         }),
         Some(capture_request),
     )
+}
+
+/// Reconstruct the exact normalized publication from a retained import decision.
+pub(crate) fn matches_retained_decision(
+    id: &str,
+    route: &chess::Route,
+    answers: &[String],
+    solver: &str,
+    decision_id: &str,
+    encoded: &str,
+) -> Option<Value> {
+    if blake3::hash(encoded.as_bytes()).to_hex().as_str() != decision_id {
+        return None;
+    }
+    let decision: Value = serde_json::from_str(encoded).ok()?;
+    let policy = decision["policy"].as_str()?;
+    let original: chess::Route = serde_json::from_value(decision["original_route"].clone()).ok()?;
+    let setup = match decision["applied_setup"].as_u64()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let matches = match policy {
+        POLICY => {
+            let format = decision["explicit_format"]
+                .as_str()
+                .unwrap_or(decision["detected_format"].as_str()?);
+            // Legacy generic imports may have a backlink with a provider format.
+            // Try both actual ingress representations and require exact answers below.
+            let branches =
+                serde_json::from_value::<Vec<chess::Route>>(decision["original_branches"].clone())
+                    .ok()?;
+            let matches = |branches| {
+                interpretation(&original, branches, setup)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|candidate| {
+                        candidate.route == *route
+                            && candidate.answers == answers
+                            && !candidate.solver_mated
+                    })
+            };
+            matches(&branches) || (format == "lichess_pgn" && matches(&[]))
+        }
+        "lichess-provider-start-v1" if setup => {
+            provider_route_matches(route, &original).ok()?
+                && route
+                    .moves
+                    .first()
+                    .is_some_and(|first| answers == std::slice::from_ref(first))
+                && !solver_mated(route).ok()?
+        }
+        _ => return None,
+    };
+    (matches
+        && decision["normalized_id"] == id
+        && decision["verdict"] == "verified"
+        && decision["solver_start_verified"] == true
+        && decision["whole_route_legal"] == true
+        && decision["start"]["fen"] == route.fen
+        && decision["start"]["solver"] == solver
+        && route
+            .moves
+            .first()
+            .is_some_and(|first| decision["start"]["move_uci"] == *first))
+    .then_some(decision)
 }
 
 pub async fn audit_route(
@@ -849,15 +930,29 @@ pub async fn audit_route(
     let deadline = Instant::now() + VERIFICATION_TIME;
     let mut evidence = [None, None];
     let mut failure = None;
+    let mut engine_outcome = None;
     for (start, slot) in [Some(&parsed.h0), parsed.h1.as_ref()]
         .into_iter()
         .zip(&mut evidence)
     {
         let Some(start) = start else { break };
         let reply = opening_engine::quick_roots(endpoint, start.route.fen.clone(), deadline).await;
+        let outcome = match &reply {
+            wire::QuickRootsReply::Busy {} => "busy",
+            wire::QuickRootsReply::TimedOut {} => "timeout",
+            wire::QuickRootsReply::Unavailable {} => "unavailable",
+            wire::QuickRootsReply::Malformed {} => "malformed",
+            wire::QuickRootsReply::Invalid {} => "invalid",
+            wire::QuickRootsReply::Incomplete {} => "incomplete",
+            wire::QuickRootsReply::Evaluated { depth, .. } if *depth < wire::QUICK_MIN_DEPTH => {
+                "shallow"
+            }
+            wire::QuickRootsReply::Evaluated { .. } => "incomplete_comparison",
+        };
         match coverage(start, reply) {
             Ok(result) => *slot = Some(result),
             Err(error) => {
+                engine_outcome = Some(outcome);
                 failure = Some(error);
                 break;
             }
@@ -867,7 +962,7 @@ pub async fn audit_route(
         "policy": POLICY, "whole_route_legal": true, "whole_solution_engine_checked": false,
         "current": parsed.h0.start, "current_solver_checkmated": parsed.h0.solver_mated,
         "alternative": parsed.h1.as_ref().map(|start| &start.start),
-        "evidence": evidence,
+        "evidence": evidence, "engine_outcome": engine_outcome,
     });
     let mut report = report;
     match failure.map_or_else(|| parsed.decide(evidence), Err) {
@@ -928,6 +1023,29 @@ mod tests {
                 lines,
             },
         )?)
+    }
+
+    #[test]
+    fn provider_start_provenance_must_match_the_entire_published_route() -> Result<()> {
+        let source = chess::parse_tactic_pgn("1. e4 e5 2. Nf3 Nc6 *")?.main;
+        let corrected = chess::Route {
+            fen: chess::fen(&chess::board_at(&source, 1)?),
+            moves: source.moves[1..].to_vec(),
+        };
+        let prepare = |route: &chess::Route| {
+            prepare_lichess_provider(
+                "Provider puzzle",
+                route,
+                &source,
+                "https://lichess.org/training/Ab123".into(),
+                "00000000-0000-4000-8000-000000000001",
+            )
+        };
+        assert!(prepare(&corrected).is_ok());
+        let mut wrong = corrected;
+        wrong.moves[2] = "g8f6".into();
+        assert!(prepare(&wrong).is_err());
+        Ok(())
     }
 
     #[test]
