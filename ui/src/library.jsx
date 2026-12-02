@@ -1,3 +1,4 @@
+import { useBoardDetails } from "./exercise_layout.jsx";
 import { EditOpening, deliverLineEdit, usePendingLineEdit } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
@@ -302,6 +303,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setError("");
     setEditing(line);
   }
+  const { desktop, ref: details } = useBoardDetails(opening?.id ?? creating);
+  const [controlsTarget, setControlsTarget] = useState(null);
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     onReload={() => { setEditing(null); setOpening(null); list.load(); }}
     onSaved={updated => {
@@ -313,6 +316,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       setSavedRevision(revision => revision + 1);
       onSaved();
     }} />;
+  const hasBoard = Boolean(opening || creating);
   const showGameDraft = uncoveredReply && creating && !opening;
   const savedLines = <section aria-label="Saved repertoire lines" className="saved-repertoire-lines">
     <h2>Saved repertoire lines</h2>
@@ -328,79 +332,84 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     </li>)}</ul>
     <More list={list} />
   </section>;
+  const draftControls = <div className="controls">
+    <button disabled={draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
+    <button onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new"); setNotice(""); }}>Start over</button>
+    <span>{draft.moves.length - draft.start_at} continuation plies</span>
+  </div>;
   return <section aria-label="Openings"><h1>Openings</h1>
-    {!showGameDraft && savedLines}
-    {showGameDraft && <h2 tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
-    {(opening || creating) && <div className="split">
-      <div>
-        {opening ? <><h2>{opening.name}</h2>
-          <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly} />
-          <div className="controls">
-            <button className="primary" disabled={Boolean(pendingEdit)} onClick={() => openEditor(opening)}>Edit line</button>
-            <button onClick={() => addLine(opening)}>Add a line</button>
-            <button onClick={() => addLine(opening, ply)}>Branch here</button>
-          </div>
-        </> : <>
-          <ChessBoard game={game} legal={legal} orientation={color} identity="opening-editor"
-            onRejectedMove={() => sounds.play("illegal")}
-            onMove={appendMove} />
-          <div className="controls">
-            <button disabled={draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
-            <button onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new"); setNotice(""); }}>Start over</button>
-            <span>{draft.moves.length - draft.start_at} continuation plies</span>
-          </div>
-        </>}
+    <div className={hasBoard ? "split openings-layout" : undefined}>
+      <div className="openings-board" hidden={!hasBoard}>
+        {opening ? <>{!desktop && <h2>{opening.name}</h2>}
+          <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly}
+            controlsTarget={controlsTarget}>
+            <div className="controls">
+              <button className="primary" disabled={Boolean(pendingEdit)} onClick={() => openEditor(opening)}>Edit line</button>
+              <button onClick={() => addLine(opening)}>Add a line</button>
+              <button onClick={() => addLine(opening, ply)}>Branch here</button>
+            </div>
+          </Replay>
+        </> : creating && <ChessBoard game={game} legal={legal} orientation={color} identity="opening-editor"
+          promotionTarget={controlsTarget}
+          onRejectedMove={() => sounds.play("illegal")}
+          onMove={appendMove} />}
       </div>
-      <div>
-        {!opening && <form onSubmit={save}>
-          <label>Repertoire<select required value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
-            const next = e.target.value;
-            const entry = choices.find((item) => choiceKey(item) === next);
-            setReplyConflict(null);
-            setError("");
-            setDestination(next === "new" ? "new" : entry ?? null);
-            if (entry) setColor(entry.color);
-          }}>
-            <option value="" disabled>Choose a repertoire</option>
-            {choices.map((entry) => <option key={choiceKey(entry)} value={choiceKey(entry)}>{entry.example_line} ({entry.color})</option>)}
-            <option value="new">New repertoire</option>
-          </select></label>
-          {repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
-          {(moreRepertoires || repertoireFailure) && <button type="button" disabled={loadingRepertoires}
-            onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
-            {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}
-          </button>}
-          {saveDestination && !busy && <SimilarMoves
-            key={JSON.stringify([draft, saveDestination.id, saveDestination.color, savedRevision])}
-            game={game} repertoire={saveDestination} onUse={appendMove} />}
-          <label>{saveDestination ? "Line name (required)" : "Opening name (required)"}
-            <input required maxLength={160} value={name} onChange={(e) => setName(e.target.value)} />
-          </label>
-          <label>Practice color<select disabled={Boolean(saveDestination)} value={color} onChange={(e) => setColor(e.target.value)}>
-            <option value="white">White</option><option value="black">Black</option>
-          </select></label>
-          {saveDestination && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
-          {draft.moves.length <= draft.start_at && <p>{showGameDraft
-            ? "Play your reply on the board or choose a move from similar positions."
-            : "Play a move on the board or use moves from a PGN to start the line."}</p>}
-          <button className="primary" disabled={busy || !destination || draft.moves.length <= draft.start_at}>
-            {saveDestination ? "Add line" : "Save opening"}
-          </button>
-        </form>}
-        {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
-        {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
-        <details><summary>Start from PGN or FEN</summary>
-          <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
-          <label>Upload opening PGN<input type="file" accept=".pgn,text/plain" onChange={readStartingFile} /></label>
-          <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
-          <button disabled={!startingText.trim()} onClick={() => chooseStart(true)}>Use these moves as the line</button>
-        </details>
-
+      <div className="openings-details" ref={details} tabIndex={desktop && hasBoard ? 0 : undefined}
+        role="region" aria-label="Opening details">
+        {desktop && opening && <h2>{opening.name}</h2>}
+        {showGameDraft && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
+        <div className="openings-controls" hidden={!hasBoard}>
+          <div ref={setControlsTarget} />
+          {!opening && draftControls}
+          {!opening && <form onSubmit={save}>
+            <label>Repertoire<select required value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
+              const next = e.target.value;
+              const entry = choices.find((item) => choiceKey(item) === next);
+              setReplyConflict(null);
+              setError("");
+              setDestination(next === "new" ? "new" : entry ?? null);
+              if (entry) setColor(entry.color);
+            }}>
+              <option value="" disabled>Choose a repertoire</option>
+              {choices.map((entry) => <option key={choiceKey(entry)} value={choiceKey(entry)}>{entry.example_line} ({entry.color})</option>)}
+              <option value="new">New repertoire</option>
+            </select></label>
+            {repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
+            {(moreRepertoires || repertoireFailure) && <button type="button" disabled={loadingRepertoires}
+              onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
+              {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}
+            </button>}
+            {saveDestination && !busy && <SimilarMoves
+              key={JSON.stringify([draft, saveDestination.id, saveDestination.color, savedRevision])}
+              game={game} repertoire={saveDestination} onUse={appendMove} />}
+            <label>{saveDestination ? "Line name (required)" : "Opening name (required)"}
+              <input required maxLength={160} value={name} onChange={(e) => setName(e.target.value)} />
+            </label>
+            <label>Practice color<select disabled={Boolean(saveDestination)} value={color} onChange={(e) => setColor(e.target.value)}>
+              <option value="white">White</option><option value="black">Black</option>
+            </select></label>
+            {saveDestination && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
+            {draft.moves.length <= draft.start_at && <p>{showGameDraft
+              ? "Play your reply on the board or choose a move from similar positions."
+              : "Play a move on the board or use moves from a PGN to start the line."}</p>}
+            <button className="primary" disabled={busy || !destination || draft.moves.length <= draft.start_at}>
+              {saveDestination ? "Add line" : "Save opening"}
+            </button>
+          </form>}
+          {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
+          {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
+          <details><summary>Start from PGN or FEN</summary>
+            <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
+            <label>Upload opening PGN<input type="file" accept=".pgn,text/plain" onChange={readStartingFile} /></label>
+            <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
+            <button disabled={!startingText.trim()} onClick={() => chooseStart(true)}>Use these moves as the line</button>
+          </details>
+        </div>
+        {savedLines}
+        {notice && <p role="status">{notice}</p>}
+        {error && <p className="error" role="alert">{error}</p>}
       </div>
-    </div>}
-    {notice && <p role="status">{notice}</p>}
-    {error && <p className="error" role="alert">{error}</p>}
-    {showGameDraft && savedLines}
+    </div>
   </section>;
 }
 
@@ -429,6 +438,8 @@ export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, 
 function TacticLibrary({ openGame, sounds, captured }) {
   const list = useList("tactics");
   const [problem, setProblem] = useState(captured);
+  const { desktop, ref: details } = useBoardDetails(problem?.id);
+  const [controlsTarget, setControlsTarget] = useState(null);
   const [ply, setPly] = useState(0);
   const load = list.load;
   const lastCapture = useRef(captured);
@@ -443,14 +454,18 @@ function TacticLibrary({ openGame, sounds, captured }) {
   return <section aria-label="Puzzle library">
     <div className="split">
       <div>{problem && <>
-        <h2>{problem.name}</h2>
-        <Replay sounds={sounds} route={problem.route} color={position(problem.route, 0).turn() === "w" ? "white" : "black"} ply={ply} onPly={setPly} />
-        {problem.source_url && <a href={problem.source_url} target="_blank" rel="noreferrer">
-          {problem.source_url.startsWith("https://lichess.org/") ? "Open on Lichess" : "Open on Chess.com"}
-        </a>}
-        {openGame && problem.source_game && <button onClick={() => openGame(problem.source_game, problem.source_ply)}>View source game</button>}
+        {!desktop && <h2>{problem.name}</h2>}
+        <Replay sounds={sounds} route={problem.route} color={position(problem.route, 0).turn() === "w" ? "white" : "black"} ply={ply} onPly={setPly}
+          controlsTarget={controlsTarget}>
+          {problem.source_url && <a href={problem.source_url} target="_blank" rel="noreferrer">
+            {problem.source_url.startsWith("https://lichess.org/") ? "Open on Lichess" : "Open on Chess.com"}
+          </a>}
+          {openGame && problem.source_game && <button onClick={() => openGame(problem.source_game, problem.source_ply)}>View source game</button>}
+        </Replay>
       </>}</div>
-      <div>
+      <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Puzzle details">
+        {desktop && problem && <h2>{problem.name}</h2>}
+        {problem && <div ref={setControlsTarget} />}
         <h2>Puzzle library</h2>
         {!list.rows.length && <p>No puzzles saved yet.</p>}
         <ul className="items">{list.rows.map((row) => <li key={row.id}>
