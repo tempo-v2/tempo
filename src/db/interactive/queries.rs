@@ -153,9 +153,20 @@ query!(
     GamesArchive,
     |db, after| games::archive(db, &after, 50)
 );
-query!(read_game, String, games::Replay, GameReplay, |db, id| {
-    games::replay(db, &id)
-});
+query!(
+    fork_review,
+    games::fork_review::Filter,
+    games::fork_review::Page,
+    ForkReview,
+    games::fork_review::browse
+);
+query!(
+    read_game,
+    (String, games::ReplayQuery),
+    games::Replay,
+    GameReplay,
+    |db, (id, query)| games::replay(db, &id, query)
+);
 query!(
     feedback_repertoires,
     (String, game_feedback::ChoicesQuery),

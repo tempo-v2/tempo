@@ -71,6 +71,7 @@ pub enum Reader {
     RepertoireReviewPair,
     RepertoireReviewPreview,
     RepertoireReviewSave,
+    ForkReview,
     GameOpeningReview,
     OpeningEditStatus,
 }

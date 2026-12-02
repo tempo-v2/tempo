@@ -3,7 +3,7 @@ use std::time::Instant;
 use crate::{
     catalog, chess,
     game_feedback::{self, Admission, Pair},
-    games::{self, Acceptance, Candidate},
+    games::{self, Acceptance, Candidate, ImportSource},
     job_store,
     scanner::{self, Detector, Observation, TacticProgram},
 };
@@ -51,16 +51,17 @@ fn enqueue(db: &Connection, parent: i64, operation: &str, game: &str) -> Result<
 pub fn archive_staged_record(
     db: &mut Connection,
     game: &Candidate,
+    source: ImportSource,
     job: i64,
     offset: u64,
 ) -> Result<()> {
-    archive_game(db, game, job, |tx, rejected| {
+    archive_game(db, game, source, job, |tx, rejected| {
         job_store::staged_record(tx, job, offset, rejected)
     })
 }
 
 pub fn archive_upload(db: &mut Connection, game: &Candidate, job: i64, offset: u64) -> Result<()> {
-    archive_game(db, game, job, |tx, rejected| {
+    archive_game(db, game, ImportSource::Pgn, job, |tx, rejected| {
         job_store::yield_turn(tx, job, Some(&offset.to_string()), usize::from(rejected))
     })
 }
@@ -68,6 +69,7 @@ pub fn archive_upload(db: &mut Connection, game: &Candidate, job: i64, offset: u
 fn archive_game(
     db: &mut Connection,
     game: &Candidate,
+    source: ImportSource,
     job: i64,
     checkpoint: impl FnOnce(&rusqlite::Transaction<'_>, bool) -> Result<()>,
 ) -> Result<()> {
@@ -81,6 +83,7 @@ fn archive_game(
             return Ok(());
         }
     };
+    games::record_import(&tx, &game_id, game, source)?;
     if tx.execute(
         "INSERT OR IGNORE INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)",
         params![job, game_id],
@@ -537,6 +540,7 @@ mod tests {
         db.execute_batch(include_str!("game_feedback.sql"))?;
         db.execute_batch(include_str!("fork_findings.sql"))?;
         db.execute_batch(include_str!("archived_capture_positions.sql"))?;
+        db.execute_batch(include_str!("fork_review.sql"))?;
         db.execute("INSERT INTO metadata VALUES ('fixture')", [])?;
         Ok(())
     }
@@ -587,7 +591,7 @@ mod tests {
         let path = dir.path().join("db");
         let mut db = Database::init(&path)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
-        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[WhiteElo \"1250\"]\n[TimeControl \"300+3\"]\n[Site \"https://lichess.org/fixture\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
         let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &saved, 1, 50)?;
         for parent in [1, 10] {
@@ -648,6 +652,61 @@ mod tests {
             capture_publication::submit(&mut db, &work, &evidence, test_deadline())?,
             "published"
         );
+        let archived = crate::db::Database::read(&path)?;
+        assert_eq!(
+            archived.query_row(
+                "SELECT learner_rating FROM game_import_details",
+                [],
+                |row| row.get::<_, u16>(0)
+            )?,
+            1250
+        );
+        // Initialize SQLite's built-in JSON virtual table before constraining the review query.
+        archived.query_row("SELECT count(*) FROM json_each('[]')", [], |row| {
+            row.get::<_, u32>(0)
+        })?;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        archived.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "metadata", column_name: "dataset" }
+            | AuthAction::Read {
+                table_name: "games",
+                column_name: "id" | "white" | "black" | "played_on" | "source_url",
+            }
+            | AuthAction::Read {
+                table_name: "fork_findings",
+                column_name: "game_id" | "ply" | "roots" | "verified_move",
+            }
+            | AuthAction::Read {
+                table_name: "game_import_details",
+                column_name: "game_id" | "source" | "learner_rating" | "time_control" | "time_class",
+            }
+            | AuthAction::Read { table_name: "json_each", column_name: "value" }
+            | AuthAction::Select
+            | AuthAction::Function { .. }
+            | AuthAction::Transaction { .. } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+        let mut archived = archived;
+        let dataset = crate::db::dataset(&archived)?;
+        let filters = |rating| {
+            serde_json::from_value(serde_json::json!({
+                "dataset": dataset, "piece": "knight", "source": "pgn", "website": "lichess", "rating": rating,
+                "time": "blitz", "verified": true
+            }))
+        };
+        let matched =
+            serde_json::to_value(games::fork_review::browse(&mut archived, filters(1200)?)?)?;
+        assert_eq!(matched["moves"], 1);
+        assert_eq!(matched["games"], 1);
+        assert_eq!(matched["verified"], 1);
+        assert_eq!(matched["rows"][0]["id"], saved.game.id);
+        assert_eq!(matched["rows"][0]["ply"], 0);
+        assert_eq!(matched["rows"][0]["movement"], "b5d4");
+        let empty =
+            serde_json::to_value(games::fork_review::browse(&mut archived, filters(1600)?)?)?;
+        assert_eq!(empty["moves"], 0);
+        assert_eq!(empty["rows"], serde_json::json!([]));
+        assert_eq!(archived.total_changes(), 0);
         assert_eq!(capture_publication::status(&db)?["forks"]["found"], 1);
         let cards = catalog::tactics(&db, "")?;
         assert_eq!(cards.len(), 1);

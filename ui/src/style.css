@@ -352,3 +352,20 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
 @media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
   .openings-layout.opening-replay { grid-template-areas: "board" "details" "saved"; }
 }
+
+.fork-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 0.65rem;
+  margin-block: 0.8rem;
+}
+
+.fork-filters label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.fork-results small {
+  display: block;
+  margin-top: 0.2rem;
+}
