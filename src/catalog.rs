@@ -1024,7 +1024,7 @@ fn apply_opening_cards(
         let reactivating = publishable_retirement(db, &card_id)? == Some(true);
         if reactivating {
             crate::db::withdraw_opening_miss(db, &card_id)?;
-            crate::queue_store::withdraw_opening_work(db, &card_id)?;
+            crate::queue_store::cancel(db, &card_id)?;
         }
         insert_reply_payload(
             db,
@@ -1036,12 +1036,7 @@ fn apply_opening_cards(
             false,
         )?;
         if reactivating {
-            crate::opening_catalog::restore_reply_metadata(
-                db,
-                &card_id,
-                &plan.name,
-                &card.context,
-            )?;
+            restore_reply_metadata(db, &card_id, &plan.name, &card.context)?;
             crate::queue_store::activate_opening(db, &card_id)?;
         }
     }
@@ -1095,8 +1090,43 @@ pub(super) fn insert_line_payload(
         params![id,repertoire,plan.name,plan.color,plan.route,plan.start_at,plan.line_key,staging],
     )?;
     if restoring {
-        crate::opening_catalog::restore_line_name(db, repertoire, &plan.color, id, &plan.name)?;
+        restore_line_name(db, repertoire, &plan.color, id, &plan.name)?;
     }
+    Ok(())
+}
+
+/// A newly published membership owns its label. Reusing an already published
+/// exact route keeps its existing name and does not execute this write.
+fn restore_line_name(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    line: &str,
+    name: &str,
+) -> Result<()> {
+    db.execute(
+        "UPDATE opening_catalog_line SET name=?4
+         WHERE (repertoire,color,generation,line)=(
+             SELECT repertoire,color,generation,?3 FROM opening_catalog_head
+             WHERE (repertoire,color)=(?1,?2)
+         ) AND name IS NOT ?4",
+        (repertoire, color, line, name),
+    )?;
+    Ok(())
+}
+
+/// A reactivated version takes current display and context from its authoring
+/// intent. The original payload remains available for accepted attempts.
+fn restore_reply_metadata(db: &Connection, card: &str, title: &str, context: &str) -> Result<()> {
+    db.execute(
+        "UPDATE opening_catalog_reply AS m SET title=?2,context=?3
+         WHERE m.card=?1 AND (m.repertoire,m.color,m.generation)=(
+             SELECT repertoire,color,generation FROM opening_catalog_head
+             WHERE (repertoire,color)=(m.repertoire,m.color)
+         ) AND (coalesce(m.title,(SELECT title FROM cards WHERE id=?1)),
+                coalesce(m.context,(SELECT context FROM cards WHERE id=?1))) IS NOT (?2,?3)",
+        (card, title, context),
+    )?;
     Ok(())
 }
 

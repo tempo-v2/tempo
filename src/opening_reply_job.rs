@@ -416,8 +416,8 @@ fn execute(
         );
         let missed = db::has_opening_miss(&tx, &plan.old_card)?;
         let targeted = missed || queue_store::has_opening_work(&tx, &plan.old_card)?;
-        queue_store::withdraw_opening_work(&tx, &plan.old_card)?;
-        queue_store::withdraw_opening_work(&tx, &plan.new_card)?;
+        queue_store::cancel(&tx, &plan.old_card)?;
+        queue_store::cancel(&tx, &plan.new_card)?;
         db::withdraw_opening_miss(&tx, &plan.old_card)?;
         db::withdraw_opening_miss(&tx, &plan.new_card)?;
         ensure!(
@@ -554,7 +554,7 @@ fn cleanup(read: &Connection, writer: &Writer, shutdown: &watch::Receiver<bool>)
         ).optional()?;
             if let Some(card) = retired {
                 if saved && opening_catalog::reply_epoch(&tx, &card)?.is_none() {
-                    queue_store::withdraw_opening_work(&tx, &card)?;
+                    queue_store::cancel(&tx, &card)?;
                     db::withdraw_opening_miss(&tx, &card)?;
                 }
                 tx.execute(

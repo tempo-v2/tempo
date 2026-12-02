@@ -274,46 +274,6 @@ pub(crate) fn retire_reply(db: &Connection, card: &str) -> Result<()> {
     Ok(())
 }
 
-/// A newly published membership owns its label. Reusing an already published
-/// exact route keeps its existing name and does not execute this write.
-pub(crate) fn restore_line_name(
-    db: &Connection,
-    repertoire: &str,
-    color: &str,
-    line: &str,
-    name: &str,
-) -> Result<()> {
-    db.execute(
-        "UPDATE opening_catalog_line SET name=?4
-         WHERE (repertoire,color,generation,line)=(
-             SELECT repertoire,color,generation,?3 FROM opening_catalog_head
-             WHERE (repertoire,color)=(?1,?2)
-         ) AND name IS NOT ?4",
-        (repertoire, color, line, name),
-    )?;
-    Ok(())
-}
-
-/// A reactivated version takes current display and context from its authoring
-/// intent. The original payload remains available for accepted attempts.
-pub(crate) fn restore_reply_metadata(
-    db: &Connection,
-    card: &str,
-    title: &str,
-    context: &str,
-) -> Result<()> {
-    db.execute(
-        "UPDATE opening_catalog_reply AS m SET title=?2,context=?3
-         WHERE m.card=?1 AND (m.repertoire,m.color,m.generation)=(
-             SELECT repertoire,color,generation FROM opening_catalog_head
-             WHERE (repertoire,color)=(m.repertoire,m.color)
-         ) AND (coalesce(m.title,(SELECT title FROM cards WHERE id=?1)),
-                coalesce(m.context,(SELECT context FROM cards WHERE id=?1))) IS NOT (?2,?3)",
-        (card, title, context),
-    )?;
-    Ok(())
-}
-
 /// Read only live reply identities and their effective contexts in an addressed
 /// repertoire generation. The caller owns the snapshot and its row and byte limits.
 pub(crate) fn visit_replies(

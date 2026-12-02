@@ -171,7 +171,11 @@ fn current(db: &Connection) -> Result<Option<Selected>> {
 }
 
 fn opening_current(db: &Connection, card: &str) -> Result<bool> {
-    Ok(crate::opening_catalog::reply_epoch(db, card)?.is_some())
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM current_opening_catalog_reply WHERE card=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
 }
 
 fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result<Selected> {
@@ -314,14 +318,6 @@ pub fn cancel(db: &Connection, card: &str) -> Result<()> {
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
     db.execute("DELETE FROM queue_issued WHERE card_id=?1", [card])?;
     Ok(())
-}
-
-pub(crate) fn withdraw_opening_work(db: &Connection, card: &str) -> Result<()> {
-    anyhow::ensure!(
-        cancellation_write_cost(db, card, 24)? <= 24,
-        crate::catalog::OverBudget
-    );
-    cancel(db, card)
 }
 
 /// Make the exact supplied published version available under a fresh lease epoch.
