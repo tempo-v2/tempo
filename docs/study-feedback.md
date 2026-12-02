@@ -44,10 +44,12 @@ insufficient.
   pending-command and failure holds. Space activates the available correction
   or Next action. New and resumed results use the same presentation. Study
   displays the practised SAN for five seconds starting when Leave settles after
-  a Good opening result. The confirmation survives the handoff to the next card
-  or an empty queue. This applies to directly delivered and resumed Leave when
-  the accepted result is still available. It expires with the page and adds no
-  reads, commands or durable state.
+  an opening result. For Again, it confirms the review finished and that the
+  corrected move is marked for review. A prefix correction does not show a
+  completion notice. The confirmation survives the handoff to the next card or
+  an empty queue. This applies to directly delivered and resumed Leave when the
+  accepted result is still available. It expires with the page and adds no reads,
+  commands or durable state.
 
 ## Verified game departures
 

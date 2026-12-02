@@ -515,9 +515,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
 
   function confirmOpeningCompletion(active) {
     const { phase, feedback } = active.opening;
-    if (phase === "complete" && feedback?.rating === "Good") {
+    if (phase === "complete" && feedback?.rating) {
       const { san } = play(new Chess(feedback.before), feedback.moves[0]);
-      setCompletedOpening({ dataset: active.dataset, san });
+      setCompletedOpening({ dataset: active.dataset, san, rating: feedback.rating });
     }
   }
 
@@ -841,7 +841,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </div>
     </div>
     {completedOpening && completedOpening.dataset === recoveryDataset && !staleDataset && <p
-      className="study-opening-confirmation" role="status">Practiced {completedOpening.san}</p>}
+      className="study-opening-confirmation" role="status">{completedOpening.rating === "Again"
+        ? `Opening review complete. ${completedOpening.san} is marked for review.`
+        : `Practiced ${completedOpening.san}`}</p>}
     {recoveryError && <div role="status">
       A saved Study command is still pending.{" "}
       <button disabled={pending || overlayOpen || Boolean(staleDataset)}

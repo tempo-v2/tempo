@@ -95,6 +95,12 @@ export function Games({ jump, addOpening, settings, sounds }) {
     setPly(target);
     boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
+  function draftOpening(at, destination, uncoveredReply) {
+    addOpening({
+      fen: game.route.fen, moves: game.route.moves.slice(0, at), start_at: at,
+      color: game.learner_color, destination, uncoveredReply,
+    });
+  }
   async function job(path, body) {
     setBusy(true); setError("");
     try { await api(path, body); refreshJobs.current?.(); }
@@ -107,15 +113,13 @@ export function Games({ jump, addOpening, settings, sounds }) {
         <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>
         <Replay sounds={sounds} route={game.route} color={game.learner_color} ply={ply} onPly={setPly} />
         <div className="controls">
-          <button className="primary" onClick={() => addOpening({
-            fen: game.route.fen, moves: game.route.moves.slice(0, ply), start_at: ply, color: game.learner_color,
-          })}>Add opening line</button>
+          <button onClick={() => draftOpening(ply)}>Add line from board position</button>
           {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
         </div>
       </>}</div>
       <div>
         {game && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
-          retained={repertoire} onSelect={setRepertoire} />}
+          retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
         <h2>Game archive</h2>
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
           <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}
