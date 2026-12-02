@@ -148,16 +148,17 @@ async function openingReviewFlow(browser) {
     await api("settings/new-openings", {
       paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0,
     });
-    book = await addLine(api, "Italian Game", "white", line);
     await importGame(api, db, "Alex", archive("Morgan", "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6"));
     await importGame(api, db, "Alex", archive("Riley", "1. e4 e5 2. Nf3 Nf6 3. Nxe5 d6"));
     await importGame(api, db, "Alex", archive("Jordan", "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3"));
     await drained(db);
+    book = await addLine(api, "Italian Game", "white", line);
   });
 
   // Replay and opening review require no comparison report or running worker.
   await serve(candidate, db, async ({ origin, api }) => {
     const before = sql(db, "SELECT count(*) FROM jobs");
+    assert.equal(sql(db, "SELECT count(*) FROM repertoire_feedback"), "0");
     await enterGames(page, origin);
     requests.length = 0;
     await chooseGame(page, /Alex vs Morgan/);
