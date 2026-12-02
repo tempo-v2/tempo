@@ -272,8 +272,8 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
 
 .similar-moves-board { width: min(100%, 240px); margin-block: .75rem; }
 
-.gap-review-table { overflow-x: auto; }
-.gap-review-table th, .gap-review-table td { padding: .3rem .65rem; text-align: left; }
+.tempo-data-table { overflow-x: auto; }
+.tempo-data-table th, .tempo-data-table td { padding: .3rem .65rem; text-align: left; }
 
 .timing-range { display: flex; align-items: center; gap: .75rem; }
 .timing-range input { width: min(100%, 18rem); min-width: 0; }
