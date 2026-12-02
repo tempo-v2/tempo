@@ -252,15 +252,19 @@ mod tests {
         drop(db);
         let mut db = Database::read(&path)?;
         let dataset = crate::db::dataset(&db)?;
-        for (filters, totals) in [
+        for (filters, totals, first, last) in [
             (
                 serde_json::json!({"dataset":dataset,"page":201}),
                 (7_000, 7_000),
+                "game-03908",
+                "game-04628",
             ),
             (
                 serde_json::json!({"dataset":dataset,"piece":"knight","source":"pgn",
                 "website":"lichess","time":"rapid","rating":1200,"page":101}),
                 (3_500, 3_500),
+                "game-05828",
+                "game-06548",
             ),
         ] {
             let steps = Arc::new(AtomicU32::new(0));
@@ -279,6 +283,8 @@ mod tests {
                     .all(|row| row.ply == 0 && row.movement == "a1b3")
             );
             assert_eq!(page.rows.len(), PAGE_SIZE as usize);
+            assert_eq!(page.rows.first().map(|row| row.id.as_str()), Some(first));
+            assert_eq!(page.rows.last().map(|row| row.id.as_str()), Some(last));
             assert!(page.next.is_some());
             assert!(page.rows.windows(2).all(|pair| {
                 let [a, b] = pair else { unreachable!() };

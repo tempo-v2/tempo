@@ -74,6 +74,8 @@ mod tests {
         )?;
         let read_selected = || -> Result<(serde_json::Value, usize)> {
             let mut reader = db::Database::read(&path)?;
+            // Load the SQLite schema before measuring the addressed lookup.
+            assert_eq!(db::dataset(&reader)?, dataset);
             let steps = Arc::new(AtomicUsize::new(0));
             let counter = steps.clone();
             reader.progress_handler(
@@ -101,6 +103,10 @@ mod tests {
              SELECT id,8,'e1f1' FROM games WHERE id!='selected';",
         )?;
         let after = read_selected()?;
+        eprintln!(
+            "Addressed replay SQL steps before/after archive growth: {}/{}",
+            before.1, after.1
+        );
         assert_eq!(before, after);
         assert_eq!(
             after.0["moves"],

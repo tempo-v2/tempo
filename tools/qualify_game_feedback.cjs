@@ -723,8 +723,20 @@ async function betterCaptureFlow(browser) {
       await page.getByText("Position 1 of 2", { exact: true }).waitFor();
       assert.equal(await author.isEnabled(), true);
       await feedbackAuthor.waitFor();
-      await alternate.click();
+
+      await page.getByRole("button", { name: "Next move", exact: true }).click();
+      await page.getByText("Position 2 of 2", { exact: true }).waitFor();
       await summary.click();
+      await page.locator('section[aria-label="Better captures"]').waitFor({ state: "detached" });
+      await page.getByText("Position 2 of 2", { exact: true }).waitFor();
+      assert.equal(await author.isEnabled(), true);
+
+      await summary.click();
+      await entry.click();
+      await alternate.click();
+      await page.getByText("Position 1 of 1", { exact: true }).waitFor();
+      await summary.click();
+      await page.locator('section[aria-label="Better captures"]').waitFor({ state: "detached" });
       await page.getByText("Position 0 of 2", { exact: true }).waitFor();
       assert.equal(await author.isEnabled(), true);
 

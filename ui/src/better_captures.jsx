@@ -68,8 +68,7 @@ export function BetterCaptures({ game, variation, onReview, onShow, onReset }) {
   return <details onToggle={event => {
     setOpen(event.currentTarget.open);
     if (!event.currentTarget.open) {
-      if (selected === null) onReset();
-      else onReview(selected);
+      onReset();
       setSelected(null);
       setView(null);
     }
