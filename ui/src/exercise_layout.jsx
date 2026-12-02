@@ -3,8 +3,17 @@ import React, { useCallback, useImperativeHandle, useLayoutEffect, useRef, useSy
 const desktopBoardMedia = window.matchMedia("(min-width: 761px) and (not ((pointer: coarse) and (max-height: 500px)))");
 
 function subscribeDesktopBoard(change) {
-  desktopBoardMedia.addEventListener("change", change);
-  return () => desktopBoardMedia.removeEventListener("change", change);
+  if (typeof desktopBoardMedia.addEventListener === "function" &&
+      typeof desktopBoardMedia.removeEventListener === "function") {
+    desktopBoardMedia.addEventListener("change", change);
+    return () => desktopBoardMedia.removeEventListener("change", change);
+  }
+  if (typeof desktopBoardMedia.addListener === "function" &&
+      typeof desktopBoardMedia.removeListener === "function") {
+    desktopBoardMedia.addListener(change);
+    return () => desktopBoardMedia.removeListener(change);
+  }
+  return () => {};
 }
 
 export function useDesktopBoard() {
