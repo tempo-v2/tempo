@@ -777,6 +777,39 @@ impl FeedbackView {
     }
 }
 
+pub(super) struct GameOpeningReview(PathBuf);
+
+impl FromRef<App> for GameOpeningReview {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
+
+impl GameOpeningReview {
+    pub(super) async fn read(
+        &self,
+        game: String,
+        repertoire: String,
+        query: crate::game_opening_review::Query,
+    ) -> ViewResult {
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::GameOpeningReview,
+            self.0.clone(),
+            move |db, stopped| {
+                crate::game_opening_review::read(
+                    db,
+                    game_feedback::Pair { game, repertoire },
+                    query,
+                    stopped,
+                )
+            },
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
+    }
+}
+
 pub(super) struct RequestFeedback {
     command: Command<
         (game_feedback::Pair, game_feedback::Request, jobs::Admission),

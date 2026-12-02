@@ -38,19 +38,27 @@ export function readView(path, signal) {
   return api(path, undefined, signal ? AbortSignal.any([signal, deadline]) : deadline);
 }
 
-export function visibleRead(load) {
+export function visibleRead(load, refreshMs) {
   let request;
+  let timer;
   let settled = false;
   const refresh = () => {
     if (document.hidden) {
+      clearTimeout(timer);
       request?.abort();
+      if (refreshMs) settled = false;
     } else if (!request && !settled) {
       const current = new AbortController();
       request = current;
       void load(current.signal).finally(() => {
         request = undefined;
         settled = !current.signal.aborted;
-        if (!settled && active) refresh();
+        if (!active || document.hidden) return;
+        if (!settled) refresh();
+        else if (refreshMs) timer = setTimeout(() => {
+          settled = false;
+          refresh();
+        }, refreshMs);
       });
     }
   };
@@ -59,6 +67,7 @@ export function visibleRead(load) {
   refresh();
   return () => {
     active = false;
+    clearTimeout(timer);
     request?.abort();
     document.removeEventListener("visibilitychange", refresh);
   };
