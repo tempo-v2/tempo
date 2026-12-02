@@ -166,7 +166,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [color, setColor] = useState(fromGame?.color ?? "white");
   const [startingText, setStartingText] = useState("");
   const [ply, setPly] = useState(0);
-  const [error, setError] = useState("");
+  const [draftError, setDraftError] = useState("");
+  const [lineEditError, setLineEditError] = useState("");
   const [replyConflict, setReplyConflict] = useState(null);
   const [offlineDraft, setOfflineDraft] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -177,8 +178,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   }, []);
   const [savedRevision, setSavedRevision] = useState(0);
   useLayoutEffect(() => sounds.cancel, [sounds, opening, color]);
-  const game = position(draft);
-  const legal = game.moves({ verbose: true }).map(({ from, to, promotion }) => from + to + (promotion ?? ""));
+  const drafting = creating && !draftPaused && !opening;
+  const game = drafting ? position(draft) : null;
+  const legal = game?.moves({ verbose: true }).map(({ from, to, promotion }) => from + to + (promotion ?? ""));
 
   function appendMove(move) {
     const board = position(draft);
@@ -223,7 +225,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setColor(source.color);
     setDestination({ id: source.repertoire_id, color: source.color,
       example_line: source.repertoire_example ?? source.name });
-    setError("");
+    setDraftError("");
 
     setOpening(null);
   }
@@ -239,7 +241,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     if (!event.target.files?.length) return;
     const request = beginSource();
     try {
-      await fileText(event, setStartingText, setError, request.signal);
+      await fileText(event, setStartingText, setDraftError, request.signal);
     } finally {
       finishSource(request);
     }
@@ -247,7 +249,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
 
   async function chooseStart(useExistingMoves = false) {
     const request = beginSource();
-    setError("");
+    setDraftError("");
     setReplyConflict(null);
     try {
       let route;
@@ -263,7 +265,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       setUncoveredReply(undefined);
       notify(useExistingMoves && route.moves.length ? "Moves loaded." : "Position loaded. Play your continuation.");
     } catch (error) {
-      if (!request.signal.aborted) setError(error.message);
+      if (!request.signal.aborted) setDraftError(error.message);
     } finally {
       finishSource(request);
     }
@@ -272,7 +274,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     event.preventDefault();
     if (!destination) return;
     cancelSource();
-    setError("");
+    setDraftError("");
     setReplyConflict(null);
 
     setBusy(true);
@@ -290,7 +292,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       await list.load();
       if (destination === "new") loadRepertoires();
     } catch (error) {
-      setError(error.message);
+      setDraftError(error.message);
       if (typeof error.replies?.saved === "string" && typeof error.replies?.proposed === "string") {
         setReplyConflict(error.replies);
       }
@@ -331,27 +333,26 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const pendingRename = renameRecovery.entry;
   const lineEditBlocked = lineEditRecovery.kind !== "empty";
   const renameBlocked = renameRecovery.kind !== "empty";
+  const visibleLines = useRef(list.rows);
+  useLayoutEffect(() => { visibleLines.current = list.rows; }, [list.rows]);
   async function retryLineEdit() {
+    const lineId = pendingEdit.command.line_id;
     setBusy(true);
-    setError("");
+    setLineEditError("");
     try {
       await deliverLineEdit(pendingEdit);
       notify(pendingEdit.name + " saved.");
-      setOpening(null);
-      list.load();
+      setOpening(current => current?.id === lineId ? null : current);
+      if (visibleLines.current.some(line => line.id === lineId)) list.load();
       onSaved();
     } catch (problem) {
-      setError(problem.message);
-      list.load();
+      setLineEditError(problem.message);
     } finally { setBusy(false); }
   }
   function openEditor(line) {
     cancelSource();
-
-    setError("");
     setEditing(line);
   }
-  const drafting = creating && !draftPaused;
   const { desktop, ref: details } = useBoardDetails(opening?.id ?? drafting);
   const [controlsTarget, setControlsTarget] = useState(null);
   const replayHeading = useRef(null);
@@ -380,13 +381,11 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       onSaved();
     }} />;
   const hasBoard = Boolean(opening || drafting);
-  const showGameDraft = uncoveredReply && drafting && !opening;
+  const showGameDraft = uncoveredReply && drafting;
   function browseRepertoire(entry) {
     cancelSource();
     setOpening(null);
     setDraftPaused(creating);
-
-    setError("");
     renameView.current += 1;
     setRename(null);
     dismiss(renameToast.current);
@@ -497,7 +496,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       <h3 tabIndex={-1} ref={savedHeading}>Saved lines</h3>
       <ul className="items">{list.rows.map((line) => <li key={line.id}>
         <button aria-pressed={opening?.id === line.id}
-          onClick={() => { cancelSource();  setError(""); focusReplay.current = opening?.id !== line.id; setOpening(line); setPly(0); }}>
+          onClick={() => { cancelSource(); focusReplay.current = opening?.id !== line.id; setOpening(line); setPly(0); }}>
           {line.name}</button>
         <button disabled={lineEditBlocked} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
         <LinePreview route={line.route} />
@@ -537,7 +536,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       setUncoveredReply(undefined);
       setStartingText("");
       setName("");
-      setError("");
+      setDraftError("");
       setDestination(selectedBook ?? "new");
       setColor(selectedBook?.color ?? "white");
     }}>{selectedBook ? "Add a line" : "Create a line"}</button>}
@@ -582,13 +581,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
         {showGameDraft && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
-          {!opening && drafting && draftControls}
-          {!opening && drafting && <form onSubmit={save}>
+          {drafting && draftControls}
+          {drafting && <form onSubmit={save}>
             <label>Repertoire<select required value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
               const next = e.target.value;
               const entry = choices.find((item) => choiceKey(item) === next);
               setReplyConflict(null);
-              setError("");
+              setDraftError("");
               setDestination(next === "new" ? "new" : entry ?? null);
               if (entry) setColor(entry.color);
             }}>
@@ -622,22 +621,25 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
               setCreating(false);
               setDraftPaused(false);
 
-              setError("");
+              setDraftError("");
               setReplyConflict(null);
               setOfflineDraft(null);
             }}>Discard line draft</button>
           </form>}
-          {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
-          {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
-          <details><summary>Start from PGN or FEN</summary>
-            <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
-            <label>Upload opening PGN<input type="file" accept=".pgn,text/plain" onChange={readStartingFile} /></label>
-            <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
-            <button disabled={!startingText.trim()} onClick={() => chooseStart(true)}>Use these moves as the line</button>
-          </details>
+          {drafting && <>
+            {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
+            {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
+            <details><summary>Start from PGN or FEN</summary>
+              <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
+              <label>Upload opening PGN<input type="file" accept=".pgn,text/plain" onChange={readStartingFile} /></label>
+              <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
+              <button disabled={!startingText.trim()} onClick={() => chooseStart(true)}>Use these moves as the line</button>
+            </details>
+            {draftError && <p className="error" role="alert">{draftError}</p>}
+          </>}
         </div>
         {savedLines}
-        {error && <p className="error" role="alert">{error}</p>}
+        {lineEditError && <p className="error" role="alert">{lineEditError}</p>}
       </div>
     </div>
   </section>;

@@ -369,11 +369,24 @@ async function journey(browser, name, mobile) {
         await button(page, "Browse moves in Italian repertoire (white)").click();
         await button(page, "Add a line").click();
         await page.getByLabel("Line name (required)").fill("Draft for White");
+        await move(page, "d2d4", mobile);
+        await page.getByText("Start from PGN or FEN", { exact: true }).click();
+        const source = page.getByLabel("Opening PGN or FEN");
+        await source.fill("1. Nf3 d5 *");
         await button(page, "All repertoires").click();
         await button(page, "Browse moves in Black repertoire (black)").click();
+        await button(page, "Black repertoire").click();
+        await button(page, "Next move").click();
+        await page.getByText("Position 1 of 2", { exact: true }).waitFor();
+        assert.equal(await page.getByText("Start from PGN or FEN", { exact: true }).count(), 0,
+          "Replay must never expose the parked draft's source controls");
+        assert.equal(await source.count(), 0);
         await button(page, "Resume line draft").click();
         assert.equal(await page.getByLabel("Line name (required)").inputValue(), "Draft for White");
         assert.equal(await page.getByRole("combobox", { name: /^Repertoire/ }).inputValue(), white.id + "/white");
+        await sameBoard(page, position(["d2d4"]));
+        if (!await source.isVisible()) await page.getByText("Start from PGN or FEN", { exact: true }).click();
+        assert.equal(await source.inputValue(), "1. Nf3 d5 *");
         await button(page, "Discard line draft").click();
         assert.deepEqual((await api(scoped + "/lines")).map(({ repertoire_example, ...line }) => line), savedLines);
         await page.reload();
@@ -540,6 +553,10 @@ print('null')`, [black.id]);
       }
       if (name === "edit-line") {
         const [repertoire] = await api("openings/repertoires");
+        const companion = await api("openings", {
+          name: "Edit replay companion", color: "black", route: { fen: "", moves: fantasy.slice(0, 2) },
+        });
+        const companionPath = "/api/openings/repertoires/" + encodeURIComponent(companion.id) + "/black/lines";
         const path = "**/api/openings/repertoires/" + encodeURIComponent(repertoire.id) + "/white/lines";
         // A failed optional preview for a sibling must leave this line editable.
         await page.route(path, async intercepted => {
@@ -563,6 +580,8 @@ print('null')`, [black.id]);
         await button(page, "Edit line Context qualification").click();
         await notation.fill(before.replace(/cxd4$/, "e5"));
         const edits = [];
+        const editAccepted = Promise.withResolvers();
+        const releaseEdit = Promise.withResolvers();
         await context.route("**/api/openings/edit", async intercepted => {
           edits.push(intercepted.request().postDataJSON());
           if (edits.length === 2) {
@@ -575,7 +594,14 @@ print('null')`, [black.id]);
             });
             return;
           }
-          if (edits.length > 2) return intercepted.continue();
+          if (edits.length === 3) {
+            const response = await intercepted.fetch();
+            assert.ok(response.ok());
+            editAccepted.resolve(await response.json());
+            await releaseEdit.promise;
+            return intercepted.fulfill({ response });
+          }
+          if (edits.length > 3) return intercepted.continue();
           assert.ok((await intercepted.fetch()).ok());
           await intercepted.abort("failed");
         });
@@ -596,8 +622,26 @@ print('null')`, [black.id]);
         const editKey = "tempo-line-edit:" + edits[0].dataset;
         const retainedBytes = await page.evaluate(key => localStorage.getItem(key), editKey);
         await failJournalCleanup(page, editKey);
+        const companionReads = [];
+        page.on("request", request => {
+          if (new URL(request.url()).pathname === companionPath) companionReads.push(request.url());
+        });
         await button(page, "Retry save").click();
+        const editTimeout = setTimeout(() => editAccepted.reject(Error("The held edit receipt did not arrive")), 8000);
+        try {
+          assert.ok((await editAccepted.promise).id);
+          await button(page, "Browse moves in Edit replay companion (black)").click();
+          await button(page, "Edit replay companion").click();
+          await button(page, "Next move").click();
+          await page.getByText("Position 1 of 2", { exact: true }).waitFor();
+        } finally {
+          clearTimeout(editTimeout);
+          releaseEdit.resolve();
+        }
         await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+        assert.equal(await page.getByText("Position 1 of 2", { exact: true }).count(), 1,
+          "A late line edit receipt must leave an unrelated replay open");
+        assert.equal(companionReads.length, 1, "A late line edit receipt must not refresh another repertoire");
         await button(page, "Retry line edit cleanup").waitFor();
         assert.equal(await page.evaluate(key => localStorage.getItem(key), editKey), retainedBytes);
         assert.equal(edits.length, 3);
