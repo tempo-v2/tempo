@@ -266,6 +266,10 @@ async function qualifyPredecessorEdit(browser, accepted) {
       assert.deepEqual(JSON.parse(entry), { name: original.name, command });
       const savedBeforeMigration = lineState(await api(predecessorLines));
       const receiptCount = () => sqlite(database, "print(con.execute('SELECT count(*) FROM gap_save_receipt').fetchone()[0])");
+      const storedReceipt = () => sqlite(database, `print(json.dumps(con.execute(
+ "SELECT reply FROM gap_save_receipt WHERE json_extract(reply,'$.id')=? AND json_extract(reply,'$.revision')=?",
+ v).fetchone()[0]))`, [receipt.id, receipt.revision]);
+      const originalReceipt = accepted ? storedReceipt() : null;
       assert.equal(receiptCount(), before + Number(accepted));
 
       await page.close();
@@ -289,7 +293,9 @@ async function qualifyPredecessorEdit(browser, accepted) {
       if (accepted) {
         assert.equal(response.status(), 200);
         const { repertoire, ...durableReceipt } = receipt;
-        assert.deepEqual(await response.json(), durableReceipt);
+        assert.deepEqual(JSON.parse(originalReceipt), durableReceipt);
+        assert.deepEqual(await response.json(), JSON.parse(originalReceipt));
+        assert.equal(storedReceipt(), originalReceipt);
         await page.getByText("Context qualification saved.", { exact: true }).waitFor();
       } else {
         assert.equal(response.status(), 409);
