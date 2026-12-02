@@ -2,7 +2,9 @@
 //! durable route, card and accepted Study identities remain immutable.
 use crate::catalog::{self, OpeningCard, OpeningPlan};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
+#[cfg(test)]
+use rusqlite::OptionalExtension;
 
 pub(crate) fn head(db: &Connection, repertoire: &str, color: &str) -> Result<i64> {
     Ok(db.query_row(
