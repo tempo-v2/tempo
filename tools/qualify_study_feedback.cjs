@@ -5031,6 +5031,15 @@ const cases = [
       assert.deepEqual(await boardGeometry(), edit);
       await page.keyboard.press("Enter");
       await chooserIn(editPane).waitFor({ state: "detached" });
+      const notation = editPane.getByLabel("Line moves");
+      await notation.fill("");
+      await notation.pressSequentially("1.a8=");
+      assert.equal(await notation.inputValue(), "1.a8=", "An incomplete promotion remains editable");
+      assert.ok(await button(page, "Save changes").isDisabled());
+      await notation.pressSequentially("Q+");
+      assert.equal(await notation.inputValue(), "1.a8=Q+");
+      await editPane.getByText("Every saved line that uses this reply will end after a8=Q+.", { exact: true }).waitFor();
+      assert.ok(await button(page, "Save changes").isEnabled());
       await editPane.getByRole("button", { name: "Cancel", exact: true }).click();
 
       await button(page, "Create a line").click();
