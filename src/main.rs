@@ -1705,6 +1705,13 @@ mod preview_tests {
                 client.get(format!("{origin}/opening-label")).query(&[("dataset", dataset), ("run", &run.to_string())]).send()
             };
             let label_slot = optional_read::Reader::OpeningLabel.slot().acquire().await?;
+            for path in ["health", "context", "games/jobs"] {
+                client
+                    .get(format!("http://127.0.0.1:{port}/api/{path}"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+            }
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, Value::Null);
             let issued: Value = post("next", json!({"after":null,"dataset":dataset}))
                 .await?.error_for_status()?.json().await?;
