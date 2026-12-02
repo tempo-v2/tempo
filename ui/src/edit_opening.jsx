@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncEx
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
+import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
 
 function moveLabels(game) {
@@ -79,6 +80,8 @@ export async function deliverLineEdit(entry) {
 }
 
 export function EditOpening({ line, initialPly = null, saveLabel = "Save changes", sounds, onCancel, onReload, onSaved }) {
+  const desktop = useDesktopBoard();
+  const [promotionTarget, setPromotionTarget] = useState(null);
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
   const original = previous.join(" ");
   const [cursor, setCursor] = useState(initialPly);
@@ -115,9 +118,18 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
     }
     finally { setSaving(false); }
   }
-  return <section aria-label="Edit repertoire line"><h1>Edit line</h1><h2>{line.name}</h2>
+  const positionControls = <>
+    {!issue && <label>Board position<select value={ply} disabled={saving || uncertain}
+      onChange={event => setCursor(Number(event.target.value))}>
+      {line.start_at === 0 && <option value={0}>Starting position</option>}
+      {game.history({ verbose: true }).map((move, index) => index + 1 >= line.start_at &&
+        <option value={index + 1} key={index}>After {move.before.split(" ")[5]}{move.color === "w" ? ". " : "... "}{move.san}</option>)}
+    </select></label>}
+    {ply < moves.length && <p>Playing a move here replaces the remaining moves in this line.</p>}
+  </>;
+  return <section aria-label="Edit repertoire line"><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}
     <div className="split"><div>
-      <ChessBoard game={board} orientation={line.color} identity={line.id}
+      <ChessBoard game={board} orientation={line.color} identity={line.id} promotionTarget={promotionTarget}
         legal={issue || saving || uncertain ? [] : board.moves({ verbose: true }).map(move => move.lan)}
         onRejectedMove={() => sounds.play("illegal")}
         onMove={uci => {
@@ -125,14 +137,10 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
           sounds.play(moveCue(next.history({ verbose: true }).at(-1), next));
           change(notation(next));
         }} />
-      {!issue && <label>Board position<select value={ply} disabled={saving || uncertain}
-        onChange={event => setCursor(Number(event.target.value))}>
-        {line.start_at === 0 && <option value={0}>Starting position</option>}
-        {game.history({ verbose: true }).map((move, index) => index + 1 >= line.start_at &&
-          <option value={index + 1} key={index}>After {move.before.split(" ")[5]}{move.color === "w" ? ". " : "... "}{move.san}</option>)}
-      </select></label>}
-      {ply < moves.length && <p>Playing a move here replaces the remaining moves in this line.</p>}
-    </div><div>
+    </div><div tabIndex={desktop ? 0 : undefined} role="region" aria-label="Line details">
+      {desktop && <h2>{line.name}</h2>}
+      <div ref={setPromotionTarget} />
+      {positionControls}
       <label>Line moves<textarea value={text} disabled={saving || uncertain} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
       <p>Edit the notation, or choose a board position and play a move. The board follows the notation.</p>
