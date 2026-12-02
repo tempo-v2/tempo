@@ -498,7 +498,7 @@ async function forkReviewFlow(browser) {
   page.setDefaultTimeout(10000);
   const fork = '[White "Learner"]\n[Black "Visitor"]\n[Site "https://lichess.org/fixture"]\n' +
     '[WhiteElo "1250"]\n[TimeControl "300+3"]\n[SetUp "1"]\n' +
-    '[FEN "8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1"]\n\n1. Nc7 Ke4 2. Nb5 1/2-1/2';
+    '[FEN "8/8/8/1Nn2r2/8/6k1/8/6K1 b - - 0 1"]\n\n1... Kf3 2. Nc7 Ke4 3. Nb5 1/2-1/2';
   await serve(candidate, db, async ({ origin, api }) => {
     await importGame(api, db, "Learner", fork);
     await drained(db);
@@ -527,12 +527,12 @@ async function forkReviewFlow(browser) {
       await list.getByRole("combobox", { name: "Time control" }).selectOption("blitz");
       const row = list.getByRole("button", { name: /Knight fork · Learner vs Visitor/ });
       await row.click();
-      await page.getByText("Position 0 of 3", { exact: true }).waitFor();
+      await page.getByText("Position 1 of 4", { exact: true }).waitFor();
       await page.getByRole("button", { name: "Played continuation · Nc7", exact: true }).click();
       await page.getByRole("button", { name: "Next move", exact: true }).click();
-      await page.getByText("Position 2 of 3", { exact: true }).waitFor();
+      await page.getByText("Position 3 of 4", { exact: true }).waitFor();
       await page.getByRole("button", { name: "Show fork candidate · Nd4+", exact: true }).click();
-      await page.getByText("Position 1 of 1", { exact: true }).waitFor();
+      await page.getByText("Position 2 of 2", { exact: true }).waitFor();
       assert(requests.some(url => /^\/api\/games\/archive\/[^/]+$/.test(url.pathname)
         && url.searchParams.get("dataset") === initialDataset));
 
