@@ -234,7 +234,10 @@ mod tests {
         db::{Database, interactive::commands},
         writer::Writer,
     };
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use rusqlite::{
+        config::DbConfig,
+        hooks::{AuthAction, AuthContext, Authorization, TransactionOperation},
+    };
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -251,6 +254,121 @@ mod tests {
             }),
         );
         steps
+    }
+
+    const CATALOG_TABLES: &[&str] = &[
+        "authored_openings",
+        "cards",
+        "catalog_visible_cards",
+        "coverage_revision",
+        "current_opening_cards",
+        "opening_catalog_head",
+        "opening_catalog_line",
+        "opening_catalog_publication",
+        "opening_catalog_reply",
+        "opening_catalog_route_label",
+        "opening_catalog_sequence",
+        "opening_line_label",
+        "opening_line_revision",
+        "opening_reply_line",
+        "openings",
+        "published_opening_payloads",
+        "repertoire_choices",
+    ];
+
+    fn catalog_restore_guard(context: AuthContext<'_>) -> Authorization {
+        use AuthAction::{Delete, Function, Insert, Read, Select, Transaction, Update};
+
+        let permitted = match context.accessor {
+            None => match context.action {
+                Select
+                | Function {
+                    function_name: "coalesce",
+                } => true,
+                Transaction {
+                    operation: TransactionOperation::Begin | TransactionOperation::Rollback,
+                } => true,
+                Read { table_name, .. } => CATALOG_TABLES.contains(&table_name),
+                Insert {
+                    table_name: "cards" | "opening_line_label" | "opening_reply_line" | "openings",
+                } => true,
+                Update {
+                    table_name: "cards",
+                    column_name: "opening_retired",
+                }
+                | Update {
+                    table_name: "openings",
+                    column_name: "archived",
+                }
+                | Update {
+                    table_name: "opening_catalog_reply",
+                    column_name: "context" | "title",
+                } => true,
+                _ => false,
+            },
+            Some(
+                "authored_openings"
+                | "catalog_visible_cards"
+                | "current_opening_cards"
+                | "published_opening_payloads",
+            ) => match context.action {
+                Select
+                | Function {
+                    function_name: "coalesce",
+                } => true,
+                Read { table_name, .. } => CATALOG_TABLES.contains(&table_name),
+                _ => false,
+            },
+            Some(trigger) => {
+                let tables: &[&str] = match trigger {
+                    "opening_catalog_card_insert"
+                    | "opening_line_activate"
+                    | "opening_line_archive"
+                    | "opening_line_insert"
+                    | "opening_repertoire_choice" => CATALOG_TABLES,
+                    "opening_catalog_card_restore" | "opening_reply_retirement" => &[
+                        "cards",
+                        "coverage_revision",
+                        "current_opening_cards",
+                        "opening_catalog_head",
+                        "opening_catalog_reply",
+                        "opening_catalog_sequence",
+                        "prepared_queue",
+                    ],
+                    "prepare_card" => &["cards", "prepared_queue"],
+                    "daily_available_change" | "daily_available_insert" => {
+                        &["daily_clock", "daily_day", "daily_due", "prepared_queue"]
+                    }
+                    "daily_routes_change" | "daily_routes_insert" => &["daily_clock"],
+                    "daily_due_removed" => &["daily_due", "daily_due_size"],
+                    "queue_issued_release" | "queue_pending_release" | "queue_work_invalidate" => {
+                        &["prepared_queue", "queue_issued", "queue_pending"]
+                    }
+                    "study_order_clock"
+                    | "study_order_due_removed"
+                    | "study_order_pending_delete" => {
+                        &["daily_clock", "daily_day", "daily_due", "study_order_state"]
+                    }
+                    _ => return Authorization::Deny,
+                };
+                match context.action {
+                    Select
+                    | Function {
+                        function_name: "coalesce",
+                    } => true,
+                    Read { table_name, .. }
+                    | Insert { table_name }
+                    | Update { table_name, .. }
+                    | Delete { table_name } => tables.contains(&table_name),
+                    _ => false,
+                }
+            }
+        };
+        if permitted {
+            Authorization::Allow
+        } else {
+            Authorization::Deny
+        }
     }
 
     #[tokio::test]
@@ -297,31 +415,23 @@ mod tests {
             [&card],
         )?;
 
-        // SQLite may run the existing Store projection triggers for a Catalog
-        // write. Only the application command may address Queue or Learning
-        // tables directly while applying the obsolete work effects.
+        // Isolate explicit SQL from SQLite's implicit parent-key checks.
+        // The real Save below uses its own foreign-key-enabled connection.
         let mut restricted = Database::open(&path)?;
-        restricted.authorizer(Some(|context: AuthContext<'_>| {
-            if context.accessor.is_none()
-                && matches!(
-                    context.action,
-                    AuthAction::Read {
-                        table_name: "queue_pending" | "queue_issued" | "opening_next_study_day",
-                        ..
-                    } | AuthAction::Delete {
-                        table_name: "queue_pending" | "queue_issued" | "opening_next_study_day"
-                    }
-                )
-            {
-                Authorization::Deny
-            } else {
-                Authorization::Allow
-            }
-        }));
+        restricted.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, false)?;
+        restricted.authorizer(Some(catalog_restore_guard));
         let tx = restricted.transaction_with_behavior(Immediate)?;
         assert!(
             queue_store::cancellation_write_cost(&tx, &card, ONLINE_WRITE_LIMIT).is_err(),
             "The original direct Queue budget probe must be denied"
+        );
+        assert!(
+            tx.execute(
+                "UPDATE prepared_queue SET active=0 WHERE card_id=?1",
+                [&card]
+            )
+            .is_err(),
+            "A direct Queue projection write must be denied"
         );
         let write = catalog::prepare_opening_write(
             &tx,
@@ -335,23 +445,6 @@ mod tests {
             write.replies[0].publication,
             ReplyPublication::Restored
         ));
-        // SQLite's parent-key checks during the Catalog UPDATE also read
-        // referencing tables under the statement's own authorizer context.
-        // For writes, deny issuing the former direct Queue/Learning deletes.
-        tx.authorizer(Some(|context: AuthContext<'_>| {
-            if context.accessor.is_none()
-                && matches!(
-                    context.action,
-                    AuthAction::Delete {
-                        table_name: "queue_pending" | "queue_issued" | "opening_next_study_day"
-                    }
-                )
-            {
-                Authorization::Deny
-            } else {
-                Authorization::Allow
-            }
-        }));
         assert!(
             db::withdraw_opening_miss(&tx, &card).is_err(),
             "The original direct Learning write must be denied"
@@ -378,6 +471,7 @@ mod tests {
         tx.rollback()?;
         drop(restricted);
 
+        assert!(db.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY)?);
         let current_steps = count_sql_steps(&db);
         let writer = Writer::start(db, None)?;
         let saved = commands::save_opening(writer)
