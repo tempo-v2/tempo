@@ -720,6 +720,10 @@ mod tests {
         db.execute_batch(include_str!("job_admission.sql"))?;
         db.execute_batch(include_str!("detectors.sql"))?;
         db.execute_batch(include_str!("game_feedback.sql"))?;
+        db.execute_batch(include_str!("card_availability.sql"))?;
+        db.execute_batch(include_str!("tactic_qualification.sql"))?;
+        db.execute_batch(include_str!("capture_status.sql"))?;
+        db.execute_batch(include_str!("fork_findings.sql"))?;
         assert_eq!(recover_running(&mut db)?, 1);
 
         assert_eq!(next(&mut db, None)?.unwrap().id, 1);
