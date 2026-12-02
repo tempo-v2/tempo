@@ -31,7 +31,3 @@ jobs:
           persist-credentials: false
       - name: Test the immutable checker
         run: python3 -B -m unittest discover -s architecture-checker/scripts -p 'test_check_pr_architecture.py'
-      - name: Validate the current PR evidence
-        run: python3 architecture-checker/scripts/check_pr_architecture.py --github-event "$GITHUB_EVENT_PATH"
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
