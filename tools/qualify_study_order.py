@@ -6,10 +6,12 @@ import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 import socket
 import sqlite3
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from urllib.request import urlopen
@@ -81,11 +83,11 @@ def stop_forecast_worker(candidate, database):
 
 
 @contextmanager
-def packaged_service(candidate, database, worker):
+def packaged_service(candidate, database, worker, env=None):
     port = unused_port()
     flags = [] if worker else ["--no-worker"]
     with subprocess.Popen([candidate, "serve", database, str(port), *flags],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as service:
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env) as service:
         try:
             def healthy():
                 if service.poll() is not None:
@@ -207,6 +209,65 @@ def qualify_partial_body_shutdown(candidate, database):
             assert_clean_exit(service.returncode, errors)
     assert_writer_released(database)
     print("An incomplete JSON request could not stall server shutdown.")
+
+
+def qualify_staging_shutdown(candidate, database):
+    seed_fixture(candidate, database)
+    staging = database.with_suffix(".uploads").resolve()
+    staging.mkdir(mode=0o700)
+    orphan = staging / ("a" * 32)
+    retained = staging / ("b" * 32)
+    orphan.write_bytes(b"unreferenced")
+    retained.write_bytes(b"referenced")
+    sql(database, """INSERT INTO jobs(provider,username,operation,status,upload_file)
+                    VALUES('pgn','Learner','upload','failed',?)""", (retained.name,))
+
+    hook = database.with_suffix(".dylib" if sys.platform == "darwin" else ".so")
+    source = Path(__file__).with_name("qualify_hold_staging_unlink.c")
+    flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
+    links = [] if sys.platform == "darwin" else ["-ldl"]
+    subprocess.run(["cc", *flags, "-o", hook, source, *links], timeout=20, check=True,
+                   capture_output=True)
+    entered = database.with_suffix(".unlink-entered")
+    release = database.with_suffix(".unlink-release")
+    env = {
+        **os.environ,
+        ("DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"): str(hook),
+        "TEMPO_TEST_HELD_UPLOAD": str(orphan),
+        "TEMPO_TEST_UNLINK_ENTERED": str(entered),
+        "TEMPO_TEST_UNLINK_RELEASE": str(release),
+    }
+    with packaged_service(candidate, database, worker=False, env=env) as (service, _):
+        try:
+            wait_until(entered.is_file, timeout=5)
+            service.terminate()
+            try:
+                service.wait(timeout=.25)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                _, errors = service.communicate()
+                raise AssertionError(("server exited while staged-file cleanup was active",
+                                      service.returncode, errors))
+            try:
+                assert_writer_released(database)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("writer ownership was released before cleanup finished")
+        finally:
+            release.touch()
+        _, errors = service.communicate(timeout=8)
+        assert_clean_exit(service.returncode, errors)
+    assert_writer_released(database)
+    assert not orphan.exists() and retained.read_bytes() == b"referenced"
+
+    orphan.write_bytes(b"another orphan")
+    with serve(candidate, database, worker=False):
+        wait_until(lambda: not orphan.exists(), timeout=5)
+    assert retained.read_bytes() == b"referenced"
+    assert_writer_released(database)
+    print("SIGTERM joined a held staged-file unlink before releasing database ownership. Restart kept the referenced upload.")
 
 
 def qualify_rollover(candidate, database, predecessor):
@@ -440,6 +501,7 @@ if __name__ == "__main__":
         fixture = Path(root).resolve()
         qualify_preparation_shutdown(candidate, fixture / "shutdown.sqlite3")
         qualify_partial_body_shutdown(candidate, fixture / "partial.sqlite3")
+        qualify_staging_shutdown(candidate, fixture / "staging.sqlite3")
         qualify_rollover(candidate, fixture / "tempo.sqlite3", predecessor)
         qualify_providers(candidate, fixture / "providers.sqlite3", predecessor)
         if predecessor is not None:

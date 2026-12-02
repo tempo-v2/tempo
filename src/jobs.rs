@@ -128,7 +128,9 @@ pub fn worker(
         ) {
             Ok(128) => {}
             Ok(_) => break,
-            Err(_) if *shutdown.borrow() => return Ok(()),
+            Err(error) if *shutdown.borrow() => {
+                return stopped_writer(error).context("Games job recovery failed while stopping");
+            }
             Err(error) => {
                 eprintln!("Games worker could not recover jobs: {error}");
                 sleep(CLAIM_WAIT);
@@ -152,7 +154,8 @@ pub fn worker(
                 })
             {
                 if *shutdown.borrow() {
-                    break;
+                    return stopped_writer(error)
+                        .context("Scheduled Games sync failed while stopping");
                 }
                 eprintln!("Could not schedule game sync: {error:#}");
             }
@@ -179,6 +182,9 @@ pub fn worker(
                     // Only the in-flight fetch was cancelled. The durable job
                     // remains at its committed checkpoint for recover_running.
                     Err(error) if error.is::<providers::Stopping>() => return Ok(()),
+                    Err(error) if *shutdown.borrow() && crate::writer::storage_failed(&error) => {
+                        return Err(error).context("Games job write failed while stopping");
+                    }
                     result => result,
                 };
                 failed = result.err().map(|error| {
@@ -196,7 +202,9 @@ pub fn worker(
                 failed = None;
                 sleep(Duration::from_secs(1));
             }
-            Err(_) if *shutdown.borrow() => break,
+            Err(error) if *shutdown.borrow() => {
+                return stopped_writer(error).context("Games job claim failed while stopping");
+            }
             Err(error) => {
                 eprintln!("Games worker could not claim work: {error}");
                 sleep(CLAIM_WAIT);
@@ -204,6 +212,14 @@ pub fn worker(
         }
     }
     Ok(())
+}
+
+fn stopped_writer(error: anyhow::Error) -> Result<()> {
+    if error.is::<crate::writer::Unavailable>() {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 /// Each worker turn either seals one immutable game analysis or applies one

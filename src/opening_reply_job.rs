@@ -57,7 +57,7 @@ pub(crate) fn start(
     database: PathBuf,
     writer: Writer,
     shutdown: watch::Receiver<bool>,
-) -> Result<(Wake, JoinHandle<()>)> {
+) -> Result<(Wake, JoinHandle<Result<()>>)> {
     let available = Arc::new(AtomicBool::new(true));
     let online = Online(available.clone());
     let runtime = tokio::runtime::Handle::current();
@@ -70,10 +70,14 @@ pub(crate) fn start(
                 match work(&database, &writer, &shutdown) {
                     Ok(true) => continue,
                     Ok(false) => {}
+                    Err(error) if *shutdown.borrow() && crate::writer::storage_failed(&error) => {
+                        return Err(error);
+                    }
                     Err(error) => eprintln!("Opening edit worker: {error:#}"),
                 }
                 thread::park_timeout(IDLE_WAIT);
             }
+            Ok(())
         })?;
     Ok((
         Wake {
@@ -240,6 +244,12 @@ fn work(database: &Path, writer: &Writer, shutdown: &watch::Receiver<bool>) -> R
         let outcome = execute(&read, writer, shutdown, &job, deadline);
         if let Err(error) = outcome {
             if *shutdown.borrow() {
+                if crate::writer::storage_failed(&error) {
+                    return Err(error).context("Opening edit write failed while stopping");
+                }
+                if !error.is::<crate::writer::Unavailable>() && !error.is::<Expired>() {
+                    eprintln!("Opening edit paused at its retained checkpoint: {error:#}");
+                }
                 return Ok(false);
             }
             let error = if Instant::now() >= deadline {

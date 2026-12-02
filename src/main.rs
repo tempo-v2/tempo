@@ -1131,7 +1131,10 @@ fn start_game_workers(
     staging: Option<&uploads::Staging>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     #[cfg(test)] configure_recovery_reader: Option<book_miss::ReaderSetup>,
-) -> (Option<RunningGames>, Option<std::thread::JoinHandle<()>>) {
+) -> (
+    Option<RunningGames>,
+    Option<std::thread::JoinHandle<Result<()>>>,
+) {
     let games = staging.and_then(|staging| start_games(db, writer, staging, shutdown.clone()));
     let recovery = match book_miss::start(
         db.to_owned(),
@@ -1223,11 +1226,11 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             None
         }
     };
-    let staging = match uploads::Staging::start(&db) {
-        Ok(staging) => Some(staging),
+    let (staging, cleaner) = match uploads::Staging::start_joinable(&db, shutdown.subscribe()) {
+        Ok((staging, cleaner)) => (Some(staging), Some(cleaner)),
         Err(error) => {
             eprintln!("Could not start Games staging: {error:#}");
-            None
+            (None, None)
         }
     };
     let (games, recovery) = if without_worker {
@@ -1269,6 +1272,7 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         Some(RunningGames { ready, thread }) => (runtime.with_games_worker(ready), Some(thread)),
         None => (runtime, None),
     };
+    let upload_staging = runtime.drain_game_uploads();
     let runtime = Arc::new(runtime);
     let desktop_stop = shutdown.subscribe();
     let private_stop = shutdown.subscribe();
@@ -1311,29 +1315,28 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             wake.notify();
         }
     }
+    upload_staging.await;
     let tactic_stopped = match tactic_handoff {
         Some(handoff) => handoff.join().await,
         None => Ok(()),
     };
-    let workers = [recovery, departure_refresh, edit_worker, forecast];
+    let workers = [
+        Some(preparation),
+        recovery,
+        departure_refresh,
+        edit_worker,
+        forecast,
+        games_thread,
+        cleaner,
+    ];
     tokio::task::spawn_blocking(move || {
         let mut failed = Vec::new();
-        match preparation.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failed.push(format!("tempo-prepare-study: {error:#}")),
-            Err(_) => failed.push("tempo-prepare-study panicked".into()),
-        }
         for thread in workers.into_iter().flatten() {
             let name = thread.thread().name().unwrap_or("worker").to_owned();
-            if thread.join().is_err() {
-                failed.push(name);
-            }
-        }
-        if let Some(thread) = games_thread {
             match thread.join() {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => failed.push(format!("games-worker: {error:#}")),
-                Err(_) => failed.push("games-worker panicked".into()),
+                Ok(Err(error)) => failed.push(format!("{name}: {error:#}")),
+                Err(_) => failed.push(format!("{name} panicked")),
             }
         }
         writer.close();

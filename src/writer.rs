@@ -25,6 +25,15 @@ impl std::fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
+/// A cooperative progress-handler interrupt can retire tentative work.
+pub fn storage_failed(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .is_some_and(|error| {
+            error.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted)
+        })
+}
+
 type Apply = Box<dyn FnOnce(&mut Connection, bool) + Send>;
 const WAITING_FOR_CLAIM: u8 = 0;
 const CLAIMED: u8 = 1;
