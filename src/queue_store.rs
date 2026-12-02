@@ -320,6 +320,26 @@ pub fn cancel(db: &Connection, card: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reclaim the addressed Queue projection after Openings has withdrawn a reply.
+pub(crate) fn reclaim_withdrawn_opening(db: &Connection, card: &str) -> Result<bool> {
+    let still_published = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1)",
+        [card],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if still_published {
+        return Ok(false);
+    }
+    cancel(db, card)?;
+    // Publication already invalidated the prepared order. Remove its leftover
+    // candidate without issuing a new catalog change for each retired reply.
+    db.execute(
+        "DELETE FROM prepared_queue WHERE card_id=?1 AND kind='opening'",
+        [card],
+    )?;
+    Ok(true)
+}
+
 /// Make the exact supplied published version available under a fresh lease epoch.
 pub(crate) fn activate_opening(db: &Connection, card: &str) -> Result<()> {
     anyhow::ensure!(can_repeat(db, card)?, Preparing);
