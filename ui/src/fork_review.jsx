@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { readView, visibleRead } from "./api.js";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 
 const pieces = ["Knight", "Bishop", "Rook", "Queen", "Pawn", "King"];
 const sites = { lichess: "Lichess", chesscom: "Chess.com", unknown: "Unknown" };
@@ -17,10 +18,13 @@ function matchesFork(row, selection) {
     row.movement === selection.movement;
 }
 
+const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
+
 export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged }) {
   const [filters, setFilters] = useState({});
   const [page, setPage] = useState(0);
   const [retry, setRetry] = useState(0);
+  const [sortBy, setSortBy] = useState(null);
   const query = new URLSearchParams({ dataset, ...filters, page }).toString();
   const [result, setResult] = useState(null);
   useEffect(() => {
@@ -93,13 +97,25 @@ export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged
     {data && <>
       <p role="status">{data.moves} fork {data.moves === 1 ? "move" : "moves"} · {data.games} {data.games === 1 ? "game" : "games"}</p>
       {!data.rows.length && <p>No forks match these filters.</p>}
-      <ul className="items fork-results">{data.rows.map(row => <li key={`${row.id}:${row.ply}:${row.movement}`}>
-        <button aria-pressed={matchesFork(row, selected)} onClick={() => open({ ...row, dataset })}>
-          <strong>{forkLabel(row.piece)} · {row.white} vs {row.black}</strong>{" "}
-          <small>{[row.played_on, `Ply ${row.ply + 1}`, row.movement, sites[row.website], sources[row.source], row.learner_rating,
-            row.time_control].filter(Boolean).join(" · ")}</small>
-        </button>
-      </li>)}</ul>
+      {data.rows.length > 0 && <TempoDataTable label="Fork results" rows={data.rows}
+        rowKey={row => `${row.id}:${row.ply}:${row.movement}`}
+        columnOrder={["fork", "played", "rating", "source", "clock"]}
+        maxRows={25} sortBy={sortBy} onSortChange={setSortBy}
+        columns={{
+          fork: { label: "Fork", compare: (a, b) => forkLabel(a.piece).localeCompare(forkLabel(b.piece)) ||
+            a.ply - b.ply || a.movement.localeCompare(b.movement),
+            render: row => <button type="button" aria-pressed={matchesFork(row, selected)}
+              onClick={() => open({ ...row, dataset })}>
+              {forkLabel(row.piece)} · {row.white} vs {row.black}{" "}
+              <small>Ply {row.ply + 1} · {row.movement}</small>
+            </button> },
+          played: { label: "Played on", compare: (a, b) => dateKey(a).localeCompare(dateKey(b)),
+            render: row => row.played_on || "Unknown" },
+          rating: { label: "Rating", compare: (a, b) => (a.learner_rating ?? 0) - (b.learner_rating ?? 0),
+            render: row => row.learner_rating ?? "Unknown" },
+          source: { label: "Source", render: row => [sites[row.website], sources[row.source]].filter(Boolean).join(" · ") },
+          clock: { label: "Time control", render: row => row.time_control || "Unknown" },
+        }} />}
       {(page > 0 || data.next !== null) && <div className="controls">
         <button disabled={page === 0} onClick={() => turn(page - 1)}>Previous page</button>
         <span>Page {page + 1}</span>

@@ -443,7 +443,9 @@ supplies a label, a pure cell renderer, and optionally an ascending comparator.
 `columnOrder` lists the visible IDs from left to right. A null `sortBy` uses
 source order. A sort object selects a visible sortable column and an ascending
 or descending direction. Equal values retain source order. Header clicks request
-a new sort via `onSortChange`. Omitting that callback makes sorting read-only.
+a new sort via `onSortChange`. A caller can opt into mount-local sorting with
+`sortable` and omit both controlled sort props. Other tables omit the callback
+to display fixed order.
 Invalid column, sort, or page-size configuration raises a programming error.
 
 A positive integer `maxRows` caps each page. Changing sort or page size restarts
@@ -452,3 +454,12 @@ the supplied rows and renders at most one page of cells. It performs zero
 requests and durable writes. Page state lasts for the mount. Gap review supplies
 at most one row per legal move and keeps selection, scoring and recommendation
 attached to the accepted review when the user changes the display.
+
+
+The archive, libraries, decision reports and authoring previews present rows
+that their features already loaded. Table paging and sorting never load
+further rows. Explicit source paging uses the original cursor and retry paths.
+Row actions retain their original identities. Sorting does not change engine
+recommendations, forecast order, selection, or pending command envelopes.
+Gaps owns its report-page read independently of authoring command admission.
+Similar Positions reads dataset identity through the application context.

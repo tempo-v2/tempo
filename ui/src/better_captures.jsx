@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useState } from "react";
 import { readView, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 
 function captureChoices(game, reply) {
   const rows = reply?.moves;
@@ -30,6 +31,8 @@ function captureChoices(game, reply) {
   }
   return choices;
 }
+
+const moveNumber = row => row.number + (row.color === "w" ? "." : "…");
 
 export function BetterCaptures({ game, variation, onReview, onShow, onReset }) {
   const [open, setOpen] = useState(false);
@@ -81,12 +84,16 @@ export function BetterCaptures({ game, variation, onReview, onShow, onReset }) {
         setRetry(count => count + 1);
       }}>Retry better captures</button></p>}
       {view?.choices?.length === 0 && <p>No better captures found in completed fork checks.</p>}
-      {view?.choices?.length > 0 && <ul className="items">{view.choices.map(row => <li key={row.ply}>
-        <button aria-pressed={choice === row} onClick={() => {
-          setSelected(row.ply);
-          onReview(row.ply);
-        }}>{row.number}{row.color === "w" ? "." : "…"} {row.played} → {row.better}</button>
-      </li>)}</ul>}
+      {view?.choices?.length > 0 && <TempoDataTable label="Better captures" rows={view.choices}
+        rowKey={row => row.ply} columnOrder={["move", "played", "better"]} maxRows={20} sortable
+        columns={{
+          move: { label: "Move", compare: (a, b) => a.ply - b.ply,
+            render: row => <button type="button" aria-pressed={choice === row}
+              aria-label={`Review ${moveNumber(row)} ${row.played} → ${row.better}`}
+              onClick={() => { setSelected(row.ply); onReview(row.ply); }}>{moveNumber(row)}</button> },
+          played: { label: "Played", compare: (a, b) => a.played.localeCompare(b.played), render: row => row.played },
+          better: { label: "Better capture", compare: (a, b) => a.better.localeCompare(b.better), render: row => row.better },
+        }} />}
       {choice && <div className="controls">
         <button onClick={() => onReview(choice.ply)}>Before your move</button>
         <button onClick={() => onReview(choice.ply + 1)}>Played continuation · {choice.played}</button>

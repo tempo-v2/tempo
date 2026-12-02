@@ -65,7 +65,6 @@ pub enum Reader {
     Drill,
     GameDeparture,
     OpeningPlaybackSettings,
-    RepertoireReviewContext,
     RepertoireReviewScan,
     RepertoireReviewRoutes,
     RepertoireReviewPair,

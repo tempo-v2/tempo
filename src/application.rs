@@ -1310,7 +1310,6 @@ owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progres
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
 owned_operation!(BrowseSimilarMoves { database: PathBuf }, crate::repertoire_similarity::browse, (request: crate::repertoire_similarity::BrowseRequest) -> crate::ViewResult);
 
-owned_operation!(RepertoireReviewContext { database: PathBuf }, crate::repertoire_consistency::context, () -> ViewResult);
 owned_operation!(RepertoireReviewScan { database: PathBuf }, crate::repertoire_consistency::scan, (request: crate::repertoire_consistency::ScanRequest) -> ViewResult);
 owned_operation!(RepertoireReviewRoutes { database: PathBuf }, crate::repertoire_consistency::routes, (address: crate::repertoire_consistency::Address) -> ViewResult);
 owned_operation!(RepertoireReviewEngine { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::repertoire_consistency::analyze, (address: crate::repertoire_consistency::Address) -> ViewResult);
