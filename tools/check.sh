@@ -22,6 +22,7 @@ case "${1:-develop}" in
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
+    check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
     check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply

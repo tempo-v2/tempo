@@ -16,6 +16,9 @@ execute and pass:
 - SQLite Answer returns the same receipt after replay and reopen with zero writes.
 - Queue planning and selection cannot read Study state.
 - Answer stays bounded with 10,000 unpublished Queue slots.
+- Pending Next and Reveal (Again) use bounded SQLite work with 100,000
+  unrelated quarantined Catalog rows. Changing the prepared priority changes
+  the selected card.
 - Current remains available without optional Catalog name reads.
 - Opening issuance and recovery use the correct repertoire at a shared position.
 - Shutdown reports a claimed commit failure after its caller disconnects.
