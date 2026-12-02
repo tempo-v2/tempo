@@ -450,7 +450,8 @@ mod tests {
         }
         db.execute_batch(
             "DROP TABLE study_order_state; DROP TABLE study_order_entry;
-             ALTER TABLE queue_issued DROP COLUMN obligation;",
+             ALTER TABLE queue_issued DROP COLUMN obligation;
+             ALTER TABLE cards DROP COLUMN title_after_answer;",
         )?;
         Ok(())
     }
@@ -476,6 +477,9 @@ mod tests {
         ensure!(!path.exists(), "browser fixture database already exists");
         let mut db = Database::predecessor(&path, INCIDENT_SCHEMA)?;
         db.execute_batch(include_str!("study_order.sql"))?;
+        db.execute_batch(
+            "ALTER TABLE cards ADD COLUMN title_after_answer INTEGER NOT NULL DEFAULT 0",
+        )?;
         seed(&mut db)?;
         let old = &INCIDENTS[0];
         let active = stage_study(&mut db, old)?;
@@ -495,6 +499,9 @@ mod tests {
         let path = files.path().join("study.sqlite3");
         let mut db = Database::predecessor(&path, INCIDENT_SCHEMA)?;
         db.execute_batch(include_str!("study_order.sql"))?;
+        db.execute_batch(
+            "ALTER TABLE cards ADD COLUMN title_after_answer INTEGER NOT NULL DEFAULT 0",
+        )?;
         seed(&mut db)?;
         let old = &INCIDENTS[0];
         let already_learned = &INCIDENTS[1];

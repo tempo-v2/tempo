@@ -1,0 +1,209 @@
+use super::{uci, value};
+use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::{Bitboard, Chess, Move, Position, Role, Square, attacks};
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkPiece {
+    Knight,
+    Rook,
+    Pawn,
+    Bishop,
+    Queen,
+    King,
+}
+
+impl ForkPiece {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Knight => "Knight fork",
+            Self::Rook => "Rook fork",
+            Self::Pawn => "Pawn fork",
+            Self::Bishop => "Bishop fork",
+            Self::Queen => "Queen fork",
+            Self::King => "King fork",
+        }
+    }
+}
+
+const PIECES: [(Role, ForkPiece); 6] = [
+    (Role::Knight, ForkPiece::Knight),
+    (Role::Rook, ForkPiece::Rook),
+    (Role::Pawn, ForkPiece::Pawn),
+    (Role::Bishop, ForkPiece::Bishop),
+    (Role::Queen, ForkPiece::Queen),
+    (Role::King, ForkPiece::King),
+];
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ForkRoot {
+    pub movement: String,
+    pub piece: ForkPiece,
+    pub targets: [String; 2],
+}
+
+fn threatened(board: &Chess, square: Square) -> Bitboard {
+    let piece = board.board().piece_at(square).expect("forking piece");
+    attacks::attacks(square, piece, board.board().occupied()) & board.board().by_color(!piece.color)
+}
+
+fn material_gain(movement: Move) -> i16 {
+    i16::from(movement.capture().map_or(0, value))
+        + movement
+            .promotion()
+            .map_or(0, |role| i16::from(value(role)) - 1)
+}
+
+/// A direct fork wins on a threatened square on the next move, even
+/// allowing an immediate legal recapture. Each reply must concede a win.
+fn direct_fork(board: &Chess, root: Move, deadline: Instant) -> Result<Option<[Square; 2]>> {
+    let square = root.to();
+    let mut after = board.clone();
+    after.play_unchecked(root);
+    let targets = threatened(&after, square);
+    let new_targets = targets & !threatened(board, root.from().expect("non-castling move"));
+    if targets.count() < 2 || new_targets.is_empty() {
+        return Ok(None);
+    }
+    let check = targets & after.board().kings();
+    let replies = after.legal_moves();
+    if replies.is_empty() {
+        return Ok(None);
+    }
+    let mut conceded = Vec::with_capacity(replies.len());
+    let mut winning_targets = Bitboard::EMPTY;
+    for reply in replies {
+        ensure!(Instant::now() < deadline, "Games fork scan timed out");
+        if reply.capture().is_some() && reply.to() == square {
+            return Ok(None);
+        }
+        let mut continuation = after.clone();
+        continuation.play_unchecked(reply);
+        let mut wins = Bitboard::EMPTY;
+        for capture in continuation.legal_moves() {
+            if capture.from() != Some(square)
+                || capture.capture().is_none()
+                || !targets.contains(capture.to())
+                || reply.from() == Some(capture.to())
+            {
+                continue;
+            }
+            let mut taken = continuation.clone();
+            taken.play_unchecked(capture);
+            let responses = taken.legal_moves();
+            let recapture = responses
+                .into_iter()
+                .filter(|response| response.to() == capture.to() && response.capture().is_some())
+                .map(material_gain)
+                .max()
+                .unwrap_or(0);
+            let gain = material_gain(capture) - recapture;
+            if gain > 0 && material_gain(root) - material_gain(reply) + gain > 0 {
+                wins.add(capture.to());
+            }
+        }
+        if wins.is_empty() {
+            return Ok(None);
+        }
+        winning_targets |= wins;
+        conceded.push(wins);
+    }
+    for first in winning_targets | check {
+        for second in (winning_targets | check).into_iter().filter(|&s| s > first) {
+            let pair = Bitboard::from_square(first) | Bitboard::from_square(second);
+            if !(pair & new_targets).is_empty()
+                && conceded.iter().all(|wins| !(*wins & pair).is_empty())
+            {
+                return Ok(Some([first, second]));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn roots(board: &Chess, deadline: Instant) -> Result<Vec<ForkRoot>> {
+    let legal = board.legal_moves();
+    let mut roots = Vec::new();
+    for (role, piece) in PIECES {
+        for movement in legal.iter().copied().filter(|movement| {
+            !movement.is_castle() && movement.promotion().unwrap_or(movement.role()) == role
+        }) {
+            ensure!(Instant::now() < deadline, "Games fork scan timed out");
+            if let Some(targets) = direct_fork(board, movement, deadline)? {
+                roots.push(ForkRoot {
+                    movement: uci(movement),
+                    piece,
+                    targets: targets.map(|square| square.to_string()),
+                });
+            }
+        }
+    }
+    Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chess::position;
+    use std::time::Duration;
+
+    #[test]
+    fn detects_all_forking_pieces_in_rollout_order() -> Result<()> {
+        for (piece, fen, movement) in [
+            (
+                ForkPiece::Knight,
+                "8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1",
+                "b5d4",
+            ),
+            (ForkPiece::Rook, "8/n5R1/8/8/8/8/1K6/3r3k w - - 0 1", "g7h7"),
+            (
+                ForkPiece::Pawn,
+                "8/8/4k1n1/8/5PK1/1r6/8/8 w - - 0 1",
+                "f4f5",
+            ),
+            (
+                ForkPiece::Bishop,
+                "8/8/7K/8/1k3B2/6r1/5n2/8 w - - 0 1",
+                "f4d6",
+            ),
+            (
+                ForkPiece::Queen,
+                "2Q5/8/3k4/6r1/8/4K3/8/2n5 w - - 0 1",
+                "c8d8",
+            ),
+            (ForkPiece::King, "6r1/6n1/4K3/8/8/8/k7/8 w - - 0 1", "e6f7"),
+            (
+                ForkPiece::Queen,
+                "3k4/P7/1K6/n7/8/5r2/8/8 w - - 0 1",
+                "a7a8q",
+            ),
+        ] {
+            let findings = roots(&position(fen)?, Instant::now() + Duration::from_secs(1))?;
+            assert!(
+                findings
+                    .iter()
+                    .any(|root| root.movement == movement && root.piece == piece),
+                "{piece:?} {movement} missing from {findings:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_defused_geometric_forks_and_unsafe_king_captures() -> Result<()> {
+        for (fen, movement) in [
+            // The black bishop can take the forking knight.
+            ("8/8/8/1Nn1br2/8/5k2/8/6K1 w - - 0 1", "b5d4"),
+            // The rook guards the knight's square, so the king cannot capture there.
+            ("6r1/6n1/4K3/8/8/8/k7/8 w - - 0 1", "e6f6"),
+            // The knight cannot move away from the line pin.
+            ("6k1/8/8/8/2r5/2N5/8/2K5 w - - 0 1", "c3e4"),
+        ] {
+            let findings = roots(&position(fen)?, Instant::now() + Duration::from_secs(1))?;
+            assert!(findings.iter().all(|root| root.movement != movement));
+        }
+        Ok(())
+    }
+}

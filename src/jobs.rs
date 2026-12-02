@@ -253,7 +253,11 @@ fn detector_turn(
             job: id,
             detector,
             version,
-            prefixes: db.mismatch_prefixes(&game, version, &findings)?,
+            prefixes: if detector == Detector::Repertoire {
+                db.mismatch_prefixes(&game, version, &findings)?
+            } else {
+                Default::default()
+            },
             game,
             file: Some(file),
             before: job.window_offset,
@@ -308,7 +312,7 @@ fn detector_turn(
         })?;
         return Ok(true);
     }
-    let bytes = db.capture_plan(&game, scanner::capture_program(version)?, deadline)?;
+    let bytes = db.capture_plan(&game, scanner::tactic_program(detector, version)?, deadline)?;
     if bytes.is_empty() {
         let batch = game_pipeline::DetectorBatch {
             job: id,

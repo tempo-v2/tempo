@@ -13,7 +13,8 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
     }
     let row = db
         .query_row(
-            "SELECT a.id,c.kind,c.title,c.color,c.fen,a.result,a.submission
+            "SELECT a.id,c.kind,CASE WHEN c.title_after_answer=0 THEN c.title ELSE '' END,
+                 c.color,c.fen,a.result,a.submission
          FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id",
             [],
             |r| {
@@ -249,18 +250,20 @@ pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerSta
     }
     ensure!(state(db)? == Some(input.attempt), Conflict::Attempt);
     let action = input.action.canonical(&fen)?;
-    let (card, answers): (String, String) = db
+    let (card, answers, feedback_title): (String, String, Option<String>) = db
         .query_row(
-            "SELECT a.card_id,a.issued_answers FROM attempts a
+            "SELECT a.card_id,a.issued_answers,CASE WHEN c.title_after_answer=1 THEN c.title END
+             FROM attempts a
              JOIN cards c ON c.id=a.card_id
              WHERE a.id=?1 AND c.kind='tactic' AND a.issued_answers IS NOT NULL",
             [input.attempt],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
         .ok_or(Conflict::Attempt)?;
     let answers: Vec<String> = serde_json::from_str(&answers)?;
     Ok(AnswerState::Pending(IssuedAnswer {
+        feedback_title,
         card,
         fen,
         answers,
@@ -281,6 +284,7 @@ pub fn accept_answer(
             rating,
             repeat,
             answers: issued.answers,
+            feedback_title: issued.feedback_title,
         },
     };
     db.execute(

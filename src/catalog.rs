@@ -1342,6 +1342,39 @@ pub enum GameTacticQualification {
     Removed { card: String },
 }
 
+/// Discovery always preserves an occupied occurrence, including a retired card.
+pub fn discover_game_tactic(
+    db: &Connection,
+    game: &str,
+    ply: usize,
+    fen: &str,
+    played: &str,
+    answer: &str,
+    label: &str,
+) -> Result<bool> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2)",
+        params![game, ply],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
+    let route = Route {
+        fen: fen.to_owned(),
+        moves: vec![answer.to_owned()],
+    };
+    let plan = prepare_tactic(TacticInput {
+        name: label,
+        route: &route,
+        answers: &route.moves,
+        source: Some((game, ply, played)),
+    })?;
+    let id = apply_tactic(db, &plan)?;
+    db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
+    db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
+    Ok(true)
+}
+
 /// Apply already-qualified catalog content. The caller routes any addressed
 /// lifecycle effects through their owners before accepting the qualification.
 pub fn qualify_game_tactic(
@@ -1354,7 +1387,7 @@ pub fn qualify_game_tactic(
 ) -> Result<GameTacticQualification> {
     let existing = db
         .query_row(
-            "SELECT t.id,c.fen,c.played_move,c.answers FROM tactics t JOIN cards c ON c.id=t.id
+            "SELECT t.id,c.fen,c.played_move,c.answers,t.game_discovery FROM tactics t JOIN cards c ON c.id=t.id
          WHERE t.game_id=?1 AND t.game_ply=?2",
             params![game, ply],
             |r| {
@@ -1363,11 +1396,12 @@ pub fn qualify_game_tactic(
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, saved_fen, saved_played, saved_answers)) = existing else {
+    let Some((id, saved_fen, saved_played, saved_answers, discovery)) = existing else {
         if let Some(answer) = answer {
             let route = Route {
                 fen: fen.to_owned(),
@@ -1388,6 +1422,13 @@ pub fn qualify_game_tactic(
         fen == saved_fen && played == saved_played,
         "Published tactic position changed"
     );
+    if discovery {
+        return Ok(if answer.is_some() {
+            GameTacticQualification::Kept
+        } else {
+            GameTacticQualification::Absent
+        });
+    }
     let Some(answer) = answer else {
         db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&id])?;
         return Ok(GameTacticQualification::Removed { card: id });

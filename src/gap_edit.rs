@@ -1077,6 +1077,7 @@ mod tests {
         // A historical accepted answer remains immutable after authoring changes.
         let receipt = serde_json::to_string(&crate::study::AnswerReceipt::Versioned {
             v1: crate::study::AnswerResultV1 {
+                feedback_title: None,
                 action: crate::study::AnswerAction::Play("f1b5".into()),
                 rating: crate::learning::Rating::Good,
                 repeat: crate::study::RepeatDisposition::None,
