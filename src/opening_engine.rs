@@ -236,11 +236,12 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         return Err(Busy {});
     }
     sent.map_err(|_| Unavailable {})?;
-    received.map_err(|error| match error.kind() {
-        io::ErrorKind::InvalidData => Malformed {},
-        _ => Unavailable {},
-    })?;
-    serde_json::from_slice(&reply).map_err(|_| Malformed {})
+    received
+        .and_then(|()| Ok(serde_json::from_slice(&reply)?))
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData if error.get_ref().is_some() => Malformed {},
+            _ => Unavailable {},
+        })
 }
 
 #[cfg(test)]
