@@ -309,8 +309,8 @@ impl Database {
             if version < 45 {
                 tx.execute_batch(include_str!("study_order.sql"))?;
             }
-            crate::game_pipeline::recover_capture_positions(&tx)?;
             tx.execute_batch(include_str!("fork_findings.sql"))?;
+            crate::game_pipeline::recover_capture_positions(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -387,8 +387,8 @@ impl Database {
         tx.execute_batch(include_str!("game_departure_refresh.sql"))?;
         crate::catalog::migrate_opening_membership(&tx)?;
         tx.execute_batch(include_str!("study_order.sql"))?;
-        crate::game_pipeline::recover_capture_positions(&tx)?;
         tx.execute_batch(include_str!("fork_findings.sql"))?;
+        crate::game_pipeline::recover_capture_positions(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

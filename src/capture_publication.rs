@@ -47,8 +47,9 @@ fn candidate(
 ) -> Result<Option<Candidate>> {
     let sql = match kind {
         FindingKind::Capture =>
-            "SELECT m.detector_version,q.policy_version,m.fen,m.position_id,m.played_move,m.captures,q.outcome
+            "SELECT m.detector_version,q.policy_version,coalesce(m.fen,a.fen),m.position_id,m.played_move,m.captures,q.outcome
              FROM capture_qualification q JOIN missed_captures m USING(game_id,ply,detector_version)
+             LEFT JOIN archived_capture_positions a USING(game_id,ply,detector_version)
              WHERE q.game_id=?1 AND q.ply=?2",
         FindingKind::Fork =>
             "SELECT detector_version,1,fen,position_id,played_move,roots,outcome
@@ -646,7 +647,11 @@ mod tests {
             reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
                 AuthAction::Read {
                     table_name:
-                        "metadata" | "capture_qualification" | "missed_captures" | "fork_findings",
+                        "metadata"
+                        | "capture_qualification"
+                        | "missed_captures"
+                        | "fork_findings"
+                        | "archived_capture_positions",
                     ..
                 } => Authorization::Allow,
                 AuthAction::Read { .. } => Authorization::Deny,
