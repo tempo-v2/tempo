@@ -94,34 +94,37 @@ pub async fn browse(
     opening_engine: Option<crate::opening_engine::Endpoint>,
     request: BrowseRequest,
 ) -> ViewResult {
-    let board = chess::strict_position(&request.fen).map_err(ApiError)?;
-    let mode = if request.scored {
-        wire::EngineMode::ScoredRoots
-    } else {
-        wire::EngineMode::TopFive
-    };
-    let reply = evaluate(
-        opening_engine.as_ref(),
-        wire::EngineRequest {
-            fen: request.fen,
-            mode,
-        },
-    )
-    .await;
-    let reply = match reply {
-        wire::EngineReply::Evaluated {
-            engine,
-            depth,
-            lines,
-        } => match rank_roots(&board, lines) {
-            Ok(lines) => wire::EngineReply::Evaluated {
+    let board = chess::strict_position(&request.fen)
+        .map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
+    let reply = if request.scored && board.legal_moves().is_empty() {
+        wire::EngineReply::Terminal
+    } else if request.scored {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(wire::QUICK_MAX_MILLIS));
+        match quick_roots(opening_engine.as_ref(), request.fen, deadline).await {
+            wire::QuickRootsReply::Evaluated {
                 engine,
                 depth,
                 lines,
+            } => match rank_roots(&board, lines) {
+                Ok(lines) => wire::EngineReply::Evaluated {
+                    engine,
+                    depth,
+                    lines,
+                },
+                Err(_) => wire::EngineReply::Unavailable,
             },
-            Err(_) => wire::EngineReply::Unavailable,
-        },
-        reply => reply,
+            wire::QuickRootsReply::Busy {} => wire::EngineReply::Busy,
+            _ => wire::EngineReply::Unavailable,
+        }
+    } else {
+        evaluate(
+            opening_engine.as_ref(),
+            wire::EngineRequest {
+                fen: request.fen,
+                mode: wire::EngineMode::TopFive,
+            },
+        )
+        .await
     };
     Ok(Json(reply).into_response())
 }

@@ -43,7 +43,7 @@ export function LineMoveReview({ board, label, saved, repertoire, color, onUse }
     document.addEventListener("visibilitychange", hide);
     setEngine(null);
     if (document.hidden) hide();
-    else api("openings/engine-moves", { fen, scored: true }, timeout(request, 5500), { requireJson: true })
+    else api("openings/engine-moves", { fen, scored: true }, timeout(request, 2000), { requireJson: true })
       .then(reply => { if (!request.signal.aborted) setEngine(reply); })
       .catch(() => { if (!request.signal.aborted) setEngine({ status: "unavailable" }); });
     return () => {

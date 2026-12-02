@@ -173,6 +173,10 @@ async function fixture(name, mobile, run, binary = candidate) {
       name: "Context qualification", color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
     });
     const bookPath = "openings/repertoires/" + encodeURIComponent(saved.id) + (blackArrival ? "/black" : "/white");
+    if (name === "edit-move-review") {
+      await run({ origin, api, database, route, bookPath, initial: snapshot(database) });
+      return;
+    }
     if (name === "italian") await api("openings", {
       name: "Two Knights qualification", color: "white", route: { fen: "", moves: knights }, source_opening: saved.id,
     });

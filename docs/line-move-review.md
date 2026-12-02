@@ -15,7 +15,7 @@ The review reads authored replies within the existing similarity reader's
 repertoire, 16,384-reply and 8 MiB limits. Stockfish reads the position through
 Chess's bounded standard FEN parser and asks the existing companion for every
 legal root. The engine operation retains its existing no-wait admission and
-five-second server deadline. The browser deadlines are 5.5 seconds for
+1.5-second quick-root deadline. The browser deadlines are two seconds for
 Stockfish and 1.5 seconds for similarity. The requests are read-only.
 
 Load Masters games sends just the selected standard FEN to Lichess's public
