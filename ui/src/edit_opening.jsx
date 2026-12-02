@@ -1,6 +1,6 @@
-import React, { useMemo, useState, useSyncExternalStore } from "react";
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
-import { api } from "./api.js";
+import { api, readView, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 
@@ -78,10 +78,10 @@ export async function deliverLineEdit(entry) {
   }
 }
 
-export function EditOpening({ line, sounds, onCancel, onReload, onSaved }) {
+export function EditOpening({ line, initialPly = null, saveLabel = "Save changes", sounds, onCancel, onReload, onSaved }) {
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
   const original = previous.join(" ");
-  const [cursor, setCursor] = useState(null);
+  const [cursor, setCursor] = useState(initialPly);
   const [text, setText] = useState(original);
   const [uncertain, setUncertain] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -144,7 +144,31 @@ export function EditOpening({ line, sounds, onCancel, onReload, onSaved }) {
         <dt>After this edit</dt><dd>{comparison(moveLabels(game))}</dd></dl>}
       {(issue || failure) && <p role="alert" className="error">{issue || failure}</p>}
       <div className="controls"><button className="primary" disabled={saving || stale || !!issue || !changed || moves.length <= line.start_at}
-        onClick={save}>{saving ? "Saving…" : uncertain ? "Retry save" : "Save changes"}</button>
+        onClick={save}>{saving ? "Saving…" : uncertain ? "Retry save" : saveLabel}</button>
         <button disabled={saving} onClick={stale || uncertain ? onReload : onCancel}>{stale || uncertain ? "Return to saved lines" : "Cancel"}</button></div>
     </div></div></section>;
+}
+
+export function StudyOpeningEditor({ target, sounds, onCancel, onSaved, onPendingSave }) {
+  const [state, setState] = useState(null);
+  const [load, setLoad] = useState(0);
+  useEffect(() => visibleRead(async signal => {
+    const qs = new URLSearchParams({ dataset: target.dataset, card: target.card });
+    try {
+      const line = await readView("openings/edit?" + qs, signal);
+      if (!signal.aborted) setState(line);
+    } catch (error) {
+      if (!signal.aborted) setState({ kind: "failed", message: error.message });
+    }
+  }), [target, load]);
+  if (state?.kind === "editable") return <EditOpening line={state} initialPly={state.ply} saveLabel="Save and return to Study"
+    sounds={sounds} onCancel={onCancel} onSaved={onSaved} onReload={onPendingSave} />;
+  const message = !state ? "Loading the saved line…"
+    : state.kind === "shared" ? "This move is shared by multiple saved lines. Changing it here would leave those lines in conflict."
+    : state.kind === "failed" ? state.message : "The saved line for this move is unavailable.";
+  return <section aria-label="Edit repertoire line"><h1>Edit line</h1>
+    <p role={state ? "alert" : "status"}>{message}</p>
+    {state?.kind === "failed" && <button onClick={() => { setState(null); setLoad(load + 1); }}>Retry</button>}
+    <button onClick={onCancel}>Back to Study</button>
+  </section>;
 }

@@ -175,6 +175,14 @@ impl Openings {
     }
 }
 
+store_capability!(OpeningForEdit, Query<crate::opening_edit::Locate, crate::opening_edit::Located>, queries::opening_for_edit, database);
+
+impl OpeningForEdit {
+    pub(super) async fn locate(&self, input: crate::opening_edit::Locate) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(Repertoires, Query<(String, String), Vec<catalog::Repertoire>>, queries::repertoires, database);
 
 impl Repertoires {

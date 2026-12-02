@@ -446,6 +446,22 @@ pub fn prior_review(db: &Connection, card: &str) -> Result<Option<crate::learnin
         .optional()?)
 }
 
+/// Learning's outstanding, exact-version miss survives Queue selection and restart.
+pub fn has_opening_miss(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_next_study_day n
+          JOIN cards c ON c.id=n.card AND c.answer_version=n.version WHERE n.card=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
+/// Discard only the addressed schedule. Accepted assessments are immutable.
+pub fn reset_review(db: &Connection, card: &str) -> Result<()> {
+    db.execute("DELETE FROM learning WHERE card_id=?1", [card])?;
+    Ok(())
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(crate) struct LearningSnapshot {
     stability: String,

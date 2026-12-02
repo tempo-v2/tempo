@@ -254,8 +254,9 @@ async function readCurrent(signal) {
   }
 }
 
-export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture }) {
+export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onEditOpening, openingEdited }) {
   const [card, setCard] = useState(null);
+  const [editNotice, setEditNotice] = useState(openingEdited);
   const shownCard = useRef(null);
   const [recoveryDataset, setRecoveryDataset] = useState(null);
   const recoveryBasis = useRef(null);
@@ -516,6 +517,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   function confirmOpeningCompletion(active) {
     const { phase, feedback } = active.opening;
     if (phase === "complete" && feedback?.rating) {
+      setEditNotice(null);
       const { san } = play(new Chess(feedback.before), feedback.moves[0]);
       setCompletedOpening({ dataset: active.dataset, san, rating: feedback.rating });
     }
@@ -562,11 +564,18 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     await retry.current();
   }
 
+  function returningFromEdit(active) {
+    return active?.dataset === openingEdited?.dataset && active?.opening?.phase === "changed";
+  }
+
   async function resumeStudy() {
     const active = await loadCurrent();
     if (!mounted.current) return;
     if (active) {
       await adoptView(active);
+      if (returningFromEdit(active) && shownCard.current === active) {
+        await applyOpeningAction(active, { kind: "leave" });
+      }
       return;
     }
     showCard(null);
@@ -831,6 +840,24 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     });
   }
 
+  async function applyOpeningAction(active, action) {
+    const intent = { dataset: active.dataset, run: active.opening.run, revision: active.opening.revision, action };
+    retry.current = () => applyOpeningAction(active, action);
+    const view = await openingActionDelivery(intent, active, invalidateDataset)();
+    if (!mounted.current) return;
+    if (view === null) {
+      confirmOpeningCompletion(active);
+      showCard(null);
+      setLoaded(false);
+      setQueuedNext({ leave: intent });
+    } else if (view === undefined || view === settledOpeningLeave) {
+      retry.current = () => refreshOpening(studyDecision(active));
+      await retry.current();
+    } else {
+      await adoptView(view);
+    }
+  }
+
   const heading = <>
     <div className="study-title-row">
       <h1>Study</h1>
@@ -840,6 +867,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           refreshCounts={invalidateCounts} />
       </div>
     </div>
+    {editNotice?.dataset === recoveryDataset && !staleDataset && <p role="status">
+      {editNotice.requeued ? "Repertoire move saved. Study reset the missed position and added it back to your queue." : "Repertoire move saved."}
+    </p>}
     {completedOpening && completedOpening.dataset === recoveryDataset && !staleDataset && <p
       className="study-opening-confirmation" role="status">{completedOpening.rating === "Again"
         ? `Opening review complete. ${completedOpening.san} is marked for review.`
@@ -851,6 +881,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     </div>}
   </>;
   const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;
+  if (pending && returningFromEdit(card)) return <ExerciseLayout label="Study" top={heading}>
+    <p role="status">Returning to Study…</p>
+  </ExerciseLayout>;
   if (card?.activity_mode === "opening_line") return <OpeningLineBoard
     key={`${card.dataset}/${card.opening.run}`}
     card={card} heading={heading} sounds={sounds}
@@ -858,25 +891,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     blocked={pending || Boolean(staleDataset || error)}
     overlay={overlayOpen} nextButton={nextButton}
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
-    send={action => {
-      const intent = { dataset: card.dataset, run: card.opening.run, revision: card.opening.revision, action };
-      const deliver = openingActionDelivery(intent, card, invalidateDataset);
-      return run(async () => {
-        const view = await deliver();
-        if (!mounted.current) return;
-        if (view === null) {
-          confirmOpeningCompletion(card);
-          showCard(null);
-          setLoaded(false);
-          setQueuedNext({ leave: intent });
-        } else if (view === undefined || view === settledOpeningLeave) {
-          retry.current = () => refreshOpening(studyDecision(card));
-          await retry.current();
-        } else {
-          await adoptView(view);
-        }
-      });
-    }}>
+    onEdit={onEditOpening && (() => onEditOpening({ dataset: card.dataset, card: card.opening.edit_card }))}
+    send={action => run(() => applyOpeningAction(card, action))}>
     {error && <div role="alert">{error.message} {retryControl}</div>}
   </OpeningLineBoard>;
   if (card?.activity_mode === "full_line") return <PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds}

@@ -62,6 +62,8 @@ pub struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_card: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub arrival: Option<chess::Route>,
 }
 
@@ -364,6 +366,15 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
     let guide = (state.phase == Phase::Correction
         || state.phase == Phase::Prompt && matches!(state.role, Some(Role::Teach | Role::Show)))
     .then(|| step.movement.clone());
+    // Expose the authored reply reference only when its answer is already shown.
+    let edit_card = (state.phase == Phase::Correction
+        || state.phase == Phase::Prompt && state.role == Some(Role::Teach))
+    .then(|| {
+        run.exercise.content[state.index]
+            .as_ref()
+            .map(|content| content.card.clone())
+    })
+    .flatten();
     let feedback = state.feedback.as_ref().map(|f| Feedback {
         before: f.before.clone(),
         moves: f.moves.clone(),
@@ -395,6 +406,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
                 feedback,
                 assessment: run.assessment,
                 guide,
+                edit_card,
                 arrival,
             },
         },
