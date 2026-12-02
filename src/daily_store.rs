@@ -1855,7 +1855,7 @@ mod tests {
             );
         });
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        let claimed = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match probe.transaction_with_behavior(Immediate) {
                     Ok(transaction) => transaction.rollback()?,
@@ -1869,12 +1869,15 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await??;
+        .await;
         shutdown.send_replace(true);
-        cleanup.await?;
+        let cleanup = cleanup.await;
         writer.close();
         let stopped =
-            tokio::task::spawn_blocking(move || thread.join().expect("writer panicked")).await?;
+            tokio::task::spawn_blocking(move || thread.join().expect("writer panicked")).await;
+        claimed??;
+        cleanup?;
+        let stopped = stopped?;
         assert!(
             stopped
                 .unwrap_err()
