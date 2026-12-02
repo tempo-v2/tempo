@@ -2065,6 +2065,28 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }, viewport]),
+  ["opening_game_help_keeps_manual_scroll_on_resize", async (browser, surface) => {
+    const card = openingCard(new Chess().fen());
+    await mounted(browser, surface, { card }, async ({ page, writes }) => {
+      await button(page, "Reveal answer").and(page.locator(":enabled")).waitFor();
+      await boardMatches(page, new Chess(card.fen));
+      await assertStudyBoardFits(page);
+      await page.getByText("Looking for a game miss?", { exact: true }).tap();
+      const help = page.getByText(/once the repertoire answer is visible/);
+      await help.waitFor();
+      await page.evaluate(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" }));
+      const before = await page.evaluate(() => ({ y: scrollY, boardTop: document.querySelector(".study-board").getBoundingClientRect().top }));
+      assert.ok(before.y > 0 && before.boardTop < 0, JSON.stringify(before));
+      await page.setViewportSize({ width: 667, height: 330 });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const after = await page.evaluate(() => ({ y: scrollY, max: document.documentElement.scrollHeight - innerHeight }));
+      // The browser can clamp to the 10 px taller viewport before the board grows.
+      assert.ok(after.y >= Math.min(before.y - 10, after.max) - 1, JSON.stringify({ before, after }));
+      const textBox = await help.boundingBox();
+      assert.ok(textBox.y >= 0 && textBox.y + textBox.height <= 330, "Previously visible help stays on-screen after resizing");
+      assert.deepEqual(writes, []);
+    });
+  }, { width: 667, height: 320 }],
   ...["play", "advance", "current", "current_unlabelled"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "recall");

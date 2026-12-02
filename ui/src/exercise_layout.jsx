@@ -6,7 +6,7 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
   const contextRef = useRef(null);
   const formFitFrame = useRef(0);
   const fitBoard = Boolean(top && board);
-  const align = useCallback(mayScroll => {
+  const align = useCallback((mayScroll, mayScrollBack = true) => {
     const region = boardRef.current;
     const viewport = window.visualViewport;
     if (!region || document.hidden || viewport?.scale > 1 || document.activeElement?.closest("dialog[open]")) return;
@@ -44,8 +44,8 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
       const contextTop = contextRef.current?.getBoundingClientRect().top ?? top;
       const visibleTop = bottom - contextTop <= height ? contextTop : top;
       const offset = bottom > height ? Math.ceil(bottom - height) : Math.floor(Math.min(0, visibleTop));
-      if (offset) window.scrollBy({ top: offset, behavior: "instant" });
-    } else {
+      if (offset > 0 || (offset < 0 && mayScrollBack)) window.scrollBy({ top: offset, behavior: "instant" });
+    } else if (mayScrollBack) {
       contextRef.current?.scrollIntoView({ block: "nearest" });
     }
   }, []);
@@ -54,8 +54,9 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
     if (!fitBoard) return;
     const region = boardRef.current;
     const resizeTarget = window.visualViewport ?? window;
-    const keepBoardVisible = () => align(!viewportPaused);
-    keepBoardVisible();
+    align(!viewportPaused);
+    // Passive geometry changes can fit the board without reversing a user's scroll toward the controls.
+    const keepBoardVisible = () => align(!viewportPaused, false);
     const observer = new ResizeObserver(keepBoardVisible);
     observer.observe(region);
     observer.observe(topRef.current);
