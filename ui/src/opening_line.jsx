@@ -390,7 +390,7 @@ export function OpeningLineBoard({
     <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
     <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
   </div>;
-  return <ExerciseLayout label="Study" top={heading} context={context} board={board}
+  return <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}
     viewportRef={exerciseViewport} viewportPaused={locked} viewportRevision={line.revision}
     boardNote={<details className="opening-game-help">
       <summary>Looking for a game miss?</summary>

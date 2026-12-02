@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, fileText, readView, visibleRead } from "./api.js";
+import { desktopBoardQuery } from "./exercise_layout.jsx";
 import { Replay } from "./board.jsx";
 import { GameFeedback } from "./game_feedback.jsx";
 import { More, useList } from "./library.jsx";
@@ -93,7 +94,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
   }, [jump]);
   function reviewPosition(target) {
     setPly(target);
-    boardHeading.current?.scrollIntoView({ block: "nearest" });
+    if (!window.matchMedia(desktopBoardQuery).matches) boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
   function draftOpening(at, destination, uncoveredReply) {
     addOpening({
@@ -117,7 +118,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
           {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
         </div>
       </>}</div>
-      <div>
+      <div tabIndex={0} role="region" aria-label="Game details">
         {game && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
         <h2>Game archive</h2>
@@ -128,7 +129,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
           aria-pressed={game?.id === row.id} className={game?.id === row.id ? "selected" : undefined}
           onClick={() => {
             cancelReplay.current?.(); setReplayFailure(null); setGame(row); setPly(0);
-            window.scrollTo(0, 0);
+            if (!window.matchMedia(desktopBoardQuery).matches) window.scrollTo(0, 0);
           }}>
           {row.white} vs {row.black} <small>{row.played_on}</small>
         </button></li>)}</ul>

@@ -1,3 +1,4 @@
+import { useDesktopBoard } from "./exercise_layout.jsx";
 import { EditOpening, deliverLineEdit, usePendingLineEdit } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
@@ -302,6 +303,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setError("");
     setEditing(line);
   }
+  const desktop = useDesktopBoard();
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     onReload={() => { setEditing(null); setOpening(null); list.load(); }}
     onSaved={updated => {
@@ -329,8 +331,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     <More list={list} />
   </section>;
   return <section aria-label="Openings"><h1>Openings</h1>
-    {!showGameDraft && savedLines}
-    {showGameDraft && <h2 tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
+    {!showGameDraft && !(desktop && (opening || creating)) && savedLines}
+    {showGameDraft && !desktop && <h2 tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
     {(opening || creating) && <div className="split">
       <div>
         {opening ? <><h2>{opening.name}</h2>
@@ -351,7 +353,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           </div>
         </>}
       </div>
-      <div>
+      <div tabIndex={0} role="region" aria-label="Opening details">
+        {desktop && showGameDraft && <h2 tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
         {!opening && <form onSubmit={save}>
           <label>Repertoire<select required value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
             const next = e.target.value;
@@ -396,11 +399,14 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           <button disabled={!startingText.trim()} onClick={() => chooseStart(true)}>Use these moves as the line</button>
         </details>
 
+        {desktop && savedLines}
+        {desktop && notice && <p role="status">{notice}</p>}
+        {desktop && error && <p role="alert">{error}</p>}
       </div>
     </div>}
-    {notice && <p role="status">{notice}</p>}
-    {error && <p className="error" role="alert">{error}</p>}
-    {showGameDraft && savedLines}
+    {(!desktop || !(opening || creating)) && notice && <p role="status">{notice}</p>}
+    {(!desktop || !(opening || creating)) && error && <p className="error" role="alert">{error}</p>}
+    {showGameDraft && !desktop && savedLines}
   </section>;
 }
 
@@ -450,7 +456,7 @@ function TacticLibrary({ openGame, sounds, captured }) {
         </a>}
         {openGame && problem.source_game && <button onClick={() => openGame(problem.source_game, problem.source_ply)}>View source game</button>}
       </>}</div>
-      <div>
+      <div tabIndex={0} role="region" aria-label="Puzzle details">
         <h2>Puzzle library</h2>
         {!list.rows.length && <p>No puzzles saved yet.</p>}
         <ul className="items">{list.rows.map((row) => <li key={row.id}>

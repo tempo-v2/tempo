@@ -4600,6 +4600,47 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }],
+  ["desktop_board_geometry", async (browser, surface) => {
+    if (surface.mobile) return;
+    const title = Promise.withResolvers();
+    const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
+      color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,
+      opening: { run: 7, revision: 0, phase: "prompt", index: 0, prompts: 1,
+        role: "scheduled", assessment: null, feedback: null } };
+    await mounted(browser, surface, { card, openingLabel: async route =>
+      route.fulfill({ json: await title.promise }) }, async ({ page, writes }) => {
+      await button(page, "Reveal answer").waitFor();
+      await page.evaluate(() => {
+        window.boardFrames = [];
+        const sample = () => {
+          const { x, y, width, height } = document.querySelector("cg-board").getBoundingClientRect();
+          window.boardFrames.push([x, y, width, height, window.scrollY]);
+          requestAnimationFrame(sample);
+        };
+        sample();
+      });
+      title.resolve("A long repertoire name ".repeat(12).trim());
+      await page.getByText(/A long repertoire name/).waitFor();
+      const frames = await page.evaluate(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return window.boardFrames;
+      });
+      for (const frame of frames) {
+        assert.ok(frame.every((value, index) => Math.abs(value - frames[0][index]) <= .5),
+          JSON.stringify({ before: frames[0], frame }));
+      }
+      assert.deepEqual(writes, []);
+      const pane = page.getByRole("region", { name: "Study details" });
+      await pane.evaluate(element => {
+        element.querySelector(".study-panel").style.minHeight = "1500px";
+        element.scrollTop = 350;
+      });
+      assert.equal(await pane.evaluate(element => element.scrollTop), 350);
+      assert.equal(await page.evaluate(() => window.scrollY), 0);
+      await page.setViewportSize({ width: 1000, height: 500 });
+      await page.waitForFunction(() => document.querySelector("cg-board").getBoundingClientRect().bottom <= innerHeight);
+    });
+  }],
   ["opening_guided_correction", async (browser, surface) => {
     const card = { dataset, attempt: 7, kind: "opening", activity_mode: "opening_line", title: "Opening",
       color: "white", fen: nb4.fen, legal: legal(nb4.fen), result: null,

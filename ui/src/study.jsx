@@ -906,7 +906,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
-  return <ExerciseLayout label="Study" board={board} top={heading}>
+  return <ExerciseLayout label="Study" board={board} top={heading} detailIdentity={card?.attempt}>
     {error && <div className="error" role={error.code === "study_preparing" ? "status" : "alert"}>{error.message} {retryControl}</div>}
     {!loaded && !error && <p role="status">{pending ? "Checking for study cards…" : "Loading Study…"}</p>}
     {loaded && !card && !error && <div className="study-action">

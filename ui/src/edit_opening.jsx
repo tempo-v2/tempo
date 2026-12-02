@@ -132,7 +132,7 @@ export function EditOpening({ line, sounds, onCancel, onReload, onSaved }) {
           <option value={index + 1} key={index}>After {move.before.split(" ")[5]}{move.color === "w" ? ". " : "... "}{move.san}</option>)}
       </select></label>}
       {ply < moves.length && <p>Playing a move here replaces the remaining moves in this line.</p>}
-    </div><div>
+    </div><div tabIndex={0} role="region" aria-label="Line details">
       <label>Line moves<textarea value={text} disabled={saving || uncertain} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
       <p>Edit the notation, or choose a board position and play a move. The board follows the notation.</p>
