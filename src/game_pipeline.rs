@@ -527,6 +527,7 @@ mod tests {
         db.execute_batch(include_str!("lichess_packs.sql"))?;
         db.execute_batch(include_str!("job_turns.sql"))?;
         db.execute_batch(include_str!("operation_bounds.sql"))?;
+        db.execute_batch(include_str!("job_admission.sql"))?;
         games::upgrade(db)?;
         db.execute_batch(include_str!("detectors.sql"))?;
         db.execute_batch(include_str!("card_availability.sql"))?;
