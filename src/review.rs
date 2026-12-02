@@ -362,40 +362,119 @@ mod tests {
             [generation],
         )?;
 
-        // Inject a live aggregate read into the actual Next lookup on this
-        // connection only. The rejected attempt must leave the head intact.
-        db.execute_batch(
-            "CREATE TEMP VIEW study_order_entry AS
-             SELECT * FROM main.study_order_entry
-             WHERE (SELECT count(*) FROM main.daily_due_size)>=0;",
-        )?;
-        db.flush_prepared_statement_cache();
-        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read {
-                table_name: "daily_due_size" | "daily_new_size",
-                ..
-            } if matches!(context.accessor, None | Some("study_order_entry")) => {
-                Authorization::Deny
+        let guard = |context: AuthContext<'_>| {
+            use AuthAction::*;
+            use Authorization::{Allow, Deny};
+
+            // SQLite reports reads inside named schema triggers separately.
+            // These triggers maintain the addressed charge, lease and projection.
+            if context
+                .accessor
+                .is_some_and(|name| name != "study_order_entry")
+            {
+                return Allow;
             }
-            _ => Authorization::Allow,
-        }));
+            let allowed = match context.action {
+                Read {
+                    table_name,
+                    column_name,
+                    ..
+                } => match table_name {
+                    "daily_due" => matches!(column_name, "card_id" | "day" | "generation"),
+                    "daily_new" => matches!(
+                        column_name,
+                        "card_id" | "day" | "generation" | "kind" | "committed"
+                    ),
+                    "daily_day" => matches!(
+                        column_name,
+                        "day"
+                            | "due_head"
+                            | "opening_new_head"
+                            | "tactic_new_head"
+                            | "commitments"
+                            | "mix_balance"
+                    ),
+                    "daily_clock" => column_name == "due_generation",
+                    "prepared_queue" => matches!(
+                        column_name,
+                        "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
+                    ),
+                    "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
+                    // SQLite checks these keys when preparing the issued attempt
+                    // and the optional full-line play inserts.
+                    "study_answer_archive" => column_name == "attempt",
+                    "opening_miss_receipts" => column_name == "assessment",
+                    "lichess_starts" | "lichess_moves" => column_name == "play",
+                    "metadata"
+                    | "study"
+                    | "attempts"
+                    | "study_work"
+                    | "cards"
+                    | "opening_session_current"
+                    | "opening_session_run"
+                    | "lichess_cards"
+                    | "lichess_plays"
+                    | "lichess_versions"
+                    | "queue_issued"
+                    | "queue_pending"
+                    | "prepared_queue_state"
+                    | "study_order_state"
+                    | "study_order_entry"
+                    | "sqlite_master" => true,
+                    _ => false,
+                },
+                Insert { table_name } => matches!(
+                    table_name,
+                    "attempts" | "lichess_plays" | "study_work" | "queue_issued"
+                ),
+                Delete { table_name } => {
+                    matches!(table_name, "daily_due" | "queue_pending" | "queue_issued")
+                }
+                Update { table_name, .. } => matches!(
+                    table_name,
+                    "daily_new" | "daily_day" | "study" | "queue_state" | "study_order_state"
+                ),
+                _ => true,
+            };
+            if allowed {
+                Allow
+            } else {
+                eprintln!("Denied Next access: {:?}", context.action);
+                Deny
+            }
+        };
         let input = || Next {
             after: None,
             dataset: None,
         };
-        let rejected = next_at(&mut db, input(), now)
-            .err()
-            .expect("forbidden read");
-        assert!(
-            matches!(
-                rejected.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(error, _))
-                    if error.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
-            ),
-            "{rejected:#}"
-        );
-        db.execute_batch("DROP VIEW temp.study_order_entry")?;
+        // Inject unauthorized policy reads into the real lookup on this
+        // connection only. Each rejected attempt must preserve the head.
+        for query in [
+            "SELECT count(*) FROM main.daily_due_size",
+            "SELECT max(ordinal) FROM main.daily_due",
+        ] {
+            db.execute_batch(&format!(
+                "CREATE TEMP VIEW study_order_entry AS
+                 SELECT * FROM main.study_order_entry WHERE coalesce(({query}),0)>=0;"
+            ))?;
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(guard));
+            let rejected = next_at(&mut db, input(), now)
+                .err()
+                .expect("forbidden read");
+            assert!(
+                matches!(
+                    rejected.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::SqliteFailure(error, _))
+                        if error.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
+                ),
+                "{rejected:#}"
+            );
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            db.execute_batch("DROP VIEW temp.study_order_entry")?;
+        }
         db.flush_prepared_statement_cache();
+        db.authorizer(Some(guard));
         let result = next_at(&mut db, input(), now)?;
         assert_eq!(result.expect("published target").title, targets[1]);
         Ok(())
