@@ -452,3 +452,5 @@ the supplied rows and renders at most one page of cells. It performs zero
 requests and durable writes. Page state lasts for the mount. Gap review supplies
 at most one row per legal move and keeps selection, scoring and recommendation
 attached to the accepted review when the user changes the display.
+
+<!-- Disposable hosted architecture qualification. -->
