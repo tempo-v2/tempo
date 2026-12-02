@@ -32,11 +32,25 @@ CREATE TABLE opening_catalog_route_label (
     PRIMARY KEY(generation,line)
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX opening_catalog_route_label_address ON opening_catalog_route_label(line,generation);
-CREATE VIEW opening_route_label_history AS
-SELECT line,revision,name FROM opening_line_label
-UNION ALL
-SELECT l.line,p.revision,l.name FROM opening_catalog_route_label l
-JOIN opening_catalog_publication p ON p.generation=l.generation;
+CREATE VIEW published_opening_payloads AS
+SELECT o.id,o.repertoire_id,o.color,o.canonical_route,o.route,o.start_at,
+       coalesce((SELECT name FROM (
+           SELECT * FROM (
+               SELECT name,revision FROM opening_line_label
+               WHERE line=o.id ORDER BY revision DESC LIMIT 1
+           )
+           UNION ALL
+           SELECT * FROM (
+               SELECT l.name,p.revision FROM opening_catalog_route_label l
+               JOIN opening_catalog_publication p ON p.generation=l.generation
+               WHERE l.line=o.id ORDER BY l.generation DESC LIMIT 1
+           )
+       ) ORDER BY revision DESC LIMIT 1),o.name) AS name
+FROM openings o WHERE o.alias_of IS NULL AND (
+    o.draft_payload=0 OR EXISTS(SELECT 1 FROM opening_line_label WHERE line=o.id)
+    OR EXISTS(SELECT 1 FROM opening_catalog_route_label l
+              JOIN opening_catalog_publication p ON p.generation=l.generation WHERE l.line=o.id)
+);
 
 CREATE TABLE opening_catalog_line (
     repertoire TEXT NOT NULL,
@@ -83,23 +97,19 @@ JOIN openings o ON o.id=m.line;
 DROP VIEW authored_openings;
 CREATE VIEW authored_openings AS
 SELECT m.line AS id,m.repertoire AS repertoire_id,
-       coalesce((SELECT name FROM opening_route_label_history WHERE line=m.line ORDER BY revision DESC LIMIT 1),o.name) AS name,
-       m.color,coalesce(o.canonical_route,o.route) AS route,o.start_at
+       o.name,m.color,coalesce(o.canonical_route,o.route) AS route,o.start_at
 FROM opening_catalog_line m
 JOIN opening_catalog_head h ON (h.repertoire,h.color,h.generation)=(m.repertoire,m.color,m.generation)
-JOIN openings o ON o.id=m.line;
+JOIN published_opening_payloads o ON o.id=m.line;
 
 DROP VIEW saved_opening_versions;
 CREATE VIEW saved_opening_versions AS
 SELECT o.id,o.repertoire_id,
-       coalesce((SELECT name FROM opening_route_label_history WHERE line=o.id ORDER BY revision DESC LIMIT 1),o.name) AS name,
+       o.name,
        o.color,coalesce(o.canonical_route,o.route) AS route,o.start_at,m.line IS NULL AS archived
-FROM openings o
+FROM published_opening_payloads o
 LEFT JOIN opening_catalog_head h ON (h.repertoire,h.color)=(o.repertoire_id,o.color)
-LEFT JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,o.id)
-WHERE o.alias_of IS NULL AND (o.draft_payload=0 OR EXISTS(
-    SELECT 1 FROM opening_route_label_history WHERE line=o.id
-));
+LEFT JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,o.id);
 
 CREATE VIEW current_opening_catalog_reply AS
 SELECT c.id AS card,m.epoch FROM cards c
