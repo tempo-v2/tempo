@@ -7,7 +7,10 @@ const os = require("node:os");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
-const [candidate, predecessor, snapshot] = process.argv.slice(2).map(value => path.resolve(value));
+const args = process.argv.slice(2);
+const openingReviewOnly = args[0] === "--opening-review-only";
+if (openingReviewOnly) args.shift();
+const [candidate, predecessor, snapshot] = args.map(value => path.resolve(value));
 assert(candidate && Boolean(predecessor) === Boolean(snapshot), "Supply CANDIDATE [PREDECESSOR SNAPSHOT]");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "tempo-feedback-"));
 const start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -51,7 +54,9 @@ async function serve(binary, db, run, worker = true) {
           }),
         });
         const data = await reply.json();
-        if (body === undefined && data?.code === "view_unavailable" && attempt < 10) {
+        const readBusy = body === undefined && data?.code === "view_unavailable";
+        const uploadBusy = endpoint === "games/uploads" && data?.code === "staging_unavailable";
+        if ((readBusy || uploadBusy) && attempt < 10) {
           await new Promise(resolve => setTimeout(resolve, 50));
           continue;
         }
@@ -92,14 +97,22 @@ function panel(page) {
 function chooseGame(page, label) {
   return page.getByRole("button", { name: label }).first().click();
 }
-function chooseBook(page, value) {
-  return panel(page).getByRole("combobox", { name: "Repertoire", exact: true }).selectOption(value);
+async function openComparison(page) {
+  await panel(page).getByText("Your move comparison", { exact: true }).click();
+}
+async function chooseBook(page, value) {
+  const select = panel(page).getByRole("combobox", { name: "Repertoire", exact: true });
+  if (await select.inputValue() !== value) {
+    await select.selectOption(value);
+  }
+  if (!(await panel(page).locator("details").evaluate(node => node.open))) await openComparison(page);
 }
 function count(page, text) {
   return panel(page).getByText(text, { exact: true }).waitFor();
 }
 function studyState(db) {
-  return ["learning", "attempts", "study", "prepared_queue", "prepared_queue_state", "deck", "repeat_obligation"]
+  return ["learning", "attempts", "study", "study_work", "prepared_queue", "prepared_queue_state",
+    "queue_pending", "queue_issued", "daily_due", "daily_new"]
     .map(table => sql(db, "SELECT * FROM " + table + " ORDER BY rowid"));
 }
 
@@ -115,6 +128,82 @@ async function holdFeedbackRead(page, pathname) {
   }, { times: 1 });
   await intercepted;
   return release;
+}
+
+async function openingReviewFlow(browser) {
+  const db = path.join(root, "opening-review.sqlite3");
+  const page = await browser.newPage({ viewport: { width: 1130, height: 880 } });
+  page.setDefaultTimeout(6000);
+  const requests = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    requests.push([request.method(), url.pathname, url.search]);
+  });
+  const line = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3"];
+  const reviewPath = (game, book) => "games/archive/" + game + "/opening-review/" + book;
+  const archive = (opponent, moves) =>
+    `[White "Alex"]\n[Black "${opponent}"]\n[Result "1/2-1/2"]\n\n${moves} 1/2-1/2`;
+  let book;
+  await serve(candidate, db, async ({ api }) => {
+    await api("settings/new-openings", {
+      paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0,
+    });
+    await importGame(api, db, "Alex", archive("Morgan", "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6"));
+    await importGame(api, db, "Alex", archive("Riley", "1. e4 e5 2. Nf3 Nf6 3. Nxe5 d6"));
+    await importGame(api, db, "Alex", archive("Jordan", "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3"));
+    await drained(db);
+    book = await addLine(api, "Italian Game", "white", line);
+  });
+
+  // Replay and opening review require no comparison report or running worker.
+  await serve(candidate, db, async ({ origin, api }) => {
+    const before = sql(db, "SELECT count(*) FROM jobs");
+    assert.equal(sql(db, "SELECT count(*) FROM repertoire_feedback"), "0");
+    await enterGames(page, origin);
+    requests.length = 0;
+    await chooseGame(page, /Alex vs Morgan/);
+    await panel(page).getByRole("heading", { name: "You missed a repertoire move" }).waitFor();
+    assert.match(await panel(page).innerText(), /You played 3\. Bb5\. Prepared: Bc4\./);
+    await panel(page).getByRole("button", { name: "Review missed move" }).click();
+    await page.getByText("Position 4 of 6", { exact: true }).waitFor();
+    await count(page, "Board before your move.");
+
+    await chooseGame(page, /Alex vs Riley/);
+    await panel(page).getByRole("heading", { name: "Opponent played an uncovered reply" }).waitFor();
+    assert.match(await panel(page).innerText(), /Opponent played 2\.\.\. Nf6\. Covered replies: Nc6\./);
+    await count(page, "Your moves followed the repertoire up to this reply.");
+    await panel(page).getByRole("button", { name: "Review uncovered reply" }).click();
+    await page.getByText("Position 4 of 6", { exact: true }).waitFor();
+    await count(page, "Board after the opponent’s reply.");
+    assert.equal(await page.getByRole("button", { name: "Nf6", exact: true }).getAttribute("class"), "selected");
+
+    await chooseGame(page, /Alex vs Jordan/);
+    await count(page, "Played the repertoire through the saved line or end of the game.");
+    assert.deepEqual(requests.filter(([method, route]) =>
+      method !== "GET" || route.includes("/feedback/")
+    ), []);
+    assert.equal(requests.filter(([, route, search]) => route.includes("/opening-review/") && !search).length, 3);
+    assert.equal(sql(db, "SELECT count(*) FROM jobs"), before);
+    assert.equal(sql(db, "SELECT count(*) FROM attempts"), "0");
+
+    // Revalidate the selected pair without leaving it after another client saves a line.
+    await chooseGame(page, /Alex vs Riley/);
+    await panel(page).getByRole("heading", { name: "Opponent played an uncovered reply" }).waitFor();
+    const refreshed = page.waitForResponse(response =>
+      response.url().includes("/opening-review/") && response.url().includes("known_basis="));
+    await api("openings", {
+      name: "Petrov Defense", color: "white", start_at: 4,
+      route: { fen: start, moves: ["e2e4", "e7e5", "g1f3", "g8f6", "f3e5", "d7d6", "e5f3"] },
+      destination: { kind: "existing", repertoire_id: book },
+    });
+    await refreshed;
+    await count(page, "Played the repertoire through the saved line or end of the game.");
+    const riley = (await api("games")).find(game => game.black === "Riley");
+    assert.equal((await api(reviewPath(riley.id, book))).outcome, "followed");
+    assert.equal(sql(db, "PRAGMA quick_check"), "ok");
+  }, false);
+  await page.close();
+  console.log("Mounted Games reviews passed learner departure, opponent departure, authored branch change and worker independence.");
 }
 
 async function fixtureFlow(browser) {
@@ -157,6 +246,7 @@ async function fixtureFlow(browser) {
     assert.equal(sql(db, "SELECT count(*) FROM jobs WHERE operation='scan'"), "0");
 
     await chooseGame(page, /Guest vs BlackFeedback/);
+    await openComparison(page);
     await button("Compare game").waitFor();
     assert.equal(await select.inputValue(), black, "only applicable repertoire defaults");
     await button("Compare game").click();
@@ -179,7 +269,7 @@ async function fixtureFlow(browser) {
     await button("Unassessed").click();
     await panel(page).getByRole("button", { name: "View position at 3. Bb5", exact: true }).click();
     await page.getByText("Position 4 of 6", { exact: true }).waitFor();
-    assert.match(await panel(page).locator(".feedback-position").innerText(), /No repertoire reply at this position/);
+    assert.match(await panel(page).locator(".feedback-position").innerText(), /No move was prepared for you here/);
 
     const revealOldBook = await holdFeedbackRead(page, feedbackPath(whiteGame, italian));
     await chooseBook(page, empty);
@@ -190,6 +280,7 @@ async function fixtureFlow(browser) {
     assert.doesNotMatch(await panel(page).innerText(), /\d+\.\d%/);
 
     await chooseGame(page, /Guest vs BlackFeedback/);
+    await openComparison(page);
     await count(page, "0 of 1 repertoire decisions followed — 0.0%");
     await page.getByRole("button", { name: "Next move", exact: true }).click();
     await page.getByText("Position 1 of 3", { exact: true }).waitFor();
@@ -270,6 +361,7 @@ async function fixtureFlow(browser) {
     assert.equal(sql(db, "SELECT count(*), sum(generation) FROM repertoire_feedback"), counts);
     assert.deepEqual(studyState(db), before, "feedback changed Study storage");
     await chooseGame(page, /AutoFeedback vs Guest/);
+    await openComparison(page);
     await count(page, "2 of 2 repertoire decisions followed — 100.0%");
     assert.equal(await panel(page).getByRole("combobox", { name: "Repertoire" }).inputValue(), italian);
   });
@@ -352,7 +444,8 @@ async function predecessorFlow(browser) {
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
   try {
-    await fixtureFlow(browser);
+    await openingReviewFlow(browser);
+    if (!openingReviewOnly) await fixtureFlow(browser);
     if (predecessor) await predecessorFlow(browser);
   } finally {
     await browser.close();
