@@ -346,3 +346,8 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
   display: grid;
   gap: 0.25rem;
 }
+
+.fork-results small {
+  display: block;
+  margin-top: 0.2rem;
+}

@@ -89,10 +89,10 @@ export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged
     {data && <>
       <p role="status">{data.moves} fork {data.moves === 1 ? "move" : "moves"} · {data.games} {data.games === 1 ? "game" : "games"} · {data.verified} verified</p>
       {!data.rows.length && <p>No forks match these filters.</p>}
-      <ul className="items">{data.rows.map(row => <li key={`${row.id}:${row.ply}:${row.movement}`}>
+      <ul className="items fork-results">{data.rows.map(row => <li key={`${row.id}:${row.ply}:${row.movement}`}>
         <button aria-pressed={selected?.id === row.id && selected?.ply === row.ply &&
           selected?.movement === row.movement} onClick={() => open({ ...row, dataset })}>
-          <strong>{forkLabel(row.piece)} · {row.white} vs {row.black}</strong>
+          <strong>{forkLabel(row.piece)} · {row.white} vs {row.black}</strong>{" "}
           <small>{[row.played_on, `Ply ${row.ply + 1}`, sites[row.website], sources[row.source], row.learner_rating,
             row.time_control, row.verified ? "Verified move" : "Detector candidate"].filter(Boolean).join(" · ")}</small>
         </button>
