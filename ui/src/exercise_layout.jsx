@@ -4,6 +4,7 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
   const topRef = useRef(null);
   const boardRef = useRef(null);
   const contextRef = useRef(null);
+  const formFitFrame = useRef(0);
   const fitBoard = Boolean(top && board);
   const align = useCallback(mayScroll => {
     const region = boardRef.current;
@@ -11,11 +12,29 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
     if (!region || document.hidden || viewport?.scale > 1 || document.activeElement?.closest("dialog[open]")) return;
     const compact = getComputedStyle(region).getPropertyValue("--fit-study-board").trim() === "1";
     const height = viewport?.height ?? window.innerHeight;
-    if (compact && topRef.current.querySelector("form")) {
+    const form = topRef.current.querySelector("form");
+    if (form) {
+      if (!compact) return;
       // Let the heading form keep focus and let its actual height set the board's budget.
-      const { top } = region.getBoundingClientRect();
+      const { top, bottom } = region.getBoundingClientRect();
       const space = Math.max(0, Math.floor(height - Math.max(0, top)));
       region.style.setProperty("--study-board-form-space", `${space}px`);
+      if (!mayScroll || bottom <= height || formFitFrame.current) return;
+      const initialScroll = window.scrollY;
+      // Give the board renderer a frame to apply its new width before measuring the overflow.
+      formFitFrame.current = requestAnimationFrame(() => {
+        formFitFrame.current = requestAnimationFrame(() => {
+          formFitFrame.current = 0;
+          const active = document.activeElement;
+          if (!form.isConnected || document.hidden || viewport?.scale > 1 ||
+              form.contains(active) || active?.closest("dialog[open]") || window.scrollY !== initialScroll) return;
+          const visibleHeight = viewport?.height ?? window.innerHeight;
+          const offset = Math.ceil(region.getBoundingClientRect().bottom - visibleHeight);
+          if (offset > 0 && form.getBoundingClientRect().top >= offset) {
+            window.scrollBy({ top: offset, behavior: "instant" });
+          }
+        });
+      });
       return;
     }
     region.style.removeProperty("--study-board-form-space");
@@ -45,6 +64,8 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
     return () => {
       observer.disconnect();
       resizeTarget.removeEventListener("resize", keepBoardVisible);
+      cancelAnimationFrame(formFitFrame.current);
+      formFitFrame.current = 0;
     };
   }, [align, fitBoard, viewportPaused, viewportRevision]);
 

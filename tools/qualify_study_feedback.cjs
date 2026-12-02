@@ -2016,7 +2016,12 @@ const cases = [
       assert.deepEqual(writes.map(([path]) => path), [...handoff, "/api/study/answer"]);
     });
   }, viewport]),
-  ...["opening", "tactic"].map(kind => [`study_${kind}_board_with_add_more`, async (browser, surface) => {
+  ...[
+    ["opening", { width: 393, height: 640 }],
+    ["tactic", { width: 393, height: 640 }],
+    ["opening", { width: 460, height: 420 }, "_short_window"],
+    ["opening", { width: 844, height: 390 }, "_landscape"],
+  ].map(([kind, viewport, shortViewport]) => [`study_${kind}_board_with_add_more${shortViewport ?? ""}`, async (browser, surface) => {
     const game = new Chess();
     const card = kind === "opening" ? openingCard(game.fen()) : single();
     await mounted(browser, surface, { card }, async ({ page, writes }) => {
@@ -2024,23 +2029,34 @@ const cases = [
       const addMore = button(page, "Add more").and(page.locator(":enabled"));
       await addMore.waitFor();
       const closed = await assertStudyBoardFits(page);
+      const initialScroll = await page.evaluate(() => scrollY);
       await addMore.tap();
       const form = page.getByRole("form", { name: "Add cards for today" });
       const input = form.getByLabel("Extra cards today");
       await input.waitFor();
       await page.waitForFunction(previousWidth => document.querySelector("cg-board").getBoundingClientRect().width <
         previousWidth, closed[0].width);
+      if (shortViewport) {
+        await page.waitForFunction(() => document.querySelector(".study-board").getBoundingClientRect().bottom <=
+          visualViewport.height);
+        assert.ok(await page.evaluate(before => scrollY > before, initialScroll), "Only the shorter viewport scrolls to fit the form and board");
+      }
       await assertStudyBoardFits(page);
       const submit = button(page, "Add cards");
       await submit.and(page.locator(":enabled")).waitFor();
-      const submitBox = await submit.boundingBox();
-      assert.ok(submitBox.y >= 0 && submitBox.y + submitBox.height <= 640, "The add-cards controls fit above the board");
-      await input.focus();
-      await input.fill("2");
-      await page.setViewportSize({ width: 393, height: 450 });
-      assert.equal(await input.evaluate(element => document.activeElement === element), true, "A keyboard-sized viewport preserves focus");
-      assert.equal(await input.inputValue(), "2");
-      await page.setViewportSize({ width: 393, height: 640 });
+      const formBox = await form.boundingBox();
+      assert.ok(formBox.y >= 0 && formBox.y + formBox.height <= viewport.height, "The add-cards form fits above the board");
+      if (!shortViewport) {
+        assert.equal(await page.evaluate(() => scrollY), initialScroll, "Fitting the form and board needs no scroll on this phone");
+        await input.focus();
+        await input.fill("2");
+        await page.setViewportSize({ width: 393, height: 450 });
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await input.evaluate(element => document.activeElement === element), true, "A keyboard-sized viewport preserves focus");
+        assert.equal(await page.evaluate(() => scrollY), initialScroll, "Board alignment does not scroll a focused field away");
+        assert.equal(await input.inputValue(), "2");
+        await page.setViewportSize(viewport);
+      }
       await addMore.tap();
       await form.waitFor({ state: "detached" });
       await page.waitForFunction(previousWidth => document.querySelector("cg-board").getBoundingClientRect().width ===
@@ -2048,7 +2064,7 @@ const cases = [
       await assertStudyBoardFits(page);
       assert.deepEqual(writes, []);
     });
-  }, { width: 393, height: 640 }]),
+  }, viewport]),
   ...["play", "advance", "current", "current_unlabelled"].map(expiry => [`opening_changed_${expiry}`, async (browser, surface) => {
     const route = { fen: new Chess().fen(), moves: ["e2e4", "c7c6"] };
     const card = openingCard(route.fen, "recall");
