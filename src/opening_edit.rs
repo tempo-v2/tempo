@@ -1,5 +1,6 @@
 //! Replace one saved line. Authored routes and reply identities are immutable:
 //! archive the old route and publish its replacement in the same transaction.
+use crate::db::interactive::opening_authoring;
 use crate::{catalog, chess, db, opening_catalog, opening_replacement};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
@@ -343,13 +344,14 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     }
     opening_catalog::archive_line(&tx, &edit.line)?;
     for card in retire {
-        opening_replacement::retire_reply(&tx, card, before)?;
+        opening_authoring::retire_reply(&tx, card, before)?;
     }
     let used = (tx.total_changes() - before) as usize;
     let remaining = catalog::ONLINE_WRITE_LIMIT
         .checked_sub(used + 1)
         .ok_or(Rejected::OverBudget)?;
-    let id = catalog::apply_edited_line(&tx, &edit.next, &edit.repertoire, remaining)?;
+    let id =
+        opening_authoring::apply_line(&tx, &edit.next, Some(&edit.repertoire), Some(remaining))?.id;
     let revision = opening_replacement::revision(&tx, &edit.repertoire)?;
     let receipt = json!({"id":id,"revision":revision,"requeued":0});
     opening_replacement::record_receipt(&tx, &edit.command, &receipt)?;
@@ -626,7 +628,7 @@ mod tests {
             let before = tx.total_changes();
             tx.execute("UPDATE openings SET archived=1 WHERE id=?1", [&id])?;
             for card in &probe.removed {
-                opening_replacement::retire_reply(&tx, card, before)?;
+                opening_authoring::retire_reply(&tx, card, before)?;
             }
             catalog::apply_opening(&tx, &probe.next, Some(&id), true)?;
             assert!(tx.total_changes() - before > catalog::ONLINE_WRITE_LIMIT as u64);

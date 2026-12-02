@@ -1,4 +1,5 @@
 //! Openings owns the review address, engine interpretation and confirmed edit.
+use crate::db::interactive::opening_authoring;
 use crate::{
     ApiError, ApiResult, ViewResult, application::json_view, catalog, chess, db, gap_pgn,
     opening_engine, opening_replacement, optional_read, repertoire_similarity as similarity,
@@ -608,7 +609,8 @@ pub async fn preview(database: PathBuf, edit: Edit) -> ViewResult {
         move |db, stopped| {
             let tx = db.transaction()?;
             let replacement = edit.prepare(&tx, stopped)?;
-            Ok(json!({ "command": command, "edit": edit, "impact": replacement.impact, "over_budget": replacement.over_budget }))
+            let over_budget = !opening_authoring::replacement_fits(&tx, &replacement, catalog::ONLINE_WRITE_LIMIT)?;
+            Ok(json!({ "command": command, "edit": edit, "impact": replacement.impact, "over_budget": over_budget }))
         }, optional_read::encode
     ).await.map_err(ApiError)?;
     Ok(json_view(bytes))
@@ -640,7 +642,14 @@ pub async fn save(database: PathBuf, writer: writer::Writer, input: Confirm) -> 
                     return Ok(Err(receipt));
                 }
                 let replacement = edit.prepare(&tx, stopped)?;
-                ensure!(!replacement.over_budget, opening_replacement::OverBudget);
+                ensure!(
+                    opening_authoring::replacement_fits(
+                        &tx,
+                        &replacement,
+                        catalog::ONLINE_WRITE_LIMIT
+                    )?,
+                    opening_replacement::OverBudget
+                );
                 Ok(Ok(replacement))
             }
         },
@@ -676,8 +685,11 @@ fn commit(
     }
     edit.address.basis.check(&tx)?;
     let before = tx.total_changes();
-    let lines =
-        opening_replacement::apply(&tx, &edit.address.basis.selection.repertoire, &replacement)?;
+    let lines = opening_authoring::apply_replacement(
+        &tx,
+        &edit.address.basis.selection.repertoire,
+        &replacement,
+    )?;
     let reply = json!({ "command": command, "lines": lines });
     opening_replacement::record_receipt(&tx, command, &reply)?;
     ensure!(
