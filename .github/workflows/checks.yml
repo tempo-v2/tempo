@@ -17,6 +17,8 @@ permissions:
 
 jobs:
   ordinary:
+    # Keep a skipped metadata edit from replacing the real check in PR summaries.
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && 'Metadata edit' || 'ordinary' }}
     if: ${{ !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base.ref.from) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
