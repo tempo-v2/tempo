@@ -324,6 +324,48 @@ mod tests {
         daily_store::prepare_test_day(db, Utc::now().timestamp())
     }
 
+    #[test]
+    fn next_consumes_the_published_target_without_reading_mix_inputs() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir()?;
+        let mut db = db::Database::init(&directory.path().join("prepared.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        for card in ["a", "b"] {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES(?1,'tactic',?1,'white',?2,?1,'[\"e2e4\"]')",
+                (card, &fen),
+            )?;
+            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (card, now - 1))?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let generation: i64 = db.query_row(
+            "SELECT head FROM study_order_state WHERE singleton=1", [],
+            |row| row.get(0),
+        )?;
+        let targets = db.prepare(
+            "SELECT card FROM study_order_entry WHERE generation=?1 ORDER BY ordinal",
+        )?.query_map([generation], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(targets.len(), 2);
+        // Publish the opposite valid order for these equally due tactics.
+        db.execute("UPDATE study_order_entry SET ordinal=ordinal+2 WHERE generation=?1", [generation])?;
+        db.execute("UPDATE study_order_entry SET ordinal=3-ordinal WHERE generation=?1", [generation])?;
+
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "daily_due_size" | "daily_new_size", .. }
+                if context.accessor.is_none() => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let result = next_at(&mut db, Next { after: None, dataset: None }, now)?;
+        assert_eq!(result.expect("published target").title, targets[1]);
+        Ok(())
+    }
+
     fn pending(db: &Connection, card: &str, order: i64) -> Result<()> {
         db.execute(
             "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
