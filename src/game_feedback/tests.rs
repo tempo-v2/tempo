@@ -143,6 +143,34 @@ fn scores_occurrences_and_keeps_repertoires_separate() -> Result<()> {
     };
     let view = complete(&mut db, &pair)?;
     assert!(view.status.current);
+    let basis = db.query_row(
+        "SELECT completed_generation,repertoire_revision,comparator_version FROM repertoire_feedback
+         WHERE game_id=?1 AND repertoire_id=?2",
+        (&pair.game, &pair.repertoire),
+        |row| Ok(MissBasis {
+            report_generation: row.get(0)?,
+            repertoire_revision: row.get(1)?,
+            comparator_version: row.get(2)?,
+        }),
+    )?;
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|ctx: AuthContext| match ctx.action {
+        AuthAction::Read {
+            table_name: "repertoire_choices",
+            column_name: "example_line" | "name_revision",
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    assert!(
+        catalog::repertoire(&db, &pair.repertoire, "white").is_err(),
+        "The former repertoire label read fails under the acceptance permission check"
+    );
+    let validated = check_miss_basis(&db, &pair, basis);
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(
+        validated?, "white",
+        "Accepting a Games miss does not need the repertoire name"
+    );
     let report = view.report.unwrap();
     assert_eq!(
         (report.followed, report.differed, report.unassessed),

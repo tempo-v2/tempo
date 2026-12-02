@@ -389,9 +389,6 @@ struct Page {
     after: String,
 }
 
-async fn openings(State(api): State<application::Openings>, Query(q): Query<Page>) -> ViewResult {
-    api.openings(q).await
-}
 #[derive(Deserialize)]
 struct SaveOpening {
     #[serde(flatten)]
@@ -420,6 +417,22 @@ async fn repertoire(
     UrlPath((id, color)): UrlPath<(String, String)>,
 ) -> ViewResult {
     api.repertoire(id, color).await
+}
+
+async fn repertoire_lines(
+    State(api): State<application::RepertoireLines>,
+    UrlPath((id, color)): UrlPath<(String, String)>,
+    Query(page): Query<Page>,
+) -> ViewResult {
+    api.lines(id, color, page).await
+}
+
+async fn rename_repertoire(
+    State(api): State<application::RenameRepertoire>,
+    UrlPath((id, color)): UrlPath<(String, String)>,
+    Json(input): Json<catalog::RenameRepertoire>,
+) -> ApiResult {
+    api.rename(id, color, input).await
 }
 
 async fn opening_for_edit(
@@ -1259,7 +1272,7 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             "/api/coverage/save/{command}",
             get(http_analysis::gap_save_progress),
         )
-        .route("/api/openings", get(openings).post(save_opening))
+        .route("/api/openings", post(save_opening))
         .route(
             "/api/openings/edit",
             get(opening_for_edit)
@@ -1290,7 +1303,16 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             "/api/openings/consistency/save",
             post(http_analysis::repertoire_review_save).layer(DefaultBodyLimit::max(2048)),
         )
-        .route("/api/openings/repertoires/{id}/{color}", get(repertoire))
+        .route(
+            "/api/openings/repertoires/{id}/{color}",
+            get(repertoire)
+                .post(rename_repertoire)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/openings/repertoires/{id}/{color}/lines",
+            get(repertoire_lines),
+        )
         .route(
             "/api/openings/similar-moves",
             post(http_analysis::browse_similar_moves),
@@ -1619,6 +1641,7 @@ async fn main() -> Result<()> {
                         request.source_opening.as_deref(),
                         false,
                     )?
+                    .id
                 }
                 "gap" => {
                     println!(

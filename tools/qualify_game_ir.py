@@ -178,7 +178,7 @@ def verify_browse(binary, database):
         assert game["source_url"] is None and game["route"]["moves"]
         assert sql(database, "SELECT length(black),length(played_on),length(source_url) FROM games") == [(270, 80, 2070)]
         assert api("games?after=" + game["id"]) == []
-        assert api("openings") == [] and api("openings/repertoires") == []
+        assert api("openings/repertoires") == []
         assert api("settings") == {} and api("settings/new-openings")
         assert api("study") is None
         assert sql(database, "SELECT count(*) FROM attempts") == [(0,)]

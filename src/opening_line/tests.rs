@@ -57,7 +57,7 @@ impl Fixture {
                 difficulty REAL NOT NULL,last_at INTEGER NOT NULL,due_at INTEGER NOT NULL) STRICT;
             CREATE TABLE repertoire_choices(repertoire_id TEXT,color TEXT,example_line TEXT NOT NULL,
                 PRIMARY KEY(repertoire_id,color)) WITHOUT ROWID, STRICT;
-            INSERT INTO repertoire_choices VALUES('italian','white','Italian repertoire');
+            INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES('italian','white','Italian repertoire');
             CREATE TABLE attempts(id INTEGER PRIMARY KEY,card_id TEXT NOT NULL REFERENCES cards(id),
                 issued_answers TEXT,submission TEXT,result TEXT) STRICT;
             CREATE TABLE opening_line_run(id INTEGER PRIMARY KEY) STRICT;
@@ -654,7 +654,7 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
     let position = chess::position_id(&board);
     for (id, label, movement) in [("caro", "Caro-Kann", "c7c6"), ("e45", "E45", "e7e6")] {
         f.db.execute(
-            "INSERT INTO repertoire_choices VALUES(?1,'black',?2), (?1,'white','Wrong color')",
+            "INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES(?1,'black',?2), (?1,'white','Wrong color')",
             (id, label),
         )?;
         f.db.execute(

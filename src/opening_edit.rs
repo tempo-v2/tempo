@@ -151,6 +151,15 @@ pub struct Prepared {
     removed: BTreeMap<String, Option<String>>,
 }
 
+impl Prepared {
+    pub(crate) fn repertoire_scope(&self) -> catalog::RepertoireScope {
+        catalog::RepertoireScope {
+            id: self.repertoire.clone(),
+            color: self.next.color.clone(),
+        }
+    }
+}
+
 impl Edit {
     pub fn prepare(self, db: &Connection) -> Result<Prepared> {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);

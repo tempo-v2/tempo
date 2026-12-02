@@ -20,11 +20,11 @@ macro_rules! query {
 }
 
 query!(
-    openings,
-    String,
+    repertoire_lines,
+    (String, String, String),
     Vec<catalog::Opening>,
     Openings,
-    |db, after| catalog::openings(db, &after)
+    |db, (id, color, after)| catalog::repertoire_lines(db, &id, &color, &after)
 );
 query!(
     opening_for_edit,
