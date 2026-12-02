@@ -4600,6 +4600,17 @@ const cases = [
       assert.deepEqual(writes, []);
     });
   }],
+  ["tactics_packs_stack_in_compact_landscape", async (browser, surface) => {
+    await mounted(browser, surface, { card: single(), openTactics: true }, async ({ page, writes }) => {
+      await button(page, "Tactics").click();
+      const packs = page.getByRole("region", { name: "Puzzle packs", exact: true });
+      const board = await packs.locator("cg-board").boundingBox();
+      const details = await packs.locator(".study-panel").boundingBox();
+      assert.ok(board && details && details.y >= board.y + board.height,
+        JSON.stringify({ board, details }));
+      assert.deepEqual(writes, []);
+    });
+  }, { width: 844, height: 390 }],
   ["desktop_board_geometry", async (browser, surface) => {
     if (surface.mobile) return;
     const title = Promise.withResolvers();

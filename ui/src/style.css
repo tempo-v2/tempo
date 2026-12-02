@@ -203,12 +203,12 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
 
 @media (max-width: 760px) {
   header { gap: .45rem; align-items: flex-start; flex-direction: column; }
-  .split, .study { grid-template-columns: minmax(0,1fr); gap: 1rem; }
-  .study-board:empty { display: none; }
   main { margin-top: .9rem; }
 }
 
 @media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  .split, .study { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+  .study-board:empty { display: none; }
   .study-main { grid-template-columns: minmax(0, 1fr); grid-template-areas: "top" "board" "panel"; row-gap: .65rem; }
   .study-main:has(.study-context) { grid-template-areas: "top" "context" "board" "panel"; }
   .study-main:has(.study-board-note) {
