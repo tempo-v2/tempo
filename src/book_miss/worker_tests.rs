@@ -182,7 +182,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     shutdown.send_replace(true);
     let _ = release.send(());
     tokio::task::spawn_blocking(move || {
-        recovery.join().expect("Book worker panicked")?;
+        recovery.join().expect("Book worker panicked");
         games.join().expect("Games worker panicked")
     })
     .await??;
@@ -192,7 +192,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     let recovery = book_miss::start(database.clone(), writer.clone(), stop, None)?;
     let prepared = until_ready(async || Ok(get(&status_path).await?["state"] == "ready")).await;
     shutdown.send_replace(true);
-    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await??;
+    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
     prepared?;
     let status = get(&status_path).await?;
     ensure!(
@@ -225,7 +225,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     };
     let interrupted = until_ready(async || Ok(read_exact()?.is_some())).await;
     shutdown.send_replace(true);
-    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await??;
+    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
     interrupted?;
     let finalized = read_exact()?.context("Apply lost its finalized request")?;
     writer
@@ -239,7 +239,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     let recovery = book_miss::start(database.clone(), writer, stop, None)?;
     let finished = until_ready(async || Ok(get(&status_path).await?["state"] == "done")).await;
     shutdown.send_replace(true);
-    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await??;
+    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
     finished?;
     ensure!(read_exact()?.as_deref() == Some(finalized.as_str()));
     let db = Database::read(&database)?;
@@ -381,6 +381,7 @@ fn failed_claimed_games_recovery_commit_fails_the_worker_during_shutdown() -> Re
         std::thread::sleep(Duration::from_millis(10));
     }
     let error = games.join().expect("Games worker panicked").unwrap_err();
+    assert!(error.is::<rusqlite::Error>(), "{error:#}");
     assert!(
         error
             .to_string()

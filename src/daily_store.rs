@@ -1644,6 +1644,21 @@ fn turn_controlled(
     Ok(false)
 }
 
+fn reclaim_preparation(preparation: Preparation<'_>, day: String, now: i64) {
+    let stage_day = day.clone();
+    let observe = |outcome: Result<()>| {
+        if let Err(error) = outcome
+            && !error.is::<crate::writer::Unavailable>()
+        {
+            eprintln!("Daily Study cleanup will retry: {error:#}");
+        }
+    };
+    let deadline = || Instant::now() + Duration::from_secs(2);
+    observe(preparation.write(deadline(), move |db| prune(db, &day)));
+    observe(preparation.write(deadline(), move |db| prune_new_stages(db, &stage_day, now)));
+    observe(preparation.write(deadline(), |db| order::prune(db)));
+}
+
 pub fn run(
     path: &Path,
     writer: Writer,
@@ -1693,14 +1708,7 @@ pub fn run(
         }
         if last_cleanup.elapsed() >= Duration::from_secs(15) {
             if let Ok(day) = day_at(now) {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let stage_day = day.clone();
-                let _ = preparation.write(deadline, move |db| prune(db, &day));
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let _ =
-                    preparation.write(deadline, move |db| prune_new_stages(db, &stage_day, now));
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let _ = preparation.write(deadline, |db| order::prune(db));
+                reclaim_preparation(preparation, day, now);
             }
             last_cleanup = Instant::now();
         }
@@ -1765,6 +1773,76 @@ mod tests {
                 (card, due_at),
             )?;
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_reports_a_failed_claimed_preparation_cleanup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("cleanup.sqlite3");
+        let db = Database::init(&path)?;
+        assert_eq!(
+            db.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))?,
+            "delete"
+        );
+        db.busy_timeout(Duration::from_secs(1))?;
+        tactic(&db, "retired", None)?;
+        db.execute_batch(
+            "INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
+             VALUES('2024-01-01',0,0,0,0,'standard');
+             INSERT INTO daily_due(day,generation,card_id,kind,ordinal,schedule_version)
+             VALUES('2024-01-01',1,'retired','tactic',0,1);",
+        )?;
+        let mut reader = Database::open(&path)?;
+        let hold = reader.transaction()?;
+        assert_eq!(
+            hold.query_row("SELECT COUNT(*) FROM daily_due", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, thread) = Writer::start_joinable(db, None, stop.clone())?;
+        let cleanup_writer = writer.clone();
+        let cleanup = tokio::task::spawn_blocking(move || {
+            reclaim_preparation(
+                Preparation::Required(&cleanup_writer, &stop),
+                "2024-01-04".into(),
+                0,
+            );
+        });
+
+        let mut probe = Database::open_with_busy_timeout(&path, Duration::ZERO)?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match probe.transaction_with_behavior(Immediate) {
+                    Ok(transaction) => transaction.rollback()?,
+                    Err(error)
+                        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        shutdown.send_replace(true);
+        cleanup.await?;
+        writer.close();
+        let stopped =
+            tokio::task::spawn_blocking(move || thread.join().expect("writer panicked")).await?;
+        assert!(
+            stopped
+                .unwrap_err()
+                .to_string()
+                .contains("Claimed database write failed during shutdown")
+        );
+
+        hold.rollback()?;
+        assert_eq!(
+            reader.query_row("SELECT COUNT(*) FROM daily_due", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
         Ok(())
     }
 

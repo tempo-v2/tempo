@@ -174,6 +174,9 @@ pub fn worker(
                 // committed checkpoint. Rotate so a cleanup never owns the runner.
                 let result = match result {
                     Err(error) if error.is::<crate::uploads::Unavailable>() => {
+                        if *shutdown.borrow() {
+                            return Ok(());
+                        }
                         let turned =
                             yield_turn(&writer, Instant::now() + CLAIM_WAIT, job.id, None, 0);
                         sleep(Duration::from_millis(100));
@@ -182,9 +185,6 @@ pub fn worker(
                     // Only the in-flight fetch was cancelled. The durable job
                     // remains at its committed checkpoint for recover_running.
                     Err(error) if error.is::<providers::Stopping>() => return Ok(()),
-                    Err(error) if *shutdown.borrow() && crate::writer::storage_failed(&error) => {
-                        return Err(error).context("Games job write failed while stopping");
-                    }
                     result => result,
                 };
                 failed = result.err().map(|error| {

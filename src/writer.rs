@@ -25,16 +25,30 @@ impl std::fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
-/// A cooperative progress-handler interrupt can retire tentative work.
-pub fn storage_failed(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<rusqlite::Error>()
-        .is_some_and(|error| {
-            error.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted)
+type Apply =
+    Box<dyn FnOnce(&mut Connection, bool, &watch::Receiver<bool>) -> Option<String> + Send>;
+
+fn deliver<T>(
+    send: oneshot::Sender<Result<T>>,
+    outcome: Result<T>,
+    stopping: &watch::Receiver<bool>,
+) -> Option<String> {
+    // This runs on the physical writer even if the requester already dropped
+    // its receiver. Domain rejections and cooperative interrupts are ordinary.
+    let failure = if *stopping.borrow() {
+        outcome.as_ref().err().and_then(|error| {
+            let code = error
+                .downcast_ref::<rusqlite::Error>()?
+                .sqlite_error_code()?;
+            (code != rusqlite::ErrorCode::OperationInterrupted).then(|| format!("{error:#}"))
         })
+    } else {
+        None
+    };
+    let _ = send.send(outcome);
+    failure
 }
 
-type Apply = Box<dyn FnOnce(&mut Connection, bool) + Send>;
 const WAITING_FOR_CLAIM: u8 = 0;
 const CLAIMED: u8 = 1;
 const EXPIRED: u8 = 2;
@@ -129,13 +143,15 @@ impl Writer {
 
     #[cfg(test)]
     pub fn start(db: Connection, ownership: Option<File>) -> Result<Self> {
-        Ok(Self::start_joinable(db, ownership)?.0)
+        let (_stop, shutdown) = watch::channel(false);
+        Ok(Self::start_joinable(db, ownership, shutdown)?.0)
     }
 
     pub fn start_joinable(
         db: Connection,
         ownership: Option<File>,
-    ) -> Result<(Self, std::thread::JoinHandle<()>)> {
+        stopping: watch::Receiver<bool>,
+    ) -> Result<(Self, std::thread::JoinHandle<Result<()>>)> {
         let mailbox = Arc::new((Mutex::new(Waiting::default()), Condvar::new()));
         let worker = mailbox.clone();
         let thread = std::thread::Builder::new()
@@ -144,6 +160,7 @@ impl Writer {
                 let _ownership = ownership;
                 let mut db = db;
                 let (lock, ready) = &*worker;
+                let mut shutdown_failure = None;
                 loop {
                     let proposal = {
                         let mut state = ready
@@ -185,7 +202,16 @@ impl Writer {
                             )
                             .is_ok();
                     drop(shutdown);
-                    (proposal.apply)(&mut db, claimed);
+                    let failure = (proposal.apply)(&mut db, claimed, &stopping);
+                    if shutdown_failure.is_none() {
+                        shutdown_failure = failure;
+                    }
+                }
+                match shutdown_failure {
+                    Some(error) => {
+                        anyhow::bail!("Claimed database write failed during shutdown: {error}")
+                    }
+                    None => Ok(()),
                 }
             })?;
         Ok((Self(Arc::new(Clients { mailbox })), thread))
@@ -245,13 +271,13 @@ impl Writer {
             deadline,
             claim: claim.clone(),
             shutdown: shutdown.clone(),
-            apply: Box::new(move |db, timely| {
+            apply: Box::new(move |db, timely, stop| {
                 let result = if timely {
                     apply(db)
                 } else {
                     Err(Unavailable.into())
                 };
-                let _ = send.send(result);
+                deliver(send, result, stop)
             }),
         };
         if background {
@@ -299,12 +325,13 @@ impl Writer {
                 deadline,
                 claim: claim.clone(),
                 shutdown: shutdown.cloned(),
-                apply: Box::new(move |db, timely| {
-                    let _ = send.send(if timely {
+                apply: Box::new(move |db, timely, stop| {
+                    let result = if timely {
                         apply(db)
                     } else {
                         Err(Unavailable.into())
-                    });
+                    };
+                    deliver(send, result, stop)
                 }),
             });
             ready.notify_one();
@@ -404,6 +431,55 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("writer.sqlite3");
+        let db = Connection::open(&path)?;
+        db.busy_timeout(Duration::from_millis(400))?;
+        db.execute_batch("CREATE TABLE accepted (receipt TEXT PRIMARY KEY);")?;
+        let mut reader = Connection::open(&path)?;
+        let hold = reader.transaction()?;
+        assert_eq!(
+            hold.query_row("SELECT COUNT(*) FROM accepted", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+
+        let (shutdown, stop) = watch::channel(false);
+        let (writer, thread) = Writer::start_joinable(db, None, stop)?;
+        let (claimed, entered) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let admission = writer.submit(false, move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("INSERT INTO accepted VALUES ('exact receipt')", [])?;
+            claimed.send(()).unwrap();
+            gate.recv_timeout(WAIT_LIMIT)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        tokio::time::timeout(WAIT_LIMIT, entered).await??;
+        shutdown.send_replace(true);
+        drop(admission);
+        release.send(())?;
+        writer.close();
+        let stopped =
+            tokio::task::spawn_blocking(move || thread.join().expect("writer panicked")).await?;
+        let error = stopped.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Claimed database write failed during shutdown"),
+            "{error:#}"
+        );
+        hold.rollback()?;
+        assert_eq!(
+            reader.query_row("SELECT COUNT(*) FROM accepted", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn recovery_shutdown_retires_queued_work_and_waits_for_claimed_transactions() -> Result<()>
