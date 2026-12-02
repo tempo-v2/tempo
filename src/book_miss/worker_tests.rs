@@ -183,7 +183,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     let _ = release.send(());
     tokio::task::spawn_blocking(move || {
         recovery.join().expect("Book worker panicked");
-        games.join().expect("Games worker panicked");
+        games.join().expect("Games worker panicked")?;
     })
     .await?;
     isolated?;
