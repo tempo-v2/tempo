@@ -66,7 +66,6 @@ jobs:
       - run: cargo build --locked --workspace --bins
         env:
           RUSTUP_TOOLCHAIN: '1.98.1'
-      - run: python3 tools/qualify_study_order.py target/debug/tempo target/debug/tempo
       - run: node tools/qualify_tactic_import.cjs target/debug/tempo target/debug/tempo-tactic-worker /usr/games/stockfish
       - run: node tools/qualify_repertoire_consistency.cjs target/debug/tempo target/debug/tempo-tactic-worker /usr/games/stockfish
       - name: Check out the schema-37 repair predecessor
@@ -89,3 +88,22 @@ jobs:
           candidate_tests=$(cargo test --locked --bin tempo --no-run --message-format=json |
             jq -er 'select(.reason == "compiler-artifact" and .target.name == "tempo" and .profile.test and .executable != null) | .executable')
           node tools/qualify_puzzle_repair.cjs "$predecessor_target/debug/tempo" target/debug/tempo "$candidate_tests"
+      - name: Check out the schema-44 prepared order predecessor
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b1151743d6079c637b731621a20d564414af8236
+          path: .qualification/schema-44
+          persist-credentials: false
+      - name: Qualify prepared order and previous-release Answer recovery
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.1'
+        run: |
+          predecessor=.qualification/schema-44
+          candidate="$RUNNER_TEMP/tempo-order-candidate"
+          cp target/debug/tempo "$candidate"
+          npm --prefix "$predecessor/ui" ci
+          npm --prefix "$predecessor/ui" run build
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --bin tempo \
+            --manifest-path "$predecessor/Cargo.toml"
+          python3 tools/qualify_study_order.py "$candidate" target/debug/tempo

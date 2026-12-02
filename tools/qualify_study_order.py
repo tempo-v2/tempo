@@ -24,6 +24,7 @@ def seed_predecessor(predecessor, database):
     }))
     subprocess.run([predecessor, "import-content", database, "opening", opening],
                    check=True, capture_output=True, timeout=20)
+    assert sql(database, "PRAGMA user_version") == [(44,)], "Expected the released schema-44 predecessor"
     # Author two distinct, version-independent single-answer tactic fixtures.
     for card, title, answer in (("due", "Due tactic", "c2c4"), ("new", "New tactic", "d2d4")):
         sql(database, """INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
@@ -41,6 +42,8 @@ def seed_predecessor(predecessor, database):
 
 def migrate(candidate, database):
     subprocess.run([candidate, "migrate-games", database], check=True, timeout=20)
+    (schema,), = sql(database, "PRAGMA user_version")
+    assert schema >= 45, f"Expected migration to the prepared-order schema, observed {schema}"
 
 
 def stop_forecast_worker(candidate, database):
