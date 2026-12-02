@@ -145,6 +145,9 @@ async function openingReviewFlow(browser) {
     `[White "Alex"]\n[Black "${opponent}"]\n[Result "1/2-1/2"]\n\n${moves} 1/2-1/2`;
   let book;
   await serve(candidate, db, async ({ api }) => {
+    await api("settings/new-openings", {
+      paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0,
+    });
     book = await addLine(api, "Italian Game", "white", line);
     await importGame(api, db, "Alex", archive("Morgan", "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6"));
     await importGame(api, db, "Alex", archive("Riley", "1. e4 e5 2. Nf3 Nf6 3. Nxe5 d6"));
