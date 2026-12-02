@@ -86,7 +86,9 @@ impl Database {
             )?;
         }
         db.execute_batch("CREATE TEMP VIEW current_opening_cards AS
-            SELECT * FROM cards WHERE kind='opening' AND opening_retired=0;")?;
+            SELECT * FROM cards WHERE kind='opening' AND opening_retired=0;
+            CREATE TEMP VIEW active_opening_routes AS
+            SELECT id,repertoire_id,color,route,start_at FROM authored_openings;")?;
         Ok(db)
     }
 
