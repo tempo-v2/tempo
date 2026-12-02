@@ -397,6 +397,15 @@ pub fn reply_contexts_until(
     Ok(found)
 }
 
+pub fn game_review_revision(db: &Connection, repertoire: &str, color: &str) -> Result<i64> {
+    existing_repertoire(db, repertoire, color)?;
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=?1),0)",
+        [repertoire],
+        |row| row.get(0),
+    )?)
+}
+
 /// Visit the current canonical lines of one selected repertoire for Games.
 /// False means the scan could not cover the whole repertoire within its bounds.
 pub fn visit_game_review_routes(
@@ -407,7 +416,6 @@ pub fn visit_game_review_routes(
     mut visit: impl FnMut(Route) -> Result<()>,
 ) -> Result<bool> {
     const LINE_LIMIT: usize = 2_000;
-    existing_repertoire(db, repertoire, color)?;
     let mut query = db.prepare(
         "SELECT CASE WHEN length(CAST(route AS BLOB))<=16384 THEN route END
          FROM authored_openings WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",

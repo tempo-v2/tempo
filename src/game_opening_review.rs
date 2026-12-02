@@ -1,15 +1,16 @@
 //! A game review observes the first departure from one selected repertoire.
-use crate::{catalog, chess, game_feedback::Pair, games, optional_read::Unavailable};
+use crate::{catalog, chess, db, game_feedback::Pair, games, optional_read::Unavailable};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Color, Position, san::SanPlus};
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 #[derive(Serialize)]
 pub struct Review {
     #[serde(flatten)]
     pair: Pair,
+    basis: String,
     #[serde(flatten)]
     result: Outcome,
 }
@@ -17,6 +18,7 @@ pub struct Review {
 #[derive(Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 enum Outcome {
+    Unchanged,
     NoMatchingLine,
     Followed,
     Departure {
@@ -28,21 +30,51 @@ enum Outcome {
     },
 }
 
-pub fn read(db: &mut Connection, pair: Pair, stopped: &dyn Fn() -> bool) -> Result<Review> {
+#[derive(Default, Deserialize)]
+pub struct Query {
+    known_basis: Option<String>,
+}
+
+pub fn read(
+    db: &mut Connection,
+    pair: Pair,
+    query: Query,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Review> {
     ensure!(
-        pair.game.len() <= 128 && pair.repertoire.len() <= 128,
-        "Invalid review address"
+        pair.game.len() <= 128
+            && pair.repertoire.len() <= 128
+            && query
+                .known_basis
+                .as_ref()
+                .is_none_or(|basis| basis.len() == 64),
+        "Invalid review address or basis"
     );
     let snapshot = db.transaction()?;
-    let (game, learner) = games::book_game(&snapshot, &pair.game)?;
-    let color = chess::color_name(learner);
+    let color = games::learner_color(&snapshot, &pair.game)?;
+    let revision = catalog::game_review_revision(&snapshot, &pair.repertoire, &color)?;
+    let basis = chess::id(&[
+        "games-opening-review-v1",
+        &db::dataset(&snapshot)?,
+        &pair.game,
+        &pair.repertoire,
+        &revision.to_string(),
+    ]);
+    if query.known_basis.as_ref() == Some(&basis) {
+        return Ok(Review {
+            pair,
+            basis,
+            result: Outcome::Unchanged,
+        });
+    }
+    let (game, _) = games::book_game(&snapshot, &pair.game)?;
     let start = chess::position(game.start())?;
     let root = chess::position_id(&start);
     let moves: Vec<_> = game.moves().collect();
     let mut matched = None;
     let mut next = BTreeSet::new();
     let complete =
-        catalog::visit_game_review_routes(&snapshot, &pair.repertoire, color, stopped, |route| {
+        catalog::visit_game_review_routes(&snapshot, &pair.repertoire, &color, stopped, |route| {
             if chess::position_id(&chess::position(&route.fen)?) != root {
                 return Ok(());
             }
@@ -68,7 +100,11 @@ pub fn read(db: &mut Connection, pair: Pair, stopped: &dyn Fn() -> bool) -> Resu
         Some(ply) if next.is_empty() || ply == moves.len() => Outcome::Followed,
         Some(ply) => departure(start, &moves, ply, next, stopped)?,
     };
-    Ok(Review { pair, result })
+    Ok(Review {
+        pair,
+        basis,
+        result,
+    })
 }
 
 fn departure(
@@ -137,10 +173,16 @@ mod tests {
         let games::Acceptance::Added(game) = games::accept_game(&writer, &candidate)? else {
             anyhow::bail!("expected a new archived game");
         };
-        let check = |repertoire: &str| -> Result<Value> {
+        let check = |repertoire: &str, known_basis: Option<String>| -> Result<Value> {
             let mut reader = Database::read(&path)?;
-            reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
-                AuthAction::Read { table_name: "games", column_name: "id" | "game_ir" | "learner_color" }
+            let allow_routes = known_basis.is_none();
+            reader.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Read { table_name: "games", column_name: "game_ir" }
+                | AuthAction::Read { table_name: "openings" | "authored_openings", .. } if !allow_routes => Authorization::Deny,
+                AuthAction::Read { table_name: "games", column_name: "game_ir" } => Authorization::Allow,
+                AuthAction::Read { table_name: "games", column_name: "id" | "learner_color" }
+                | AuthAction::Read { table_name: "metadata", column_name: "dataset" }
+                | AuthAction::Read { table_name: "opening_line_revision", column_name: "repertoire" | "revision" }
                 | AuthAction::Read { table_name: "repertoire_choices", column_name: "repertoire_id" | "color" }
                 | AuthAction::Read { table_name: "openings", column_name: "route" | "canonical_route" | "archived" | "alias_of" | "id" | "repertoire_id" | "color" | "name" | "start_at" }
                 | AuthAction::Read { table_name: "authored_openings", column_name: "route" | "id" | "repertoire_id" | "color" }
@@ -154,22 +196,26 @@ mod tests {
                     game: game.clone(),
                     repertoire: repertoire.into(),
                 },
+                Query { known_basis },
                 &|| false,
             )?;
             assert_eq!(reader.total_changes(), 0);
             Ok(serde_json::to_value(view)?)
         };
+        let first = check(&repertoire, None)?;
+        let basis = first["basis"].as_str().unwrap().to_owned();
         let expected = json!({
-            "game": game, "repertoire": repertoire, "outcome": "departure",
+            "game": game, "repertoire": repertoire, "basis": basis, "outcome": "departure",
             "ply": 3, "move_number": 2, "color": "black", "played": "Nf6", "prepared": ["Nc6"]
         });
-        assert_eq!(check(&repertoire)?, expected);
-        assert_eq!(check(&other_root)?["outcome"], "no_matching_line");
+        assert_eq!(first, expected);
+        assert_eq!(check(&other_root, None)?["outcome"], "no_matching_line");
         writer.execute(
             "UPDATE openings SET name='Display title changed' WHERE repertoire_id=?1",
             [&repertoire],
         )?;
-        assert_eq!(check(&repertoire)?, expected);
+        assert_eq!(check(&repertoire, None)?, expected);
+        assert_eq!(check(&repertoire, Some(basis))?["outcome"], "unchanged");
         Ok(())
     }
 }

@@ -110,25 +110,38 @@ function OpeningReview({ game, repertoire, ply, onPly }) {
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
 
-  useEffect(() => visibleRead(async (signal) => {
-    setError(false);
-    try {
-      const reply = await readView(gamePath(game) + "/opening-review/" + encodeURIComponent(repertoire), signal);
-      if (signal.aborted) return;
-      if (reply?.game !== game.id || reply.repertoire !== repertoire ||
-          !["no_matching_line", "followed", "departure"].includes(reply.outcome) ||
-          (reply.outcome === "departure" && (
-            !Number.isInteger(reply.ply) || reply.ply < 0 || reply.ply >= game.route.moves.length ||
-            !Number.isInteger(reply.move_number) || reply.move_number < 1 ||
-            !["white", "black"].includes(reply.color) || typeof reply.played !== "string" ||
-            !Array.isArray(reply.prepared) || !reply.prepared.length ||
-            !reply.prepared.every(move => typeof move === "string")
-          ))) throw new Error(feedbackError);
-      setView(reply);
-    } catch (failure) {
-      if (!signal.aborted) setError(true);
-    }
-  }), [game, repertoire, retry]);
+  useEffect(() => {
+    let basis;
+    const path = gamePath(game) + "/opening-review/" + encodeURIComponent(repertoire);
+    return visibleRead(async (signal) => {
+      try {
+        const query = basis ? "?known_basis=" + encodeURIComponent(basis) : "";
+        const reply = await readView(path + query, signal);
+        if (signal.aborted) return;
+        if (reply?.game !== game.id || reply.repertoire !== repertoire ||
+            typeof reply.basis !== "string" || !/^[a-f0-9]{64}$/.test(reply.basis)) {
+          throw new Error(feedbackError);
+        }
+        if (reply.outcome === "unchanged" && reply.basis === basis) {
+          setError(false);
+          return;
+        }
+        if (!["no_matching_line", "followed", "departure"].includes(reply.outcome) ||
+            (reply.outcome === "departure" && (
+              !Number.isInteger(reply.ply) || reply.ply < 0 || reply.ply >= game.route.moves.length ||
+              !Number.isInteger(reply.move_number) || reply.move_number < 1 ||
+              !["white", "black"].includes(reply.color) || typeof reply.played !== "string" ||
+              !Array.isArray(reply.prepared) || !reply.prepared.length ||
+              !reply.prepared.every(move => typeof move === "string")
+            ))) throw new Error(feedbackError);
+        basis = reply.basis;
+        setView(reply);
+        setError(false);
+      } catch (failure) {
+        if (!signal.aborted) setError(true);
+      }
+    }, 5000);
+  }, [game, repertoire, retry]);
 
   if (error) return <p role="status">Opening review unavailable.{" "}
     <button onClick={() => setRetry(value => value + 1)}>Retry opening review</button></p>;

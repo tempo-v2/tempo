@@ -786,7 +786,12 @@ impl FromRef<App> for GameOpeningReview {
 }
 
 impl GameOpeningReview {
-    pub(super) async fn read(&self, game: String, repertoire: String) -> ViewResult {
+    pub(super) async fn read(
+        &self,
+        game: String,
+        repertoire: String,
+        query: crate::game_opening_review::Query,
+    ) -> ViewResult {
         crate::optional_read::read_until(
             crate::optional_read::Reader::GameOpeningReview,
             self.0.clone(),
@@ -794,6 +799,7 @@ impl GameOpeningReview {
                 crate::game_opening_review::read(
                     db,
                     game_feedback::Pair { game, repertoire },
+                    query,
                     stopped,
                 )
             },

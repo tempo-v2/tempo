@@ -111,7 +111,8 @@ function count(page, text) {
   return panel(page).getByText(text, { exact: true }).waitFor();
 }
 function studyState(db) {
-  return ["learning", "attempts", "study", "prepared_queue", "prepared_queue_state", "deck", "repeat_obligation"]
+  return ["learning", "attempts", "study", "study_work", "prepared_queue", "prepared_queue_state",
+    "queue_pending", "queue_issued", "daily_due", "daily_new"]
     .map(table => sql(db, "SELECT * FROM " + table + " ORDER BY rowid"));
 }
 
@@ -134,7 +135,10 @@ async function openingReviewFlow(browser) {
   const page = await browser.newPage({ viewport: { width: 1130, height: 880 } });
   page.setDefaultTimeout(6000);
   const requests = [];
-  page.on("request", request => requests.push([request.method(), new URL(request.url()).pathname]));
+  page.on("request", request => {
+    const url = new URL(request.url());
+    requests.push([request.method(), url.pathname, url.search]);
+  });
   const line = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3"];
   const reviewPath = (game, book) => "games/archive/" + game + "/opening-review/" + book;
   const archive = (opponent, moves) =>
@@ -174,17 +178,21 @@ async function openingReviewFlow(browser) {
     assert.deepEqual(requests.filter(([method, route]) =>
       method !== "GET" || route.includes("/feedback/")
     ), []);
-    assert.equal(requests.filter(([, route]) => route.includes("/opening-review/")).length, 3);
+    assert.equal(requests.filter(([, route, search]) => route.includes("/opening-review/") && !search).length, 3);
     assert.equal(sql(db, "SELECT count(*) FROM jobs"), before);
     assert.equal(sql(db, "SELECT count(*) FROM attempts"), "0");
 
-    // Re-read through the same mounted surface after a relevant authored change.
+    // Revalidate the selected pair without leaving it after another client saves a line.
+    await chooseGame(page, /Alex vs Riley/);
+    await panel(page).getByRole("heading", { name: "Opponent played an uncovered reply" }).waitFor();
+    const refreshed = page.waitForResponse(response =>
+      response.url().includes("/opening-review/") && response.url().includes("known_basis="));
     await api("openings", {
       name: "Petrov Defense", color: "white", start_at: 4,
       route: { fen: start, moves: ["e2e4", "e7e5", "g1f3", "g8f6", "f3e5", "d7d6", "e5f3"] },
       destination: { kind: "existing", repertoire_id: book },
     });
-    await chooseGame(page, /Alex vs Riley/);
+    await refreshed;
     await count(page, "Played the repertoire through the saved line or end of the game.");
     const riley = (await api("games")).find(game => game.black === "Riley");
     assert.equal((await api(reviewPath(riley.id, book))).outcome, "followed");

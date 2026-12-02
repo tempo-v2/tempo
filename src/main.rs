@@ -683,8 +683,9 @@ async fn feedback_repertoires(
 async fn game_opening_review(
     State(api): State<application::GameOpeningReview>,
     UrlPath((game, repertoire)): UrlPath<(String, String)>,
+    Query(query): Query<game_opening_review::Query>,
 ) -> ViewResult {
-    api.read(game, repertoire).await
+    api.read(game, repertoire, query).await
 }
 async fn feedback_view(
     State(api): State<application::FeedbackView>,
