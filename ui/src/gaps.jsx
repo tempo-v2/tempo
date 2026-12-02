@@ -136,12 +136,40 @@ function ConflictActions({ conflict, disabled, correct }) {
 }
 
 
+// A retained selection and an explicit append may address the same Coverage page.
+function subscribeGapPage(requests, view, id, offset) {
+  const key = JSON.stringify([view, offset]);
+  let request = requests.get(key);
+  if (!request || request.controller.signal.aborted) {
+    const controller = new AbortController();
+    const result = readView("coverage/" + id + "/gaps?offset=" + offset, controller.signal)
+      .then(page => {
+        if (page?.id !== id || !Array.isArray(page.gaps)) throw new Error("The gap page was incomplete.");
+        return page;
+      }).finally(() => {
+        if (requests.get(key)?.controller === controller) requests.delete(key);
+      });
+    request = { view, controller, result, consumers: 0 };
+    requests.set(key, request);
+  }
+  request.consumers++;
+  return {
+    result: request.result,
+    signal: request.controller.signal,
+    release() {
+      if (--request.consumers === 0) request.controller.abort();
+    },
+  };
+}
+
+
 export function Gaps() {
   const { notify, dismiss } = useNotifications();
   const [draft, setDraft] = useState(restore);
   const acknowledgementToast = useRef(null);
   const observedDraft = useRef(draft);
   const scanOwner = useRef(null);
+  const gapPages = useRef(new Map());
   const appendRequest = useRef(null);
   const [appendState, setAppendState] = useState(null);
   const saveProgress = useRef(null);
@@ -152,7 +180,7 @@ export function Gaps() {
       if (event.key === null || event.key === storage || event.key.startsWith(storage + ".")) refreshJournal();
     };
     const visibilityChanged = () => {
-      if (document.hidden) appendRequest.current?.controller.abort();
+      if (document.hidden) cancelGapPages();
     };
     document.addEventListener("visibilitychange", visibilityChanged);
     window.addEventListener(journalChanged, refreshJournal);
@@ -165,7 +193,7 @@ export function Gaps() {
         acknowledgementToast.current = null;
       }
       scanOwner.current?.controller.abort();
-      appendRequest.current?.controller.abort();
+      cancelGapPages();
       document.removeEventListener("visibilitychange", visibilityChanged);
       saveProgress.current?.stop();
       window.removeEventListener(journalChanged, refreshJournal);
@@ -218,19 +246,24 @@ export function Gaps() {
     if (scanOwner.current && scanOwner.current.view !== viewIdentity(current)) {
       scanOwner.current.controller.abort();
     }
-    if (appendRequest.current && appendRequest.current.view !== viewIdentity(current)) {
-      appendRequest.current.controller.abort();
+    const view = viewIdentity(current);
+    for (const request of gapPages.current.values()) {
+      if (request.view !== view) request.controller.abort();
     }
     if (saveProgress.current && !saveProgress.current.owns(current)) saveProgress.current.stop();
     setRequestedReview(request => request?.report === reportOf(current) &&
       request?.index === (current.pending?.draft.gap ?? current.index) ? request : null);
     setDraft(current);
   }
+  function cancelGapPages() {
+    for (const request of gapPages.current.values()) request.controller.abort();
+  }
   function update(patch) {
     localStorage.setItem(storage, JSON.stringify({ ...stored(storage), ...patch }));
     refreshJournal();
   }
   const requestedReport = reportOf(draft);
+  const reportView = viewIdentity(draft);
   const report = loadedReport?.id === requestedReport ? loadedReport : null;
   const pendingSave = draft.pending?.draft.report === report?.id ? draft.pending : null;
   const gapIndex = pendingSave?.draft.gap ?? draft.index;
@@ -284,15 +317,25 @@ export function Gaps() {
   const needsGapPage = Boolean(report && gapIndex >= report.gaps.length && gapIndex < report.total);
   useEffect(() => {
     if (!needsGapPage) return;
-    const ctrl = new AbortController();
     const offset = Math.floor(gapIndex / 30) * 30;
-    api("coverage/" + requestedReport + "/gaps?offset=" + offset, undefined, ctrl.signal)
-      .then(page => {
-        if (!ctrl.signal.aborted) setSelectedGap({ report: requestedReport, index: gapIndex, gap: page.gaps[gapIndex - offset] });
-      })
-      .catch(error => { if (!ctrl.signal.aborted) setError(error.message); });
-    return () => ctrl.abort();
-  }, [reload, requestedReport, gapIndex, needsGapPage]);
+    return visibleRead(async signal => {
+      const request = subscribeGapPage(gapPages.current, reportView, requestedReport, offset);
+      const release = request.release;
+      signal.addEventListener("abort", release, { once: true });
+      try {
+        const page = await request.result;
+        if (signal.aborted || request.signal.aborted) return;
+        const gap = page.gaps[gapIndex - offset];
+        if (!gap) throw new Error("The saved gap was unavailable.");
+        setSelectedGap({ report: requestedReport, index: gapIndex, gap });
+      } catch (error) {
+        if (!signal.aborted && !request.signal.aborted) setError(error.message);
+      } finally {
+        signal.removeEventListener("abort", release);
+        if (!signal.aborted) release();
+      }
+    });
+  }, [reload, requestedReport, reportView, gapIndex, needsGapPage]);
   const reportId = report?.id;
   useEffect(() => {
     if (!reportId) return;
@@ -332,7 +375,7 @@ export function Gaps() {
     const acceptedSave = localStorage.getItem(acknowledgementKey("save"));
     const acceptedApply = localStorage.getItem(acknowledgementKey("apply"));
     const {id}=await api("coverage",request,signal,{requireJson:true});
-    appendRequest.current?.controller.abort();
+    cancelGapPages();
     const next=await api("coverage/"+id+"/gaps",undefined,signal);
     signal.throwIfAborted();
     if (localStorage.getItem(storage) !== scanDraft ||
@@ -554,22 +597,21 @@ export function Gaps() {
     const { id, gaps } = report;
     const offset = gaps.length;
     const view = viewIdentity(restore());
-    const controller = new AbortController();
-    const request = { controller, view };
+    const request = subscribeGapPage(gapPages.current, view, id, offset);
     appendRequest.current = request;
     setAppendState({ view, offset, busy: true });
     try {
-      const page = await readView("coverage/" + id + "/gaps?offset=" + offset, controller.signal);
-      if (!mounted.current || controller.signal.aborted || viewIdentity(restore()) !== view) return;
-      if (page?.id !== id || !Array.isArray(page.gaps)) throw new Error("The gap page was incomplete.");
+      const page = await request.result;
+      if (!mounted.current || request.signal.aborted || viewIdentity(restore()) !== view) return;
       setReport(current => current?.id === id && current.gaps.length === offset
         ? { ...current, gaps: [...current.gaps, ...page.gaps] }
         : current);
     } catch (failure) {
-      if (mounted.current && !controller.signal.aborted && viewIdentity(restore()) === view) {
+      if (mounted.current && !request.signal.aborted && viewIdentity(restore()) === view) {
         setAppendState({ view, offset, error: failure.message });
       }
     } finally {
+      request.release();
       appendRequest.current = null;
       if (mounted.current) setAppendState(prior => prior?.busy ? null : prior);
     }

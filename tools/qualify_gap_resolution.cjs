@@ -13,6 +13,7 @@ const cases = {
   "apply-toast": applyReplyAcrossViews,
   "addressed-picker": boundedPickerAndOptionalReview,
   "page-independence": pageIndependence,
+  "page-coalescing": pageCoalescing,
   "later-gap": laterGapAcrossTabs,
   "conflict-tables": browserFlow,
 };
@@ -572,6 +573,61 @@ async function pageIndependence(browser) {
   });
 }
 
+async function pageCoalescing(browser) {
+  const db = path.join(folder, "page-coalescing.sqlite3");
+  await withServer(candidate, db, async (origin, api) => {
+    const repertoire = await addOpening(api, "Page coalescing", ["e2e4", "e7e5", "g1f3"]);
+    const report = "page-coalescing";
+    seedReport(db, report, repertoire, anchor, ["g1f3", "b8c6"]);
+    const gaps = Array.from({ length: 30 }, () => ({
+      fen: anchor, moves: ["g1f3", "b8c6"], probability: 1,
+    }));
+    const later = { ...gaps[0], probability: 0.43 };
+    sql(db, `UPDATE coverage_view SET header=json_set(header,'$.total',31) WHERE report_id='${report}';
+      UPDATE coverage_gap_page SET gaps=${quoted(JSON.stringify(gaps))} WHERE report_id='${report}';
+      INSERT INTO coverage_gap_page VALUES ('${report}',1,${quoted(JSON.stringify([later]))});`);
+    const page = await browser.newPage();
+    let releasePage;
+    const held = new Promise(resolve => { releasePage = resolve; });
+    let pagePending;
+    const pending = new Promise(resolve => { pagePending = resolve; });
+    const pagePath = "/api/coverage/" + report + "/gaps?offset=30";
+    try {
+      await page.addInitScript(({ key, report, pagePath }) => {
+        localStorage.setItem(key, JSON.stringify({ report, index: 30, pgn: "1. Nf3 Nc6 2. d4 *" }));
+        const original = window.fetch;
+        window.gapPageRequests = 0;
+        window.fetch = (...args) => {
+          if (args[0] === pagePath) window.gapPageRequests++;
+          return original(...args);
+        };
+      }, { key: journal, report, pagePath });
+      await page.route("**" + pagePath, async route => {
+        const response = await route.fetch();
+        pagePending();
+        await held;
+        await route.fulfill({ response }).catch(() => {});
+      });
+      await page.goto(origin);
+      await page.getByRole("button", { name: "Openings", exact: true }).click();
+      await page.getByRole("button", { name: "Gaps", exact: true }).click();
+      await pending;
+      await page.getByRole("button", { name: "Show more gaps" }).click();
+      assert.equal(await page.evaluate(() => window.gapPageRequests), 1,
+        "The retained gap and Show more share the same in-flight page");
+      assert.equal(await page.getByRole("button", { name: "Apply to opening order for due reviews" }).isEnabled(), true);
+      releasePage();
+      await page.getByRole("textbox", { name: "Paste PGN from Lichess" }).waitFor();
+      await page.getByRole("navigation", { name: "Forecast gaps pages" }).getByRole("button", { name: "Next", exact: true }).click();
+      await page.getByRole("cell", { name: "43%", exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => window.gapPageRequests), 1);
+    } finally {
+      releasePage();
+      await page.close();
+    }
+  });
+}
+
 async function laterGapAcrossTabs(browser) {
   const db = path.join(folder, "later-gap.sqlite3");
   await withServer(candidate, db, async (origin, api) => {
@@ -1052,6 +1108,7 @@ async function previousCommands() {
     await saveReplyAcrossViews(browser, true);
     await saveReplyAcrossViews(browser, false);
     await applyReplyAcrossViews(browser);
+    await pageCoalescing(browser);
     await laterGapAcrossTabs(browser);
     await browserFlow(browser);
     await cancelledScans(browser);
