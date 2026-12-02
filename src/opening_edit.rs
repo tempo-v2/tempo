@@ -1,6 +1,6 @@
 //! Replace one saved line. Authored routes and reply identities are immutable:
 //! archive the old route and publish its replacement in the same transaction.
-use crate::{catalog, chess, db, opening_replacement, queue_store};
+use crate::{catalog, chess, db, opening_catalog, opening_replacement};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
@@ -13,6 +13,7 @@ pub enum Rejected {
     OtherDataset,
     Invalid(String),
     Stale,
+    Superseded,
     OverBudget,
 }
 impl std::fmt::Display for Rejected {
@@ -25,6 +26,7 @@ impl std::fmt::Display for Rejected {
             Self::Stale => {
                 "The saved repertoire changed. Reopen the line to edit its current moves."
             }
+            Self::Superseded => "Reopen the saved line to use the current editor.",
             Self::OverBudget => "This edit exceeds the online limit for changing a saved line.",
         })
     }
@@ -41,7 +43,6 @@ pub struct Locate {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Located {
     Unavailable,
-    Shared,
     Editable {
         dataset: String,
         id: String,
@@ -63,47 +64,52 @@ pub fn locate(db: &mut Connection, input: Locate) -> Result<Located> {
     if db::dataset(&tx)? != input.dataset {
         return Ok(Located::Unavailable);
     }
-    let Some(position) = tx
+    let Some((position, repertoire, color, reply)) = tx
         .query_row(
-            "SELECT position_id FROM active_cards WHERE id=?1 AND kind='opening'",
+            "SELECT position_id,repertoire_id,color,answer_version
+             FROM active_cards WHERE id=?1 AND kind='opening'
+               AND repertoire_id IS NOT NULL AND answer_version IS NOT NULL",
             [&input.card],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(Located::Unavailable);
+    };
+    let Some(id) = tx
+        .query_row(
+            "SELECT live.id
+             FROM (SELECT id FROM authored_openings WHERE repertoire_id=?2 AND color=?3
+                   ORDER BY id LIMIT ?4) live
+             CROSS JOIN opening_reply_line m ON m.card=?1 AND m.line=live.id
+             ORDER BY live.id LIMIT 1",
+            (
+                &input.card,
+                &repertoire,
+                &color,
+                crate::opening_reply_edit::MAX_LINES,
+            ),
             |row| row.get::<_, String>(0),
         )
         .optional()?
     else {
         return Ok(Located::Unavailable);
     };
-    let mut references = tx.prepare(
-        "SELECT o.id FROM (SELECT line FROM opening_reply_line WHERE card=?1 LIMIT 65) m
-         LEFT JOIN authored_openings o ON o.id=m.line",
-    )?;
-    let mut rows = references.query([&input.card])?;
-    let mut line = None;
-    let mut checked = 0;
-    while let Some(row) = rows.next()? {
-        checked += 1;
-        if checked > 64 {
-            return Ok(Located::Unavailable);
-        }
-        if let Some(id) = row.get::<_, Option<String>>(0)? {
-            if line.replace(id).is_some() {
-                return Ok(Located::Shared);
-            }
-        }
-    }
-    let Some(id) = line else {
-        return Ok(Located::Unavailable);
-    };
-    let (repertoire, name, color, route, start_at) = tx.query_row(
-        "SELECT repertoire_id,name,color,route,start_at FROM saved_opening_versions WHERE id=?1",
+    let (name, route, start_at) = tx.query_row(
+        "SELECT name,route,start_at FROM authored_openings WHERE id=?1",
         [&id],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, usize>(4)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, usize>(2)?,
             ))
         },
     )?;
@@ -114,7 +120,12 @@ pub fn locate(db: &mut Connection, input: Locate) -> Result<Located> {
     );
     let mut board = chess::position(&route.fen)?;
     for (ply, movement) in route.moves.iter().enumerate() {
-        if ply >= start_at && chess::position_id(&board) == position {
+        let movement = chess::parse_move(&board, movement)?;
+        if ply >= start_at
+            && chess::color_name(board.turn()) == color
+            && chess::position_id(&board) == position
+            && chess::id(&["answer-v1", &chess::uci(movement)]) == reply
+        {
             return Ok(Located::Editable {
                 dataset: input.dataset,
                 id,
@@ -126,7 +137,6 @@ pub fn locate(db: &mut Connection, input: Locate) -> Result<Located> {
                 ply,
             });
         }
-        let movement = chess::parse_move(&board, movement)?;
         board.play_unchecked(movement);
     }
     Ok(Located::Unavailable)
@@ -148,12 +158,29 @@ pub struct Prepared {
     repertoire: String,
     revision: i64,
     next: catalog::OpeningPlan,
-    removed: BTreeMap<String, Option<String>>,
+    removed: BTreeSet<String>,
 }
 
 impl Edit {
-    pub fn prepare(self, db: &Connection) -> Result<Prepared> {
+    fn command_id(&self, family: &str) -> Result<String> {
+        Ok(chess::id(&[
+            family,
+            &self.dataset,
+            &self.line_id,
+            &self.revision.to_string(),
+            &serde_json::to_string(&self.moves)?,
+        ]))
+    }
+
+    pub fn replay_predecessor(&self, db: &Connection) -> Result<Value> {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
+        opening_replacement::receipt(db, &self.command_id("saved-line-edit-v1")?)?
+            .ok_or_else(|| Rejected::Superseded.into())
+    }
+
+    pub fn prepare_route(self, db: &Connection) -> Result<Prepared> {
+        ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
+        let command = self.command_id("saved-line-route-edit-v2")?;
         let (repertoire, name, color, route, start_at) = db
             .query_row(
                 "SELECT repertoire_id,name,color,route,start_at FROM saved_opening_versions WHERE id=?1",
@@ -180,32 +207,32 @@ impl Edit {
             self.moves.get(..input.start_at) == input.route.moves.get(..input.start_at),
             Rejected::Invalid("Keep the starting moves of this continuation.".into())
         );
+        reject_reply_change(&input, &self.moves)?;
         let old = catalog::prepare_opening(&input)?;
         input.route.moves = self.moves;
         let next = catalog::prepare_opening(&input)
             .map_err(|problem| Rejected::Invalid(problem.to_string()))?;
-        let command = chess::id(&[
-            "saved-line-edit-v1",
-            &self.dataset,
-            &self.line_id,
-            &self.revision.to_string(),
-            &serde_json::to_string(&input.route.moves)?,
-        ]);
         let replies: BTreeMap<_, _> = next
             .cards
             .iter()
             .map(|card| (card.position.as_str(), card.id(&repertoire)))
             .collect();
-        let retained: BTreeSet<_> = replies.values().collect();
-        let removed = old
-            .cards
-            .iter()
-            .filter_map(|card| {
-                let old_id = card.id(&repertoire);
-                (!retained.contains(&old_id))
-                    .then(|| (old_id, replies.get(card.position.as_str()).cloned()))
-            })
-            .collect();
+        let mut removed = BTreeSet::new();
+        for card in &old.cards {
+            let id = card.id(&repertoire);
+            match replies.get(card.position.as_str()) {
+                Some(reply) if reply != &id => {
+                    return Err(Rejected::Invalid(
+                        "Use the repertoire move editor to replace this learner reply.".into(),
+                    )
+                    .into());
+                }
+                Some(_) => {}
+                None => {
+                    removed.insert(id);
+                }
+            }
+        }
         Ok(Prepared {
             dataset: self.dataset,
             command,
@@ -218,6 +245,25 @@ impl Edit {
     }
 }
 
+fn reject_reply_change(input: &catalog::OpeningInput, proposed: &[String]) -> Result<()> {
+    let mut board = chess::position(&input.route.fen)?;
+    for (ply, (saved, played)) in input.route.moves.iter().zip(proposed).enumerate() {
+        let saved = chess::parse_move(&board, saved)?;
+        let matches = chess::parse_move(&board, played).is_ok_and(|played| played == saved);
+        if !matches {
+            ensure!(
+                ply < input.start_at || chess::color_name(board.turn()) != input.color,
+                Rejected::Invalid(
+                    "Use the repertoire move editor to replace this learner reply.".into()
+                )
+            );
+            break;
+        }
+        board.play_unchecked(saved);
+    }
+    Ok(())
+}
+
 pub fn apply(db: &mut Connection, edit: Prepared) -> Result<Value> {
     commit(db, edit).map_err(|error| {
         if error.is::<catalog::OverBudget>() || error.is::<opening_replacement::OverBudget>() {
@@ -227,10 +273,6 @@ pub fn apply(db: &mut Connection, edit: Prepared) -> Result<Value> {
         }
     })
 }
-
-// Reserve the bounded Learning reset and addressed Queue projection/retry
-// effects before publishing any replacement rows.
-const CORRECTED_WORK_WRITES: usize = 32;
 
 fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -272,7 +314,7 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     // Bounded indexed probes over only cards the edit removes. Ignore
     // unpublished batch references and archived lines when checking support.
     let mut remaining = 2048usize;
-    for (card, replacement) in &edit.removed {
+    for card in &edit.removed {
         let mut support = tx.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM authored_openings WHERE id=m.line)
              FROM opening_reply_line m WHERE m.card=?1 AND m.line<>?2 LIMIT ?3",
@@ -287,30 +329,16 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
             }
         }
         if !shared {
-            let correction = if let Some(replacement) = replacement {
-                let missed = db::has_opening_miss(&tx, card)?;
-                (missed || queue_store::has_opening_work(&tx, card)?).then_some((
-                    card.as_str(),
-                    replacement.as_str(),
-                    missed,
-                ))
-            } else {
-                None
-            };
-            retire.push((card.as_str(), correction));
+            retire.push(card);
         }
     }
-    tx.execute("UPDATE openings SET archived=1 WHERE id=?1", [&edit.line])?;
-    let mut corrected = Vec::new();
-    for (card, correction) in retire {
+    opening_catalog::archive_line(&tx, &edit.line)?;
+    for card in retire {
         opening_replacement::retire_reply(&tx, card, before)?;
-        corrected.extend(correction);
     }
     let used = (tx.total_changes() - before) as usize;
     let remaining = catalog::ONLINE_WRITE_LIMIT
-        .checked_sub(
-            used + 1 + usize::from(target.is_some()) + corrected.len() * CORRECTED_WORK_WRITES,
-        )
+        .checked_sub(used + 1 + usize::from(target.is_some()))
         .ok_or(Rejected::OverBudget)?;
     let id = catalog::apply_edited_line(&tx, &edit.next, &edit.repertoire, remaining)?;
     let revision = opening_replacement::revision(&tx, &edit.repertoire)?;
@@ -320,17 +348,7 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
             (&id, revision, &edit.next.name),
         )?;
     }
-    let mut requeued = 0;
-    let now = chrono::Utc::now().timestamp();
-    for (old, replacement, missed) in corrected {
-        if missed {
-            db::reset_review(&tx, old)?;
-            db::reset_review(&tx, replacement)?;
-            requeued += 1;
-        }
-        queue_store::requeue_corrected_opening(&tx, replacement, missed, now)?;
-    }
-    let receipt = json!({"id":id,"revision":revision,"requeued":requeued});
+    let receipt = json!({"id":id,"revision":revision,"requeued":0});
     opening_replacement::record_receipt(&tx, &edit.command, &receipt)?;
     catalog::check_opening_write_budget(&tx, before)?;
     tx.commit()?;
@@ -363,7 +381,27 @@ mod tests {
             revision,
             moves: moves.split_whitespace().map(str::to_string).collect(),
         }
-        .prepare(db)
+        .prepare_route(db)
+    }
+
+    #[test]
+    fn shared_reply_locates_one_current_authored_route() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("shared.db"))?;
+        let root = authored(&db, "Piano", "e2e4 e7e5 g1f3", None)?;
+        let sibling = authored(&db, "Sicilian", "e2e4 c7c5 g1f3", Some(&root))?;
+        let card: String = db.query_row(
+            "SELECT id FROM active_cards WHERE repertoire_id=?1 AND answers=json_array('e2e4')",
+            [&root],
+            |row| row.get(0),
+        )?;
+        let dataset = db::dataset(&db)?;
+        let Located::Editable { id, ply, .. } = locate(&mut db, Locate { dataset, card })? else {
+            anyhow::bail!("A shared reply should open an editor");
+        };
+        assert_eq!(id, root.min(sibling));
+        assert_eq!(ply, 0);
+        Ok(())
     }
 
     #[test]
@@ -528,7 +566,7 @@ mod tests {
         let unchanged = command(&db, &id, rev, "e2e4 e7e5 g1f3 b8c6 f1c4")?;
         assert!(apply(&mut db, unchanged).is_err());
         let competing = command(&db, &id, rev, "e2e4 e7e5 g1f3")?;
-        let different_reply = "e2e4 e7e5 g1f3 b8c6 f1b5";
+        let different_reply = "e2e4 e7e5 g1f3 d7d6 f1b5";
         let first = command(&db, &id, rev, different_reply)?;
         let retry = command(&db, &id, rev, different_reply)?;
         let receipt = apply(&mut db, first)?;
@@ -546,12 +584,11 @@ mod tests {
         assert_eq!(replaced.route.moves.last().unwrap(), "f1b5");
         assert_eq!(replaced.revision, receipt["revision"].as_i64().unwrap());
         assert!(db.query_row("SELECT c.opening_retired=1 AND l.last_at=100 AND l.due_at=900000 FROM cards c JOIN learning l ON l.card_id=c.id WHERE c.id=?1",[&old_card],|r|r.get::<_,bool>(0))?);
-        let conflict = command(&db, next, replaced.revision, "d2d4 d7d5")?;
-        assert!(
-            apply(&mut db, conflict)
-                .unwrap_err()
-                .is::<catalog::OpeningConflict>()
-        );
+        let conflict = command(&db, next, replaced.revision, "d2d4 d7d5");
+        assert!(matches!(
+            conflict.err().unwrap().downcast_ref::<Rejected>(),
+            Some(Rejected::Invalid(_))
+        ));
         assert_eq!(opening_replacement::revision(&db, &id)?, replaced.revision);
         let shorten = command(&db, next, replaced.revision, "e2e4")?;
         let shortened = apply(&mut db, shorten)?;
@@ -577,22 +614,22 @@ mod tests {
         let old=chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O 9. h3 Nb8 10. d4 Nbd7 11. Nbd2 Bb7 12. Bc2 Re8 13. Nf1 Bf8 14. Ng3 g6 15. Bg5 h6 16. Bd2 *")?.main;
         let id = authored(&db, "Spanish", &old.moves.join(" "), None)?;
         let rev = opening_replacement::revision(&db, &id)?;
-        let new = "g1f3 d7d5 f3g5 b8d7 a2a3 f7f5 a1a2 g8f6 h2h4 e7e6 h1h3 e6e5 a3a4 h7h5 g5e4 e8e7 g2g3 f6g4 e4d6 f5f4 d2d4 a7a5 a2a1 e5e4 b2b4 h8h7 d6e8 b7b6 c1a3 g7g5 c2c3 a8a7";
-        let probe = command(&db, &id, rev, new)?;
+        let new = chess::parse_gap_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 6. Be3 e6 7. f3 b5 8. Qd2 Nbd7 9. O-O-O Bb7 10. g4 h6 11. h4 b4 12. Na4 Qa5 13. b3 Nc5 14. a3 Nxa4 15. bxa4 Qxa4 16. axb4 *")?.main.moves.join(" ");
+        let probe = command(&db, &id, rev, &new)?;
         {
             // Negative control: granting the catalog a second full allowance
             // after retirement consumes more than 128 physical row changes.
             let tx = db.transaction()?;
             let before = tx.total_changes();
             tx.execute("UPDATE openings SET archived=1 WHERE id=?1", [&id])?;
-            for card in probe.removed.keys() {
+            for card in &probe.removed {
                 opening_replacement::retire_reply(&tx, card, before)?;
             }
             catalog::apply_opening(&tx, &probe.next, Some(&id), true)?;
             assert!(tx.total_changes() - before > catalog::ONLINE_WRITE_LIMIT as u64);
             tx.rollback()?;
         }
-        let change = command(&db, &id, rev, new)?;
+        let change = command(&db, &id, rev, &new)?;
         let before = db.total_changes();
         let rejection = apply(&mut db, change).unwrap_err();
         assert!(matches!(
@@ -607,51 +644,36 @@ mod tests {
     }
 
     #[test]
-    fn editing_an_issued_reply_preserves_its_original_exercise_and_fences_grading() -> Result<()> {
+    fn predecessor_edit_can_only_replay_exact_accepted_receipt() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut db = db::Database::init(&dir.path().join("issued.db"))?;
+        let db = db::Database::init(&dir.path().join("replay.db"))?;
         let id = authored(&db, "First reply", "e2e4", None)?;
-        let now = chrono::Utc::now().timestamp();
-        crate::queue_store::seed_batch(&mut db)?;
-        crate::daily_store::prepare_test_day(&mut db, now)?;
-        let issued = serde_json::to_value(
-            crate::review::next_at(
-                &mut db,
-                crate::study::Next {
-                    after: None,
-                    dataset: None,
-                },
-                now,
-            )?
-            .unwrap(),
-        )?;
-        let run = issued["opening"]["run"].as_i64().unwrap();
-        let exercise = |db: &Connection| -> Result<String> {
-            Ok(db.query_row(
-                "SELECT exercise FROM opening_session_run WHERE id=?1",
-                [run],
-                |row| row.get(0),
-            )?)
-        };
-        let original = exercise(&db)?;
-        let rev = opening_replacement::revision(&db, &id)?;
-        let change = command(&db, &id, rev, "d2d4")?;
-        let saved = apply(&mut db, change)?;
-        assert_eq!(saved["requeued"], 0);
-        assert_eq!(exercise(&db)?, original);
-        let action = crate::opening_line::Command {
+        let revision = opening_replacement::revision(&db, &id)?;
+        let mut old = Edit {
             dataset: db::dataset(&db)?,
-            run,
-            revision: issued["opening"]["revision"].as_i64().unwrap(),
-            action: json!({"kind":"play","movement":"e2e4"}),
+            line_id: id,
+            revision,
+            moves: vec!["d2d4".into()],
         };
-        let result = crate::review::opening_command_at(&mut db, action, now)?;
-        assert!(result.to_string().contains("changed"), "{result}");
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM learning", [], |r| r
-                .get::<_, usize>(0))?,
-            0
-        );
+        assert!(matches!(
+            old.replay_predecessor(&db)
+                .unwrap_err()
+                .downcast_ref::<Rejected>(),
+            Some(Rejected::Superseded)
+        ));
+        let hash = old.command_id("saved-line-edit-v1")?;
+        let receipt = json!({"id":"previous-edit","revision":revision + 2,"requeued":0});
+        opening_replacement::record_receipt(&db, &hash, &receipt)?;
+        let writes = db.total_changes();
+        assert_eq!(old.replay_predecessor(&db)?, receipt);
+        assert_eq!(db.total_changes(), writes);
+        old.moves[0] = "g1f3".into();
+        assert!(matches!(
+            old.replay_predecessor(&db)
+                .unwrap_err()
+                .downcast_ref::<Rejected>(),
+            Some(Rejected::Superseded)
+        ));
         Ok(())
     }
 
@@ -667,7 +689,7 @@ mod tests {
         assert!(opening_replacement::plan(&db, &id, "white", &Default::default(), &[]).is_err());
         let rev = opening_replacement::revision(&db, &id)?;
         db.execute_batch("CREATE TRIGGER fail_edit BEFORE INSERT ON gap_save_receipt BEGIN SELECT RAISE(ABORT,'injected receipt failure');END;")?;
-        let change = command(&db, &id, rev, "e2e4 e7e5 f1c4")?;
+        let change = command(&db, &id, rev, "e2e4 e7e6 f1c4")?;
         assert!(
             apply(&mut db, change)
                 .unwrap_err()
@@ -681,7 +703,7 @@ mod tests {
             2
         );
         db.execute_batch("DROP TRIGGER fail_edit")?;
-        let change = command(&db, &id, rev, "e2e4 e7e5 f1c4")?;
+        let change = command(&db, &id, rev, "e2e4 e7e6 f1c4")?;
         apply(&mut db, change)?;
         Ok(())
     }

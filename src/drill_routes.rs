@@ -73,9 +73,11 @@ pub(crate) fn root_page(
         },
     };
     let mut stmt = db.prepare_cached(
-        "SELECT drill_root FROM openings INDEXED BY drill_authored_prefix
-         WHERE repertoire_id=?1 AND color=?2 AND archived=0 AND alias_of IS NULL AND drill_root>?3
-         ORDER BY drill_root LIMIT 1",
+        "SELECT m.drill_root FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+         ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+         WHERE (h.repertoire,h.color)=(?1,?2) AND m.drill_root>?3
+         ORDER BY m.drill_root LIMIT 1",
     )?;
     for _ in 0..STARTS_PER_PAGE {
         let fen: Option<String> = stmt
@@ -112,9 +114,11 @@ fn has_prefix(db: &Connection, repertoire: &str, root: &Root, path: &[String]) -
     key.pop();
     let upper = format!("{key}~");
     let mut exists = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM openings INDEXED BY drill_authored_prefix
-      WHERE repertoire_id=?1 AND drill_root=?2 AND color=?5 AND archived=0 AND alias_of IS NULL
-      AND drill_path>=?3 AND drill_path<?4)",
+        "SELECT EXISTS(SELECT 1 FROM opening_catalog_head h
+      CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+      ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+      WHERE (h.repertoire,h.color,m.drill_root)=(?1,?5,?2)
+      AND m.drill_path>=?3 AND m.drill_path<?4)",
     )?;
     Ok(
         exists.query_row(params![repertoire, root.fen, key, upper, root.color], |r| {
@@ -138,13 +142,15 @@ fn replies(
 ) -> Result<Vec<Move>> {
     let mut introduced = db.prepare_cached(
         "SELECT c.answers,i.version
-        FROM active_cards c JOIN opening_introduction_order i ON i.card=c.id AND i.version=c.answer_version AND i.repertoire=c.repertoire_id
-        WHERE c.kind='opening' AND c.repertoire_id=?1 AND c.position_id=?2 AND i.sequence<=?3",
+        FROM active_opening_position c
+        JOIN opening_introduction_order i ON i.card=c.id AND i.version=c.answer_version AND i.repertoire=c.repertoire_id
+        WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3) AND i.sequence<=?4",
     )?;
     let answers: Option<(String, String)> = introduced
         .query_row(
             params![
                 repertoire,
+                root.color,
                 chess::position_id(board),
                 root.introduced_through
             ],

@@ -1,4 +1,4 @@
-use crate::{catalog, chess, gap_pgn};
+use crate::{catalog, chess, gap_pgn, opening_catalog};
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
@@ -75,8 +75,8 @@ fn saved_lines(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<SavedLine>> {
     let mut query = db.prepare(
-        "SELECT id,name,route,start_at FROM saved_opening_versions
-         WHERE archived=0 AND repertoire_id=?1 AND color=?2 ORDER BY id LIMIT 2001",
+        "SELECT id,name,route,start_at FROM authored_openings
+         WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT 2001",
     )?;
     let mut rows = query.query((repertoire, color))?;
     let mut lines = Vec::new();
@@ -477,7 +477,7 @@ fn plan_changes(
         check()?;
         let card = catalog::opening_card_id(repertoire, position, version);
         if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND opening_retired=0)",
+            "SELECT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1)",
             [&card],
             |row| row.get::<_, bool>(0),
         )? {
@@ -495,7 +495,7 @@ fn plan_changes(
         );
         retired.insert(id);
     }
-    const RETIRE_WRITES: usize = 9;
+    const RETIRE_WRITES: usize = 10;
     let mut writes = 1
         + catalog::OPENING_LINE_WRITES * (archived.len() + rewritten.len() + incoming.len())
         + rewritten
@@ -555,17 +555,14 @@ pub(super) fn retire_reply(db: &Connection, id: &str, before: u64) -> Result<()>
     let used = (db.total_changes() - before) as usize;
     let left = catalog::ONLINE_WRITE_LIMIT.saturating_sub(used);
     ensure!(
-        left >= 9 && crate::queue_store::cancellation_write_cost(db, id, left - 9)? <= left - 9,
+        left >= 10 && crate::queue_store::cancellation_write_cost(db, id, left - 10)? <= left - 10,
         OverBudget
     );
     retire(db, id)
 }
 
 fn retire(db: &Connection, id: &str) -> Result<()> {
-    db.execute(
-        "UPDATE cards SET opening_retired=1 WHERE id=?1 AND opening_retired=0",
-        [id],
-    )?;
+    opening_catalog::retire_reply(db, id)?;
     crate::queue_store::cancel(db, id)
 }
 
@@ -599,7 +596,7 @@ pub fn apply_with_limit(
     );
     for id in &replacement.archived {
         check()?;
-        db.execute("UPDATE openings SET archived=1 WHERE id=?1", [id])?;
+        opening_catalog::archive_line(db, id)?;
     }
     for id in &replacement.retired {
         check()?;

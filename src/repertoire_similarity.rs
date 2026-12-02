@@ -515,8 +515,9 @@ fn snapshot_with_limit(
         reply_revision: catalog::authored_reply_revision(db, repertoire_id)?,
     };
     let mut query = db.prepare(
-        "SELECT fen,answers,answer_version FROM cards
-         WHERE kind='opening' AND opening_retired=0 AND quarantined=0 AND repertoire_id=?1 AND color=?2
+        "SELECT c.fen,c.answers,c.answer_version FROM cards c
+         JOIN current_opening_catalog_reply m ON m.card=c.id
+         WHERE c.kind='opening' AND c.quarantined=0 AND c.repertoire_id=?1 AND c.color=?2
          ORDER BY position_id LIMIT ?3",
     )?;
     let mut rows = query.query((repertoire_id, color, limit + 1))?;

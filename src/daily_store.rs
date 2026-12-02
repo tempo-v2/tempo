@@ -174,6 +174,7 @@ fn claim_day(tx: &Connection, key: &str, now: i64) -> Result<()> {
           FROM (SELECT card_id,kind,availability_version
                 FROM prepared_queue INDEXED BY prepared_reserved_new
                 WHERE active=1 AND reserved=1 AND due_at IS NULL
+                  AND (kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=prepared_queue.card_id))
                 ORDER BY kind,card_id LIMIT 21) p",
             [key],
         )?;
@@ -360,10 +361,25 @@ fn drain_unlock(db: &mut Connection, day: &str, generation: i64, parent: &str) -
 pub fn has_unseen_opening_commitment(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM prepared_queue INDEXED BY prepared_reserved_new
-        WHERE kind='opening' AND active=1 AND reserved=1 AND due_at IS NULL)",
+        WHERE kind='opening' AND active=1 AND reserved=1 AND due_at IS NULL
+          AND EXISTS(SELECT 1 FROM active_cards WHERE id=prepared_queue.card_id))",
         [],
         |r| r.get(0),
     )?)
+}
+
+/// Fence due snapshots and their summary when authoritative reply membership changes.
+pub(crate) fn opening_catalog_changed(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE daily_clock SET coverage=coverage+1 WHERE singleton=1",
+        [],
+    )?;
+    db.execute(
+        "UPDATE daily_day SET due_head=NULL,due_coverage=NULL
+         WHERE day=(SELECT current_day FROM daily_clock) AND due_head IS NOT NULL",
+        [],
+    )?;
+    Ok(())
 }
 
 fn all_lanes_ready(db: &Connection, day: &Day, clock: &Clock) -> Result<bool> {
@@ -400,7 +416,8 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
         SELECT card_id FROM queue_issued
         UNION SELECT card_id FROM (SELECT card_id FROM queue_pending ORDER BY available_after,accepted_at,card_id LIMIT 10001))
         SELECT p.due_at IS NULL FROM committed c CROSS JOIN prepared_queue p ON p.card_id=c.card_id
-        WHERE p.active=1 AND NOT EXISTS(SELECT 1 FROM daily_due d
+        WHERE p.active=1 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
+          AND NOT EXISTS(SELECT 1 FROM daily_due d
             WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)",
     )?;
     for unseen in committed.query_map((&day.key, day.due_head), |r| r.get::<_, bool>(0))? {
@@ -442,6 +459,7 @@ fn due_rows(db: &Connection, day: &Day) -> Result<Vec<Due>> {
     let mut stmt = db.prepare(&format!(
         "SELECT p.card_id,p.kind,p.schedule_version,p.scope_{bank},p.slot_{bank}
         FROM prepared_queue p WHERE p.active=1 AND p.reserved=0 AND p.due_at<=?1
+          AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
           AND p.schedule_version<=?2 AND p.availability_version<=?2
           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)
         ORDER BY p.due_at,p.card_id"
@@ -508,6 +526,7 @@ fn stage_due(
         "INSERT INTO daily_due
         SELECT ?1,?2,p.card_id,p.kind,?3,p.schedule_version FROM prepared_queue p
         WHERE p.card_id=?4 AND p.active=1 AND p.reserved=0 AND p.schedule_version=?5
+          AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
           AND p.availability_version<=?6
           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)",
     )?;
@@ -707,8 +726,9 @@ fn authored_rows(
     let basis = format!("{}:{}:{}", db::dataset(db)?, day.key, clock.authoring);
     let mut bytes = 0;
     let mut lines = Vec::new();
-    let mut stmt =
-        db.prepare("SELECT repertoire_id,color,route,start_at FROM authored_openings ORDER BY id")?;
+    let mut stmt = db.prepare(
+        "SELECT repertoire_id,color,route,start_at FROM active_opening_routes ORDER BY id",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let route: String = r.get(2)?;
@@ -840,7 +860,8 @@ fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<Au
             EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)
                 OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)
         FROM prepared_queue p LEFT JOIN daily_new n ON n.day=?1 AND n.generation=0 AND n.card_id=p.card_id AND n.committed=1
-        WHERE p.kind='opening' AND p.active=1")?;
+        WHERE p.kind='opening' AND p.active=1
+          AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)")?;
     let mut rows = stmt.query([&day.key])?;
     while let Some(r) = rows.next()? {
         let card: String = r.get(0)?;
@@ -1142,6 +1163,7 @@ fn insert_slots(
         "INSERT INTO daily_new
          SELECT ?1,?2,?3,?4,?5,?6,?7,0,?8 FROM prepared_queue p
          WHERE p.card_id=?2 AND p.active=1 AND p.reserved=0
+           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND p.due_at IS NULL AND p.availability_version=?5",
     )?;
     for (index, (choice, availability)) in rows.iter().enumerate() {

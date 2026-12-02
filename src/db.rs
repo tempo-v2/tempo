@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 47;
+pub(crate) const SCHEMA: i32 = 48;
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
 const OPENING_PLAYBACK_DELAY: &str = include_str!("opening_playback_delay.sql");
@@ -71,14 +71,22 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..=44).contains(&version), "Unsupported test predecessor");
+        ensure!((34..=47).contains(&version), "Unsupported test predecessor");
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
         // the actual predecessor file for the stopped migration.
-        db.execute_batch(
-            &include_str!("opening_membership.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"),
-        )?;
+        if version < 44 {
+            db.execute_batch(
+                &include_str!("opening_membership.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"),
+            )?;
+            db.execute_batch(
+                "CREATE TEMP VIEW saved_opening_versions AS
+                 SELECT id,archived FROM openings WHERE alias_of IS NULL;",
+            )?;
+        }
+        db.execute_batch("CREATE TEMP VIEW current_opening_cards AS
+            SELECT * FROM cards WHERE kind='opening' AND opening_retired=0;")?;
         Ok(db)
     }
 
@@ -166,6 +174,9 @@ impl Database {
         }
         if version >= 47 {
             db.execute_batch(include_str!("archived_capture_positions.sql"))?;
+        }
+        if version >= 48 {
+            upgrade_opening_catalog(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -315,8 +326,11 @@ impl Database {
             if version < 46 {
                 tx.execute_batch(include_str!("fork_findings.sql"))?;
             }
-            tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
-            crate::game_pipeline::recover_capture_positions(&tx)?;
+            if version < 47 {
+                tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
+                crate::game_pipeline::recover_capture_positions(&tx)?;
+            }
+            upgrade_opening_catalog(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -396,6 +410,7 @@ impl Database {
         tx.execute_batch(include_str!("fork_findings.sql"))?;
         tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
         crate::game_pipeline::recover_capture_positions(&tx)?;
+        upgrade_opening_catalog(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -415,6 +430,12 @@ impl Database {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
+}
+
+fn upgrade_opening_catalog(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("opening_catalog.sql"))?;
+    db.execute_batch(include_str!("opening_reply_job.sql"))?;
+    Ok(())
 }
 
 fn upgrade_captured_tactic_retirement(db: &Connection) -> Result<()> {
@@ -477,6 +498,12 @@ pub fn has_opening_miss(db: &Connection, card: &str) -> Result<bool> {
         [card],
         |row| row.get(0),
     )?)
+}
+
+/// Remove outstanding work for the retired content version, preserving accepted assessments.
+pub(crate) fn withdraw_opening_miss(db: &Connection, card: &str) -> Result<()> {
+    db.execute("DELETE FROM opening_next_study_day WHERE card=?1", [card])?;
+    Ok(())
 }
 
 /// Discard only the addressed schedule. Accepted assessments are immutable.

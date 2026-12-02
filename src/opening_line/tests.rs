@@ -53,6 +53,8 @@ impl Fixture {
                 answer_version TEXT NOT NULL,answers TEXT NOT NULL,context TEXT,active INTEGER NOT NULL DEFAULT 1) STRICT;
             CREATE UNIQUE INDEX opening_fact ON cards(repertoire_id,position_id) WHERE active=1;
             CREATE VIEW active_cards AS SELECT * FROM cards WHERE active=1;
+            CREATE VIEW active_opening_position AS
+                SELECT repertoire_id,color,position_id,id,answer_version,answers FROM active_cards WHERE kind='opening';
             CREATE TABLE learning(card_id TEXT PRIMARY KEY REFERENCES cards(id),stability REAL NOT NULL,
                 difficulty REAL NOT NULL,last_at INTEGER NOT NULL,due_at INTEGER NOT NULL) STRICT;
             CREATE TABLE repertoire_choices(repertoire_id TEXT,color TEXT,example_line TEXT NOT NULL,

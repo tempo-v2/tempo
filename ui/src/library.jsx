@@ -1,10 +1,10 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
-import { EditOpening, deliverLineEdit, usePendingLineEdit } from "./edit_opening.jsx";
+import { EditOpening, deliverLineEdit, useLineEditStatus, usePendingLineEdit } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, fileText, readView, visibleRead } from "./api.js";
+import { api, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -146,6 +146,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [busy, setBusy] = useState(false);
   const sourceRequest = useRef(null);
   const draftHeading = useRef(null);
+  const mounted = useRef(false);
+  const savedOpening = useRef(null);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!savedOpening.current) return;
+    const line = list.rows.find(row => row.id === savedOpening.current);
+    savedOpening.current = null;
+    if (!line) return;
+    setOpening(line);
+    setPly(line.route.moves.length);
+  }, [list.rows]);
   useEffect(() => {
     if (fromGame?.uncoveredReply) draftHeading.current?.focus();
   }, []);
@@ -272,7 +286,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [contextAttempt, setContextAttempt] = useState(0);
   useEffect(() => visibleRead(async signal => {
     try {
-      const context = await readView("context", signal);
+      const context = await readViewWithRetry("context", signal);
       if (!context?.dataset) throw new Error("Could not check for unconfirmed line edits.");
       setDataset(context.dataset);
       setContextFailure("");
@@ -281,22 +295,44 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     }
   }), [contextAttempt]);
   const pendingEdit = usePendingLineEdit(dataset);
+  const [retryingEdit, setRetryingEdit] = useState(false);
+  const [editStatusError, setEditStatusError] = useState("");
+  function settleLineEdit(result, name, line) {
+    notify(name + " saved.");
+    setEditing(null);
+    if (line?.route) {
+      setOpening(line);
+      setPly(line.route.moves.length);
+    } else {
+      setOpening(null);
+      savedOpening.current = result.id;
+    }
+    list.load();
+    setSavedRevision(revision => revision + 1);
+    onSaved();
+  }
+  function rejectLineEdit(problem) {
+    setError(problem.message);
+    list.load();
+  }
+  const checkingEdit = useLineEditStatus(editing ? null : pendingEdit, {
+    onSaved: (result, entry) => settleLineEdit(result, entry.name),
+    onRejected: rejectLineEdit, onRead: setEditStatusError,
+    onMissing: () => setError("The save could not be found. Retry the original save."),
+  });
   async function retryLineEdit() {
-    setBusy(true);
+    setRetryingEdit(true);
     setError("");
     try {
-      await deliverLineEdit(pendingEdit);
-      notify(pendingEdit.name + " saved.");
-      setOpening(null);
-      list.load();
-      onSaved();
+      const result = await deliverLineEdit(pendingEdit);
+      if (mounted.current && result.kind !== "pending") settleLineEdit(result, pendingEdit.name);
     } catch (problem) {
-      setError(problem.message);
-      list.load();
-    } finally { setBusy(false); }
+      if (mounted.current) rejectLineEdit(problem);
+    } finally { if (mounted.current) setRetryingEdit(false); }
   }
   function openEditor(line) {
     cancelSource();
+    savedOpening.current = null;
     setError("");
     setEditing(line);
   }
@@ -304,26 +340,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [controlsTarget, setControlsTarget] = useState(null);
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     onReload={() => { setEditing(null); setOpening(null); list.load(); }}
-    onSaved={updated => {
-      notify(updated.name + " saved.");
-      setEditing(null);
-      setOpening(updated);
-      setPly(updated.route.moves.length);
-      list.load();
-      setSavedRevision(revision => revision + 1);
-      onSaved();
-    }} />;
+    onSaved={updated => settleLineEdit(updated, updated.name, updated)} />;
   const hasBoard = Boolean(opening || creating);
   const showGameDraft = uncoveredReply && creating && !opening;
   const savedLines = <section aria-label="Saved repertoire lines" className="saved-repertoire-lines">
     <h2>Saved repertoire lines</h2>
     {contextFailure && <p role="alert">{contextFailure}{" "}
       <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry save recovery check</button></p>}
-    {pendingEdit && <p role="status">Save confirmation pending for {pendingEdit.name}.{" "}
-      <button disabled={busy} onClick={retryLineEdit}>Retry save</button></p>}
-    {(!creating || opening) && <button onClick={() => { cancelSource(); setOpening(null); setCreating(true); }}>Create a line</button>}
+    {pendingEdit && <p role="status">{checkingEdit
+      ? (editStatusError ? "Could not check this save yet. Tempo will retry." : `Saving ${pendingEdit.name}…`)
+      : <>Save confirmation pending for {pendingEdit.name}.{" "}
+        <button disabled={retryingEdit} onClick={retryLineEdit}>Retry save</button></>}</p>}
+    {(!creating || opening) && <button onClick={() => { cancelSource(); savedOpening.current = null; setOpening(null); setCreating(true); }}>Create a line</button>}
     <ul className="items">{list.rows.map((line) => <li key={line.id}>
-      <button onClick={() => { cancelSource(); setError(""); setOpening(line); setPly(0); }}>{line.name} <small>{line.color}</small></button>{" "}
+      <button onClick={() => { cancelSource(); savedOpening.current = null; setError(""); setOpening(line); setPly(0); }}>{line.name} <small>{line.color}</small></button>{" "}
       <button disabled={Boolean(pendingEdit)} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
       <LinePreview route={line.route} />
     </li>)}</ul>

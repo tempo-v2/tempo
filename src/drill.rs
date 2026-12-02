@@ -585,21 +585,37 @@ mod tests {
         crate::catalog::save_opening(&writer, &line("c7c5")?, Some(&repertoire))?;
         let db = crate::db::Database::read(&path)?;
         db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-            AuthAction::Read { table_name, .. }
-                if matches!(
-                    table_name,
-                    "openings"
-                        | "active_cards"
-                        | "cards"
-                        | "opening_introduction_order"
-                        | "opening_introduction_resets"
-                        | "opening_line_revision"
-                        | "coverage_revision"
-                        | "drill_game_misses"
-                ) =>
-            {
-                Authorization::Allow
+            AuthAction::Read {
+                table_name: "opening_catalog_head",
+                column_name: "repertoire" | "color" | "generation",
             }
+            | AuthAction::Read {
+                table_name: "opening_catalog_line",
+                column_name: "repertoire" | "color" | "generation" | "drill_root" | "drill_path",
+            }
+            | AuthAction::Read {
+                table_name: "opening_catalog_reply",
+                column_name:
+                    "repertoire" | "color" | "generation" | "card" | "position" | "quarantined",
+            }
+            | AuthAction::Read {
+                table_name: "active_opening_position",
+                column_name:
+                    "repertoire_id" | "color" | "position_id" | "id" | "answer_version" | "answers",
+            }
+            | AuthAction::Read {
+                table_name: "cards",
+                column_name: "id" | "answer_version" | "answers",
+            }
+            | AuthAction::Read {
+                table_name:
+                    "opening_introduction_order"
+                    | "opening_introduction_resets"
+                    | "opening_line_revision"
+                    | "coverage_revision"
+                    | "drill_game_misses",
+                ..
+            } => Authorization::Allow,
             AuthAction::Select | AuthAction::Function { .. } => Authorization::Allow,
             _ => Authorization::Deny,
         }));

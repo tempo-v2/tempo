@@ -33,12 +33,39 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
     let second = request(&db, repertoire.clone())?;
     let mut read = Database::read(&path)?;
     read.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read { table_name: "metadata", column_name: "dataset" }
-        | AuthAction::Read { table_name: "repertoire_choices", column_name: "repertoire_id" | "color" }
-        | AuthAction::Read { table_name: "coverage_revision" | "opening_line_revision", column_name: "repertoire" | "revision" }
-        | AuthAction::Read { table_name: "cards", column_name: "kind" | "repertoire_id" | "color" |
-            "position_id" | "opening_retired" | "quarantined" | "fen" | "answers" | "answer_version" }
-        | AuthAction::Select | AuthAction::Transaction { .. } | AuthAction::Function { .. } => Authorization::Allow,
+        AuthAction::Read {
+            table_name: "metadata",
+            column_name: "dataset",
+        }
+        | AuthAction::Read {
+            table_name: "repertoire_choices",
+            column_name: "repertoire_id" | "color",
+        }
+        | AuthAction::Read {
+            table_name: "coverage_revision" | "opening_line_revision",
+            column_name: "repertoire" | "revision",
+        }
+        | AuthAction::Read {
+            table_name: "cards",
+            column_name:
+                "id" | "kind" | "repertoire_id" | "color" | "position_id" | "quarantined" | "fen"
+                | "answers" | "answer_version",
+        }
+        | AuthAction::Read {
+            table_name: "current_opening_catalog_reply",
+            column_name: "card",
+        }
+        | AuthAction::Read {
+            table_name: "opening_catalog_head",
+            column_name: "repertoire" | "color" | "generation",
+        }
+        | AuthAction::Read {
+            table_name: "opening_catalog_reply",
+            column_name: "repertoire" | "color" | "generation" | "card" | "quarantined" | "epoch",
+        }
+        | AuthAction::Select
+        | AuthAction::Transaction { .. }
+        | AuthAction::Function { .. } => Authorization::Allow,
         _ => Authorization::Deny,
     }));
     let wanted = |pair: &&Pair| {

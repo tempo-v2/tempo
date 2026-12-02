@@ -118,7 +118,7 @@ impl Book {
 
         let mut book = Self::default();
         let mut stmt =
-            db.prepare("SELECT repertoire_id,color,route FROM authored_openings ORDER BY id")?;
+            db.prepare("SELECT repertoire_id,color,route FROM active_opening_routes ORDER BY id")?;
         let mut lines = stmt.query([])?;
         while let Some(row) = lines.next()? {
             let repertoire: String = row.get(0)?;

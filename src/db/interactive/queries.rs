@@ -34,6 +34,13 @@ query!(
     opening_edit::locate
 );
 query!(
+    opening_edit_status,
+    crate::opening_reply_job::Lookup,
+    crate::opening_reply_job::Status,
+    OpeningEditStatus,
+    crate::opening_reply_job::status
+);
+query!(
     repertoires,
     (String, String),
     Vec<catalog::Repertoire>,

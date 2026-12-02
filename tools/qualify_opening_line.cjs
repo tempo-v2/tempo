@@ -1,9 +1,10 @@
-// Usage: TEMPO_QUALIFY_CHROME=/path/to/chromium node tools/qualify_opening_line.cjs CANDIDATE [--case NAME]
+// Usage: node tools/qualify_opening_line.cjs CANDIDATE [--case NAME | --predecessor TEMPO]
 // The server, authored content, Learning fixtures and Queue reservations are disposable.
 // Set TEMPO_QUALIFY_DESKTOP_ONLY=1 when the private listener port is already in use.
 const assert = require("node:assert/strict");
 const { spawn, execFileSync } = require("node:child_process");
 const { once } = require("node:events");
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const { createServer, request } = require("node:http");
 const net = require("node:net");
@@ -12,18 +13,24 @@ const path = require("node:path");
 const { chromium } = require("playwright-core");
 const { Chess } = require("../ui/node_modules/chess.js");
 
-const [candidateInput, option, selectedCase] = process.argv.slice(2);
-assert.ok(candidateInput && (!option || option === "--case" && selectedCase), "Expected CANDIDATE [--case NAME]");
+const [candidateInput, option, optionValue] = process.argv.slice(2);
+assert.ok(candidateInput && (!option || ["--case", "--predecessor"].includes(option) && optionValue),
+  "Expected CANDIDATE [--case NAME | --predecessor TEMPO]");
 const candidate = path.resolve(candidateInput);
+const selectedCase = option === "--case" ? optionValue : null;
+const predecessor = option === "--predecessor" ? path.resolve(optionValue) : null;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 const piano = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "d2d4", "e5d4", "c3d4"];
 const knights = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5", "e1g1", "d7d6", "b1c3"];
 const fantasy = ["e2e4", "c7c6", "d2d4", "d7d5", "f2f3", "e7e6", "b1c3", "g8f6", "c1e3"];
+const sharedTransposition = ["e2e4", "b8c6", "g1f3", "e7e5", "f1c4", "f8c5", "c2c3", "d7d6", "d2d4"];
+const independentContinuation = [...piano.slice(0, 5), "g8f6", "c2c3", "f8c5", "d2d4"];
 const exercisePath = "**/api/study/opening-line";
 const studyEditCases = ["study-edit", "study-edit-untitled", "study-edit-renamed", "study-edit-issued", "study-edit-unmissed",
-  "study-edit-late-receipt"];
-const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", ...studyEditCases];
+  "study-edit-late-receipt", "study-edit-shared"];
+const sharedEditCases = ["study-edit-shared", "edit-line-shared"];
+const cases = ["italian", "screenshot-context", "unknown-prefix", "recall-miss", "recovery", "recovery-isolation", "retained-arrival", "drill", "drill-without-games", "edit-line", "edit-line-shared", ...studyEditCases];
 if (selectedCase) assert.ok(cases.includes(selectedCase), "Unknown --case");
 
 function position(moves, count = moves.length) {
@@ -32,6 +39,25 @@ function position(moves, count = moves.length) {
   return game;
 }
 const positionKey = fen => fen.split(" ").slice(0, 4).join(" ");
+
+async function editReceipt(api, dataset, reply) {
+  if (reply.kind !== "pending") return reply;
+  const query = new URLSearchParams({ dataset, command: reply.command });
+  for (let poll = 0; poll < 120; poll++) {
+    const status = await api("openings/edit/status?" + query);
+    if (status.kind === "saved") return status.receipt;
+    assert.equal(status.kind, "pending", JSON.stringify(status));
+    await pause(100);
+  }
+  assert.fail("Opening edit did not publish");
+}
+
+async function replaceReply(api, line, ply, movement) {
+  const command = { kind: "replace_reply", dataset: line.dataset, line_id: line.id, revision: line.revision,
+    ply, movement, request: randomUUID() };
+  return editReceipt(api, line.dataset, await api("openings/edit", command));
+}
+
 function sqlite(database, script, values = {}) {
   return JSON.parse(execFileSync("python3", ["-c", `import sqlite3,json,sys,time
 con=sqlite3.connect(sys.argv[1],timeout=10)
@@ -47,6 +73,24 @@ const snapshot = db => sqlite(db, `print(json.dumps({
  'receipts':con.execute('SELECT count(*) FROM opening_session_receipt').fetchone()[0],
  'coverage':con.execute('SELECT count(*) FROM opening_session_coverage').fetchone()[0]
 }))`);
+
+async function assertSharedEdit(api, database, movement) {
+  const lines = await api("openings");
+  const routes = Object.fromEntries(lines.map(line => [line.name, line.route.moves]));
+  assert.deepEqual(routes, {
+    "Context qualification": [...piano.slice(0, 6), movement],
+    "Transposed line": [...sharedTransposition.slice(0, 6), movement],
+    "Independent line": independentContinuation,
+  });
+  const active = sqlite(database, `print(json.dumps({
+ ' '.join(fen.split(' ')[:4]):json.loads(answers) for fen,answers in
+ con.execute("SELECT fen,answers FROM active_cards WHERE kind='opening'")
+}))`);
+  assert.deepEqual(active[positionKey(position(piano, 6).fen())], [movement]);
+  assert.deepEqual(active[positionKey(position(piano, 8).fen())], ["d2d4"], "Independent support keeps the reply active");
+  assert.equal(active[positionKey(position(piano, 10).fen())], undefined, "Study cannot reach the discarded tail");
+  assert.equal(active[positionKey(position(sharedTransposition, 8).fen())], undefined);
+}
 
 async function port() {
   const server = net.createServer().listen(0, "127.0.0.1");
@@ -71,7 +115,7 @@ async function privateProxy() {
   await once(server, "listening");
   return { server, origin: "http://127.0.0.1:" + server.address().port };
 }
-async function fixture(name, mobile, run) {
+async function fixture(name, mobile, run, binary = candidate) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "tempo-opening-"));
   const database = path.join(directory, "fixture.sqlite3");
   const origin = "http://127.0.0.1:" + await port();
@@ -82,10 +126,6 @@ async function fixture(name, mobile, run) {
     TEMPO_LEAN_WEB_ORIGIN: "https://lean.example.ts.net:10000",
     TEMPO_LEAN_WEB_TAILSCALE_LOGIN: "owner@example.com",
   });
-  const service = spawn(candidate, ["serve", database, new URL(origin).port, "--no-worker"],
-    { env, stdio: ["ignore", "ignore", "pipe"] });
-  let log = "";
-  service.stderr.on("data", bytes => { log = (log + bytes).slice(-20000); });
   const api = async (endpoint, body) => {
     const response = await fetch(origin + "/api/" + endpoint, body === undefined ? {} : {
       method: "POST", headers: { "Content-Type": "application/json", Origin: origin }, body: JSON.stringify(body),
@@ -94,31 +134,56 @@ async function fixture(name, mobile, run) {
     return response.json();
   };
   let proxy;
-  let startupError;
-  try {
+  let service;
+  let log = "";
+  async function startService(executable) {
+    service = spawn(executable, ["serve", database, new URL(origin).port, "--no-worker"],
+      { env, stdio: ["ignore", "ignore", "pipe"] });
+    service.stderr.on("data", bytes => { log = (log + bytes).slice(-20000); });
+    let startupError;
     for (let n = 0; ; n++) {
       if (await api("health").then(() => true).catch(error => { startupError = error; return false; })) break;
       if (n === 500 || service.exitCode !== null) throw new Error("Fixture server did not start\n" + startupError + "\n" + log);
       await pause(20);
     }
+  }
+  async function stopService() {
+    if (service?.exitCode === null && service.signalCode === null) {
+      service.kill();
+      await once(service, "exit");
+    }
+  }
+  async function replaceService() {
+    await stopService();
+    execFileSync(candidate, ["migrate-games", database], { timeout: 15000 });
+    await startService(candidate);
+  }
+  try {
+    await startService(binary);
     await api("settings/new-openings", { paused: false, ordering: "standard", opening_limit: 0, tactic_limit: 0 });
     const blackArrival = name === "retained-arrival";
     if (blackArrival) await api("settings/opening-playback", { delay_ms: 750 });
-    const route = blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy : studyEditCases.includes(name) ? piano.slice(0, 7) : piano;
+    const route = blackArrival ? fantasy.slice(0, 2) : name === "screenshot-context" ? fantasy
+      : studyEditCases.includes(name) && !sharedEditCases.includes(name) ? piano.slice(0, 7) : piano;
     const saved = await api("openings", {
       name: "Context qualification", color: blackArrival ? "black" : "white", route: { fen: "", moves: route },
     });
     if (name === "italian") await api("openings", {
       name: "Two Knights qualification", color: "white", route: { fen: "", moves: knights }, source_opening: saved.id,
     });
+    if (sharedEditCases.includes(name)) {
+      assert.equal(positionKey(position(route, 6).fen()), positionKey(position(sharedTransposition, 6).fen()));
+      assert.equal(positionKey(position(route, 8).fen()), positionKey(position(independentContinuation, 8).fen()));
+      for (const [name, moves] of [["Transposed line", sharedTransposition], ["Independent line", independentContinuation]]) {
+        await api("openings", { name, color: "white", route: { fen: "", moves }, source_opening: saved.id });
+      }
+    }
     if (name === "study-edit-renamed") {
       const [line] = await api("openings");
-      const changed = await api("openings/edit", {
-        dataset: line.dataset, line_id: line.id, revision: line.revision, moves: [...route.slice(0, 6), "d2d3"],
-      });
-      await api("openings/edit", { dataset: line.dataset, line_id: changed.id, revision: changed.revision, moves: route });
+      const changed = await replaceReply(api, line, 6, "d2d3");
+      await replaceReply(api, { ...line, ...changed }, 6, "c2c3");
       sqlite(database, `now=int(time.time())
-con.execute("INSERT INTO learning SELECT id,4,5,?,? FROM cards WHERE opening_retired=1 AND answers=json_array('d2d3')",
+con.execute("INSERT INTO learning SELECT id,4,5,?,? FROM cards c WHERE answers=json_array('d2d3') AND NOT EXISTS (SELECT 1 FROM active_cards a WHERE a.id=c.id)",
             (now-172800,now+86400))
 assert con.execute('SELECT changes()').fetchone()[0]==1
 print(json.dumps(None))`);
@@ -149,18 +214,88 @@ print(json.dumps({'targets':[by_position[key] for key in v['targets']],'prefix':
       await pause(50);
     }
     if (mobile) proxy = await privateProxy();
-    await run({ origin: proxy?.origin ?? origin, api, database, route, seed, initial: snapshot(database) });
+    await run({ origin: proxy?.origin ?? origin, api, database, route, seed, initial: snapshot(database), replaceService });
   } catch (error) {
     error.message += "\nServer log:\n" + log;
     throw error;
   } finally {
     if (proxy) await new Promise(resolve => proxy.server.close(resolve));
-    if (service.exitCode === null && service.signalCode === null) {
-      service.kill();
-      await once(service, "exit");
-    }
+    await stopService();
     fs.rmSync(directory, { recursive: true, force: true });
   }
+}
+
+async function qualifyPredecessorEdit(browser, accepted) {
+  await fixture("predecessor-edit", false, async ({ origin, api, database, replaceService }) => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    try {
+      let page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      const [original] = await api("openings");
+      const key = "tempo-line-edit:" + original.dataset;
+      const before = sqlite(database, "print(con.execute('SELECT count(*) FROM gap_save_receipt').fetchone()[0])");
+      const posted = Promise.withResolvers();
+      await page.route("**/api/openings/edit", async intercepted => {
+        const command = intercepted.request().postDataJSON();
+        let receipt = null;
+        if (accepted) {
+          const response = await intercepted.fetch();
+          assert.equal(response.status(), 200);
+          receipt = await response.json();
+        }
+        await intercepted.abort();
+        posted.resolve({ command, receipt });
+      }, { times: 1 });
+      await page.goto(origin);
+      await button(page, "Openings").click();
+      await button(page, "Edit line Context qualification").click();
+      const notation = page.getByLabel("Line moves");
+      await notation.fill((await notation.inputValue()).replace(/cxd4$/, "e5"));
+      await button(page, "Save changes").click();
+      await button(page, "Retry save").waitFor();
+      const { command, receipt } = await posted.promise;
+      assert.deepEqual(command, { dataset: original.dataset, line_id: original.id,
+        revision: original.revision, moves: [...original.route.moves.slice(0, -1), "e4e5"] });
+      const entry = await page.evaluate(key => localStorage.getItem(key), key);
+      assert.deepEqual(JSON.parse(entry), { name: original.name, command });
+      const savedBeforeMigration = await api("openings");
+      const receiptCount = () => sqlite(database, "print(con.execute('SELECT count(*) FROM gap_save_receipt').fetchone()[0])");
+      assert.equal(receiptCount(), before + Number(accepted));
+
+      await page.close();
+      await replaceService();
+      assert.deepEqual(await api("openings"), savedBeforeMigration);
+      page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      // The journal stays on the original origin. Fetch the installed client
+      // again in that same context after the release switched.
+      await page.route("**/assets/app.js?*", intercepted => intercepted.continue());
+      const asset = page.waitForResponse(response => new URL(response.url()).pathname === "/assets/app.js");
+      await page.goto(origin);
+      assert.match(await (await asset).text(), /superseded_opening_edit/);
+      await button(page, "Openings").click();
+      assert.equal(await page.evaluate(key => localStorage.getItem(key), key), entry);
+      const delivery = page.waitForResponse(response => response.url().endsWith("/api/openings/edit")
+        && response.request().method() === "POST");
+      await button(page, "Retry save").click();
+      const response = await delivery;
+      assert.deepEqual(response.request().postDataJSON(), command);
+      if (accepted) {
+        assert.equal(response.status(), 200);
+        assert.deepEqual(await response.json(), receipt);
+        await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+      } else {
+        assert.equal(response.status(), 409);
+        assert.equal((await response.json()).code, "superseded_opening_edit");
+        await page.getByText("Reopen the saved line to use the current editor.", { exact: true }).waitFor();
+      }
+      await page.waitForFunction(key => localStorage.getItem(key) === null, key);
+      assert.deepEqual(await api("openings"), savedBeforeMigration);
+      assert.equal(receiptCount(), before + Number(accepted));
+    } finally {
+      await context.close();
+    }
+  }, predecessor);
 }
 
 const openingResponse = (page, kind, matches = () => true) => page.waitForResponse(async response => {
@@ -283,6 +418,56 @@ async function journey(browser, name, mobile) {
       if (view?.kind === "opening" && view.activity_mode !== "opening_line") wrongViews.push(view);
     });
     try {
+      if (name === "edit-line-shared") {
+        const original = (await api("openings")).find(line => line.name === "Transposed line");
+        const posts = [];
+        let checks = 0;
+        const firstCheck = Promise.withResolvers();
+        const stopHolding = Promise.withResolvers();
+        await context.route("**/api/openings/edit", async intercepted => {
+          posts.push(intercepted.request().postDataJSON());
+          await intercepted.continue();
+        });
+        await context.route("**/api/openings/edit/status?*", async intercepted => {
+          if (++checks !== 1) return intercepted.continue();
+          firstCheck.resolve();
+          await stopHolding.promise;
+          await intercepted.abort().catch(() => {});
+        });
+        await page.goto(origin);
+        await button(page, "Openings").click();
+        await button(page, "Edit line Transposed line").click();
+        // Both trailing moves remain legal after d3. An explicit replacement
+        // still discards them along with the older continuation.
+        const notation = page.getByLabel("Line moves");
+        await notation.fill("1. e4 Nc6 2. Nf3 e5 3. Bc4 Bc5 4. d3 d6 5. Nc3");
+        await page.getByText("Every saved line that uses this reply will end after d3.", { exact: true }).waitFor();
+        const admission = page.waitForResponse(response => response.url().endsWith("/api/openings/edit")
+          && response.request().method() === "POST");
+        await button(page, "Save changes").click();
+        assert.equal((await admission).status(), 202);
+        await firstCheck.promise;
+        assert.deepEqual(posts, [{ kind: "replace_reply", dataset: original.dataset, line_id: original.id,
+          revision: original.revision, ply: 6, movement: "d2d3", request: posts[0].request }]);
+        assert.match(posts[0].request, /^[a-f0-9-]{36}$/);
+        await page.getByText("Saving the repertoire…", { exact: true }).waitFor();
+        await button(page, "Settings").click();
+        stopHolding.resolve();
+        await pause(1100);
+        assert.equal(checks, 1, "Leaving the editor stops read polling");
+        await page.reload();
+        const unavailable = page.waitForResponse(response => response.url().endsWith("/api/context") && response.status() === 503);
+        await page.route("**/api/context", intercepted => intercepted.fulfill({ status: 503,
+          json: { code: "view_unavailable", error: "This view is temporarily unavailable." } }), { times: 1 });
+        await button(page, "Openings").click();
+        await unavailable;
+        await page.getByText("Transposed line saved.", { exact: true }).waitFor();
+        assert.equal(posts.length, 1, "Known admission recovers by status across reload");
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), "tempo-line-edit:" + original.dataset), null);
+        await assertSharedEdit(api, database, "d2d3");
+        assert.deepEqual(faults, []);
+        return;
+      }
       if (name === "edit-line") {
         // A failed optional preview for a sibling must leave this line editable.
         await page.route("**/api/openings", async intercepted => {
@@ -358,7 +543,7 @@ async function journey(browser, name, mobile) {
         // The addressed dataset can conclusively reject a competing edit.
         const current = (await api("openings"))[0];
         await button(page, "Edit line").click();
-        await api("openings/edit", { dataset: current.dataset, line_id: current.id,
+        await api("openings/edit", { kind: "edit_route", dataset: current.dataset, line_id: current.id,
           revision: current.revision, moves: [...current.route.moves, "a7a6"] });
         await page.getByLabel("Line moves").fill("1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6");
         await button(page, "Save changes").click();
@@ -370,6 +555,7 @@ async function journey(browser, name, mobile) {
       }
       if (studyEditCases.includes(name)) {
         const unmissed = name === "study-edit-unmissed";
+        const shared = name === "study-edit-shared";
         if (name === "study-edit-untitled" || name === "study-edit-renamed") {
           await page.route(/\/api\/study(?:\/(?:next|opening-line))?$/, async intercepted => {
             const response = await intercepted.fetch();
@@ -384,7 +570,7 @@ async function journey(browser, name, mobile) {
           });
         }
         await page.goto(origin);
-        const [original] = await api("openings");
+        const original = (await api("openings")).find(line => line.name === "Context qualification");
         for (const ply of [0, 2, 4]) await playPrefix(page, route[ply], false);
         let failed;
         const originalPrompt = unmissed ? "Play c3" : "Your repertoire move is c3.";
@@ -408,13 +594,13 @@ async function journey(browser, name, mobile) {
         await sameBoard(page, position(route, 6));
         await button(page, "Cancel").click();
         await page.getByText(originalPrompt, { exact: true }).waitFor();
-        assert.deepEqual((await api("openings"))[0], original);
+        assert.deepEqual((await api("openings")).find(line => line.id === original.id), original);
         await button(page, "Edit repertoire move").click();
         await page.getByLabel("Line moves").waitFor();
         await sameBoard(page, position(route, 6));
         await move(page, "d2d3", false);
-        await page.waitForFunction(() =>
-          document.querySelector("textarea")?.value === "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. d3");
+        await page.getByText("Every saved line that uses this reply will end after d3.", { exact: true }).waitFor();
+        assert.match(await page.getByLabel("Line moves").inputValue(), /4\. d3$/);
 
         if (name === "study-edit-issued") {
           await api("study/opening-line", { dataset: failed.dataset, run: failed.opening.run,
@@ -429,7 +615,14 @@ async function journey(browser, name, mobile) {
         }
 
         const { promise: responseReleased, resolve: releaseResponse } = Promise.withResolvers();
+        const receivedStatus = Promise.withResolvers();
         const delayReceipt = name === "study-edit-late-receipt";
+        if (delayReceipt) await page.route("**/api/openings/edit/status?*", async intercepted => {
+          const response = await intercepted.fetch();
+          receivedStatus.resolve();
+          await responseReleased;
+          await intercepted.fulfill({ response }).catch(() => {});
+        });
         let verifySave;
         const saveVerified = new Promise((resolve, reject) => { verifySave = { resolve, reject }; });
         await page.route("**/api/openings/edit", async intercepted => {
@@ -438,12 +631,18 @@ async function journey(browser, name, mobile) {
           try {
             assert.ok(response.ok());
             const command = intercepted.request().postDataJSON();
-            const receipt = await response.json();
+            assert.equal(command.kind, "replace_reply");
+            assert.equal(command.dataset, original.dataset);
+            assert.equal(command.revision, original.revision);
+            assert.equal(command.ply, 6);
+            assert.equal(command.movement, "d2d3");
+            assert.match(command.request, /^[a-f0-9-]{36}$/);
+            const receipt = await editReceipt(api, original.dataset, await response.json());
             assert.equal(receipt.requeued, unmissed ? 0 : 1);
-            const [saved] = await api("openings");
-            assert.deepEqual(saved.route.moves, [...route.slice(0, 6), "d2d3"]);
+            const saved = (await api("openings")).find(line => line.id === receipt.id);
+            if (shared) await assertSharedEdit(api, database, "d2d3");
+            else assert.deepEqual(saved.route.moves, [...route.slice(0, 6), "d2d3"]);
             assert.equal(saved.repertoire_id, original.repertoire_id);
-            assert.equal((await api("openings")).length, 1);
             const state = sqlite(database, `print(json.dumps({
  'retries':con.execute("SELECT c.id,c.answers,q.obligation,q.available_after-s.selected FROM queue_pending q "
    "JOIN active_cards c ON c.id=q.card_id CROSS JOIN queue_state s").fetchall(),
@@ -451,7 +650,7 @@ async function journey(browser, name, mobile) {
  'remaining_miss':con.execute("SELECT count(*) FROM opening_next_study_day WHERE card=?", (v['old_card'],)).fetchone()[0],
  'corrected_learning':con.execute("SELECT count(*) FROM learning JOIN active_cards c ON c.id=learning.card_id "
    "WHERE c.answers=json_array('d2d3')").fetchone()[0],
- 'archived':con.execute("SELECT archived FROM openings WHERE id=?", (v['line'],)).fetchone()[0]
+ 'archived':con.execute("SELECT NOT EXISTS (SELECT 1 FROM authored_openings WHERE id=?)", (v['line'],)).fetchone()[0]
 }))`, { attempt: failed?.opening.assessment ?? null, old_card: seed.targets[0], line: original.id });
             assert.equal(state.archived, 1);
             assert.equal(state.remaining_miss, 0);
@@ -470,7 +669,6 @@ async function journey(browser, name, mobile) {
  "SELECT available_after-s.selected FROM queue_pending CROSS JOIN queue_state s WHERE card_id=?",
  (v['replacement'],)).fetchone()[0]))`, { replacement }), offset);
             verifySave.resolve();
-            if (delayReceipt) await responseReleased;
           } catch (error) {
             verifySave.reject(error);
           } finally {
@@ -481,6 +679,7 @@ async function journey(browser, name, mobile) {
         await saveVerified;
         if (delayReceipt) {
           try {
+            await receivedStatus.promise;
             await button(page, "Study").click();
             await button(page, "Next card").click();
             await page.getByRole("heading", { name: "Play d3", exact: true }).waitFor();
@@ -495,11 +694,14 @@ async function journey(browser, name, mobile) {
               "The committed edit remains journaled while its response is held");
             const commandsBeforeReceipt = commands.length;
             releaseResponse();
-            await page.waitForFunction(key => localStorage.getItem(key) === null, key);
             await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
             assert.equal(await notation.count(), 1, "The old receipt must leave the new editor open");
             assert.equal(await notation.inputValue(), newDraft, "The old receipt must preserve the new draft");
             assert.equal(commands.length, commandsBeforeReceipt, "The old receipt cannot advance the newer exercise");
+            await button(page, "Cancel").click();
+            await button(page, "Openings").click();
+            await page.getByText("Context qualification saved.", { exact: true }).waitFor();
+            await page.waitForFunction(key => localStorage.getItem(key) === null, key);
             assert.deepEqual(faults, []);
             return;
           } finally {
@@ -522,7 +724,9 @@ async function journey(browser, name, mobile) {
         assert.deepEqual(completed.opening.feedback.moves, ["d2d3"]);
         await page.getByText("Practiced d3", { exact: true }).waitFor();
         assert.equal(await savedNotice.count(), 0);
-        assert.deepEqual(forbidden, ["/api/openings/edit", "/api/openings/edit", "/api/openings/edit"]);
+        assert.deepEqual(forbidden.filter(path => path !== "/api/openings/edit/status"),
+          ["/api/openings/edit", "/api/openings/edit", "/api/openings/edit"]);
+        assert.ok(forbidden.includes("/api/openings/edit/status"));
         assert.deepEqual(wrongViews, []);
         assert.deepEqual(faults, []);
         return;
@@ -974,9 +1178,16 @@ print('null')`, promotion.id);
   const browser = await chromium.launch({ executablePath: process.env.TEMPO_QUALIFY_CHROME });
   let passed = 0;
   try {
+    if (predecessor) {
+      for (const accepted of [true, false]) {
+        await qualifyPredecessorEdit(browser, accepted);
+        console.log(`PASS desktop: predecessor edit ${accepted ? "accepted with lost delivery" : "not delivered"}`);
+      }
+      return;
+    }
     const mobileModes = process.env.TEMPO_QUALIFY_DESKTOP_ONLY === "1" ? [false] : [false, true];
     for (const mobile of mobileModes) for (const name of cases.filter(name => !selectedCase || name === selectedCase)) {
-      if (mobile && ["edit-line", ...studyEditCases].includes(name)) continue;
+      if (mobile && ["edit-line", "edit-line-shared", ...studyEditCases].includes(name)) continue;
       await journey(browser, name, mobile);
       passed++;
       console.log(`PASS ${mobile ? "private-mobile" : "desktop"}: ${name}`);

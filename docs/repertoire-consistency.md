@@ -31,33 +31,39 @@ normal bounded Lean writer queue. No schema migration is required.
 ## Editing one saved line
 
 In Openings → Library, Edit line opens the selected route as numbered notation.
-The board follows the notation. Playing from an earlier board position replaces
-the continuation in the draft. Save changes confirms the displayed revision.
-Branch here remains available in the viewer for creating a separate variation.
+The board follows the notation. Changing an existing learner reply at the
+first differing move selects a repertoire-wide replacement. The editor shows
+where the line ends after the new reply. Save changes applies that replacement
+to every route through the same canonical position in the selected repertoire.
+Each affected route ends at the new reply. Study and Openings retain a reply
+from a discarded continuation only if a surviving route still supports it.
+Branch here creates a separate variation.
 
-Openings owns `POST /api/openings/edit`. The command carries the dataset,
-selected saved line, repertoire line revision and proposed moves. The stored
-line supplies its name, repertoire, practice color, initial position and
-continuation start. Chess validates the moves. The request is limited to 16 KiB
-and 1,024 plies. Preparation uses the existing two content-preparation slots.
-The writer checks up to 2,048 indexed references for other lines supporting
-removed replies and applies a maximum of 128 row changes in one transaction.
-Shared replies remain available to other lines. Incompatible replies, stale
-edits and over-budget edits leave the database unchanged.
+Openings owns `POST /api/openings/edit`. Both command kinds carry the dataset,
+selected saved line and repertoire revision. A reply replacement also carries
+the selected ply, new canonical move and a browser-generated request identity.
+Other route edits send the proposed moves. The stored line supplies its name,
+repertoire, practice color, initial position and continuation start. Chess
+validates the move or route. The request limit is 16 KiB and the route limit is
+1,024 plies. The server may report that a replacement is still publishing.
 
-The transaction archives the old route, publishes the replacement, retires
-unsupported replies and records a receipt. The same command returns its original
-receipt. The Library scopes pending saves using application context and retries
-the identical payload after a lost response or browser restart. Delivery to a
-different dataset leaves the original command pending. Only its matching
-receipt or a conclusive rejection from the addressed operation clears it. Showing or editing
-a draft creates no practice evidence. Schema 44 indexes line membership during
-stopped migration and resumes partial gap imports from their retained progress.
+The browser journals the immutable command before sending it. The Library
+scopes pending saves using application context. A temporarily unavailable
+context retries once after 300 ms while the Library remains visible. A lost
+initial delivery can retry the identical payload. After admission, the visible editor or Library
+polls `GET /api/openings/edit/status` for that dataset and command. Each
+delivery has a one-second deadline, and the next read waits one second.
+Navigation or hiding the page aborts that read. A later visit resumes the
+same status query. A missing command permits retry of the original payload.
+Delivery to a different dataset leaves the original command pending. The
+matching receipt or a conclusive rejection settles it. Openings reloads its
+saved-line list after settlement. Showing a draft creates no practice evidence.
 
-When an edited route matches an archived route in the same repertoire, its
-canonical route ID is reused. The published label follows the selected line.
-The original creation name and prior labels remain recoverable, including for
-a repertoire root. Active duplicate routes continue to reject the edit.
+An ordinary route edit reuses the canonical ID of a matching archived route
+and rejects a duplicate that is already active. Reply replacement publishes
+each distinct resulting route once. The published label follows the selected
+line. Original creation names and prior labels remain recoverable, including
+for a repertoire root.
 Gaps budgets reactivation of retained replies, including Queue projection
 effects, when previewing a save and when choosing its next batch prefix.
 When a removed reply loses its last authored line it leaves the current
@@ -70,17 +76,15 @@ Desktop Study offers **Edit repertoire move** after the saved answer is shown.
 Openings resolves the exact published reply against the active dataset and
 opens the existing editor on the board before that move. The lookup uses
 `GET /api/openings/edit`, one read slot with immediate admission, a 250 ms
-deadline, two million SQL steps, at most 65 indexed line references and one
-saved route of at most 1,024 plies. It considers up to 64 references for editing
-and returns unavailable if it reaches the 65th. A reply shared by several
-active lines requires a coordinated repertoire edit. Missing or stale content
-leaves the editor unavailable. The lookup reads authored content and its
-revision. It writes nothing, has no Study or Learning read, and starts only
-when the editor opens. Leaving the editor cancels the disposable read. There
-is no polling.
+deadline, two million SQL steps, indexed line references and one saved route
+of at most 1,024 plies. A shared reply opens at the same canonical position.
+Missing or stale content leaves the editor unavailable. The lookup reads
+authored content and its revision. It starts when the editor opens. Leaving
+the editor cancels the disposable read. Temporary view unavailability retries
+once after 300 ms.
 
-Save uses the same versioned command, write limit and recovery journal as the
-Library. For each replaced reply at the same canonical position, Learning
+Save uses the same reply replacement and recovery journal as the Library.
+For the replaced reply at the same canonical position, Learning
 checks the retired version's outstanding accepted miss independently of
 whether Queue already issued its retry. A miss resets the schedules for both
 versions and retires the old miss. Queue admits the correction with normal

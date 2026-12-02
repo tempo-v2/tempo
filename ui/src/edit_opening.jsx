@@ -1,6 +1,6 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
-import { api, readView, visibleRead } from "./api.js";
+import { api, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
@@ -17,21 +17,34 @@ function notation(game) {
   return moveLabels(game).join(" ");
 }
 
-function parseMoves(fen, text) {
-  const game = new Chess(fen || undefined);
+function parseMoves(line, text, focus) {
+  const game = new Chess(line.route.fen || undefined);
   const tokens = text.replace(/(?:^|\s)\d+\.(?:\.\.)?/g, " ").trim().split(/\s+/).filter(Boolean);
-  if (tokens.length > 1024) return { game, error: "A line can contain up to 1,024 half-moves." };
-  for (const token of tokens) {
-    try { game.move(token, { strict: true }); }
+  let firstChange;
+  for (const [ply, token] of tokens.entries()) {
+    if (ply === 1024) return { game, error: "A line can contain up to 1,024 half-moves." };
+    let move;
+    try { move = game.move(token, { strict: true }); }
     catch { return { game, error: "Check the move “" + token + "”." }; }
+    const savedMove = line.route.moves[ply];
+    if (move.lan !== savedMove && firstChange === undefined) {
+      if (focus !== null && ply < focus) return { game, error: "Keep the moves leading to this position." };
+      if (ply >= line.start_at && savedMove && move.color === line.color[0]) {
+        return { game, replacement: { ply, movement: move.lan, san: move.san } };
+      }
+      firstChange = ply;
+    }
+    if (ply === focus) break;
   }
-  return { game, error: "" };
+  return { game };
 }
 
 const rejectedEdits = new Set([
   "invalid_opening_edit", "stale_opening_edit", "opening_edit_over_budget", "opening_reply_conflict",
+  "superseded_opening_edit", "opening_edit_expired", "opening_edit_failed",
 ]);
 const journalKey = dataset => "tempo-line-edit:" + dataset;
+const statusKey = dataset => "tempo-line-edit-status:" + dataset;
 
 function pendingLineEdit(dataset) {
   return dataset ? localStorage.getItem(journalKey(dataset)) : null;
@@ -48,140 +61,268 @@ function watchPending(refresh) {
 
 export function usePendingLineEdit(dataset) {
   const entry = useSyncExternalStore(watchPending, () => pendingLineEdit(dataset));
-  return entry && JSON.parse(entry);
+  return useMemo(() => entry && JSON.parse(entry), [entry]);
+}
+
+function knownStatus(entry, serialized = JSON.stringify(entry)) {
+  if (!entry) return null;
+  try {
+    const record = JSON.parse(localStorage.getItem(statusKey(entry.command.dataset)));
+    return record?.entry === serialized && typeof record.command === "string" && /^[a-f0-9]{64}$/.test(record.command)
+      ? record.command : null;
+  } catch {
+    return null;
+  }
+}
+
+function editJournal(entry, update) {
+  const dataset = entry.command.dataset;
+  const key = journalKey(dataset);
+  const serialized = JSON.stringify(entry);
+  return navigator.locks.request(key, () => update({ key, status: statusKey(dataset), serialized,
+    current: localStorage.getItem(key), announce: () => window.dispatchEvent(new Event("tempo-line-edit")) }));
+}
+
+function clearLineEdit(entry) {
+  return editJournal(entry, ({ key, status, current, serialized, announce }) => {
+    if (current !== serialized) return false;
+    localStorage.removeItem(key);
+    localStorage.removeItem(status);
+    announce();
+    return true;
+  });
+}
+
+function clearLineEditStatus(entry, command) {
+  return editJournal(entry, ({ status, current, serialized, announce }) => {
+    if (current !== serialized || knownStatus(entry, serialized) !== command) return false;
+    localStorage.removeItem(status);
+    announce();
+    return true;
+  });
+}
+
+function savedReceipt(result) {
+  return typeof result?.id === "string" && result.id.length > 0 && Number.isSafeInteger(result.revision)
+    && result.revision >= 0 && Number.isSafeInteger(result.requeued) && result.requeued >= 0;
 }
 
 export async function deliverLineEdit(entry) {
   const { command } = entry;
-  const key = journalKey(command.dataset);
-  const serialized = JSON.stringify(entry);
-  async function journal(pending) {
-    await navigator.locks.request(key, () => {
-      const existing = localStorage.getItem(key);
-      if (pending) {
-        if (existing && existing !== serialized) throw new Error("Return to saved lines to retry the previous save.");
-        localStorage.setItem(key, serialized);
-      } else if (existing === serialized) {
-        localStorage.removeItem(key);
-      }
-      window.dispatchEvent(new Event("tempo-line-edit"));
-    });
-  }
-  await journal(true);
+  const known = await editJournal(entry, ({ key, current, serialized, announce }) => {
+    if (current && current !== serialized) throw new Error("Return to saved lines to retry the previous save.");
+    if (!current) {
+      localStorage.setItem(key, serialized);
+      announce();
+    }
+    return knownStatus(entry, serialized);
+  });
+  if (known) return { kind: "pending", command: known };
   try {
     const result = await api("openings/edit", command, undefined, { requireJson: true });
-    if (!result?.id || !Number.isSafeInteger(result.revision)) throw new Error("Save confirmation was incomplete. Retry this save.");
-    await journal(false);
+    if (result?.kind === "pending" && /^[a-f0-9]{64}$/.test(result.command)) {
+      await editJournal(entry, ({ status, current, serialized, announce }) => {
+        if (current !== serialized) return;
+        const known = knownStatus(entry, serialized);
+        if (known && known !== result.command) throw new Error("Save confirmation was incomplete. Retry this save.");
+        if (!known) {
+          localStorage.setItem(status, JSON.stringify({ entry: serialized, command: result.command }));
+          announce();
+        }
+      });
+      return result;
+    }
+    if (!savedReceipt(result)) throw new Error("Save confirmation was incomplete. Retry this save.");
+    await clearLineEdit(entry);
     return result;
   } catch (problem) {
-    if (rejectedEdits.has(problem.code)) await journal(false);
+    if (rejectedEdits.has(problem.code)) await clearLineEdit(entry);
     throw problem;
   }
+}
+
+export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissing, command: received = null }) {
+  const known = useSyncExternalStore(watchPending, () => knownStatus(entry));
+  const command = received ?? known;
+  const saved = useEffectEvent(onSaved);
+  const rejected = useEffectEvent(onRejected);
+  const read = useEffectEvent(onRead);
+  const missing = useEffectEvent(onMissing);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!entry || !command) return;
+    const query = new URLSearchParams({ dataset: entry.command.dataset, command });
+    let settled = false;
+    return visibleRead(async signal => {
+      if (settled) return;
+      try {
+        const status = await readView("openings/edit/status?" + query, signal);
+        if (status?.kind === "pending") return read("");
+        if (status?.kind === "saved" && savedReceipt(status.receipt)) {
+          const matched = await clearLineEdit(entry);
+          settled = true;
+          if (mounted.current && (matched || received)) saved(status.receipt, entry);
+        } else if (status?.kind === "failed" && typeof status.code === "string" && typeof status.error === "string") {
+          const matched = await clearLineEdit(entry);
+          settled = true;
+          if (mounted.current && (matched || received)) rejected(Object.assign(new Error(status.error), { code: status.code }));
+        } else if (status?.kind === "missing") {
+          const matched = await clearLineEditStatus(entry, command);
+          settled = true;
+          if (mounted.current && (matched || received)) missing();
+        } else {
+          throw new Error("Save confirmation was incomplete.");
+        }
+      } catch (problem) {
+        if (!signal.aborted) read(problem.message);
+      }
+    }, 1000);
+  }, [entry, command, received]);
+  return Boolean(command);
 }
 
 export function EditOpening({ line, initialPly = null, saveLabel = "Save changes", sounds, onCancel, onReload, onSaved }) {
   const desktop = useDesktopBoard();
   const [promotionTarget, setPromotionTarget] = useState(null);
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
-  const original = previous.join(" ");
   const [cursor, setCursor] = useState(initialPly);
-  const [text, setText] = useState(original);
-  const [uncertain, setUncertain] = useState(false);
+  const [text, setText] = useState(() => previous.join(" "));
+  const [attempt, setAttempt] = useState(null);
+  const [pendingCommand, setPendingCommand] = useState(null);
   const [saving, setSaving] = useState(false);
   const [stale, setStale] = useState(false);
   const [failure, setFailure] = useState("");
-  const { game, error } = useMemo(() => parseMoves(line.route.fen, text), [line, text]);
+  const [statusError, setStatusError] = useState("");
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const focused = initialPly !== null;
+  const { game, error, replacement } = useMemo(() => parseMoves(line, text, initialPly), [line, text, initialPly]);
   const moves = game.history({ verbose: true }).map(move => move.lan);
   const ply = Math.min(cursor ?? moves.length, moves.length);
   const board = cursor === null ? game : position({ fen: line.route.fen, moves }, ply);
   const invalidPrefix = line.route.moves.slice(0, line.start_at).some((move, i) => move !== moves[i]);
-  const issue = error || (invalidPrefix ? "Keep the moves leading to this line’s starting position." : "");
+  const issue = error || (invalidPrefix ? "Keep the moves leading to this line’s starting position." : "") ||
+    (focused && moves.length < initialPly ? "Keep the moves leading to this position." : "");
   const changed = JSON.stringify(moves) !== JSON.stringify(line.route.moves);
+  const canSave = replacement || (!focused && changed && moves.length > line.start_at);
   const difference = moves.findIndex((move, index) => line.route.moves[index] !== move);
   const firstChanged = difference < 0 ? moves.length : difference;
+  const locked = Boolean(issue || saving || attempt);
+  const playing = !locked && (!focused || ply === initialPly) && (!replacement || ply <= replacement.ply);
   function comparison(labels) {
     return <>{labels.slice(0, firstChanged).join(" ")}{" "}
       <mark>{labels.slice(firstChanged).join(" ")}</mark></>;
   }
   function change(value) { setCursor(null); setText(value); setFailure(""); }
+  function finish(result, entry) {
+    if (!mounted.current) return;
+    const route = entry.command.kind === "edit_route" ? { ...line.route, moves: entry.command.moves } : undefined;
+    onSaved({ ...line, ...result, route });
+  }
+  function reject(problem) {
+    setAttempt(null);
+    setPendingCommand(null);
+    setStatusError("");
+    setFailure(problem.message);
+    if (["stale_opening_edit", "superseded_opening_edit"].includes(problem.code)) setStale(true);
+  }
+  const awaitingStatus = useLineEditStatus(attempt, {
+    command: pendingCommand, onSaved: finish, onRejected: reject, onRead: setStatusError,
+    onMissing: () => { setPendingCommand(null); setFailure("The save could not be found. Retry the original save."); },
+  });
   async function save() {
+    const basis = { dataset: line.dataset, line_id: line.id, revision: line.revision };
+    const entry = attempt ?? { name: line.name, command: replacement ? {
+      kind: "replace_reply", ...basis, ply: replacement.ply, movement: replacement.movement, request: crypto.randomUUID(),
+    } : { kind: "edit_route", ...basis, moves } };
     setSaving(true);
     setFailure("");
     try {
-      const result = await deliverLineEdit({ name: line.name,
-        command: { dataset: line.dataset, line_id: line.id, revision: line.revision, moves } });
-      onSaved({ ...line, ...result, route: { ...line.route, moves } });
+      const result = await deliverLineEdit(entry);
+      if (!mounted.current) return;
+      if (result.kind === "pending") {
+        setAttempt(entry);
+        setPendingCommand(result.command);
+      } else {
+        finish(result, entry);
+      }
     } catch (problem) {
-      setUncertain(Boolean(pendingLineEdit(line.dataset)));
-      setFailure(problem.message);
-      if (problem.code === "stale_opening_edit") setStale(true);
+      if (!mounted.current) return;
+      if (pendingLineEdit(line.dataset) === JSON.stringify(entry)) {
+        setAttempt(entry);
+        setFailure(problem.message);
+      } else {
+        reject(problem);
+      }
+    } finally {
+      if (mounted.current) setSaving(false);
     }
-    finally { setSaving(false); }
   }
-  const positionControls = <>
-    {!issue && <label>Board position<select value={ply} disabled={saving || uncertain}
+  function chooseMove(uci) {
+    const next = position({ fen: line.route.fen, moves: [...moves.slice(0, ply), uci] });
+    sounds.play(moveCue(next.history({ verbose: true }).at(-1), next));
+    change(notation(next));
+  }
+  const positionControls = focused ? (ply > initialPly &&
+    <button disabled={locked} onClick={() => setCursor(initialPly)}>Choose another move</button>) : <>
+    {!issue && <label>Board position<select value={ply} disabled={locked}
       onChange={event => setCursor(Number(event.target.value))}>
       {line.start_at === 0 && <option value={0}>Starting position</option>}
       {game.history({ verbose: true }).map((move, index) => index + 1 >= line.start_at &&
         <option value={index + 1} key={index}>After {move.before.split(" ")[5]}{move.color === "w" ? ". " : "... "}{move.san}</option>)}
     </select></label>}
-    {ply < moves.length && <p>Playing a move here replaces the remaining moves in this line.</p>}
   </>;
   return <section aria-label="Edit repertoire line"><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}
     <div className="split"><div>
-      <ChessBoard game={board} orientation={line.color} identity={line.id} promotionTarget={promotionTarget}
-        legal={issue || saving || uncertain ? [] : board.moves({ verbose: true }).map(move => move.lan)}
-        onRejectedMove={() => sounds.play("illegal")}
-        onMove={uci => {
-          const next = position({ fen: line.route.fen, moves: [...moves.slice(0, ply), uci] });
-          sounds.play(moveCue(next.history({ verbose: true }).at(-1), next));
-          change(notation(next));
-        }} />
+      <ChessBoard game={board} orientation={line.color} identity={line.id} promotionTarget={promotionTarget} locked={locked}
+        legal={playing ? board.moves({ verbose: true }).map(move => move.lan) : []}
+        onRejectedMove={() => sounds.play("illegal")} onMove={playing ? chooseMove : undefined} />
     </div><div tabIndex={desktop ? 0 : undefined} role="region" aria-label="Line details">
       {desktop && <h2>{line.name}</h2>}
       <div ref={setPromotionTarget} />
       {positionControls}
-      <label>Line moves<textarea value={text} disabled={saving || uncertain} maxLength={16384}
+      <label>Line moves<textarea value={text} disabled={Boolean(saving || attempt)} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
-      <p>Edit the notation, or choose a board position and play a move. The board follows the notation.</p>
-      <button disabled={saving || uncertain || !!issue || moves.length <= line.start_at}
+      <p>{focused ? "Choose a new repertoire move on the board or edit it in the notation."
+        : "Edit the notation, or choose a board position and play a move."}</p>
+      {!focused && <button disabled={locked || moves.length <= line.start_at}
         onClick={() => change(notation(position({ fen: line.route.fen, moves: moves.slice(0, -1) })))}>
-        Remove final move</button>
-      <p>Saving changes only this line. Other saved lines keep their moves.</p>
-      {changed && !issue && <dl><dt>Previously saved</dt><dd>{comparison(previous)}</dd>
+        Remove final move</button>}
+      {replacement && <><p>Every saved line that uses this reply will end after {replacement.san}.</p>
+        <dl><dt>Saved reply</dt><dd>{previous[replacement.ply]}</dd>
+          <dt>New reply</dt><dd>{moveLabels(game).at(-1)}</dd></dl></>}
+      {!replacement && canSave && !issue && <dl><dt>Previously saved</dt><dd>{comparison(previous)}</dd>
         <dt>After this edit</dt><dd>{comparison(moveLabels(game))}</dd></dl>}
       {(issue || failure) && <p role="alert" className="error">{issue || failure}</p>}
-      <div className="controls"><button className="primary" disabled={saving || stale || !!issue || !changed || moves.length <= line.start_at}
-        onClick={save}>{saving ? "Saving…" : uncertain ? "Retry save" : saveLabel}</button>
-        <button disabled={saving} onClick={stale || uncertain ? onReload : onCancel}>{stale || uncertain ? "Return to saved lines" : "Cancel"}</button></div>
+      {awaitingStatus && <p role="status">{statusError ? "Could not check this save yet. Tempo will retry." : "Saving the repertoire…"}</p>}
+      <div className="controls"><button className="primary" disabled={saving || awaitingStatus || stale || !!issue || !canSave}
+        onClick={save}>{saving || awaitingStatus ? "Saving…" : attempt ? "Retry save" : saveLabel}</button>
+        <button disabled={saving} onClick={stale || attempt ? onReload : onCancel}>{stale || attempt ? "Return to saved lines" : "Cancel"}</button></div>
     </div></div></section>;
 }
 
 export function StudyOpeningEditor({ target, sounds, onCancel, onSaved, onPendingSave }) {
   const [state, setState] = useState(null);
   const [load, setLoad] = useState(0);
-  const mounted = useRef(false);
-  useLayoutEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
   useEffect(() => visibleRead(async signal => {
     const qs = new URLSearchParams({ dataset: target.dataset, card: target.card });
     try {
-      const line = await readView("openings/edit?" + qs, signal);
+      const line = await readViewWithRetry("openings/edit?" + qs, signal);
       if (!signal.aborted) setState(line);
     } catch (error) {
       if (!signal.aborted) setState({ kind: "failed", message: error.message });
     }
   }), [target, load]);
   if (state?.kind === "editable") return <EditOpening line={state} initialPly={state.ply} saveLabel="Save and return to Study"
-    sounds={sounds} onCancel={onCancel} onReload={onPendingSave}
-    onSaved={line => {
-      // Delivery settles the journal even if the editor that started it has closed.
-      if (mounted.current) onSaved(line);
-    }} />;
+    sounds={sounds} onCancel={onCancel} onReload={onPendingSave} onSaved={onSaved} />;
   const message = !state ? "Loading the saved line…"
-    : state.kind === "shared" ? "This move is shared by multiple saved lines. Changing it here would leave those lines in conflict."
     : state.kind === "failed" ? state.message : "The saved line for this move is unavailable.";
   return <section aria-label="Edit repertoire line"><h1>Edit line</h1>
     <p role={state ? "alert" : "status"}>{message}</p>

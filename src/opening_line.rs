@@ -117,13 +117,18 @@ fn rating(correct: bool) -> Rating {
     if correct { Rating::Good } else { Rating::Again }
 }
 
-fn read_content(db: &Connection, repertoire: &str, position: &str) -> Result<Option<Content>> {
+fn read_content(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    position: &str,
+) -> Result<Option<Content>> {
     let row = db
         .query_row(
             "SELECT c.id,c.answer_version,c.position_id,c.answers,
              EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id)
-         FROM active_cards c WHERE c.kind='opening' AND c.repertoire_id=?1 AND c.position_id=?2",
-            (repertoire, position),
+         FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
+            (repertoire, color, position),
             |r| {
                 Ok((
                     r.get(0)?,
@@ -195,7 +200,7 @@ fn hydrate(db: &Connection, card: &str) -> Result<(Exercise, Option<chess::Route
         let movement_text = chess::uci(movement);
         ensure!(&movement_text == input, ContextUnavailable);
         if chess::color_name(board.turn()) == color {
-            let fact = read_content(db, &repertoire, &chess::position_id(&board))?;
+            let fact = read_content(db, &repertoire, &color, &chess::position_id(&board))?;
             steps.push(session::Step {
                 fen: chess::fen(&board),
                 movement: movement_text,
@@ -546,7 +551,12 @@ fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     let Some(issued) = &run.exercise.content[index] else {
         return Ok(true);
     };
-    let current = read_content(db, &run.exercise.repertoire, &issued.position)?;
+    let current = read_content(
+        db,
+        &run.exercise.repertoire,
+        &run.exercise.color,
+        &issued.position,
+    )?;
     Ok(current.is_some_and(|current| {
         current.card == issued.card
             && current.version == issued.version
