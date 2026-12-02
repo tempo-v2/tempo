@@ -70,12 +70,14 @@ Desktop Study offers **Edit repertoire move** after the saved answer is shown.
 Openings resolves the exact published reply against the active dataset and
 opens the existing editor on the board before that move. The lookup uses
 `GET /api/openings/edit`, one read slot with immediate admission, a 250 ms
-deadline, two million SQL steps, at most 64 indexed line references and one
-saved route of at most 1,024 plies. A reply shared by several active lines
-requires a coordinated repertoire edit. Missing or stale content leaves the
-editor unavailable. The lookup reads authored content and its revision. It
-writes nothing, has no Study or Learning read, and starts only when the editor
-opens. Leaving the editor cancels the disposable read. There is no polling.
+deadline, two million SQL steps, at most 65 indexed line references and one
+saved route of at most 1,024 plies. It considers up to 64 references for editing
+and returns unavailable if it reaches the 65th. A reply shared by several
+active lines requires a coordinated repertoire edit. Missing or stale content
+leaves the editor unavailable. The lookup reads authored content and its
+revision. It writes nothing, has no Study or Learning read, and starts only
+when the editor opens. Leaving the editor cancels the disposable read. There
+is no polling.
 
 Save uses the same versioned command, write limit and recovery journal as the
 Library. For each replaced reply at the same canonical position, Learning
