@@ -275,9 +275,9 @@ fn games_checkpoints_a_held_provider_after_the_launcher_runtime_stops() -> Resul
     let writer = writer::Writer::start(db, None)?;
     let staging = uploads::Staging::start(&database)?;
     let (shutdown, stop) = tokio::sync::watch::channel(false);
-    let (games, book) = {
+    let games = {
         let _entered = launcher.enter();
-        start_game_workers(&database, &writer, Some(&staging), stop, None)
+        start_games(&database, &writer, &staging, stop)
     };
     let games = games.context("Games worker did not start")?.thread;
     let request = launcher.block_on(async {
@@ -323,8 +323,5 @@ fn games_checkpoints_a_held_provider_after_the_launcher_runtime_stops() -> Resul
     games
         .join()
         .expect("Games worker panicked after launcher shutdown")?;
-    book.context("Book worker did not start")?
-        .join()
-        .expect("Book worker panicked");
     Ok(())
 }
