@@ -94,6 +94,11 @@ type Mailbox = (Mutex<Waiting>, Condvar);
 pub struct Writer(Arc<Mailbox>);
 
 impl Writer {
+    #[cfg(test)]
+    pub(crate) fn queued_background(&self) -> usize {
+        self.0.0.lock().unwrap().background.len()
+    }
+
     pub fn start(mut db: Connection, ownership: Option<File>) -> Result<Self> {
         let mailbox = Arc::new((Mutex::new(Waiting::default()), Condvar::new()));
         let worker = mailbox.clone();

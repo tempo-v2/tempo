@@ -941,6 +941,28 @@ fn order_openings(
 }
 
 impl Openings {
+    fn saved_order_until(&self, stopped: impl Fn() -> bool) -> Option<Vec<String>> {
+        let mut ordered = std::collections::BTreeSet::new();
+        for card in &self.authored.keys {
+            if stopped() {
+                return None;
+            }
+            ordered.insert((
+                self.saved_order.get(card).copied().unwrap_or(usize::MAX),
+                card,
+            ));
+        }
+        let mut cards = Vec::with_capacity(ordered.len());
+        for (_, card) in ordered {
+            if stopped() {
+                return None;
+            }
+            cards.push(card.clone());
+        }
+        Some(cards)
+    }
+
+    #[cfg(test)]
     fn ordered(&self, scores: Option<&Response>) -> Vec<String> {
         order_openings(self.authored.keys.clone(), &self.saved_order, scores)
     }
@@ -1034,34 +1056,43 @@ fn activate_new(db: &mut Connection, day: &Day, draft: &Draft) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-enum Preparation {
-    Required,
-    Forecast,
+enum Preparation<'a> {
+    Required(&'a Writer, &'a tokio::sync::watch::Receiver<bool>),
+    Forecast(&'a Writer),
 }
 
-impl Preparation {
+impl Preparation<'_> {
+    fn shutdown(&self) -> Option<&tokio::sync::watch::Receiver<bool>> {
+        match self {
+            Self::Required(_, stop) => Some(stop),
+            Self::Forecast(_) => None,
+        }
+    }
+
+    fn stopped(self, deadline: Instant) -> bool {
+        Instant::now() >= deadline || self.shutdown().is_some_and(|stop| *stop.borrow())
+    }
+
     fn write<T: Send + 'static>(
         self,
-        writer: &Writer,
         deadline: Instant,
         apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         match self {
-            Self::Required => writer.background_until(deadline, apply),
-            Self::Forecast => writer.forecast(deadline, apply),
+            Self::Required(writer, stop) => writer.recovery_until(deadline, stop, apply),
+            Self::Forecast(writer) => writer.forecast(deadline, apply),
         }
     }
 }
 
 fn allocate_stage(
-    preparation: Preparation,
-    writer: &Writer,
+    preparation: Preparation<'_>,
     day: &Day,
     kind: &'static str,
     deadline: Instant,
 ) -> Result<i64> {
     let day_key = day.key.clone();
-    preparation.write(writer, deadline, move |db| {
+    preparation.write(deadline, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         let generation: i64 = tx.query_row(
             "UPDATE daily_clock SET new_generation=new_generation+1 RETURNING new_generation",
@@ -1078,19 +1109,18 @@ fn allocate_stage(
 }
 
 fn stage_new(
-    preparation: Preparation,
-    writer: &Writer,
+    preparation: Preparation<'_>,
     day: &Day,
     draft: &mut Draft,
     deadline: Instant,
 ) -> Result<()> {
     let kind = draft.kind;
-    let generation = allocate_stage(preparation, writer, day, kind, deadline)?;
+    let generation = allocate_stage(preparation, day, kind, deadline)?;
     // Each slot also updates its generation's count row.
     for (batch, rows) in draft.selected.chunks(BATCH).enumerate() {
         let rows = rows.to_vec();
         let day = day.key.clone();
-        preparation.write(writer, deadline, move |db| {
+        preparation.write(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             insert_slots(&tx, &day, kind, generation, batch * BATCH, &rows)?;
             tx.commit()?;
@@ -1113,7 +1143,7 @@ fn stage_new(
             if batch.is_empty() {
                 break;
             }
-            preparation.write(writer, deadline, move |db| {
+            preparation.write(deadline, move |db| {
                 let tx = db.transaction_with_behavior(Immediate)?;
                 let mut insert =
                     tx.prepare_cached("INSERT INTO daily_new_parent VALUES(?1,?2,?3)")?;
@@ -1244,8 +1274,7 @@ fn publish_slots(tx: &Connection, day: &Day, draft: &Draft) -> Result<bool> {
 }
 
 fn replace_with_staging_if_needed(
-    preparation: Preparation,
-    writer: &Writer,
+    preparation: Preparation<'_>,
     day: &Day,
     draft: &mut Draft,
     deadline: Instant,
@@ -1257,21 +1286,38 @@ fn replace_with_staging_if_needed(
         day.tactic_limit
     };
     if limit > regular_max || draft.kind == "opening" && day.opening_head != 0 {
-        stage_new(preparation, writer, day, draft, deadline)?;
+        stage_new(preparation, day, draft, deadline)?;
     }
     Ok(())
 }
 
-fn capture_before(path: &Path, limit: Instant) -> Result<Connection> {
+fn capture_before(
+    path: &Path,
+    limit: Instant,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<Connection> {
     let deadline = limit.min(Instant::now() + READ_BUDGET);
-    ensure!(Instant::now() < deadline, crate::writer::Unavailable);
+    ensure!(
+        Instant::now() < deadline && !stop.is_some_and(|stop| *stop.borrow()),
+        crate::writer::Unavailable
+    );
     let db = Database::read_with_busy_timeout(path, Duration::ZERO)?;
-    limit_capture(&db, deadline);
+    limit_capture(&db, deadline, stop);
     Ok(db)
 }
 
-fn limit_capture(db: &Connection, deadline: Instant) {
-    db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+fn limit_capture(
+    db: &Connection,
+    deadline: Instant,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+) {
+    let stop = stop.cloned();
+    db.progress_handler(
+        1000,
+        Some(move || {
+            Instant::now() >= deadline || stop.as_ref().is_some_and(|stop| *stop.borrow())
+        }),
+    );
 }
 
 #[cfg(test)]
@@ -1411,17 +1457,6 @@ enum Lane {
     Order,
 }
 
-#[derive(Default)]
-struct DuePreparation<'a> {
-    shutdown: Option<&'a tokio::sync::watch::Receiver<bool>>,
-}
-
-impl DuePreparation<'_> {
-    fn cancelled(&self) -> bool {
-        self.shutdown.is_some_and(|shutdown| *shutdown.borrow())
-    }
-}
-
 #[cfg(test)]
 fn turn(
     path: &Path,
@@ -1430,33 +1465,32 @@ fn turn(
     lane: Lane,
     priority: &mut Option<priority::Pass>,
 ) -> Result<bool> {
+    let (_running, stop) = tokio::sync::watch::channel(false);
     turn_controlled(
         path,
-        writer,
+        Preparation::Required(writer, &stop),
         now,
         lane,
         priority,
-        &mut DuePreparation::default(),
     )
 }
 
 fn turn_controlled(
     path: &Path,
-    writer: &Writer,
+    preparation: Preparation<'_>,
     now: i64,
     lane: Lane,
     priority: &mut Option<priority::Pass>,
-    due_control: &mut DuePreparation<'_>,
 ) -> Result<bool> {
     let key = day_at(now)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let read_deadline = Instant::now() + READ_BUDGET;
-    let read = capture_before(path, read_deadline)?;
+    let read = capture_before(path, read_deadline, preparation.shutdown())?;
     if matches!(lane, Lane::AddNew) {
-        return add_new::turn(&read, writer, now);
+        return add_new::turn(&read, preparation, now);
     }
     if matches!(lane, Lane::Order) {
-        return order::prepare(&read, writer, &key, read_deadline, deadline);
+        return order::prepare(&read, preparation, &key, read_deadline, deadline);
     }
     let tx = read.unchecked_transaction()?;
     let clock = clock(&tx)?;
@@ -1465,7 +1499,7 @@ fn turn_controlled(
             return Ok(false);
         }
         tx.commit()?;
-        writer.background_until(deadline, |db| {
+        preparation.write(deadline, |db| {
             let admitted_at = Utc::now().timestamp();
             open_day(db, &day_at(admitted_at)?, admitted_at)
         })?;
@@ -1482,28 +1516,23 @@ fn turn_controlled(
     {
         let rows = due_rows(&tx, &day)?;
         tx.commit()?;
-        if due_control.cancelled() {
-            return Ok(false);
-        }
+
         let reserve_day = key.clone();
-        let Some(generation) = writer
-            .background_until(deadline, move |db| reserve_due_generation(db, &reserve_day))?
+        let Some(generation) =
+            preparation.write(deadline, move |db| reserve_due_generation(db, &reserve_day))?
         else {
             return Ok(true);
         };
         for (batch, rows) in rows.chunks(BATCH).enumerate() {
-            if due_control.cancelled() {
-                return Ok(false);
-            }
             let draft = day.clone();
             let rows = rows.to_vec();
-            writer.background_until(deadline, move |db| {
+            preparation.write(deadline, move |db| {
                 stage_due(db, &draft, generation, batch * BATCH, &rows)
             })?;
         }
         let Some(order) = order::StagedOrder::stage(
             path,
-            writer,
+            preparation,
             &key,
             order::LaneReplacement::Due(generation),
             deadline,
@@ -1512,7 +1541,7 @@ fn turn_controlled(
             return Ok(true);
         };
         let coverage = clock.coverage;
-        writer.background_until(deadline, move |db| {
+        preparation.write(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if day_at(Utc::now().timestamp())? != key
                 || !order.current(&tx, &key)?
@@ -1534,8 +1563,8 @@ fn turn_controlled(
     if matches!(lane, Lane::Tactics) && day.tactics != Some(clock.tactics) {
         let mut draft = tactic_draft(&tx, &day, clock.tactics)?;
         tx.commit()?;
-        replace_with_staging_if_needed(Preparation::Required, writer, &day, &mut draft, deadline)?;
-        writer.background_until(deadline, move |db| activate_new(db, &day, &draft))?;
+        replace_with_staging_if_needed(preparation, &day, &mut draft, deadline)?;
+        preparation.write(deadline, move |db| activate_new(db, &day, &draft))?;
         return Ok(true);
     }
     if matches!(lane, Lane::Openings)
@@ -1543,18 +1572,18 @@ fn turn_controlled(
         && let Some(parent) = pending_unlock(&tx, day.opening_head)?
     {
         tx.commit()?;
-        writer.background_until(deadline, move |db| {
+        preparation.write(deadline, move |db| {
             drain_unlock(db, &day.key, day.opening_head, &parent)
         })?;
         return Ok(true);
     }
     if matches!(lane, Lane::Openings) && clock.priority != 0 {
-        return priority::turn(&read, tx, writer, day, clock, priority, read_deadline);
+        return priority::turn(&read, tx, preparation, day, clock, priority, read_deadline);
     }
     if matches!(lane, Lane::Openings) && !day.openings_ready(&clock) {
         let mut draft = if day.opening_limit > 0 || has_unseen_opening_commitment(&tx)? {
             let input =
-                opening_rows(&tx, &day, &clock)?.compile(|| Instant::now() >= read_deadline)?;
+                opening_rows(&tx, &day, &clock)?.compile(|| preparation.stopped(read_deadline))?;
             let source = if day.fresh {
                 "maia"
             } else if input.saved_order.is_empty() {
@@ -1562,10 +1591,12 @@ fn turn_controlled(
             } else {
                 "saved"
             };
+            let stopped = || preparation.stopped(read_deadline);
+            let order = input
+                .saved_order_until(stopped)
+                .context("Opening order preparation timed out")?;
             input
-                .draft_until(clock.openings, &input.ordered(None), source, &[], || {
-                    Instant::now() >= read_deadline
-                })
+                .draft_until(clock.openings, &order, source, &[], stopped)
                 .context("Opening introduction preparation timed out")?
         } else {
             Draft {
@@ -1578,8 +1609,8 @@ fn turn_controlled(
             }
         };
         tx.commit()?;
-        replace_with_staging_if_needed(Preparation::Required, writer, &day, &mut draft, deadline)?;
-        writer.background_until(deadline, move |db| activate_new(db, &day, &draft))?;
+        replace_with_staging_if_needed(preparation, &day, &mut draft, deadline)?;
+        preparation.write(deadline, move |db| activate_new(db, &day, &draft))?;
         return Ok(true);
     }
     Ok(false)
@@ -1587,10 +1618,7 @@ fn turn_controlled(
 
 pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<bool>) {
     let mut last_cleanup = Instant::now();
-    let mut due_control = DuePreparation {
-        shutdown: Some(&shutdown),
-        ..DuePreparation::default()
-    };
+    let preparation = Preparation::Required(&writer, &shutdown);
     let mut priority = None;
     let mut lanes = [
         Lane::Day,
@@ -1611,8 +1639,9 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
             if Instant::now() < *retry {
                 continue;
             }
-            match turn_controlled(path, &writer, now, *lane, &mut priority, &mut due_control) {
+            match turn_controlled(path, preparation, now, *lane, &mut priority) {
                 Ok(work) => progressed |= work,
+                Err(_) if *shutdown.borrow() => return,
                 Err(error) => {
                     eprintln!("Daily Study {lane:?} preparation: {error:#}");
                     *retry = Instant::now() + Duration::from_secs(2);
@@ -1623,12 +1652,12 @@ pub fn run(path: &Path, writer: Writer, shutdown: tokio::sync::watch::Receiver<b
             if let Ok(day) = day_at(now) {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let stage_day = day.clone();
-                let _ = writer.background_until(deadline, move |db| prune(db, &day));
+                let _ = preparation.write(deadline, move |db| prune(db, &day));
                 let deadline = Instant::now() + Duration::from_secs(2);
-                let _ = writer
-                    .background_until(deadline, move |db| prune_new_stages(db, &stage_day, now));
+                let _ =
+                    preparation.write(deadline, move |db| prune_new_stages(db, &stage_day, now));
                 let deadline = Instant::now() + Duration::from_secs(2);
-                let _ = writer.background_until(deadline, |db| order::prune(db));
+                let _ = preparation.write(deadline, |db| order::prune(db));
             }
             last_cleanup = Instant::now();
         }
@@ -1840,6 +1869,72 @@ mod tests {
             "Day carryover scanned retry backlog: {measured:?}"
         );
         eprintln!("Midnight Next/carry VM steps for 10 and 10,000 retries: {measured:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_interrupts_an_in_progress_daily_capture() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("capture-stop.sqlite3");
+        drop(Database::init(&path)?);
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let db = capture_before(&path, Instant::now() + READ_BUDGET, Some(&stop))?;
+        let mut query = db.prepare(
+            "WITH RECURSIVE numbers(n) AS (SELECT 0 UNION ALL
+             SELECT n+1 FROM numbers WHERE n<100000) SELECT n FROM numbers",
+        )?;
+        let mut rows = query.query([])?;
+        assert_eq!(rows.next()?.unwrap().get::<_, i64>(0)?, 0);
+        shutdown.send_replace(true);
+        let result = loop {
+            match rows.next() {
+                Ok(Some(_)) => continue,
+                result => break result,
+            }
+        };
+        assert_eq!(
+            result.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_daily_worker_retires_queued_day_before_claim() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("daily-stop.sqlite3");
+        let mut db = Database::init(&path)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        assert!(clock(&db)?.current_day.is_none());
+        let writer = Writer::start(db, None)?;
+        let (entered, holding) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let foreground = writer.submit(false, move |_| {
+            entered.send(()).unwrap();
+            held.recv_timeout(Duration::from_secs(10))?;
+            Ok(())
+        })?;
+        holding.await?;
+
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let planner_path = path.clone();
+        let planner_writer = writer.clone();
+        let mut planner =
+            tokio::task::spawn_blocking(move || run(&planner_path, planner_writer, stop));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while writer.queued_background() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        shutdown.send_replace(true);
+        let stopped = tokio::time::timeout(Duration::from_secs(1), &mut planner).await;
+        release.send(())?;
+        foreground.wait().await?;
+        stopped.context("Daily preparation failed to retire queued work on shutdown")??;
+        // Drain any retained proposal, then check that it made no change.
+        writer.submit(true, |_| Ok(()))?.wait().await?;
+        assert!(clock(&Database::read(&path)?)?.current_day.is_none());
         Ok(())
     }
 
@@ -2453,7 +2548,7 @@ mod tests {
             .submit(false, move |db| add_new::submit(db, command, now))?
             .wait()
             .await?;
-        tokio::task::block_in_place(|| add_new::turn(&Database::read(&path)?, &writer, now))?;
+        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::AddNew, &mut None))?;
         let read = Database::read(&path)?;
         let generation = day(&read, &basis.day)?.unwrap().opening_head;
         assert!(generation > 0);
@@ -2651,9 +2746,8 @@ mod tests {
         let worker_path = path.clone();
         let worker = writer.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let read = Database::read(&worker_path)?;
-            assert!(add_new::turn(&read, &worker, now)?);
-            assert!(add_new::turn(&read, &worker, now)?);
+            assert!(turn(&worker_path, &worker, now, Lane::AddNew, &mut None)?);
+            assert!(turn(&worker_path, &worker, now, Lane::AddNew, &mut None)?);
             Ok(())
         })
         .await??;
@@ -2750,7 +2844,7 @@ mod tests {
         let worker_path = path.clone();
         let worker = writer.clone();
         tokio::task::spawn_blocking(move || {
-            add_new::turn(&Database::read(&worker_path)?, &worker, now)
+            turn(&worker_path, &worker, now, Lane::AddNew, &mut None)
         })
         .await??;
         let mut db = Database::open(&path)?;
@@ -2826,7 +2920,7 @@ mod tests {
         let worker_path = path.clone();
         let worker = writer.clone();
         tokio::task::spawn_blocking(move || {
-            add_new::turn(&Database::read(&worker_path)?, &worker, now)
+            turn(&worker_path, &worker, now, Lane::AddNew, &mut None)
         })
         .await??;
 

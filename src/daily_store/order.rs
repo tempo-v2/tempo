@@ -3,7 +3,6 @@ use super::{Day, Preparation, Preparing, day, day_at, ready_work};
 use crate::{
     daily_plan::{self, Group},
     queue_store,
-    writer::Writer,
 };
 use anyhow::{Result, ensure};
 use chrono::Utc;
@@ -395,7 +394,7 @@ pub(super) fn prune(db: &Connection) -> Result<()> {
 
 pub(super) fn prepare(
     db: &Connection,
-    writer: &Writer,
+    preparation: Preparation<'_>,
     key: &str,
     read_deadline: Instant,
     deadline: Instant,
@@ -405,7 +404,7 @@ pub(super) fn prepare(
     }
     let reserve_key = key.to_owned();
     let Some((generation, revision)) =
-        writer.background_until(deadline, move |db| reserve(db, &reserve_key, false, false))?
+        preparation.write(deadline, move |db| reserve(db, &reserve_key, false, false))?
     else {
         return Ok(false);
     };
@@ -419,9 +418,9 @@ pub(super) fn prepare(
     ensure!(Instant::now() < read_deadline, Preparing);
     let size = entries.len();
     let selected = input.selected;
-    writer.background_until(deadline, move |db| stage(db, generation, &entries))?;
+    preparation.write(deadline, move |db| stage(db, generation, &entries))?;
     let key = key.to_owned();
-    writer.background_until(deadline, move |db| {
+    preparation.write(deadline, move |db| {
         if day_at(Utc::now().timestamp())? == key {
             publish(db, generation, revision, selected, &key, size, complete)?;
         }
@@ -473,31 +472,22 @@ pub(super) struct StagedOrder {
 impl StagedOrder {
     pub(super) fn stage(
         path: &std::path::Path,
-        writer: &Writer,
+        preparation: Preparation<'_>,
         key: &str,
         replacement: LaneReplacement,
         deadline: Instant,
     ) -> Result<Option<Self>> {
         let capture_deadline = deadline.min(Instant::now() + super::READ_BUDGET);
         ensure!(Instant::now() < capture_deadline, Preparing);
-        let preparation = match replacement {
-            LaneReplacement::Opening(_) => Preparation::Forecast,
-            LaneReplacement::Due(_) => Preparation::Required,
-        };
+        let forecast = matches!(preparation, Preparation::Forecast(_));
         let reserve_key = key.to_owned();
-        let Some((generation, revision)) =
-            preparation.write(writer, capture_deadline, move |db| {
-                reserve(
-                    db,
-                    &reserve_key,
-                    true,
-                    matches!(preparation, Preparation::Forecast),
-                )
-            })?
+        let Some((generation, revision)) = preparation.write(capture_deadline, move |db| {
+            reserve(db, &reserve_key, true, forecast)
+        })?
         else {
             return Ok(None);
         };
-        let db = super::capture_before(path, capture_deadline)?;
+        let db = super::capture_before(path, capture_deadline, preparation.shutdown())?;
         let tx = db.unchecked_transaction()?;
         let input = capture(&tx, key, Some(replacement))?;
         let due_size = if let LaneReplacement::Due(head) = replacement {
@@ -513,7 +503,7 @@ impl StagedOrder {
         ensure!(Instant::now() < capture_deadline, Preparing);
         let size = entries.len();
         let selected = input.selected;
-        preparation.write(writer, deadline, move |db| stage(db, generation, &entries))?;
+        preparation.write(deadline, move |db| stage(db, generation, &entries))?;
         Ok(Some(Self {
             revision,
             selected,
@@ -646,11 +636,18 @@ mod tests {
 
     #[test]
     fn expired_replacement_capture_does_not_reserve_either_stage() -> Result<()> {
-        let writer = Writer::start(Connection::open_in_memory()?, None)?;
-        for replacement in [LaneReplacement::Opening(1), LaneReplacement::Due(1)] {
+        let writer = crate::writer::Writer::start(Connection::open_in_memory()?, None)?;
+        let (_running, stop) = tokio::sync::watch::channel(false);
+        for (replacement, preparation) in [
+            (LaneReplacement::Opening(1), Preparation::Forecast(&writer)),
+            (
+                LaneReplacement::Due(1),
+                Preparation::Required(&writer, &stop),
+            ),
+        ] {
             let result = StagedOrder::stage(
                 std::path::Path::new("unavailable"),
-                &writer,
+                preparation,
                 "2000-01-01",
                 replacement,
                 Instant::now(),
