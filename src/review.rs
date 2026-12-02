@@ -324,6 +324,271 @@ mod tests {
         daily_store::prepare_test_day(db, Utc::now().timestamp())
     }
 
+    #[test]
+    fn next_consumes_the_published_target_without_reading_mix_inputs() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir()?;
+        let mut db = db::Database::init(&directory.path().join("prepared.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        for card in ["a", "b"] {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES(?1,'tactic',?1,'white',?2,?1,'[\"e2e4\"]')",
+                (card, &fen),
+            )?;
+            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (card, now - 1))?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let generation: i64 = db.query_row(
+            "SELECT head FROM study_order_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let targets = db
+            .prepare("SELECT card FROM study_order_entry WHERE generation=?1 ORDER BY ordinal")?
+            .query_map([generation], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(targets.len(), 2);
+        // Publish the opposite valid order for these equally due tactics.
+        db.execute(
+            "UPDATE study_order_entry SET ordinal=ordinal+2 WHERE generation=?1",
+            [generation],
+        )?;
+        db.execute(
+            "UPDATE study_order_entry SET ordinal=3-ordinal WHERE generation=?1",
+            [generation],
+        )?;
+
+        let guard = |context: AuthContext<'_>| {
+            use AuthAction::*;
+            use Authorization::{Allow, Deny};
+
+            // Schema maintenance is part of the addressed write capability.
+            // Permit only the trigger relations and columns used by issuance.
+            if let Some(trigger) = context.accessor.filter(|name| *name != "study_order_entry") {
+                let allowed = match trigger {
+                    "queue_issued_release" | "queue_issued_reserve" | "queue_pending_release" => {
+                        match context.action {
+                            Read {
+                                table_name: "prepared_queue" | "queue_issued" | "queue_pending",
+                                column_name: "card_id",
+                                ..
+                            }
+                            | Update {
+                                table_name: "prepared_queue",
+                                column_name: "reserved",
+                            }
+                            | Select => true,
+                            _ => false,
+                        }
+                    }
+                    "daily_due_removed" => match context.action {
+                        Read {
+                            table_name: "daily_day",
+                            column_name: "day",
+                            ..
+                        }
+                        | Read {
+                            table_name: "daily_due",
+                            column_name: "day" | "generation",
+                            ..
+                        }
+                        | Read {
+                            table_name: "daily_due_size",
+                            column_name: "day" | "generation" | "remaining",
+                            ..
+                        }
+                        | Update {
+                            table_name: "daily_due_size",
+                            column_name: "remaining",
+                        }
+                        | Delete {
+                            table_name: "daily_due_size",
+                        } => true,
+                        _ => false,
+                    },
+                    "daily_new_commit" => match context.action {
+                        Read {
+                            table_name,
+                            column_name,
+                            ..
+                        } => match table_name {
+                            "daily_day" => {
+                                matches!(column_name, "day" | "opening_charged" | "tactic_charged")
+                            }
+                            "daily_new" => matches!(
+                                column_name,
+                                "committed" | "day" | "generation" | "kind" | "waiting"
+                            ),
+                            "daily_new_size" => matches!(
+                                column_name,
+                                "day" | "generation" | "kind" | "ready" | "total"
+                            ),
+                            _ => false,
+                        },
+                        Update {
+                            table_name: "daily_day",
+                            column_name: "opening_charged" | "tactic_charged",
+                        }
+                        | Update {
+                            table_name: "daily_new_size",
+                            column_name: "ready" | "total",
+                        } => true,
+                        _ => false,
+                    },
+                    "study_order_due_removed"
+                    | "study_order_pending_delete"
+                    | "study_order_slot" => match context.action {
+                        Read {
+                            table_name,
+                            column_name,
+                            ..
+                        } => match table_name {
+                            "daily_clock" => column_name == "current_day",
+                            "daily_day" => matches!(
+                                column_name,
+                                "day" | "due_head" | "opening_new_head" | "tactic_new_head"
+                            ),
+                            "daily_due" => matches!(column_name, "day" | "generation"),
+                            "daily_new" => matches!(
+                                column_name,
+                                "committed" | "day" | "generation" | "kind" | "waiting"
+                            ),
+                            "study_order_state" => matches!(
+                                column_name,
+                                "basis" | "captured_revision" | "revision" | "singleton"
+                            ),
+                            _ => false,
+                        },
+                        Update {
+                            table_name: "study_order_state",
+                            column_name: "revision",
+                        }
+                        | Select => true,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                return if allowed { Allow } else { Deny };
+            }
+            let allowed = match context.action {
+                Read {
+                    table_name,
+                    column_name,
+                    ..
+                } => match table_name {
+                    "daily_due" => matches!(column_name, "card_id" | "day" | "generation"),
+                    "daily_new" => matches!(
+                        column_name,
+                        "card_id" | "day" | "generation" | "kind" | "committed"
+                    ),
+                    "daily_day" => matches!(
+                        column_name,
+                        "day"
+                            | "due_head"
+                            | "opening_new_head"
+                            | "tactic_new_head"
+                            | "commitments"
+                            | "mix_balance"
+                    ),
+                    "daily_clock" => column_name == "due_generation",
+                    "prepared_queue" => matches!(
+                        column_name,
+                        "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
+                    ),
+                    "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
+                    // SQLite checks these keys when preparing the issued attempt
+                    // and the optional full-line play inserts.
+                    "study_answer_archive" => column_name == "attempt",
+                    "opening_miss_receipts" => column_name == "assessment",
+                    "lichess_starts" | "lichess_moves" => column_name == "play",
+                    "metadata"
+                    | "study"
+                    | "attempts"
+                    | "study_work"
+                    | "cards"
+                    | "opening_session_current"
+                    | "opening_session_run"
+                    | "lichess_cards"
+                    | "lichess_plays"
+                    | "lichess_versions"
+                    | "queue_issued"
+                    | "queue_pending"
+                    | "prepared_queue_state"
+                    | "study_order_state"
+                    | "study_order_entry"
+                    | "sqlite_master" => true,
+                    _ => false,
+                },
+                Insert { table_name } => matches!(
+                    table_name,
+                    "attempts" | "lichess_plays" | "study_work" | "queue_issued"
+                ),
+                Delete { table_name } => {
+                    matches!(table_name, "daily_due" | "queue_pending" | "queue_issued")
+                }
+                Update { table_name, .. } => matches!(
+                    table_name,
+                    "daily_new" | "daily_day" | "study" | "queue_state" | "study_order_state"
+                ),
+                _ => true,
+            };
+            if allowed {
+                Allow
+            } else {
+                eprintln!("Denied Next access: {:?}", context.action);
+                Deny
+            }
+        };
+        let input = || Next {
+            after: None,
+            dataset: None,
+        };
+        // Inject unauthorized policy reads into the real lookup on this
+        // connection only. Each rejected attempt must preserve the head.
+        for query in [
+            "SELECT count(*) FROM main.daily_due_size",
+            "SELECT max(ordinal) FROM main.daily_due",
+        ] {
+            db.execute_batch(&format!(
+                "CREATE TEMP VIEW study_order_entry AS
+                 SELECT * FROM main.study_order_entry WHERE coalesce(({query}),0)>=0;"
+            ))?;
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(guard));
+            let rejected = next_at(&mut db, input(), now)
+                .err()
+                .expect("forbidden read");
+            assert!(
+                matches!(
+                    rejected.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::SqliteFailure(error, _))
+                        if error.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
+                ),
+                "{rejected:#}"
+            );
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            db.execute_batch("DROP VIEW temp.study_order_entry")?;
+        }
+        db.execute_batch(
+            "CREATE TEMP TRIGGER forbidden_issue_policy AFTER INSERT ON main.queue_issued
+             BEGIN SELECT count(*) FROM main.daily_due_size; END;",
+        )?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(guard));
+        assert!(next_at(&mut db, input(), now).is_err());
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        db.execute_batch("DROP TRIGGER temp.forbidden_issue_policy")?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(guard));
+        let result = next_at(&mut db, input(), now)?;
+        assert_eq!(result.expect("published target").title, targets[1]);
+        Ok(())
+    }
+
     fn pending(db: &Connection, card: &str, order: i64) -> Result<()> {
         db.execute(
             "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
@@ -376,6 +641,7 @@ mod tests {
             )?;
             test_day(&mut db)?;
             pending(&db, &ordinary, 0)?;
+            daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let issued = next(
                 &mut db,
                 Next {
@@ -442,6 +708,7 @@ mod tests {
 
             test_day(&mut db)?;
             pending(&db, &card, 0)?;
+            daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let full = next(
                 &mut db,
                 Next {
@@ -584,6 +851,7 @@ mod tests {
                 finish.view.result.as_ref().unwrap().repeat,
                 RepeatDisposition::Deferred
             ));
+            daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let next_issued = next(
                 &mut db,
                 Next {
@@ -644,6 +912,7 @@ mod tests {
                  SELECT printf('unrelated%06d',i),'opening','','white','unused','unused','[]',1,'fixture' FROM n",
                 [noise],
             )?;
+            daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let steps = Arc::new(AtomicUsize::new(0));
             let count = steps.clone();
             db.progress_handler(
@@ -828,6 +1097,7 @@ mod tests {
         test_day(&mut db)?;
         pending(&db, "a", 0)?;
         pending(&db, "b", 1)?;
+        daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
         let open = || Next {
             after: None,
             dataset: None,
@@ -1145,6 +1415,7 @@ mod tests {
         assert!(reply["view"].is_null());
         assert!(status.execute(step(revision + 1)).await.is_err());
         assert_eq!(status.execute(step(revision)).await?, b"false");
+        daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
         assert!(next(&mut db, next_command())?.is_some());
         assert_eq!(status.execute(step(revision)).await?, b"true");
         Ok(())
@@ -1212,6 +1483,7 @@ mod tests {
                 }
                 _ => (),
             }
+            daily_store::order::prepare_test(&mut db, now)?;
             let mut view = serde_json::to_value(
                 next_at(
                     &mut db,
@@ -1354,6 +1626,7 @@ mod tests {
         pending(&db, "first", 0)?;
         pending(&db, &opening, 1)?;
         pending(&db, "last", 2)?;
+        daily_store::order::prepare_test(&mut db, now)?;
         let first = next_at(
             &mut db,
             Next {
@@ -1482,6 +1755,7 @@ mod tests {
             now,
         )?;
         command(&mut db, &complete, json!({"kind":"leave"}), now)?;
+        daily_store::order::prepare_test(&mut db, now)?;
         let retry = open(&mut db, now)?;
         let success = command(
             &mut db,
