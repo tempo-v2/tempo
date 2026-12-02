@@ -1,5 +1,5 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
-import { EditOpening, deliverLineEdit, usePendingLineEdit } from "./edit_opening.jsx";
+import { EditOpening, checkLineEditRecovery, deliverLineEdit, usePendingLineEdit } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -9,7 +9,7 @@ import { useNotifications } from "./notifications.jsx";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
-import { deliverRename, repertoirePath, usePendingRename } from "./repertoire_name.js";
+import { checkRenameRecovery, deliverRename, repertoirePath, usePendingRename } from "./repertoire_name.js";
 
 export function useList(endpoint) {
   const [result, setResult] = useState(null);
@@ -322,8 +322,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       }
     });
   }, [nameRefresh]);
-  const pendingEdit = usePendingLineEdit(dataset);
-  const pendingRename = usePendingRename(dataset);
+  const lineEditRecovery = usePendingLineEdit(dataset);
+  const renameRecovery = usePendingRename(dataset);
+  const pendingEdit = lineEditRecovery.entry;
+  const pendingRename = renameRecovery.entry;
+  const lineEditBlocked = lineEditRecovery.kind !== "empty";
+  const renameBlocked = renameRecovery.kind !== "empty";
   async function retryLineEdit() {
     setBusy(true);
     setError("");
@@ -392,7 +396,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   }
   async function saveRepertoireName(event) {
     event.preventDefault();
-    if (!dataset || renameBusy || pendingRename || !rename.name.trim()) return;
+    if (!dataset || renameBusy || renameBlocked || !rename.name.trim()) return;
     const { id, color, name_revision } = rename.entry;
     await sendRename({
       id, color, command: {
@@ -444,10 +448,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     }
   }
   const renameForm = rename && <form className="repertoire-rename" onSubmit={saveRepertoireName}>
-    <label>Repertoire name<input autoFocus required maxLength={160} readOnly={renameBusy || Boolean(pendingRename)}
+    <label>Repertoire name<input autoFocus required maxLength={160} readOnly={renameBusy || renameBlocked}
       value={rename.name} onChange={e => setRename({ ...rename, name: e.target.value })} /></label>
     <div className="controls">
-      <button className="primary" disabled={renameBusy || Boolean(pendingRename) || !dataset || !rename.name.trim()}>Save name</button>
+      <button className="primary" disabled={renameBusy || renameBlocked || !dataset || !rename.name.trim()}>Save name</button>
       <button type="button" disabled={renameBusy} onClick={() => setRename(null)}>Cancel rename</button>
     </div>
   </form>;
@@ -455,16 +459,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     {renameError && <p className="error" role="alert">{renameError}</p>}
     {nameRefreshFailure && <p className="error" role="alert">Could not refresh the current repertoire name.{" "}
       <button onClick={() => refreshName(nameRefreshFailure)}>Retry name refresh</button></p>}
+    {renameRecovery.kind === "unavailable" && <p role="alert" className="error">Repertoire rename recovery is unavailable.{" "}
+      <button onClick={checkRenameRecovery}>Check rename recovery again</button></p>}
     {pendingRename && <p role="status">Rename confirmation pending for “{pendingRename.command.name}”.{" "}
       <button disabled={renameBusy} onClick={() => sendRename(pendingRename, true)}>Retry rename</button></p>}
     {contextFailure && <p role="alert">{contextFailure}{" "}
       <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry profile check</button></p>}
+    {lineEditRecovery.kind === "unavailable" && <p role="alert" className="error">Saved line edit recovery is unavailable.{" "}
+      <button onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>}
     {pendingEdit && <p role="status">Save confirmation pending for {pendingEdit.name}.{" "}
       <button disabled={busy} onClick={retryLineEdit}>Retry save</button></p>}
     {selectedBook ? <>
       <div className="controls">
         <button disabled={renameBusy} onClick={() => browseRepertoire(null)}>All repertoires</button>
-        {!rename && <button disabled={Boolean(pendingRename)} onClick={() => beginRename(selectedBook)}>Rename</button>}
+        {!rename && <button disabled={renameBlocked} onClick={() => beginRename(selectedBook)}>Rename</button>}
       </div>
       <h2>{selectedBook.example_line} <small>{selectedBook.color === "white" ? "White" : "Black"}</small></h2>
       {renameForm}
@@ -473,7 +481,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
         <button aria-pressed={opening?.id === line.id}
           onClick={() => { cancelSource();  setError(""); focusReplay.current = opening?.id !== line.id; setOpening(line); setPly(0); }}>
           {line.name}</button>
-        <button disabled={Boolean(pendingEdit)} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
+        <button disabled={lineEditBlocked} aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button>
         <LinePreview route={line.route} />
       </li>)}</ul>
       <More list={list} />
@@ -484,7 +492,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
         {rename && choiceKey(rename.entry) === choiceKey(entry) ? renameForm : <div className="controls">
           <button disabled={renameBusy} aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
             onClick={() => browseRepertoire(entry)}>Browse moves</button>
-          <button disabled={renameBusy || Boolean(pendingRename)} aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
+          <button disabled={renameBusy || renameBlocked} aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
             onClick={() => beginRename(entry)}>Rename</button>
         </div>}
       </li>)}</ul>
@@ -530,7 +538,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly}
             controlsTarget={controlsTarget}>
             <div className="controls">
-              <button className="primary" disabled={Boolean(pendingEdit)} onClick={() => openEditor(opening)}>Edit line</button>
+              <button className="primary" disabled={lineEditBlocked} onClick={() => openEditor(opening)}>Edit line</button>
               {creating ? <button onClick={() => {
                 setOpening(null);
                 setDraftPaused(false);

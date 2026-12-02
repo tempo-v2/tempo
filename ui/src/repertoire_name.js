@@ -1,4 +1,5 @@
-import { useSyncExternalStore } from "react";
+import { useCallback } from "react";
+import { useOpeningJournal } from "./opening_journal.js";
 import { api } from "./api.js";
 
 export function repertoirePath({ id, color }) {
@@ -8,18 +9,20 @@ export function repertoirePath({ id, color }) {
 const event = "tempo-repertoire-rename";
 const keyFor = dataset => event + ":" + dataset;
 
-function watch(refresh) {
-  window.addEventListener("storage", refresh);
-  window.addEventListener(event, refresh);
-  return () => {
-    window.removeEventListener("storage", refresh);
-    window.removeEventListener(event, refresh);
-  };
+export function usePendingRename(dataset) {
+  const valid = useCallback(entry => {
+    const command = entry?.command;
+    return typeof entry?.id === "string" && entry.id.length > 0 &&
+      ["white", "black"].includes(entry.color) && command?.dataset === dataset &&
+      typeof command.request === "string" && /^[a-f0-9]{32}$/.test(command.request) &&
+      Number.isSafeInteger(command.revision) && command.revision >= 0 &&
+      typeof command.name === "string" && command.name.trim().length > 0;
+  }, [dataset]);
+  return useOpeningJournal(dataset ? keyFor(dataset) : null, event, valid);
 }
 
-export function usePendingRename(dataset) {
-  const entry = useSyncExternalStore(watch, () => dataset ? localStorage.getItem(keyFor(dataset)) : null);
-  return entry && JSON.parse(entry);
+export function checkRenameRecovery() {
+  window.dispatchEvent(new Event(event));
 }
 
 export async function deliverRename(entry) {
@@ -28,7 +31,7 @@ export async function deliverRename(entry) {
   const serialized = JSON.stringify(entry);
   await navigator.locks.request(key, () => {
     const existing = localStorage.getItem(key);
-    if (existing && existing !== serialized) throw new Error("Retry the pending rename first.");
+    if (existing !== null && existing !== serialized) throw new Error("Retry the pending rename first.");
     localStorage.setItem(key, serialized);
     window.dispatchEvent(new Event(event));
   });

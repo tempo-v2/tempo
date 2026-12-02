@@ -381,6 +381,68 @@ print('null')`, [black.id]);
         assert.ok(!forbidden.includes("/api/openings"));
         assert.deepEqual(commands, []);
         assert.deepEqual(snapshot(database), before);
+
+        await button(page, "All repertoires").click();
+        await button(page, "Create a line").click();
+        await move(page, "d2d4", mobile);
+        await page.getByLabel("Opening name (required)").fill("New repertoire during rename");
+        await button(page, "Rename Italian repertoire (white)").click();
+        await page.getByLabel("Repertoire name").fill("Current Italian name");
+        const pageCaptured = Promise.withResolvers();
+        const releasePage = Promise.withResolvers();
+        await page.route("**/api/openings/repertoires", async request => {
+          const response = await request.fetch();
+          const rows = await response.json();
+          pageCaptured.resolve(rows);
+          await releasePage.promise;
+          await request.fulfill({ response });
+        }, { times: 1 });
+        await button(page, "Save opening").click();
+        const captureTimeout = setTimeout(() =>
+          pageCaptured.reject(Error("The post-save repertoire page did not start")), 8000);
+        try {
+          const olderPage = await pageCaptured.promise;
+          assert.equal(olderPage.find(entry => entry.id === white.id).name_revision, 3);
+          await button(page, "Save name").click();
+          await page.getByText("Repertoire renamed to “Current Italian name”.").waitFor();
+        } finally {
+          clearTimeout(captureTimeout);
+          releasePage.resolve();
+        }
+        await button(page, "Browse moves in New repertoire during rename (white)").waitFor();
+        assert.equal(await button(page, "Browse moves in Current Italian name (white)").count(), 1,
+          "The earlier repertoire page must not overwrite an accepted rename");
+        assert.equal((await api(scoped)).name_revision, 4);
+
+        const journals = [
+          ["tempo-repertoire-rename:" + delivered[0].dataset, "{"],
+          ["tempo-line-edit:" + delivered[0].dataset, JSON.stringify({ name: "Missing command" })],
+        ];
+        await page.evaluate(([key, value]) => localStorage.setItem(key, value), journals[1]);
+        await page.reload();
+        await button(page, "Openings").click();
+        await page.getByText("Saved line edit recovery is unavailable.").waitFor();
+        await button(page, "Rename Current Italian name (white)").click();
+        await page.getByLabel("Repertoire name").fill("Replayed Italian name");
+        await button(page, "Save name").click();
+        await page.getByText("Repertoire renamed to “Replayed Italian name”.").waitFor();
+        assert.equal((await api(scoped)).name_revision, 5,
+          "Line edit recovery cannot block a rename acceptance");
+        await page.evaluate(([key, value]) => localStorage.setItem(key, value), journals[0]);
+        await page.reload();
+        await button(page, "Openings").click();
+        await page.getByText("Repertoire rename recovery is unavailable.").waitFor();
+        await page.getByText("Saved line edit recovery is unavailable.").waitFor();
+        await button(page, "Check rename recovery again").click();
+        await button(page, "Check line edit recovery again").click();
+        assert.ok(await button(page, "Rename Replayed Italian name (white)").isDisabled());
+        await button(page, "Browse moves in Replayed Italian name (white)").click();
+        await button(page, "Context qualification").click();
+        await button(page, "Next move").click();
+        await page.getByText("Position 1 of " + route.length, { exact: true }).waitFor();
+        assert.ok(await button(page, "Edit line Context qualification").isDisabled());
+        assert.deepEqual(await page.evaluate(entries => entries.map(([key]) => localStorage.getItem(key)), journals),
+          journals.map(([, value]) => value), "Both original recovery entries remain intact");
         assert.deepEqual(faults, []);
         return;
       }
@@ -507,11 +569,20 @@ print('null')`, [black.id]);
         }
         await page.getByText(originalPrompt, { exact: true }).waitFor();
         assert.deepEqual(forbidden, [], "Studying a line never loads the editor's sources");
+        const journalKey = "tempo-line-edit:" + original.dataset;
+        if (name === "study-edit") await page.evaluate(key => localStorage.setItem(key, "{"), journalKey);
         await button(page, "Edit repertoire move").click();
         await page.getByRole("heading", { name: "Edit line", exact: true }).waitFor();
         await page.getByLabel("Line moves").waitFor();
         await sameBoard(page, position(route, 6));
+        if (name === "study-edit") {
+          await page.getByText("Saved line edit recovery is unavailable.").waitFor();
+          await move(page, "d2d3", false);
+          assert.ok(await button(page, "Save and return to Study").isDisabled());
+          assert.equal(await page.evaluate(key => localStorage.getItem(key), journalKey), "{");
+        }
         await button(page, "Cancel").click();
+        if (name === "study-edit") await page.evaluate(key => localStorage.removeItem(key), journalKey);
         await page.getByText(originalPrompt, { exact: true }).waitFor();
         assert.deepEqual((await api(bookPath + "/lines"))[0], original);
         await button(page, "Edit repertoire move").click();

@@ -39,9 +39,13 @@ saved display name on their next read.
   repertoire is selected. The selected repertoire and page cursor identify the
   read. New authoring and accepted edits invalidate affected lists; rename
   acceptance updates the displayed name from the result and a recovered
-  receipt triggers an addressed name refresh. Disposable reads cancel on hide, query
-  change or unmount and have no polling. Pending name saves retain the exact
-  request in the current browser profile until a conclusive response.
+  receipt triggers an addressed name refresh. An older page response preserves
+  a newer name revision for the same repertoire and color. Disposable reads
+  cancel on hide, query change or unmount and have no polling. Pending name
+  saves retain the exact request in the current browser profile until a
+  conclusive response. Unreadable journal data is retained, and the affected
+  rename or line edit reports unavailable with an explicit recheck. Browsing
+  and other commands have their own state.
 - The browser's all-lines list and its unscoped production GET are removed.
   The existing addressed line editor and Replay are the mounted consumers.
   The Games miss command verifies repertoire identity and color without
