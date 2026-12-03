@@ -17,6 +17,13 @@ pub struct PublishedExercise {
     key: String,
     version: String,
     route: Route,
+    branches: Vec<Branch>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Branch {
+    pub moves: Vec<String>,
+    pub endings: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +74,7 @@ impl PublishedExercise {
             key,
             version,
             route,
+            branches: Vec::new(),
         })
     }
 
@@ -85,6 +93,49 @@ impl PublishedExercise {
             "Historical pack cards enroll through first play"
         );
         Ok(format!("full-line:{}", chess::id(&[&self.key])))
+    }
+
+    pub fn with_branches(mut self, branches: Vec<Branch>) -> Result<Self> {
+        ensure!(
+            branches.len() <= 256
+                && branches
+                    .first()
+                    .is_some_and(|branch| branch.moves == self.route.moves),
+            "Invalid solution branches"
+        );
+        let mut starts = std::collections::HashSet::new();
+        for branch in &branches {
+            ensure!(
+                matches!(branch.moves.len(), 1 | 3 | 5 | 7)
+                    && starts.insert(&branch.moves[0])
+                    && branch.endings.len() <= 8
+                    && (branch.moves.len() > 1 || branch.endings.is_empty()),
+                "Invalid branch moves"
+            );
+            let route = Route {
+                fen: self.route.fen.clone(),
+                moves: branch.moves.clone(),
+            };
+            chess::validate_solver_route(route.clone())?;
+            let board = chess::board_at(&route, route.moves.len() - 1)?;
+            for ending in &branch.endings {
+                let movement = chess::parse_move(&board, ending)?;
+                ensure!(
+                    chess::uci(movement) == *ending && movement.is_capture(),
+                    "Invalid payoff move"
+                );
+            }
+        }
+        ensure!(
+            serde_json::to_vec(&branches)?.len() <= 64 * 1024,
+            "Solution branches exceed storage limit"
+        );
+        self.branches = branches;
+        Ok(self)
+    }
+
+    pub fn branches(&self) -> &[Branch] {
+        &self.branches
     }
 
     pub fn key(&self) -> &str {
@@ -130,6 +181,8 @@ pub struct View {
     pub last_move: Option<String>,
     pub result: Option<Outcome>,
     pub solution: Option<Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payoff: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -148,19 +201,44 @@ pub struct Step {
     pub ply: usize,
     pub rating: Option<Rating>,
     pub final_move: Option<String>,
+    pub branch: Option<String>,
 }
 
-pub fn advance(route: &Route, ply: usize, action: &AnswerAction) -> Result<Step> {
+pub fn advance(
+    route: &Route,
+    branches: &[Branch],
+    pinned: Option<&str>,
+    ply: usize,
+    action: &AnswerAction,
+) -> Result<Step> {
     use chess::PuzzleMove;
-    let (ply, rating, final_move) = match chess::score_puzzle_move(route, ply, action.played())? {
-        PuzzleMove::Illegal => return Err(Conflict::IllegalMove.into()),
-        PuzzleMove::Again => (ply, Some(Rating::Again), None),
-        PuzzleMove::Continue { ply } => (ply, None, None),
-        PuzzleMove::Solved { ply, alternate } => (ply, Some(Rating::Good), alternate),
+    let root = if ply == 0 { action.played() } else { pinned };
+    let selected = root.and_then(|root| {
+        branches
+            .iter()
+            .find(|line| line.moves.first().is_some_and(|movement| movement == root))
+    });
+    let alternate_route;
+    let (route, endings) = if let Some(line) = selected {
+        alternate_route = Route {
+            fen: route.fen.clone(),
+            moves: line.moves.clone(),
+        };
+        (&alternate_route, line.endings.as_slice())
+    } else {
+        (route, &[][..])
     };
+    let (ply, rating, final_move) =
+        match chess::score_puzzle_move_with_endings(route, ply, action.played(), endings)? {
+            PuzzleMove::Illegal => return Err(Conflict::IllegalMove.into()),
+            PuzzleMove::Again => (ply, Some(Rating::Again), None),
+            PuzzleMove::Continue { ply } => (ply, None, None),
+            PuzzleMove::Solved { ply, alternate } => (ply, Some(Rating::Good), alternate),
+        };
     Ok(Step {
         ply,
         rating,
         final_move,
+        branch: selected.and(root).map(str::to_owned),
     })
 }

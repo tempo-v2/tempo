@@ -19,6 +19,9 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    check_boundary capture_publication::tests::pictured_forks_account_for_counterplay_and_prefer_a_clean_direct_capture
+    check_boundary review::tests::issued_branch_finishes_only_at_its_payoff_and_replays
+    check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots

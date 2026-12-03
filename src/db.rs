@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 55;
+pub(crate) const SCHEMA: i32 = 56;
 const GAME_ARCHIVE_BASIS: &str = include_str!("game_archive_basis.sql");
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
@@ -79,7 +79,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..55).contains(&version), "Unsupported test predecessor");
+        ensure!((34..56).contains(&version), "Unsupported test predecessor");
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
@@ -214,6 +214,10 @@ impl Database {
         if version >= 55 {
             db.execute_batch(GAME_ARCHIVE_BASIS)?;
         }
+        if version >= 56 {
+            db.execute_batch(include_str!("fork_solutions.sql"))?;
+            db.execute_batch(include_str!("position_notes.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -252,6 +256,7 @@ impl Database {
             if version < 13 {
                 tx.execute_batch(include_str!("lichess_start_revision.sql"))?;
             }
+            tx.execute_batch(include_str!("fork_solutions.sql"))?;
             if version < 14 {
                 tx.execute_batch(include_str!("card_availability.sql"))?;
                 tx.execute_batch(include_str!("tactic_qualification.sql"))?;
@@ -390,7 +395,10 @@ impl Database {
             if version < 54 {
                 upgrade_issued_repertoire_labels(&tx)?;
             }
-            tx.execute_batch(GAME_ARCHIVE_BASIS)?;
+            if version < 55 {
+                tx.execute_batch(GAME_ARCHIVE_BASIS)?;
+            }
+            upgrade_fork_payoffs_and_notes(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -426,6 +434,7 @@ impl Database {
         tx.execute_batch(include_str!("detectors.sql"))?;
         tx.execute_batch(include_str!("lichess_packs.sql"))?;
         tx.execute_batch(include_str!("lichess_start_revision.sql"))?;
+        tx.execute_batch(include_str!("fork_solutions.sql"))?;
         tx.execute_batch(include_str!("card_availability.sql"))?;
         tx.execute_batch(include_str!("tactic_qualification.sql"))?;
         tx.execute_batch(include_str!("opening_replacement.sql"))?;
@@ -478,6 +487,7 @@ impl Database {
         tx.execute_batch(STUDY_REPERTOIRE_LABELS)?;
         upgrade_issued_repertoire_labels(&tx)?;
         tx.execute_batch(GAME_ARCHIVE_BASIS)?;
+        upgrade_fork_payoffs_and_notes(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -502,6 +512,11 @@ impl Database {
 fn upgrade_study_order_grade(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("study_order_grade.sql"))?;
     Ok(())
+}
+
+fn upgrade_fork_payoffs_and_notes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("position_notes.sql"))?;
+    crate::capture_publication::upgrade_fork_solutions(tx)
 }
 
 fn upgrade_qualified_game_forks(db: &Connection) -> Result<()> {

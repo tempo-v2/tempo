@@ -1260,10 +1260,30 @@ fn tactic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tactic> {
     })
 }
 
+/// The recorded occurrence supplied by the publisher of this catalog card.
+pub(crate) fn tactic_origin(db: &Connection, card: &str) -> Result<Option<(String, usize)>> {
+    Ok(db.query_row(
+        "SELECT game_id,game_ply FROM tactics WHERE id=?1 AND game_id IS NOT NULL AND game_ply IS NOT NULL",
+        [card],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
+}
+
 pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
-    let mut q = db.prepare(&format!(
-        "SELECT {TACTIC_FIELDS} FROM tactics WHERE id>?1 AND retired=0 ORDER BY id LIMIT 100"
-    ))?;
+    let mut q = db.prepare(
+        "WITH page AS MATERIALIZED (
+             SELECT id,name,route,game_id,game_ply,source_url
+             FROM tactics WHERE id>?1 AND retired=0 ORDER BY id LIMIT 100
+         )
+         SELECT page.id,page.name,
+                CASE WHEN v.fen IS NULL THEN page.route
+                     ELSE json_object('fen',v.fen,'moves',json(v.moves)) END,
+                page.game_id,page.game_ply,page.source_url
+         FROM page
+         LEFT JOIN lichess_cards b ON b.card=page.id
+         LEFT JOIN lichess_versions v ON v.puzzle=b.puzzle AND v.version=b.version
+         ORDER BY page.id",
+    )?;
     Ok(q.query_map([after], tactic_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -1497,35 +1517,36 @@ pub enum GameTacticQualification {
 }
 
 /// Discovery always preserves an occupied occurrence, including a retired card.
-pub fn discover_game_tactic(
-    db: &Connection,
-    game: &str,
-    ply: usize,
-    fen: &str,
-    played: &str,
-    answer: &str,
-    label: &str,
-) -> Result<bool> {
-    if db.query_row(
+pub fn occupied_game_tactic(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2)",
         params![game, ply],
-        |row| row.get::<_, bool>(0),
-    )? {
+        |row| row.get(0),
+    )?)
+}
+
+pub fn discover_game_tactic(
+    db: &rusqlite::Transaction<'_>,
+    game: &str,
+    ply: usize,
+    played: &str,
+    exercise: &crate::full_line::PublishedExercise,
+    label: &str,
+) -> Result<bool> {
+    if occupied_game_tactic(db, game, ply)? {
         return Ok(false);
     }
-    let route = Route {
-        fen: fen.to_owned(),
-        moves: vec![answer.to_owned()],
-    };
+    let route = exercise.route();
     let plan = prepare_tactic(TacticInput {
         name: label,
-        route: &route,
-        answers: &route.moves,
+        route,
+        answers: &route.moves[..1],
         source: Some((game, ply, played)),
     })?;
     let id = apply_tactic(db, &plan)?;
     db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
     db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
+    crate::full_line_store::bind_existing_card(db, exercise, &id)?;
     Ok(true)
 }
 

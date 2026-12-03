@@ -176,7 +176,12 @@ pub enum PuzzleMove {
     },
 }
 
-pub fn score_puzzle_move(route: &Route, ply: usize, played: Option<&str>) -> Result<PuzzleMove> {
+pub fn score_puzzle_move_with_endings(
+    route: &Route,
+    ply: usize,
+    played: Option<&str>,
+    endings: &[String],
+) -> Result<PuzzleMove> {
     let board = board_at(route, ply)?;
     let expected = parse_move(
         &board,
@@ -201,6 +206,12 @@ pub fn score_puzzle_move(route: &Route, ply: usize, played: Option<&str>) -> Res
             }
         } else {
             PuzzleMove::Continue { ply: next }
+        });
+    }
+    if ply + 1 == route.moves.len() && endings.iter().any(|ending| ending == submitted) {
+        return Ok(PuzzleMove::Solved {
+            ply: ply + 1,
+            alternate: Some(uci(played)),
         });
     }
     if ply + 1 == route.moves.len()

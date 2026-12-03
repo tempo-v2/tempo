@@ -332,6 +332,21 @@ pub fn book_game(db: &Connection, id: &str) -> Result<(Mainline, Color)> {
     Ok((Mainline::decode(&ir)?, color(&learner)?))
 }
 
+/// Determine whether the addressed canonical game contains the recorded move.
+pub(crate) fn has_archived_move(db: &Connection, id: &str, ply: usize) -> Result<bool> {
+    let payload: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT game_ir FROM games WHERE id=?1 AND octet_length(game_ir)<=?2",
+            params![id, Mainline::MAX_ENCODED_BYTES],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match payload {
+        Some(payload) => Ok(Mainline::decode(&payload)?.has_move(ply)),
+        None => Ok(false),
+    }
+}
+
 pub fn archived_learner_color(db: &Connection, id: &str) -> Result<Option<String>> {
     Ok(db
         .query_row("SELECT learner_color FROM games WHERE id=?1", [id], |row| {

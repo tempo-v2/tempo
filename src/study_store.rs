@@ -68,6 +68,16 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
     .transpose()
 }
 
+/// Project only the catalog address of an accepted ordinary tactic review.
+pub(crate) fn answered_tactic(db: &Connection, attempt: i64) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT a.card_id FROM attempts a JOIN cards c ON c.id=a.card_id
+         WHERE a.id=?1 AND a.assessment_kind='review' AND a.result IS NOT NULL AND c.kind='tactic'",
+        [attempt],
+        |row| row.get(0),
+    ).optional()?)
+}
+
 pub(crate) fn state(db: &Connection) -> Result<Option<i64>> {
     Ok(db.query_row("SELECT active FROM study", [], |r| r.get(0))?)
 }

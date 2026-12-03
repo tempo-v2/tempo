@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+
+async function loadExport(path) {
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
+    entryPoints: [path], bundle: true, platform: "node", format: "cjs",
+    external: ["react", "react-dom"], write: false, loader: { ".svg": "dataurl" },
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  return module.exports;
+}
+
+test("Study notes recover the same save at the original game ply and reopen in Games", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
+  const storage = new Map();
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true,
+    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key) },
+  });
+  const root = createRoot(document.querySelector("main"));
+  const edits = [];
+  const original = { game: "original/game", ply: 29, revision: 0, text: "" };
+  const payload = { dataset: "dataset", request: "a".repeat(32), revision: 0, text: "Qxd4 wins the knight immediately." };
+  let committed = original;
+  let deliverings = 0;
+  try {
+    const { PositionNote } = await loadExport("src/position_note.jsx");
+    const key = `tempo.position-note:${JSON.stringify(["dataset", "original/game", 29])}`;
+    const study = { dataset: "dataset", attempt: 2 };
+    sessionStorage.setItem(key, JSON.stringify(payload));
+    t.mock.method(globalThis, "fetch", async (path, init) => {
+      const expected = "/api/games/archive/original%2Fgame/notes/29";
+      if (init?.method === "POST") {
+        assert.equal(path, expected);
+        const body = JSON.parse(init.body);
+        edits.push(body);
+        if (body.request !== payload.request && body.revision !== committed.revision) {
+          return Response.json({ code: "note_conflict" }, { status: 409 });
+        }
+        committed = { ...original, text: body.text, revision: body.revision + 1 };
+        if (!deliverings++) throw new Error("Lost response");
+        return Response.json(committed);
+      }
+      assert.ok(["/api/study/notes/2?dataset=dataset", expected + "?dataset=dataset"].includes(path), path);
+      return Response.json(committed);
+    });
+    const render = address => act(async () => {
+      root.render(address ? createElement(PositionNote, { key: address.attempt ?? address.game, address, onClose() {} }) : null);
+    });
+    const submit = () => act(async () => {
+      document.querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await render(study);
+
+    assert.equal(document.querySelector("textarea").defaultValue, payload.text);
+    await submit();
+    assert.equal(document.querySelector('[role="alert"]').textContent, "Lost response");
+    assert.equal(sessionStorage.getItem(key), JSON.stringify(payload));
+    await render(null);
+    await render(study);
+    await submit();
+    assert.deepEqual(edits, [payload, payload]);
+    assert.equal(sessionStorage.getItem(key), null);
+    assert.equal(document.querySelector('[role="status"]').textContent, "Note saved.");
+    const game = { dataset: "dataset", game: original.game, ply: original.ply };
+    await render(game);
+    assert.equal(document.querySelector("textarea").defaultValue, payload.text);
+
+    const draft = "Check the countercapture on f6.";
+    await render(null);
+    sessionStorage.setItem(key, JSON.stringify({ ...payload, request: "b".repeat(32), revision: 1, text: draft }));
+    committed = { ...committed, revision: 2, text: "Another tab edited this note." };
+    await render(game);
+    await submit();
+    assert.match(document.querySelector('[role="alert"]').textContent, /has changed/);
+    const refresh = [...document.querySelectorAll("button")].find(button => button.textContent === "Load latest version");
+    await act(async () => refresh.click());
+    assert.equal(document.querySelector("textarea").defaultValue, draft);
+    await submit();
+    assert.equal(edits.at(-1).revision, 2);
+    assert.equal(edits.at(-1).text, draft);
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "sessionStorage"]) delete globalThis[key];
+  }
+});
+
+test("fork feedback names the actual payoff and keeps it out of blind moves", async () => {
+  globalThis.window = { matchMedia: () => ({ matches: true }) };
+  try {
+    const { payoffDescription, decodePuzzle } = await loadExport("src/puzzle_play.jsx");
+    const fen = "r4rk1/pp3ppp/4pn2/2Pp2P1/N2n4/1P3P2/1P1K3P/R4B1R b - - 0 17";
+    assert.deepEqual(payoffDescription({ fen, moves: ["d4f3", "d2c3", "f3g5"] }),
+      { notation: "…Nxf3+ Kc3 Nxg5", payoff: "Nxg5 takes the second pawn." });
+    const blind = { play: 9, step: 0, puzzle: "fork", dataset: "dataset", mode: "study", color: "black",
+      fen, legal: ["d4f3"], last_move: null, result: null, solution: null, payoff: true };
+    assert.throws(() => decodePuzzle(blind, "study"), /incomplete/);
+  } finally {
+    delete globalThis.window;
+  }
+});
