@@ -163,14 +163,16 @@ test("mounted Study continues grading after a failed Mark", async t => {
   }
 });
 
-test("recovering a tactic replacement never displays its saved PGN", async t => {
+test("a recovered tactic replacement keeps its exact draft through disclosure without displaying its PGN", async t => {
   const { parseHTML } = await import("linkedom");
   const { act, createElement } = await import("react");
   const { createRoot } = await import("react-dom/client");
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
-  const fakeGlobals = { window, document, IS_REACT_ACT_ENVIRONMENT: true };
+  const cleared = [];
+  const fakeGlobals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    clearTestDraft: command => cleared.push(command.request) };
   const previous = Object.fromEntries(Object.keys(fakeGlobals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, fakeGlobals);
   const target = { dataset: "test-dataset", card: "old-puzzle", version: "original" };
@@ -188,11 +190,11 @@ test("recovering a tactic replacement never displays its saved PGN", async t => 
           resolveDir: uiDir,
           contents: `export * from "./src/answer-journal.js";
             export const saveCardAction = async () => {};
-            export const acknowledgeCardAction = async () => {};
-            export const pendingCardAction = async () => ({
+            export const acknowledgeCardAction = async command => globalThis.clearTestDraft(command);
+            export const pendingCardAction = async (_, scope) => scope === "manage" ? ({
               dataset: ${JSON.stringify(target.dataset)}, request: "recovered-request",
               action: { kind: "replace_tactic", target: ${JSON.stringify(target)}, name: "Saved draft", pgn: ${JSON.stringify(draft)} },
-            });`,
+            }) : null;`,
         }));
       },
     }],
@@ -200,24 +202,51 @@ test("recovering a tactic replacement never displays its saved PGN", async t => 
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
   const requests = [];
-  t.mock.method(globalThis, "fetch", async path => {
+  const replacementPosts = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
     requests.push(url.pathname);
+    const body = JSON.parse(options.body);
+    if (url.pathname === "/api/study/card-action") {
+      assert.equal(body.action.kind, "open_authoring");
+      assert.equal(body.action.authorization, "authoring-token");
+      return Response.json({ kind: "editor" });
+    }
     assert.equal(url.pathname, "/api/tactics/replace");
-    return Response.json({ code: "capture_setup_mismatch", error: "The solver would play e4 e5." }, { status: 503 });
+    replacementPosts.push(body);
+    if (replacementPosts.length === 1) {
+      return Response.json({ code: "capture_setup_mismatch", error: "The solver would play e4 e5." }, { status: 503 });
+    }
+    if (replacementPosts.length === 2) {
+      return Response.json({ code: "card_answer_hidden", error: "End the active exercise to continue.",
+        activity: { kind: "tactic", attempt: 2 }, authorization: "authoring-token" }, { status: 409 });
+    }
+    return Response.json({ kind: "replaced" });
   });
   const root = createRoot(document.querySelector("main"));
+  const button = name => [...document.querySelectorAll("button")].find(element => element.textContent === name);
+  const click = name => act(async () => { button(name).dispatchEvent(new window.Event("click", { bubbles: true })); });
+  let saved = 0;
   try {
-    await act(async () => { root.render(createElement(module.exports.PersonalTacticEditor, { target })); });
+    await act(async () => { root.render(createElement(module.exports.PersonalTacticEditor, { target, onSaved: () => saved++ })); });
     assert.deepEqual(requests, [], "retrying a saved change does not need a route read");
     assert.equal(document.querySelector("textarea"), null);
     assert.doesNotMatch(document.querySelector("main").textContent, /e4 e5/);
-    const buttons = [...document.querySelectorAll("button")].map(button => button.textContent);
-    assert.ok(buttons.includes("Retry saved change"));
-    assert.ok(!buttons.includes("End exercise and open editor"));
-    const retry = [...document.querySelectorAll("button")].find(button => button.textContent === "Retry saved change");
-    await act(async () => { retry.dispatchEvent(new window.Event("click", { bubbles: true })); });
+    assert.ok(button("Retry saved change"));
+    assert.ok(!button("End exercise and open editor"));
+    await click("Retry saved change");
     assert.deepEqual(requests, ["/api/tactics/replace"]);
+    assert.doesNotMatch(document.querySelector("main").textContent, /e4 e5/);
+    await click("Retry saved change");
+    assert.deepEqual(cleared, [], "the unaccepted draft remains in the journal during disclosure");
+    await click("End exercise and open editor");
+    await click("Retry saved change");
+    assert.deepEqual(requests, ["/api/tactics/replace", "/api/tactics/replace", "/api/study/card-action", "/api/tactics/replace"]);
+    assert.equal(replacementPosts[0].pgn, draft);
+    assert.deepEqual(replacementPosts, Array(3).fill(replacementPosts[0]));
+    assert.equal(cleared.filter(request => request === "recovered-request").length, 1);
+    assert.equal(saved, 1);
+    assert.equal(document.querySelector("textarea"), null);
     assert.doesNotMatch(document.querySelector("main").textContent, /e4 e5/);
   } finally {
     await act(async () => { root.unmount(); });

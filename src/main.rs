@@ -2081,6 +2081,7 @@ mod preview_tests {
         let version = card_revision::tactic_version(Some(&published), "");
         study_marks::mark(&tx, &puzzle.id, &version)?;
         tx.execute("INSERT INTO learning VALUES (?1,1,5,10,20)", [&puzzle.id])?;
+        study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
         tx.commit()?;
 
         let app = Arc::new(Runtime::new(
@@ -2103,6 +2104,25 @@ mod preview_tests {
                 "name":"  New title  ","pgn":"1. e4 *",
                 "target":{"card":puzzle.id,"version":version},
             });
+            let mut other = input.clone();
+            other["pgn"] = json!("1. d4 *");
+            let matching = post(&input).await?;
+            let different = post(&other).await?;
+            assert_eq!(matching.status(), StatusCode::CONFLICT);
+            assert_eq!(different.status(), matching.status());
+            let blind = matching.json::<Value>().await?;
+            assert_eq!(blind["code"], "card_answer_hidden");
+            assert_eq!(different.json::<Value>().await?, blind);
+            client
+                .post(format!("http://127.0.0.1:{port}/api/study/card-action"))
+                .json(&json!({
+                    "dataset":dataset,"request":"80101c99-a004-48b3-8063-60d14daf1a04",
+                    "action":{"kind":"open_authoring","target":input["target"],
+                        "activity":blind["activity"],"authorization":blind["authorization"]},
+                }))
+                .send()
+                .await?
+                .error_for_status()?;
             let first = post(&input)
                 .await?
                 .error_for_status()?
@@ -2163,7 +2183,7 @@ mod preview_tests {
                     [],
                     |row| row.get::<_, i64>(0)
                 )?,
-                1
+                2
             );
             Ok(())
         }

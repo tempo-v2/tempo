@@ -742,6 +742,8 @@ impl TacticEdit {
             item.kind == "tactic" && item.editable,
             Rejected::Unavailable
         );
+        let route = route_for(db, &item)?;
+        check_disclosure(db, &self.target, "authoring", [&route], &|| false)?;
         let parsed = tactic_import::parse(
             tactic_import::Input {
                 name: Some(self.name),
@@ -755,7 +757,6 @@ impl TacticEdit {
             false,
         )
         .map_err(tactic_import::Rejection::invalid)?;
-        let route = route_for(db, &item)?;
         let change = match parsed.title_for_unchanged_route(&route) {
             Some(name) => TacticEditChange::Rename {
                 name: name.to_owned(),

@@ -62,7 +62,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
       if (mounted.current) {
         setIssue(!detail && /^capture_/.test(error.code ?? "")
           ? new Error("Tempo could not verify the saved replacement.") : error);
-        if ([400, 404, 409, 422].includes(error.status)) {
+        if (error.code !== "card_answer_hidden" && [400, 404, 409, 422].includes(error.status)) {
           setAttempt(null);
           if (!detail) setReload(value => value + 1);
         }
@@ -78,7 +78,10 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
     setPending(true);
     try {
       await authorizeCardEditor(target, issue);
-      if (mounted.current) { setIssue(null); setReload(value => value + 1); }
+      if (mounted.current) {
+        setIssue(null);
+        if (!detail && !attempt) setReload(value => value + 1);
+      }
     } catch (error) {
       if (mounted.current) setIssue(error);
     } finally {
@@ -89,9 +92,9 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
   return <section aria-label="Edit personal puzzle">
     <h1>Edit puzzle</h1>
     {detail && <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={[]} />}
-    {issue && <p role="alert">{issue.message} {!detail && (issue.code === "card_answer_hidden"
+    {issue && <p role="alert">{issue.message} {issue.code === "card_answer_hidden"
       ? <button disabled={pending} onClick={unlock}>End exercise and open editor</button>
-      : <button onClick={() => { setIssue(null); setReload(value => value + 1); }}>Retry load</button>)}</p>}
+      : !detail && <button onClick={() => { setIssue(null); setReload(value => value + 1); }}>Retry load</button>}</p>}
     {!detail && !attempt && !issue && <p role="status">Loading puzzle…</p>}
     {attempt && !detail && <button disabled={pending} onClick={save}>Retry saved change</button>}
     {detail && <form onSubmit={save}>

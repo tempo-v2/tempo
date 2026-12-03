@@ -32,14 +32,15 @@ export function deliverCardAction(command) {
     }
     if (known) await clearAccepted(key, known);
     await saveCardAction(command);
+    const replacement = command.action.kind === "replace_tactic";
     let receipt;
     try {
-      const replacement = command.action.kind === "replace_tactic";
       const { target, name, pgn } = command.action;
       const input = replacement ? { dataset: command.dataset, request: command.request, target, name, pgn } : command;
       receipt = await api(replacement ? "tactics/replace" : "study/card-action", input, undefined, { requireJson: true });
     } catch (error) {
-      if ([400, 404, 409, 422].includes(error.status)) await acknowledgeCardAction(command).catch(() => {});
+      const needsDisclosure = replacement && error.code === "card_answer_hidden";
+      if (!needsDisclosure && [400, 404, 409, 422].includes(error.status)) await acknowledgeCardAction(command).catch(() => {});
       throw error;
     }
     const entry = { command, receipt };
