@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { build } from "esbuild";
 
-test("a known Bury receipt survives journal cleanup failure and is never reposted", async t => {
+test("card delivery retains a known Bury receipt and clears an oversized draft", async t => {
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
     entryPoints: ["src/study_card_actions.js"],
@@ -41,8 +41,9 @@ test("a known Bury receipt survives journal cleanup failure and is never reposte
   };
   const requests = [];
   t.mock.method(globalThis, "fetch", async (path, options) => {
-    assert.equal(path, "/api/study/card-action");
     requests.push(JSON.parse(options.body));
+    if (path === "/api/tactics/replace") return Response.json({ error: "Payload too large" }, { status: 413 });
+    assert.equal(path, "/api/study/card-action");
     return Response.json({ kind: "buried", until: "2026-12-04" });
   });
   const module = { exports: {} };
@@ -59,6 +60,11 @@ test("a known Bury receipt survives journal cleanup failure and is never reposte
     await Promise.resolve();
     assert.equal(pending, undefined);
     assert.deepEqual(requests, [command]);
+    const oversized = { dataset: "fixture", request: "oversized", action: {
+      kind: "replace_tactic", target: { card: "puzzle", version: "saved" }, name: "Puzzle", pgn: "Large PGN",
+    } };
+    await assert.rejects(deliverCardAction(oversized), { status: 413 });
+    assert.equal(pending, undefined, "the editor can journal a corrected command after an oversized draft is rejected");
   } finally {
     delete globalThis.testCardJournal;
   }
@@ -163,9 +169,9 @@ test("mounted Study continues grading after a failed Mark", async t => {
   }
 });
 
-test("a recovered tactic replacement keeps its exact draft through disclosure without displaying its PGN", async t => {
+test("Marked cards resumes a recovered tactic replacement through its editor without displaying the draft", async t => {
   const { parseHTML } = await import("linkedom");
-  const { act, createElement } = await import("react");
+  const { act, createElement, useState } = await import("react");
   const { createRoot } = await import("react-dom/client");
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
@@ -178,7 +184,9 @@ test("a recovered tactic replacement keeps its exact draft through disclosure wi
   const target = { dataset: "test-dataset", card: "old-puzzle", version: "original" };
   const draft = "1. e4 e5 2. Nf3";
   const { outputFiles: [bundle] } = await build({
-    absWorkingDir: uiDir, entryPoints: ["src/card_editors.jsx"], bundle: true,
+    absWorkingDir: uiDir,
+    stdin: { contents: `export { MarkedCards } from "./src/marked_cards.jsx";
+      export { PersonalTacticEditor } from "./src/card_editors.jsx";`, resolveDir: uiDir }, bundle: true,
     platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".svg": "dataurl" },
     write: false,
     plugins: [{
@@ -193,7 +201,7 @@ test("a recovered tactic replacement keeps its exact draft through disclosure wi
             export const acknowledgeCardAction = async command => globalThis.clearTestDraft(command);
             export const pendingCardAction = async (_, scope) => scope === "manage" ? ({
               dataset: ${JSON.stringify(target.dataset)}, request: "recovered-request",
-              action: { kind: "replace_tactic", target: ${JSON.stringify(target)}, name: "Saved draft", pgn: ${JSON.stringify(draft)} },
+              action: { kind: "replace_tactic", target: ${JSON.stringify({ card: target.card, version: target.version })}, name: "Saved draft", pgn: ${JSON.stringify(draft)} },
             }) : null;`,
         }));
       },
@@ -205,6 +213,7 @@ test("a recovered tactic replacement keeps its exact draft through disclosure wi
   const replacementPosts = [];
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
+    if (url.pathname === "/api/study/marked") return Response.json([]);
     requests.push(url.pathname);
     const body = JSON.parse(options.body);
     if (url.pathname === "/api/study/card-action") {
@@ -227,9 +236,21 @@ test("a recovered tactic replacement keeps its exact draft through disclosure wi
   const button = name => [...document.querySelectorAll("button")].find(element => element.textContent === name);
   const click = name => act(async () => { button(name).dispatchEvent(new window.Event("click", { bubbles: true })); });
   let saved = 0;
+  function Recovery() {
+    const [editing, setEditing] = useState(null);
+    return editing
+      ? createElement(module.exports.PersonalTacticEditor, { target: editing, onSaved: () => saved++ })
+      : createElement(module.exports.MarkedCards, { dataset: target.dataset, onEdit: detail => {
+        assert.deepEqual(Object.keys(detail).sort(), ["kind", "target"]);
+        assert.equal(detail.kind, "tactic");
+        assert.deepEqual(detail.target, { card: target.card, version: target.version });
+        setEditing({ ...detail.target, dataset: target.dataset });
+      } });
+  }
   try {
-    await act(async () => { root.render(createElement(module.exports.PersonalTacticEditor, { target, onSaved: () => saved++ })); });
-    assert.deepEqual(requests, [], "retrying a saved change does not need a route read");
+    await act(async () => { root.render(createElement(Recovery)); });
+    await click(button("Resume puzzle edit") ? "Resume puzzle edit" : "Retry saved card change");
+    assert.deepEqual(requests, [], "opening the recovered editor neither posts a draft nor reads the solution");
     assert.equal(document.querySelector("textarea"), null);
     assert.doesNotMatch(document.querySelector("main").textContent, /e4 e5/);
     assert.ok(button("Retry saved change"));
@@ -248,6 +269,101 @@ test("a recovered tactic replacement keeps its exact draft through disclosure wi
     assert.equal(saved, 1);
     assert.equal(document.querySelector("textarea"), null);
     assert.doesNotMatch(document.querySelector("main").textContent, /e4 e5/);
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
+});
+
+test("marked notes reload the saved revision and can be edited again after a conflict", async t => {
+  const { parseHTML } = await import("linkedom");
+  const { act, createElement } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const uiDir = fileURLToPath(new URL(".", import.meta.url));
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  const fakeGlobals = {
+    window, document,
+    HTMLElement: window.HTMLElement,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0),
+    cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  const previous = Object.fromEntries(Object.keys(fakeGlobals).map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, fakeGlobals);
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: uiDir, entryPoints: ["src/marked_cards.jsx"], bundle: true,
+    platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".svg": "dataurl" },
+    write: false,
+    plugins: [{
+      name: "Marked notes journal fixture",
+      setup(plugin) {
+        plugin.onResolve({ filter: /^\.\/answer-journal\.js$/ },
+          () => ({ path: "journal", namespace: "fixture" }));
+        plugin.onLoad({ filter: /^journal$/, namespace: "fixture" }, () => ({
+          resolveDir: uiDir,
+          contents: `export * from "./src/answer-journal.js";
+            export const saveCardAction = async () => {};
+            export const acknowledgeCardAction = async () => {};
+            export const pendingCardAction = async () => null;`,
+        }));
+      },
+    }],
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const target = { card: "marked-card", version: "card-version" };
+  const route = { fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", moves: ["e2e4"] };
+  const mark = { id: 1, title: "Marked puzzle", current: true };
+  const original = { explanation: "Original explanation", annotation: "", shapes: [] };
+  const remote = { ...original, explanation: "Other tab saved an explanation" };
+  let persisted = { revision: 0, notes: original };
+  const submissions = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    const url = new URL(path, "http://tempo.test");
+    if (url.pathname === "/api/study/marked") return Response.json([mark]);
+    if (url.pathname === "/api/study/marked/card") {
+      return Response.json({ target, route, title: mark.title, kind: "tactic", saved_notes: persisted });
+    }
+    assert.equal(url.pathname, "/api/study/card-action");
+    const { action } = JSON.parse(options.body);
+    assert.equal(action.kind, "annotate");
+    assert.deepEqual(action.target, target);
+    submissions.push(action);
+    if (action.revision !== persisted.revision) return Response.json({ code: "stale_card_version",
+      error: "The card changed. Reopen it before making changes." }, { status: 409 });
+    persisted = { revision: persisted.revision + 1, notes: action.notes };
+    return Response.json({ kind: "annotated", revision: persisted.revision });
+  });
+  const root = createRoot(document.querySelector("main"));
+  const button = name => [...document.querySelectorAll("button")].find(element => element.textContent === name);
+  const click = name => act(async () => { button(name).dispatchEvent(new window.Event("click", { bubbles: true })); });
+  try {
+    await act(async () => { root.render(createElement(module.exports.MarkedCards, { dataset: "test-dataset" })); });
+    await click("Marked puzzle");
+    assert.equal(document.querySelector("textarea").defaultValue, original.explanation);
+    await click("Add marking");
+    persisted = { revision: 1, notes: remote };
+    await click("Save notes");
+    assert.equal(submissions[0].revision, 0);
+    assert.ok(button("Remove e2 highlight"), "a conflict keeps the local draft until explicit reload");
+    await click(button("Reload saved notes") ? "Reload saved notes" : "Reload");
+    const cleared = !button("Remove e2 highlight");
+    await click("Add marking");
+    await click("Save notes");
+    assert.equal(submissions[1].revision, 1, "reload uses the revision just read from the server");
+    assert.ok(cleared, "reload shows the other tab's saved notes before reapplying changes");
+    assert.deepEqual(persisted, { revision: 2, notes: { ...remote, shapes: [{ ply: 0, orig: "e2", dest: null }] } });
+    assert.equal(document.querySelector("textarea").defaultValue, remote.explanation);
+    assert.match(document.querySelector("main").textContent, /Notes saved/);
+    await click("Remove e2 highlight");
+    await click("Save notes");
+    assert.equal(submissions[2].revision, 2, "an accepted save supplies the next revision without reloading");
+    assert.deepEqual(persisted, { revision: 3, notes: remote });
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {

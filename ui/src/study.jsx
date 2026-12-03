@@ -1,4 +1,4 @@
-import { activityAddress, cardAction, deliverCardAction } from "./study_card_actions.js";
+import { activityAddress, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { CardAnnotations, useCardFeedback } from "./marked_cards.jsx";
 import {
@@ -627,7 +627,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       try {
         receipt = await deliverCardAction(saved);
       } catch (error) {
-        if (![400, 404, 409, 422].includes(error.status)) throw error;
+        if (!cardActionRejected(error, saved.action.kind)) throw error;
       }
       if (!mounted.current) return;
       if (acceptCardAction(receipt, dataset)) return;
@@ -964,7 +964,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       }
     } catch (error) {
       if (mounted.current && dataset === recoveryBasis.current) {
-        const retryable = ![400, 404, 409, 422].includes(error.status);
+        const retryable = !cardActionRejected(error);
         setFailedMark(retryable ? (saved ?? requested ?? null) : null);
         notify(retryable ? "Mark is still pending. Study can continue." : error.message);
       }

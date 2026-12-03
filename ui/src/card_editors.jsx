@@ -4,7 +4,7 @@ import { pendingCardAction } from "./answer-journal.js";
 import { AnnotationBoard } from "./marked_cards.jsx";
 import { position } from "./board.jsx";
 import { deliverLineEdit, retryLineEditCleanup, useLineEditStatus, usePendingLineEdit } from "./edit_opening.jsx";
-import { authorizeCardEditor, cardAction, deliverCardAction } from "./study_card_actions.js";
+import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 
 export function PersonalTacticEditor({ target, onBack, onSaved }) {
   const [detail, setDetail] = useState(null);
@@ -62,7 +62,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
       if (mounted.current) {
         setIssue(!detail && /^capture_/.test(error.code ?? "")
           ? new Error("Tempo could not verify the saved replacement.") : error);
-        if (error.code !== "card_answer_hidden" && [400, 404, 409, 422].includes(error.status)) {
+        if (cardActionRejected(error, command.action.kind)) {
           setAttempt(null);
           if (!detail) setReload(value => value + 1);
         }

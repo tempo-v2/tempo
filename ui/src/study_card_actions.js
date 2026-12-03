@@ -21,6 +21,11 @@ export function cardAction(dataset, action) {
   return { request: crypto.randomUUID(), dataset, action };
 }
 
+export function cardActionRejected(error, kind) {
+  return [400, 404, 409, 413, 422].includes(error.status)
+    && (kind !== "replace_tactic" || error.code !== "card_answer_hidden");
+}
+
 export function deliverCardAction(command) {
   if (deliveries.has(command.request)) return deliveries.get(command.request);
   const delivery = (async () => {
@@ -39,8 +44,7 @@ export function deliverCardAction(command) {
       const input = replacement ? { dataset: command.dataset, request: command.request, target, name, pgn } : command;
       receipt = await api(replacement ? "tactics/replace" : "study/card-action", input, undefined, { requireJson: true });
     } catch (error) {
-      const needsDisclosure = replacement && error.code === "card_answer_hidden";
-      if (!needsDisclosure && [400, 404, 409, 422].includes(error.status)) await acknowledgeCardAction(command).catch(() => {});
+      if (cardActionRejected(error, command.action.kind)) await acknowledgeCardAction(command).catch(() => {});
       throw error;
     }
     const entry = { command, receipt };
