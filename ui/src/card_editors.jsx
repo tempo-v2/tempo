@@ -60,7 +60,8 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
       if (mounted.current) onSaved();
     } catch (error) {
       if (mounted.current) {
-        setIssue(error);
+        setIssue(!detail && /^capture_/.test(error.code ?? "")
+          ? new Error("Tempo could not verify the saved replacement.") : error);
         if ([400, 404, 409, 422].includes(error.status)) {
           setAttempt(null);
           if (!detail) setReload(value => value + 1);

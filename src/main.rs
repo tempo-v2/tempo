@@ -727,6 +727,22 @@ async fn replace_personal_tactic(
 ) -> ApiResult {
     api.replace(input, deadline - tactic_import::DELIVERY_TIME)
         .await
+        .map_err(|error| match error.0.downcast::<tactic_import::Rejection>() {
+            Ok(rejection) => {
+                use tactic_import::Verdict::*;
+                let reason = match rejection.verdict {
+                    InvalidSolution => "The replacement PGN is invalid.",
+                    SetupMismatch => "The replacement must begin with the solver’s move.",
+                    Inconclusive => "Tempo could not verify the replacement solution.",
+                    Unavailable => "Puzzle verification is temporarily unavailable. Retry the saved change.",
+                    Verified => unreachable!("verified is not a rejection"),
+                };
+                ApiError(tactic_import::Rejection {
+                    verdict: rejection.verdict, reason: reason.to_owned(), proposed: None, current: None,
+                }.into())
+            }
+            Err(other) => ApiError(other),
+        })
 }
 
 async fn save_pgn_capture(

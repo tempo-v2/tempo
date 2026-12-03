@@ -187,6 +187,8 @@ test("recovering a tactic replacement never displays its saved PGN", async t => 
         plugin.onLoad({ filter: /^journal$/, namespace: "fixture" }, () => ({
           resolveDir: uiDir,
           contents: `export * from "./src/answer-journal.js";
+            export const saveCardAction = async () => {};
+            export const acknowledgeCardAction = async () => {};
             export const pendingCardAction = async () => ({
               dataset: ${JSON.stringify(target.dataset)}, request: "recovered-request",
               action: { kind: "replace_tactic", target: ${JSON.stringify(target)}, name: "Saved draft", pgn: ${JSON.stringify(draft)} },
@@ -201,8 +203,8 @@ test("recovering a tactic replacement never displays its saved PGN", async t => 
   t.mock.method(globalThis, "fetch", async path => {
     const url = new URL(path, "http://tempo.test");
     requests.push(url.pathname);
-    return Response.json({ code: "card_answer_hidden", error: "Opening this card reveals the answer.",
-      activity: { kind: "tactic", attempt: 32, answered: false }, authorization: "proof" }, { status: 409 });
+    assert.equal(url.pathname, "/api/tactics/replace");
+    return Response.json({ code: "capture_setup_mismatch", error: "The solver would play e4 e5." }, { status: 503 });
   });
   const root = createRoot(document.querySelector("main"));
   try {
@@ -213,6 +215,10 @@ test("recovering a tactic replacement never displays its saved PGN", async t => 
     const buttons = [...document.querySelectorAll("button")].map(button => button.textContent);
     assert.ok(buttons.includes("Retry saved change"));
     assert.ok(!buttons.includes("End exercise and open editor"));
+    const retry = [...document.querySelectorAll("button")].find(button => button.textContent === "Retry saved change");
+    await act(async () => { retry.dispatchEvent(new window.Event("click", { bubbles: true })); });
+    assert.deepEqual(requests, ["/api/tactics/replace"]);
+    assert.doesNotMatch(document.querySelector("main").textContent, /e4 e5/);
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {
