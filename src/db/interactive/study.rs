@@ -285,7 +285,7 @@ pub(crate) fn replace_tactic(
 ) -> Command<
     (
         crate::study_card_actions::TacticEditKey,
-        crate::tactic_import::Prepared,
+        crate::study_card_actions::TacticEditChange<crate::tactic_import::Prepared>,
     ),
     crate::study_card_actions::Receipt,
 > {

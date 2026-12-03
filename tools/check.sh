@@ -34,6 +34,7 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
     check_boundary study_card_actions::tests::scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure
     check_boundary study_card_actions::tests::personal_tactic_editor_uses_published_moves_even_if_annotations_are_invalid
+    check_boundary preview_tests::personal_tactic_rename_preserves_learning_and_replays_without_engine
     check_boundary study_card_actions::tests::study_summary_caps_inspection_of_held_pending_cards
     check_boundary opening_reply_job::tests::removal_publishes_one_shared_prefix_and_preserves_accepted_history
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state

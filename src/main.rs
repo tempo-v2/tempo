@@ -2055,6 +2055,124 @@ mod preview_tests {
     static TACTIC_PREVIEW_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
+    async fn personal_tactic_rename_preserves_learning_and_replays_without_engine() -> Result<()> {
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("personal-tactic-rename.sqlite3");
+        let mut db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let route = chess::Route {
+            fen: chess::fen(&chess::position("")?),
+            moves: vec!["e2e4".into()],
+        };
+        let tx = db.transaction()?;
+        let puzzle = catalog::apply_authored_tactic(
+            &tx,
+            &catalog::prepare_tactic(catalog::TacticInput {
+                name: "Original",
+                route: &route,
+                answers: &route.moves,
+                source: None,
+            })?,
+            None,
+        )?;
+        tactic_capture::bind_solution(&tx, &puzzle)?;
+        let published = full_line_store::published_version(&tx, &puzzle.id)?.unwrap();
+        let version = card_revision::tactic_version(Some(&published), "");
+        study_marks::mark(&tx, &puzzle.id, &version)?;
+        tx.execute("INSERT INTO learning VALUES (?1,1,5,10,20)", [&puzzle.id])?;
+        tx.commit()?;
+
+        let app = Arc::new(Runtime::new(
+            database.clone(),
+            writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let url = format!("http://127.0.0.1:{port}/api/tactics/replace");
+            let post = |body: &Value| client.post(&url).json(body).send();
+            let input = json!({
+                "dataset":dataset,"request":"80101c99-a004-48b3-8063-60d14daf1a01",
+                "name":"  New title  ","pgn":"1. e4 *",
+                "target":{"card":puzzle.id,"version":version},
+            });
+            let first = post(&input)
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(first, json!({"kind":"renamed","target":input["target"]}));
+            let replay = post(&input)
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(replay, first);
+
+            let mut stale = input.clone();
+            stale["request"] = json!("80101c99-a004-48b3-8063-60d14daf1a02");
+            stale["target"]["version"] = json!("puzzle:old");
+            stale["name"] = json!("Stale name");
+            let response = post(&stale).await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.json::<Value>().await?["code"],
+                "stale_card_version"
+            );
+
+            let mut changed = input.clone();
+            changed["request"] = json!("80101c99-a004-48b3-8063-60d14daf1a03");
+            changed["pgn"] = json!("1. e4 (1. d4) *");
+            assert_eq!(
+                post(&changed).await?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+
+            let db = Database::read(&database)?;
+            assert_eq!(catalog::tactics(&db, "")?[0].name, "New title");
+            assert_eq!(
+                catalog::card_editor_basis(&db, &puzzle.id)?.unwrap().title,
+                "New title"
+            );
+            assert_eq!(
+                full_line_store::published_version(&db, &puzzle.id)?,
+                Some(published)
+            );
+            assert_eq!(
+                db.query_row("SELECT card,version FROM study_card_marks", [], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?,
+                (puzzle.id.clone(), version)
+            );
+            assert_eq!(
+                db.query_row("SELECT card_id,due_at FROM learning", [], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?,
+                (puzzle.id, 20)
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM study_card_action_receipts",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                1
+            );
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
     async fn study_current_and_opening_label_have_independent_admission() -> Result<()> {
         let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
         let root = tempfile::tempdir()?;

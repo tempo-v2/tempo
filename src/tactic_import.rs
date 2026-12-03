@@ -587,6 +587,12 @@ fn quality(start: &Interpretation, evidence: &Coverage, all: bool) -> Quality {
 }
 
 impl Parsed {
+    pub(crate) fn title_for_unchanged_route(&self, route: &chess::Route) -> Option<&str> {
+        // The editor exports the published main route. Preserve any existing
+        // alternatives, and treat newly submitted variations as a content edit.
+        (self.source_route == *route && self.branches.is_empty()).then_some(self.name.as_str())
+    }
+
     fn candidate(&self, setup: bool) -> Option<&Interpretation> {
         if setup {
             self.h1.as_ref()

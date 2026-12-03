@@ -1389,6 +1389,29 @@ pub(crate) fn retire_authored_tactic(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn rename_authored_tactic(
+    db: &rusqlite::Transaction<'_>,
+    id: &str,
+    title: &str,
+) -> Result<()> {
+    let title = name(title)?;
+    ensure!(
+        db.execute(
+            "UPDATE tactics SET name=?2 WHERE id=?1 AND retired=0 AND game_id IS NULL AND game_ply IS NULL",
+            (id, title),
+        )? == 1,
+        "Expected an active authored tactic to rename"
+    );
+    ensure!(
+        db.execute(
+            "UPDATE cards SET title=?2 WHERE id=?1 AND personal_editable=1",
+            (id, title),
+        )? == 1,
+        "Expected a personal Study card to rename"
+    );
+    Ok(())
+}
+
 pub(crate) struct CardEditorBasis {
     pub kind: String,
     pub title: String,
@@ -1400,10 +1423,11 @@ pub(crate) struct CardEditorBasis {
 pub(crate) fn card_editor_basis(db: &Connection, card: &str) -> Result<Option<CardEditorBasis>> {
     Ok(db
         .query_row(
-            "SELECT c.kind,substr(c.title,1,256),c.answer_version,c.answers,r.epoch,
-           raw.personal_editable
-         FROM cards raw JOIN active_cards c ON c.id=raw.id
-         LEFT JOIN current_opening_catalog_reply r ON r.card=c.id WHERE raw.id=?1",
+            "SELECT c.kind,substr(c.title,1,256),c.answer_version,c.answers,
+                    CASE WHEN c.kind='opening' THEN (
+                        SELECT epoch FROM current_opening_catalog_reply WHERE card=?1
+                    ) END, raw.personal_editable
+             FROM cards raw JOIN active_cards c ON c.id=raw.id WHERE raw.id=?1",
             [card],
             |row| {
                 let epoch: Option<i64> = row.get(4)?;

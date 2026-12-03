@@ -129,6 +129,7 @@ pub(crate) enum Receipt {
     Done,
     Annotated { revision: i64 },
     Removed,
+    Renamed { target: CardKey },
     Replaced { target: CardKey },
 }
 
@@ -718,11 +719,16 @@ pub(crate) struct TacticEditKey {
     fingerprint: String,
 }
 
+pub(crate) enum TacticEditChange<Replacement> {
+    Rename { name: String, route: chess::Route },
+    Replace(Replacement),
+}
+
 impl TacticEdit {
     pub(crate) fn prepare(
         self,
         db: &Connection,
-    ) -> Result<Result<(TacticEditKey, tactic_import::Parsed), Receipt>> {
+    ) -> Result<Result<(TacticEditKey, TacticEditChange<tactic_import::Parsed>), Receipt>> {
         validate_identity(db, &self.dataset, &self.request)?;
         self.target.validate()?;
         tactic_import::ensure_pgn_size(&self.pgn).map_err(tactic_import::Rejection::invalid)?;
@@ -749,6 +755,14 @@ impl TacticEdit {
             false,
         )
         .map_err(tactic_import::Rejection::invalid)?;
+        let route = route_for(db, &item)?;
+        let change = match parsed.title_for_unchanged_route(&route) {
+            Some(name) => TacticEditChange::Rename {
+                name: name.to_owned(),
+                route,
+            },
+            None => TacticEditChange::Replace(parsed),
+        };
         Ok(Ok((
             TacticEditKey {
                 request: self.request,
@@ -756,14 +770,14 @@ impl TacticEdit {
                 target: self.target,
                 fingerprint,
             },
-            parsed,
+            change,
         )))
     }
 }
 
 pub(crate) fn apply_tactic_edit(
     db: &mut Connection,
-    (key, prepared): (TacticEditKey, tactic_import::Prepared),
+    (key, change): (TacticEditKey, TacticEditChange<tactic_import::Prepared>),
 ) -> Result<Receipt> {
     let tx = db.transaction_with_behavior(Immediate)?;
     validate_identity(&tx, &key.dataset, &key.request)?;
@@ -776,23 +790,32 @@ pub(crate) fn apply_tactic_edit(
         previous.kind == "tactic" && previous.editable,
         Rejected::Unavailable
     );
-    let puzzle = prepared.publish(&tx)?;
-    ensure!(puzzle.id != previous.target.card, Rejected::Invalid);
-    // An existing identical personal puzzle keeps its own Learning and publication.
-    tactic_capture::bind_solution(&tx, &puzzle)?;
-    let now = chrono::Utc::now().timestamp();
-    if let Some(issued) = current_target(&tx, &previous.target.card, now)? {
-        close(&tx, &issued, now)?;
-    }
-    catalog::retire_authored_tactic(&tx, &previous.target.card)?;
-    queue_store::cancel(&tx, &previous.target.card)?;
-    let target = metadata(&tx, &puzzle.id)?.ok_or(Rejected::Stale)?.target;
-    study_marks::replace(
-        &tx,
-        (&key.target.card, &key.target.version),
-        Some((&target.card, &target.version)),
-    )?;
-    let receipt = Receipt::Replaced { target };
+    let receipt = match change {
+        TacticEditChange::Rename { name, route } => {
+            ensure!(route_for(&tx, &previous)? == route, Rejected::Stale);
+            catalog::rename_authored_tactic(&tx, &previous.target.card, &name)?;
+            Receipt::Renamed { target: key.target }
+        }
+        TacticEditChange::Replace(prepared) => {
+            let puzzle = prepared.publish(&tx)?;
+            ensure!(puzzle.id != previous.target.card, Rejected::Invalid);
+            // An existing identical personal puzzle keeps its own Learning and publication.
+            tactic_capture::bind_solution(&tx, &puzzle)?;
+            let now = chrono::Utc::now().timestamp();
+            if let Some(issued) = current_target(&tx, &previous.target.card, now)? {
+                close(&tx, &issued, now)?;
+            }
+            catalog::retire_authored_tactic(&tx, &previous.target.card)?;
+            queue_store::cancel(&tx, &previous.target.card)?;
+            let target = metadata(&tx, &puzzle.id)?.ok_or(Rejected::Stale)?.target;
+            study_marks::replace(
+                &tx,
+                (&key.target.card, &key.target.version),
+                Some((&target.card, &target.version)),
+            )?;
+            Receipt::Replaced { target }
+        }
+    };
     remember(&tx, &key.request, &key.fingerprint, &receipt)?;
     catalog::check_opening_write_budget(&tx, before)?;
     tx.commit()?;
@@ -1246,6 +1269,10 @@ mod tests {
     }
     #[test]
     fn personal_tactic_editor_uses_published_moves_even_if_annotations_are_invalid() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
         let files = tempfile::tempdir()?;
         let mut db = db::Database::init(&files.path().join("personal-edit.sqlite3"))?;
         let original = chess::Route {
@@ -1270,15 +1297,41 @@ mod tests {
         )?;
         tx.commit()?;
         let dataset = db::dataset(&db)?;
-        let editor = tactic_editor(
-            &mut db,
-            TacticEditorQuery {
-                dataset: dataset.clone(),
-                card: target.card.clone(),
-                version: target.version.clone(),
-            },
+        let measure_editor = |db: &mut Connection| -> Result<usize> {
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counter = steps.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let result = tactic_editor(
+                db,
+                TacticEditorQuery {
+                    dataset: dataset.clone(),
+                    card: target.card.clone(),
+                    version: target.version.clone(),
+                },
+            );
+            db.progress_handler(0, None::<fn() -> bool>);
+            assert_eq!(result?.route, original);
+            Ok(steps.load(Relaxed))
+        };
+        let small = measure_editor(&mut db)?;
+        db.execute(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<4000)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             SELECT printf('opening-%d',i),'opening','Unrelated','white',?1,
+                    printf('position-%d',i),json_array('e2e4') FROM seq",
+            [&original.fen],
         )?;
-        assert_eq!(editor.route, original);
+        let large = measure_editor(&mut db)?;
+        assert!(
+            large <= 750 && large <= small + 10,
+            "Addressed tactic editor used {small} VM steps with an empty opening Catalog and {large} with 4000 unrelated openings"
+        );
         let detail = detail(
             &mut db,
             DetailQuery {

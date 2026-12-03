@@ -716,7 +716,13 @@ impl SavePgnCapture {
 }
 
 pub(super) struct ReplacePersonalTactic {
-    save: Command<(card_actions::TacticEditKey, tactic_import::Prepared), card_actions::Receipt>,
+    save: Command<
+        (
+            card_actions::TacticEditKey,
+            card_actions::TacticEditChange<tactic_import::Prepared>,
+        ),
+        card_actions::Receipt,
+    >,
     database: PathBuf,
     engine: Option<opening_engine::Endpoint>,
 }
@@ -746,21 +752,28 @@ impl ReplacePersonalTactic {
             input.prepare(&tx)
         })
         .await?;
-        let (key, parsed) = match prepared {
+        let (key, change) = match prepared {
             Ok(pair) => pair,
             Err(receipt) => return command_json(receipt),
         };
-        let decision = parsed
-            .check(self.engine.as_ref(), deadline)
-            .await
-            .map_err(|e| ApiError(e.into()))?;
-        let input = prepare_tactic(deadline, move || {
-            let prepared = parsed
-                .prepared(decision, Some(&key.request))
-                .map_err(tactic_import::Rejection::invalid)?;
-            Ok((key, prepared))
-        })
-        .await?;
+        let input = match change {
+            card_actions::TacticEditChange::Rename { name, route } => {
+                (key, card_actions::TacticEditChange::Rename { name, route })
+            }
+            card_actions::TacticEditChange::Replace(parsed) => {
+                let decision = parsed
+                    .check(self.engine.as_ref(), deadline)
+                    .await
+                    .map_err(|e| ApiError(e.into()))?;
+                prepare_tactic(deadline, move || {
+                    let prepared = parsed
+                        .prepared(decision, Some(&key.request))
+                        .map_err(tactic_import::Rejection::invalid)?;
+                    Ok((key, card_actions::TacticEditChange::Replace(prepared)))
+                })
+                .await?
+            }
+        };
         command_json(
             self.save
                 .execute_before(input, started + tactic_import::DELIVERY_TIME)

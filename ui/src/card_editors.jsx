@@ -99,8 +99,8 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
         onChange={event => setName(event.target.value)} /></label>
       <label>Solution PGN <textarea rows={8} value={pgn} required disabled={pending || Boolean(attempt)}
         onChange={event => setPgn(event.target.value)} /></label>
-      <p>Enter the solver’s move first. The saved puzzle remains active until the replacement passes validation.</p>
-      <button className="primary" disabled={pending}>{pending ? "Verifying…" : attempt ? "Retry save" : "Save replacement"}</button>
+      <p>Enter the solver’s move first. Changes to the solution require verification.</p>
+      <button className="primary" disabled={pending}>{pending ? "Saving…" : attempt ? "Retry save" : "Save puzzle"}</button>
     </form>}
     <button disabled={pending} onClick={onBack}>Back</button>
   </section>;
