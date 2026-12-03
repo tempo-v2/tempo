@@ -167,14 +167,43 @@ fn current_target(db: &Connection, card: &str, now: i64) -> Result<Option<Issued
     Ok(None)
 }
 
-fn blind_card(db: &Connection, card: &str, now: i64) -> Result<Option<IssuedCard>> {
-    if let Some(issued) = opening_line::guard_marked_detail(db, card, now)? {
-        return Ok(Some(issued));
+fn check_disclosure<'a>(
+    db: &Connection,
+    routes: impl IntoIterator<Item = &'a chess::Route>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
+    let hidden = if opening_line::has_current(db)? {
+        opening_line::blind_positions(db, chrono::Utc::now().timestamp())?
+    } else {
+        study_store::blind_position(db)?.map(|(activity, position)| (activity, vec![position]))
+    };
+    let Some((activity, positions)) = hidden else {
+        return Ok(());
+    };
+    for route in routes {
+        let mut board = chess::position(&route.fen)?;
+        for movement in &route.moves {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            if positions.contains(&chess::position_id(&board)) {
+                return Err(Rejected::Blind(activity).into());
+            }
+            let movement = chess::parse_move(&board, movement)?;
+            use pgn_reader::shakmaty::Position;
+            board.play_unchecked(movement);
+        }
     }
-    if study_store::targets_card(db, card)? {
-        return Ok(study_store::card_controls(db)?.filter(|issued| !issued.shown));
+    Ok(())
+}
+
+fn confirm_authoring(db: &Connection, activity: &ActivityAddress, now: i64) -> Result<()> {
+    if let Some(issued) = current(db, None, now)?.filter(|issued| !issued.shown) {
+        ensure!(
+            issued.address == *activity,
+            Rejected::Blind(issued.address.clone())
+        );
+        close(db, &issued, now)?;
     }
-    Ok(None)
+    Ok(())
 }
 
 fn close(db: &Connection, issued: &IssuedCard, now: i64) -> Result<()> {
@@ -226,42 +255,16 @@ fn require_version(db: &Connection, target: &CardKey) -> Result<Item> {
         .ok_or(Rejected::Stale.into())
 }
 
-fn blind_authoring(db: &Connection, target: &CardKey, now: i64) -> Result<Option<IssuedCard>> {
-    let item = require_version(db, target)?;
-    ensure!(item.kind == "opening", Rejected::Unavailable);
-    let (repertoire, color) =
-        catalog::opening_authoring_scope(db, &target.card)?.ok_or(Rejected::Stale)?;
-    opening_line::guard_authoring(db, &repertoire, &color, now)
-}
-
-fn require_disclosed(blind: Option<IssuedCard>) -> Result<()> {
-    match blind {
-        Some(issued) => Err(Rejected::Blind(issued.address).into()),
-        None => Ok(()),
-    }
-}
-
 pub(crate) fn locate_opening(
     db: &mut Connection,
-    mut input: crate::opening_edit::Locate,
+    input: crate::opening_edit::Locate,
 ) -> Result<crate::opening_edit::Located> {
     let tx = db.transaction()?;
-    study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
-    if input.version.is_none() {
-        input.version = metadata(&tx, &input.card)?.map(|item| item.target.version);
+    let located = crate::opening_edit::locate(&tx, input)?;
+    if let crate::opening_edit::Located::Editable { route, .. } = &located {
+        check_disclosure(&tx, [route], &|| false)?;
     }
-    if let Some(version) = &input.version {
-        let target = CardKey {
-            card: input.card.clone(),
-            version: version.clone(),
-        };
-        require_disclosed(blind_authoring(
-            &tx,
-            &target,
-            chrono::Utc::now().timestamp(),
-        )?)?;
-    }
-    crate::opening_edit::locate(&tx, input)
+    Ok(located)
 }
 
 pub(crate) fn preview_opening_removal(
@@ -271,16 +274,13 @@ pub(crate) fn preview_opening_removal(
 ) -> Result<crate::opening_reply_edit::RemovalPreview> {
     let tx = db.transaction()?;
     study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
-    let target = CardKey {
-        card: input.card.clone(),
-        version: input.version.clone(),
-    };
-    require_disclosed(blind_authoring(
+    let preview = crate::opening_reply_edit::preview_removal(&tx, input, stopped)?;
+    check_disclosure(
         &tx,
-        &target,
-        chrono::Utc::now().timestamp(),
-    )?)?;
-    crate::opening_reply_edit::preview_removal(&tx, input, stopped)
+        preview.affected.iter().map(|impact| &impact.route),
+        stopped,
+    )?;
+    Ok(preview)
 }
 
 fn validate_identity(db: &Connection, dataset: &str, request: &str) -> Result<()> {
@@ -368,30 +368,13 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
         Action::Review { mark, activity } => {
             let target = marked_target(&tx, *mark)?.ok_or(Rejected::Stale)?;
             require_version(&tx, &target)?;
-            if let Some(issued) = blind_card(&tx, &target.card, now)? {
-                ensure!(
-                    issued.address == *activity,
-                    Rejected::Blind(issued.address.clone())
-                );
-                close(&tx, &issued, now)?;
-            }
+            confirm_authoring(&tx, activity, now)?;
             Receipt::Review
         }
         Action::OpenAuthoring { target, activity } => {
             let item = require_version(&tx, target)?;
             ensure!(item.editable, Rejected::Unavailable);
-            let blind = if item.kind == "opening" {
-                blind_authoring(&tx, target, now)?
-            } else {
-                blind_card(&tx, &target.card, now)?
-            };
-            if let Some(issued) = blind {
-                ensure!(
-                    issued.address == *activity,
-                    Rejected::Blind(issued.address.clone())
-                );
-                close(&tx, &issued, now)?;
-            }
+            confirm_authoring(&tx, activity, now)?;
             Receipt::Review
         }
         Action::Done { mark } => {
@@ -566,13 +549,9 @@ pub(crate) fn detail(db: &mut Connection, query: DetailQuery) -> Result<Detail> 
         _ => return Err(Rejected::Invalid.into()),
     };
     target.validate()?;
-    require_disclosed(blind_card(
-        &tx,
-        &target.card,
-        chrono::Utc::now().timestamp(),
-    )?)?;
     let item = require_version(&tx, &target)?;
     let route = route_for(&tx, &item)?;
+    check_disclosure(&tx, [&route], &|| false)?;
     let saved_notes = read_notes(&tx, &target).ok();
     Ok(Detail {
         item,
@@ -606,12 +585,8 @@ pub(crate) fn tactic_editor(db: &mut Connection, query: TacticEditorQuery) -> Re
         item.kind == "tactic" && item.editable,
         Rejected::Unavailable
     );
-    require_disclosed(blind_card(
-        &tx,
-        &target.card,
-        chrono::Utc::now().timestamp(),
-    )?)?;
     let route = route_for(&tx, &item)?;
+    check_disclosure(&tx, [&route], &|| false)?;
     Ok(TacticEditor {
         title: item.title,
         route,
@@ -1005,7 +980,40 @@ mod tests {
             },
         )?;
         apply_at(&mut db, annotate, now)?;
+        let same_route = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Second repertoire".into(),
+                color: "white".into(),
+                route: route.clone(),
+                start_at: 0,
+            },
+            None,
+        )?;
+        let same_position = chess::position_id(&chess::board_at(&route, 2)?);
+        let equivalent = catalog::current_opening_reply(&db, &same_route, &same_position)?
+            .unwrap()
+            .id;
+        assert_ne!(equivalent, issued.card);
+        let equivalent = metadata(&db, &equivalent)?.unwrap().target;
+        study_marks::mark(&db, &equivalent.card, &equivalent.version)?;
+        let equivalent_mark = db.last_insert_rowid();
         let dataset = db::dataset(&db)?;
+        assert!(matches!(
+            detail(
+                &mut db,
+                DetailQuery {
+                    dataset: dataset.clone(),
+                    mark: Some(equivalent_mark),
+                    card: None,
+                    version: None
+                }
+            )
+            .err()
+            .unwrap()
+            .downcast::<Rejected>()?,
+            Rejected::Blind(_)
+        ));
         let query = || DetailQuery {
             dataset: dataset.clone(),
             mark: Some(mark),

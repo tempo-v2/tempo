@@ -213,7 +213,7 @@ matching issued revision after its scheduled answer is shown. A failed read
 leaves Study available and creates no accepted effect.
 
 Opening the editor or reviewing a marked card that would disclose the active
-scheduled answer or the visible blind opening prefix requires confirmation and
+scheduled answer or the visible blind opening prefix, including the same position in another repertoire, requires confirmation and
 closes that exercise before the answer is delivered. Confirmation binds the issued activity and revision, so another tab cannot redirect it to a newer exercise. Study keeps previous accepted moves and assessments.
 The existing Openings editor opens at the scheduled card. Personal tactic
 replacements use the authored-PGN verifier and the current publication and

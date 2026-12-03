@@ -74,12 +74,14 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
 
 /// Project only the catalog address of an accepted ordinary tactic review.
 pub(crate) fn answered_tactic(db: &Connection, attempt: i64) -> Result<Option<String>> {
-    Ok(db.query_row(
-        "SELECT a.card_id FROM attempts a JOIN cards c ON c.id=a.card_id
+    Ok(db
+        .query_row(
+            "SELECT a.card_id FROM attempts a JOIN cards c ON c.id=a.card_id
          WHERE a.id=?1 AND a.assessment_kind='review' AND a.result IS NOT NULL AND c.kind='tactic'",
-        [attempt],
-        |row| row.get(0),
-    ).optional()?)
+            [attempt],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 pub(crate) fn state(db: &Connection) -> Result<Option<i64>> {
@@ -162,6 +164,29 @@ pub(crate) fn card_controls(db: &Connection) -> Result<Option<crate::study::Issu
         shown,
         work: work(db, attempt)?,
     }))
+}
+
+pub(crate) fn blind_position(
+    db: &Connection,
+) -> Result<Option<(crate::study::ActivityAddress, String)>> {
+    let Some(issued) = card_controls(db)?.filter(|issued| !issued.shown) else {
+        return Ok(None);
+    };
+    let crate::study::ActivityAddress::Tactic { play, attempt, .. } = issued.address else {
+        return Ok(None);
+    };
+    let position = if let Some(play) = play {
+        let issued = crate::full_line_store::load(db, play)?;
+        chess::board_at(&issued.route, issued.ply)?
+    } else {
+        let fen: String = db.query_row(
+            "SELECT c.fen FROM attempts a JOIN cards c ON c.id=a.card_id WHERE a.id=?1",
+            [attempt],
+            |row| row.get(0),
+        )?;
+        chess::position(&fen)?
+    };
+    Ok(Some((issued.address, chess::position_id(&position))))
 }
 
 pub(crate) fn close_card_controls(db: &Connection, attempt: i64) -> Result<()> {

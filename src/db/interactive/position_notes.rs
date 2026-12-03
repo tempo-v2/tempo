@@ -128,6 +128,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("dataset.sqlite");
         let mut db = Database::predecessor(&path, 55)?;
+        Database::add_card_action_fixture(&db)?;
         let dataset = db::dataset(&db)?;
         let add_game = |db: &Connection, opponent| -> Result<String> {
             let pgn = format!("[White \"Learner\"]\n[Black \"{opponent}\"]\n\n1. e4 e5 1/2-1/2");
@@ -166,6 +167,7 @@ mod tests {
             },
         )?;
         let before = serde_json::to_value(study_store::current(&db)?)?;
+        Database::remove_card_action_fixture(&db)?;
         drop(db);
         Database::migrate_games(&path)?;
         let db = Database::init(&path)?;

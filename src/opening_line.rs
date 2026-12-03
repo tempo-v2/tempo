@@ -640,57 +640,42 @@ pub(crate) fn card_controls(
     }))
 }
 
-/// Protect the visible blind prefix as well as the scheduled target from
-/// answer disclosure by the marked-list surface.
-pub(crate) fn guard_marked_detail(
+/// Positions whose replies are still hidden in the addressed issued exercise.
+pub(crate) fn blind_positions(
     db: &Connection,
-    card: &str,
     now: i64,
-) -> Result<Option<crate::study::IssuedCard>> {
-    let related: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
-          WHERE c.singleton=1 AND (r.target=?1 OR
-          json_extract(r.exercise, '$.content[' || json_extract(r.state, '$.index') || '].card')=?1))",
-        [card], |row| row.get(0),
-    )?;
-    if !related {
-        return Ok(None);
-    }
+) -> Result<Option<(crate::study::ActivityAddress, Vec<String>)>> {
     let Some(run) = load(db, false)? else {
         return Ok(None);
     };
-    if run.day != learning::day_at(now)? || run.state.phase == Phase::Changed {
+    if run.day != learning::day_at(now)?
+        || matches!(
+            run.state.phase,
+            Phase::Changed | Phase::Closed | Phase::Complete
+        )
+    {
         return Ok(None);
     }
-    let Some(issued) = card_controls(db, Some((run.id, run.state.revision)), now)? else {
-        return Ok(None);
-    };
-    if run.target == card {
-        return Ok((!issued.shown).then_some(issued));
+    let target_shown = run.state.index + 1 == run.exercise.steps.len()
+        && (matches!(run.state.phase, Phase::Correction | Phase::Accepted)
+            || run.state.phase == Phase::Prompt && run.state.role == Some(Role::Teach));
+    let mut positions = Vec::new();
+    if !target_shown && let Some(Some(target)) = run.exercise.content.last() {
+        positions.push(target.position.clone());
     }
-    let blind_prefix = run.state.phase == Phase::Prompt && run.state.role == Some(Role::Recall);
-    Ok(blind_prefix.then_some(issued))
-}
-
-/// A whole authored route can include the answer to any active blind
-/// exercise in its repertoire. Authoring is explicit and keeps its own read.
-pub(crate) fn guard_authoring(
-    db: &Connection,
-    repertoire: &str,
-    color: &str,
-    now: i64,
-) -> Result<Option<crate::study::IssuedCard>> {
-    let related = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
-          WHERE c.singleton=1 AND r.day=?1 AND json_extract(r.exercise,'$.repertoire')=?2
-            AND json_extract(r.exercise,'$.color')=?3
-            AND json_extract(r.state,'$.phase') IN ('prompt','correction','accepted'))",
-        (learning::day_at(now)?, repertoire, color), |row| row.get::<_, bool>(0),
-    )?;
-    if !related {
-        return Ok(None);
+    if run.state.phase == Phase::Prompt
+        && run.state.role == Some(Role::Recall)
+        && let Some(Some(prefix)) = run.exercise.content.get(run.state.index)
+    {
+        positions.push(prefix.position.clone());
     }
-    Ok(card_controls(db, None, now)?.filter(|issued| !issued.shown))
+    Ok((!positions.is_empty()).then_some((
+        crate::study::ActivityAddress::Opening {
+            run: run.id,
+            revision: run.state.revision,
+        },
+        positions,
+    )))
 }
 
 pub(crate) fn close_card_controls(db: &Connection, run: i64) -> Result<()> {
