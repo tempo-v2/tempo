@@ -214,7 +214,7 @@ pub fn advance(
     ply: usize,
     action: &AnswerAction,
 ) -> Result<Step> {
-    use chess::PuzzleMove;
+    use chess::{PuzzleEndings, PuzzleMove};
     let root = if ply == 0 { action.played() } else { pinned };
     let selected = root.and_then(|root| {
         branches
@@ -227,9 +227,11 @@ pub fn advance(
             fen: route.fen.clone(),
             moves: line.moves.clone(),
         };
-        (&alternate_route, line.endings.as_slice())
+        (&alternate_route, PuzzleEndings::Certified(&line.endings))
+    } else if branches.is_empty() {
+        (route, PuzzleEndings::LegacyMate)
     } else {
-        (route, &[][..])
+        (route, PuzzleEndings::Certified(&[]))
     };
     let (ply, rating, final_move) =
         match chess::score_puzzle_move_with_endings(route, ply, action.played(), endings)? {

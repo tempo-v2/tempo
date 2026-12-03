@@ -214,10 +214,13 @@ fn record_retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> 
     Ok(())
 }
 
-pub(crate) struct PreparedFork {
-    solution: PublishedExercise,
-    label: &'static str,
-    played_accepted: bool,
+pub(crate) enum PreparedFork {
+    Unproved,
+    Lesson {
+        solution: PublishedExercise,
+        label: &'static str,
+        played_accepted: bool,
+    },
 }
 
 pub(crate) fn prepare_fork_submission(
@@ -243,7 +246,7 @@ pub(crate) fn prepare_fork_submission(
         return Ok(None);
     }
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
-    let (solution, label, played_accepted) = fork_lesson(
+    let proof = fork_lesson(
         &card,
         &board,
         &candidate.forks,
@@ -251,19 +254,17 @@ pub(crate) fn prepare_fork_submission(
         best,
         &candidate.played,
         deadline,
-    )
-    .map_err(|error| {
-        if Instant::now() >= deadline {
-            Unavailable.into()
-        } else {
-            anyhow::Error::from(InvalidEvidence(error))
-        }
-    })?;
-    Ok(Some(PreparedFork {
-        solution,
-        label,
-        played_accepted,
-    }))
+    );
+    ensure!(Instant::now() < deadline, Unavailable);
+    match proof {
+        Ok((solution, label, played_accepted)) => Ok(Some(PreparedFork::Lesson {
+            solution,
+            label,
+            played_accepted,
+        })),
+        Err(error) if error.is::<UnprovedForkPayoff>() => Ok(Some(PreparedFork::Unproved)),
+        Err(error) => Err(InvalidEvidence(error).into()),
+    }
 }
 
 #[cfg(test)]
@@ -313,20 +314,30 @@ fn publish(
                     if catalog::occupied_game_tactic(tx, &work.game, work.ply)? {
                         "kept"
                     } else {
-                        let plan = prepared.ok_or(StaleWork)?;
-                        if plan.played_accepted {
-                            "kept"
-                        } else if catalog::discover_game_tactic(
-                            tx,
-                            &work.game,
-                            work.ply,
-                            &candidate.played,
-                            &plan.solution,
-                            plan.label,
-                        )? {
-                            "published"
-                        } else {
-                            "kept"
+                        match prepared.ok_or(StaleWork)? {
+                            PreparedFork::Unproved
+                            | PreparedFork::Lesson {
+                                played_accepted: true,
+                                ..
+                            } => "kept",
+                            PreparedFork::Lesson {
+                                solution,
+                                label,
+                                played_accepted: false,
+                            } => {
+                                if catalog::discover_game_tactic(
+                                    tx,
+                                    &work.game,
+                                    work.ply,
+                                    &candidate.played,
+                                    &solution,
+                                    label,
+                                )? {
+                                    "published"
+                                } else {
+                                    "kept"
+                                }
+                            }
                         }
                     }
                 }
@@ -481,8 +492,8 @@ fn fork_lesson(
     Ok((exercise, label, played_accepted))
 }
 
-/// A stopped upgrade adds current solutions while leaving all original cards,
-/// detector facts and issued reviews in place.
+/// Publish proved routes and withdraw unproved cards through Catalog's
+/// availability transition. Original rows and issued reviews remain addressable.
 pub(crate) fn upgrade_fork_solutions(tx: &Transaction<'_>) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(100);
     let mut q = tx.prepare(
@@ -493,9 +504,9 @@ pub(crate) fn upgrade_fork_solutions(tx: &Transaction<'_>) -> Result<()> {
          WHERE t.game_discovery=1 AND t.retired=0 AND c.quarantined=0 ORDER BY t.id",
     )?;
     let mut rows = q.query([])?;
-    let mut unresolved = 0;
-    let mut examples = Vec::new();
+    let mut retired = Vec::new();
     while let Some(row) = rows.next()? {
+        ensure!(Instant::now() < deadline, Unavailable);
         let id: String = row.get(0)?;
         let saved: chess::Route = serde_json::from_str(&row.get::<_, String>(1)?)?;
         let fen: String = row.get(2)?;
@@ -519,22 +530,22 @@ pub(crate) fn upgrade_fork_solutions(tx: &Transaction<'_>) -> Result<()> {
                 == Decision::Unique(&best),
             "Retained evidence does not qualify the saved fork: {id}",
         );
-        match fork_lesson(&id, &board, &forks, &evidence, &best, &played, deadline) {
+        let proof = fork_lesson(&id, &board, &forks, &evidence, &best, &played, deadline);
+        ensure!(Instant::now() < deadline, Unavailable);
+        match proof {
             Ok((exercise, _, _)) => full_line_store::bind_existing_card(tx, &exercise, &id)?,
-            Err(error) if error.is::<UnprovedForkPayoff>() => {
-                unresolved += 1;
-                if examples.len() < 8 {
-                    examples.push(id);
-                }
-            }
+            Err(error) if error.is::<UnprovedForkPayoff>() => retired.push(id),
             Err(error) => return Err(error),
         }
     }
-    ensure!(
-        unresolved == 0,
-        "Unproved retained fork payoffs: {unresolved}. Sample card identities: {}",
-        examples.join(", ")
-    );
+    drop(rows);
+    drop(q);
+    for card in retired {
+        ensure!(Instant::now() < deadline, Unavailable);
+        catalog::retire_game_fork(tx, &card)?;
+        queue_store::cancel(tx, &card)?;
+    }
+    ensure!(Instant::now() < deadline, Unavailable);
     Ok(())
 }
 
@@ -1087,6 +1098,265 @@ mod tests {
                             && branch.moves[2] == "h4d4")
                 );
             }
+        }
+        Ok(())
+    }
+
+    const UNPROVED_FEN: &str = "r1b3k1/pp3pp1/1q5p/8/8/7P/PPP2PP1/3RQ1K1 w - - 2 19";
+    const UNPROVED_FIRST_MOVE: &str = "e1e8";
+
+    fn unproved_fork_fixture(db: &Connection) -> Result<(Work, Evidence)> {
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{UNPROVED_FEN}\"]\n\n19. b3 1/2-1/2"
+        );
+        let game =
+            crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        crate::games::accept_game(db, &game)?;
+        let board = chess::position(UNPROVED_FEN)?;
+        db.execute(
+            "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+             VALUES (?1,0,1,?2,'b2b3',?3,?4)",
+            params![
+                game.game.id,
+                chess::position_id(&board),
+                UNPROVED_FEN,
+                serde_json::to_string(&chess::forks::roots(&board, test_deadline())?)?,
+            ],
+        )?;
+        let work = next(db, 0)?.unwrap();
+        let mut evidence = fixture_evidence(&work, UNPROVED_FIRST_MOVE)?;
+        if let Evidence::Evaluated { lines, .. } = &mut evidence {
+            lines[0].score = Score::Centipawns { white: 300 };
+        }
+        Ok((work, evidence))
+    }
+
+    #[test]
+    fn unproved_fork_commits_a_verified_game_finding_without_publication() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("db"))?;
+        let (work, evidence) = unproved_fork_fixture(&db)?;
+        assert!(matches!(
+            prepare_fork_submission(&db, &work, &evidence, test_deadline())?,
+            Some(PreparedFork::Unproved)
+        ));
+        assert!(
+            submit(&mut db, &work, &evidence, Instant::now())
+                .unwrap_err()
+                .is::<Unavailable>()
+        );
+        assert!(
+            submit(&mut db, &work, &Evidence::Terminal, test_deadline())
+                .unwrap_err()
+                .is::<InvalidEvidence>()
+        );
+        assert_eq!(next(&db, 0)?.unwrap().token, work.token);
+
+        assert_eq!(submit(&mut db, &work, &evidence, test_deadline())?, "kept");
+        assert!(next(&db, 0)?.is_none());
+        assert!(catalog::tactics(&db, "")?.is_empty());
+        assert_eq!(status(&db)?["forks"]["published"], 0);
+        let filter = serde_json::from_value(json!({"dataset": db::dataset(&db)?}))?;
+        let page = serde_json::to_value(crate::games::fork_review::browse(&mut db, filter)?)?;
+        assert_eq!(page["moves"], 1);
+        assert_eq!(page["rows"][0]["movement"], UNPROVED_FIRST_MOVE);
+        let before = db.total_changes();
+        assert_eq!(submit(&mut db, &work, &evidence, test_deadline())?, "kept");
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_unproved_fork_withdraws_only_future_study_work() -> Result<()> {
+        for already_accepted in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("db");
+            let mut db = Database::predecessor(&path, 56)?;
+            let (work, evidence) = unproved_fork_fixture(&db)?;
+            let plan = catalog::prepare_tactic(catalog::TacticInput {
+                name: "Earlier fork",
+                route: &chess::Route {
+                    fen: UNPROVED_FEN.into(),
+                    moves: vec![UNPROVED_FIRST_MOVE.into()],
+                },
+                answers: &[UNPROVED_FIRST_MOVE.into()],
+                source: Some((&work.game, work.ply, "b2b3")),
+            })?;
+            let card = catalog::apply_tactic(&db, &plan)?;
+            db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&card])?;
+            db.execute(
+                "UPDATE fork_findings SET outcome='published',verified_move=?3,evidence=?4
+                 WHERE game_id=?1 AND ply=?2",
+                params![
+                    work.game,
+                    work.ply,
+                    UNPROVED_FIRST_MOVE,
+                    serde_json::to_string(&evidence)?
+                ],
+            )?;
+            let now = chrono::Utc::now().timestamp();
+            assert!(crate::queue_store::seed_batch(&mut db)?);
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+            let dataset = db::dataset(&db)?;
+            let current = || Next {
+                after: None,
+                dataset: Some(dataset.clone()),
+            };
+            let issued = review::next(&mut db, current())?.unwrap();
+            let answer = || AnswerIntentV1 {
+                attempt: issued.attempt,
+                dataset: dataset.clone(),
+                action: AnswerAction::Reveal,
+            };
+            let accepted = already_accepted
+                .then(|| review::answer(&mut db, answer()))
+                .transpose()?
+                .map(serde_json::to_value)
+                .transpose()?;
+            if already_accepted {
+                crate::daily_store::prepare_test_day(&mut db, now)?;
+            }
+            assert_eq!(review::counts(&mut db)?.unwrap()["preparing"], false);
+            let before = serde_json::to_value(review::next(&mut db, current())?)?;
+            assert_eq!(
+                db.query_row(
+                    "SELECT (SELECT count(*) FROM queue_issued WHERE card_id=?1)
+                       +(SELECT count(*) FROM queue_pending WHERE card_id=?1)",
+                    [&card],
+                    |r| r.get::<_, u8>(0),
+                )?,
+                1
+            );
+            drop(db);
+
+            Database::migrate_games(&path)?;
+            Database::migrate_games(&path)?;
+            let mut db = Database::init(&path)?;
+            assert_eq!(review::counts(&mut db)?.unwrap()["preparing"], true);
+            assert!(!crate::queue_store::can_repeat(&db, &card)?);
+            assert!(catalog::tactics(&db, "")?.is_empty());
+            assert_eq!(
+                serde_json::to_value(review::next(&mut db, current())?)?,
+                before
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT (SELECT count(*) FROM queue_issued WHERE card_id=?1)
+                       +(SELECT count(*) FROM queue_pending WHERE card_id=?1)",
+                    [&card],
+                    |r| r.get::<_, u8>(0),
+                )?,
+                0
+            );
+            let graded = serde_json::to_value(review::answer(&mut db, answer())?)?;
+            if let Some(previous) = accepted {
+                assert_eq!(graded, previous);
+            }
+            let changes = db.total_changes();
+            assert_eq!(
+                serde_json::to_value(review::answer(&mut db, answer())?)?,
+                graded
+            );
+            assert_eq!(db.total_changes(), changes);
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+            assert!(
+                review::next(
+                    &mut db,
+                    Next {
+                        after: Some(issued.attempt),
+                        dataset: Some(dataset.clone())
+                    }
+                )?
+                .is_none()
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM learning WHERE card_id=?1",
+                    [&card],
+                    |r| r.get::<_, u8>(0)
+                )?,
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn supported_played_answer_preserves_existing_practice_card_only() -> Result<()> {
+        let fen = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+        let best = "d8h4";
+        let played = "d8d4";
+        for retained in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("db");
+            let mut db = if retained {
+                Database::predecessor(&path, 56)?
+            } else {
+                Database::init(&path)?
+            };
+            let pgn = format!(
+                "[White \"Opponent\"]\n[Black \"Learner\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... Qxd4 1/2-1/2"
+            );
+            let game = crate::games::archive_game(
+                chess::parse_pgn(&pgn, false, 1)?.remove(0)?,
+                "Learner",
+            )?;
+            crate::games::accept_game(&db, &game)?;
+            let board = chess::position(fen)?;
+            db.execute(
+                "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+                 VALUES (?1,0,1,?2,?3,?4,?5)",
+                params![
+                    game.game.id, chess::position_id(&board), played, fen,
+                    serde_json::to_string(&chess::forks::roots(&board, test_deadline())?)?,
+                ],
+            )?;
+            let work = next(&db, 0)?.unwrap();
+            let mut evidence = fixture_evidence(&work, best)?;
+            if let Evidence::Evaluated { lines, .. } = &mut evidence {
+                for line in lines.iter_mut() {
+                    line.score = Score::Centipawns {
+                        white: match line.first_move.as_str() {
+                            movement if movement == best => -300,
+                            movement if movement == played => -196,
+                            _ => 300,
+                        },
+                    };
+                }
+                lines.sort_by_key(|line| match line.score {
+                    Score::Centipawns { white } => white,
+                    _ => unreachable!(),
+                });
+            }
+
+            if !retained {
+                assert_eq!(submit(&mut db, &work, &evidence, test_deadline())?, "kept");
+                assert!(catalog::tactics(&db, "")?.is_empty());
+                continue;
+            }
+            let plan = catalog::prepare_tactic(catalog::TacticInput {
+                name: "Earlier fork",
+                route: &chess::Route {
+                    fen: fen.into(),
+                    moves: vec![best.into()],
+                },
+                answers: &[best.into()],
+                source: Some((&work.game, work.ply, played)),
+            })?;
+            let card = catalog::apply_tactic(&db, &plan)?;
+            db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&card])?;
+            db.execute(
+                "UPDATE fork_findings SET outcome='published',verified_move=?3,evidence=?4
+                 WHERE game_id=?1 AND ply=?2",
+                params![work.game, work.ply, best, serde_json::to_string(&evidence)?],
+            )?;
+            drop(db);
+            Database::migrate_games(&path)?;
+            let db = Database::init(&path)?;
+            let visible = catalog::tactics(&db, "")?;
+            assert_eq!(visible[0].id, card);
+            assert_eq!(visible[0].route.moves, [played]);
+            assert!(crate::queue_store::can_repeat(&db, &card)?);
         }
         Ok(())
     }

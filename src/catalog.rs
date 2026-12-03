@@ -1516,6 +1516,19 @@ pub enum GameTacticQualification {
     Removed { card: String },
 }
 
+/// Withdraw future Study availability. The existing availability projection
+/// invalidates Queue work without changing issued Study or game history.
+pub(crate) fn retire_game_fork(db: &Connection, card: &str) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE tactics SET retired=1 WHERE id=?1 AND game_discovery=1 AND retired=0",
+            [card],
+        )? == 1,
+        "Expected an active game fork to retire"
+    );
+    Ok(())
+}
+
 /// Discovery always preserves an occupied occurrence, including a retired card.
 pub fn occupied_game_tactic(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(

@@ -731,9 +731,9 @@ mod tests {
         assert!(stale.is::<capture_publication::StaleWork>());
         assert_eq!(writer.total_changes(), before);
 
-        // A separately archived occurrence gives the same legal fork a
-        // genuinely winning comparison against all alternatives, including
-        // the free pawn capture. It becomes a fork exercise.
+        // A separately archived occurrence can still expose the same
+        // geometric fork when its root scores best. The complete material
+        // proof fails, so the archived finding stays separate from Study.
         let other = pgn.replace("Opponent", "Another opponent");
         let saved = games::archive_game(chess::parse_pgn(&other, false, 1)?.remove(0)?, "Learner")?;
         let upload = writer.query_row(
@@ -746,8 +746,7 @@ mod tests {
         scan_forks(&mut writer, &saved.game.id, upload, false)?;
         let work = capture_publication::next(&writer, 0)?.unwrap();
         let mut evidence = fixture_evidence(&work, "c7b8")?;
-        // The recorded pawn capture falls outside the sound-alternative window
-        // in this comparison. The stronger fork therefore still merits a card.
+        // Make the recorded pawn capture too weak to publish as an alternate.
         if let crate::tactic_qualification::Evidence::Evaluated { lines, .. } = &mut evidence {
             for line in lines.iter_mut().skip(1) {
                 line.score = crate::tactic_qualification::Score::Centipawns { white: -200 };
@@ -755,12 +754,10 @@ mod tests {
         }
         assert_eq!(
             capture_publication::submit(&mut writer, &work, &evidence, test_deadline())?,
-            "published",
+            "kept",
         );
         assert_eq!(forks(&mut writer)?["rows"][0]["movement"], "c7b8");
-        let cards = catalog::tactics(&writer, "")?;
-        assert_eq!(cards[0].route.moves[0], "c7b8");
-        assert_eq!(cards[0].route.moves.len(), 3);
+        assert!(catalog::tactics(&writer, "")?.is_empty());
         Ok(())
     }
 
@@ -779,7 +776,7 @@ mod tests {
         let path = dir.path().join("db");
         let mut db = Database::init(&path)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
-        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[WhiteElo \"1250\"]\n[TimeControl \"300+3\"]\n[Site \"https://lichess.org/fixture\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[WhiteElo \"1250\"]\n[TimeControl \"300+3\"]\n[Site \"https://lichess.org/fixture\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
         let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &saved, 1, 50)?;
         for parent in [1, 10] {

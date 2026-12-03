@@ -131,8 +131,8 @@ pub struct Payoff {
     pub clean: bool,
 }
 
-/// Publish a verified teaching defense for the scored root. A candidate
-/// can displace that root only when it proves clean against every defense.
+/// Prove a connected payoff for every legal defense of the scored root.
+/// Present one verified teaching line, not a weaker cooperative defense.
 pub fn payoff(board: &Chess, fork: &ForkRoot, deadline: Instant) -> Result<Option<Payoff>> {
     let root = super::parse_move(board, &fork.movement)?;
     let square = root.to();
@@ -160,17 +160,6 @@ fn payoff_through(
         let defended = board.clone().play(reply)?;
         let mut wins = Vec::new();
         for movement in defended.legal_moves() {
-            let taken = defended.clone().play(movement)?;
-            let route = vec![uci(root), uci(reply), uci(movement)];
-            if taken.is_checkmate() && !named_only {
-                wins.push(Payoff {
-                    movements: route,
-                    endings: vec![],
-                    gain: 40,
-                    clean: false,
-                });
-                continue;
-            }
             if movement.from() != Some(root.to())
                 || !movement.is_capture()
                 || !targets.contains(movement.to())
@@ -178,6 +167,8 @@ fn payoff_through(
             {
                 continue;
             }
+            let taken = defended.clone().play(movement)?;
+            let route = vec![uci(root), uci(reply), uci(movement)];
             let gain = material_gain(root) - material_gain(reply) + material_gain(movement);
             if let Some(proof) =
                 verify_conversion(&taken, route, gain, material_gain(reply), deadline)?
@@ -195,8 +186,7 @@ fn payoff_through(
         });
         let mut wins = wins.into_iter();
         let Some(mut best) = wins.next() else {
-            always_clean = false;
-            continue;
+            return Ok(None);
         };
         always_clean &= best.clean;
         if best.movements.len() == 3 {
@@ -231,7 +221,7 @@ fn verify_conversion(
     deadline: Instant,
 ) -> Result<Option<Payoff>> {
     if board.is_checkmate() {
-        return Ok(Some(Payoff {
+        return Ok((gain > 0).then_some(Payoff {
             movements: route,
             endings: vec![],
             gain: 40,
@@ -268,14 +258,15 @@ fn verify_conversion(
             if drawn(&retained) {
                 continue;
             }
-            let net = if retained.is_checkmate() {
+            let converted_gain = gain - loss + material_gain(retake);
+            let net = if retained.is_checkmate() && converted_gain > 0 {
                 40
             } else {
                 let (_, counter) = counterplay(&retained, retake.to());
                 if counter == i16::MAX {
                     continue;
                 }
-                gain - loss + material_gain(retake) - counter
+                converted_gain - counter
             };
             if net > 0 {
                 retakes.push((net, uci(retake)));
@@ -413,6 +404,21 @@ mod tests {
         let movement = super::super::parse_move(&stalemate, "f5f7")?;
         assert!(stalemate.clone().play(movement)?.is_stalemate());
         assert!(clean_capture(&stalemate, "f5f7")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_legal_defense_that_draws_the_exchange_blocks_the_payoff() -> Result<()> {
+        let without_extra_material = position("8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1")?;
+        let with_extra_material = position("8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1")?;
+        let fork = || ForkRoot {
+            movement: "b5d4".into(),
+            piece: ForkPiece::Knight,
+            targets: ["f3".into(), "f5".into()],
+        };
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        assert!(payoff(&without_extra_material, &fork(), deadline())?.is_none());
+        assert!(payoff(&with_extra_material, &fork(), deadline())?.is_some());
         Ok(())
     }
 
