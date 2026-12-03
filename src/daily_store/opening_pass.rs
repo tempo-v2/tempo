@@ -37,7 +37,6 @@ pub(crate) struct Member {
 
 struct Eligibility {
     member: Member,
-    parents: Vec<String>,
     waiting: i64,
 }
 
@@ -63,7 +62,7 @@ fn eligible(
 ) -> Result<Option<Eligibility>> {
     db.query_row(
         "SELECT p.schedule_version,p.availability_version,q.available_after,q.accepted_at,q.obligation,
-             n.card_id IS NOT NULL,coalesce(n.parents,'[]'),coalesce(n.waiting,0),d.card_id IS NOT NULL
+             n.card_id IS NOT NULL,coalesce(n.waiting,0),d.card_id IS NOT NULL
          FROM prepared_queue p
          LEFT JOIN queue_pending q ON q.card_id=p.card_id AND q.availability=p.availability_version
          LEFT JOIN daily_due d ON d.day=?1 AND d.generation=?2 AND d.card_id=p.card_id
@@ -77,24 +76,46 @@ fn eligible(
                  AND (h.until_day IS NULL OR h.until_day>?1))",
         params![day.key, day.due_head, day.opening_head, introductions, card],
         |r| {
-            Ok((Member {
-                ply,
-                card: card.to_owned(),
-                schedule: r.get(0)?,
-                availability: r.get(1)?,
-                pending_after: r.get(2)?,
-                pending_accepted_at: r.get(3)?,
-                obligation: r.get(4)?,
-                introduction: r.get(5)?,
-                    review_slot: r.get(8)?,
-            }, r.get::<_, String>(6)?, r.get(7)?))
+            Ok(Eligibility {
+                member: Member {
+                    ply,
+                    card: card.to_owned(),
+                    schedule: r.get(0)?,
+                    availability: r.get(1)?,
+                    pending_after: r.get(2)?,
+                    pending_accepted_at: r.get(3)?,
+                    obligation: r.get(4)?,
+                    introduction: r.get(5)?,
+                    review_slot: r.get(7)?,
+                },
+                waiting: r.get(6)?,
+            })
         },
     )
-    .optional()?
-    .map(|(member, parents, waiting)| {
-        Ok(Eligibility { member, parents: serde_json::from_str(&parents)?, waiting })
-    })
-    .transpose()
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Only the background planner evaluates prerequisite identities. Read the
+/// addressed introduction slot from the same snapshot as its waiting count.
+fn planner_parents(
+    db: &Connection,
+    day: &Day,
+    card: &str,
+    remaining: &mut usize,
+) -> Result<Vec<String>> {
+    let mut query = db.prepare_cached(
+        "SELECT parents FROM daily_new
+         WHERE day=?1 AND generation=?2 AND card_id=?3 AND committed=0",
+    )?;
+    let mut rows = query.query((&day.key, day.opening_head, card))?;
+    let row = rows.next()?.ok_or(Preparing)?;
+    let ValueRef::Text(parents) = row.get_ref(0)? else {
+        return Err(Preparing.into());
+    };
+    ensure!(parents.len() <= *remaining, Preparing);
+    *remaining -= parents.len();
+    serde_json::from_slice(parents).map_err(|_| Preparing.into())
 }
 
 pub(super) fn prepare(
@@ -243,10 +264,18 @@ fn prepare_scope(
             .into_iter()
             .map(|(ply, card, learned)| {
                 let eligible = eligible(db, day, &card, ply, introductions)?;
-                Ok((card, learned, eligible))
+                let parents = if eligible
+                    .as_ref()
+                    .is_some_and(|work| work.waiting > 0 && work.member.pending_after.is_none())
+                {
+                    planner_parents(db, day, &card, remaining)?
+                } else {
+                    Vec::new()
+                };
+                Ok((card, learned, eligible, parents))
             })
             .collect::<Result<Vec<_>>>()?;
-        for (card, _, _) in &work {
+        for (card, _, _, _) in &work {
             let Some(&index) = ranks.get(card) else {
                 continue;
             };
@@ -262,17 +291,14 @@ fn prepare_scope(
             }
             let mut introduced: HashSet<_> = learned_context.iter().collect();
             let mut members = Vec::new();
-            for (card, learned, work) in &work {
+            for (card, learned, work, parents) in &work {
                 if *learned {
                     introduced.insert(card);
                 }
                 if let Some(work) = work
                     && (work.member.anchor(anchor)
                         || work.member.pending_after.map_or_else(
-                            || {
-                                work.waiting == 0
-                                    || work.parents.iter().all(|p| introduced.contains(p))
-                            },
+                            || work.waiting == 0 || parents.iter().all(|p| introduced.contains(p)),
                             |after| after <= selected.saturating_add(members.len() as i64),
                         ))
                 {
@@ -385,4 +411,53 @@ pub(crate) fn member_current(db: &Connection, day: &str, member: &Member) -> Res
         return Ok(false);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planner_prerequisites_are_metered_and_recover_on_the_same_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&dir.path().join("planner-prerequisites.sqlite3"))?;
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Opening".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let now = chrono::Utc::now().timestamp();
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        let day = super::super::day(&db, &super::super::day_at(now)?)?.unwrap();
+        let (card, encoded, waiting): (String, String, i64) = db.query_row(
+            "SELECT n.card_id,n.parents,n.waiting FROM daily_new n JOIN cards c ON c.id=n.card_id
+             WHERE n.day=?1 AND n.generation=?2 AND c.answers=json_array('g1f3')",
+            (&day.key, day.opening_head),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(waiting, 1);
+        let e4: String = db.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('e2e4')",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut remaining = encoded.len() - 1;
+        assert!(
+            planner_parents(&db, &day, &card, &mut remaining)
+                .unwrap_err()
+                .is::<Preparing>()
+        );
+        assert_eq!(remaining, encoded.len() - 1);
+
+        let mut remaining = encoded.len();
+        assert_eq!(planner_parents(&db, &day, &card, &mut remaining)?, [e4]);
+        assert_eq!(remaining, 0);
+        Ok(())
+    }
 }

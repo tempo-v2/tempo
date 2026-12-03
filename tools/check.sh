@@ -31,7 +31,9 @@ case "${1:-develop}" in
     check_boundary review::tests::issued_branch_finishes_only_at_its_payoff_and_replays
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary review::tests::italian_reviews_and_introduction_share_one_authored_pass
+    check_boundary daily_store::opening_pass::tests::planner_prerequisites_are_metered_and_recover_on_the_same_slot
     check_boundary review::tests::ready_tactic_next_survives_opening_route_preparation_denial
+    check_boundary review::tests::ready_tactic_next_survives_oversized_waiting_opening_prerequisites
     check_boundary review::tests::schema_58_opening_prompt_and_accepted_receipt_survive_grouping_migration
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply

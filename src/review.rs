@@ -1986,12 +1986,20 @@ mod tests {
     #[test]
     fn ready_tactic_next_survives_opening_route_preparation_denial() -> Result<()> {
         for pending_tactic in [false, true] {
-            tactic_with_unavailable_openings(pending_tactic)?;
+            tactic_with_unavailable_openings(pending_tactic, false)?;
         }
         Ok(())
     }
 
-    fn tactic_with_unavailable_openings(pending_tactic: bool) -> Result<()> {
+    #[test]
+    fn ready_tactic_next_survives_oversized_waiting_opening_prerequisites() -> Result<()> {
+        tactic_with_unavailable_openings(false, true)
+    }
+
+    fn tactic_with_unavailable_openings(
+        pending_tactic: bool,
+        oversized_parents: bool,
+    ) -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let dir = tempfile::tempdir()?;
         let mut db = db::Database::init(&dir.path().join("openings-unavailable.sqlite3"))?;
@@ -2032,16 +2040,48 @@ mod tests {
                 FROM prepared_queue", [])?;
         }
         daily_store::prepare_test_day(&mut db, now)?;
+        let original_parents = if oversized_parents {
+            let slot: (String, String, i64, String, i64) = db.query_row(
+                "SELECT n.card_id,n.day,n.generation,n.parents,n.waiting
+                 FROM daily_new n JOIN cards c ON c.id=n.card_id
+                 JOIN daily_day d ON d.day=n.day AND d.opening_new_head=n.generation
+                 WHERE c.answers=json_array('g1f3')",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+            assert_eq!(slot.4, 1);
+            // This JSON is valid. Its whitespace alone exhausts the shared
+            // planning capture limit before the parent list can be decoded.
+            assert_eq!(
+                db.execute(
+                    "UPDATE daily_new SET parents=printf('%*s',33554433,'')||parents
+                 WHERE card_id=?1 AND day=?2 AND generation=?3",
+                    (&slot.0, &slot.1, slot.2),
+                )?,
+                1
+            );
+            Some(slot)
+        } else {
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|event: AuthContext| match event.action {
+                AuthAction::Read {
+                    table_name: "openings",
+                    column_name: "canonical_route",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            None
+        };
         db.execute("UPDATE study_order_state SET basis=NULL", [])?;
-        db.flush_prepared_statement_cache();
-        db.authorizer(Some(|event: AuthContext| match event.action {
-            AuthAction::Read {
-                table_name: "openings",
-                column_name: "canonical_route",
-                ..
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }));
         daily_store::order::prepare_test(&mut db, now)?;
         let next = next_at(
             &mut db,
@@ -2058,6 +2098,36 @@ mod tests {
                 .get::<_, i64>(0))?,
             0
         );
+        if let Some((card, day, generation, parents, _)) = original_parents {
+            answer(
+                &mut db,
+                AnswerIntentV1 {
+                    attempt: next.attempt,
+                    dataset: next.dataset.clone(),
+                    action: AnswerAction::Play("e2e4".into()),
+                },
+            )?;
+            let after_tactic = || Next {
+                after: Some(next.attempt),
+                dataset: Some(next.dataset.clone()),
+            };
+            assert!(matches!(
+                next_at(&mut db, after_tactic(), now),
+                Err(error) if error.is::<daily_store::Preparing>()
+            ));
+            assert_eq!(
+                db.execute(
+                    "UPDATE daily_new SET parents=?4 WHERE card_id=?1 AND day=?2 AND generation=?3",
+                    (card, day, generation, parents),
+                )?,
+                1
+            );
+            daily_store::order::prepare_test(&mut db, now)?;
+            assert_eq!(
+                next_at(&mut db, after_tactic(), now)?.unwrap().kind,
+                "opening"
+            );
+        }
         Ok(())
     }
 
@@ -2253,6 +2323,25 @@ mod tests {
                 "malformed-representative"
             );
         }
+        fn without_prerequisites<T>(
+            db: &mut Connection,
+            run: impl FnOnce(&mut Connection) -> Result<T>,
+        ) -> Result<T> {
+            use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "daily_new",
+                    column_name: "parents",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            let result = run(db);
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            result
+        }
+
         let open = |db: &mut Connection| -> Result<Value> {
             Ok(serde_json::to_value(next_at(
                 db,
@@ -2276,7 +2365,7 @@ mod tests {
         };
         let mut runs = Vec::new();
         for branch in [anchor == "f3g5", anchor != "f3g5"] {
-            let mut view = open(&mut db)?;
+            let mut view = without_prerequisites(&mut db, open)?;
             let run = view["opening"]["run"].clone();
             let prefix = if runs.is_empty() { "recall" } else { "replay" };
             assert_eq!(
@@ -2342,7 +2431,7 @@ mod tests {
                         assert_eq!(db.total_changes(), before);
                         daily_store::prepare_test_day(&mut db, now)?;
                     }
-                    view = act(&mut db, &view, advance)?;
+                    view = without_prerequisites(&mut db, |db| act(db, &view, advance))?;
                 }
             }
             assert_eq!(view["opening"]["phase"], "complete");
