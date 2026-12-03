@@ -38,6 +38,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const [controlsTarget, setControlsTarget] = useState(null);
   const [mode, setMode] = useState("games");
   const list = useList("games", mode === "games");
+  const hasArchivedGames = list.rows.length > 0;
   const [context, setContext] = useState(null);
   const [contextRetry, setContextRetry] = useState(0);
   const dataset = context?.dataset;
@@ -48,6 +49,8 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const [repertoire, setRepertoire] = useState(null);
   const [username, setUsername] = useState("");
   const [pgn, setPgn] = useState("");
+  const importDetails = useRef(null);
+  const importInteracted = useRef(false);
   const [jobs, setJobs] = useState([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -59,6 +62,13 @@ export function Games({ jump, addOpening, settings, sounds }) {
   useLayoutEffect(() => {
     if (reviewingFork) forkReviewPanel.current?.focus({ preventScroll: true });
   }, [game, reviewingFork]);
+  useLayoutEffect(() => {
+    // After interaction, the browser owns the disclosure state across refreshes.
+    if (!importInteracted.current) importDetails.current.open = !hasArchivedGames;
+  }, [hasArchivedGames]);
+  function preserveImportDisclosure() {
+    importInteracted.current = true;
+  }
   const closeCaptureVariation = useCallback(() => {
     setReplayPosition(current => current.variation?.kind === "capture"
       ? { ply: current.variation.ply, variation: null } : current);
@@ -279,7 +289,9 @@ export function Games({ jump, addOpening, settings, sounds }) {
             }} />}
           <More list={list} />
         </>}
-        <details open={!list.rows.length}><summary>Import games</summary>
+        <details ref={importDetails} onPointerDownCapture={preserveImportDisclosure}
+          onFocusCapture={preserveImportDisclosure} onClickCapture={preserveImportDisclosure}>
+          <summary>Import games</summary>
           {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
             <strong>{labels[provider]}</strong>
             <button disabled={busy} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
