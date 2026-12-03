@@ -36,6 +36,7 @@ case "${1:-develop}" in
     check_boundary review::tests::ready_tactic_next_survives_opening_route_preparation_denial
     check_boundary review::tests::ready_tactic_next_survives_oversized_waiting_opening_prerequisites
     check_boundary review::tests::schema_58_opening_prompt_and_accepted_receipt_survive_grouping_migration
+    check_boundary review::tests::schema_59_evans_prepared_order_rebuilds_and_issued_run_stays_pinned
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order

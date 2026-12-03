@@ -444,7 +444,8 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     };
     let order_ready: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM study_order_state
-         WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1 AND opening_unavailable=0
+         WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1
+           AND authored_prefix_ready=1 AND opening_unavailable=0
            AND (cursor<size OR complete=1))",
         [&day.key],
         |row| row.get(0),

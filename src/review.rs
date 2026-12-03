@@ -1964,16 +1964,39 @@ mod tests {
         SavedContinuation,
     }
 
-    #[test]
-    fn evans_gambit_introductions_share_the_saved_prefix_and_continuation() -> Result<()> {
-        evans_gambit_pass(true)?;
-        evans_gambit_pass(false)
+    #[derive(Clone, Copy)]
+    enum EvansPrefix {
+        Exact,
+        DifferentRoot,
+        Transposed,
     }
 
-    fn evans_gambit_pass(exact_prefix: bool) -> Result<()> {
-        use serde_json::json;
-        let fixture = tempfile::tempdir()?;
-        let mut db = db::Database::init(&fixture.path().join("evans-gambit.sqlite3"))?;
+    const EVANS_CONTEXT: &[(&str, &str)] =
+        &[("recall", "e7e5"), ("recall", "b8c6"), ("recall", "f8c5")];
+
+    #[test]
+    fn evans_gambit_introductions_share_the_saved_prefix_and_continuation() -> Result<()> {
+        for (prefix, context, grouped) in [
+            (EvansPrefix::Exact, EVANS_CONTEXT, true),
+            (EvansPrefix::DifferentRoot, &[][..], false),
+            (
+                EvansPrefix::Transposed,
+                &["b8c6", "e7e5", "f8c5"][..],
+                false,
+            ),
+        ] {
+            let fixture = tempfile::tempdir()?;
+            let mut db = db::Database::init(&fixture.path().join("evans-gambit.sqlite3"))?;
+            let now = Utc::now().timestamp();
+            prepare_evans(&mut db, now, prefix)?;
+            let view = evans_next(&mut db, now)?;
+            let teach = evans_prefix(&mut db, now, view, context)?;
+            finish_evans(&mut db, now, &teach, grouped)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_evans(db: &mut Connection, now: i64, prefix: EvansPrefix) -> Result<()> {
         let complete = chess::parse_gap_pgn(
             "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. b4 Bxb4 5. c3 Ba5 6. Qb3 Qe7 *",
         )?
@@ -1982,7 +2005,7 @@ mod tests {
             let mut route = complete.clone();
             route.moves.truncate(moves);
             crate::catalog::save_opening(
-                &db,
+                db,
                 &crate::catalog::OpeningInput {
                     name: "Evans Gambit".into(),
                     color: "black".into(),
@@ -1993,34 +2016,48 @@ mod tests {
             )
         };
         let root = save(6, 0, None)?;
-        if exact_prefix {
+        if let EvansPrefix::Exact = prefix {
             save(8, 7, Some(&root))?;
         } else {
+            let route = match prefix {
+                EvansPrefix::DifferentRoot => chess::Route {
+                    fen: chess::fen(&chess::board_at(&complete, 7)?),
+                    moves: vec!["c5b4".into()],
+                },
+                EvansPrefix::Transposed => {
+                    let route =
+                        chess::parse_gap_pgn("1. Nf3 Nc6 2. e4 e5 3. Bc4 Bc5 4. b4 Bxb4 *")?.main;
+                    assert_eq!(route.fen, complete.fen);
+                    assert_eq!(
+                        chess::position_id(&chess::board_at(&route, 7)?),
+                        chess::position_id(&chess::board_at(&complete, 7)?)
+                    );
+                    route
+                }
+                EvansPrefix::Exact => unreachable!(),
+            };
+            let start_at = route.moves.len() - 1;
             crate::catalog::save_opening(
-                &db,
+                db,
                 &crate::catalog::OpeningInput {
-                    name: "Evans Gambit from a position".into(),
+                    name: "Evans Gambit alternative prefix".into(),
                     color: "black".into(),
-                    route: chess::Route {
-                        fen: chess::fen(&chess::board_at(&complete, 7)?),
-                        moves: vec!["c5b4".into()],
-                    },
-                    start_at: 0,
+                    route,
+                    start_at,
                 },
                 Some(&root),
             )?;
         }
         save(12, 9, Some(&root))?;
 
-        let now = Utc::now().timestamp();
         db.execute(
             "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards
              WHERE json_extract(answers,'$[0]') IN ('e7e5','b8c6','f8c5')",
             (now - 86400, now + 86400),
         )?;
         db.execute("UPDATE new_opening_settings SET opening_limit=2", [])?;
-        while !queue_store::seed_batch(&mut db)? {}
-        daily_store::prepare_test_day(&mut db, now)?;
+        while !queue_store::seed_batch(db)? {}
+        daily_store::prepare_test_day(db, now)?;
         assert_eq!(
             db.query_row(
                 "SELECT n.waiting FROM daily_new n JOIN daily_day d
@@ -2033,9 +2070,13 @@ mod tests {
             1,
             "Ba5 is planned today and waiting for Bxb4"
         );
-        let mut view = serde_json::to_value(
+        Ok(())
+    }
+
+    fn evans_next(db: &mut Connection, now: i64) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(
             next_at(
-                &mut db,
+                db,
                 Next {
                     after: None,
                     dataset: None,
@@ -2043,45 +2084,86 @@ mod tests {
                 now,
             )?
             .expect("Evans opening pass"),
-        )?;
+        )?)
+    }
+
+    fn evans_command(
+        view: &serde_json::Value,
+        action: serde_json::Value,
+    ) -> Result<opening_line::Command> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "dataset": view["dataset"], "run": view["opening"]["run"],
+            "revision": view["opening"]["revision"], "action": action,
+        }))?)
+    }
+
+    fn evans_prefix(
+        db: &mut Connection,
+        now: i64,
+        mut view: serde_json::Value,
+        context: &[(&str, &str)],
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
         let run = view["opening"]["run"].clone();
-        let act =
-            |db: &mut Connection, view: &serde_json::Value, action| -> Result<serde_json::Value> {
-                let command = serde_json::from_value(json!({
-                    "dataset":view["dataset"], "run":view["opening"]["run"],
-                    "revision":view["opening"]["revision"], "action":action,
-                }))?;
-                Ok(opening_command_at(db, command, now)?["view"].clone())
-            };
-        if !exact_prefix {
-            assert_eq!(view["opening"]["role"], "teach");
-            assert_eq!(view["opening"]["guide"], "c5b4");
-            let result = act(&mut db, &view, json!({"kind":"play","movement":"c5b4"}))?;
-            assert_eq!(result["opening"]["phase"], "complete");
-            return Ok(());
-        }
-        for (index, movement) in ["e7e5", "b8c6", "f8c5", "c5b4", "b4a5"]
-            .into_iter()
-            .enumerate()
-        {
+        for &(role, movement) in context {
             assert_eq!(view["opening"]["run"], run);
-            assert_eq!(
-                view["opening"]["role"],
-                if index < 3 { "recall" } else { "teach" }
-            );
-            let result = act(&mut db, &view, json!({"kind":"play","movement":movement}))?;
-            if index >= 3 {
-                assert_eq!(result["opening"]["feedback"]["rating"], "Good");
-            }
-            if movement == "b4a5" {
-                assert_eq!(result["opening"]["phase"], "complete");
-                break;
-            }
-            assert_eq!(
-                result["opening"]["phase"], "accepted",
-                "continue after {movement}"
-            );
-            view = act(&mut db, &result, json!({"kind":"advance"}))?;
+            assert_eq!(view["opening"]["role"], role, "{movement}");
+            let action = if role == "show" {
+                assert_eq!(view["opening"]["guide"], movement);
+                json!({"kind":"replay"})
+            } else {
+                json!({"kind":"play","movement":movement})
+            };
+            let result = opening_command_at(db, evans_command(&view, action)?, now)?;
+            assert_eq!(result["view"]["opening"]["phase"], "accepted", "{movement}");
+            assert_eq!(result["view"]["opening"]["feedback"]["moves"][0], movement);
+            view = opening_command_at(
+                db,
+                evans_command(&result["view"], json!({"kind":"advance"}))?,
+                now,
+            )?["view"]
+                .clone();
+        }
+        assert_eq!(view["opening"]["run"], run);
+        assert_eq!(view["opening"]["role"], "teach", "{view}");
+        assert_eq!(view["opening"]["guide"], "c5b4");
+        Ok(view)
+    }
+
+    fn finish_evans(
+        db: &mut Connection,
+        now: i64,
+        teach: &serde_json::Value,
+        grouped: bool,
+    ) -> Result<()> {
+        use serde_json::json;
+        let result = opening_command_at(
+            db,
+            evans_command(teach, json!({"kind":"play","movement":"c5b4"}))?,
+            now,
+        )?;
+        assert_eq!(result["view"]["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(
+            result["view"]["opening"]["phase"],
+            if grouped { "accepted" } else { "complete" }
+        );
+        if grouped {
+            let next = opening_command_at(
+                db,
+                evans_command(&result["view"], json!({"kind":"advance"}))?,
+                now,
+            )?;
+            let next = &next["view"];
+            assert_eq!(next["opening"]["run"], teach["opening"]["run"]);
+            assert_eq!(next["opening"]["role"], "teach");
+            assert_eq!(next["opening"]["guide"], "b4a5");
+            let result = opening_command_at(
+                db,
+                evans_command(next, json!({"kind":"play","movement":"b4a5"}))?,
+                now,
+            )?;
+            assert_eq!(result["view"]["opening"]["feedback"]["rating"], "Good");
+            assert_eq!(result["view"]["opening"]["phase"], "complete");
         }
         assert_eq!(
             db.query_row(
@@ -2089,8 +2171,102 @@ mod tests {
                 [],
                 |r| r.get::<_, i64>(0)
             )?,
-            2
+            if grouped { 2 } else { 1 }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_59_evans_prepared_order_rebuilds_and_issued_run_stays_pinned() -> Result<()> {
+        use serde_json::json;
+        for issue_before_migration in [false, true] {
+            let fixture = tempfile::tempdir()?;
+            let path = fixture.path().join("evans-predecessor.sqlite3");
+            let mut db = db::Database::init(&path)?;
+            let now = Utc::now().timestamp();
+            let day = daily_store::day_at(now)?;
+            prepare_evans(&mut db, now, EvansPrefix::Exact)?;
+            // Reproduce the old planner output while retaining the actual day, offers and versions.
+            assert_eq!(
+                db.execute(
+                    "UPDATE study_order_entry SET opening_pass=NULL
+                     WHERE generation=(SELECT head FROM study_order_state) AND opening_pass IS NOT NULL",
+                    [],
+                )?, 1
+            );
+            let issued = if issue_before_migration {
+                // With the retained head still selectable, the same rows issue a singleton.
+                let first = evans_next(&mut db, now)?;
+                assert_eq!(first["opening"]["prompts"], 4);
+                let action = json!({"kind":"play","movement":"e7e5"});
+                let receipt =
+                    opening_command_at(&mut db, evans_command(&first, action.clone())?, now)?;
+                Some((first, action, receipt, evans_next(&mut db, now)?))
+            } else {
+                None
+            };
+            db.execute_batch(
+                "ALTER TABLE study_order_state DROP COLUMN authored_prefix_ready;
+                 PRAGMA user_version=59;",
+            )?;
+            let read_order = |db: &Connection| {
+                db.query_row(
+                    "SELECT head,generation,basis,revision,cursor,size,grouped_ready FROM study_order_state",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?)),
+                )
+            };
+            let old_order = read_order(&db)?;
+            if !issue_before_migration {
+                assert_eq!(
+                    old_order.2, old_order.3,
+                    "predecessor plan must have a coherent basis"
+                );
+            }
+            assert_eq!(old_order.6, 1);
+            drop(db);
+
+            db::Database::migrate_games(&path)?;
+            let mut db = db::Database::init(&path)?;
+            assert_eq!(read_order(&db)?, old_order);
+            assert!(matches!(daily_store::order::head(&db, &day),
+                Err(error) if error.is::<daily_store::Preparing>()));
+            if let Some((first, action, receipt, retained_view)) = issued {
+                let before = db.total_changes();
+                assert_eq!(evans_next(&mut db, now)?, retained_view);
+                assert_eq!(
+                    opening_command_at(&mut db, evans_command(&first, action)?, now)?,
+                    receipt
+                );
+                assert_eq!(db.total_changes(), before);
+                let next = opening_command_at(
+                    &mut db,
+                    evans_command(&receipt["view"], json!({"kind":"advance"}))?,
+                    now,
+                )?;
+                let teach = evans_prefix(&mut db, now, next["view"].clone(), &EVANS_CONTEXT[1..])?;
+                finish_evans(&mut db, now, &teach, false)?;
+            } else {
+                assert_eq!(daily_store::counts(&db, now)?.unwrap()["preparing"], true);
+                let before = db.total_changes();
+                assert!(matches!(
+                    next_at(&mut db, Next { after: None, dataset: None }, now),
+                    Err(error) if error.is::<daily_store::Preparing>()
+                ));
+                assert_eq!(db.total_changes(), before);
+                daily_store::order::prepare_test(&mut db, now)?;
+                assert_ne!(
+                    daily_store::order::head(&db, &day)?.unwrap().generation,
+                    old_order.0
+                );
+                assert_eq!(daily_store::counts(&db, now)?.unwrap()["preparing"], false);
+                let view = evans_next(&mut db, now)?;
+                let teach = evans_prefix(&mut db, now, view, EVANS_CONTEXT)?;
+                finish_evans(&mut db, now, &teach, true)?;
+            }
+        }
         Ok(())
     }
 
