@@ -1961,7 +1961,137 @@ mod tests {
         Alternate,
         PoisonedContext,
         PendingTail,
-        OwnedSuffix,
+        SavedContinuation,
+    }
+
+    #[test]
+    fn evans_gambit_introductions_share_the_saved_prefix_and_continuation() -> Result<()> {
+        evans_gambit_pass(true)?;
+        evans_gambit_pass(false)
+    }
+
+    fn evans_gambit_pass(exact_prefix: bool) -> Result<()> {
+        use serde_json::json;
+        let fixture = tempfile::tempdir()?;
+        let mut db = db::Database::init(&fixture.path().join("evans-gambit.sqlite3"))?;
+        let complete = chess::parse_gap_pgn(
+            "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. b4 Bxb4 5. c3 Ba5 6. Qb3 Qe7 *",
+        )?
+        .main;
+        let save = |moves: usize, start_at: usize, parent: Option<&str>| {
+            let mut route = complete.clone();
+            route.moves.truncate(moves);
+            crate::catalog::save_opening(
+                &db,
+                &crate::catalog::OpeningInput {
+                    name: "Evans Gambit".into(),
+                    color: "black".into(),
+                    route,
+                    start_at,
+                },
+                parent,
+            )
+        };
+        let root = save(6, 0, None)?;
+        if exact_prefix {
+            save(8, 7, Some(&root))?;
+        } else {
+            crate::catalog::save_opening(
+                &db,
+                &crate::catalog::OpeningInput {
+                    name: "Evans Gambit from a position".into(),
+                    color: "black".into(),
+                    route: chess::Route {
+                        fen: chess::fen(&chess::board_at(&complete, 7)?),
+                        moves: vec!["c5b4".into()],
+                    },
+                    start_at: 0,
+                },
+                Some(&root),
+            )?;
+        }
+        save(12, 9, Some(&root))?;
+
+        let now = Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards
+             WHERE json_extract(answers,'$[0]') IN ('e7e5','b8c6','f8c5')",
+            (now - 86400, now + 86400),
+        )?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=2", [])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        assert_eq!(
+            db.query_row(
+                "SELECT n.waiting FROM daily_new n JOIN daily_day d
+                     ON (n.day,n.generation)=(d.day,d.opening_new_head)
+                 JOIN cards c ON c.id=n.card_id
+                 WHERE c.answers=json_array('b4a5') AND n.committed=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?,
+            1,
+            "Ba5 is planned today and waiting for Bxb4"
+        );
+        let mut view = serde_json::to_value(
+            next_at(
+                &mut db,
+                Next {
+                    after: None,
+                    dataset: None,
+                },
+                now,
+            )?
+            .expect("Evans opening pass"),
+        )?;
+        let run = view["opening"]["run"].clone();
+        let act =
+            |db: &mut Connection, view: &serde_json::Value, action| -> Result<serde_json::Value> {
+                let command = serde_json::from_value(json!({
+                    "dataset":view["dataset"], "run":view["opening"]["run"],
+                    "revision":view["opening"]["revision"], "action":action,
+                }))?;
+                Ok(opening_command_at(db, command, now)?["view"].clone())
+            };
+        if !exact_prefix {
+            assert_eq!(view["opening"]["role"], "teach");
+            assert_eq!(view["opening"]["guide"], "c5b4");
+            let result = act(&mut db, &view, json!({"kind":"play","movement":"c5b4"}))?;
+            assert_eq!(result["opening"]["phase"], "complete");
+            return Ok(());
+        }
+        for (index, movement) in ["e7e5", "b8c6", "f8c5", "c5b4", "b4a5"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(view["opening"]["run"], run);
+            assert_eq!(
+                view["opening"]["role"],
+                if index < 3 { "recall" } else { "teach" }
+            );
+            let result = act(&mut db, &view, json!({"kind":"play","movement":movement}))?;
+            if index >= 3 {
+                assert_eq!(result["opening"]["feedback"]["rating"], "Good");
+            }
+            if movement == "b4a5" {
+                assert_eq!(result["opening"]["phase"], "complete");
+                break;
+            }
+            assert_eq!(
+                result["opening"]["phase"], "accepted",
+                "continue after {movement}"
+            );
+            view = act(&mut db, &result, json!({"kind":"advance"}))?;
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM attempts WHERE result IS NOT NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        Ok(())
     }
 
     #[test]
@@ -1976,7 +2106,8 @@ mod tests {
             ("b2b4", false, Alternate),
             ("c2c3", false, PoisonedContext),
             ("c2c3", false, PendingTail),
-            ("b2b4", false, OwnedSuffix),
+            ("b2b4", false, SavedContinuation),
+            ("c2c3", false, SavedContinuation),
         ] {
             italian_pass(anchor, chain, fixture)?;
         }
@@ -2208,7 +2339,7 @@ mod tests {
             "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 (3... Nf6 4. Ng5) 4. c3 Nf6 5. d4 exd4 6. b4 *",
         )?;
         let mut main = pgn.main.clone();
-        let authored_suffix = fixture == ItalianFixture::OwnedSuffix;
+        let authored_suffix = fixture == ItalianFixture::SavedContinuation;
         if authored_suffix {
             main.moves.truncate(7);
         }
@@ -2378,14 +2509,7 @@ mod tests {
                 expected.push(("scheduled", "f3g5"));
             } else {
                 expected.extend([
-                    (
-                        if authored_suffix {
-                            "recall"
-                        } else {
-                            "scheduled"
-                        },
-                        "c2c3",
-                    ),
+                    ("scheduled", "c2c3"),
                     (if chain { "teach" } else { "recall" }, "d2d4"),
                     ("teach", "b2b4"),
                 ]);
@@ -2436,14 +2560,6 @@ mod tests {
             }
             assert_eq!(view["opening"]["phase"], "complete");
             assert!(act(&mut db, &view, json!({"kind":"leave"}))?.is_null());
-            if authored_suffix {
-                assert!(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM daily_due WHERE card_id=?1)",
-                    [&c3],
-                    |r| r.get::<_, bool>(0)
-                )?);
-                return Ok(());
-            }
             daily_store::order::prepare_test(&mut db, now)?;
             runs.push(run);
         }

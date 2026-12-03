@@ -214,6 +214,16 @@ fn prepare_scope(
          FROM active_opening_position c
          WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
     )?;
+    let mut authored_prefix = db.prepare_cached(
+        "SELECT EXISTS(
+            SELECT 1 FROM opening_catalog_head h
+            CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+                ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+            CROSS JOIN openings o ON o.id=m.line
+            WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
+              AND m.drill_path>=?4 AND m.drill_path<?5 AND o.start_at<=?6
+        )",
+    )?;
     while let Some(row) = rows.next()? {
         ensure!(Instant::now() < deadline, Preparing);
         let Some(route_bytes) = row.get::<_, Option<usize>>(1)? else {
@@ -254,12 +264,23 @@ fn prepare_scope(
             if answers.contains(&chess::uci(movement)) {
                 let card: String = row.get(0)?;
                 let learned = row.get(1)?;
-                if ply < start_at {
-                    if learned {
-                        learned_context.insert(card);
-                    }
-                } else if seen.insert(card.clone()) {
+                let authored = if ply >= start_at {
+                    true
+                } else {
+                    // Match complete canonical move tokens from the same root.
+                    // A matching position reached by another path is insufficient.
+                    let mut lower = serde_json::to_string(&route.moves[..=ply])?;
+                    lower.pop();
+                    let upper = format!("{lower}~");
+                    authored_prefix.query_row(
+                        (repertoire, color, &route.fen, &lower, &upper, ply),
+                        |row| row.get::<_, bool>(0),
+                    )?
+                };
+                if authored && seen.insert(card.clone()) {
                     occurrences.push((ply, card, learned));
+                } else if !authored && learned {
+                    learned_context.insert(card);
                 }
             }
             Ok(())
