@@ -238,6 +238,9 @@ fn verify_conversion(
             clean: true,
         }));
     }
+    if drawn(board) {
+        return Ok(None);
+    }
     let mut lower_bound = gain;
     let mut clean = prior_loss < i16::from(value(Role::Knight));
     let mut continuation: Option<(i16, String, Vec<String>)> = None;
@@ -247,7 +250,7 @@ fn verify_conversion(
             "Fork counterplay proof timed out"
         );
         let disputed = board.clone().play(counter)?;
-        if disputed.is_checkmate() {
+        if disputed.is_game_over() {
             return Ok(None);
         }
         let loss = material_gain(counter);
@@ -262,6 +265,9 @@ fn verify_conversion(
                 continue;
             }
             let retained = disputed.clone().play(retake)?;
+            if drawn(&retained) {
+                continue;
+            }
             let net = if retained.is_checkmate() {
                 40
             } else {
@@ -310,6 +316,10 @@ fn verify_conversion(
     }))
 }
 
+fn drawn(board: &Chess) -> bool {
+    board.is_insufficient_material() || board.is_stalemate()
+}
+
 fn counterplay(board: &Chess, target: Square) -> (i16, i16) {
     let mut recapture = 0;
     let mut counter = 0;
@@ -321,7 +331,7 @@ fn counterplay(board: &Chess, target: Square) -> (i16, i16) {
         counter = counter.max(gain);
         let mut after = board.clone();
         after.play_unchecked(reply);
-        if after.is_checkmate() {
+        if after.is_game_over() {
             counter = i16::MAX;
         }
     }
@@ -334,6 +344,9 @@ pub fn clean_capture(board: &Chess, movement: &str) -> Result<Option<Payoff>> {
         return Ok(None);
     }
     let after = board.clone().play(capture)?;
+    if drawn(&after) {
+        return Ok(None);
+    }
     let (recapture, counter) = counterplay(&after, capture.to());
     let gain = material_gain(capture);
     Ok(
@@ -373,6 +386,35 @@ mod tests {
     use super::*;
     use crate::chess::position;
     use std::time::Duration;
+
+    #[test]
+    fn a_countercapture_requiring_a_retaker_extends_the_displayed_line() -> Result<()> {
+        let board = position("3qk3/p7/8/3R4/5N2/8/8/7K b - - 0 1")?;
+        let prefix = vec!["d1d4".to_owned(), "c8b7".to_owned(), "d4d5".to_owned()];
+        let exercise = verify_conversion(
+            &board,
+            prefix,
+            1,
+            0,
+            Instant::now() + Duration::from_secs(1),
+        )?
+        .expect("The knight can retake the queen after it captures the rook");
+        assert_eq!(exercise.movements[3..], ["d8d5", "f4d5"]);
+        assert!(!exercise.clean);
+        Ok(())
+    }
+
+    #[test]
+    fn taking_the_last_piece_into_stalemate_is_not_a_payoff() -> Result<()> {
+        let board = position("7k/6b1/5KQ1/8/8/8/8/8 w - - 0 1")?;
+        let movement = super::super::parse_move(&board, "g6g7")?;
+        assert!(board.clone().play(movement)?.is_checkmate());
+        let stalemate = position("7k/5b2/6K1/5Q2/8/8/8/8 w - - 0 1")?;
+        let movement = super::super::parse_move(&stalemate, "f5f7")?;
+        assert!(stalemate.clone().play(movement)?.is_stalemate());
+        assert!(clean_capture(&stalemate, "f5f7")?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn detects_all_forking_pieces_in_rollout_order() -> Result<()> {

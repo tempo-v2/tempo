@@ -5,6 +5,8 @@ use crate::{
     study::{AnswerAction, Conflict, RepeatDisposition},
 };
 use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::Position;
+
 use serde::{Deserialize, Serialize};
 
 /// A source's opaque identity and immutable, Chess-validated solver route.
@@ -121,7 +123,8 @@ impl PublishedExercise {
             for ending in &branch.endings {
                 let movement = chess::parse_move(&board, ending)?;
                 ensure!(
-                    chess::uci(movement) == *ending && movement.is_capture(),
+                    chess::uci(movement) == *ending
+                        && (movement.is_capture() || board.clone().play(movement)?.is_checkmate()),
                     "Invalid payoff move"
                 );
             }

@@ -406,13 +406,16 @@ fn fork_lesson(
         .iter()
         .find(|fork| fork.movement == best)
         .ok_or_else(|| anyhow::anyhow!("Qualified fork is absent from the detector result"))?;
-    let baseline = chess::forks::payoff(board, best_root, deadline)?.ok_or(UnprovedForkPayoff)?;
+    let baseline = chess::forks::payoff(board, best_root, deadline)?;
     let side = if board.turn() == Color::White {
         Side::White
     } else {
         Side::Black
     };
-    let mut solutions = vec![(baseline, best_root.piece.label())];
+    let mut solutions: Vec<_> = baseline
+        .map(|payoff| (payoff, best_root.piece.label()))
+        .into_iter()
+        .collect();
     for line in lines
         .iter()
         .skip(1)
@@ -457,7 +460,7 @@ fn fork_lesson(
             std::cmp::Reverse(line.gain),
         )
     });
-    let (preferred, label) = &solutions[0];
+    let (preferred, label) = solutions.first().ok_or(UnprovedForkPayoff)?;
     let route = chess::Route {
         fen: chess::fen(board),
         moves: preferred.movements.clone(),
