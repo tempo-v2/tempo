@@ -28,18 +28,16 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
         const saved = await pendingCardAction(target.dataset, "manage");
         if (signal.aborted) return;
         const action = saved?.action;
-        if (action?.kind === "replace_tactic" && action.target.card === target.card && action.target.version === target.version) {
-          setAttempt(saved);
-          setName(action.name);
-          setPgn(action.pgn);
-          return;
-        }
+        const matching = action?.kind === "replace_tactic" &&
+          action.target.card === target.card && action.target.version === target.version;
+        if (matching) setAttempt(saved);
+        // A saved delivery can be retried without displaying its solution.
+        // Reopened drafts still need the server's current disclosure check.
         const view = await readView("tactics/edit?" + query, signal);
-        const game = position(view.route);
         if (!signal.aborted) {
           setDetail(view);
-          setName(view.title);
-          setPgn(game.pgn());
+          setName(matching ? action.name : view.title);
+          setPgn(matching ? action.pgn : position(view.route).pgn());
         }
       } catch (error) {
         if (!signal.aborted) setIssue(error);
@@ -86,11 +84,12 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
   return <section aria-label="Edit personal puzzle">
     <h1>Edit puzzle</h1>
     {detail && <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={[]} />}
-    {issue && <p role="alert">{issue.message} {!detail && !attempt && (issue.code === "card_answer_hidden"
+    {issue && <p role="alert">{issue.message} {!detail && (issue.code === "card_answer_hidden"
       ? <button disabled={pending} onClick={unlock}>End exercise and open editor</button>
       : <button onClick={() => { setIssue(null); setReload(value => value + 1); }}>Retry load</button>)}</p>}
     {!detail && !attempt && !issue && <p role="status">Loading puzzle…</p>}
-    {(detail || attempt || pgn) && <form onSubmit={save}>
+    {attempt && !detail && <button disabled={pending} onClick={save}>Retry saved change</button>}
+    {detail && <form onSubmit={save}>
       <label>Name <input value={name} maxLength={160} required disabled={pending || Boolean(attempt)}
         onChange={event => setName(event.target.value)} /></label>
       <label>Solution PGN <textarea rows={8} value={pgn} required disabled={pending || Boolean(attempt)}

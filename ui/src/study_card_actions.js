@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { acknowledgeCardAction, cardActionScope, saveCardAction } from "./answer-journal.js";
+import { acknowledgeCardAction, cardActionScope, pendingCardAction, saveCardAction } from "./answer-journal.js";
 
 const deliveries = new Map();
 const accepted = new Map();
@@ -52,8 +52,12 @@ export function deliverCardAction(command) {
   return delivery;
 }
 
-export function authorizeCardEditor({ dataset, card, version }, { activity, authorization }) {
-  return deliverCardAction(cardAction(dataset, {
-    kind: "open_authoring", target: { card, version }, activity, authorization,
-  }));
+export async function authorizeCardEditor({ dataset, card, version }, { activity, authorization }) {
+  const action = { kind: "open_authoring", target: { card, version }, activity, authorization };
+  const saved = await pendingCardAction(dataset, "editor-disclosure");
+  if (saved) {
+    const receipt = await deliverCardAction(saved);
+    if (JSON.stringify(saved.action) === JSON.stringify(action)) return receipt;
+  }
+  return deliverCardAction(cardAction(dataset, action));
 }

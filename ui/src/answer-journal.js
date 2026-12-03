@@ -309,6 +309,7 @@ export function resolveOpeningLeave(leave) {
 
 export const cardActionScope = command => {
   if (command.action.kind === "mark") return "mark";
+  if (command.action.kind === "open_authoring") return "editor-disclosure";
   return ["bury", "edit"].includes(command.action.kind) ? "study" : "manage";
 };
 const cardActionKey = (dataset, scope) => ["card-action", scope, dataset];

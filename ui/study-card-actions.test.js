@@ -19,6 +19,7 @@ test("a known Bury receipt survives journal cleanup failure and is never reposte
         builder.onLoad({ filter: /^journal$/, namespace: "fixture" }, () => ({
           contents: `
             export const cardActionScope = () => "study";
+            export const pendingCardAction = async () => null;
             export const saveCardAction = command => globalThis.testCardJournal.save(command);
             export const acknowledgeCardAction = command => globalThis.testCardJournal.clear(command);
           `,
@@ -154,6 +155,64 @@ test("mounted Study continues grading after a failed Mark", async t => {
     assert.equal(commands[1].attempt, 21);
     assert.match(document.querySelector("main").textContent, /Again/);
     assert.ok(button("Edit"), "optional notes failure leaves Edit available");
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
+});
+
+test("a recovered tactic edit withholds its saved PGN during a newer blind attempt", async t => {
+  const { parseHTML } = await import("linkedom");
+  const { act, createElement } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const uiDir = fileURLToPath(new URL(".", import.meta.url));
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  const fakeGlobals = { window, document, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.fromEntries(Object.keys(fakeGlobals).map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, fakeGlobals);
+  const target = { dataset: "test-dataset", card: "old-puzzle", version: "original" };
+  const draft = "1. e4 e5 2. Nf3";
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: uiDir, entryPoints: ["src/card_editors.jsx"], bundle: true,
+    platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".svg": "dataurl" },
+    write: false,
+    plugins: [{
+      name: "Saved tactic draft fixture",
+      setup(plugin) {
+        plugin.onResolve({ filter: /^\.\/answer-journal\.js$/ },
+          () => ({ path: "journal", namespace: "fixture" }));
+        plugin.onLoad({ filter: /^journal$/, namespace: "fixture" }, () => ({
+          resolveDir: uiDir,
+          contents: `export * from "./src/answer-journal.js";
+            export const pendingCardAction = async () => ({
+              dataset: ${JSON.stringify(target.dataset)}, request: "recovered-request",
+              action: { kind: "replace_tactic", target: ${JSON.stringify(target)}, name: "Saved draft", pgn: ${JSON.stringify(draft)} },
+            });`,
+        }));
+      },
+    }],
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    const url = new URL(path, "http://tempo.test");
+    requests.push(url.pathname);
+    return Response.json({ code: "card_answer_hidden", error: "Opening this card reveals the answer.",
+      activity: { kind: "tactic", attempt: 32, answered: false }, authorization: "proof" }, { status: 409 });
+  });
+  const root = createRoot(document.querySelector("main"));
+  try {
+    await act(async () => { root.render(createElement(module.exports.PersonalTacticEditor, { target })); });
+    assert.deepEqual(requests, ["/api/tactics/edit"]);
+    assert.equal(document.querySelector("textarea"), null);
+    assert.doesNotMatch(document.querySelector("main").textContent, /e4 e5/);
+    const buttons = [...document.querySelectorAll("button")].map(button => button.textContent);
+    assert.ok(buttons.includes("Retry saved change"));
+    assert.ok(buttons.includes("End exercise and open editor"));
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {
