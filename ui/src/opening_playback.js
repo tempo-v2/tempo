@@ -13,7 +13,7 @@ function decodeDelay(reply) {
   return delay;
 }
 
-export function useOpeningPlayback(page, privateAccess) {
+export function useOpeningPlayback(page) {
   const [delay, setDelay] = useState(null);
   const [readError, setReadError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -23,7 +23,7 @@ export function useOpeningPlayback(page, privateAccess) {
   const reload = () => setAttempt(n => n + 1);
 
   useEffect(() => {
-    if (page !== "Study" && page !== "Drill" && (page !== "Settings" || privateAccess)) return;
+    if (page !== "Study" && page !== "Drill" && page !== "Settings") return;
     let active = true;
     async function refresh() {
       if (!active || document.hidden || read.current || saveInFlight.current) return;
@@ -55,7 +55,7 @@ export function useOpeningPlayback(page, privateAccess) {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [page, privateAccess, attempt]);
+  }, [page, attempt]);
 
   async function save(next) {
     if (saveInFlight.current) throw new Error("An opening move pause save is already in progress.");

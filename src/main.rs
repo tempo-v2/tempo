@@ -1430,7 +1430,104 @@ impl http_body::Body for ShutdownBody {
 }
 
 fn router(path: &Path, port: u16, app: App) -> Router {
-    common_routes(&app)
+    browser_routes(&app)
+        .route("/api/openings/book-backfill", get(book_miss_status))
+        .route(
+            "/api/openings/book-backfill/prepare",
+            post(prepare_book_misses),
+        )
+        .route("/api/openings/book-backfill/apply", post(apply_book_misses))
+        .route("/api/openings/misses/preview", post(preview_opening_miss))
+        .route("/api/openings/misses", post(accept_opening_miss))
+        .route(
+            "/api/openings/misses/receipts/{request}",
+            get(opening_miss_receipt),
+        )
+        .route(
+            "/api/openings/introduction-priorities/{goal}",
+            get(opening_priority_status),
+        )
+        .route(
+            "/api/openings/introduction-priorities/{goal}/cancel",
+            post(cancel_opening_priority),
+        )
+        .merge(
+            Router::new()
+                .route("/api/tactics", post(save_tactic))
+                .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(
+                    app.tactics_pgn_receive(),
+                    receive_pgn,
+                )),
+        )
+        .route_service("/", ServeFile::new(path.join("index.html")))
+        .nest_service("/assets", ServeDir::new(path.join("assets")))
+        .layer(middleware::from_fn_with_state(port, loopback))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .with_state(app)
+}
+
+fn private_router(path: &Path, access: private_web::Access, app: App) -> Router {
+    browser_routes(&app)
+        .route_service("/", ServeFile::new(path.join("private.html")))
+        .nest_service("/assets", ServeDir::new(path.join("assets")))
+        .layer(middleware::from_fn_with_state(access, private_web::admit))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .with_state(app)
+}
+
+fn browser_routes(app: &App) -> Router<App> {
+    Router::new()
+        .merge(drill::routes())
+        .route("/api/openings/repertoires", get(repertoires))
+        .route(
+            "/api/health",
+            get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),
+        )
+        .route("/api/tactics", get(tactics))
+        .route("/api/context", get(application_context))
+        .route("/api/tactics/capture-context", get(capture_context))
+        .route(
+            "/api/tactics/capture-receipts/{request}",
+            get(capture_receipt),
+        )
+        .route(
+            "/api/tactics/capture/lichess",
+            post(save_lichess_capture).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/tactics/import-options",
+            post(puzzle_import_options).layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT)),
+        )
+        .route(
+            "/api/tactics/capture",
+            post(save_pgn_capture)
+                .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(
+                    app.tactics_pgn_receive(),
+                    receive_pgn,
+                )),
+        )
+        .route("/api/tactics/packs", get(pack_index))
+        .route("/api/tactics/packs/{theme}", get(pack_theme))
+        .route("/api/tactics/packs/{theme}/{band}", get(pack_members))
+        .route("/api/tactics/plays", get(pack_pending).post(pack_start))
+        .route("/api/tactics/plays/{play}", get(pack_resume))
+        .route("/api/tactics/plays/move", post(pack_move))
+        .route("/api/study/puzzle-move", post(study_puzzle_move))
+        .route("/api/study", get(current))
+        .route("/api/study/opening-handoff", get(opening_handoff))
+        .route("/api/study/opening-label", get(opening_label))
+        .route("/api/study/game-departure", get(game_departure))
+        .route("/api/study/counts", get(study_counts))
+        .route(
+            "/api/study/add-new",
+            post(add_study_new).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route("/api/study/add-new/{request}", get(study_add_new_status))
+        .route("/api/study/next", post(next_review))
+        .route("/api/study/answer", post(answer))
+        .route("/api/study/opening-line", post(opening_line_command))
         .route("/api/coverage", post(http_analysis::start_coverage))
         .route("/api/coverage/{id}", get(http_analysis::coverage_report))
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
@@ -1513,39 +1610,6 @@ fn router(path: &Path, port: u16, app: App) -> Router {
             "/api/openings/pgn",
             post(preview_opening).layer(DefaultBodyLimit::max(PGN_BODY_LIMIT)),
         )
-        .route("/api/openings/book-backfill", get(book_miss_status))
-        .route(
-            "/api/openings/book-backfill/prepare",
-            post(prepare_book_misses),
-        )
-        .route("/api/openings/book-backfill/apply", post(apply_book_misses))
-        .route(
-            "/api/settings/book-misses",
-            get(book_miss_settings).post(save_book_miss_settings),
-        )
-        .route("/api/openings/misses/preview", post(preview_opening_miss))
-        .route("/api/openings/misses", post(accept_opening_miss))
-        .route(
-            "/api/openings/misses/receipts/{request}",
-            get(opening_miss_receipt),
-        )
-        .route(
-            "/api/openings/introduction-priorities/{goal}",
-            get(opening_priority_status),
-        )
-        .route(
-            "/api/openings/introduction-priorities/{goal}/cancel",
-            post(cancel_opening_priority),
-        )
-        .merge(
-            Router::new()
-                .route("/api/tactics", post(save_tactic))
-                .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
-                .layer(middleware::from_fn_with_state(
-                    app.tactics_pgn_receive(),
-                    receive_pgn,
-                )),
-        )
         .route("/api/games", get(archives))
         .route("/api/games/forks", get(fork_review))
         .route("/api/games/archive/{id}", get(read_game))
@@ -1587,80 +1651,14 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         )
         .route(
             "/api/settings/opening-playback",
-            post(save_opening_playback_settings).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route_service("/", ServeFile::new(path.join("index.html")))
-        .nest_service("/assets", ServeDir::new(path.join("assets")))
-        .layer(middleware::from_fn_with_state(port, loopback))
-        .layer(DefaultBodyLimit::max(16 * 1024))
-        .with_state(app)
-}
-
-fn private_router(path: &Path, access: private_web::Access, app: App) -> Router {
-    common_routes(&app)
-        .route_service("/", ServeFile::new(path.join("private.html")))
-        .nest_service("/assets", ServeDir::new(path.join("assets")))
-        .layer(middleware::from_fn_with_state(access, private_web::admit))
-        .layer(DefaultBodyLimit::max(16 * 1024))
-        .with_state(app)
-}
-
-fn common_routes(app: &App) -> Router<App> {
-    Router::new()
-        .merge(drill::routes())
-        .route("/api/openings/repertoires", get(repertoires))
-        .route(
-            "/api/settings/opening-playback",
-            get(opening_playback_settings),
+            get(opening_playback_settings)
+                .post(save_opening_playback_settings)
+                .layer(DefaultBodyLimit::max(1024)),
         )
         .route(
-            "/api/health",
-            get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),
+            "/api/settings/book-misses",
+            get(book_miss_settings).post(save_book_miss_settings),
         )
-        .route("/api/tactics", get(tactics))
-        .route("/api/context", get(application_context))
-        .route("/api/tactics/capture-context", get(capture_context))
-        .route(
-            "/api/tactics/capture-receipts/{request}",
-            get(capture_receipt),
-        )
-        .route(
-            "/api/tactics/capture/lichess",
-            post(save_lichess_capture).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/api/tactics/import-options",
-            post(puzzle_import_options).layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT)),
-        )
-        .route(
-            "/api/tactics/capture",
-            post(save_pgn_capture)
-                .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
-                .layer(middleware::from_fn_with_state(
-                    app.tactics_pgn_receive(),
-                    receive_pgn,
-                )),
-        )
-        .route("/api/tactics/packs", get(pack_index))
-        .route("/api/tactics/packs/{theme}", get(pack_theme))
-        .route("/api/tactics/packs/{theme}/{band}", get(pack_members))
-        .route("/api/tactics/plays", get(pack_pending).post(pack_start))
-        .route("/api/tactics/plays/{play}", get(pack_resume))
-        .route("/api/tactics/plays/move", post(pack_move))
-        .route("/api/study/puzzle-move", post(study_puzzle_move))
-        .route("/api/study", get(current))
-        .route("/api/study/opening-handoff", get(opening_handoff))
-        .route("/api/study/opening-label", get(opening_label))
-        .route("/api/study/game-departure", get(game_departure))
-        .route("/api/study/counts", get(study_counts))
-        .route(
-            "/api/study/add-new",
-            post(add_study_new).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route("/api/study/add-new/{request}", get(study_add_new_status))
-        .route("/api/study/next", post(next_review))
-        .route("/api/study/answer", post(answer))
-        .route("/api/study/opening-line", post(opening_line_command))
 }
 
 fn print_similarity(result: Result<impl Serialize, repertoire_similarity::Error>) -> Result<()> {
@@ -2239,8 +2237,6 @@ mod preview_tests {
             (reqwest::Method::GET, "/api/openings/book-backfill"),
             (reqwest::Method::POST, "/api/openings/book-backfill/prepare"),
             (reqwest::Method::POST, "/api/openings/book-backfill/apply"),
-            (reqwest::Method::GET, "/api/settings/book-misses"),
-            (reqwest::Method::POST, "/api/settings/book-misses"),
             (reqwest::Method::POST, "/api/openings/misses/preview"),
             (reqwest::Method::POST, "/api/openings/misses"),
             (
@@ -2260,6 +2256,169 @@ mod preview_tests {
         }
         server.abort();
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_browser_uses_shared_routes_under_existing_admission() -> Result<()> {
+        const HOST: &str = "lean.example.ts.net:10000";
+        const ORIGIN: &str = "https://lean.example.ts.net:10000";
+        const LOGIN: &str = "owner@example.com";
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("mobile-browser.sqlite3");
+        let connection = Database::init(&database)?;
+        let dataset = db::dataset(&connection)?;
+        let app = Arc::new(Runtime::new(
+            database.clone(),
+            writer::Writer::start(connection, None)?,
+            None,
+        ));
+        let desktop = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = desktop.local_addr()?.port();
+        let phone = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let private = format!("http://{}", phone.local_addr()?);
+        let access = private_web::Access::new(ORIGIN, LOGIN)?;
+        let desktop_server = tokio::spawn(
+            axum::serve(desktop, router(root.path(), port, app.clone())).into_future(),
+        );
+        let private_server = tokio::spawn(
+            axum::serve(phone, private_router(root.path(), access, app)).into_future(),
+        );
+
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let localhost = format!("http://127.0.0.1:{port}");
+            let forwarded = |method, path, login| {
+                client
+                    .request(method, format!("{private}/api/{path}"))
+                    .header("host", HOST)
+                    .header("x-forwarded-host", HOST)
+                    .header("x-forwarded-proto", "https")
+                    .header("tailscale-user-login", login)
+            };
+            for path in [
+                "context",
+                "study",
+                "openings/repertoires",
+                "tactics",
+                "games",
+                "games/forks",
+                "games/jobs",
+                "settings",
+                "settings/game-sync",
+                "settings/new-openings",
+                "settings/opening-playback",
+                "settings/book-misses",
+            ] {
+                let phone = forwarded(reqwest::Method::GET, path, LOGIN)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                assert_eq!(
+                    phone.headers()[axum::http::header::CACHE_CONTROL],
+                    "no-store"
+                );
+                let desktop: Value = client
+                    .get(format!("{localhost}/api/{path}"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                assert_eq!(phone.json::<Value>().await?, desktop, "{path}");
+                if path == "context" {
+                    assert_eq!(desktop, json!({ "dataset": dataset }));
+                }
+            }
+
+            let pause = "settings/opening-playback";
+            let read_pause = || client.get(format!("{localhost}/api/{pause}")).send();
+            let save_pause =
+                || forwarded(reqwest::Method::POST, pause, LOGIN).json(&json!({"delay_ms":325}));
+            assert_eq!(
+                forwarded(reqwest::Method::GET, "games", "other@example.com")
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN,
+            );
+            for request in [
+                save_pause(),
+                save_pause().header("origin", "https://other.example"),
+                save_pause()
+                    .header("origin", ORIGIN)
+                    .header("tailscale-funnel-request", "true"),
+                save_pause()
+                    .header("origin", ORIGIN)
+                    .header("tailscale-user-login", LOGIN),
+                forwarded(reqwest::Method::POST, pause, "other@example.com")
+                    .header("origin", ORIGIN)
+                    .json(&json!({"delay_ms":325})),
+            ] {
+                assert_eq!(request.send().await?.status(), StatusCode::FORBIDDEN);
+            }
+            assert_eq!(
+                forwarded(reqwest::Method::POST, pause, LOGIN)
+                    .header("origin", ORIGIN)
+                    .header("content-type", "application/json")
+                    .body(" ".repeat(1025))
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            );
+            assert_eq!(
+                read_pause()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                json!({"delay_ms":100})
+            );
+            assert_eq!(
+                save_pause()
+                    .header("origin", ORIGIN)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                json!({"delay_ms":325}),
+            );
+            assert_eq!(
+                read_pause()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                json!({"delay_ms":325})
+            );
+            assert_eq!(
+                forwarded(reqwest::Method::POST, "tactics", LOGIN)
+                    .header("origin", ORIGIN)
+                    .json(&json!({}))
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+            );
+            assert_eq!(
+                client
+                    .get(format!("{localhost}/api/study"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                Value::Null,
+            );
+            Ok(())
+        }
+        .await;
+        private_server.abort();
+        desktop_server.abort();
+        result
     }
 
     /// Exercise typed companion requests at the HTTP boundary with controlled scores.

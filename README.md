@@ -323,12 +323,13 @@ and exit nonzero. These commands leave the repertoire and Study data untouched.
 
 ### Private web access
 
-To use Study, Tactics and Capture from another device, provision the server
+To use the full Tempo app from another device, provision the server
 process with `TEMPO_LEAN_WEB_ORIGIN` (the exact Tailscale HTTPS origin with
 a port, for example `https://your-mac.tailname.ts.net:10000`) and
 `TEMPO_LEAN_WEB_TAILSCALE_LOGIN` (the owner's Serve login). Set both in
 the managed server's launch environment. The server opens a separate
-listener on `127.0.0.1:41824` with the same dataset and writer. A
+listener on `127.0.0.1:41824` with the same browser operations, dataset,
+and writer as desktop. Host-only tools still use the local listener. A
 configuration or binding failure is logged and disables that listener.
 
 On the host, add the dedicated tailnet-only mapping with
