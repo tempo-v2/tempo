@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { parseHTML } from "linkedom";
+import { Chess } from "chess.js";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
@@ -102,9 +103,11 @@ test("fork feedback names the actual payoff and keeps it out of blind moves", as
     const fen = "r4rk1/pp3ppp/4pn2/2Pp2P1/N2n4/1P3P2/1P1K3P/R4B1R b - - 0 17";
     assert.deepEqual(payoffDescription({ fen, moves: ["d4f3", "d2c3", "f3g5"] }),
       { notation: "…Nxf3+ Kc3 Nxg5", payoff: "Nxg5 takes the second pawn." });
-    const blind = { play: 9, step: 0, puzzle: "fork", dataset: "dataset", mode: "study", color: "black",
-      fen, legal: ["d4f3"], last_move: null, result: null, solution: null, payoff: true };
-    assert.throws(() => decodePuzzle(blind, "study"), /incomplete/);
+    const blind = { play: 9, step: 0, puzzle: "exercise:9", dataset: "dataset", mode: "study", color: "black",
+      fen, legal: new Chess(fen).moves({ verbose: true }).map(move => move.lan),
+      last_move: null, result: null, solution: null };
+    assert.deepEqual(decodePuzzle(blind, "study"), blind);
+    assert.throws(() => decodePuzzle({ ...blind, payoff: true }, "study"), /incomplete/);
   } finally {
     delete globalThis.window;
   }
