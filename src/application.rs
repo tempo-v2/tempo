@@ -343,6 +343,7 @@ impl EditOpeningOperation {
                 let repertoire = serde_json::json!(prepared.repertoire_scope());
                 let mut receipt = self.save.execute(prepared).await.map_err(ApiError)?;
                 if let Some(fields) = receipt.as_object_mut() {
+                    fields.insert("kind".into(), "route_edited".into());
                     fields.insert("repertoire".into(), repertoire);
                 }
                 Ok(Json(receipt).into_response())

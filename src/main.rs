@@ -2055,6 +2055,88 @@ mod preview_tests {
     static TACTIC_PREVIEW_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
+    async fn direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("direct-opening-edit.sqlite3");
+        let db = Database::init(&database)?;
+        let line = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Starting line".into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into(), "e7e5".into(), "g1f3".into()],
+                },
+                start_at: 0,
+            },
+            None,
+        )?;
+        let dataset = db::dataset(&db)?;
+        let revision = opening_replacement::revision(&db, &line)?;
+        let new_moves = json!(["e2e4", "e7e6", "g1f3"]);
+        let command = |family: &str, moves: &Value| {
+            chess::id(&[
+                family,
+                &dataset,
+                &line,
+                &revision.to_string(),
+                &moves.to_string(),
+            ])
+        };
+        let historical = [
+            (
+                json!(["d2d4"]),
+                json!({"id":"retained-line","revision":revision,"requeued":2}),
+            ),
+            (
+                json!(["g1f3"]),
+                json!({"id":"early-line","revision":revision}),
+            ),
+        ];
+        for (moves, receipt) in &historical {
+            opening_replacement::record_receipt(
+                &db,
+                &command("saved-line-edit-v1", moves),
+                receipt,
+            )?;
+        }
+        let app = Arc::new(Runtime::new(
+            database.clone(),
+            writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+            let url = format!("http://127.0.0.1:{port}/api/openings/edit");
+            let post = |body: &Value| client.post(&url).json(body).send();
+            let edit = json!({"kind":"edit_route","dataset":dataset,"line_id":line,"revision":revision,"moves":new_moves});
+            let first: Value = post(&edit).await?.error_for_status()?.json().await?;
+            assert_eq!(first["kind"], "route_edited");
+            assert_eq!(first["repertoire"], json!({"id":line,"color":"white"}));
+            assert_eq!(post(&edit).await?.error_for_status()?.json::<Value>().await?, first);
+            for (moves, receipt) in &historical {
+                let old = json!({"dataset":dataset,"line_id":line,"revision":revision,"moves":moves});
+                assert_eq!(post(&old).await?.error_for_status()?.text().await?, receipt.to_string());
+            }
+
+            let saved = Database::read(&database)?;
+            assert_eq!(opening_replacement::receipt(&saved, &command("saved-line-route-edit-v2", &new_moves))?, Some(json!({
+                "id":first["id"],"revision":first["revision"],"requeued":0,
+            })));
+            assert_eq!(saved.query_row("SELECT count(*) FROM gap_save_receipt", [], |row| row.get::<_, usize>(0))?, 3);
+            Ok(())
+        }.await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
     async fn personal_tactic_rename_preserves_learning_and_replays_without_engine() -> Result<()> {
         let _preview = TACTIC_PREVIEW_TEST.lock().await;
         let directory = tempfile::tempdir()?;
