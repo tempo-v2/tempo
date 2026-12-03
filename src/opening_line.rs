@@ -194,7 +194,7 @@ fn hydrate(
 ) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
     let row = db
         .query_row(
-            "SELECT c.title,c.color,c.fen,c.position_id,c.repertoire_id,c.answer_version,c.answers,c.context,
+            "SELECT c.title,c.color,c.fen,c.position_id,c.repertoire_id,c.answer_version,c.answers,
              published.epoch, EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id), published.study_label
          FROM active_cards c
          CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
@@ -209,36 +209,31 @@ fn hydrate(
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, bool>(9)?,
-                    decode_label(r.get_ref(10)?),
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, bool>(8)?,
+                    decode_label(r.get_ref(9)?),
                 ))
             },
         )
         .optional()?
         .ok_or(ContextUnavailable)?;
-    let (
-        title,
-        color,
-        fen,
-        position,
-        repertoire,
-        version,
-        answers,
-        context,
-        epoch,
-        introduced,
-        label,
-    ) = row;
-    let context = context.ok_or(ContextUnavailable)?;
-    ensure!(context.len() <= MAX_CONTEXT_BYTES, ContextUnavailable);
-    let mut route: chess::Route = serde_json::from_str(&context).context(ContextUnavailable)?;
-    let terminal_movement = if let Some(pass) = pass {
-        route = pass.route.clone();
-        route.moves.pop()
+    let (title, color, fen, position, repertoire, version, answers, epoch, introduced, label) = row;
+    let (route, terminal_movement, context_version) = if let Some(pass) = pass {
+        let mut route = pass.route.clone();
+        let terminal = route.moves.pop().ok_or(ContextUnavailable)?;
+        (route, Some(terminal), pass.version.clone())
     } else {
-        None
+        let context: String = db
+            .query_row(
+                "SELECT context FROM active_cards WHERE id=?1 AND kind='opening'
+                 AND length(CAST(context AS BLOB))<=?2",
+                (card, MAX_CONTEXT_BYTES),
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(ContextUnavailable)?;
+        let route = serde_json::from_str(&context).context(ContextUnavailable)?;
+        (route, None, chess::id(&[&context]))
     };
     ensure!(route.moves.len() < chess::MAX_PLIES, ContextUnavailable);
     ensure!(
@@ -323,7 +318,7 @@ fn hydrate(
             title,
             color,
             repertoire,
-            context_version: chess::id(&[&context]),
+            context_version,
             source: pass.map(|pass| (pass.line.clone(), pass.version.clone())),
             steps,
             content,

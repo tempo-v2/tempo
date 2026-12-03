@@ -1955,15 +1955,30 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ItalianFixture {
+        Standard,
+        Alternate,
+        PoisonedContext,
+        PendingTail,
+        OwnedSuffix,
+    }
+
     #[test]
     fn italian_reviews_and_introduction_share_one_authored_pass() -> Result<()> {
-        for (anchor, chain) in [
-            ("c2c3", false),
-            ("b2b4", false),
-            ("f3g5", false),
-            ("c2c3", true),
+        use ItalianFixture::*;
+        for (anchor, chain, fixture) in [
+            ("c2c3", false, Standard),
+            ("b2b4", false, Standard),
+            ("f3g5", false, Standard),
+            ("c2c3", true, Standard),
+            ("c2c3", false, Alternate),
+            ("b2b4", false, Alternate),
+            ("c2c3", false, PoisonedContext),
+            ("c2c3", false, PendingTail),
+            ("b2b4", false, OwnedSuffix),
         ] {
-            italian_pass(anchor, chain)?;
+            italian_pass(anchor, chain, fixture)?;
         }
         Ok(())
     }
@@ -2079,9 +2094,28 @@ mod tests {
             "revision":issued["opening"]["revision"], "action":{"kind":"play","movement":"e2e4"}});
         let seen = opening_command_at(&mut db, serde_json::from_value(answer.clone())?, now)?;
         assert_eq!(seen["view"]["opening"]["feedback"]["rating"], "Good");
+        let day = daily_store::day_at(now)?;
+        db.execute(
+            "UPDATE study_order_state SET head=5,generation=5,basis=revision,day=?1,complete=1",
+            [&day],
+        )?;
+        let old_order = |db: &Connection| -> Result<(i64, i64, i64)> {
+            Ok(db.query_row(
+                "SELECT head,basis,revision FROM study_order_state",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        let retained_order = old_order(&db)?;
         drop(db);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
+        assert_eq!(old_order(&db)?, retained_order);
+        assert!(
+            daily_store::order::head(&db, &day)
+                .unwrap_err()
+                .is::<daily_store::Preparing>()
+        );
         let before = db.total_changes();
         assert_eq!(
             opening_command_at(&mut db, serde_json::from_value(answer)?, now)?,
@@ -2090,10 +2124,12 @@ mod tests {
         let current: Value = serde_json::to_value(opening_line::current_at(&db, now)?)?;
         assert_eq!(current["opening"]["phase"], "complete");
         assert_eq!(db.total_changes(), before);
+        daily_store::prepare_test_day(&mut db, now)?;
+        assert!(daily_store::order::head(&db, &day)?.is_none());
         Ok(())
     }
 
-    fn italian_pass(anchor: &str, chain: bool) -> Result<()> {
+    fn italian_pass(anchor: &str, chain: bool, fixture: ItalianFixture) -> Result<()> {
         use serde_json::{Value, json};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("grouped.sqlite3");
@@ -2101,12 +2137,17 @@ mod tests {
         let pgn = chess::parse_gap_pgn(
             "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 (3... Nf6 4. Ng5) 4. c3 Nf6 5. d4 exd4 6. b4 *",
         )?;
+        let mut main = pgn.main.clone();
+        let authored_suffix = fixture == ItalianFixture::OwnedSuffix;
+        if authored_suffix {
+            main.moves.truncate(7);
+        }
         let root = crate::catalog::save_opening(
             &db,
             &crate::catalog::OpeningInput {
                 name: "Italian".into(),
                 color: "white".into(),
-                route: pgn.main,
+                route: main,
                 start_at: 0,
             },
             None,
@@ -2123,20 +2164,58 @@ mod tests {
                 Some(&root),
             )?;
         }
+        if authored_suffix {
+            crate::catalog::save_opening(
+                &db,
+                &crate::catalog::OpeningInput {
+                    name: "Italian continuation".into(),
+                    color: "white".into(),
+                    route: pgn.main,
+                    start_at: 8,
+                },
+                Some(&root),
+            )?;
+        }
+        let c3: String = db.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('c2c3')",
+            [],
+            |r| r.get(0),
+        )?;
+        let b4: String = db.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('b2b4')",
+            [],
+            |r| r.get(0),
+        )?;
+        if fixture == ItalianFixture::Alternate {
+            assert_eq!(db.execute(
+                "UPDATE cards SET answers=json_array('d2d3','c2c3'),answer_version='two-replies'
+                 WHERE id=?1",
+                [&c3],
+            )?, 1);
+        }
         let now = Utc::now().timestamp();
         db.execute(
             "INSERT INTO learning SELECT id,5,3,?1,
-            CASE WHEN json_extract(answers,'$[0]') IN ('c2c3','f3g5') THEN ?2 ELSE ?3 END
+            CASE WHEN id=?5 OR json_extract(answers,'$[0]')='f3g5' THEN ?2 ELSE ?3 END
             FROM active_cards WHERE json_extract(answers,'$[0]')<>'b2b4'
               AND (NOT ?4 OR json_extract(answers,'$[0]')<>'d2d4')",
-            (now - 172800, now - 86400, now + 86400, chain),
+            (now - 172800, now - 86400, now + 86400, chain, &c3),
         )?;
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
+        if fixture == ItalianFixture::PendingTail {
+            assert_eq!(db.execute(
+                "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+                 SELECT p.card_id,p.kind,p.availability_version,s.selected+1,?2,NULL
+                 FROM prepared_queue p CROSS JOIN queue_state s
+                 WHERE p.card_id=?1 AND s.singleton=1",
+                (&b4, now),
+            )?, 1);
+        }
         db.execute("UPDATE daily_due SET ordinal=ordinal+100", [])?;
         db.execute(
             "UPDATE daily_due SET ordinal=0 WHERE card_id=(SELECT id FROM active_cards
-                WHERE json_extract(answers,'$[0]')=?1)",
+                WHERE EXISTS(SELECT 1 FROM json_each(answers) WHERE value=?1))",
             [anchor],
         )?;
         db.execute(
@@ -2151,14 +2230,29 @@ mod tests {
         daily_store::order::prepare_test(&mut db, now)?;
         assert_eq!(
             db.query_row(
-                "SELECT json_extract(c.answers,'$[0]') FROM study_order_state s
+                "SELECT EXISTS(SELECT 1 FROM json_each(c.answers) WHERE value=?1) FROM study_order_state s
              JOIN study_order_entry e ON (e.generation,e.ordinal)=(s.head,s.cursor)
              JOIN cards c ON c.id=e.card",
-                [],
-                |r| r.get::<_, String>(0)
+                [anchor],
+                |r| r.get::<_, bool>(0)
             )?,
-            anchor
+            true
         );
+        if fixture == ItalianFixture::PoisonedContext {
+            db.execute(
+                "UPDATE cards SET context='malformed-representative' WHERE id=?1",
+                [&b4],
+            )?;
+            db.execute(
+                "UPDATE opening_catalog_reply SET context='malformed-representative' WHERE card=?1",
+                [&b4],
+            )?;
+            assert_eq!(
+                db.query_row("SELECT context FROM active_cards WHERE id=?1", [&b4], |r| r
+                    .get::<_, String>(0))?,
+                "malformed-representative"
+            );
+        }
         let open = |db: &mut Connection| -> Result<Value> {
             Ok(serde_json::to_value(next_at(
                 db,
@@ -2195,7 +2289,14 @@ mod tests {
                 expected.push(("scheduled", "f3g5"));
             } else {
                 expected.extend([
-                    ("scheduled", "c2c3"),
+                    (
+                        if authored_suffix {
+                            "recall"
+                        } else {
+                            "scheduled"
+                        },
+                        "c2c3",
+                    ),
                     (if chain { "teach" } else { "recall" }, "d2d4"),
                     ("teach", "b2b4"),
                 ]);
@@ -2246,6 +2347,14 @@ mod tests {
             }
             assert_eq!(view["opening"]["phase"], "complete");
             assert!(act(&mut db, &view, json!({"kind":"leave"}))?.is_null());
+            if authored_suffix {
+                assert!(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM daily_due WHERE card_id=?1)",
+                    [&c3],
+                    |r| r.get::<_, bool>(0)
+                )?);
+                return Ok(());
+            }
             daily_store::order::prepare_test(&mut db, now)?;
             runs.push(run);
         }

@@ -444,7 +444,7 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     };
     let order_ready: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM study_order_state
-         WHERE singleton=1 AND day=?1 AND basis=revision AND opening_unavailable=0
+         WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1 AND opening_unavailable=0
            AND (cursor<size OR complete=1))",
         [&day.key],
         |row| row.get(0),
@@ -799,8 +799,10 @@ fn authored_rows(
             bytes <= CAPTURE_BYTES,
             "Daily opening snapshot exceeds its byte budget"
         );
-        if let Ok([answer]) = serde_json::from_str::<[String; 1]>(&answers) {
-            if let (Some(color), Some(fen)) = (color, fen) {
+        if let Ok(answers) = serde_json::from_str::<Vec<String>>(&answers)
+            && !answers.is_empty()
+        {
+            if let ([answer], Some(color), Some(fen)) = (answers.as_slice(), color, fen) {
                 forecast_replies.push(ForecastReply {
                     repertoire: repertoire.clone(),
                     color,
@@ -813,7 +815,7 @@ fn authored_rows(
                 card: card.clone(),
                 repertoire,
                 position_id,
-                answer,
+                answers,
             });
         }
         keys.push(card);

@@ -3,7 +3,7 @@ use super::{Day, order::Entry};
 use crate::{chess, daily_store::Preparing};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -171,7 +171,7 @@ fn prepare_scope(
     deadline: Instant,
 ) -> Result<HashMap<usize, Candidate>> {
     let mut stmt = db.prepare_cached(
-        "SELECT m.line,o.canonical_route
+        "SELECT m.line,o.canonical_route,o.start_at
          FROM opening_catalog_head h
          CROSS JOIN opening_catalog_line m ON
              (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
@@ -182,47 +182,54 @@ fn prepare_scope(
     let mut best = HashMap::<usize, Candidate>::new();
     let anchor_ids: HashSet<_> = anchors.iter().map(|&i| entries[i].card.as_str()).collect();
     let mut reply = db.prepare_cached(
-        "SELECT c.id,EXISTS(SELECT 1 FROM learning WHERE card_id=c.id)
+        "SELECT c.id,EXISTS(SELECT 1 FROM learning WHERE card_id=c.id),c.answers
          FROM active_opening_position c
-         WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)
-           AND json_extract(c.answers,'$[0]')=?4",
+         WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
     )?;
     while let Some(row) = rows.next()? {
         ensure!(Instant::now() < deadline, Preparing);
-        let Some(route) = row.get::<_, Option<String>>(1)? else {
-            continue;
+        let route = match row.get_ref(1)? {
+            ValueRef::Null => continue,
+            ValueRef::Text(bytes) => std::str::from_utf8(bytes).map_err(|_| Preparing)?,
+            _ => return Err(Preparing.into()),
         };
         ensure!(
             route.len() <= MAX_ROUTE_BYTES && route.len() <= *remaining,
             Preparing
         );
         *remaining -= route.len();
-        let version = chess::id(&[&route]);
-        let route: chess::Route = serde_json::from_str(&route)?;
+        let version = chess::id(&[route]);
+        let route: chess::Route = serde_json::from_str(route).map_err(|_| Preparing)?;
         let line: String = row.get(0)?;
+        let start_at: usize = row.get(2)?;
         let mut occurrences = Vec::new();
         let mut seen = HashSet::new();
+        let mut learned_context = HashSet::new();
         chess::visit_route(&route, |ply, board, movement| {
             ensure!(Instant::now() < deadline, Preparing);
-            let id = if chess::color_name(board.turn()) == color {
-                reply
-                    .query_row(
-                        (
-                            repertoire,
-                            color,
-                            chess::position_id(board),
-                            chess::uci(movement),
-                        ),
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
-                    )
-                    .optional()?
-            } else {
-                None
+            if chess::color_name(board.turn()) != color {
+                return Ok(());
+            }
+            let mut replies = reply.query((repertoire, color, chess::position_id(board)))?;
+            let Some(row) = replies.next()? else {
+                return Ok(());
             };
-            if let Some((card, learned)) = id
-                && seen.insert(card.clone())
-            {
-                occurrences.push((ply, card, learned));
+            let ValueRef::Text(answers) = row.get_ref(2)? else {
+                return Err(Preparing.into());
+            };
+            ensure!(answers.len() <= *remaining, Preparing);
+            *remaining -= answers.len();
+            let answers: Vec<String> = serde_json::from_slice(answers).map_err(|_| Preparing)?;
+            if answers.contains(&chess::uci(movement)) {
+                let card: String = row.get(0)?;
+                let learned = row.get(1)?;
+                if ply < start_at {
+                    if learned {
+                        learned_context.insert(card);
+                    }
+                } else if seen.insert(card.clone()) {
+                    occurrences.push((ply, card, learned));
+                }
             }
             Ok(())
         })?;
@@ -247,7 +254,13 @@ fn prepare_scope(
                 continue;
             }
             let anchor = &entries[index];
-            let mut introduced = HashSet::new();
+            let selected = selected.saturating_add(index as i64);
+            // Queue can shorten spacing for a lone exhausted anchor. It keeps
+            // that selection as one card rather than extending the exception.
+            if anchor.pending_after.is_some_and(|after| after > selected) {
+                continue;
+            }
+            let mut introduced: HashSet<_> = learned_context.iter().collect();
             let mut members = Vec::new();
             for (card, learned, work) in &work {
                 if *learned {
@@ -260,7 +273,7 @@ fn prepare_scope(
                                 work.waiting == 0
                                     || work.parents.iter().all(|p| introduced.contains(p))
                             },
-                            |after| after <= selected,
+                            |after| after <= selected.saturating_add(members.len() as i64),
                         ))
                 {
                     introduced.insert(card);

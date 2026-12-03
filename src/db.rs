@@ -127,6 +127,7 @@ impl Database {
              DROP TABLE opening_pass_issued; DROP TABLE queue_opening_pass;
              DROP INDEX queue_tactic_pending_order;
              ALTER TABLE study_order_state DROP COLUMN opening_unavailable;
+             ALTER TABLE study_order_state DROP COLUMN grouped_ready;
              ALTER TABLE study_order_entry DROP COLUMN opening_pass;",
         )?;
         Ok(())

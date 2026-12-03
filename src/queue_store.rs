@@ -342,6 +342,16 @@ fn issue_pass_member(
     member: &opening_pass::Member,
     now: i64,
 ) -> Result<Option<Selected>> {
+    if let Some(after) = member.pending_after {
+        let selected: i64 = db.query_row(
+            "SELECT selected FROM queue_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if selected < after {
+            return Ok(None);
+        }
+    }
     if !opening_pass::member_current(db, day, member)? || !opening_current(db, &member.card)? {
         return Ok(None);
     }
