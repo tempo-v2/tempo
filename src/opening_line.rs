@@ -597,13 +597,6 @@ pub(crate) fn mark_address(
         .map(|(card, answer, epoch)| (card, crate::card_revision::opening_version(epoch, &answer))))
 }
 
-pub(crate) fn targets_card(db: &Connection, card: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
-         WHERE c.singleton=1 AND r.target=?1)", [card], |row| row.get(0),
-    )?)
-}
-
 /// The final issued decision is the card being managed, even during its lead-in.
 pub(crate) fn card_controls(
     db: &Connection,

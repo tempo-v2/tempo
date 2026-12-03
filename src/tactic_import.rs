@@ -983,14 +983,20 @@ pub async fn audit_route(
 
 #[cfg(test)]
 pub(crate) fn fixture(input: Input) -> Result<Prepared> {
-    let parsed = parse(input, false)?;
-    parsed.prepared(
-        Verification {
-            setup: false,
-            evidence: [None, None],
-        },
-        None,
-    )
+    parse(input, false)?.verified_fixture()
+}
+
+#[cfg(test)]
+impl Parsed {
+    pub(crate) fn verified_fixture(self) -> Result<Prepared> {
+        self.prepared(
+            Verification {
+                setup: false,
+                evidence: [None, None],
+            },
+            None,
+        )
+    }
 }
 
 #[cfg(test)]

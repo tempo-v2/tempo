@@ -164,14 +164,15 @@ fn current(
     Ok(issued)
 }
 
-fn current_target(db: &Connection, card: &str, now: i64) -> Result<Option<IssuedCard>> {
-    if opening_line::targets_card(db, card)? {
-        return opening_line::card_controls(db, None, now);
+fn current_tactic_to_close(db: &Connection, target: &CardKey) -> Result<Option<IssuedCard>> {
+    if !study_store::targets_card(db, &target.card)? {
+        return Ok(None);
     }
-    if study_store::targets_card(db, card)? {
-        return study_store::card_controls(db);
+    let issued = study_store::card_controls(db)?.ok_or(Conflict::Attempt)?;
+    if !issued.shown {
+        return Err(disclosure_required(db, target, issued.address, "authoring")?.into());
     }
-    Ok(None)
+    Ok(Some(issued))
 }
 
 // This token binds the confirmed route disclosure to the one validated
@@ -190,6 +191,39 @@ fn authorization(
         .to_string())
 }
 
+fn disclosure_required(
+    db: &Connection,
+    target: &CardKey,
+    activity: ActivityAddress,
+    surface: &str,
+) -> Result<Rejected> {
+    let token = authorization(db, target, &activity, surface)?;
+    Ok(Rejected::Blind(activity, Some(token)))
+}
+
+fn blind_positions(db: &Connection, now: i64) -> Result<Option<(ActivityAddress, Vec<String>)>> {
+    if opening_line::has_current(db)? {
+        return opening_line::blind_positions(db, now);
+    }
+    Ok(study_store::blind_position(db)?.map(|(activity, position)| (activity, vec![position])))
+}
+
+fn check_tactic_edit_disclosure(
+    db: &Connection,
+    target: &CardKey,
+    route_positions: &[String],
+    now: i64,
+) -> Result<()> {
+    if let Some((activity, hidden)) = blind_positions(db, now)?
+        && hidden
+            .iter()
+            .any(|position| route_positions.contains(position))
+    {
+        return Err(disclosure_required(db, target, activity, "authoring")?.into());
+    }
+    Ok(())
+}
+
 fn check_disclosure<'a>(
     db: &Connection,
     target: &CardKey,
@@ -197,12 +231,7 @@ fn check_disclosure<'a>(
     routes: impl IntoIterator<Item = &'a chess::Route>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<()> {
-    let hidden = if opening_line::has_current(db)? {
-        opening_line::blind_positions(db, chrono::Utc::now().timestamp())?
-    } else {
-        study_store::blind_position(db)?.map(|(activity, position)| (activity, vec![position]))
-    };
-    let Some((activity, positions)) = hidden else {
+    let Some((activity, positions)) = blind_positions(db, chrono::Utc::now().timestamp())? else {
         return Ok(());
     };
     for route in routes {
@@ -210,8 +239,7 @@ fn check_disclosure<'a>(
         for movement in &route.moves {
             ensure!(!stopped(), crate::optional_read::Unavailable);
             if positions.contains(&chess::position_id(&board)) {
-                let token = authorization(db, target, &activity, surface)?;
-                return Err(Rejected::Blind(activity, Some(token)).into());
+                return Err(disclosure_required(db, target, activity, surface)?.into());
             }
             let movement = chess::parse_move(&board, movement)?;
             use pgn_reader::shakmaty::Position;
@@ -431,7 +459,11 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
             authorization,
         } => {
             let item = require_version(&tx, target)?;
-            ensure!(item.editable, Rejected::Unavailable);
+            // Nonpersonal tactics can request this token only from a refused removal.
+            ensure!(
+                item.editable || item.kind == "tactic",
+                Rejected::Unavailable
+            );
             confirm_authoring(&tx, target, activity, authorization, "authoring", now)?;
             Receipt::Review
         }
@@ -462,7 +494,7 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
         Action::RemoveTactic { target } => {
             let item = require_version(&tx, target)?;
             ensure!(item.kind == "tactic", Rejected::Unavailable);
-            if let Some(issued) = current_target(&tx, &target.card, now)? {
+            if let Some(issued) = current_tactic_to_close(&tx, target)? {
                 close(&tx, &issued, now)?;
             }
             if item.editable {
@@ -717,6 +749,7 @@ pub(crate) struct TacticEditKey {
     dataset: String,
     target: CardKey,
     fingerprint: String,
+    route_positions: Vec<String>,
 }
 
 pub(crate) enum TacticEditChange<Replacement> {
@@ -743,7 +776,17 @@ impl TacticEdit {
             Rejected::Unavailable
         );
         let route = route_for(db, &item)?;
-        check_disclosure(db, &self.target, "authoring", [&route], &|| false)?;
+        let mut route_positions = Vec::with_capacity(route.moves.len());
+        chess::visit_route(&route, |_, board, _| {
+            route_positions.push(chess::position_id(board));
+            Ok(())
+        })?;
+        check_tactic_edit_disclosure(
+            db,
+            &self.target,
+            &route_positions,
+            chrono::Utc::now().timestamp(),
+        )?;
         let parsed = tactic_import::parse(
             tactic_import::Input {
                 name: Some(self.name),
@@ -770,6 +813,7 @@ impl TacticEdit {
                 dataset: self.dataset,
                 target: self.target,
                 fingerprint,
+                route_positions,
             },
             change,
         )))
@@ -791,6 +835,13 @@ pub(crate) fn apply_tactic_edit(
         previous.kind == "tactic" && previous.editable,
         Rejected::Unavailable
     );
+    let now = chrono::Utc::now().timestamp();
+    let issued = if matches!(&change, TacticEditChange::Replace(_)) {
+        current_tactic_to_close(&tx, &key.target)?
+    } else {
+        None
+    };
+    check_tactic_edit_disclosure(&tx, &key.target, &key.route_positions, now)?;
     let receipt = match change {
         TacticEditChange::Rename { name, route } => {
             ensure!(route_for(&tx, &previous)? == route, Rejected::Stale);
@@ -802,8 +853,7 @@ pub(crate) fn apply_tactic_edit(
             ensure!(puzzle.id != previous.target.card, Rejected::Invalid);
             // An existing identical personal puzzle keeps its own Learning and publication.
             tactic_capture::bind_solution(&tx, &puzzle)?;
-            let now = chrono::Utc::now().timestamp();
-            if let Some(issued) = current_target(&tx, &previous.target.card, now)? {
+            if let Some(issued) = issued {
                 close(&tx, &issued, now)?;
             }
             catalog::retire_authored_tactic(&tx, &previous.target.card)?;
@@ -1346,6 +1396,173 @@ mod tests {
         assert!(detail.item.editable);
         Ok(())
     }
+
+    #[test]
+    fn prepared_tactic_edit_rechecks_newly_blind_study_before_writing() -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        for replace in [false, true] {
+            let files = tempfile::tempdir()?;
+            let path = files.path().join("edit-race.sqlite3");
+            let mut db = db::Database::init(&path)?;
+            let original = chess::Route {
+                fen: chess::fen(&chess::position("")?),
+                moves: vec!["e2e4".into()],
+            };
+            let tx = db.transaction()?;
+            let puzzle = catalog::apply_authored_tactic(
+                &tx,
+                &catalog::prepare_tactic(catalog::TacticInput {
+                    name: "Personal puzzle",
+                    route: &original,
+                    answers: &original.moves,
+                    source: None,
+                })?,
+                None,
+            )?;
+            tactic_capture::bind_solution(&tx, &puzzle)?;
+            tx.commit()?;
+            let target = metadata(&db, &puzzle.id)?.unwrap().target;
+            study_marks::mark(&db, &target.card, &target.version)?;
+            prepare(&mut db, now)?;
+            let prepare_edit = || -> Result<_> {
+                let read = db::Database::read(&path)?;
+                let snapshot = read.unchecked_transaction()?;
+                let (key, change) = TacticEdit {
+                    dataset: db::dataset(&snapshot)?,
+                    request: "c84def9e-0012-4141-ad4e-000000000001".into(),
+                    target: target.clone(),
+                    name: "Edited puzzle".into(),
+                    pgn: if replace { "1. d4 *" } else { "1. e4 *" }.into(),
+                }
+                .prepare(&snapshot)?
+                .expect("unaccepted edit");
+                let change = match change {
+                    TacticEditChange::Rename { name, route } => {
+                        assert!(!replace);
+                        TacticEditChange::Rename { name, route }
+                    }
+                    TacticEditChange::Replace(parsed) => {
+                        assert!(replace);
+                        TacticEditChange::Replace(parsed.verified_fixture()?)
+                    }
+                };
+                Ok((key, change))
+            };
+            let prepared = prepare_edit()?;
+            next(&mut db, now)?.expect("issue the original while the edit is in flight");
+            let issued = study_store::card_controls(&db)?.unwrap();
+            assert!(!issued.shown);
+            assert_eq!(issued.card, target.card);
+            assert!(issued.work.is_some());
+
+            let before = db.total_changes();
+            let error = apply_tactic_edit(&mut db, prepared)
+                .expect_err("new blind attempt must stay active");
+            let Rejected::Blind(activity, Some(authorization)) = error.downcast::<Rejected>()?
+            else {
+                panic!("expected typed authoring authorization");
+            };
+            assert_eq!(activity, issued.address);
+            assert_eq!(db.total_changes(), before);
+            assert_eq!(study_store::card_controls(&db)?.unwrap().address, activity);
+
+            let consent = intent(
+                &db,
+                24,
+                Action::OpenAuthoring {
+                    target: target.clone(),
+                    activity,
+                    authorization,
+                },
+            )?;
+            assert!(matches!(apply_at(&mut db, consent, now)?, Receipt::Review));
+            assert!(study_store::card_controls(&db)?.is_none());
+            let accepted = apply_tactic_edit(&mut db, prepare_edit()?)?;
+            let edited = match accepted {
+                Receipt::Renamed { target: edited } if !replace => {
+                    assert_eq!(edited, target);
+                    edited
+                }
+                Receipt::Replaced { target: edited } if replace => {
+                    assert_ne!(edited.card, target.card);
+                    edited
+                }
+                _ => panic!("unexpected edit receipt"),
+            };
+            assert_eq!(metadata(&db, &edited.card)?.unwrap().title, "Edited puzzle");
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM learning", [], |row| row
+                    .get::<_, usize>(0))?,
+                0
+            );
+            assert_eq!(
+                db.query_row("SELECT card FROM study_card_marks", [], |row| row
+                    .get::<_, String>(0))?,
+                edited.card
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_game_tactic_requires_consent_for_the_new_blind_attempt() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("remove-race.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        add_tactic(&db, "game-tactic", now - 1)?;
+        let item = metadata(&db, "game-tactic")?.unwrap();
+        assert!(!item.editable);
+        let target = item.target;
+        study_marks::mark(&db, &target.card, &target.version)?;
+        let remove = |db: &Connection| {
+            intent(
+                db,
+                30,
+                Action::RemoveTactic {
+                    target: target.clone(),
+                },
+            )
+        };
+        let pending = remove(&db)?;
+        prepare(&mut db, now)?;
+        next(&mut db, now)?.expect("issue the marked tactic before its removal arrives");
+        let issued = study_store::card_controls(&db)?.unwrap();
+        assert!(!issued.shown);
+        assert_eq!(issued.card, target.card);
+        let before = db.total_changes();
+        let error = apply_at(&mut db, pending, now).expect_err("removal cannot close blind Study");
+        let Rejected::Blind(activity, Some(authorization)) = error.downcast::<Rejected>()? else {
+            panic!("expected typed authoring authorization");
+        };
+        assert_eq!(activity, issued.address);
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(study_store::card_controls(&db)?.unwrap().address, activity);
+        let consent = intent(
+            &db,
+            31,
+            Action::OpenAuthoring {
+                target: target.clone(),
+                activity,
+                authorization,
+            },
+        )?;
+        assert!(matches!(apply_at(&mut db, consent, now)?, Receipt::Review));
+        let retry = remove(&db)?;
+        assert!(matches!(apply_at(&mut db, retry, now)?, Receipt::Removed));
+        assert!(study_store::card_controls(&db)?.is_none());
+        assert!(db.query_row(
+            "SELECT until_day IS NULL FROM study_card_holds WHERE card='game-tactic'",
+            [],
+            |row| row.get::<_, bool>(0)
+        )?);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM study_card_marks", [], |row| row
+                .get::<_, usize>(0))?,
+            0
+        );
+        Ok(())
+    }
+
     #[test]
     fn study_summary_caps_inspection_of_held_pending_cards() -> Result<()> {
         use std::sync::{
