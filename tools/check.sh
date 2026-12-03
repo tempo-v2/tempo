@@ -33,7 +33,7 @@ case "${1:-develop}" in
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- games.test.js
+    time npm --prefix ui test -- games.test.js study-card-actions.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

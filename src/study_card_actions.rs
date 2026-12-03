@@ -163,6 +163,16 @@ fn current_target(db: &Connection, card: &str, now: i64) -> Result<Option<Issued
     Ok(None)
 }
 
+fn blind_card(db: &Connection, card: &str, now: i64) -> Result<Option<IssuedCard>> {
+    if let Some(issued) = opening_line::guard_marked_detail(db, card, now)? {
+        return Ok(Some(issued));
+    }
+    if study_store::targets_card(db, card)? {
+        return Ok(study_store::card_controls(db)?.filter(|issued| !issued.shown));
+    }
+    Ok(None)
+}
+
 fn close(db: &Connection, issued: &IssuedCard, now: i64) -> Result<()> {
     match issued.address {
         ActivityAddress::Opening { run, .. } => opening_line::close_card_controls(db, run)?,
@@ -287,9 +297,7 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
         Action::Review { mark, confirm } => {
             let target = marked_target(&tx, *mark)?.ok_or(Rejected::Stale)?;
             require_version(&tx, &target)?;
-            if let Some(issued) = current_target(&tx, &target.card, now)?
-                && !issued.shown
-            {
+            if let Some(issued) = blind_card(&tx, &target.card, now)? {
                 ensure!(*confirm, Rejected::Blind);
                 close(&tx, &issued, now)?;
             }
@@ -467,9 +475,10 @@ pub(crate) fn detail(db: &mut Connection, query: DetailQuery) -> Result<Detail> 
         _ => return Err(Rejected::Invalid.into()),
     };
     target.validate()?;
-    if let Some(issued) = current_target(&tx, &target.card, chrono::Utc::now().timestamp())? {
-        ensure!(issued.shown, Rejected::Blind);
-    }
+    ensure!(
+        blind_card(&tx, &target.card, chrono::Utc::now().timestamp())?.is_none(),
+        Rejected::Blind
+    );
     let item = require_version(&tx, &target)?;
     let route = route_for(&tx, &item)?;
     let notes = read_notes(&tx, &target)?;
@@ -496,13 +505,7 @@ pub(crate) struct FeedbackQuery {
     attempt: Option<i64>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct Feedback {
-    editable: bool,
-    annotation: Option<Detail>,
-}
-
-pub(crate) fn feedback(db: &mut Connection, query: FeedbackQuery) -> Result<Option<Feedback>> {
+pub(crate) fn feedback(db: &mut Connection, query: FeedbackQuery) -> Result<Option<Detail>> {
     let tx = db.transaction()?;
     study::check_dataset(Some(&query.dataset), &db::dataset(&tx)?)?;
     let Some(issued) = current(&tx, None, chrono::Utc::now().timestamp())? else {
@@ -514,29 +517,19 @@ pub(crate) fn feedback(db: &mut Connection, query: FeedbackQuery) -> Result<Opti
         }
         ActivityAddress::Tactic { attempt, .. } => query.attempt == Some(attempt),
     };
-    if !addressed {
+    if !addressed || !issued.shown {
         return Ok(None);
     }
     let target = address(&issued);
+    let notes = read_notes(&tx, &target)?;
+    if notes.revision == 0 {
+        return Ok(None);
+    }
     let Some(item) = metadata(&tx, &target.card)?.filter(|item| item.target == target) else {
         return Ok(None);
     };
-    let editable = item.editable;
-    let annotation = if issued.shown {
-        let notes = read_notes(&tx, &target)?;
-        if notes.revision > 0 {
-            let route = route_for(&tx, &item)?;
-            Some(Detail { item, route, notes })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Ok(Some(Feedback {
-        editable,
-        annotation,
-    }))
+    let route = route_for(&tx, &item)?;
+    Ok(Some(Detail { item, route, notes }))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -685,7 +678,7 @@ mod tests {
         let files = tempfile::tempdir()?;
         let path = files.path().join("bury.sqlite3");
         let now = chrono::Utc::now().timestamp();
-        let mut db = db::Database::predecessor(&path, 55)?;
+        let db = db::Database::predecessor(&path, 55)?;
         add_tactic(&db, "a", now - 172_800)?;
         add_tactic(&db, "b", now - 86_400)?;
         drop(db);
@@ -712,7 +705,11 @@ mod tests {
             attempt: active.attempt,
             action: study::AnswerAction::Reveal,
         };
-        assert!(review::answer(&mut db, stale).unwrap_err().is::<Conflict>());
+        assert!(
+            review::answer(&mut db, stale)
+                .err()
+                .is_some_and(|error| error.is::<Conflict>())
+        );
         drop(db);
 
         let mut db = db::Database::open(&path)?;
@@ -854,6 +851,28 @@ mod tests {
                 .downcast::<Rejected>()?,
             Rejected::Blind
         ));
+        let prefix_position = chess::position_id(&chess::board_at(&route, 0)?);
+        let prefix_card = catalog::current_opening_reply(&db, &repertoire, &prefix_position)?
+            .unwrap()
+            .id;
+        let prefix = metadata(&db, &prefix_card)?.unwrap().target;
+        study_marks::mark(&db, &prefix.card, &prefix.version)?;
+        let prefix_mark = db.last_insert_rowid();
+        assert!(matches!(
+            detail(
+                &mut db,
+                DetailQuery {
+                    dataset: dataset.clone(),
+                    mark: Some(prefix_mark),
+                    card: None,
+                    version: None
+                }
+            )
+            .err()
+            .unwrap()
+            .downcast::<Rejected>()?,
+            Rejected::Blind
+        ));
         let ActivityAddress::Opening { run, revision } = issued.address else {
             unreachable!()
         };
@@ -863,12 +882,7 @@ mod tests {
             revision: Some(revision),
             attempt: None,
         };
-        assert!(
-            feedback(&mut db, feedback_query)?
-                .unwrap()
-                .annotation
-                .is_none()
-        );
+        assert!(feedback(&mut db, feedback_query)?.is_none());
         let edit = intent(
             &db,
             4,

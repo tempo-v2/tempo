@@ -911,6 +911,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
 
   function acceptCardAction(receipt, dataset) {
+    if (dataset !== recoveryBasis.current) return false;
     if (receipt?.kind === "buried") {
       showCard(null);
       notify("Buried until the next Study day.");
@@ -957,14 +958,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
 
   const cardFeedback = useCardFeedback(card, !overlayOpen);
-  const annotations = cardFeedback?.annotation && <CardAnnotations
-    key={cardFeedback.annotation.target.version} annotation={cardFeedback.annotation} />;
+  const annotations = cardFeedback && <CardAnnotations
+    key={cardFeedback.target.version} annotation={cardFeedback} />;
   const cardActions = unavailable => card && <div className="controls study-card-controls" aria-label="Card actions">
     <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
       onClick={() => manageCard("bury")}>Bury</button>
     <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
       onClick={() => manageCard("mark")}>Mark</button>
-    {(card.opening || cardFeedback?.editable) &&
+    {(card.opening || card.editable === true) &&
       <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
         onClick={() => manageCard("edit")}>Edit</button>}
   </div>;

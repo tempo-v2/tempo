@@ -272,7 +272,7 @@ pub(crate) fn marked_card_detail(
 
 pub(crate) fn card_notes(
     database: PathBuf,
-) -> Query<crate::study_card_actions::FeedbackQuery, Option<crate::study_card_actions::Feedback>> {
+) -> Query<crate::study_card_actions::FeedbackQuery, Option<crate::study_card_actions::Detail>> {
     Query {
         database,
         slot: optional_read::Reader::StudyCardNotes,

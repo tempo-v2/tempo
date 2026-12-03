@@ -79,8 +79,15 @@ pub(crate) struct RemovalPreview {
     pub removed_cards: usize,
 }
 
-pub(crate) fn preview_removal(db: &mut Connection, input: RemoveQuery) -> Result<RemovalPreview> {
-    let plan = prepare_removal(db, &input.dataset, &input.card, &|| Ok(()))?;
+pub(crate) fn preview_removal(
+    db: &mut Connection,
+    input: RemoveQuery,
+    stopped: &dyn Fn() -> bool,
+) -> Result<RemovalPreview> {
+    let plan = prepare_removal(db, &input.dataset, &input.card, &|| {
+        ensure!(!stopped(), crate::optional_read::Unavailable);
+        Ok(())
+    })?;
     ensure!(plan.old_version == input.version, Rejected::Stale);
     Ok(RemovalPreview {
         basis: removal_basis(&plan),

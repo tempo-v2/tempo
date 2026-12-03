@@ -482,6 +482,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
         attempt: run.id,
         dataset: db::dataset(db)?,
         kind: "opening".into(),
+        editable: true,
         title: run.exercise.title,
         color: run.exercise.color,
         fen: chess::fen(&board),
@@ -609,8 +610,7 @@ pub(crate) fn card_controls(
             run.state.phase,
             Phase::Correction | Phase::Accepted | Phase::Complete
         ) || run.state.phase == Phase::Prompt && run.state.role == Some(Role::Teach))
-        && run.day == learning::day_at(now)?
-        && content_current(db, &run, run.state.index)?;
+        && run.day == learning::day_at(now)?;
     Ok(Some(crate::study::IssuedCard {
         address: crate::study::ActivityAddress::Opening {
             run: run.id,
@@ -622,6 +622,38 @@ pub(crate) fn card_controls(
         shown,
         work: (!run.settled).then_some(run.work),
     }))
+}
+
+/// Protect the visible blind prefix as well as the scheduled target from
+/// answer disclosure by the marked-list surface.
+pub(crate) fn guard_marked_detail(
+    db: &Connection,
+    card: &str,
+    now: i64,
+) -> Result<Option<crate::study::IssuedCard>> {
+    let related: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
+          WHERE c.singleton=1 AND (r.target=?1 OR
+          json_extract(r.exercise, '$.content[' || json_extract(r.state, '$.index') || '].card')=?1))",
+        [card], |row| row.get(0),
+    )?;
+    if !related {
+        return Ok(None);
+    }
+    let Some(run) = load(db, false)? else {
+        return Ok(None);
+    };
+    if run.day != learning::day_at(now)? || run.state.phase == Phase::Changed {
+        return Ok(None);
+    }
+    let Some(issued) = card_controls(db, Some((run.id, run.state.revision)), now)? else {
+        return Ok(None);
+    };
+    if run.target == card {
+        return Ok((!issued.shown).then_some(issued));
+    }
+    let blind_prefix = run.state.phase == Phase::Prompt && run.state.role == Some(Role::Recall);
+    Ok(blind_prefix.then_some(issued))
 }
 
 pub(crate) fn close_card_controls(db: &Connection, run: i64) -> Result<()> {

@@ -209,6 +209,7 @@ pub struct Review {
     pub color: String,
     pub fen: String,
     pub legal: Vec<String>,
+    pub editable: bool,
     #[serde(flatten)]
     pub activity: Activity,
 }

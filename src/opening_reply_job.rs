@@ -738,6 +738,25 @@ mod tests {
             .unwrap();
         let version = crate::card_revision::opening_version(basis.0, &basis.1);
         let dataset = db::dataset(&db)?;
+        let interrupted = std::cell::Cell::new(0);
+        let cancelled = crate::opening_reply_edit::preview_removal(
+            &mut db,
+            crate::opening_reply_edit::RemoveQuery {
+                dataset: dataset.clone(),
+                card: card.clone(),
+                version: version.clone(),
+            },
+            &|| {
+                interrupted.set(interrupted.get() + 1);
+                interrupted.get() >= 2
+            },
+        );
+        assert!(
+            cancelled
+                .err()
+                .is_some_and(|error| error.is::<crate::optional_read::Unavailable>())
+        );
+        assert_eq!(live_count(&db, &repertoire)?, 3);
         let preview = crate::opening_reply_edit::preview_removal(
             &mut db,
             crate::opening_reply_edit::RemoveQuery {
@@ -745,6 +764,7 @@ mod tests {
                 card: card.clone(),
                 version: version.clone(),
             },
+            &|| false,
         )?;
         assert_eq!(preview.affected.len(), 2);
         assert!(preview.affected.iter().all(|line| line.keep == Some(2)));

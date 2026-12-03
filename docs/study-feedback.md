@@ -197,12 +197,15 @@ matching issued revision after its scheduled answer is shown. A failed read
 leaves Study available and creates no accepted effect.
 
 Opening the editor or reviewing a marked card that would disclose the active
-scheduled answer requires confirmation and closes that exercise before the
-answer is delivered. Study keeps previous accepted moves and assessments.
+scheduled answer or the visible blind opening prefix requires confirmation and
+closes that exercise before the answer is delivered. Study keeps previous accepted moves and assessments.
 The existing Openings editor opens at the scheduled card. Personal tactic
 replacements use the authored-PGN verifier and the current publication and
-retirement contracts. Supplied tactic removal is permanent Queue eligibility
-state. An explicit replacement moves the mark while the prior annotations
+retirement contracts. Explicit captures, including a puzzle saved from a
+Lichess URL, are personal copies. Game-generated puzzles and provider packs
+are supplied content. The Catalog publishes the editor shortcut capability
+with the card, independently of annotations. Supplied tactic removal is
+permanent Queue eligibility state. An explicit replacement moves the mark while the prior annotations
 remain tied to their original revision.
 
 Card actions use the existing writer, its eight waiting admissions and

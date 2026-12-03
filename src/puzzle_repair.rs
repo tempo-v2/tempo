@@ -461,7 +461,8 @@ mod tests {
 
     fn publish(db: &mut Connection, route: &Route) -> Result<String> {
         let tx = db.transaction()?;
-        let card = catalog::apply_authored_tactic(&tx, &tactic("Captured puzzle", route)?, None)?;
+        let card = catalog::apply_tactic(&tx, &tactic("Captured puzzle", route)?)?;
+        let card = catalog::authored_tactic(&tx, &card)?;
         tactic_capture::bind_solution(&tx, &card)?;
         tactic_capture::prioritize(&tx, &card.id)?;
         tx.commit()?;

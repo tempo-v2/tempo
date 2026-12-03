@@ -49,7 +49,7 @@ export function useCardFeedback(card, available) {
           || (line.phase === "prompt" && line.role === "teach"))) {
         query = new URLSearchParams({ dataset: card.dataset, run: line.run, revision: line.revision }).toString();
       }
-    } else {
+    } else if (card.puzzle?.result ?? card.result) {
       query = new URLSearchParams({ dataset: card.dataset, attempt: card.attempt }).toString();
     }
   }
@@ -257,7 +257,7 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
     {selected && !selected.current && <p>This version is no longer in Study.</p>}
     {detail && <>
       <h2>{detail.title || "Study card"}</h2>
-      <NoteEditor key={detail.target.version} detail={detail} submit={submit} disabled={pending} />
+      <NoteEditor key={detail.target.version} detail={detail} submit={submit} disabled={pending || Boolean(issue && retry.current)} />
     </>}
     {selected && <div className="controls">
       {detail?.editable && <button disabled={pending} onClick={() => onEdit(detail)}>Edit moves</button>}

@@ -14,7 +14,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
     let row = db
         .query_row(
             "SELECT a.id,c.kind,CASE WHEN c.title_after_answer=0 THEN c.title ELSE '' END,
-                 c.color,c.fen,a.result,a.submission
+                 c.color,c.fen,a.result,a.submission,c.personal_editable
          FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id",
             [],
             |r| {
@@ -26,45 +26,49 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
+                    r.get::<_, bool>(7)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(attempt, kind, title, color, fen, result, submission)| {
-        // Openings have exactly one consumer: the contextual opening exercise.
-        ensure!(kind == "tactic", Conflict::Attempt);
-        let activity = if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
-            Activity::FullLine {
-                result: (),
-                puzzle: crate::full_line_store::resume(db, play)?,
-            }
-        } else {
-            Activity::SingleAnswer {
-                result: result
-                    .as_deref()
-                    .map(|saved| {
-                        accepted_view(
-                            db,
-                            attempt,
-                            serde_json::from_str(saved)?,
-                            &fen,
-                            submission.as_deref(),
-                        )
-                    })
-                    .transpose()?,
-            }
-        };
-        Ok(Review {
-            attempt,
-            dataset: crate::db::dataset(db)?,
-            kind,
-            title,
-            color,
-            legal: chess::legal(&chess::position(&fen)?),
-            fen,
-            activity,
-        })
-    })
+    row.map(
+        |(attempt, kind, title, color, fen, result, submission, editable)| {
+            // Openings have exactly one consumer: the contextual opening exercise.
+            ensure!(kind == "tactic", Conflict::Attempt);
+            let activity = if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
+                Activity::FullLine {
+                    result: (),
+                    puzzle: crate::full_line_store::resume(db, play)?,
+                }
+            } else {
+                Activity::SingleAnswer {
+                    result: result
+                        .as_deref()
+                        .map(|saved| {
+                            accepted_view(
+                                db,
+                                attempt,
+                                serde_json::from_str(saved)?,
+                                &fen,
+                                submission.as_deref(),
+                            )
+                        })
+                        .transpose()?,
+                }
+            };
+            Ok(Review {
+                attempt,
+                dataset: crate::db::dataset(db)?,
+                kind,
+                title,
+                color,
+                legal: chess::legal(&chess::position(&fen)?),
+                fen,
+                activity,
+                editable,
+            })
+        },
+    )
     .transpose()
 }
 

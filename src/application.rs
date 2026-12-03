@@ -210,10 +210,23 @@ impl OpeningForEdit {
     }
 }
 
-store_capability!(PreviewOpeningRemoval, Query<crate::opening_reply_edit::RemoveQuery, crate::opening_reply_edit::RemovalPreview>, queries::preview_opening_removal, database);
+pub(super) struct PreviewOpeningRemoval(PathBuf);
+
+impl FromRef<App> for PreviewOpeningRemoval {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
 impl PreviewOpeningRemoval {
     pub(super) async fn read(&self, input: crate::opening_reply_edit::RemoveQuery) -> ViewResult {
-        self.0.execute(input).await.map(json_view).map_err(ApiError)
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::OpeningRemovalPreview,
+            self.0.clone(),
+            move |db, stopped| crate::opening_reply_edit::preview_removal(db, input, stopped),
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
     }
 }
 
@@ -1282,7 +1295,7 @@ impl MarkedCardDetail {
     }
 }
 
-store_capability!(StudyCardNotes, study_storage::Query<card_actions::FeedbackQuery, Option<card_actions::Feedback>>, study_storage::card_notes, database);
+store_capability!(StudyCardNotes, study_storage::Query<card_actions::FeedbackQuery, Option<card_actions::Detail>>, study_storage::card_notes, database);
 impl StudyCardNotes {
     pub(super) async fn read(&self, input: card_actions::FeedbackQuery) -> ViewResult {
         self.0.execute(input).await.map(json_view).map_err(ApiError)

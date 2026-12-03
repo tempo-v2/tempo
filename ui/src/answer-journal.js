@@ -307,7 +307,7 @@ export function resolveOpeningLeave(leave) {
   });
 }
 
-const cardActionScope = command => ["bury", "edit", "mark"].includes(command.action.kind) ? "study" : "manage";
+export const cardActionScope = command => ["bury", "edit", "mark"].includes(command.action.kind) ? "study" : "manage";
 const cardActionKey = (dataset, scope) => ["card-action", scope, dataset];
 
 export function pendingCardAction(dataset, scope = "study") {
