@@ -28,6 +28,8 @@ case "${1:-develop}" in
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary preview_tests::external_opening_miss_routes_are_absent_from_private_web
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
+    check_boundary games::tests::archive_page_reads_only_projected_facts
+    check_boundary games::tests::addressed_replay_reads_only_projected_facts
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

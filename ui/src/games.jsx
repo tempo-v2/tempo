@@ -6,6 +6,7 @@ import { BetterCaptures } from "./better_captures.jsx";
 import { GameFeedback } from "./game_feedback.jsx";
 import { More } from "./library.jsx";
 import { emptyArchive, observeGameArchive } from "./game_archive.js";
+import { decodeGameJobs } from "./game_job_status.js";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -16,7 +17,9 @@ function jobLabel(job) {
     case "compare_new": return "Compare repertoires";
     case "fork_new": return "Scan for forks";
     case "publish": return "Publish tactics";
-    default: return job.provider === "archive" ? "Scan games" : labels[job.provider];
+    default:
+      if (job.provider === "archive") return "Scan games";
+      return Object.hasOwn(labels, job.provider) ? labels[job.provider] : "Games job";
   }
 }
 
@@ -128,7 +131,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
       try {
         const result = await readView("games/jobs", request.signal);
         if (!live || request.signal.aborted) return;
-        setJobs(result);
+        setJobs(decodeGameJobs(result));
         setJobsError("");
       } catch (error) {
         if (live && !request.signal.aborted && error.code !== "view_unavailable") setJobsError(error.message);

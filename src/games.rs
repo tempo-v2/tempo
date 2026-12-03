@@ -709,6 +709,83 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum ReplayRead {
+        Basis,
+        Pages,
+        Addressed,
+    }
+
+    fn allow_replay_read(db: &Connection, read: ReplayRead) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.authorizer(Some(move |ctx: AuthContext<'_>| match (read, ctx.action) {
+            (
+                ReplayRead::Basis | ReplayRead::Pages,
+                AuthAction::Read {
+                    table_name: "game_archive_basis",
+                    column_name: "basis" | "singleton",
+                }
+                | AuthAction::Function {
+                    function_name: "hex" | "lower",
+                },
+            )
+            | (
+                ReplayRead::Pages | ReplayRead::Addressed,
+                AuthAction::Read {
+                    table_name: "games",
+                    column_name:
+                        "id" | "white" | "black" | "learner_color" | "game_ir" | "source_url"
+                        | "played_on",
+                }
+                | AuthAction::Read {
+                    table_name: "metadata",
+                    column_name: "dataset",
+                }
+                | AuthAction::Function {
+                    function_name: "length" | "substr",
+                },
+            )
+            | (_, AuthAction::Select | AuthAction::Transaction { .. }) => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+    }
+
+    fn persisted_replay_fixture() -> Result<(tempfile::TempDir, String)> {
+        let files = tempfile::tempdir()?;
+        let mut writer = crate::Database::init(&files.path().join("tempo.sqlite3"))?;
+        let tx = writer.transaction()?;
+        let game = id(accept_game(&tx, &intake("", "1-0")?)?);
+        tx.commit()?;
+        Ok((files, game))
+    }
+
+    #[test]
+    fn archive_page_reads_only_projected_facts() -> Result<()> {
+        let (files, game) = persisted_replay_fixture()?;
+        let reader = crate::Database::read(&files.path().join("tempo.sqlite3"))?;
+        allow_replay_read(&reader, ReplayRead::Pages);
+        let page = archive(
+            &reader,
+            ArchiveQuery {
+                after: String::new(),
+                known_basis: None,
+            },
+        )?;
+        assert!(matches!(page.rows.as_deref(), Some([row]) if row.id == game));
+        Ok(())
+    }
+
+    #[test]
+    fn addressed_replay_reads_only_projected_facts() -> Result<()> {
+        let (files, game) = persisted_replay_fixture()?;
+        let reader = crate::Database::read(&files.path().join("tempo.sqlite3"))?;
+        allow_replay_read(&reader, ReplayRead::Addressed);
+        let archived = replay(&reader, &game, ReplayQuery { dataset: None })?;
+        assert_eq!(archived.id, game);
+        assert_eq!(archived.route.moves, ["e2e4", "e7e5"]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn archive_freshness_is_independent_of_job_status_and_private_acceptance_facts()
     -> Result<()> {
@@ -839,21 +916,7 @@ mod tests {
         );
 
         let unchanged_reader = Database::read(&path)?;
-        unchanged_reader.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
-            use rusqlite::hooks::{AuthAction, Authorization};
-            match ctx.action {
-                AuthAction::Read {
-                    table_name: "game_archive_basis",
-                    column_name: "basis" | "singleton",
-                }
-                | AuthAction::Function {
-                    function_name: "hex" | "lower",
-                }
-                | AuthAction::Select
-                | AuthAction::Transaction { .. } => Authorization::Allow,
-                _ => Authorization::Deny,
-            }
-        }));
+        allow_replay_read(&unchanged_reader, ReplayRead::Basis);
         let basis_only = archive(
             &unchanged_reader,
             ArchiveQuery {

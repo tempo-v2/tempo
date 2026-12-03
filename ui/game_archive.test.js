@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { observeGameArchive } from "./src/game_archive.js";
+import { decodeGameJobs } from "./src/game_job_status.js";
 
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
@@ -83,4 +84,26 @@ test("archive polling checks the owned basis and never mixes pages", async (t) =
   await nextTurn();
   t.mock.timers.tick(15000);
   assert.equal(read.length, 9);
+});
+
+test("malformed optional job status never replaces a valid Games projection", () => {
+  const job = {
+    id: 1, provider: "archive", operation: "scan", status: "running",
+    added: 2, existing: 0, rejected: 0, found: 1, error: null,
+  };
+  let jobs = decodeGameJobs([job]);
+  for (const bad of [
+    { rows: [job] },
+    [null],
+    [{ ...job, id: {} }],
+    [job, job],
+    [{ ...job, status: { current: "running" } }],
+    [{ ...job, found: [] }],
+    [{ ...job, error: { message: "failed" } }],
+  ]) {
+    assert.throws(() => { jobs = decodeGameJobs(bad); }, /incomplete game job status/);
+    assert.deepEqual(jobs, [job]);
+  }
+  jobs = decodeGameJobs([{ ...job, status: "failed", error: "Archive scan failed" }]);
+  assert.equal(jobs[0].status, "failed");
 });
