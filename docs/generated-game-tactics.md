@@ -38,8 +38,12 @@ Study exercise if the learner already played a supported solution or the proof
 completed without a payoff. Games retains the verified finding in either
 case. Publication and the verdict commit together through the application
 writer. Study presents full-line progression with the preferred answer and
-any other certified branches, including a safe direct capture when applicable.
-The SAN solution and payoff feedback appear after the terminal result. Blind
+any other certified branches. The original evaluation must first qualify a
+fork root. Study alternatives then require verified payoff and a root score
+within 150 centipawns inclusive of that qualified root, or a forced mate for
+the same solver when both scores are mates. A safe direct capture can take
+preference if its net guaranteed material gain matches or exceeds the best
+verified fork. Both gains account for immediate counterplay. The SAN solution and payoff feedback appear after the terminal result. Blind
 exercises keep the payoff and its category concealed.
 
 Schema 57 publishes verified full solutions for retained fork cards under the

@@ -345,7 +345,7 @@ pub fn clean_capture(board: &Chess, movement: &str) -> Result<Option<Payoff>> {
             Payoff {
                 movements: vec![movement.to_owned()],
                 endings: vec![],
-                gain,
+                gain: gain - counter,
                 clean: true,
             }
         }),
@@ -404,6 +404,20 @@ mod tests {
         let movement = super::super::parse_move(&stalemate, "f5f7")?;
         assert!(stalemate.clone().play(movement)?.is_stalemate());
         assert!(clean_capture(&stalemate, "f5f7")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_capture_uses_the_same_net_material_as_the_fork() -> Result<()> {
+        let board = position("r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15")?;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let capture = clean_capture(&board, "d8d4")?.expect("The immediate capture wins material");
+        let roots = roots(&board, deadline)?;
+        let fork = roots.iter().find(|fork| fork.movement == "d8h4").unwrap();
+        let fork = payoff(&board, fork, deadline)?.expect("The fork wins material");
+        // White can capture a pawn after the knight falls in both lines.
+        assert_eq!(capture.gain, 2);
+        assert_eq!(fork.gain, capture.gain);
         Ok(())
     }
 

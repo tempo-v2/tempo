@@ -1034,6 +1034,28 @@ mod tests {
     }
 
     #[test]
+    fn fork_alternatives_require_comparable_scores_or_the_same_solver_mate() {
+        for (side, best, at_limit, outside) in [
+            (Side::White, 300, 150, 149),
+            (Side::Black, -300, -150, -149),
+        ] {
+            let score = |white| Score::Centipawns { white };
+            assert!(sound_alternative(score(best), score(at_limit), side));
+            assert!(!sound_alternative(score(best), score(outside), side));
+            let mate = |winner, moves| Score::Mate { winner, moves };
+            let other = if side == Side::White {
+                Side::Black
+            } else {
+                Side::White
+            };
+            assert!(sound_alternative(mate(side, 3), mate(side, 5), side));
+            assert!(!sound_alternative(mate(side, 3), mate(other, 5), side));
+            assert!(!sound_alternative(mate(other, 3), mate(other, 5), side));
+            assert!(!sound_alternative(score(best), mate(side, 5), side));
+        }
+    }
+
+    #[test]
     fn pictured_forks_account_for_counterplay_and_prefer_a_clean_direct_capture() -> Result<()> {
         for (fen, best, alternate, score_gap, preferred, other_accepted, terminal) in [
             (
