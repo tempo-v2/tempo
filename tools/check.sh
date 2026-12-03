@@ -19,6 +19,7 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
     check_boundary study_card_actions::tests::scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure

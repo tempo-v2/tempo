@@ -86,6 +86,22 @@ same panel as the prepared move or accepted result. Opening Study's help
 explains when this context can appear. It is the same across opening prompts
 and uses no observations or selection facts.
 
+## Position notes
+
+After a tactic settles, Study checks whether its completed attempt has an
+archived position. This check returns the address only. Opening the editor
+reads the private text. The note is shared with Games at the archived
+game and original ply. **Last tactic note** keeps the most recent eligible
+position available after automatic advance. **Open in Games** inside the
+note editor opens the recorded position. The note is optional presentation
+context and is absent from blind Study and progression commands.
+
+Both surfaces save the same note using its addressed revision and an exact
+32-character request identity. A note is up to 4,096 UTF-8 bytes. Exact replay
+returns the accepted revision. A conflicting edit preserves the draft for
+comparison with the saved note. A request or note failure does not change a
+Study grade, schedule, or Games replay.
+
 ## Deleted paths
 
 The former Study editor, engine review panel, source-game reader, source-game

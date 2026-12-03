@@ -794,7 +794,7 @@ mod tests {
         let files = tempfile::tempdir()?;
         let path = files.path().join("bury.sqlite3");
         let now = chrono::Utc::now().timestamp();
-        let db = db::Database::predecessor(&path, 55)?;
+        let db = db::Database::predecessor(&path, 56)?;
         add_tactic(&db, "a", now - 172_800)?;
         add_tactic(&db, "b", now - 86_400)?;
         drop(db);

@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 56;
+pub(crate) const SCHEMA: i32 = 57;
 const STUDY_CARD_ACTIONS: &str = include_str!("study_card_actions.sql");
 const GAME_ARCHIVE_BASIS: &str = include_str!("game_archive_basis.sql");
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
@@ -237,6 +237,9 @@ impl Database {
             db.execute_batch(GAME_ARCHIVE_BASIS)?;
         }
         if version >= 56 {
+            db.execute_batch(include_str!("position_notes.sql"))?;
+        }
+        if version >= 57 {
             db.execute_batch(STUDY_CARD_ACTIONS)?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -418,6 +421,9 @@ impl Database {
             if version < 55 {
                 tx.execute_batch(GAME_ARCHIVE_BASIS)?;
             }
+            if version < 56 {
+                tx.execute_batch(include_str!("position_notes.sql"))?;
+            }
             tx.execute_batch(STUDY_CARD_ACTIONS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -506,6 +512,7 @@ impl Database {
         tx.execute_batch(STUDY_REPERTOIRE_LABELS)?;
         upgrade_issued_repertoire_labels(&tx)?;
         tx.execute_batch(GAME_ARCHIVE_BASIS)?;
+        tx.execute_batch(include_str!("position_notes.sql"))?;
         tx.execute_batch(STUDY_CARD_ACTIONS)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;

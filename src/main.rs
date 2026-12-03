@@ -45,6 +45,7 @@ mod opening_replacement;
 mod opening_reply_edit;
 mod opening_reply_job;
 mod optional_read;
+mod position_notes;
 mod private_web;
 mod providers;
 mod puzzle_repair;
@@ -106,6 +107,18 @@ impl IntoResponse for ApiError {
             return (
                 status,
                 Json(json!({"code":error.code(),"error":error.to_string()})),
+            )
+                .into_response();
+        }
+        if let Some(error) = self.0.downcast_ref::<position_notes::Error>() {
+            let (status, code) = match error {
+                position_notes::Error::Invalid => (StatusCode::BAD_REQUEST, "note_invalid"),
+                position_notes::Error::Missing => (StatusCode::NOT_FOUND, "note_missing"),
+                position_notes::Error::Conflict => (StatusCode::CONFLICT, "note_conflict"),
+            };
+            return (
+                status,
+                Json(json!({"code":code, "error":error.to_string()})),
             )
                 .into_response();
         }
@@ -753,6 +766,39 @@ async fn better_captures(
     Query(query): Query<games::better_captures::Query>,
 ) -> ViewResult {
     api.read(id, query).await
+}
+
+async fn read_game_note(
+    State(api): State<application::ReadGameNote>,
+    UrlPath((game, ply)): UrlPath<(String, usize)>,
+    Query(query): Query<position_notes::Query>,
+) -> ViewResult {
+    api.read(query.dataset, position_notes::Key { game, ply })
+        .await
+}
+
+async fn read_study_note(
+    State(api): State<application::ReadStudyNote>,
+    UrlPath(attempt): UrlPath<i64>,
+    Query(query): Query<position_notes::Query>,
+) -> ViewResult {
+    api.read(query.dataset, attempt).await
+}
+
+async fn read_study_note_address(
+    State(api): State<application::ReadStudyNoteAddress>,
+    UrlPath(attempt): UrlPath<i64>,
+    Query(query): Query<position_notes::Query>,
+) -> ViewResult {
+    api.read(query.dataset, attempt).await
+}
+
+async fn save_game_note(
+    State(api): State<application::SaveGameNote>,
+    UrlPath((game, ply)): UrlPath<(String, usize)>,
+    Json(save): Json<position_notes::Save>,
+) -> ViewResult {
+    api.save(position_notes::Key { game, ply }, save).await
 }
 
 async fn read_game(
@@ -1701,6 +1747,17 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route("/api/games", get(archives))
         .route("/api/games/forks", get(fork_review))
+        .route(
+            "/api/games/archive/{id}/notes/{ply}",
+            get(read_game_note)
+                .post(save_game_note)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route("/api/study/notes/{attempt}", get(read_study_note))
+        .route(
+            "/api/study/notes/{attempt}/address",
+            get(read_study_note_address),
+        )
         .route("/api/games/archive/{id}", get(read_game))
         .route(
             "/api/games/archive/{id}/better-captures",

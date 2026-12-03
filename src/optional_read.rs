@@ -74,6 +74,7 @@ pub enum Reader {
     GameOpeningReview,
     OpeningEditStatus,
     BetterCaptures,
+    PositionNotes,
     MarkedCards,
     MarkedCardDetail,
     StudyCardNotes,
