@@ -198,12 +198,12 @@ unanswered work. Queue records a hold through the end of the server-local
 Study day. The hold filters the prepared order, pending work, due and new
 lanes and Add more. It invalidates the original build basis and preserves
 the existing Learning schedule, pending obligations and introduction
-commitments. Normal planning restores eligibility the next day. A buried
+commitments. Normal planning restores eligibility the next day. Counts inspect at most 10,001 candidates in each review window and report preparing when truncation and holds make the summary incomplete. A buried
 reply can remain part of another exercise's authored opening context.
 
 Mark records the exact issued content revision and keeps the current exercise
 open. Repeated Mark commands share the same list entry. Done clears the mark.
-Annotations survive Done and bind to the archived content revision. The
+Annotations survive Done and bind to the archived content revision. Card annotations and the existing shared game-position notes keep their own saved identities and editors. The
 marked list uses newest-first keyset pages of up to 30 entries with opaque
 list addresses. Card detail loads one addressed published route. Each card
 can hold 4 KiB of explanation, 4 KiB of annotation text and 32 arrows or square
@@ -214,7 +214,7 @@ leaves Study available and creates no accepted effect.
 
 Opening the editor or reviewing a marked card that would disclose the active
 scheduled answer or the visible blind opening prefix requires confirmation and
-closes that exercise before the answer is delivered. Study keeps previous accepted moves and assessments.
+closes that exercise before the answer is delivered. Confirmation binds the issued activity and revision, so another tab cannot redirect it to a newer exercise. Study keeps previous accepted moves and assessments.
 The existing Openings editor opens at the scheduled card. Personal tactic
 replacements use the authored-PGN verifier and the current publication and
 retirement contracts. Explicit captures, including a puzzle saved from a

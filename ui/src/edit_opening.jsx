@@ -380,16 +380,16 @@ export function StudyOpeningEditor({ target, sounds, onCancel, onSaved, onPendin
       const line = await readViewWithRetry("openings/edit?" + qs, signal);
       if (!signal.aborted) setState(line);
     } catch (error) {
-      if (!signal.aborted) setState({ kind: "failed", message: error.message, code: error.code });
+      if (!signal.aborted) setState({ kind: "failed", message: error.message, code: error.code, activity: error.activity });
     }
   }), [target, load]);
   async function unlock() {
     setState(null);
     try {
-      await authorizeCardEditor(target);
+      await authorizeCardEditor(target, state?.activity);
       setLoad(load + 1);
     } catch (error) {
-      setState({ kind: "failed", message: error.message, code: error.code });
+      setState({ kind: "failed", message: error.message, code: error.code, activity: error.activity });
     }
   }
   if (state?.kind === "editable") return <EditOpening line={state} initialPly={state.ply} saveLabel="Save and return to Study"

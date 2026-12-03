@@ -100,13 +100,17 @@ struct ApiError(anyhow::Error);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if let Some(error) = self.0.downcast_ref::<study_card_actions::Rejected>() {
+            let activity = match error {
+                study_card_actions::Rejected::Blind(activity) => Some(activity),
+                _ => None,
+            };
             let status = match error {
                 study_card_actions::Rejected::Invalid => StatusCode::BAD_REQUEST,
                 _ => StatusCode::CONFLICT,
             };
             return (
                 status,
-                Json(json!({"code":error.code(),"error":error.to_string()})),
+                Json(json!({"code":error.code(),"error":error.to_string(),"activity":activity})),
             )
                 .into_response();
         }

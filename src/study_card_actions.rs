@@ -14,7 +14,7 @@ pub(crate) enum Rejected {
     Invalid,
     Unavailable,
     Stale,
-    Blind,
+    Blind(ActivityAddress),
 }
 impl Rejected {
     pub(crate) fn code(&self) -> &'static str {
@@ -22,7 +22,7 @@ impl Rejected {
             Self::Invalid => "invalid_card_action",
             Self::Unavailable => "card_action_unavailable",
             Self::Stale => "stale_card_version",
-            Self::Blind => "card_answer_hidden",
+            Self::Blind(_) => "card_answer_hidden",
         }
     }
 }
@@ -32,7 +32,7 @@ impl std::fmt::Display for Rejected {
             Self::Invalid => "Check the card action and its input.",
             Self::Unavailable => "This action is unavailable for this card.",
             Self::Stale => "The card changed. Reopen it before making changes.",
-            Self::Blind => "Opening this card reveals the answer to the current exercise.",
+            Self::Blind(_) => "Opening this card reveals the answer to the current exercise.",
         })
     }
 }
@@ -61,11 +61,11 @@ pub(crate) enum Action {
     },
     Review {
         mark: i64,
-        confirm: bool,
+        activity: ActivityAddress,
     },
     OpenAuthoring {
         target: CardKey,
-        confirm: bool,
+        activity: ActivityAddress,
     },
     Done {
         mark: i64,
@@ -234,21 +234,32 @@ fn blind_authoring(db: &Connection, target: &CardKey, now: i64) -> Result<Option
     opening_line::guard_authoring(db, &repertoire, &color, now)
 }
 
+fn require_disclosed(blind: Option<IssuedCard>) -> Result<()> {
+    match blind {
+        Some(issued) => Err(Rejected::Blind(issued.address).into()),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn locate_opening(
     db: &mut Connection,
-    input: crate::opening_edit::Locate,
+    mut input: crate::opening_edit::Locate,
 ) -> Result<crate::opening_edit::Located> {
     let tx = db.transaction()?;
+    study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
+    if input.version.is_none() {
+        input.version = metadata(&tx, &input.card)?.map(|item| item.target.version);
+    }
     if let Some(version) = &input.version {
-        study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
         let target = CardKey {
             card: input.card.clone(),
             version: version.clone(),
         };
-        ensure!(
-            blind_authoring(&tx, &target, chrono::Utc::now().timestamp())?.is_none(),
-            Rejected::Blind
-        );
+        require_disclosed(blind_authoring(
+            &tx,
+            &target,
+            chrono::Utc::now().timestamp(),
+        )?)?;
     }
     crate::opening_edit::locate(&tx, input)
 }
@@ -264,10 +275,11 @@ pub(crate) fn preview_opening_removal(
         card: input.card.clone(),
         version: input.version.clone(),
     };
-    ensure!(
-        blind_authoring(&tx, &target, chrono::Utc::now().timestamp())?.is_none(),
-        Rejected::Blind
-    );
+    require_disclosed(blind_authoring(
+        &tx,
+        &target,
+        chrono::Utc::now().timestamp(),
+    )?)?;
     crate::opening_reply_edit::preview_removal(&tx, input, stopped)
 }
 
@@ -345,7 +357,7 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
             let item = require_version(&tx, &target)?;
             ensure!(item.editable, Rejected::Unavailable);
             if !issued.shown {
-                ensure!(*confirm, Rejected::Blind);
+                ensure!(*confirm, Rejected::Blind(issued.address.clone()));
                 close(&tx, &issued, now)?;
             }
             Receipt::Editor {
@@ -353,16 +365,19 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
                 card_kind: item.kind,
             }
         }
-        Action::Review { mark, confirm } => {
+        Action::Review { mark, activity } => {
             let target = marked_target(&tx, *mark)?.ok_or(Rejected::Stale)?;
             require_version(&tx, &target)?;
             if let Some(issued) = blind_card(&tx, &target.card, now)? {
-                ensure!(*confirm, Rejected::Blind);
+                ensure!(
+                    issued.address == *activity,
+                    Rejected::Blind(issued.address.clone())
+                );
                 close(&tx, &issued, now)?;
             }
             Receipt::Review
         }
-        Action::OpenAuthoring { target, confirm } => {
+        Action::OpenAuthoring { target, activity } => {
             let item = require_version(&tx, target)?;
             ensure!(item.editable, Rejected::Unavailable);
             let blind = if item.kind == "opening" {
@@ -371,7 +386,10 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
                 blind_card(&tx, &target.card, now)?
             };
             if let Some(issued) = blind {
-                ensure!(*confirm, Rejected::Blind);
+                ensure!(
+                    issued.address == *activity,
+                    Rejected::Blind(issued.address.clone())
+                );
                 close(&tx, &issued, now)?;
             }
             Receipt::Review
@@ -411,6 +429,7 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
                 queue_store::cancel(&tx, &target.card)?;
             } else {
                 queue_store::hold_card(&tx, &target.card, "tactic", None)?;
+                queue_store::cancel(&tx, &target.card)?;
             }
             study_marks::unmark(&tx, &target.card, &target.version)?;
             Receipt::Removed
@@ -547,10 +566,11 @@ pub(crate) fn detail(db: &mut Connection, query: DetailQuery) -> Result<Detail> 
         _ => return Err(Rejected::Invalid.into()),
     };
     target.validate()?;
-    ensure!(
-        blind_card(&tx, &target.card, chrono::Utc::now().timestamp())?.is_none(),
-        Rejected::Blind
-    );
+    require_disclosed(blind_card(
+        &tx,
+        &target.card,
+        chrono::Utc::now().timestamp(),
+    )?)?;
     let item = require_version(&tx, &target)?;
     let route = route_for(&tx, &item)?;
     let saved_notes = read_notes(&tx, &target).ok();
@@ -586,10 +606,11 @@ pub(crate) fn tactic_editor(db: &mut Connection, query: TacticEditorQuery) -> Re
         item.kind == "tactic" && item.editable,
         Rejected::Unavailable
     );
-    ensure!(
-        blind_card(&tx, &target.card, chrono::Utc::now().timestamp())?.is_none(),
-        Rejected::Blind
-    );
+    require_disclosed(blind_card(
+        &tx,
+        &target.card,
+        chrono::Utc::now().timestamp(),
+    )?)?;
     let route = route_for(&tx, &item)?;
     Ok(TacticEditor {
         title: item.title,
@@ -797,9 +818,24 @@ mod tests {
         let db = db::Database::predecessor(&path, 56)?;
         add_tactic(&db, "a", now - 172_800)?;
         add_tactic(&db, "b", now - 86_400)?;
+        db.execute(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+            VALUES('saved-game','W','B','white',zeroblob(8),'saved-game','*')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO position_notes VALUES ('saved-game',0,1,'Game position context')",
+            [],
+        )?;
         drop(db);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
+        let original_note: String = db.query_row(
+            "SELECT text FROM position_notes WHERE game='saved-game' AND ply=0",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(original_note, "Game position context");
         prepare(&mut db, now)?;
         let active = next(&mut db, now)?.expect("issue due card");
         let issued = current(&db, None, now)?.unwrap();
@@ -981,7 +1017,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .downcast::<Rejected>()?,
-            Rejected::Blind
+            Rejected::Blind(_)
         ));
         let prefix_position = chess::position_id(&chess::board_at(&route, 0)?);
         let prefix_card = catalog::current_opening_reply(&db, &repertoire, &prefix_position)?
@@ -1003,7 +1039,7 @@ mod tests {
             .err()
             .unwrap()
             .downcast::<Rejected>()?,
-            Rejected::Blind
+            Rejected::Blind(_)
         ));
         let open = crate::opening_edit::Locate {
             dataset: dataset.clone(),
@@ -1015,8 +1051,42 @@ mod tests {
                 .err()
                 .unwrap()
                 .downcast::<Rejected>()?,
-            Rejected::Blind
+            Rejected::Blind(_)
         ));
+        let versionless = crate::opening_edit::Locate {
+            dataset: dataset.clone(),
+            card: prefix.card.clone(),
+            version: None,
+        };
+        assert!(matches!(
+            locate_opening(&mut db, versionless)
+                .err()
+                .unwrap()
+                .downcast::<Rejected>()?,
+            Rejected::Blind(_)
+        ));
+        let activity = match &issued.address {
+            ActivityAddress::Opening { run, revision } => ActivityAddress::Opening {
+                run: *run,
+                revision: revision + 1,
+            },
+            _ => unreachable!(),
+        };
+        let stale_confirmation = intent(
+            &db,
+            8,
+            Action::OpenAuthoring {
+                target: prefix.clone(),
+                activity,
+            },
+        )?;
+        assert!(matches!(
+            apply_at(&mut db, stale_confirmation, now)
+                .unwrap_err()
+                .downcast::<Rejected>()?,
+            Rejected::Blind(_)
+        ));
+        assert_eq!(current(&db, None, now)?.unwrap().address, issued.address);
         let remove = crate::opening_reply_edit::RemoveQuery {
             dataset: dataset.clone(),
             card: prefix.card,
@@ -1027,7 +1097,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .downcast::<Rejected>()?,
-            Rejected::Blind
+            Rejected::Blind(_)
         ));
         let ActivityAddress::Opening { run, revision } = issued.address else {
             unreachable!()
@@ -1051,7 +1121,7 @@ mod tests {
             apply_at(&mut db, edit, now)
                 .unwrap_err()
                 .downcast::<Rejected>()?,
-            Rejected::Blind
+            Rejected::Blind(_)
         ));
         let edit = intent(
             &db,
@@ -1131,6 +1201,65 @@ mod tests {
         )?;
         assert!(detail.saved_notes.is_none());
         assert!(detail.item.editable);
+        Ok(())
+    }
+    #[test]
+    fn study_summary_caps_inspection_of_held_pending_cards() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("summary.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let (_, tomorrow) = learning::next_study_day(now)?;
+        prepare(&mut db, now)?;
+        fn add(db: &mut Connection, start: i64, end: i64, until: &str) -> Result<()> {
+            let tx = db.transaction()?;
+            tx.execute(
+                "WITH RECURSIVE seq(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM seq WHERE i<?2)
+                 INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 SELECT printf('held%08d',i),'tactic','Held','white',?3,printf('pos%08d',i),json_array('e2e4') FROM seq",
+                (start, end, chess::fen(&chess::position("")?)),
+            )?;
+            let key = |n| format!("held{n:08}");
+            tx.execute(
+                "INSERT INTO study_card_holds SELECT id,?3 FROM cards WHERE id BETWEEN ?1 AND ?2",
+                (key(start), key(end), until),
+            )?;
+            tx.execute(
+                "INSERT INTO queue_pending SELECT card_id,kind,availability_version,0,0,NULL
+                 FROM prepared_queue WHERE card_id BETWEEN ?1 AND ?2",
+                (key(start), key(end)),
+            )?;
+            tx.commit()?;
+            Ok(())
+        }
+        let measure = |db: &Connection| -> Result<usize> {
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counter = steps.clone();
+            db.progress_handler(
+                1000,
+                Some(move || {
+                    counter.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let result = queue_store::counts(db, now)?.unwrap();
+            db.progress_handler(0, None::<fn() -> bool>);
+            assert_eq!(result["new"], 0);
+            assert_eq!(result["reviews"], 0);
+            assert_eq!(result["preparing"], true);
+            Ok(steps.load(Relaxed))
+        };
+        add(&mut db, 1, 10020, &tomorrow)?;
+        let small = measure(&db)?;
+        add(&mut db, 10021, 20020, &tomorrow)?;
+        let large = measure(&db)?;
+        assert!(
+            large <= small + 5,
+            "summary steps grew from {small}k to {large}k"
+        );
         Ok(())
     }
 }

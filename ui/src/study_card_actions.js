@@ -52,8 +52,8 @@ export function deliverCardAction(command) {
   return delivery;
 }
 
-export function authorizeCardEditor({ dataset, card, version }) {
+export function authorizeCardEditor({ dataset, card, version }, activity) {
   return deliverCardAction(cardAction(dataset, {
-    kind: "open_authoring", target: { card, version }, confirm: true,
+    kind: "open_authoring", target: { card, version }, activity,
   }));
 }

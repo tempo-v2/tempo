@@ -405,30 +405,36 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     if tactics {
         new += lane_size(db, &day, "tactic")?.0;
     }
-    let mut reviews: u32 = db.query_row(
-        "SELECT count(*) FROM (
-        SELECT 1 FROM daily_due WHERE day=?1 AND generation=?2
-          AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=daily_due.card_id AND (h.until_day IS NULL OR h.until_day>?1)) LIMIT 10001)",
+    let (mut reviews, due_window): (u32, u32) = db.query_row(
+        "WITH candidates AS MATERIALIZED(
+            SELECT card_id FROM daily_due WHERE day=?1 AND generation=?2 LIMIT 10001)
+         SELECT coalesce(sum(NOT EXISTS(
+             SELECT 1 FROM study_card_holds h WHERE h.card=candidates.card_id
+               AND (h.until_day IS NULL OR h.until_day>?1))),0),count(*) FROM candidates",
         (&day.key, day.due_head),
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut committed = db.prepare_cached(
-        "WITH committed(card_id) AS (
-        SELECT card_id FROM queue_issued
-        UNION SELECT card_id FROM (SELECT card_id FROM queue_pending WHERE NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=queue_pending.card_id AND (h.until_day IS NULL OR h.until_day>?1)) ORDER BY available_after,accepted_at,card_id LIMIT 10001))
-        SELECT p.due_at IS NULL FROM committed c CROSS JOIN prepared_queue p ON p.card_id=c.card_id
-        WHERE p.active=1 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
-          AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
-          AND NOT EXISTS(SELECT 1 FROM daily_due d
-            WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)",
+    let (committed_new, committed_due, incomplete_pending): (i64, u32, bool) = db.query_row(
+        "WITH pending AS MATERIALIZED (
+           SELECT card_id FROM queue_pending ORDER BY available_after,accepted_at,card_id LIMIT 10001
+         ), committed(card_id) AS (
+           SELECT card_id FROM queue_issued UNION SELECT card_id FROM pending
+         )
+         SELECT coalesce(sum(p.due_at IS NULL),0),coalesce(sum(p.due_at IS NOT NULL),0),
+           ((SELECT count(*) FROM pending)=10001 AND EXISTS(
+              SELECT 1 FROM pending q CROSS JOIN study_card_holds h ON h.card=q.card_id
+              WHERE h.until_day IS NULL OR h.until_day>?1))
+         FROM committed c CROSS JOIN prepared_queue p ON p.card_id=c.card_id
+         WHERE p.active=1 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
+           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
+           AND NOT EXISTS(SELECT 1 FROM daily_due d
+             WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)",
+        (&day.key, day.due_head),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    for unseen in committed.query_map((&day.key, day.due_head), |r| r.get::<_, bool>(0))? {
-        if unseen? {
-            new += 1;
-        } else {
-            reviews += 1;
-        }
-    }
+    let incomplete_due = due_window == 10001 && reviews != due_window;
+    reviews += committed_due;
+    new += committed_new;
     let cap = crate::queue::COUNT_CAP as u32;
     let reviews = if reviews > cap {
         json!({"at_least":cap})
@@ -443,7 +449,7 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     )?;
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
-        "opening_order":day.source,"preparing":!order_ready || !all_lanes_ready(db,&day,&clock)?}),
+        "opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
     ))
 }
 

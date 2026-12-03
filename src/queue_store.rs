@@ -77,7 +77,13 @@ pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
 /// charges, or reserves other targets to fill a speculative repeat deck.
 /// The saved draw counts subsequent real target selections, not context moves.
 pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Result<RepeatOutcome> {
-    if !can_repeat(db, card)? {
+    if !can_repeat(db, card)?
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
+            [card],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
         return Ok(RepeatOutcome::None);
     }
     if let Some(obligation) = db
