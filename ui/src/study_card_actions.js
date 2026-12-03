@@ -28,6 +28,40 @@ export function cardActionRejected(error, kind) {
     && !needsAuthorization;
 }
 
+function isCalendarDay(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function validTarget(target) {
+  return typeof target?.card === "string" && target.card.length > 0
+    && typeof target.version === "string" && target.version.length > 0;
+}
+
+function confirmsCardAction(action, receipt) {
+  const kind = receipt?.kind;
+  switch (action.kind) {
+    case "bury": return kind === "buried" && isCalendarDay(receipt.until);
+    case "mark": return kind === "marked";
+    case "edit":
+      return kind === "editor" && ["opening", "tactic"].includes(receipt.card_kind)
+        && receipt.card_kind === action.activity?.kind && validTarget(receipt.target);
+    case "review":
+    case "open_authoring": return kind === "review";
+    case "done": return kind === "done";
+    case "annotate":
+      return kind === "annotated" && Number.isSafeInteger(receipt.revision) && receipt.revision >= 0;
+    case "remove_tactic": return kind === "removed";
+    case "replace_tactic":
+      if (kind === "renamed" && validTarget(receipt.target)) {
+        return receipt.target.card === action.target.card && receipt.target.version === action.target.version;
+      }
+      return kind === "replaced" && validTarget(receipt.target) && receipt.target.card !== action.target.card;
+    default: return false;
+  }
+}
+
 export function deliverCardAction(command) {
   if (deliveries.has(command.request)) return deliveries.get(command.request);
   const delivery = (async () => {
@@ -44,10 +78,13 @@ export function deliverCardAction(command) {
     try {
       const { target, name, pgn } = command.action;
       const input = replacement ? { dataset: command.dataset, request: command.request, target, name, pgn } : command;
-      receipt = await api(replacement ? "tactics/replace" : "study/card-action", input, undefined, { requireJson: true });
+      receipt = await api(replacement ? "tactics/replace" : "study/card-action", input);
     } catch (error) {
       if (cardActionRejected(error, command.action.kind)) await acknowledgeCardAction(command).catch(() => {});
       throw error;
+    }
+    if (!confirmsCardAction(command.action, receipt)) {
+      throw new Error("Tempo could not confirm the card change. Retry the saved request.");
     }
     const entry = { command, receipt };
     accepted.set(key, entry);

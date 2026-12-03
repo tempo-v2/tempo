@@ -40,8 +40,10 @@ test("card delivery retains a known Bury receipt and clears an oversized draft",
     },
   };
   const requests = [];
+  let responseOverride;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     requests.push(JSON.parse(options.body));
+    if (responseOverride) return responseOverride;
     if (path === "/api/tactics/replace") return Response.json({ error: "Payload too large" }, { status: 413 });
     assert.equal(path, "/api/study/card-action");
     return Response.json({ kind: "buried", until: "2026-12-04" });
@@ -50,7 +52,7 @@ test("card delivery retains a known Bury receipt and clears an oversized draft",
   try {
     new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
     const { deliverCardAction } = module.exports;
-    const command = { dataset: "fixture", request: "one", action: { kind: "bury" } };
+    const command = { dataset: "fixture", request: "one", action: { kind: "bury", day: "2026-12-03" } };
     assert.deepEqual(await deliverCardAction(command), { kind: "buried", until: "2026-12-04" });
     assert.equal(pending, command);
     assert.equal((await deliverCardAction(command)).kind, "buried");
@@ -65,18 +67,168 @@ test("card delivery retains a known Bury receipt and clears an oversized draft",
     } };
     await assert.rejects(deliverCardAction(oversized), { status: 413 });
     assert.equal(pending, undefined, "the editor can journal a corrected command after an oversized draft is rejected");
+
+    const target = { card: "puzzle", version: "saved" };
+    const cases = [
+      [{ kind: "bury", day: "2028-02-28" }, { kind: "buried", until: "2028-02-30" }, { kind: "buried", until: "2028-02-29" }],
+      [{ kind: "mark" }, { kind: "done" }, { kind: "marked" }],
+      [{ kind: "edit", activity: { kind: "opening" } }, { kind: "editor", card_kind: "tactic", target },
+        { kind: "editor", card_kind: "opening", target }],
+      [{ kind: "edit", activity: { kind: "tactic" } }, { kind: "editor", card_kind: "tactic" },
+        { kind: "editor", card_kind: "tactic", target }],
+      [{ kind: "review" }, { kind: "editor", target }, { kind: "review" }],
+      [{ kind: "open_authoring" }, { kind: "editor", target }, { kind: "review" }],
+      [{ kind: "done" }, { kind: "marked" }, { kind: "done" }],
+      [{ kind: "annotate", revision: 3 }, { kind: "annotated", revision: -1 }, { kind: "annotated", revision: 4 }],
+      [{ kind: "remove_tactic" }, { kind: "done" }, { kind: "removed" }],
+      [{ kind: "replace_tactic", target }, { kind: "renamed", target: { ...target, version: "other" } }, { kind: "renamed", target }],
+      [{ kind: "replace_tactic", target }, { kind: "replaced", target }, { kind: "replaced", target: { ...target, card: "new" } }],
+    ];
+    for (const [index, [action, wrong, correct]] of cases.entries()) {
+      const command = { dataset: "fixture", request: `receipt-${index}`, action };
+      responseOverride = Response.json(wrong);
+      await assert.rejects(deliverCardAction(command), /Retry the saved request/);
+      assert.equal(pending, command, "an unconfirmed receipt leaves the original command pending");
+      responseOverride = Response.json(correct);
+      assert.deepEqual(await deliverCardAction(command), correct);
+      assert.equal(pending, undefined);
+    }
+    responseOverride = new Response("private malformed content");
+    const malformed = { dataset: "fixture", request: "non-json-receipt", action: { kind: "mark" } };
+    await assert.rejects(deliverCardAction(malformed), { message: "Tempo could not confirm the card change. Retry the saved request." });
+    assert.equal(pending, malformed);
   } finally {
     delete globalThis.testCardJournal;
   }
 });
 
-test("mounted Study continues grading after a failed Mark", async t => {
+test("opening edit receipts settle only their originating command variant", async t => {
+  const { parseHTML } = await import("linkedom");
+  const { act, createElement } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
+    entryPoints: ["src/edit_opening.jsx"], bundle: true, platform: "node", format: "cjs",
+    external: ["react", "react-dom"], loader: { ".svg": "dataurl" }, write: false,
+  });
+  const storage = new Map();
+  const fakeGlobals = { window, document, Event: window.Event, IS_REACT_ACT_ENVIRONMENT: true,
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key) },
+    navigator: { locks: { request: async (_, options, work) => (work ?? options)({}) } },
+  };
+  const previous = Object.fromEntries(Object.keys(fakeGlobals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(fakeGlobals)) Object.defineProperty(globalThis, key, { value, configurable: true });
+  const dataset = "opening-edit-dataset";
+  const request = "4c5bbb37-7c5f-4904-9748-3d421f78fe79";
+  const remove = { name: "Opening", command: { kind: "remove_reply", dataset, request, card: "a".repeat(64), preview: "b".repeat(64) } };
+  const replace = { name: "Opening", command: { kind: "replace_reply", dataset, request,
+    line_id: "line", revision: 4, ply: 0, movement: "e2e4" } };
+  const repertoire = { id: "repertoire", color: "white" };
+  const removed = { kind: "removed", revision: 5, repertoire };
+  const replaced = { id: "new-line", revision: 5, requeued: 0, repertoire };
+  const key = "tempo-line-edit:" + dataset;
+  try {
+    const module = { exports: {} };
+    new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+    const { deliverLineEdit, useLineEditStatus } = module.exports;
+    await t.test("direct response cannot settle removal or replacement with the other shape", async sub => {
+      const posted = [];
+      const direct = [replaced, removed, removed, replaced];
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        assert.equal(path, "/api/openings/edit");
+        posted.push(JSON.parse(options.body));
+        return Response.json(direct.shift());
+      });
+      try {
+        for (const [entry, correct] of [[remove, removed], [replace, replaced]]) {
+          await assert.rejects(deliverLineEdit(entry), /Save confirmation was incomplete/);
+          assert.equal(storage.get(key), JSON.stringify(entry));
+          assert.deepEqual(await deliverLineEdit(entry), correct);
+          assert.equal(storage.has(key), false);
+        }
+        assert.deepEqual(posted, [remove.command, remove.command, replace.command, replace.command]);
+      } finally {
+        storage.clear();
+      }
+    });
+
+    await t.test("mounted status retains a removal until that command has a removal receipt", async sub => {
+      const token = "c".repeat(64);
+      const statusQueries = [];
+      const notices = [];
+      const saved = [];
+      let receipt = replaced;
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        if (path === "/api/openings/edit") {
+          assert.deepEqual(JSON.parse(options.body), remove.command);
+          return Response.json({ kind: "pending", command: token });
+        }
+        const url = new URL(path, "http://tempo.test");
+        assert.equal(url.pathname, "/api/openings/edit/status");
+        statusQueries.push(Object.fromEntries(url.searchParams));
+        return Response.json({ kind: "saved", receipt });
+      });
+      const root = createRoot(document.querySelector("main"));
+      function Status() {
+        useLineEditStatus(remove, { onSaved: value => saved.push(value), onRead: value => notices.push(value),
+          onRejected: error => assert.fail(error.message), onMissing: () => assert.fail("Missing staged edit") });
+        return null;
+      }
+      try {
+        const accepted = await deliverLineEdit(remove);
+        assert.deepEqual(accepted, { kind: "pending", command: token });
+        await act(async () => { root.render(createElement(Status, { key: "initial" })); });
+        assert.deepEqual(notices, ["Save confirmation was incomplete."]);
+        assert.deepEqual(saved, []);
+        assert.equal(storage.get(key), JSON.stringify(remove));
+        receipt = removed;
+        await act(async () => { root.render(createElement(Status, { key: "recovered" })); });
+        assert.deepEqual(saved, [removed]);
+        assert.deepEqual(statusQueries, Array(2).fill({ dataset, command: token }));
+        assert.equal(storage.has(key), false);
+      } finally {
+        await act(async () => { root.unmount(); });
+        storage.clear();
+      }
+    });
+
+    await t.test("retained route edits accept their direct predecessor receipt", async sub => {
+      const legacy = { name: "Opening", command: { dataset, line_id: "line", revision: 4, moves: ["e2e4"] } };
+      const accepted = { id: "new-line", revision: 6, requeued: 0 };
+      const direct = [{ kind: "pending", command: "c".repeat(64) }, accepted];
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        assert.equal(path, "/api/openings/edit");
+        assert.deepEqual(JSON.parse(options.body), legacy.command);
+        return Response.json(direct.shift());
+      });
+      try {
+        await assert.rejects(deliverLineEdit(legacy), /Save confirmation was incomplete/);
+        assert.equal(storage.get(key), JSON.stringify(legacy));
+        assert.deepEqual(await deliverLineEdit(legacy), accepted);
+        assert.equal(storage.has(key), false);
+      } finally {
+        storage.clear();
+      }
+    });
+  } finally {
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test("mounted Study continues after failed Mark and recovers Bury after an incomplete receipt", async t => {
   const { parseHTML } = await import("linkedom");
   const { act, createElement } = await import("react");
   const { createRoot } = await import("react-dom/client");
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
+  const journal = new Map();
+  const scope = ({ action }) => action.kind === "mark" ? "mark" : "study";
   const fakeGlobals = {
     window, document,
     HTMLElement: window.HTMLElement,
@@ -85,6 +237,15 @@ test("mounted Study continues grading after a failed Mark", async t => {
     cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
+    studyTestJournal: {
+      pending: (_, key = "study") => journal.get(key) ?? null,
+      save: command => {
+        const saved = journal.get(scope(command));
+        assert.ok(!saved || JSON.stringify(saved) === JSON.stringify(command));
+        journal.set(scope(command), command);
+      },
+      clear: command => { if (journal.get(scope(command))?.request === command.request) journal.delete(scope(command)); },
+    },
   };
   const previous = Object.fromEntries(Object.keys(fakeGlobals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, fakeGlobals);
@@ -102,9 +263,9 @@ test("mounted Study continues grading after a failed Mark", async t => {
           resolveDir: uiDir,
           contents: args.path.includes("answer")
             ? `export * from "./src/answer-journal.js";
-               export const pendingCardAction = async () => null;
-               export const saveCardAction = async () => {};
-               export const acknowledgeCardAction = async () => {};
+               export const pendingCardAction = async (...args) => globalThis.studyTestJournal.pending(...args);
+               export const saveCardAction = async command => globalThis.studyTestJournal.save(command);
+               export const acknowledgeCardAction = async command => globalThis.studyTestJournal.clear(command);
                export const nextSavedAnswer = async () => null;
                export const nextOpeningAction = async () => null;
                export const savedOpeningLeave = async () => null;
@@ -121,6 +282,8 @@ test("mounted Study continues grading after a failed Mark", async t => {
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
   const { Study, Notifications } = module.exports;
   const commands = [];
+  const buries = [];
+  const nextRequests = [];
   const dataset = "test-dataset";
   const day = "2026-12-03";
   const card = {
@@ -131,11 +294,21 @@ test("mounted Study continues grading after a failed Mark", async t => {
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
     switch (url.pathname) {
-      case "/api/study": return Response.json(card);
+      case "/api/study": return Response.json(buries.length ? null : card);
+      case "/api/context": return Response.json({ dataset });
+      case "/api/study/next":
+        nextRequests.push(JSON.parse(options.body));
+        return Response.json({ ...card, attempt: 22 });
       case "/api/study/counts": return Response.json({ dataset, day, reviews: 1, new: 0, preparing: false, opening_order: "standard" });
-      case "/api/study/card-action":
-        commands.push(JSON.parse(options.body));
+      case "/api/study/card-action": {
+        const command = JSON.parse(options.body);
+        if (command.action.kind === "bury") {
+          buries.push(command);
+          return Response.json(buries.length === 1 ? { kind: "buried" } : { kind: "buried", until: "2026-12-04" });
+        }
+        commands.push(command);
         return Response.json({ error: "Writer temporarily busy" }, { status: 503 });
+      }
       case "/api/study/answer":
         commands.push(JSON.parse(options.body));
         return Response.json({ rating: "Again", display_move: "e2e4", answers: ["e2e4"] });
@@ -151,7 +324,8 @@ test("mounted Study continues grading after a failed Mark", async t => {
   const click = name => button(name).dispatchEvent(new window.Event("click", { bubbles: true }));
   try {
     const sounds = { play() {}, cancel() {} };
-    await act(async () => { root.render(createElement(Notifications, null, createElement(Study, { sounds }))); });
+    const showStudy = () => act(async () => { root.render(createElement(Notifications, null, createElement(Study, { sounds }))); });
+    await showStudy();
     assert.ok(button("Edit"), "editor availability comes from the issued card");
     await act(async () => { click("Mark"); });
     assert.equal(commands[0].action.kind, "mark");
@@ -161,6 +335,17 @@ test("mounted Study continues grading after a failed Mark", async t => {
     assert.equal(commands[1].attempt, 21);
     assert.match(document.querySelector("main").textContent, /Again/);
     assert.ok(button("Edit"), "optional notes failure leaves Edit available");
+    await act(async () => { click("Bury"); });
+    assert.equal(buries.length, 1);
+    assert.deepEqual(nextRequests, [], "an incomplete Bury receipt must not request the next card");
+    assert.deepEqual(journal.get("study"), buries[0]);
+    assert.match(document.querySelector("main").textContent, /Retry the saved request/);
+    await act(async () => { root.render(null); });
+    await showStudy();
+    assert.deepEqual(buries, [buries[0], buries[0]], "remount retries the exact Bury command");
+    assert.deepEqual(nextRequests, [{ dataset, after: null }]);
+    assert.equal(journal.has("study"), false);
+    assert.ok(button("Reveal answer"), "Study shows the next card only after a complete Bury receipt");
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {
@@ -219,7 +404,7 @@ test("Marked cards resumes a recovered tactic replacement through its editor wit
     if (url.pathname === "/api/study/card-action") {
       assert.equal(body.action.kind, "open_authoring");
       assert.equal(body.action.authorization, "authoring-token");
-      return Response.json({ kind: "editor" });
+      return Response.json({ kind: "review" });
     }
     assert.equal(url.pathname, "/api/tactics/replace");
     replacementPosts.push(body);
@@ -230,7 +415,7 @@ test("Marked cards resumes a recovered tactic replacement through its editor wit
       return Response.json({ code: "card_answer_hidden", error: "End the active exercise to continue.",
         activity: { kind: "tactic", attempt: 2 }, authorization: "authoring-token" }, { status: 409 });
     }
-    return Response.json({ kind: "replaced" });
+    return Response.json({ kind: "replaced", target: { card: "new-puzzle", version: "new-version" } });
   });
   const root = createRoot(document.querySelector("main"));
   const button = name => [...document.querySelectorAll("button")].find(element => element.textContent === name);
@@ -505,7 +690,7 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
         }
         assert.equal(pathname, "/api/tactics/replace");
         posts.push(body);
-        return authorized ? Response.json({ kind: "replaced" }) : denied();
+        return authorized ? Response.json({ kind: "replaced", target: { card: "new-puzzle", version: "new-version" } }) : denied();
       });
       try {
         await act(async () => {

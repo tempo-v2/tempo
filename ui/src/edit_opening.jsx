@@ -97,7 +97,7 @@ export function retryLineEditCleanup(dataset) {
 }
 
 function knownStatus(entry, serialized = JSON.stringify(entry)) {
-  if (!entry) return null;
+  if (!entry || !stagedLineEdit(entry.command)) return null;
   try {
     const record = JSON.parse(localStorage.getItem(statusKey(entry.command.dataset)));
     return record?.entry === serialized && typeof record.command === "string" && /^[a-f0-9]{64}$/.test(record.command)
@@ -143,10 +143,21 @@ function clearLineEditStatus(entry, command) {
   });
 }
 
-function savedReceipt(result) {
-  if (result?.kind === "removed") return Number.isSafeInteger(result.revision) && result.revision >= 0;
-  return typeof result?.id === "string" && result.id.length > 0 && Number.isSafeInteger(result.revision)
-    && result.revision >= 0 && Number.isSafeInteger(result.requeued) && result.requeued >= 0;
+function stagedLineEdit(command) {
+  return command.kind === "replace_reply" || command.kind === "remove_reply";
+}
+
+function savedReceipt(command, result) {
+  if (!Number.isSafeInteger(result?.revision) || result.revision < 0) return false;
+  if (stagedLineEdit(command)) {
+    const scope = result.repertoire;
+    if (typeof scope?.id !== "string" || !scope.id || !["white", "black"].includes(scope.color)) return false;
+  }
+  if (command.kind === "remove_reply") return result.kind === "removed";
+  if (result.kind !== undefined || typeof result.id !== "string" || !result.id ||
+      !Number.isSafeInteger(result.requeued) || result.requeued < 0) return false;
+  // Direct route edits and their retained predecessor receipts share this shape.
+  return command.kind === "replace_reply" || command.kind === "edit_route" || command.kind === undefined;
 }
 
 export async function deliverLineEdit(entry) {
@@ -161,8 +172,9 @@ export async function deliverLineEdit(entry) {
   });
   if (known) return { kind: "pending", command: known };
   try {
-    const result = await api("openings/edit", command, undefined, { requireJson: true });
-    if (result?.kind === "pending" && /^[a-f0-9]{64}$/.test(result.command)) {
+    const result = await api("openings/edit", command);
+    if (stagedLineEdit(command) && result?.kind === "pending" && typeof result.command === "string"
+        && /^[a-f0-9]{64}$/.test(result.command)) {
       await editJournal(entry, ({ status, current, serialized, announce }) => {
         if (current !== serialized) return;
         const known = knownStatus(entry, serialized);
@@ -174,7 +186,7 @@ export async function deliverLineEdit(entry) {
       });
       return result;
     }
-    if (!savedReceipt(result)) throw new Error("Save confirmation was incomplete. Retry this save.");
+    if (!savedReceipt(command, result)) throw new Error("Save confirmation was incomplete. Retry this save.");
     settleLineEdit(entry);
     return result;
   } catch (problem) {
@@ -185,7 +197,7 @@ export async function deliverLineEdit(entry) {
 
 export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissing, command: received = null }) {
   const known = useSyncExternalStore(watchPending, () => knownStatus(entry));
-  const command = received ?? known;
+  const command = entry && stagedLineEdit(entry.command) ? received ?? known : null;
   const saved = useEffectEvent(onSaved);
   const rejected = useEffectEvent(onRejected);
   const read = useEffectEvent(onRead);
@@ -204,7 +216,7 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
       try {
         const status = await readView("openings/edit/status?" + query, signal);
         if (status?.kind === "pending") return read("");
-        if (status?.kind === "saved" && savedReceipt(status.receipt)) {
+        if (status?.kind === "saved" && savedReceipt(entry.command, status.receipt)) {
           const matched = settleLineEdit(entry);
           settled = true;
           if (mounted.current && (matched || received)) saved(status.receipt, entry);
