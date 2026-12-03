@@ -199,8 +199,8 @@ fn payoff_through(
             );
         }
         if hardest.as_ref().is_none_or(|previous| {
-            (best.clean, best.gain, &best.movements)
-                < (previous.clean, previous.gain, &previous.movements)
+            (best.gain, best.clean, &best.movements)
+                < (previous.gain, previous.clean, &previous.movements)
         }) {
             hardest = Some(best);
         }
@@ -224,7 +224,7 @@ fn verify_conversion(
         return Ok((gain > 0).then_some(Payoff {
             movements: route,
             endings: vec![],
-            gain: 40,
+            gain,
             clean: true,
         }));
     }
@@ -259,8 +259,8 @@ fn verify_conversion(
                 continue;
             }
             let converted_gain = gain - loss + material_gain(retake);
-            let net = if retained.is_checkmate() && converted_gain > 0 {
-                40
+            let net = if retained.is_checkmate() {
+                converted_gain
             } else {
                 let (_, counter) = counterplay(&retained, retake.to());
                 if counter == i16::MAX {
@@ -408,16 +408,51 @@ mod tests {
     }
 
     #[test]
-    fn direct_capture_uses_the_same_net_material_as_the_fork() -> Result<()> {
-        let board = position("r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15")?;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let capture = clean_capture(&board, "d8d4")?.expect("The immediate capture wins material");
-        let roots = roots(&board, deadline)?;
-        let fork = roots.iter().find(|fork| fork.movement == "d8h4").unwrap();
-        let fork = payoff(&board, fork, deadline)?.expect("The fork wins material");
-        // White can capture a pawn after the knight falls in both lines.
-        assert_eq!(capture.gain, 2);
-        assert_eq!(fork.gain, capture.gain);
+    fn direct_capture_compares_net_material_against_the_fork() -> Result<()> {
+        for (fen, direct, fork, direct_gain, fork_gain) in [
+            (
+                "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15",
+                "d8d4",
+                "d8h4",
+                2,
+                2,
+            ),
+            (
+                "b7/7p/4rQ2/3P3k/1p1b4/6PP/3K3N/1NB2B1R w - - 1 49",
+                "f6e6",
+                "f6f5",
+                4,
+                5,
+            ),
+        ] {
+            let board = position(fen)?;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let capture =
+                clean_capture(&board, direct)?.expect("The immediate capture wins material");
+            let roots = roots(&board, deadline)?;
+            let root = roots.iter().find(|root| root.movement == fork).unwrap();
+            let payoff = payoff(&board, root, deadline)?.expect("The fork wins material");
+            assert_eq!(capture.gain, direct_gain);
+            assert_eq!(payoff.gain, fork_gain);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_mating_capture_keeps_its_actual_material_gain() -> Result<()> {
+        let board = position("7k/6b1/5KQ1/8/8/8/8/8 w - - 0 1")?;
+        let capture = super::super::parse_move(&board, "g6g7")?;
+        let material = material_gain(capture);
+        let taken = board.play(capture)?;
+        let payoff = verify_conversion(
+            &taken,
+            vec!["g6g7".into()],
+            material,
+            0,
+            Instant::now() + Duration::from_secs(1),
+        )?
+        .expect("A material-winning mate has no counterplay");
+        assert_eq!(payoff.gain, 3);
         Ok(())
     }
 

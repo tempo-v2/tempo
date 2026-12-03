@@ -21,7 +21,8 @@ case "${1:-develop}" in
     }
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives
     check_boundary chess::forks::tests::a_legal_defense_that_draws_the_exchange_blocks_the_payoff
-    check_boundary chess::forks::tests::direct_capture_uses_the_same_net_material_as_the_fork
+    check_boundary chess::forks::tests::direct_capture_compares_net_material_against_the_fork
+    check_boundary chess::forks::tests::a_mating_capture_keeps_its_actual_material_gain
     check_boundary capture_publication::tests::fork_alternatives_require_comparable_scores_or_the_same_solver_mate
     check_boundary capture_publication::tests::pictured_forks_account_for_counterplay_and_prefer_a_clean_direct_capture
     check_boundary capture_publication::tests::retained_unproved_fork_withdraws_only_future_study_work
