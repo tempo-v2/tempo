@@ -246,8 +246,12 @@ use separate immediately admitted physical slots, zero lock wait, a 250 ms
 whole-operation deadline, a two-million-step SQL cap and the existing 2 MiB
 response limit. Tactic replacement uses the existing 1 MiB authored-PGN input
 limit, verifier admission and deadline and the 128-row publication budget.
-Commands journal their immutable request before delivery. Receipt replay
-creates no additional effects. After Bury acceptance, retry uses Next if
-delivery of the new exercise is interrupted. Visibility and unmount cancel
-disposable reads. Pending commands remain recoverable by their own identity
-when a view closes.
+Commands journal their immutable request before delivery and clear it after
+the matching receipt. Bury confirms the calendar day after the submitted
+Study day. An annotation save confirms the revision immediately after the
+submitted revision. A staged repertoire reply replacement confirms the same
+one-step revision change. Current direct route edits use `route_edited`.
+Receipt replay creates no additional effects. After Bury acceptance, retry
+uses Next if delivery of the new exercise is interrupted. Visibility and
+unmount cancel disposable reads. Pending commands remain recoverable by
+their own identity when a view closes.

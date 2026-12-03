@@ -149,15 +149,21 @@ function stagedLineEdit(command) {
 
 function savedReceipt(command, result) {
   if (!Number.isSafeInteger(result?.revision) || result.revision < 0) return false;
-  if (stagedLineEdit(command)) {
-    const scope = result.repertoire;
-    if (typeof scope?.id !== "string" || !scope.id || !["white", "black"].includes(scope.color)) return false;
+  const scope = result.repertoire;
+  const hasScope = typeof scope?.id === "string" && scope.id.length > 0 && ["white", "black"].includes(scope.color);
+  const hasLine = typeof result.id === "string" && result.id.length > 0;
+  switch (command.kind) {
+    case "remove_reply": return result.kind === "removed" && hasScope;
+    case "replace_reply":
+      return result.kind === undefined && hasLine && hasScope && [0, 1].includes(result.requeued)
+        && result.revision === command.revision + 1;
+    case "edit_route": return result.kind === "route_edited" && hasLine && hasScope && result.requeued === 0;
+    case undefined:
+      // Untagged requests can replay either retained predecessor receipt shape.
+      return result.kind === undefined && scope === undefined && hasLine
+        && (result.requeued === undefined || (Number.isSafeInteger(result.requeued) && result.requeued >= 0));
+    default: return false;
   }
-  if (command.kind === "remove_reply") return result.kind === "removed";
-  if (result.kind !== undefined || typeof result.id !== "string" || !result.id ||
-      !Number.isSafeInteger(result.requeued) || result.requeued < 0) return false;
-  // Direct route edits and their retained predecessor receipts share this shape.
-  return command.kind === "replace_reply" || command.kind === "edit_route" || command.kind === undefined;
 }
 
 export async function deliverLineEdit(entry) {

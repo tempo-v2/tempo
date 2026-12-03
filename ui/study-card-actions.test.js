@@ -93,6 +93,25 @@ test("card delivery retains a known Bury receipt and clears an oversized draft",
       assert.deepEqual(await deliverCardAction(command), correct);
       assert.equal(pending, undefined);
     }
+    const contradictions = [
+      ["Bury cannot confirm the submitted day itself", { kind: "bury", day: "2028-02-28" },
+        { kind: "buried", until: "2028-02-28" }, { kind: "buried", until: "2028-02-29" }],
+      ["annotation cannot confirm its unchanged base revision", { kind: "annotate", revision: 3 },
+        { kind: "annotated", revision: 3 }, { kind: "annotated", revision: 4 }],
+    ];
+    for (const [name, action, wrong, correct] of contradictions) {
+      await t.test(name, async () => {
+        const command = { dataset: "fixture", request: `contradiction-${action.kind}`, action };
+        const start = requests.length;
+        responseOverride = Response.json(wrong);
+        await assert.rejects(deliverCardAction(command), /Retry the saved request/);
+        assert.equal(pending, command);
+        responseOverride = Response.json(correct);
+        assert.deepEqual(await deliverCardAction(command), correct);
+        assert.deepEqual(requests.slice(start), [command, command]);
+        assert.equal(pending, undefined);
+      });
+    }
     responseOverride = new Response("private malformed content");
     const malformed = { dataset: "fixture", request: "non-json-receipt", action: { kind: "mark" } };
     await assert.rejects(deliverCardAction(malformed), { message: "Tempo could not confirm the card change. Retry the saved request." });
@@ -126,9 +145,12 @@ test("opening edit receipts settle only their originating command variant", asyn
   const remove = { name: "Opening", command: { kind: "remove_reply", dataset, request, card: "a".repeat(64), preview: "b".repeat(64) } };
   const replace = { name: "Opening", command: { kind: "replace_reply", dataset, request,
     line_id: "line", revision: 4, ply: 0, movement: "e2e4" } };
+  const directEdit = { name: "Opening", command: { kind: "edit_route", dataset,
+    line_id: "line", revision: 4, moves: ["e2e4"] } };
   const repertoire = { id: "repertoire", color: "white" };
   const removed = { kind: "removed", revision: 5, repertoire };
   const replaced = { id: "new-line", revision: 5, requeued: 0, repertoire };
+  const routeEdited = { kind: "route_edited", id: "new-line", revision: 6, requeued: 0, repertoire };
   const key = "tempo-line-edit:" + dataset;
   try {
     const module = { exports: {} };
@@ -136,20 +158,38 @@ test("opening edit receipts settle only their originating command variant", asyn
     const { deliverLineEdit, useLineEditStatus } = module.exports;
     await t.test("direct response cannot settle removal or replacement with the other shape", async sub => {
       const posted = [];
-      const direct = [replaced, removed, removed, replaced];
+      const direct = [replaced, removed, removed, replaced, replaced, routeEdited];
       sub.mock.method(globalThis, "fetch", async (path, options) => {
         assert.equal(path, "/api/openings/edit");
         posted.push(JSON.parse(options.body));
         return Response.json(direct.shift());
       });
       try {
-        for (const [entry, correct] of [[remove, removed], [replace, replaced]]) {
+        for (const [entry, correct] of [[remove, removed], [replace, replaced], [directEdit, routeEdited]]) {
           await assert.rejects(deliverLineEdit(entry), /Save confirmation was incomplete/);
           assert.equal(storage.get(key), JSON.stringify(entry));
           assert.deepEqual(await deliverLineEdit(entry), correct);
           assert.equal(storage.has(key), false);
         }
-        assert.deepEqual(posted, [remove.command, remove.command, replace.command, replace.command]);
+        assert.deepEqual(posted, [remove.command, remove.command, replace.command, replace.command,
+          directEdit.command, directEdit.command]);
+      } finally {
+        storage.clear();
+      }
+    });
+
+    await t.test("staged replacement requires the publication revision after its base", async sub => {
+      const direct = [{ ...replaced, revision: replace.command.revision }, replaced];
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        assert.equal(path, "/api/openings/edit");
+        assert.deepEqual(JSON.parse(options.body), replace.command);
+        return Response.json(direct.shift());
+      });
+      try {
+        await assert.rejects(deliverLineEdit(replace), /Save confirmation was incomplete/);
+        assert.equal(storage.get(key), JSON.stringify(replace));
+        assert.deepEqual(await deliverLineEdit(replace), replaced);
+        assert.equal(storage.has(key), false);
       } finally {
         storage.clear();
       }
@@ -195,10 +235,10 @@ test("opening edit receipts settle only their originating command variant", asyn
       }
     });
 
-    await t.test("retained route edits accept their direct predecessor receipt", async sub => {
+    await t.test("retained route edits accept both direct predecessor receipt shapes", async sub => {
       const legacy = { name: "Opening", command: { dataset, line_id: "line", revision: 4, moves: ["e2e4"] } };
-      const accepted = { id: "new-line", revision: 6, requeued: 0 };
-      const direct = [{ kind: "pending", command: "c".repeat(64) }, accepted];
+      const accepted = [{ id: "new-line", revision: 6 }, { id: "new-line", revision: 6, requeued: 3 }];
+      const direct = [{ kind: "pending", command: "c".repeat(64) }, ...accepted];
       sub.mock.method(globalThis, "fetch", async (path, options) => {
         assert.equal(path, "/api/openings/edit");
         assert.deepEqual(JSON.parse(options.body), legacy.command);
@@ -207,8 +247,10 @@ test("opening edit receipts settle only their originating command variant", asyn
       try {
         await assert.rejects(deliverLineEdit(legacy), /Save confirmation was incomplete/);
         assert.equal(storage.get(key), JSON.stringify(legacy));
-        assert.deepEqual(await deliverLineEdit(legacy), accepted);
-        assert.equal(storage.has(key), false);
+        for (const receipt of accepted) {
+          assert.deepEqual(await deliverLineEdit(legacy), receipt);
+          assert.equal(storage.has(key), false);
+        }
       } finally {
         storage.clear();
       }

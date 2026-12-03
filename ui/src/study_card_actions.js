@@ -28,10 +28,12 @@ export function cardActionRejected(error, kind) {
     && !needsAuthorization;
 }
 
-function isCalendarDay(value) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+function calendarDay(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
+  // Compare the two calendar dates on the wire without consulting the local clock or time zone.
   const date = new Date(`${value}T00:00:00Z`);
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+  const time = date.getTime();
+  return Number.isFinite(time) && date.toISOString().slice(0, 10) === value ? time : NaN;
 }
 
 function validTarget(target) {
@@ -42,7 +44,8 @@ function validTarget(target) {
 function confirmsCardAction(action, receipt) {
   const kind = receipt?.kind;
   switch (action.kind) {
-    case "bury": return kind === "buried" && isCalendarDay(receipt.until);
+    case "bury":
+      return kind === "buried" && calendarDay(receipt.until) - calendarDay(action.day) === 86_400_000;
     case "mark": return kind === "marked";
     case "edit":
       return kind === "editor" && ["opening", "tactic"].includes(receipt.card_kind)
@@ -51,7 +54,8 @@ function confirmsCardAction(action, receipt) {
     case "open_authoring": return kind === "review";
     case "done": return kind === "done";
     case "annotate":
-      return kind === "annotated" && Number.isSafeInteger(receipt.revision) && receipt.revision >= 0;
+      return kind === "annotated" && Number.isSafeInteger(receipt.revision) && receipt.revision >= 0
+        && receipt.revision === action.revision + 1;
     case "remove_tactic": return kind === "removed";
     case "replace_tactic":
       if (kind === "renamed" && validTarget(receipt.target)) {
