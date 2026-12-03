@@ -51,9 +51,14 @@ impl Fixture {
             CREATE TABLE cards(id TEXT PRIMARY KEY,kind TEXT NOT NULL,title TEXT NOT NULL,color TEXT NOT NULL,
                 fen TEXT NOT NULL,position_id TEXT NOT NULL,repertoire_id TEXT NOT NULL,
                 answer_version TEXT NOT NULL,answers TEXT NOT NULL,context TEXT,active INTEGER NOT NULL DEFAULT 1,
-                epoch INTEGER NOT NULL DEFAULT 0, study_label ANY) STRICT;
+                epoch INTEGER NOT NULL DEFAULT 0, study_label ANY, published_context TEXT) STRICT;
             CREATE UNIQUE INDEX opening_fact ON cards(repertoire_id,position_id) WHERE active=1;
             CREATE VIEW active_cards AS SELECT * FROM cards WHERE active=1;
+            CREATE VIEW opening_catalog_head AS
+                SELECT DISTINCT repertoire_id AS repertoire,color,0 AS generation FROM cards;
+            CREATE VIEW opening_catalog_reply AS
+                SELECT repertoire_id AS repertoire,color,0 AS generation,id AS card,epoch,
+                    published_context AS context FROM cards;
             CREATE VIEW current_opening_catalog_reply AS
                 SELECT id AS card,epoch,study_label FROM active_cards WHERE kind='opening';
             CREATE VIEW active_opening_position AS
@@ -125,7 +130,7 @@ impl Fixture {
 
     fn command(&mut self, input: Value) -> Result<Applied> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
-        let applied = apply(&tx, serde_json::from_value(input)?, self.now, assess)?;
+        let applied = apply(&tx, serde_json::from_value(input)?, self.now, assess, None)?;
         tx.commit()?;
         Ok(applied)
     }
@@ -571,6 +576,75 @@ fn missing_or_wrong_context_never_issues_a_direct_position_fallback() -> Result<
 }
 
 #[test]
+fn singleton_context_caps_authoritative_payload_on_issue_and_resume() -> Result<()> {
+    use crate::study::Next;
+
+    for oversized in [false, true] {
+        let mut f = Fixture::new()?;
+        let cards = f.route(&GP)?;
+        let card = &cards[3];
+        let valid: String =
+            f.db.query_row("SELECT context FROM cards WHERE id=?1", [card], |r| {
+                r.get(0)
+            })?;
+        let invalid = if oversized {
+            " ".repeat(MAX_CONTEXT_BYTES) + &valid
+        } else {
+            "{ invalid JSON".to_owned()
+        };
+        f.db.execute(
+            "UPDATE cards SET published_context=?2 WHERE id=?1",
+            (card, &invalid),
+        )?;
+        let writes = f.db.total_changes();
+        assert!(matches!(f.start(card), Err(error) if error.is::<ContextUnavailable>()));
+        assert_eq!(f.db.total_changes(), writes);
+        assert!(!has_current(&f.db)?);
+        assert_eq!(f.count("attempts")?, 0);
+
+        f.db.execute(
+            "UPDATE cards SET context=?2,published_context=?3 WHERE id=?1",
+            (card, &invalid, &valid),
+        )?;
+        let issued = f.start(card)?;
+        let resumed = |f: &mut Fixture| -> Result<Value> {
+            let now = f.now;
+            let next = crate::review::next_at(
+                &mut f.db,
+                Next {
+                    after: None,
+                    dataset: None,
+                },
+                now,
+            )?;
+            Ok(serde_json::to_value(next.unwrap())?)
+        };
+        assert_eq!(resumed(&mut f)?, issued);
+        let play = f.input(&issued, json!({"kind":"play","movement":"e2e4"}));
+        let accepted = f.command(play.clone())?.reply;
+        assert_eq!(accepted["view"]["opening"]["phase"], "accepted");
+
+        f.db.execute(
+            "UPDATE cards SET context=?2,published_context=?3 WHERE id=?1",
+            (card, &valid, &invalid),
+        )?;
+        let writes = f.db.total_changes();
+        assert_eq!(resumed(&mut f)?["opening"]["phase"], "changed");
+        assert_eq!(f.command(play)?.reply, accepted);
+        assert_eq!(f.db.total_changes(), writes);
+        let advance = f.input(&accepted["view"], json!({"kind":"advance"}));
+        let applied = f.command(advance.clone())?;
+        assert_eq!(applied.reply["view"]["opening"]["phase"], "changed");
+        assert_eq!(applied.finished, Some((f.work, false)));
+        assert_eq!(f.assessments()?, 0);
+        let writes = f.db.total_changes();
+        assert_eq!(f.command(advance)?.reply, applied.reply);
+        assert_eq!(f.db.total_changes(), writes);
+    }
+    Ok(())
+}
+
+#[test]
 fn predecessor_prompt_pins_context_incarnation_after_receipt_replay() -> Result<()> {
     let mut f = Fixture::new()?;
     let cards = f.route(&GP)?;
@@ -662,7 +736,7 @@ fn assessment_failure_rolls_back_session_receipt_coverage_and_learning() -> Resu
     let command: Command = serde_json::from_value(f.input(&first, json!({"kind":"reveal"})))?;
     {
         let tx = f.db.transaction_with_behavior(Immediate)?;
-        assert!(apply(&tx, command, f.now, reject).is_err());
+        assert!(apply(&tx, command, f.now, reject, None).is_err());
     }
     assert_eq!(before, f.schedules()?);
     assert_eq!(f.count("opening_session_receipt")?, 0);

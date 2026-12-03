@@ -2,6 +2,7 @@
 
 pub(crate) mod add_new;
 pub(crate) mod forecast;
+pub(crate) mod opening_pass;
 pub(crate) mod order;
 mod priority;
 use crate::{
@@ -443,7 +444,8 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     };
     let order_ready: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM study_order_state
-         WHERE singleton=1 AND day=?1 AND basis=revision AND (cursor<size OR complete=1))",
+         WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1 AND opening_unavailable=0
+           AND (cursor<size OR complete=1))",
         [&day.key],
         |row| row.get(0),
     )?;
@@ -743,46 +745,66 @@ fn authored_rows(
     let basis = format!("{}:{}:{}", db::dataset(db)?, day.key, clock.authoring);
     let mut bytes = 0;
     let mut lines = Vec::new();
+    // The published route view decides membership. Measure the underlying
+    // column directly so SQLite need not materialize the view's COALESCE.
     let mut stmt = db.prepare(
-        "SELECT repertoire_id,color,route,start_at FROM active_opening_routes ORDER BY id",
+        "SELECT a.id,a.repertoire_id,a.color,a.start_at,
+             CASE WHEN o.canonical_route IS NULL THEN octet_length(o.route)
+                  ELSE octet_length(o.canonical_route) END
+         FROM active_opening_routes a JOIN openings o ON o.id=a.id ORDER BY a.id",
+    )?;
+    let mut load_route = db.prepare_cached(
+        "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route
+                     WHEN canonical_route IS NULL AND octet_length(route)<=?2 THEN route END
+         FROM openings WHERE id=?1",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        let route: String = r.get(2)?;
-        bytes += route.len() + r.get_ref(0)?.as_str()?.len() + std::mem::size_of::<SavedLine>();
-        ensure!(
-            bytes <= CAPTURE_BYTES,
-            "Daily opening snapshot exceeds its byte budget"
-        );
+        let route_bytes: usize = r.get(4)?;
+        bytes += route_bytes + r.get_ref(1)?.as_str()?.len() + std::mem::size_of::<SavedLine>();
+        ensure!(bytes <= CAPTURE_BYTES, Preparing);
+        let id = r.get_ref(0)?.as_str()?;
+        let mut payloads = load_route.query((id, route_bytes))?;
+        let payload = payloads.next()?.ok_or(Preparing)?;
+        let route = payload.get_ref(0)?.as_str().map_err(|_| Preparing)?;
         lines.push(SavedLine {
-            repertoire: r.get(0)?,
-            color: r.get(1)?,
-            route: serde_json::from_str(&route)?,
+            repertoire: r.get(1)?,
+            color: r.get(2)?,
+            route: serde_json::from_str(route)?,
             start_at: r.get(3)?,
         });
     }
     let mut replies = Vec::new();
     let mut forecast_replies = Vec::new();
     let mut keys = Vec::new();
-    let columns = if include_forecast {
-        "color,fen"
+    let metadata_columns = if include_forecast {
+        "color,octet_length(fen)"
     } else {
         "NULL,NULL"
     };
+    let fen_column = if include_forecast {
+        "CASE WHEN octet_length(fen)<=?3 THEN fen END"
+    } else {
+        "NULL"
+    };
     let mut stmt = db.prepare(&format!(
-        "SELECT id,repertoire_id,position_id,answers,{columns}
+        "SELECT id,repertoire_id,position_id,octet_length(answers),{metadata_columns}
          FROM active_cards WHERE kind='opening' ORDER BY id"
+    ))?;
+    let mut load_reply = db.prepare(&format!(
+        "SELECT CASE WHEN octet_length(answers)<=?2 THEN answers END,{fen_column}
+         FROM cards WHERE id=?1"
     ))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let card: String = r.get(0)?;
         let repertoire: String = r.get(1)?;
         let position_id: String = r.get(2)?;
-        let answers: String = r.get(3)?;
+        let answer_bytes: usize = r.get(3)?;
         let color: Option<String> = r.get(4)?;
-        let fen: Option<String> = r.get(5)?;
+        let fen_bytes: Option<usize> = r.get(5)?;
         bytes += color.as_ref().map_or(0, String::len)
-            + fen.as_ref().map_or(0, String::len)
+            + fen_bytes.unwrap_or(0)
             + if include_forecast {
                 std::mem::size_of::<ForecastReply>()
             } else {
@@ -791,14 +813,21 @@ fn authored_rows(
             + card.len()
             + repertoire.len()
             + position_id.len()
-            + answers.len()
+            + answer_bytes
             + std::mem::size_of::<Reply>();
-        ensure!(
-            bytes <= CAPTURE_BYTES,
-            "Daily opening snapshot exceeds its byte budget"
-        );
-        if let Ok([answer]) = serde_json::from_str::<[String; 1]>(&answers) {
-            if let (Some(color), Some(fen)) = (color, fen) {
+        ensure!(bytes <= CAPTURE_BYTES, Preparing);
+        let mut payloads = if let Some(fen_bytes) = fen_bytes {
+            load_reply.query((&card, answer_bytes, fen_bytes))?
+        } else {
+            load_reply.query((&card, answer_bytes))?
+        };
+        let payload = payloads.next()?.ok_or(Preparing)?;
+        let answers = payload.get_ref(0)?.as_str().map_err(|_| Preparing)?;
+        let fen: Option<String> = payload.get(1)?;
+        if let Ok(answers) = serde_json::from_str::<Vec<String>>(answers)
+            && !answers.is_empty()
+        {
+            if let ([answer], Some(color), Some(fen)) = (answers.as_slice(), color, fen) {
                 forecast_replies.push(ForecastReply {
                     repertoire: repertoire.clone(),
                     color,
@@ -811,7 +840,7 @@ fn authored_rows(
                 card: card.clone(),
                 repertoire,
                 position_id,
-                answer,
+                answers,
             });
         }
         keys.push(card);

@@ -101,6 +101,8 @@ struct Exercise {
     color: String,
     repertoire: String,
     context_version: String,
+    #[serde(default)]
+    source: Option<(String, String)>,
     steps: Vec<session::Step>,
     content: Vec<Option<Content>>,
 }
@@ -127,20 +129,22 @@ fn read_content(
     repertoire: &str,
     color: &str,
     position: &str,
-) -> Result<Option<Content>> {
+    answer_limit: usize,
+) -> Result<Option<(Content, usize)>> {
     let row = db
         .query_row(
-            "SELECT c.id,c.answer_version,c.position_id,c.answers,
+            "SELECT c.id,c.answer_version,c.position_id,
+             CASE WHEN octet_length(c.answers)<=?4 THEN c.answers END,
              (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id),
              EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id)
          FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
-            (repertoire, color, position),
+            (repertoire, color, position, answer_limit),
             |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(3)?,
                     r.get(4)?,
                     r.get(5)?,
                 ))
@@ -148,14 +152,18 @@ fn read_content(
         )
         .optional()?;
     row.map(|(card, version, position, answers, epoch, introduced)| {
-        Ok(Content {
-            card,
-            version,
-            epoch,
-            position,
-            answers: serde_json::from_str(&answers)?,
-            introduced,
-        })
+        let answers = answers.ok_or(ContextUnavailable)?;
+        Ok((
+            Content {
+                card,
+                version,
+                epoch,
+                position,
+                answers: serde_json::from_str(&answers)?,
+                introduced,
+            },
+            answers.len(),
+        ))
     })
     .transpose()
 }
@@ -176,57 +184,100 @@ fn decode_label(value: ValueRef<'_>) -> Option<String> {
 
 /// Interpret only the already parsed, saved prefix for this addressed card.
 /// There is no repertoire scan and no source-specific routing policy here.
+/// The authored route and addressed assessment positions. Queue policy and
+/// pending work are intentionally absent from this value.
+pub(crate) struct PassContent {
+    pub line: String,
+    pub version: String,
+    pub route: chess::Route,
+    pub targets: Vec<(usize, String)>,
+}
+
+struct SingletonContext {
+    answer_version: String,
+    epoch: i64,
+    text: Option<String>,
+}
+
+fn singleton_context(db: &Connection, card: &str) -> Result<Option<SingletonContext>> {
+    // Use the published context when present, even if it exceeds the budget.
+    // Applying octet_length to the view's COALESCE would materialize its input.
+    db.query_row(
+        "SELECT c.answer_version,m.epoch,
+             CASE WHEN m.context IS NULL THEN
+                       CASE WHEN octet_length(c.context)<=?2 THEN c.context END
+                  WHEN octet_length(m.context)<=?2 THEN m.context END
+         FROM active_cards a
+         CROSS JOIN cards c ON c.id=a.id
+         CROSS JOIN opening_catalog_head h ON (h.repertoire,h.color)=(coalesce(c.repertoire_id,''),c.color)
+         CROSS JOIN opening_catalog_reply m ON (m.repertoire,m.color,m.generation,m.card)=(h.repertoire,h.color,h.generation,c.id)
+         WHERE a.id=?1 AND a.kind='opening'",
+        (card, MAX_CONTEXT_BYTES),
+        |r| {
+            Ok(SingletonContext {
+                answer_version: r.get(0)?,
+                epoch: r.get(1)?,
+                text: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 fn hydrate(
     db: &Connection,
     card: &str,
+    pass: Option<&PassContent>,
 ) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
     let row = db
         .query_row(
-            "SELECT c.title,c.color,c.fen,c.position_id,c.repertoire_id,c.answer_version,c.answers,c.context,
+            "SELECT c.title,c.color,
+             CASE WHEN octet_length(c.fen)<=?3 THEN c.fen END,
+             c.position_id,c.repertoire_id,c.answer_version,
+             CASE WHEN octet_length(c.answers)<=?2 THEN c.answers END,
              published.epoch, EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id), published.study_label
          FROM active_cards c
          CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
          WHERE c.id=?1 AND c.kind='opening'",
-            [card],
+            (card, MAX_EXERCISE_BYTES, MAX_CONTEXT_BYTES),
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, bool>(9)?,
-                    decode_label(r.get_ref(10)?),
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, bool>(8)?,
+                    decode_label(r.get_ref(9)?),
                 ))
             },
         )
         .optional()?
         .ok_or(ContextUnavailable)?;
-    let (
-        title,
-        color,
-        fen,
-        position,
-        repertoire,
-        version,
-        answers,
-        context,
-        epoch,
-        introduced,
-        label,
-    ) = row;
-    let context = context.ok_or(ContextUnavailable)?;
-    ensure!(context.len() <= MAX_CONTEXT_BYTES, ContextUnavailable);
-    let route: chess::Route = serde_json::from_str(&context).context(ContextUnavailable)?;
+    let (title, color, fen, position, repertoire, version, answers, epoch, introduced, label) = row;
+    let (route, terminal_movement, context_version) = if let Some(pass) = pass {
+        let mut route = pass.route.clone();
+        let terminal = route.moves.pop().ok_or(ContextUnavailable)?;
+        (route, Some(terminal), pass.version.clone())
+    } else {
+        let context = singleton_context(db, card)?
+            .and_then(|context| context.text)
+            .ok_or(ContextUnavailable)?;
+        let route = serde_json::from_str(&context).context(ContextUnavailable)?;
+        (route, None, chess::id(&[&context]))
+    };
     ensure!(route.moves.len() < chess::MAX_PLIES, ContextUnavailable);
     ensure!(
         matches!(color.as_str(), "white" | "black"),
         ContextUnavailable
     );
+    let fen = fen.ok_or(ContextUnavailable)?;
+    let answers = answers.ok_or(ContextUnavailable)?;
+    let mut answer_budget = MAX_EXERCISE_BYTES - answers.len();
     let answers: Vec<String> = serde_json::from_str(&answers).context(ContextUnavailable)?;
     ensure!(
         !answers.is_empty() && !version.is_empty(),
@@ -236,19 +287,37 @@ fn hydrate(
     let mut steps: Vec<session::Step> = Vec::new();
     let mut content = Vec::new();
     let mut arrival = None;
-    for input in &route.moves {
+    for (ply, input) in route.moves.iter().enumerate() {
         let movement = chess::parse_move(&board, input).context(ContextUnavailable)?;
         let movement_text = chess::uci(movement);
         ensure!(&movement_text == input, ContextUnavailable);
         if chess::color_name(board.turn()) == color {
-            let fact = read_content(db, &repertoire, &color, &chess::position_id(&board))?;
+            let fact = read_content(
+                db,
+                &repertoire,
+                &color,
+                &chess::position_id(&board),
+                answer_budget,
+            )?
+            .map(|(fact, bytes)| {
+                answer_budget -= bytes;
+                fact
+            });
+            let target = pass.and_then(|pass| pass.targets.iter().find(|(index, _)| *index == ply));
+            if let Some((_, target)) = target {
+                ensure!(
+                    fact.as_ref()
+                        .is_some_and(|f| f.card == *target && f.answers.contains(&movement_text)),
+                    ContextUnavailable
+                );
+            }
             steps.push(session::Step {
                 fen: chess::fen(&board),
                 movement: movement_text,
                 opponent: None,
                 answers: fact.as_ref().map_or_else(Vec::new, |f| f.answers.clone()),
                 introduced: fact.as_ref().is_some_and(|f| f.introduced),
-                target: false,
+                target: target.is_some(),
             });
             content.push(fact);
         } else if let Some(previous) = steps.last_mut() {
@@ -273,9 +342,11 @@ fn hydrate(
         let movement = chess::parse_move(&board, answer).context(ContextUnavailable)?;
         ensure!(chess::uci(movement) == *answer, ContextUnavailable);
     }
+    let movement = terminal_movement.unwrap_or_else(|| answers[0].clone());
+    ensure!(answers.contains(&movement), ContextUnavailable);
     steps.push(session::Step {
         fen: chess::fen(&board),
-        movement: answers[0].clone(),
+        movement,
         opponent: None,
         answers: answers.clone(),
         introduced,
@@ -295,7 +366,8 @@ fn hydrate(
             title,
             color,
             repertoire,
-            context_version: chess::id(&[&context]),
+            context_version,
+            source: pass.map(|pass| (pass.line.clone(), pass.version.clone())),
             steps,
             content,
         },
@@ -330,7 +402,18 @@ fn insert_attempt(db: &Connection, content: &Content) -> Result<i64> {
     Ok(db.last_insert_rowid())
 }
 
+#[cfg(test)]
 pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review> {
+    start_pass(db, card, work, now, None)
+}
+
+pub(crate) fn start_pass(
+    db: &Connection,
+    card: &str,
+    work: i64,
+    now: i64,
+    pass: Option<PassContent>,
+) -> Result<Review> {
     ensure!(
         !db.is_autocommit(),
         "Opening start requires the application transaction"
@@ -338,7 +421,14 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
     ensure!(work > 0 && !has_current(db)?, Conflict::Attempt);
     // Hydration is fallible before any writes. A caller rollback also abandons
     // its selection ticket; missing context never becomes a direct-card test.
-    let (exercise, arrival, repertoire_label) = hydrate(db, card)?;
+    let terminal = pass
+        .as_ref()
+        .and_then(|p| p.targets.last())
+        .map_or(card, |(_, card)| card);
+    let (exercise, arrival, repertoire_label) = hydrate(db, terminal, pass.as_ref())?;
+    if let Some((line, version)) = &exercise.source {
+        ensure!(source_current(db, line, version)?, ContextUnavailable);
+    }
     let encoded = serde_json::to_string(&exercise)?;
     ensure!(encoded.len() <= MAX_EXERCISE_BYTES, ContextUnavailable);
     let day = learning::day_at(now)?;
@@ -347,9 +437,10 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
         db,
         exercise
             .content
-            .last()
-            .and_then(Option::as_ref)
-            .expect("target content"),
+            .iter()
+            .flatten()
+            .find(|content| content.card == card)
+            .ok_or(ContextUnavailable)?,
     )?;
     db.execute(
         "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,issued_repertoire_label)
@@ -357,6 +448,15 @@ pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review>
         (work, card, attempt, &day, encoded, serde_json::to_string(&state)?, &repertoire_label),
     )?;
     let id = db.last_insert_rowid();
+    if pass.is_some() {
+        let content = exercise
+            .content
+            .iter()
+            .flatten()
+            .find(|c| c.card == card)
+            .ok_or(ContextUnavailable)?;
+        remember_pass_target(db, id, 0, content)?;
+    }
     db.execute("INSERT INTO opening_session_current VALUES(1,?1)", [id])?;
     project(
         db,
@@ -581,11 +681,37 @@ pub fn disclosed_step(
     }))
 }
 
+fn remember_pass_target(db: &Connection, run: i64, revision: i64, content: &Content) -> Result<()> {
+    db.execute(
+        "INSERT INTO opening_pass_issued VALUES(?1,?2,?3,?4)",
+        (
+            run,
+            revision,
+            &content.card,
+            crate::card_revision::opening_version(content.epoch, &content.version),
+        ),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn mark_address(
     db: &Connection,
     run: i64,
     revision: i64,
 ) -> Result<Option<(String, String)>> {
+    let grouped = db
+        .query_row(
+            "SELECT i.card,i.version FROM opening_pass_issued i
+         WHERE i.run=?1 AND i.revision<=?2
+           AND ?2<=(SELECT json_extract(state,'$.revision') FROM opening_session_run WHERE id=?1)
+         ORDER BY i.revision DESC LIMIT 1",
+            (run, revision),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if grouped.is_some() {
+        return Ok(grouped);
+    }
     let row = db.query_row(
         "SELECT target, json_extract(exercise, '$.content[#-1].version'),
                 coalesce(json_extract(exercise, '$.content[#-1].epoch'),0)
@@ -612,10 +738,14 @@ pub(crate) fn card_controls(
     let target = run
         .exercise
         .content
-        .last()
-        .and_then(Option::as_ref)
+        .iter()
+        .flatten()
+        .find(|content| content.card == run.target)
         .ok_or(Conflict::Attempt)?;
-    let shown = run.state.index + 1 == run.exercise.steps.len()
+    let shown = run.exercise.steps[run.state.index].target
+        && run.exercise.content[run.state.index]
+            .as_ref()
+            .is_some_and(|c| c.card == run.target)
         && (matches!(
             run.state.phase,
             Phase::Correction | Phase::Accepted | Phase::Complete
@@ -651,12 +781,16 @@ pub(crate) fn blind_positions(
     {
         return Ok(None);
     }
-    let target_shown = run.state.index + 1 == run.exercise.steps.len()
-        && (matches!(run.state.phase, Phase::Correction | Phase::Accepted)
-            || run.state.phase == Phase::Prompt && run.state.role == Some(Role::Teach));
     let mut positions = Vec::new();
-    if !target_shown && let Some(Some(target)) = run.exercise.content.last() {
-        positions.push(target.position.clone());
+    let current_shown = matches!(run.state.phase, Phase::Correction | Phase::Accepted)
+        || run.state.phase == Phase::Prompt && run.state.role == Some(Role::Teach);
+    for (index, step) in run.exercise.steps.iter().enumerate().skip(run.state.index) {
+        if step.target
+            && (index != run.state.index || !current_shown)
+            && let Some(target) = &run.exercise.content[index]
+        {
+            positions.push(target.position.clone());
+        }
     }
     if run.state.phase == Phase::Prompt
         && run.state.role == Some(Role::Recall)
@@ -722,6 +856,7 @@ pub fn has_current(db: &Connection) -> Result<bool> {
 }
 
 /// The selected target remains protected while its contextual exercise is open.
+#[cfg(test)]
 pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
     Ok(db.query_row(
         "SELECT r.target FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
@@ -729,45 +864,58 @@ pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
     ).optional()?)
 }
 
+fn source_current(db: &Connection, line: &str, version: &str) -> Result<bool> {
+    let route = db
+        .query_row(
+            "SELECT CASE WHEN octet_length(o.canonical_route)<=?2 THEN o.canonical_route
+                     WHEN o.canonical_route IS NULL AND octet_length(o.route)<=?2 THEN o.route END
+         FROM active_opening_routes a JOIN openings o ON o.id=a.id WHERE a.id=?1",
+            (line, MAX_CONTEXT_BYTES),
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(route.is_some_and(|route| chess::id(&[&route]) == version))
+}
+
 fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
+    if let Some((line, version)) = &run.exercise.source {
+        return Ok(source_current(db, line, version)? && step_current(db, run, index)?);
+    }
     let target = run
         .exercise
         .content
         .last()
         .and_then(Option::as_ref)
         .expect("target content");
-    let row = db
-        .query_row(
-            "SELECT c.answer_version,c.context,
-                (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id)
-             FROM active_cards c WHERE c.id=?1 AND c.kind='opening'",
-            [&run.target],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    if !row.is_some_and(|(version, context, epoch)| {
-        version == target.version
-            && epoch == target.epoch
-            && context.is_some_and(|context| chess::id(&[&context]) == run.exercise.context_version)
+    if !singleton_context(db, &run.target)?.is_some_and(|context| {
+        context.answer_version == target.version
+            && context.epoch == target.epoch
+            && context
+                .text
+                .is_some_and(|text| chess::id(&[&text]) == run.exercise.context_version)
     }) {
         return Ok(false);
     }
+    step_current(db, run, index)
+}
+
+fn step_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     let Some(issued) = &run.exercise.content[index] else {
         return Ok(true);
     };
-    let current = read_content(
+    let current = match read_content(
         db,
         &run.exercise.repertoire,
         &run.exercise.color,
         &issued.position,
-    )?;
-    Ok(current.is_some_and(|current| {
+        MAX_EXERCISE_BYTES,
+    ) {
+        Ok(current) => current,
+        Err(error) if error.is::<ContextUnavailable>() => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(current.is_some_and(|(current, _)| {
         current.card == issued.card
             && current.version == issued.version
             && current.epoch == issued.epoch
@@ -810,11 +958,40 @@ pub(crate) fn require_accepted_leave(db: &Connection, step: StepQuery) -> Result
     Ok(())
 }
 
+pub(crate) fn next_target(db: &Connection, input: &Command, now: i64) -> Result<Option<String>> {
+    if input.action.get("kind").and_then(Value::as_str) != Some("advance") {
+        return Ok(None);
+    }
+    study::check_dataset(Some(&input.dataset), &db::dataset(db)?)?;
+    if replay(db, input)?.is_some() {
+        return Ok(None);
+    }
+    let Some(run) = load(db, false)? else {
+        return Ok(None);
+    };
+    let next = run.state.index + 1;
+    if run.id != input.run
+        || run.state.revision != input.revision
+        || run.state.phase != Phase::Accepted
+        || !run.settled
+        || run.exercise.source.is_none()
+        || run.day != learning::day_at(now)?
+        || !run.exercise.steps.get(next).is_some_and(|step| step.target)
+        || !content_current(db, &run, next)?
+    {
+        return Ok(None);
+    }
+    Ok(run.exercise.content[next]
+        .as_ref()
+        .map(|content| content.card.clone()))
+}
+
 pub fn apply(
     db: &Connection,
     input: Command,
     now: i64,
     assess: fn(&Connection, Assessment, i64) -> Result<()>,
+    next_work: Option<Option<i64>>,
 ) -> Result<Applied> {
     ensure!(
         !db.is_autocommit(),
@@ -837,7 +1014,10 @@ pub fn apply(
     let mut finished = None;
     let next = run.state.index + usize::from(matches!(action, Action::Advance));
     let valid = matches!(action, Action::Leave)
-        || run.day == day && next < run.exercise.steps.len() && content_current(db, &run, next)?;
+        || run.day == day
+            && next < run.exercise.steps.len()
+            && content_current(db, &run, next)?
+            && next_work != Some(None);
     if !valid {
         run.state.changed();
         run.assessment = None;
@@ -846,6 +1026,16 @@ pub fn apply(
             run.settled = true;
         }
     } else {
+        if let Some(Some(work)) = next_work {
+            let content = run.exercise.content[next]
+                .as_ref()
+                .ok_or(Conflict::Attempt)?;
+            run.work = work;
+            run.attempt = insert_attempt(db, content)?;
+            run.target.clone_from(&content.card);
+            remember_pass_target(db, run.id, run.state.revision + 1, content)?;
+            run.settled = false;
+        }
         let index = run.state.index;
         let step = &run.exercise.steps[index];
         if let Action::Play { movement } = &mut action {
@@ -918,12 +1108,16 @@ pub fn apply(
         }
     }
     db.execute(
-        "UPDATE opening_session_run SET state=?2,assessment=?3,settled=?4 WHERE id=?1",
+        "UPDATE opening_session_run SET state=?2,assessment=?3,settled=?4,
+            work=?5,attempt=?6,target=?7 WHERE id=?1",
         (
             run.id,
             serde_json::to_string(&run.state)?,
             run.assessment,
             run.settled,
+            run.work,
+            run.attempt,
+            &run.target,
         ),
     )?;
     let view = if run.state.phase == Phase::Closed {

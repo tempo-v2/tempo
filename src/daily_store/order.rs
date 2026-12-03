@@ -11,7 +11,7 @@ use std::{collections::VecDeque, time::Instant};
 
 const WINDOW: usize = 64;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub card: String,
     pub kind: String,
@@ -23,13 +23,15 @@ pub(crate) struct Entry {
     pub obligation: Option<i64>,
     pub generation: i64,
     pub ordinal: i64,
+    pub opening_pass: Option<String>,
+    pub mix_before: Option<(i64, i64, i64)>,
 }
 
 pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
     let (generation, cursor, size, complete): (i64, i64, i64, bool) = db
         .query_row(
             "SELECT head,cursor,size,complete FROM study_order_state
-         WHERE singleton=1 AND day=?1 AND basis=revision AND head IS NOT NULL",
+         WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1 AND head IS NOT NULL",
             [key],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -40,11 +42,11 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
         return Ok(None);
     }
     let entry = db.query_row(
-        "SELECT card,kind,availability,schedule,balance,pending_after,pending_accepted_at,obligation FROM study_order_entry
+        "SELECT card,kind,availability,schedule,balance,pending_after,pending_accepted_at,obligation,opening_pass FROM study_order_entry
          WHERE generation=?1 AND ordinal=?2",
         (generation,cursor), |r| Ok(Entry { card:r.get(0)?, kind:r.get(1)?, availability:r.get(2)?,
             schedule:r.get(3)?, balance:r.get(4)?, pending_after:r.get(5)?, pending_accepted_at:r.get(6)?,
-            obligation:r.get(7)?, generation, ordinal:cursor }),
+            obligation:r.get(7)?, generation, ordinal:cursor, opening_pass:r.get(8)?, mix_before:None }),
     ).optional()?.ok_or(Preparing)?;
     Ok(Some(entry))
 }
@@ -67,6 +69,7 @@ pub(crate) fn advance(db: &Connection, key: &str, entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Pending {
     entry: Entry,
     after: i64,
@@ -86,6 +89,9 @@ struct Input {
     review: [VecDeque<Entry>; 2],
     intro: [VecDeque<Entry>; 2],
     pending: VecDeque<Pending>,
+    tactic_pending: VecDeque<Pending>,
+    day: Day,
+    remaining: usize,
 }
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
@@ -100,6 +106,8 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         obligation: None,
         generation: 0,
         ordinal: 0,
+        opening_pass: None,
+        mix_before: None,
     })
 }
 
@@ -186,44 +194,8 @@ fn capture(
     // Charge text before copying it out of SQLite. All five streams share
     // this budget, including alternate lane captures for rank publication.
     let mut remaining = super::CAPTURE_BYTES - std::mem::size_of::<Input>() - key.len();
-    let mut pending_stmt = db.prepare_cached(
-        "SELECT q.card_id,q.kind,p.availability_version,p.schedule_version,q.available_after,
-          EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
-          EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
-            AND n.generation=CASE q.kind WHEN 'opening' THEN ?3 ELSE ?4 END
-            AND CASE q.kind WHEN 'opening' THEN ?5 ELSE ?6 END
-            AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id),
-          q.accepted_at,q.obligation
-         FROM queue_pending q INDEXED BY queue_pending_order
-         CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-         WHERE p.active=1 AND p.availability_version=q.availability
-           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
-            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
-         ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7",
-    )?;
-    let mut pending_rows = pending_stmt.query((
-        &day.key,
-        day.due_head,
-        day.opening_head,
-        day.tactic_head,
-        work.openings,
-        work.tactics,
-        WINDOW + 1,
-    ))?;
-    let mut pending = VecDeque::new();
-    while let Some(value) = pending_rows.next()? {
-        charge_capture(value, &mut remaining)?;
-        let mut entry = row(value)?;
-        entry.pending_after = value.get(4)?;
-        entry.pending_accepted_at = value.get(7)?;
-        entry.obligation = value.get(8)?;
-        pending.push_back(Pending {
-            entry,
-            after: value.get(4)?,
-            review: value.get(5)?,
-            intro: value.get(6)?,
-        });
-    }
+    let pending = read_pending(db, &day, work.openings, work.tactics, false, &mut remaining)?;
+    let tactic_pending = read_pending(db, &day, false, work.tactics, true, &mut remaining)?;
     Ok(Some(Input {
         revision,
         key: key.to_owned(),
@@ -250,7 +222,62 @@ fn capture(
             },
         ],
         pending,
+        tactic_pending,
+        day,
+        remaining,
     }))
+}
+
+fn read_pending(
+    db: &Connection,
+    day: &Day,
+    openings: bool,
+    tactics: bool,
+    tactic_only: bool,
+    remaining: &mut usize,
+) -> Result<VecDeque<Pending>> {
+    let sql = format!(
+        "SELECT q.card_id,q.kind,p.availability_version,p.schedule_version,q.available_after,
+          EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
+          EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
+            AND n.generation=CASE q.kind WHEN 'opening' THEN ?3 ELSE ?4 END
+            AND CASE q.kind WHEN 'opening' THEN ?5 ELSE ?6 END
+            AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id),
+          q.accepted_at,q.obligation
+         FROM queue_pending q INDEXED BY {}
+         CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+         WHERE {} p.active=1 AND p.availability_version=q.availability
+           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
+            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
+         ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7",
+        if tactic_only { "queue_tactic_pending_order" } else { "queue_pending_order" },
+        if tactic_only { "q.kind='tactic' AND" } else { "" },
+    );
+    let mut pending_stmt = db.prepare_cached(&sql)?;
+    let mut pending_rows = pending_stmt.query((
+        &day.key,
+        day.due_head,
+        day.opening_head,
+        day.tactic_head,
+        openings,
+        tactics,
+        WINDOW + 1,
+    ))?;
+    let mut pending = VecDeque::new();
+    while let Some(value) = pending_rows.next()? {
+        charge_capture(value, remaining)?;
+        let mut entry = row(value)?;
+        entry.pending_after = value.get(4)?;
+        entry.pending_accepted_at = value.get(7)?;
+        entry.obligation = value.get(8)?;
+        pending.push_back(Pending {
+            entry,
+            after: value.get(4)?,
+            review: value.get(5)?,
+            intro: value.get(6)?,
+        });
+    }
+    Ok(pending)
 }
 
 impl Input {
@@ -294,12 +321,60 @@ impl Input {
         }
     }
 
+    fn build_ready(
+        &mut self,
+        db: &Connection,
+        deadline: Instant,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> (Vec<Entry>, bool, bool) {
+        let pending = std::mem::take(&mut self.tactic_pending);
+        let mut tactics = Self {
+            revision: self.revision,
+            key: self.key.clone(),
+            selected: self.selected,
+            last: self.last.clone(),
+            balance: self.balance,
+            reviews: self.review[1].len() as i64 + pending.iter().map(|p| p.review).sum::<i64>(),
+            introductions: self.intro[1].len() as i64
+                + pending.iter().map(|p| p.intro).sum::<i64>(),
+            lanes_ready: false,
+            review: [VecDeque::new(), self.review[1].clone()],
+            intro: [VecDeque::new(), self.intro[1].clone()],
+            pending,
+            tactic_pending: VecDeque::new(),
+            day: self.day.clone(),
+            remaining: self.remaining,
+        };
+        // Only the opening lane requires authored routes. A failed projection
+        // still publishes the ready tactic lane from the captured basis.
+        let (mut entries, complete) = self.build();
+        let group_deadline = deadline
+            .checked_sub(std::time::Duration::from_millis(100))
+            .unwrap_or(deadline);
+        super::limit_capture(db, group_deadline, stop);
+        let opening_result = super::opening_pass::prepare(
+            db,
+            &self.day,
+            &mut entries,
+            self.selected,
+            &mut self.remaining,
+            group_deadline,
+        );
+        db.progress_handler(0, None::<fn() -> bool>);
+        match opening_result {
+            Ok(()) => (entries, complete, false),
+            Err(_) => (tactics.build().0, false, true),
+        }
+    }
+
     fn build(&mut self) -> (Vec<Entry>, bool) {
         let mut entries = Vec::with_capacity(WINDOW);
         while entries.len() < WINDOW {
-            let Some(entry) = self.choose(self.selected + entries.len() as i64) else {
+            let mix_before = (self.balance, self.reviews, self.introductions);
+            let Some(mut entry) = self.choose(self.selected + entries.len() as i64) else {
                 return (entries, self.lanes_ready);
             };
+            entry.mix_before = Some(mix_before);
             self.last = Some(entry.kind.clone());
             entries.push(entry);
         }
@@ -309,10 +384,10 @@ impl Input {
 
 fn needs_plan(db: &Connection, key: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT head IS NULL OR day IS NOT ?1 OR basis IS NOT revision
-             OR (cursor=size AND size=?2 AND complete=0)
+        "SELECT head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
+             OR (cursor=size AND complete=0)
          FROM study_order_state WHERE singleton=1",
-        (key, WINDOW),
+        [key],
         |row| row.get(0),
     )?)
 }
@@ -327,14 +402,14 @@ fn reserve(
         .query_row(
             "UPDATE study_order_state
          SET generation=generation+1,captured_revision=revision,
-           required_stage=CASE WHEN ?4 THEN required_stage ELSE generation+1 END,
-           forecast_stage=CASE WHEN ?4 THEN generation+1 ELSE forecast_stage END
+           required_stage=CASE WHEN ?3 THEN required_stage ELSE generation+1 END,
+           forecast_stage=CASE WHEN ?3 THEN generation+1 ELSE forecast_stage END
          WHERE singleton=1
            AND (SELECT current_day FROM daily_clock)=?1
-           AND (?3 OR head IS NULL OR day IS NOT ?1 OR basis IS NOT revision
-              OR (cursor=size AND size=?2 AND complete=0))
+           AND (?2 OR head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
+              OR (cursor=size AND complete=0))
          RETURNING generation,revision",
-            (key, WINDOW, replace_lane, forecast),
+            (key, replace_lane, forecast),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
@@ -344,7 +419,7 @@ fn stage(db: &mut Connection, generation: i64, entries: &[Entry]) -> Result<()> 
     let tx = db.transaction()?;
     {
         let mut insert = tx.prepare_cached(
-            "INSERT INTO study_order_entry VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO study_order_entry VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         )?;
         for (ordinal, entry) in entries.iter().enumerate() {
             insert.execute(params![
@@ -357,7 +432,8 @@ fn stage(db: &mut Connection, generation: i64, entries: &[Entry]) -> Result<()> 
                 entry.balance,
                 entry.pending_after,
                 entry.pending_accepted_at,
-                entry.obligation
+                entry.obligation,
+                entry.opening_pass
             ])?;
         }
     }
@@ -373,14 +449,24 @@ fn publish(
     key: &str,
     size: usize,
     complete: bool,
+    opening_unavailable: bool,
 ) -> Result<bool> {
     Ok(db.execute(
-        "UPDATE study_order_state SET head=?1,basis=?2,day=?3,cursor=0,size=?4,complete=?5
+        "UPDATE study_order_state SET head=?1,basis=?2,day=?3,cursor=0,size=?4,complete=?5,
+             opening_unavailable=?7,grouped_ready=1
          WHERE singleton=1 AND (required_stage IS ?1 OR forecast_stage IS ?1) AND revision=?2
          AND (SELECT current_day FROM daily_clock)=?3
          AND (SELECT selected FROM queue_state WHERE singleton=1)=?6
          AND (SELECT count(*) FROM study_order_entry WHERE generation=?1)=?4",
-        params![generation, revision, key, size, complete, selected],
+        params![
+            generation,
+            revision,
+            key,
+            size,
+            complete,
+            selected,
+            opening_unavailable
+        ],
     )? == 1)
 }
 
@@ -416,11 +502,12 @@ pub(super) fn prepare(
     };
     let tx = db.unchecked_transaction()?;
     let input = capture(&tx, key, None)?;
-    tx.commit()?;
     let Some(mut input) = input.filter(|input| input.revision == revision) else {
         return Ok(false);
     };
-    let (entries, complete) = input.build();
+    let (entries, complete, opening_unavailable) =
+        input.build_ready(&tx, read_deadline, preparation.shutdown());
+    tx.commit()?;
     ensure!(Instant::now() < read_deadline, Preparing);
     let size = entries.len();
     let selected = input.selected;
@@ -428,12 +515,21 @@ pub(super) fn prepare(
     let key = key.to_owned();
     preparation.write(deadline, move |db| {
         if day_at(Utc::now().timestamp())? == key {
-            publish(db, generation, revision, selected, &key, size, complete)?;
+            publish(
+                db,
+                generation,
+                revision,
+                selected,
+                &key,
+                size,
+                complete,
+                opening_unavailable,
+            )?;
         }
         prune(db)?;
         Ok(())
     })?;
-    Ok(true)
+    Ok(!opening_unavailable || size != 0)
 }
 
 #[cfg(test)]
@@ -446,7 +542,8 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
         return Ok(());
     };
     assert_eq!(revision, input.revision);
-    let (entries, complete) = input.build();
+    let (entries, complete, opening_unavailable) =
+        input.build_ready(db, Instant::now() + super::READ_BUDGET, None);
     stage(db, generation, &entries)?;
     publish(
         db,
@@ -456,6 +553,7 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
         &key,
         entries.len(),
         complete,
+        opening_unavailable,
     )?;
     Ok(())
 }
@@ -473,6 +571,7 @@ pub(super) struct StagedOrder {
     size: usize,
     complete: bool,
     due_size: Option<(i64, i64)>,
+    opening_unavailable: bool,
 }
 
 impl StagedOrder {
@@ -501,11 +600,12 @@ impl StagedOrder {
         } else {
             None
         };
-        tx.commit()?;
         let Some(mut input) = input.filter(|input| input.revision == revision) else {
             return Ok(None);
         };
-        let (entries, complete) = input.build();
+        let (entries, complete, opening_unavailable) =
+            input.build_ready(&tx, capture_deadline, preparation.shutdown());
+        tx.commit()?;
         ensure!(Instant::now() < capture_deadline, Preparing);
         let size = entries.len();
         let selected = input.selected;
@@ -517,6 +617,7 @@ impl StagedOrder {
             size,
             complete,
             due_size,
+            opening_unavailable,
         }))
     }
 
@@ -549,7 +650,8 @@ impl StagedOrder {
                 self.selected,
                 key,
                 self.size,
-                self.complete
+                self.complete,
+                self.opening_unavailable,
             )?,
             Preparing
         );
@@ -605,7 +707,8 @@ mod tests {
             input.selected,
             &key,
             entries.len(),
-            complete
+            complete,
+            false,
         )?);
         assert!(head(&db, &key).unwrap_err().is::<Preparing>());
         prepare_test(&mut db, now)?;
@@ -634,7 +737,8 @@ mod tests {
             input.selected,
             &key,
             entries.len(),
-            complete
+            complete,
+            false,
         )?);
         assert!(head(&db, &key)?.is_none());
         Ok(())

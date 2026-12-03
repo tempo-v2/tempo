@@ -3,13 +3,26 @@ use crate::{
     catalog::{self, MissTarget},
     db,
     game_feedback::{self, MissBasis, Pair},
-    games, review, study_store,
+    games, review,
 };
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+// Preserve the historical result encoding. The stored kind owns surface checks.
+pub(crate) const EXTERNAL_OPENING_MISS_V1_RESULT: &str =
+    r#"{"surface":"external_opening_miss_v1"}"#;
+
+fn record_assessment(db: &Connection, card: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "INSERT INTO attempts(card_id,result,assessment_kind)
+         VALUES (?1,?2,'external_opening_miss') RETURNING id",
+        params![card, EXTERNAL_OPENING_MISS_V1_RESULT],
+        |row| row.get(0),
+    )?)
+}
 
 const CONTRACT: u8 = 1;
 pub(crate) const WRITE_LIMIT: u64 = 128;
@@ -24,7 +37,6 @@ pub enum Rejected {
     AuthoringChanged,
     EligibilityChanged,
     LearningChanged,
-    ActiveStudy,
     Missing,
 }
 
@@ -38,7 +50,6 @@ impl Rejected {
             Self::AuthoringChanged => "authoring_changed",
             Self::EligibilityChanged => "eligibility_changed",
             Self::LearningChanged => "learning_changed",
-            Self::ActiveStudy => "target_in_active_study",
             Self::Missing => "opening_miss_not_found",
         }
     }
@@ -55,9 +66,6 @@ impl std::fmt::Display for Rejected {
             Self::AuthoringChanged => "The repertoire changed. Prepare the unresolved miss again.",
             Self::EligibilityChanged => "The target's introduction state changed. Prepare again.",
             Self::LearningChanged => "Learning on this target changed. Prepare again.",
-            Self::ActiveStudy => {
-                "This target is awaiting its Study answer. Resolve it and prepare again."
-            }
             Self::Missing => "No opening miss receipt or priority goal matches that identity.",
         })
     }
@@ -684,17 +692,10 @@ impl Apply {
             Rejected::LearningChanged
         );
         let introduced = actual.learning_state == LearningState::Introduced;
-        if introduced {
-            ensure!(
-                study_store::unanswered_card(tx)?.as_deref() != Some(&target.card_id),
-                Rejected::ActiveStudy
-            );
-        }
         let now = Utc::now().timestamp();
         let (assessment, rating, repeat) = if introduced {
             let prior = memory(tx, &target.card_id)?;
-            let assessment =
-                study_store::record_external_opening_miss_assessment(tx, &target.card_id)?;
+            let assessment = record_assessment(tx, &target.card_id)?;
             // Keep 12 trigger-inclusive writes for deferral, goal, generation and receipt.
             let repeat = review::external_again(
                 tx,
@@ -772,7 +773,7 @@ mod tests {
         chess,
         db::Database,
         learning::{self, Rating},
-        queue_store, study,
+        queue_store, study, study_store,
     };
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
@@ -960,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_branch_and_active_attempt_fences_are_atomic() -> Result<()> {
+    fn acceptance_is_independent_of_active_study() -> Result<()> {
         let (_dir, mut db, card) = fixture()?;
         let unseen = manual(&mut db, &card, 1, 1)?;
         let now = Utc::now().timestamp();
@@ -969,21 +970,76 @@ mod tests {
             submit(&mut db, &unseen).unwrap_err().downcast_ref(),
             Some(Rejected::EligibilityChanged)
         ));
-        let introduced = manual(&mut db, &card, 2, 1)?;
-        let active = db.query_row(
-            "INSERT INTO attempts(card_id) VALUES (?1) RETURNING id",
-            [&card],
-            |r| r.get::<_, i64>(0),
+        db.execute(
+            "UPDATE learning SET due_at=?2 WHERE card_id=?1",
+            (&card, now - 86_400),
         )?;
-        db.execute("UPDATE study SET active=?1", [active])?;
-        let before = db.total_changes();
-        assert!(matches!(
-            submit(&mut db, &introduced).unwrap_err().downcast_ref(),
-            Some(Rejected::ActiveStudy)
-        ));
-        assert_eq!(db.total_changes(), before);
-        assert_eq!(count(&db, "opening_priority")?, 0);
-        assert_eq!(count(&db, "opening_miss_receipts")?, 0);
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards WHERE id<>?3",
+            (now - 86_400, now + 86_400, &card),
+        )?;
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let first = serde_json::to_value(review::next_at(
+            &mut db,
+            study::Next {
+                after: None,
+                dataset: None,
+            },
+            now,
+        )?)?;
+        let command = |db: &mut Connection, view: &Value, action: Value| {
+            review::opening_command_at(
+                db,
+                serde_json::from_value(json!({
+                    "dataset":view["dataset"], "run":view["opening"]["run"],
+                    "revision":view["opening"]["revision"], "action":action
+                }))?,
+                now,
+            )
+        };
+        assert_eq!(first["opening"]["role"], "recall", "{first}");
+        let shown = command(&mut db, &first, json!({"kind":"play","movement":"d2d4"}))?;
+        let prompt = command(&mut db, &shown["view"], json!({"kind":"advance"}))?;
+        assert_eq!(prompt["view"]["opening"]["role"], "scheduled");
+        let introduced = manual(&mut db, &card, 2, 1)?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|ctx: AuthContext| match ctx.action {
+            AuthAction::Read {
+                table_name: "study" | "opening_session_current",
+                ..
+            } => Authorization::Deny,
+            // SQLite prepares the outgoing FK checks on the shared assessment key.
+            AuthAction::Read {
+                table_name: "opening_session_run",
+                column_name,
+                ..
+            } if !matches!(column_name, "attempt" | "assessment") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let accepted = submit(&mut db, &introduced)?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let obligation = accepted["receipt"]["assessment_id"].as_i64().unwrap();
+        assert_eq!(accepted["receipt"]["learning_effect"], "again");
+
+        let answer = json!({"kind":"play","movement":"c2c4"});
+        let good = command(&mut db, &prompt["view"], answer.clone())
+            .map_err(|err| anyhow::anyhow!("Study answer after accepted miss: {err:#}"))?;
+        assert_eq!(good["view"]["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(
+            db.query_row(
+                "SELECT obligation FROM queue_pending WHERE card_id=?1",
+                [&card],
+                |r| r.get::<_, i64>(0)
+            )?,
+            obligation
+        );
+        let before_replay = db.total_changes();
+        assert_eq!(command(&mut db, &prompt["view"], answer)?, good);
+        assert_eq!(
+            submit(&mut db, &introduced)?["receipt"],
+            accepted["receipt"]
+        );
+        assert_eq!(db.total_changes(), before_replay);
         Ok(())
     }
 

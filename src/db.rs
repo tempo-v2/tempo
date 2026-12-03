@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 58;
+pub(crate) const SCHEMA: i32 = 59;
 const STUDY_CARD_ACTIONS: &str = include_str!("study_card_actions.sql");
 const GAME_ARCHIVE_BASIS: &str = include_str!("game_archive_basis.sql");
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
@@ -114,6 +114,7 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn add_card_action_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(STUDY_CARD_ACTIONS)?;
+        db.execute_batch(include_str!("grouped_opening_pass.sql"))?;
         Ok(())
     }
 
@@ -122,7 +123,12 @@ impl Database {
         db.execute_batch(
             "DROP TABLE study_card_holds; DROP TABLE study_card_marks;
              DROP TABLE study_card_annotations; DROP TABLE study_card_action_receipts;
-             ALTER TABLE cards DROP COLUMN personal_editable;",
+             ALTER TABLE cards DROP COLUMN personal_editable;
+             DROP TABLE opening_pass_issued; DROP TABLE queue_opening_pass;
+             DROP INDEX queue_tactic_pending_order;
+             ALTER TABLE study_order_state DROP COLUMN opening_unavailable;
+             ALTER TABLE study_order_state DROP COLUMN grouped_ready;
+             ALTER TABLE study_order_entry DROP COLUMN opening_pass;",
         )?;
         Ok(())
     }
@@ -244,6 +250,9 @@ impl Database {
         }
         if version >= 58 {
             db.execute_batch(STUDY_CARD_ACTIONS)?;
+        }
+        if version >= 59 {
+            db.execute_batch(include_str!("grouped_opening_pass.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -433,7 +442,10 @@ impl Database {
             if version < 57 {
                 crate::capture_publication::upgrade_fork_solutions(&tx)?;
             }
-            tx.execute_batch(STUDY_CARD_ACTIONS)?;
+            if version < 58 {
+                tx.execute_batch(STUDY_CARD_ACTIONS)?;
+            }
+            tx.execute_batch(include_str!("grouped_opening_pass.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -525,6 +537,7 @@ impl Database {
         tx.execute_batch(include_str!("position_notes.sql"))?;
         crate::capture_publication::upgrade_fork_solutions(&tx)?;
         tx.execute_batch(STUDY_CARD_ACTIONS)?;
+        tx.execute_batch(include_str!("grouped_opening_pass.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -731,7 +744,7 @@ fn upgrade_views(db: &Connection) -> Result<()> {
 }
 
 fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
-    use crate::study_store::EXTERNAL_OPENING_MISS_V1_RESULT;
+    use crate::opening_miss::EXTERNAL_OPENING_MISS_V1_RESULT;
     use rusqlite::OptionalExtension;
 
     // These receipts were the schema-27 surface authority. Check both

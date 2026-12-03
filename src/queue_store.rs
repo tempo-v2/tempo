@@ -1,5 +1,5 @@
 use crate::{
-    daily_store::{self, Preparing},
+    daily_store::{self, Preparing, opening_pass},
     queue::{self, NewOpeningOrder, NewOpeningSettings, UpdateNewOpeningSettings},
 };
 use anyhow::{Result, ensure};
@@ -55,6 +55,26 @@ pub struct Selected {
     pub work: i64,
     pub card: String,
     pub kind: String,
+    pub opening_pass: Option<OpeningRoute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpeningRoute {
+    pub line: String,
+    pub version: String,
+    pub route: crate::chess::Route,
+    pub targets: Vec<(usize, String)>,
+}
+
+impl From<opening_pass::Pass> for OpeningRoute {
+    fn from(pass: opening_pass::Pass) -> Self {
+        Self {
+            line: pass.line,
+            version: pass.version,
+            route: pass.route,
+            targets: pass.members.into_iter().map(|m| (m.ply, m.card)).collect(),
+        }
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -186,16 +206,29 @@ pub(crate) fn hold_card(
 }
 
 fn current(db: &Connection) -> Result<Option<Selected>> {
-    let selected = db.query_row(
+    let mut selected = db.query_row(
         "SELECT q.work,q.card_id,q.kind FROM queue_issued q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
          WHERE p.active=1 AND p.availability_version=q.availability LIMIT 1", [],
-        |r| Ok(Selected { work: r.get(0)?, card: r.get(1)?, kind: r.get(2)? }),
+        |r| Ok(Selected { work: r.get(0)?, card: r.get(1)?, kind: r.get(2)?, opening_pass: None }),
     ).optional()?;
-    if let Some(work) = &selected
+    if let Some(work) = &mut selected
         && work.kind == "opening"
-        && !opening_current(db, &work.card)?
     {
-        return Ok(None);
+        if !opening_current(db, &work.card)? {
+            return Ok(None);
+        }
+        let plan = db
+            .query_row(
+                "SELECT plan FROM queue_opening_pass WHERE singleton=1 AND work=?1 AND cursor=1",
+                [work.work],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        work.opening_pass = plan
+            .as_deref()
+            .map(serde_json::from_str::<opening_pass::Pass>)
+            .transpose()?
+            .map(Into::into);
     }
     Ok(selected)
 }
@@ -244,6 +277,7 @@ fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result
         work,
         card: card.to_owned(),
         kind: kind.to_owned(),
+        opening_pass: None,
     })
 }
 
@@ -264,6 +298,27 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
         let Some(entry) = daily_store::order::head(db, &key)? else {
             return Ok(None);
         };
+        if let Some(data) = &entry.opening_pass {
+            let pass: opening_pass::Pass = serde_json::from_str(data)?;
+            let first = pass.members.first().ok_or(Preparing)?;
+            let mut selected = issue_pass_member(db, &key, first, now)?.ok_or(Preparing)?;
+            db.execute(
+                "INSERT INTO queue_opening_pass VALUES(1,?1,?2,?3,1)
+                 ON CONFLICT(singleton) DO UPDATE SET day=excluded.day,work=excluded.work,
+                   plan=excluded.plan,cursor=excluded.cursor",
+                (&key, selected.work, data),
+            )?;
+            // A pass changes which slot is consumed now. Its successors must
+            // be rebuilt from the actual counters rather than patched by rank.
+            if let Some(balance) = pass.balances.first().copied().flatten() {
+                db.execute(
+                    "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
+                    (&key, balance),
+                )?;
+            }
+            selected.opening_pass = Some(pass.into());
+            return Ok(Some(selected));
+        }
         daily_store::commit_slot(db, &entry.card, now)?;
         let selected = issue(db, &entry, now)?;
         daily_store::order::advance(db, &key, &entry)?;
@@ -279,6 +334,84 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
             Err(error)
         }
     }
+}
+
+fn issue_pass_member(
+    db: &Connection,
+    day: &str,
+    member: &opening_pass::Member,
+    now: i64,
+) -> Result<Option<Selected>> {
+    if let Some(after) = member.pending_after {
+        let selected: i64 = db.query_row(
+            "SELECT selected FROM queue_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if selected < after {
+            return Ok(None);
+        }
+    }
+    if !opening_pass::member_current(db, day, member)? || !opening_current(db, &member.card)? {
+        return Ok(None);
+    }
+    let entry = daily_store::order::Entry {
+        card: member.card.clone(),
+        kind: "opening".to_owned(),
+        availability: member.availability,
+        schedule: member.schedule,
+        balance: None,
+        pending_after: member.pending_after,
+        pending_accepted_at: member.pending_accepted_at,
+        obligation: member.obligation,
+        generation: 0,
+        ordinal: 0,
+        opening_pass: None,
+        mix_before: None,
+    };
+    daily_store::commit_slot(db, &member.card, now)?;
+    let selected = issue(db, &entry, now)?;
+    db.execute(
+        "UPDATE study_order_state SET basis=NULL WHERE singleton=1",
+        [],
+    )?;
+    Ok(Some(selected))
+}
+
+pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Result<Option<i64>> {
+    let day = daily_store::day_at(now)?;
+    let Some((plan, cursor)) = db
+        .query_row(
+            "SELECT plan,cursor FROM queue_opening_pass WHERE singleton=1 AND day=?1",
+            [&day],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let plan: opening_pass::Pass = serde_json::from_str(&plan)?;
+    let Some(member) = plan
+        .members
+        .get(cursor)
+        .filter(|member| member.card == card)
+    else {
+        return Ok(None);
+    };
+    let Some(selected) = issue_pass_member(db, &day, member, now)? else {
+        return Ok(None);
+    };
+    if let Some(balance) = plan.balances.get(cursor).copied().flatten() {
+        db.execute(
+            "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
+            (&day, balance),
+        )?;
+    }
+    db.execute(
+        "UPDATE queue_opening_pass SET cursor=cursor+1,work=?1 WHERE singleton=1",
+        [selected.work],
+    )?;
+    Ok(Some(selected.work))
 }
 
 /// Release exactly the addressed lease. An interrupted exercise is pending

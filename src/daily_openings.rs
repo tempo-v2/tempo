@@ -19,7 +19,7 @@ pub struct Reply {
     pub card: String,
     pub repertoire: String,
     pub position_id: String,
-    pub answer: String,
+    pub answers: Vec<String>,
 }
 
 pub struct OpeningProjection {
@@ -132,8 +132,10 @@ pub fn compile_openings(
             if chess::color_name(board.turn()) == line.color {
                 let position = chess::position_id(board);
                 let reply = current.get(&(line.repertoire.as_str(), position.as_str()));
-                if let Some(reply) = reply.filter(|reply| reply.answer == canonical) {
-                    if let Some(route) = &mut route {
+                if let Some(reply) = reply.filter(|reply| reply.answers.contains(&canonical)) {
+                    if let Some(route) = &mut route
+                        && reply.answers.len() == 1
+                    {
                         route.decisions.push(ForecastDecision {
                             ply,
                             card: reply.card.clone(),
@@ -215,7 +217,7 @@ mod tests {
             card: card.to_owned(),
             repertoire: line.repertoire.clone(),
             position_id: chess::position_id(&chess::board_at(&line.route, ply).unwrap()),
-            answer: line.route.moves[ply].clone(),
+            answers: vec![line.route.moves[ply].clone()],
         }
     }
 

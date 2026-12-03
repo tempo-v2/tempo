@@ -542,9 +542,9 @@ mod tests {
         let files = tempfile::tempdir()?;
         let path = files.path().join("study.sqlite3");
         let mut db = Database::predecessor(&path, INCIDENT_SCHEMA)?;
-        Database::add_card_action_fixture(&db)?;
         db.execute_batch(include_str!("fork_solutions.sql"))?;
         db.execute_batch(include_str!("study_order.sql"))?;
+        Database::add_card_action_fixture(&db)?;
         db.execute_batch(
             "ALTER TABLE cards ADD COLUMN title_after_answer INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
@@ -613,8 +613,8 @@ mod tests {
         // Marshal exactly as the operator does. The repaired destination may
         // have floating-point Learning written by a previous install.
         let manifest = serde_json::from_slice(&serde_json::to_vec(&manifest)?)?;
-        restore_predecessor_order_schema(&db)?;
         Database::remove_card_action_fixture(&db)?;
+        restore_predecessor_order_schema(&db)?;
         db.execute_batch(
             "ALTER TABLE lichess_plays DROP COLUMN branch;
                           ALTER TABLE lichess_versions DROP COLUMN branches;",
