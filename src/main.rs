@@ -2297,13 +2297,14 @@ mod preview_tests {
                     .header("x-forwarded-proto", "https")
                     .header("tailscale-user-login", login)
             };
+            let forks = format!("games/forks?dataset={dataset}");
             for path in [
                 "context",
                 "study",
                 "openings/repertoires",
                 "tactics",
                 "games",
-                "games/forks",
+                &forks,
                 "games/jobs",
                 "settings",
                 "settings/game-sync",
