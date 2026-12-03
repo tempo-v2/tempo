@@ -8,7 +8,7 @@ import {
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard } from "./puzzle_play.jsx";
+import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } from "./puzzle_play.jsx";
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -1081,7 +1081,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}
     heading={heading} cardActions={cardActions}
-    onSolved={() => next(card.attempt)}
+    onSolved={() => {
+      if (card.puzzle.payoff) {
+        noticeId.current = notify(payoffDescription(card.puzzle.solution).payoff, openingConfirmationMs);
+      }
+      return next(card.attempt);
+    }}
     blocked={pending || Boolean(noteAddress || error || staleDataset)} holdContinuation={studyCovered}
     continuation={<>{showingTacticResult && noteButton}{card.puzzle.result?.rating === "Again" &&
       <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"

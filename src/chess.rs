@@ -176,7 +176,17 @@ pub enum PuzzleMove {
     },
 }
 
-pub fn score_puzzle_move(route: &Route, ply: usize, played: Option<&str>) -> Result<PuzzleMove> {
+pub enum PuzzleEndings<'a> {
+    LegacyMate,
+    Certified(&'a [String]),
+}
+
+pub fn score_puzzle_move_with_endings(
+    route: &Route,
+    ply: usize,
+    played: Option<&str>,
+    endings: PuzzleEndings<'_>,
+) -> Result<PuzzleMove> {
     let board = board_at(route, ply)?;
     let expected = parse_move(
         &board,
@@ -203,16 +213,48 @@ pub fn score_puzzle_move(route: &Route, ply: usize, played: Option<&str>) -> Res
             PuzzleMove::Continue { ply: next }
         });
     }
-    if ply + 1 == route.moves.len()
-        && board.clone().play(expected)?.is_checkmate()
-        && board.play(played)?.is_checkmate()
-    {
-        return Ok(PuzzleMove::Solved {
-            ply: ply + 1,
-            alternate: Some(uci(played)),
-        });
+    if ply + 1 == route.moves.len() {
+        let accepted = match endings {
+            PuzzleEndings::Certified(moves) => moves.iter().any(|ending| ending == submitted),
+            PuzzleEndings::LegacyMate => {
+                board.clone().play(expected)?.is_checkmate() && board.play(played)?.is_checkmate()
+            }
+        };
+        if accepted {
+            return Ok(PuzzleMove::Solved {
+                ply: ply + 1,
+                alternate: Some(uci(played)),
+            });
+        }
     }
     Ok(PuzzleMove::Again)
+}
+
+#[cfg(test)]
+#[test]
+fn certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives() -> Result<()> {
+    let route = Route {
+        fen: "6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1".into(),
+        moves: vec!["e1e8".into()],
+    };
+    assert!(matches!(
+        score_puzzle_move_with_endings(&route, 0, Some("a1a8"), PuzzleEndings::LegacyMate)?,
+        PuzzleMove::Solved { .. }
+    ));
+    assert!(matches!(
+        score_puzzle_move_with_endings(&route, 0, Some("a1a8"), PuzzleEndings::Certified(&[]))?,
+        PuzzleMove::Again
+    ));
+    assert!(matches!(
+        score_puzzle_move_with_endings(
+            &route,
+            0,
+            Some("a1a8"),
+            PuzzleEndings::Certified(&["a1a8".into()]),
+        )?,
+        PuzzleMove::Solved { .. }
+    ));
+    Ok(())
 }
 
 #[derive(Clone)]

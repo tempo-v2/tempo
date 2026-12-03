@@ -19,6 +19,16 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives
+    check_boundary chess::forks::tests::a_legal_defense_that_draws_the_exchange_blocks_the_payoff
+    check_boundary chess::forks::tests::direct_capture_compares_net_material_against_the_fork
+    check_boundary chess::forks::tests::a_mating_capture_keeps_its_actual_material_gain
+    check_boundary capture_publication::tests::fork_alternatives_require_comparable_scores_or_the_same_solver_mate
+    check_boundary capture_publication::tests::pictured_forks_account_for_counterplay_and_prefer_a_clean_direct_capture
+    check_boundary capture_publication::tests::retained_unproved_fork_withdraws_only_future_study_work
+    check_boundary capture_publication::tests::unproved_fork_commits_a_verified_game_finding_without_publication
+    check_boundary capture_publication::tests::supported_played_answer_preserves_existing_practice_card_only
+    check_boundary review::tests::issued_branch_finishes_only_at_its_payoff_and_replays
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
