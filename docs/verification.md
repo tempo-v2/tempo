@@ -23,6 +23,7 @@ execute and pass:
 - Opening issuance and recovery use the correct repertoire at a shared position.
 - The real private router admits the owner to shared browser operations and
   denies invalid admission and host-only opening-miss operations.
+- Archive freshness and replay stay independent of Runner status and private acceptance facts.
 - Shutdown reports a claimed commit failure after its caller disconnects.
 
 Use `cargo test --locked --bin tempo NAME -- --exact` for another addressed

@@ -45,22 +45,6 @@ pub struct Replay {
     played_on: Option<String>,
 }
 
-impl Candidate {
-    fn replay(self, dataset: String) -> Replay {
-        let [white, black] = self.game.players;
-        Replay {
-            dataset,
-            id: self.game.id,
-            white,
-            black,
-            learner_color: chess::color_name(self.game.learner),
-            route: self.game.mainline.route(),
-            source_url: self.source_url,
-            played_on: self.played_on,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Occurrence([Option<String>; 4]);
 
@@ -252,34 +236,90 @@ fn decode(row: StoredGame) -> Result<Game> {
 
 const DISPLAY_FIELDS: &str = "CASE WHEN length(CAST(source_url AS BLOB))<=2048 THEN source_url END,
     substr(played_on,1,64)";
-const BROWSE_FIELDS: &str =
-    "id,substr(white,1,256),substr(black,1,256),learner_color,game_ir,occurrence,outcome";
+const BROWSE_FIELDS: &str = "id,substr(white,1,256),substr(black,1,256),learner_color,game_ir";
+type StoredReplay = (
+    String,
+    String,
+    String,
+    String,
+    Vec<u8>,
+    Option<String>,
+    Option<String>,
+);
 
-pub fn archive(db: &Connection, after: &str, limit: usize) -> Result<Vec<Replay>> {
+fn stored_replay(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredReplay> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+fn decode_replay(row: StoredReplay, dataset: String) -> Result<Replay> {
+    let (id, white, black, learner, ir, source_url, played_on) = row;
+    Ok(Replay {
+        dataset,
+        id,
+        white,
+        black,
+        learner_color: chess::color_name(color(&learner)?),
+        route: Mainline::decode(&ir)?.route(),
+        source_url,
+        played_on,
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ArchiveQuery {
+    #[serde(default)]
+    after: String,
+    known_basis: Option<String>,
+}
+
+pub(crate) struct ArchivePage {
+    pub basis: String,
+    pub rows: Option<Vec<Replay>>,
+}
+
+pub(crate) fn archive(db: &Connection, input: ArchiveQuery) -> Result<ArchivePage> {
     let snapshot = db.unchecked_transaction()?;
+    let basis = snapshot.query_row(
+        "SELECT lower(hex(basis)) FROM game_archive_basis WHERE singleton=1",
+        [],
+        |row| row.get::<_, String>(0),
+    )?;
+    if input.after.is_empty() && input.known_basis.as_ref() == Some(&basis) {
+        return Ok(ArchivePage { basis, rows: None });
+    }
     let dataset = crate::db::dataset(&snapshot)?;
     let mut query = snapshot.prepare(&format!(
         "SELECT {BROWSE_FIELDS},{DISPLAY_FIELDS} FROM games WHERE id>?1 ORDER BY id LIMIT ?2",
     ))?;
-    let mut rows = query.query(params![after, limit])?;
+    let mut rows = query.query(params![input.after, 50])?;
     let mut replays = Vec::new();
     while let Some(row) = rows.next()? {
-        replays.push(
-            Candidate {
-                learner_rating: None,
-                time_control: None,
-                game: decode(stored(row)?)?,
-                source_url: row.get(7)?,
-                played_on: row.get(8)?,
-            }
-            .replay(dataset.clone()),
-        );
+        replays.push(decode_replay(stored_replay(row)?, dataset.clone())?);
     }
-    Ok(replays)
+    Ok(ArchivePage {
+        basis,
+        rows: Some(replays),
+    })
 }
 
 pub fn read(db: &Connection, id: &str) -> Result<Game> {
-    read_fields(db, id, FIELDS)
+    let row = db
+        .query_row(
+            &format!("SELECT {FIELDS} FROM games WHERE id=?1"),
+            [id],
+            stored,
+        )
+        .optional()?
+        .context("game not found")?;
+    decode(row)
 }
 
 /// Chess facts required for an addressed whole-book comparison.
@@ -392,18 +432,6 @@ pub fn learner_color(db: &Connection, id: &str) -> Result<String> {
     archived_learner_color(db, id)?.context("This game is no longer available.")
 }
 
-fn read_fields(db: &Connection, id: &str, fields: &str) -> Result<Game> {
-    let row = db
-        .query_row(
-            &format!("SELECT {fields} FROM games WHERE id=?1"),
-            [id],
-            stored,
-        )
-        .optional()?
-        .context("game not found")?;
-    decode(row)
-}
-
 #[derive(Debug)]
 pub(crate) struct DatasetChanged;
 
@@ -426,21 +454,16 @@ pub fn replay(db: &Connection, id: &str, query: ReplayQuery) -> Result<Replay> {
     if let Some(expected) = query.dataset {
         ensure!(dataset == expected, DatasetChanged);
     }
-    let game = read_fields(&snapshot, id, BROWSE_FIELDS)?;
-    let (source_url, played_on) = snapshot.query_row(
-        &format!("SELECT {DISPLAY_FIELDS} FROM games WHERE id=?1"),
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let row = snapshot
+        .query_row(
+            &format!("SELECT {BROWSE_FIELDS},{DISPLAY_FIELDS} FROM games WHERE id=?1"),
+            [id],
+            stored_replay,
+        )
+        .optional()?
+        .context("game not found")?;
     snapshot.commit()?;
-    Ok(Candidate {
-        learner_rating: None,
-        time_control: None,
-        game,
-        source_url,
-        played_on,
-    }
-    .replay(dataset))
+    decode_replay(row, dataset)
 }
 
 #[derive(Clone, Copy)]
@@ -684,6 +707,173 @@ mod tests {
             Acceptance::Added(id) | Acceptance::Existing(id) => id,
             Acceptance::ConflictingOutcome => panic!("unexpected outcome conflict"),
         }
+    }
+
+    #[tokio::test]
+    async fn archive_freshness_is_independent_of_job_status_and_private_acceptance_facts()
+    -> Result<()> {
+        use crate::{Database, Runtime, db, optional_read::Reader, router, writer};
+        use axum::http::StatusCode;
+        use serde_json::Value;
+        use std::{future::IntoFuture, time::Duration};
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("tempo.sqlite3");
+        let mut predecessor = Database::predecessor(&path, 54)?;
+        let source = intake("", "1-0")?;
+        let tx = predecessor.transaction()?;
+        let archived = id(accept_game(&tx, &source)?);
+        tx.commit()?;
+        let dataset = db::dataset(&predecessor)?;
+        drop(predecessor);
+        Database::migrate_games(&path)?;
+        let mut migrated = Database::init(&path)?;
+        assert_eq!(db::dataset(&migrated)?, dataset);
+
+        let app = Arc::new(Runtime::new(
+            path.clone(),
+            writer::Writer::start(Database::init(&path)?, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(files.path(), port, app)).into_future());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let archive_url = format!("http://127.0.0.1:{port}/api/games");
+        let response = client.get(&archive_url).send().await?.error_for_status()?;
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let original_basis = response.headers()["x-tempo-archive-basis"]
+            .to_str()?
+            .to_owned();
+        let original: Vec<Value> = response.json().await?;
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0]["id"], archived);
+        assert_eq!(original[0]["dataset"], dataset);
+
+        // Runner state is different and its HTTP capability is physically unavailable.
+        migrated.execute(
+            "INSERT INTO jobs(id,provider,username,operation,status,added) VALUES (1,'pgn','Learner','import','running',12)",
+            [],
+        )?;
+        let _jobs_slot = Reader::GamesStatus.slot().acquire().await?;
+        assert_eq!(
+            client
+                .get(format!("{archive_url}/jobs"))
+                .send()
+                .await?
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        let read_since = |basis: &str| {
+            client
+                .get(&archive_url)
+                .query(&[("known_basis", basis)])
+                .send()
+        };
+        let unchanged = read_since(&original_basis).await?;
+        assert_eq!(unchanged.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            unchanged.headers()["x-tempo-archive-basis"].to_str()?,
+            original_basis
+        );
+        assert!(unchanged.bytes().await?.is_empty());
+
+        let enriched = intake(
+            "[Date \"2026.05.15\"]\n[Link \"https://www.chess.com/game\"]\n",
+            "1-0",
+        )?;
+        let tx = migrated.transaction()?;
+        assert!(matches!(accept_game(&tx, &enriched)?, Acceptance::Existing(id) if id == archived));
+        tx.rollback()?;
+        assert_eq!(
+            read_since(&original_basis).await?.status(),
+            StatusCode::NO_CONTENT
+        );
+        let tx = migrated.transaction()?;
+        assert!(matches!(accept_game(&tx, &enriched)?, Acceptance::Existing(id) if id == archived));
+        tx.commit()?;
+
+        let changed = read_since(&original_basis).await?.error_for_status()?;
+        assert_eq!(changed.status(), StatusCode::OK);
+        let updated_basis = changed.headers()["x-tempo-archive-basis"]
+            .to_str()?
+            .to_owned();
+        assert_ne!(updated_basis, original_basis);
+        let updated: Vec<Value> = changed.json().await?;
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0]["played_on"], "2026.05.15");
+
+        let tx = migrated.transaction()?;
+        assert!(matches!(accept_game(&tx, &enriched)?, Acceptance::Existing(id) if id == archived));
+        tx.commit()?;
+        migrated.execute(
+            "UPDATE games SET occurrence='poisoned' WHERE id=?1",
+            [&archived],
+        )?;
+        assert_eq!(
+            read_since(&updated_basis).await?.status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            client
+                .get(&archive_url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Vec<Value>>()
+                .await?,
+            updated
+        );
+        assert_eq!(
+            client
+                .get(format!("{archive_url}/archive/{archived}"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?,
+            updated[0],
+        );
+
+        let unchanged_reader = Database::read(&path)?;
+        unchanged_reader.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            match ctx.action {
+                AuthAction::Read {
+                    table_name: "game_archive_basis",
+                    column_name: "basis" | "singleton",
+                }
+                | AuthAction::Function {
+                    function_name: "hex" | "lower",
+                }
+                | AuthAction::Select
+                | AuthAction::Transaction { .. } => Authorization::Allow,
+                _ => Authorization::Deny,
+            }
+        }));
+        let basis_only = archive(
+            &unchanged_reader,
+            ArchiveQuery {
+                after: String::new(),
+                known_basis: Some(updated_basis.clone()),
+            },
+        )?;
+        assert_eq!(basis_only.basis, updated_basis);
+        assert!(basis_only.rows.is_none());
+
+        let after = client
+            .get(&archive_url)
+            .query(&[("after", &archived), ("known_basis", &updated_basis)])
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(after.status(), StatusCode::OK);
+        assert!(after.json::<Vec<Value>>().await?.is_empty());
+        server.abort();
+        Ok(())
     }
 
     // Independent read-only use of the addressed representation.

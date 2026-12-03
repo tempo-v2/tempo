@@ -20,12 +20,12 @@ const repertoireLinesPath = book => repertoirePath(book) + "/lines";
 
 const emptyList = { rows: [], error: null, busy: false, more: false };
 
-export function useList(endpoint, enabled = true) {
-  const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, enabled } }));
+function useList(endpoint) {
+  const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint } }));
   const { session } = list;
-  if (session.endpoint !== endpoint || session.enabled !== enabled) {
+  if (session.endpoint !== endpoint) {
     // A newly opened list must render without rows from its previous session.
-    setList({ ...emptyList, session: { endpoint, enabled } });
+    setList({ ...emptyList, session: { endpoint } });
   }
   const controller = useRef(null);
   const activeSession = useRef(session);
@@ -39,7 +39,7 @@ export function useList(endpoint, enabled = true) {
   }, [load]);
 
   useEffect(() => {
-    if (!session.enabled || !session.endpoint) return;
+    if (!session.endpoint) return;
     const { endpoint } = session;
     let active = true;
     let request;
@@ -64,7 +64,7 @@ export function useList(endpoint, enabled = true) {
         tail = page.at(-1)?.id;
         update(({ rows }) => ({
           rows: appendPage ? [...rows, ...page] : page,
-          more: page.length === (endpoint === "games" ? 50 : 100),
+          more: page.length === 100,
           error: null,
         }));
       } catch (failure) {

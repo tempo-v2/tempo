@@ -852,15 +852,23 @@ impl SaveBookMissSettings {
     }
 }
 
-store_capability!(Archives, Query<String, Vec<games::Replay>>, queries::archives, database);
+store_capability!(Archives, queries::GamesArchive, queries::archives, database);
 
 impl Archives {
-    pub(super) async fn archives(&self, q: Page) -> ViewResult {
-        self.0
-            .execute(q.after)
-            .await
+    pub(super) async fn archives(&self, input: games::ArchiveQuery) -> ViewResult {
+        let (basis, bytes) = self.0.execute(input).await.map_err(ApiError)?;
+        let mut response = bytes
             .map(json_view)
-            .map_err(ApiError)
+            .unwrap_or_else(|| StatusCode::NO_CONTENT.into_response());
+        response.headers_mut().insert(
+            "x-tempo-archive-basis",
+            basis.parse().expect("archive basis is hexadecimal"),
+        );
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        Ok(response)
     }
 }
 

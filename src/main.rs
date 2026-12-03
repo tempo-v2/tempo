@@ -704,7 +704,10 @@ async fn save_lichess_capture(
     api.save_lichess_capture(command).await
 }
 
-async fn archives(State(api): State<application::Archives>, Query(q): Query<Page>) -> ViewResult {
+async fn archives(
+    State(api): State<application::Archives>,
+    Query(q): Query<games::ArchiveQuery>,
+) -> ViewResult {
     api.archives(q).await
 }
 async fn fork_review(
