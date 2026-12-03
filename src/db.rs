@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 55;
+pub(crate) const SCHEMA: i32 = 56;
 const GAME_ARCHIVE_BASIS: &str = include_str!("game_archive_basis.sql");
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
@@ -79,7 +79,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..55).contains(&version), "Unsupported test predecessor");
+        ensure!((34..56).contains(&version), "Unsupported test predecessor");
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
@@ -213,6 +213,9 @@ impl Database {
         }
         if version >= 55 {
             db.execute_batch(GAME_ARCHIVE_BASIS)?;
+        }
+        if version >= 56 {
+            db.execute_batch(include_str!("position_notes.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -390,7 +393,10 @@ impl Database {
             if version < 54 {
                 upgrade_issued_repertoire_labels(&tx)?;
             }
-            tx.execute_batch(GAME_ARCHIVE_BASIS)?;
+            if version < 55 {
+                tx.execute_batch(GAME_ARCHIVE_BASIS)?;
+            }
+            tx.execute_batch(include_str!("position_notes.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -478,6 +484,7 @@ impl Database {
         tx.execute_batch(STUDY_REPERTOIRE_LABELS)?;
         upgrade_issued_repertoire_labels(&tx)?;
         tx.execute_batch(GAME_ARCHIVE_BASIS)?;
+        tx.execute_batch(include_str!("position_notes.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

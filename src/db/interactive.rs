@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 pub(crate) mod commands;
 pub(crate) mod opening_authoring;
+pub(crate) mod position_notes;
 pub(crate) mod queries;
 pub(crate) mod study;
 

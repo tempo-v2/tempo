@@ -1260,6 +1260,15 @@ fn tactic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tactic> {
     })
 }
 
+/// The recorded occurrence supplied by the publisher of this catalog card.
+pub(crate) fn tactic_origin(db: &Connection, card: &str) -> Result<Option<(String, usize)>> {
+    Ok(db.query_row(
+        "SELECT game_id,game_ply FROM tactics WHERE id=?1 AND game_id IS NOT NULL AND game_ply IS NOT NULL",
+        [card],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
+}
+
 pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
     let mut q = db.prepare(&format!(
         "SELECT {TACTIC_FIELDS} FROM tactics WHERE id>?1 AND retired=0 ORDER BY id LIMIT 100"

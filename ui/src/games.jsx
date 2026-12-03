@@ -8,6 +8,7 @@ import { More } from "./library.jsx";
 import { emptyArchive, observeGameArchive } from "./game_archive.js";
 import { decodeGameJobs } from "./game_job_status.js";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
+import { PositionNote } from "./position_note.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess", pgn: "PGN", archive: "Archive scan" };
@@ -38,6 +39,7 @@ const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
 export function Games({ jump, addOpening, settings, sounds }) {
   const [game, setGame] = useState(null);
+  const [noteAddress, setNoteAddress] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
   const [controlsTarget, setControlsTarget] = useState(null);
   const [mode, setMode] = useState("games");
@@ -203,6 +205,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
     finally { setBusy(false); }
   }
   function clearReplay() {
+    setNoteAddress(null);
     cancelReplay.current?.();
     setReplayFailure(null);
     setGame(null);
@@ -222,6 +225,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
     setMode(next);
   }
   const scan = jobs.find(entry => entry.operation === "scan");
+  const notePly = variation?.ply ?? ply;
   const forkPly = fork?.ply;
   const forkMove = fork?.movement;
   const reviewRoute = useMemo(() => variation && game ? {
@@ -232,6 +236,8 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const playedSan = useMemo(() => forkPly !== undefined && game
     ? play(position(game.route, forkPly), game.route.moves[forkPly]).san : "", [forkPly, game]);
   return <section aria-label="Games"><h1>Games</h1>
+    {visibleGame && noteAddress?.game === game.id && noteAddress.dataset === game.dataset &&
+      <PositionNote address={noteAddress} onClose={() => setNoteAddress(null)} />}
     <div className="split">
       <div>{visibleGame && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
@@ -239,6 +245,10 @@ export function Games({ jump, addOpening, settings, sounds }) {
           controlsTarget={controlsTarget}>
           <div className="controls">
             <button disabled={Boolean(variation)} onClick={() => draftOpening(ply)}>Add line from board position</button>
+            {notePly < game.route.moves.length && <button type="button"
+              onClick={() => setNoteAddress({ dataset: game.dataset, game: game.id, ply: notePly })}>
+              {variation ? "Note on original move" : "Position note"}
+            </button>}
             {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
           </div>
         </Replay>
