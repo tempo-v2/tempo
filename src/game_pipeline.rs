@@ -731,9 +731,9 @@ mod tests {
         assert!(stale.is::<capture_publication::StaleWork>());
         assert_eq!(writer.total_changes(), before);
 
-        // A separately archived occurrence gives the same legal fork a
-        // genuinely winning comparison against all alternatives, including
-        // the free pawn capture. It becomes a fork exercise.
+        // A separately archived occurrence can still expose the same
+        // geometric fork when its root scores best. The complete material
+        // proof fails, so the archived finding stays separate from Study.
         let other = pgn.replace("Opponent", "Another opponent");
         let saved = games::archive_game(chess::parse_pgn(&other, false, 1)?.remove(0)?, "Learner")?;
         let upload = writer.query_row(
@@ -745,13 +745,19 @@ mod tests {
         archive_upload(&mut writer, &saved, upload, 50)?;
         scan_forks(&mut writer, &saved.game.id, upload, false)?;
         let work = capture_publication::next(&writer, 0)?.unwrap();
-        let evidence = fixture_evidence(&work, "c7b8")?;
+        let mut evidence = fixture_evidence(&work, "c7b8")?;
+        // Make the recorded pawn capture too weak to publish as an alternate.
+        if let crate::tactic_qualification::Evidence::Evaluated { lines, .. } = &mut evidence {
+            for line in lines.iter_mut().skip(1) {
+                line.score = crate::tactic_qualification::Score::Centipawns { white: -200 };
+            }
+        }
         assert_eq!(
             capture_publication::submit(&mut writer, &work, &evidence, test_deadline())?,
-            "published",
+            "kept",
         );
         assert_eq!(forks(&mut writer)?["rows"][0]["movement"], "c7b8");
-        assert_eq!(catalog::tactics(&writer, "")?[0].route.moves, ["c7b8"]);
+        assert!(catalog::tactics(&writer, "")?.is_empty());
         Ok(())
     }
 
@@ -763,16 +769,14 @@ mod tests {
                 test_support::{fixture_evidence, test_deadline},
             },
             db::Database,
-            review,
-            study::{AnswerAction, AnswerIntentV1},
-            study_store,
+            review, study_store,
             tactic_worker_protocol::FindingKind,
         };
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
         let mut db = Database::init(&path)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
-        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[WhiteElo \"1250\"]\n[TimeControl \"300+3\"]\n[Site \"https://lichess.org/fixture\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[WhiteElo \"1250\"]\n[TimeControl \"300+3\"]\n[Site \"https://lichess.org/fixture\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
         let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &saved, 1, 50)?;
         for parent in [1, 10] {
@@ -864,24 +868,46 @@ mod tests {
         assert_eq!(capture_publication::status(&db)?["forks"]["found"], 1);
         let cards = catalog::tactics(&db, "")?;
         assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].route.moves, ["b5d4"]);
+        assert_eq!(cards[0].route.moves[0], "b5d4");
+        assert_eq!(cards[0].route.moves.len(), 3);
         assert!(crate::queue_store::seed_batch(&mut db)?);
         study_store::issue(&db, Some((&cards[0].id, "tactic")))?;
         let view = study_store::current(&db)?.unwrap();
-        assert!(!serde_json::to_string(&view)?.contains("Knight fork"));
-        let answer = review::answer(
+        let crate::study::Activity::FullLine { puzzle, .. } = view.activity else {
+            panic!("The published fork must issue as a full line");
+        };
+        assert!(puzzle.solution.is_none());
+        let play = |step, played: &str| crate::full_line::Move {
+            dataset: view.dataset.clone(),
+            play: puzzle.play,
+            step,
+            played: Some(played.to_owned()),
+        };
+        let surface = review::FullLineSurface::Study;
+        let first = review::move_full_line(&mut db, play(0, "b5d4"), surface)?;
+        assert_eq!(first.view.step, 2);
+        assert!(first.view.result.is_none());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM learning", [], |row| row
+                .get::<_, usize>(0))?,
+            0
+        );
+        let last = review::move_full_line(
             &mut db,
-            AnswerIntentV1 {
-                attempt: view.attempt,
-                dataset: view.dataset,
-                action: AnswerAction::Play("b5d4".into()),
-            },
+            play(2, &cards[0].route.moves[2]),
+            review::FullLineSurface::Study,
         )?;
-        let answer = serde_json::to_value(answer)?;
-        assert_eq!(answer["rating"], "Good");
-        assert_eq!(answer["feedback_title"], "Knight fork");
-        let current = serde_json::to_value(study_store::current(&db)?.unwrap())?;
-        assert_eq!(current["result"]["feedback_title"], "Knight fork");
+        assert_eq!(serde_json::to_value(&last)?["result"]["rating"], "Good");
+        let before = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(review::move_full_line(
+                &mut db,
+                play(2, &cards[0].route.moves[2]),
+                review::FullLineSurface::Study,
+            )?)?,
+            serde_json::to_value(last)?,
+        );
+        assert_eq!(db.total_changes(), before);
         Ok(())
     }
 

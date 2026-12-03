@@ -80,7 +80,13 @@ pub fn move_full_line(
         anyhow::ensure!(issued.review == active, Conflict::Attempt);
     }
     let before_fen = chess::fen(&chess::board_at(&issued.route, issued.ply)?);
-    let step = full_line::advance(&issued.route, issued.ply, &action)?;
+    let step = full_line::advance(
+        &issued.route,
+        &issued.branches,
+        issued.branch.as_deref(),
+        issued.ply,
+        &action,
+    )?;
     let mut reviewed = None;
     let result = if let Some(rating) = step.rating {
         let mut outcome = full_line::Outcome {
@@ -319,6 +325,95 @@ pub fn next_at(db: &mut Connection, input: Next, now: i64) -> Result<Option<Revi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issued_branch_finishes_only_at_its_payoff_and_replays() -> Result<()> {
+        use crate::full_line::{Branch, PublishedExercise};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("branches.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let branches = vec![
+            Branch {
+                moves: vec!["d8d4".into()],
+                endings: vec![],
+            },
+            Branch {
+                moves: vec!["d8h4".into(), "g2g3".into(), "h4d4".into()],
+                endings: vec![],
+            },
+        ];
+        let exercise = PublishedExercise::from_source(
+            "fixture",
+            "branch",
+            "1".into(),
+            chess::Route {
+                fen: "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15".into(),
+                moves: branches[0].moves.clone(),
+            },
+        )?
+        .with_branches(branches)?;
+        let tx = db.transaction_with_behavior(Immediate)?;
+        full_line_store::publish(&tx, &exercise)?;
+        let card = full_line_store::register_card(&tx, &exercise, "Fixture")?;
+        tx.commit()?;
+        deny_game_tactic_origins(&db);
+        study_store::issue(&db, Some((&card, "tactic")))?;
+        let review = study_store::current(&db)?.unwrap();
+        let crate::study::Activity::FullLine { puzzle, .. } = review.activity else {
+            panic!("expected full-line exercise");
+        };
+        assert!(puzzle.solution.is_none() && puzzle.payoff.is_none());
+        let blind_wire = serde_json::to_value(&puzzle)?;
+        assert!(blind_wire.get("payoff").is_none());
+        assert_eq!(blind_wire["solution"], serde_json::Value::Null);
+        let move_at = |step, played: &str| full_line::Move {
+            dataset: review.dataset.clone(),
+            play: puzzle.play,
+            step,
+            played: Some(played.into()),
+        };
+        let first = move_full_line(&mut db, move_at(0, "d8h4"), FullLineSurface::Study)?;
+        assert_eq!(first.view.step, 2);
+        assert_eq!(first.view.last_move.as_deref(), Some("g2g3"));
+        assert!(first.view.result.is_none() && first.view.solution.is_none());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        drop(db);
+        let mut db = db::Database::init(&path)?;
+        deny_game_tactic_origins(&db);
+        let final_move = move_full_line(&mut db, move_at(2, "h4d4"), FullLineSurface::Study)?;
+        assert!(matches!(
+            final_move.view.result.as_ref().unwrap().rating,
+            Rating::Good
+        ));
+        assert_eq!(final_move.view.payoff, Some(true));
+        assert_eq!(
+            final_move.view.solution.as_ref().unwrap().moves,
+            ["d8h4", "g2g3", "h4d4"]
+        );
+        let before = db.total_changes();
+        let replay = move_full_line(&mut db, move_at(2, "h4d4"), FullLineSurface::Study)?;
+        assert_eq!(
+            serde_json::to_value(replay)?,
+            serde_json::to_value(final_move)?
+        );
+        assert_eq!(before, db.total_changes());
+        Ok(())
+    }
+
+    fn deny_game_tactic_origins(db: &Connection) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "tactics" | "fork_findings" | "games" | "position_notes",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+    }
 
     fn test_day(db: &mut Connection) -> Result<()> {
         while !queue_store::seed_batch(db)? {}

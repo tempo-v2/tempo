@@ -30,9 +30,31 @@ Study receives only published catalog exercises and their issued answers.
 
 Tactics publishes at most one exercise per game and ply. Fork discovery
 preserves any occupied occurrence, including a retired capture. Only the
-capture lifecycle can revise a capture-owned exercise. A fork exercise names
-the piece in the accepted Answer receipt and shows it after the answer.
-Publication and the verdict commit together through the application writer.
+capture lifecycle can revise a capture-owned exercise. Study issues a fork
+exercise only when the saved evaluation and Chess verification produce a
+connected material-winning route against every legal defense. A connected
+material-winning capture may also deliver mate. A fresh finding publishes no
+Study exercise if the learner already played a supported solution or the proof
+completed without a payoff. Games retains the verified finding in either
+case. Publication and the verdict commit together through the application
+writer. Study presents full-line progression with the preferred answer and
+any other certified branches. The original evaluation must first qualify a
+fork root. Study alternatives then require verified payoff and a root score
+within 150 centipawns inclusive of that qualified root, or a forced mate for
+the same solver when both scores are mates. A safe direct capture can take
+preference if its net guaranteed material gain matches or exceeds the best
+verified fork. Both gains account for immediate counterplay. The shown fork
+defense is the one that permits the smallest certified gain. The SAN solution and payoff feedback appear after the terminal result. Blind
+exercises keep the payoff and its category concealed.
+
+Schema 57 publishes verified full solutions for retained fork cards under the
+stopped migration lock. When the verifier completes with no proved payoff,
+Catalog retires that card and its availability projection cancels its due and
+repeat work. A retained card with a proved route remains available for
+practice even if the learner already played a supported solution. The same
+card identity, source, Learning, historical results, and already-issued
+attempt remain readable. The stopped transaction rolls back on invalid
+evidence, expiry, or a storage failure.
 
 Schema 47 reconstructs missing capture positions from the archived mainline
 under the stopped migration lock. It verifies the canonical position and

@@ -2,7 +2,9 @@
 use crate::{
     chess::{self, Route},
     db,
-    full_line::{InitialCard, Move, MoveReply, Outcome, PublishedExercise, Step, Surface, View},
+    full_line::{
+        Branch, InitialCard, Move, MoveReply, Outcome, PublishedExercise, Step, Surface, View,
+    },
     study::Conflict,
 };
 use anyhow::{Result, ensure};
@@ -19,12 +21,14 @@ pub struct Play {
     pub result: Option<Outcome>,
     pub route: Route,
     final_move: Option<String>,
+    pub branches: Vec<Branch>,
+    pub branch: Option<String>,
 }
 
 pub fn load(db: &Connection, id: i64) -> Result<Play> {
     let row = db
         .query_row(
-            "SELECT p.puzzle,p.version,p.mode,p.review,p.ply,p.result,v.fen,v.moves,p.final_move
+            "SELECT p.puzzle,p.version,p.mode,p.review,p.ply,p.result,v.fen,v.moves,p.final_move,v.branches,p.branch
         FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version) WHERE p.id=?1",
             [id],
             |r| {
@@ -38,11 +42,28 @@ pub fn load(db: &Connection, id: i64) -> Result<Play> {
                     r.get(6)?,
                     r.get::<_, String>(7)?,
                     r.get(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             },
         )
         .optional()?
         .ok_or(Conflict::Attempt)?;
+    let branches: Vec<Branch> = row
+        .9
+        .map(|value| serde_json::from_str(&value))
+        .transpose()?
+        .unwrap_or_default();
+    let moves = if let Some(branch) = row.10.as_deref() {
+        branches
+            .iter()
+            .find(|line| line.moves.first().is_some_and(|root| root == branch))
+            .ok_or(Conflict::Attempt)?
+            .moves
+            .clone()
+    } else {
+        serde_json::from_str(&row.7)?
+    };
     Ok(Play {
         puzzle: row.0,
         version: row.1,
@@ -53,11 +74,10 @@ pub fn load(db: &Connection, id: i64) -> Result<Play> {
             .5
             .map(|value| serde_json::from_str(&value))
             .transpose()?,
-        route: Route {
-            fen: row.6,
-            moves: serde_json::from_str(&row.7)?,
-        },
+        route: Route { fen: row.6, moves },
         final_move: row.8,
+        branches,
+        branch: row.10,
     })
 }
 fn view(db: &Connection, id: i64) -> Result<View> {
@@ -68,6 +88,7 @@ fn view(db: &Connection, id: i64) -> Result<View> {
         result,
         mut route,
         final_move,
+        branches,
         ..
     } = load(db, id)?;
     if let Some(last) = final_move {
@@ -92,6 +113,7 @@ fn view(db: &Connection, id: i64) -> Result<View> {
         last_move: ply.checked_sub(1).map(|last| route.moves[last].clone()),
         result,
         solution: finished.then_some(route),
+        payoff: (finished && !branches.is_empty()).then_some(true),
     })
 }
 
@@ -267,24 +289,28 @@ pub fn start_published(
 /// Publish once inside the catalog import transaction. Issued rows retain this version.
 pub fn publish(db: &Transaction<'_>, exercise: &PublishedExercise) -> Result<()> {
     let moves = serde_json::to_string(&exercise.route().moves)?;
+    let branches = (!exercise.branches().is_empty())
+        .then(|| serde_json::to_string(exercise.branches()))
+        .transpose()?;
     let inserted = db.execute(
-        "INSERT INTO lichess_versions(puzzle,version,fen,moves) VALUES (?1,?2,?3,?4)
+        "INSERT INTO lichess_versions(puzzle,version,fen,moves,branches) VALUES (?1,?2,?3,?4,?5)
          ON CONFLICT(puzzle,version) DO NOTHING",
         params![
             exercise.key(),
             exercise.version(),
             exercise.route().fen,
-            moves
+            moves,
+            branches
         ],
     )?;
     if inserted == 0 {
         let same: bool = db.query_row(
-            "SELECT fen=?3 AND moves=?4 FROM lichess_versions WHERE puzzle=?1 AND version=?2",
+            "SELECT fen=?3 AND moves=?4 AND branches IS ?5 FROM lichess_versions WHERE puzzle=?1 AND version=?2",
             params![
                 exercise.key(),
                 exercise.version(),
                 exercise.route().fen,
-                moves
+                moves, branches
             ],
             |r| r.get(0),
         )?;
@@ -468,8 +494,8 @@ pub fn commit_move(
         .map(|value| serde_json::to_string(&value))
         .transpose()?;
     db.execute(
-        "UPDATE lichess_plays SET ply=?2,result=?3,final_move=?4 WHERE id=?1",
-        params![input.play, step.ply, result, step.final_move],
+        "UPDATE lichess_plays SET ply=?2,result=?3,final_move=?4,branch=?5 WHERE id=?1",
+        params![input.play, step.ply, result, step.final_move, step.branch],
     )?;
     let reply = view(db, input.play)?;
     let saved = serde_json::to_string(&reply)?;

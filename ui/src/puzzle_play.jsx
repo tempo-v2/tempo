@@ -15,10 +15,24 @@ const endpoint = {
 };
 const terminalErrors = ["stale_attempt", "answer_conflict", "illegal_move", "pack_changed"];
 
+const pieceNames = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen" };
+
+export function payoffDescription(route) {
+  const board = new Chess(route.fen);
+  const moves = route.moves.map(move => play(board, move));
+  const last = moves.at(-1);
+  const secondPawn = moves.length > 1 && moves[0].captured === "p" && last.captured === "p";
+  const captured = secondPawn ? "the second pawn" : `a ${pieceNames[last.captured]}`;
+  const payoff = board.isCheckmate() ? `${last.san} gives checkmate.` :
+    last.captured ? `${last.san} takes ${captured}.` : `${last.san} completes the solution.`;
+  return { notation: `${moves[0].color === "b" ? "…" : ""}${moves.map(move => move.san).join(" ")}`, payoff };
+}
+
 export function decodePuzzle(value, scope, intent, issuedFen) {
   const failed = "The puzzle reply was incomplete. Retry.";
   if (!value || !Number.isSafeInteger(value.play) || value.play < 1 ||
       !Number.isSafeInteger(value.step) || value.step < 0 ||
+      (value.payoff !== undefined && (value.payoff !== true || value.result === null || scope !== "study")) ||
       typeof value.puzzle !== "string" || typeof value.dataset !== "string" ||
       !(scope === "study" ? value.mode === "study" : ["first", "practice"].includes(value.mode)) ||
       !["white", "black"].includes(value.color) || typeof value.fen !== "string" ||
@@ -268,6 +282,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
   // The receipt remains at the failed decision. Only its presentation applies
   // the shown answer; rendering or resuming this result never submits a move.
   const failed = view.result?.rating === "Again";
+  const payoff = finished && view.payoff ? payoffDescription(view.solution) : null;
   const answerIndex = finished ? (failed ? view.step : 2 * Math.floor((view.step - 1) / 2)) : null;
   const answerFen = finished ? (failed ? view.fen : position(view.solution, answerIndex).fen()) : null;
   const answers = finished ? [view.solution.moves[answerIndex]] : [];
@@ -296,6 +311,10 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
         <button disabled={blocked || pending || Boolean(issue)} onClick={() => move(null)}>Reveal answer</button>
         {retryControl}
       </div>}
+    {payoff && <div className="feedback">
+      {failed && <p>Solution · {payoff.notation}</p>}
+      <p>{payoff.payoff}</p>
+    </div>}
     {children}
   </ExerciseLayout>;
 }
