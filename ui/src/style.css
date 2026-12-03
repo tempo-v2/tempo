@@ -4,11 +4,11 @@ body { margin: 0; }
 header { display: flex; align-items: baseline; gap: 1.7rem; padding: .8rem max(1rem, calc((100vw - 1100px)/2)); background: #20392c; color: #fff; }
 header strong { font-size: 1.3rem; }
 .header-actions { display: flex; align-items: center; gap: .65rem; }
-.tactic-capture { width: min(36rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); overflow: auto; border: 1px solid #b8c0b2; border-radius: .55rem; padding: 1rem; background: #fff; color: #20392c; }
-.tactic-capture::backdrop { background: rgb(0 0 0 / .44); }
+.tactic-capture, .position-note { width: min(36rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); overflow: auto; border: 1px solid #b8c0b2; border-radius: .55rem; padding: 1rem; background: #fff; color: #20392c; }
+.tactic-capture::backdrop, .position-note::backdrop { background: rgb(0 0 0 / .44); }
 .tactic-capture-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .tactic-capture details > .puzzle-import-fields { margin-top: .5rem; }
-.tactic-capture textarea { resize: vertical; }
+.tactic-capture textarea, .position-note textarea { resize: vertical; }
 .puzzle-start { display: grid; gap: .45rem; border: 1px solid #c9d0c5; border-radius: .4rem; margin: 0; }
 .puzzle-start-summary { display: grid; gap: .2rem; margin: 0; padding: .6rem; border-radius: .4rem; background: #edf3ea; }
 @media (max-width: 460px) {
@@ -338,3 +338,4 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
 .line-review-table table { width: 100%; border-collapse: collapse; text-align: left; }
 .line-review-table :is(th, td) { padding: .4rem .55rem; border-bottom: 1px solid #c9d0c5; }
 .line-review-table td { white-space: nowrap; }
+.position-note form { margin-bottom: .75rem; }

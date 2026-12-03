@@ -900,6 +900,71 @@ impl BetterCaptures {
     }
 }
 
+store_capability!(ReadGameNote,
+    Query<(String, crate::position_notes::Key), crate::position_notes::View>,
+    db::interactive::position_notes::game, database);
+
+impl ReadGameNote {
+    pub(super) async fn read(
+        &self,
+        dataset: String,
+        key: crate::position_notes::Key,
+    ) -> ViewResult {
+        let bytes = self.0.execute((dataset, key)).await.map_err(ApiError)?;
+        Ok(private_note_response(json_view(bytes)))
+    }
+}
+
+store_capability!(ReadStudyNote,
+    Query<(String, i64), crate::position_notes::View>,
+    db::interactive::position_notes::study, database);
+
+impl ReadStudyNote {
+    pub(super) async fn read(&self, dataset: String, attempt: i64) -> ViewResult {
+        let bytes = self.0.execute((dataset, attempt)).await.map_err(ApiError)?;
+        Ok(private_note_response(json_view(bytes)))
+    }
+}
+
+store_capability!(ReadStudyNoteAddress,
+    Query<(String, i64), crate::position_notes::Key>,
+    db::interactive::position_notes::study_address, database);
+
+impl ReadStudyNoteAddress {
+    pub(super) async fn read(&self, dataset: String, attempt: i64) -> ViewResult {
+        let bytes = self.0.execute((dataset, attempt)).await.map_err(ApiError)?;
+        Ok(private_note_response(json_view(bytes)))
+    }
+}
+
+store_capability!(SaveGameNote,
+    Command<(crate::position_notes::Key, crate::position_notes::Save, Instant), crate::position_notes::View>,
+    db::interactive::position_notes::save, writer);
+
+impl SaveGameNote {
+    pub(super) async fn save(
+        &self,
+        key: crate::position_notes::Key,
+        input: crate::position_notes::Save,
+    ) -> ViewResult {
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let view = self
+            .0
+            .execute_before((key, input, deadline), deadline)
+            .await
+            .map_err(ApiError)?;
+        Ok(private_note_response(Json(view).into_response()))
+    }
+}
+
+fn private_note_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 store_capability!(ReadGame, Query<(String, games::ReplayQuery), games::Replay>, queries::read_game, database);
 
 impl ReadGame {

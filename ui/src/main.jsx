@@ -37,7 +37,7 @@ function App({ privateAccess }) {
   useEffect(() => sounds.watchSavedPreference(), [sounds]);
   useEffect(() => { sounds.preload(); }, [sounds]);
   useLayoutEffect(() => sounds.cancel, [sounds, page, openingTab, openingEdit]);
-  function openGame(id, ply) { setGame({ id, ply }); setPage("Games"); }
+  function openGame(id, ply, dataset) { setGame({ id, ply, dataset }); setPage("Games"); }
   function openCapture(event) {
     showOn("capture");
     setCaptureOpener(event.currentTarget);
@@ -77,7 +77,7 @@ function App({ privateAccess }) {
           setOpeningEdit(null);
         }} />}
       {page === "Study" && !openingEdit && <Study key={openingEdited ? "edited-return" : "study"}
-        onEditOpening={editOpening} openingEdited={openingEdited}
+        onOpenGame={openGame} onEditOpening={editOpening} openingEdited={openingEdited}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         onAddOpening={() => addOpening(null)}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}

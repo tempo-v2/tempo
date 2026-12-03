@@ -37,6 +37,12 @@ impl Mainline {
         Ok(Self { start, moves })
     }
 
+    pub(crate) const MAX_ENCODED_BYTES: usize = HEADER + MAX_FEN + 2 * MAX_PLIES;
+
+    pub(crate) fn has_move(&self, ply: usize) -> bool {
+        ply < self.moves.len()
+    }
+
     pub fn start(&self) -> &str {
         &self.start
     }
