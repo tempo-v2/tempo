@@ -1981,7 +1981,7 @@ mod tests {
             (EvansPrefix::DifferentRoot, &[][..], false),
             (
                 EvansPrefix::Transposed,
-                &["b8c6", "e7e5", "f8c5"][..],
+                &[("show", "b8c6"), ("show", "e7e5"), ("recall", "f8c5")],
                 false,
             ),
         ] {
