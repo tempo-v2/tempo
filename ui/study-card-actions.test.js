@@ -322,15 +322,24 @@ test("marked notes reload the saved revision and can be edited again after a con
   const original = { explanation: "Original explanation", annotation: "", shapes: [] };
   const remote = { ...original, explanation: "Other tab saved an explanation" };
   let persisted = { revision: 0, notes: original };
+  let blind = false;
   const submissions = [];
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
     if (url.pathname === "/api/study/marked") return Response.json([mark]);
     if (url.pathname === "/api/study/marked/card") {
+      if (blind) return Response.json({ code: "card_answer_hidden", error: "Blind exercise",
+        activity: { kind: "tactic", attempt: 8 }, authorization: "marked-view-token" }, { status: 409 });
       return Response.json({ target, route, title: mark.title, kind: "tactic", saved_notes: persisted });
     }
     assert.equal(url.pathname, "/api/study/card-action");
     const { action } = JSON.parse(options.body);
+    if (action.kind === "review") {
+      assert.deepEqual(action, { kind: "review", mark: mark.id,
+        activity: { kind: "tactic", attempt: 8 }, authorization: "marked-view-token" });
+      blind = false;
+      return Response.json({ kind: "review" });
+    }
     assert.equal(action.kind, "annotate");
     assert.deepEqual(action.target, target);
     submissions.push(action);
@@ -364,6 +373,182 @@ test("marked notes reload the saved revision and can be edited again after a con
     await click("Save notes");
     assert.equal(submissions[2].revision, 2, "an accepted save supplies the next revision without reloading");
     assert.deepEqual(persisted, { revision: 3, notes: remote });
+
+    persisted = { revision: 4, notes: remote };
+    blind = true;
+    await click("Save notes");
+    await click("Reload saved notes");
+    assert.ok(!document.querySelector(".card-annotation-board"), "the retained board is withheld after denial");
+    assert.ok(!document.querySelector("textarea"), "the retained notes are withheld after denial");
+    await click("End exercise and open card");
+    assert.equal(document.querySelector("textarea").defaultValue, remote.explanation);
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
+});
+
+test("authoring denial withholds loaded solutions and recovers exact mutations", async t => {
+  const { parseHTML } = await import("linkedom");
+  const { act, createElement } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const uiDir = fileURLToPath(new URL(".", import.meta.url));
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  window.confirm = () => true;
+  const journal = new Map();
+  const scope = command => command.action.kind === "open_authoring" ? "editor-disclosure" : "manage";
+  const fakeGlobals = { window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} },
+    disclosureTestJournal: {
+      save: command => journal.set(scope(command), command),
+      acknowledge: command => { if (journal.get(scope(command))?.request === command.request) journal.delete(scope(command)); },
+      pending: (_, key) => journal.get(key) ?? null,
+    },
+  };
+  const previous = Object.fromEntries(Object.keys(fakeGlobals).map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, fakeGlobals);
+  const root = createRoot(document.querySelector("main"));
+  const button = name => [...document.querySelectorAll("button")].find(element => element.textContent === name);
+  const click = name => act(async () => { button(name).dispatchEvent(new window.Event("click", { bubbles: true })); });
+  const route = { fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", moves: ["e2e4"] };
+  const target = { dataset: "test-dataset", card: "disclosure-target", version: "card-version" };
+  const card = { card: target.card, version: target.version };
+  const activity = { kind: "tactic", attempt: 19 };
+  const denied = () => Response.json({ code: "card_answer_hidden", error: "Blind exercise",
+    authorization: "authoring-token", activity }, { status: 409 });
+  try {
+    const { outputFiles: [bundle] } = await build({
+      absWorkingDir: uiDir,
+      stdin: { contents: `export { MarkedCards } from "./src/marked_cards.jsx";
+        export { DeleteOpeningCard, PersonalTacticEditor } from "./src/card_editors.jsx";`, resolveDir: uiDir },
+      bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
+      loader: { ".svg": "dataurl" }, write: false,
+      plugins: [{
+        name: "Authoring disclosure journal fixture",
+        setup(plugin) {
+          plugin.onResolve({ filter: /^\.\/answer-journal\.js$/ },
+            () => ({ path: "journal", namespace: "fixture" }));
+          plugin.onLoad({ filter: /^journal$/, namespace: "fixture" }, () => ({
+            resolveDir: uiDir,
+            contents: `export * from "./src/answer-journal.js";
+              export const saveCardAction = async command => globalThis.disclosureTestJournal.save(command);
+              export const acknowledgeCardAction = async command => globalThis.disclosureTestJournal.acknowledge(command);
+              export const pendingCardAction = async (...args) => globalThis.disclosureTestJournal.pending(...args);`,
+          }));
+        },
+      }],
+    });
+    const module = { exports: {} };
+    new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+
+    await t.test("marked removal hides loaded details and recovers without a selected card", async sub => {
+      const mark = { id: 3, title: "Supplied tactic", current: true };
+      const posts = [];
+      let authorized = false;
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        const { pathname } = new URL(path, "http://tempo.test");
+        if (pathname === "/api/study/marked") return Response.json(authorized ? [] : [mark]);
+        if (pathname === "/api/study/marked/card") return Response.json({ target: card, kind: "tactic",
+          route, saved_notes: { revision: 0, notes: { explanation: "Private notes", annotation: "", shapes: [] } } });
+        assert.equal(pathname, "/api/study/card-action");
+        const body = JSON.parse(options.body);
+        if (body.action.kind === "open_authoring") {
+          assert.deepEqual(body.action, { kind: "open_authoring", target: card, activity, authorization: "authoring-token" });
+          authorized = true;
+          return Response.json({ kind: "review" });
+        }
+        assert.deepEqual(body.action, { kind: "remove_tactic", target: card });
+        posts.push(body);
+        return authorized ? Response.json({ kind: "removed" }) : denied();
+      });
+      const showMarked = () => act(async () => { root.render(createElement(module.exports.MarkedCards, { dataset: target.dataset })); });
+      try {
+        await showMarked();
+        await click(mark.title);
+        assert.ok(document.querySelector(".card-annotation-board"));
+        await click("Remove from Study");
+        assert.ok(!document.querySelector(".card-annotation-board"));
+        assert.ok(!document.querySelector("textarea"));
+        assert.ok(button("End exercise and remove card"));
+        assert.deepEqual(journal.get("manage"), posts[0]);
+        await act(async () => { root.render(null); });
+        await showMarked();
+        await click("Retry saved card change");
+        await click("End exercise and remove card");
+        assert.equal(authorized, true);
+        assert.deepEqual(posts, Array(3).fill(posts[0]));
+        assert.equal(journal.size, 0);
+        assert.match(document.querySelector("main").textContent, /No marked cards/);
+      } finally {
+        await act(async () => { root.render(null); });
+        journal.clear();
+      }
+    });
+
+    await t.test("replacement hides its loaded board and PGN across authorization", async sub => {
+      let authorized = false;
+      let saved = false;
+      const posts = [];
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        const { pathname } = new URL(path, "http://tempo.test");
+        if (pathname === "/api/tactics/edit") return Response.json({ title: "Personal tactic", route });
+        const body = JSON.parse(options.body);
+        if (pathname === "/api/study/card-action") {
+          assert.deepEqual(body.action, { kind: "open_authoring", target: card, activity, authorization: "authoring-token" });
+          authorized = true;
+          return Response.json({ kind: "review" });
+        }
+        assert.equal(pathname, "/api/tactics/replace");
+        posts.push(body);
+        return authorized ? Response.json({ kind: "replaced" }) : denied();
+      });
+      try {
+        await act(async () => {
+          root.render(createElement(module.exports.PersonalTacticEditor, { target, onSaved: () => { saved = true; } }));
+        });
+        assert.ok(document.querySelector("textarea"));
+        await act(async () => { document.querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })); });
+        assert.ok(!document.querySelector("textarea"));
+        assert.ok(!document.querySelector(".card-annotation-board"));
+        await click("End exercise and open editor");
+        assert.ok(!document.querySelector("textarea"));
+        await click("Retry saved change");
+        assert.equal(saved, true);
+        assert.match(posts[0].pgn, /e4/);
+        assert.deepEqual(posts, [posts[0], posts[0]]);
+        assert.equal(journal.size, 0);
+      } finally {
+        await act(async () => { root.render(null); });
+        journal.clear();
+      }
+    });
+
+    await t.test("opening removal withholds a retained preview after a denied refresh", async sub => {
+      let reads = 0;
+      sub.mock.method(globalThis, "fetch", async path => {
+        assert.equal(new URL(path, "http://tempo.test").pathname, "/api/openings/removal-preview");
+        return ++reads === 1 ? Response.json({ affected: [{ name: "Private line", route, keep: null }],
+          removed_cards: 1, basis: "opening-basis" }) : denied();
+      });
+      const showPreview = () => act(async () => {
+        root.render(createElement(module.exports.DeleteOpeningCard, { target: { ...target } }));
+      });
+      try {
+        await showPreview();
+        assert.match(document.querySelector("main").textContent, /Private line/);
+        await showPreview();
+        assert.ok(button("End exercise and open preview"));
+        assert.ok(!button("Confirm delete from repertoire"));
+        assert.doesNotMatch(document.querySelector("main").textContent, /Private line/);
+      } finally {
+        await act(async () => { root.render(null); });
+      }
+    });
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {

@@ -41,7 +41,10 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
           setPgn(position(view.route).pgn());
         }
       } catch (error) {
-        if (!signal.aborted) setIssue(error);
+        if (!signal.aborted) {
+          if (error.code === "card_answer_hidden") setDetail(null);
+          setIssue(error);
+        }
       }
     });
   }, [target, reload]);
@@ -60,6 +63,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
       if (mounted.current) onSaved();
     } catch (error) {
       if (mounted.current) {
+        if (error.code === "card_answer_hidden") setDetail(null);
         setIssue(!detail && /^capture_/.test(error.code ?? "")
           ? new Error("Tempo could not verify the saved replacement.") : error);
         if (cardActionRejected(error, command.action.kind)) {
@@ -96,7 +100,8 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
       ? <button disabled={pending} onClick={unlock}>End exercise and open editor</button>
       : !detail && <button onClick={() => { setIssue(null); setReload(value => value + 1); }}>Retry load</button>}</p>}
     {!detail && !attempt && !issue && <p role="status">Loading puzzle…</p>}
-    {attempt && !detail && <button disabled={pending} onClick={save}>Retry saved change</button>}
+    {attempt && !detail && <button disabled={pending || issue?.code === "card_answer_hidden"}
+      onClick={save}>Retry saved change</button>}
     {detail && <form onSubmit={save}>
       <label>Name <input value={name} maxLength={160} required disabled={pending || Boolean(attempt)}
         onChange={event => setName(event.target.value)} /></label>
@@ -133,7 +138,10 @@ export function DeleteOpeningCard({ target, onBack, onSaved }) {
         const result = await readView("openings/removal-preview?" + query, signal);
         if (!signal.aborted) setPreview(result);
       } catch (error) {
-        if (!signal.aborted) setIssue(error);
+        if (!signal.aborted) {
+          if (error.code === "card_answer_hidden") setPreview(null);
+          setIssue(error);
+        }
       }
     });
   }, [target, entry, reload]);

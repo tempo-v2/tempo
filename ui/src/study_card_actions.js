@@ -22,8 +22,10 @@ export function cardAction(dataset, action) {
 }
 
 export function cardActionRejected(error, kind) {
+  const needsAuthorization = ["replace_tactic", "remove_tactic"].includes(kind)
+    && error.code === "card_answer_hidden";
   return [400, 404, 409, 413, 422].includes(error.status)
-    && (kind !== "replace_tactic" || error.code !== "card_answer_hidden");
+    && !needsAuthorization;
 }
 
 export function deliverCardAction(command) {

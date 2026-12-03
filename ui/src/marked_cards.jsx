@@ -3,7 +3,7 @@ import { ChessBoard, position } from "./board.jsx";
 import { readView, visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { usePendingLineEdit } from "./edit_opening.jsx";
-import { cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
+import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 
 const squares = Array.from({ length: 64 }, (_, index) =>
   "abcdefgh"[index % 8] + (8 - Math.floor(index / 8)));
@@ -129,12 +129,14 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
   const [reload, setReload] = useState(0);
   const [pending, setPending] = useState(false);
   const [savedAction, setSavedAction] = useState(null);
+  const fault = issue?.error;
   const detail = detailView?.item;
   const savedReplacement = savedAction?.action.kind === "replace_tactic";
   const lineEdit = usePendingLineEdit(dataset);
   const savedRemoval = lineEdit.entry?.command.kind === "remove_reply" ? lineEdit.entry : null;
   const inFlight = useRef(false);
   const retry = useRef(null);
+  const detailReadRevision = useRef(0);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -159,7 +161,7 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
         const items = await readView("study/marked?" + query, signal);
         if (!signal.aborted) setPage(items);
       } catch (error) {
-        if (!signal.aborted) setIssue(error);
+        if (!signal.aborted) setIssue(current => current?.removal ? current : { error });
       }
     });
   }, [dataset, before, reload, selected]);
@@ -167,34 +169,60 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
     if (!selected?.current) return;
     const query = new URLSearchParams({ dataset, mark: selected.id });
     return visibleRead(async signal => {
+      const revision = detailReadRevision.current;
       try {
         const item = await readView("study/marked/card?" + query, signal);
-        if (!signal.aborted) setDetailView({ item, reload });
+        if (!signal.aborted && revision === detailReadRevision.current) setDetailView({ item, reload });
       } catch (error) {
-        if (!signal.aborted) setIssue(error);
+        if (!signal.aborted && revision === detailReadRevision.current) {
+          if (error.code === "card_answer_hidden") setDetailView(null);
+          setIssue({ error });
+        }
       }
     });
   }, [dataset, selected, reload]);
-  function run(work) {
+  function run(work, command) {
     if (inFlight.current) return;
     inFlight.current = true;
     setPending(true);
     setIssue(null);
-    retry.current = work;
+    retry.current = () => run(work, command);
     void work().then(() => { retry.current = null; }, error => {
-      if (cardActionRejected(error)) retry.current = null;
-      if (mounted.current) setIssue(error);
+      if (cardActionRejected(error, command.action.kind)) retry.current = null;
+      if (!mounted.current) return;
+      const removal = error.code === "card_answer_hidden" && command.action.kind === "remove_tactic"
+        ? command : null;
+      if (removal) {
+        detailReadRevision.current++;
+        setDetailView(null);
+        setSavedAction(removal);
+      }
+      setIssue({ error, removal });
     }).finally(() => {
       inFlight.current = false;
       if (mounted.current) setPending(false);
     });
   }
   function submit(action, success) {
-    const command = cardAction(dataset, action);
+    submitCommand(cardAction(dataset, action), success);
+  }
+  function submitCommand(command, success, disclosure) {
     run(async () => {
-      const receipt = await deliverCardAction(command);
-      if (mounted.current) success?.(receipt);
-    });
+      if (disclosure) await authorizeCardEditor({ dataset: command.dataset, ...command.action.target }, disclosure);
+      let receipt;
+      try {
+        receipt = await deliverCardAction(command);
+      } catch (error) {
+        if (mounted.current && cardActionRejected(error, command.action.kind)) {
+          setSavedAction(saved => saved?.request === command.request ? null : saved);
+        }
+        throw error;
+      }
+      if (mounted.current) {
+        setSavedAction(saved => saved?.request === command.request ? null : saved);
+        success?.(receipt);
+      }
+    }, command);
   }
   function returnToList() {
     setSelected(null);
@@ -216,19 +244,11 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
       onEdit({ target: savedAction.action.target, kind: "tactic" });
       return;
     }
-    run(async () => {
-      try {
-        await deliverCardAction(savedAction);
-        if (mounted.current) { setSavedAction(null); returnToList(); }
-      } catch (error) {
-        if (mounted.current && cardActionRejected(error, savedAction.action.kind)) setSavedAction(null);
-        throw error;
-      }
-    });
+    submitCommand(savedAction, returnToList);
   }
-  const error = issue && issue.code !== "card_answer_hidden" && <p role="alert">
-    {issue.message}{" "}
-    {retry.current && <button disabled={pending} onClick={() => run(retry.current)}>Retry saved action</button>}
+  const error = fault && fault.code !== "card_answer_hidden" && <p role="alert">
+    {fault.message}{" "}
+    {retry.current && <button disabled={pending} onClick={retry.current}>Retry saved action</button>}
     {!retry.current && <button disabled={pending} onClick={() => { setIssue(null); setReload(value => value + 1); }}>
       {detail?.saved_notes ? "Reload saved notes" : "Reload"}
     </button>}
@@ -239,7 +259,7 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
     </button>
     <h1>Marked cards</h1>
     {error}
-    {savedAction && <p role="status">A card change is pending.{" "}
+    {savedAction && !issue?.removal && <p role="status">A card change is pending.{" "}
       <button disabled={pending} onClick={resumeSavedAction}>
         {savedReplacement ? "Resume puzzle edit" : "Retry saved card change"}
       </button>
@@ -261,10 +281,16 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
         setHistory([...history, before]); setBefore(page.at(-1).id); setPage(null);
       }}>Older cards</button>}
     </div>}
-    {selected && issue?.code === "card_answer_hidden" && <div>
+    {issue?.removal && <div>
+      <p>Removing this card ends the current exercise without grading unanswered moves.</p>
+      <button disabled={pending} onClick={() => submitCommand(issue.removal, returnToList, fault)}>
+        End exercise and remove card
+      </button>
+    </div>}
+    {selected && !issue?.removal && fault?.code === "card_answer_hidden" && <div>
       <p>Opening this card reveals the answer and ends the current exercise without grading unanswered moves.</p>
       <button disabled={pending} onClick={() => submit(
-        { kind: "review", mark: selected.id, activity: issue.activity, authorization: issue.authorization }, () => setReload(value => value + 1),
+        { kind: "review", mark: selected.id, activity: fault.activity, authorization: fault.authorization }, () => setReload(value => value + 1),
       )}>End exercise and open card</button>
     </div>}
     {selected && selected.current && !detail && !issue && <p role="status">Loading card…</p>}
@@ -282,7 +308,8 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
       {detail?.kind === "tactic" && <button disabled={pending} onClick={removeTactic}>
         {detail.editable ? "Delete" : "Remove from Study"}
       </button>}
-      <button disabled={pending} onClick={() => submit({ kind: "done", mark: selected.id }, returnToList)}>Done</button>
+      <button disabled={pending || Boolean(issue?.removal)}
+        onClick={() => submit({ kind: "done", mark: selected.id }, returnToList)}>Done</button>
     </div>}
   </section>;
 }
