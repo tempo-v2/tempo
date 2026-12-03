@@ -731,7 +731,7 @@ fn upgrade_views(db: &Connection) -> Result<()> {
 }
 
 fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
-    use crate::study_store::EXTERNAL_OPENING_MISS_V1_RESULT;
+    use crate::opening_miss::EXTERNAL_OPENING_MISS_V1_RESULT;
     use rusqlite::OptionalExtension;
 
     // These receipts were the schema-27 surface authority. Check both

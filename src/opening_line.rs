@@ -722,6 +722,7 @@ pub fn has_current(db: &Connection) -> Result<bool> {
 }
 
 /// The selected target remains protected while its contextual exercise is open.
+#[cfg(test)]
 pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
     Ok(db.query_row(
         "SELECT r.target FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run

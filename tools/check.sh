@@ -30,6 +30,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::tests::supported_played_answer_preserves_existing_practice_card_only
     check_boundary review::tests::issued_branch_finishes_only_at_its_payoff_and_replays
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
+    check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
     check_boundary study_card_actions::tests::scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure

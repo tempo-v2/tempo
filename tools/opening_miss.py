@@ -24,7 +24,7 @@ RETRY_DELAYS = (0.25, 0.5, 1, 2, 4)
 MISSES = "/api/openings/misses"
 GOALS = "/api/openings/introduction-priorities"
 BACKFILL = "/api/openings/book-backfill"
-PAUSE_CARD = {"learning_changed", "eligibility_changed", "target_in_active_study",
+PAUSE_CARD = {"learning_changed", "eligibility_changed",
               "target_changed", "authoring_changed"}
 STOP_BATCH = {"stale_dataset", "idempotency_conflict"}
 

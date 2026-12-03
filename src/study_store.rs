@@ -3,10 +3,6 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-// Preserve the historical result encoding. The stored kind owns surface checks.
-pub(crate) const EXTERNAL_OPENING_MISS_V1_RESULT: &str =
-    r#"{"surface":"external_opening_miss_v1"}"#;
-
 pub fn current(db: &Connection) -> Result<Option<Review>> {
     if let Some(opening) = crate::opening_line::current(db)? {
         return Ok(Some(opening));
@@ -245,6 +241,7 @@ pub(crate) fn close_repair_attempt(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
     if let Some(card) = crate::opening_line::unanswered_card(db)? {
         return Ok(Some(card));
@@ -252,7 +249,8 @@ pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
     ordinary_unanswered_card(db)
 }
 
-pub fn ordinary_unanswered_card(db: &Connection) -> Result<Option<String>> {
+#[cfg(test)]
+fn ordinary_unanswered_card(db: &Connection) -> Result<Option<String>> {
     Ok(db
         .query_row(
             "SELECT a.card_id FROM study s JOIN attempts a ON a.id=s.active WHERE a.result IS NULL",
@@ -341,15 +339,6 @@ fn reject_external_assessment(db: &Connection, attempt: i64) -> Result<()> {
 }
 
 /// Assign an external assessment identity in the caller's acceptance transaction.
-pub(crate) fn record_external_opening_miss_assessment(db: &Connection, card: &str) -> Result<i64> {
-    Ok(db.query_row(
-        "INSERT INTO attempts(card_id,result,assessment_kind)
-         VALUES (?1,?2,'external_opening_miss') RETURNING id",
-        params![card, EXTERNAL_OPENING_MISS_V1_RESULT],
-        |row| row.get(0),
-    )?)
-}
-
 pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerState> {
     check_dataset(Some(&input.dataset), &crate::db::dataset(db)?)?;
     if crate::full_line_store::for_review(db, input.attempt)?.is_some() {
