@@ -6,7 +6,7 @@ import { useNotifications } from "./notifications.jsx";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
-export function Settings({ sounds, pieceGlide, openingPlayback, privateAccess }) {
+export function Settings({ sounds, pieceGlide, openingPlayback }) {
   const soundEnabled = useSyncExternalStore(sounds.subscribe, sounds.getEnabled);
   return <section className="settings-page"><h1>Settings</h1>
     <label className="settings-toggle">
@@ -15,7 +15,7 @@ export function Settings({ sounds, pieceGlide, openingPlayback, privateAccess })
     </label>
     <TimingSetting label="Piece glide duration" description="Applies in this browser."
       range={pieceGlideRange} value={pieceGlide.duration} save={pieceGlide.save} />
-    {!privateAccess && <InstallationSettings openingPlayback={openingPlayback} />}
+    <InstallationSettings openingPlayback={openingPlayback} />
   </section>;
 }
 

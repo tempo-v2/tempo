@@ -124,7 +124,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opening_playback_settings_have_one_desktop_writer_and_shared_reads() -> Result<()> {
+    async fn opening_playback_settings_share_one_value_and_write_contract() -> Result<()> {
         const HOST: &str = "lean.example.ts.net:10000";
         const ORIGIN: &str = "https://lean.example.ts.net:10000";
         const LOGIN: &str = "owner@example.com";
@@ -193,24 +193,16 @@ mod tests {
                 json!({"delay_ms":"300"}),
                 json!({"delay_ms":300,"extra":true}),
             ] {
-                assert_eq!(
-                    client
-                        .post(&desktop_url)
-                        .json(&invalid)
-                        .send()
-                        .await?
-                        .status(),
-                    StatusCode::UNPROCESSABLE_ENTITY
-                );
+                for request in [
+                    client.post(&desktop_url),
+                    private_request(reqwest::Method::POST),
+                ] {
+                    assert_eq!(
+                        request.json(&invalid).send().await?.status(),
+                        StatusCode::UNPROCESSABLE_ENTITY
+                    );
+                }
             }
-            assert_eq!(
-                private_request(reqwest::Method::POST)
-                    .json(&json!({"delay_ms":100}))
-                    .send()
-                    .await?
-                    .status(),
-                StatusCode::METHOD_NOT_ALLOWED
-            );
             assert_eq!(
                 private_request(reqwest::Method::GET)
                     .send()
@@ -220,7 +212,27 @@ mod tests {
                     .await?,
                 json!({"delay_ms":300})
             );
-            assert_eq!(read(&Database::read(&database)?)?.delay_ms, DelayMs(300));
+            assert_eq!(
+                private_request(reqwest::Method::POST)
+                    .json(&json!({"delay_ms":725}))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                json!({"delay_ms":725})
+            );
+            assert_eq!(
+                client
+                    .get(&desktop_url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                json!({"delay_ms":725})
+            );
+            assert_eq!(read(&Database::read(&database)?)?.delay_ms, DelayMs(725));
 
             // Substitute a projection failure on the same optional read path.
             // Its internal cause cannot change the Settings response.
@@ -235,19 +247,24 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(projected.await?, DelayMs(300));
+            assert_eq!(projected.await?, DelayMs(725));
             assert!(
                 failure.is::<crate::optional_read::Unavailable>(),
                 "{failure}"
             );
 
             Database::open(&database)?.execute("DELETE FROM opening_playback", [])?;
-            let unavailable = client.get(&desktop_url).send().await?;
-            assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                unavailable.json::<Value>().await?["code"],
-                "view_unavailable"
-            );
+            for request in [
+                client.get(&desktop_url),
+                private_request(reqwest::Method::GET),
+            ] {
+                let unavailable = request.send().await?;
+                assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    unavailable.json::<Value>().await?["code"],
+                    "view_unavailable"
+                );
+            }
             Ok(())
         }
         .await;
