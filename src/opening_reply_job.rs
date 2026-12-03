@@ -6,8 +6,8 @@ use crate::{
     opening_catalog,
     opening_edit::Rejected,
     opening_replacement,
-    opening_reply_edit::{ReplaceReply, ReplyEditPlan},
-    queue_store,
+    opening_reply_edit::{RemoveReply, ReplaceReply, ReplyEditPlan},
+    queue_store, study_marks,
     writer::Writer,
 };
 use anyhow::{Context, Result, ensure};
@@ -143,15 +143,57 @@ pub(crate) enum Submission {
     Failed { code: String, error: String },
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ReplyCommand {
+    Replace(ReplaceReply),
+    Remove(RemoveReply),
+}
+
+impl From<ReplaceReply> for ReplyCommand {
+    fn from(input: ReplaceReply) -> Self {
+        Self::Replace(input)
+    }
+}
+
+impl ReplyCommand {
+    fn dataset(&self) -> &str {
+        match self {
+            Self::Replace(input) => &input.dataset,
+            Self::Remove(input) => &input.dataset,
+        }
+    }
+
+    fn id(&self) -> Result<String> {
+        Ok(match self {
+            Self::Replace(input) => {
+                input.validate()?;
+                input.command_id()
+            }
+            Self::Remove(input) => {
+                input.validate()?;
+                input.command_id()
+            }
+        })
+    }
+
+    fn prepare(&self, db: &Connection, check: &dyn Fn() -> Result<()>) -> Result<ReplyEditPlan> {
+        match self {
+            Self::Replace(input) => input.prepare(db, check),
+            Self::Remove(input) => input.prepare(db, check),
+        }
+    }
+}
+
 pub(crate) fn submit(
     db: &mut Connection,
-    input: ReplaceReply,
+    input: impl Into<ReplyCommand>,
     available: bool,
 ) -> Result<Submission> {
-    input.validate()?;
-    let command = input.command_id();
+    let input = input.into();
+    let command = input.id()?;
     let tx = db.transaction_with_behavior(Immediate)?;
-    ensure!(db::dataset(&tx)? == input.dataset, Rejected::OtherDataset);
+    ensure!(db::dataset(&tx)? == input.dataset(), Rejected::OtherDataset);
     let result = match read_status(&tx, &command)? {
         Status::Pending => Submission::Pending(command),
         Status::Saved { receipt } => Submission::Saved(receipt),
@@ -177,7 +219,7 @@ pub(crate) fn submit(
 
 struct Job {
     command: String,
-    input: ReplaceReply,
+    input: ReplyCommand,
     expires_at: i64,
     generation: Option<i64>,
     base_generation: Option<i64>,
@@ -296,7 +338,10 @@ enum Stage {
 }
 
 fn staging(plan: &ReplyEditPlan) -> Vec<Stage> {
-    let mut work = vec![Stage::NewReply];
+    let mut work = Vec::new();
+    if plan.destination.is_some() {
+        work.push(Stage::NewReply);
+    }
     work.extend((0..plan.live_lines.len()).map(Stage::RetainedLine));
     for (line, (_, replacement)) in plan.rewritten.iter().enumerate() {
         work.push(Stage::RewrittenLine(line));
@@ -414,12 +459,11 @@ fn execute(
             )?,
             Rejected::Stale
         );
-        let missed = db::has_opening_miss(&tx, &plan.old_card)?;
-        let targeted = missed || queue_store::has_opening_work(&tx, &plan.old_card)?;
+        let missed = plan.destination.is_some() && db::has_opening_miss(&tx, &plan.old_card)?;
+        let targeted = plan.destination.is_some()
+            && (missed || queue_store::has_opening_work(&tx, &plan.old_card)?);
         queue_store::cancel(&tx, &plan.old_card)?;
-        queue_store::cancel(&tx, &plan.new_card)?;
         db::withdraw_opening_miss(&tx, &plan.old_card)?;
-        db::withdraw_opening_miss(&tx, &plan.new_card)?;
         ensure!(
             opening_catalog::publish(
                 &tx,
@@ -433,24 +477,39 @@ fn execute(
             Rejected::Stale
         );
         daily_store::opening_catalog_changed(&tx)?;
-        queue_store::activate_opening(&tx, &plan.new_card)?;
-        if missed {
-            db::reset_review(&tx, &plan.old_card)?;
-            db::reset_review(&tx, &plan.new_card)?;
-        }
-        if targeted {
-            queue_store::requeue_corrected_opening(
-                &tx,
-                &plan.new_card,
-                missed,
-                chrono::Utc::now().timestamp(),
-            )?;
-        }
         let revision = opening_replacement::revision(&tx, &plan.repertoire)?;
-        let receipt = json!({
-            "id":plan.line_id, "revision":revision, "requeued":usize::from(missed),
-            "repertoire":{"id":plan.repertoire,"color":plan.color},
-        });
+        let repertoire = json!({"id":plan.repertoire,"color":plan.color});
+        let old = (plan.old_card.as_str(), plan.old_version.as_str());
+        let receipt = if let Some(destination) = &plan.destination {
+            queue_store::cancel(&tx, &destination.card)?;
+            db::withdraw_opening_miss(&tx, &destination.card)?;
+            queue_store::activate_opening(&tx, &destination.card)?;
+            if missed {
+                db::reset_review(&tx, &plan.old_card)?;
+                db::reset_review(&tx, &destination.card)?;
+            }
+            if targeted {
+                queue_store::requeue_corrected_opening(
+                    &tx,
+                    &destination.card,
+                    missed,
+                    chrono::Utc::now().timestamp(),
+                )?;
+            }
+            let (epoch, answer): (i64, String) = tx.query_row(
+                "SELECT r.epoch,c.answer_version FROM current_opening_catalog_reply r
+                 JOIN cards c ON c.id=r.card WHERE r.card=?1",
+                [&destination.card],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let version = crate::card_revision::opening_version(epoch, &answer);
+            study_marks::replace(&tx, old, Some((&destination.card, &version)))?;
+            json!({"id":destination.line, "revision":revision, "requeued":usize::from(missed),
+                "repertoire":repertoire})
+        } else {
+            study_marks::replace(&tx, old, None)?;
+            json!({"kind":"removed", "revision":revision, "repertoire":repertoire})
+        };
         opening_replacement::record_receipt(&tx, &command, &receipt)?;
         tx.execute(
             "UPDATE opening_reply_job SET state='saved',prune_generation=?2 WHERE command=?1",
@@ -473,16 +532,19 @@ fn stage(
     let rep = &plan.repertoire;
     let color = &plan.color;
     match step {
-        Stage::NewReply => ensure!(
-            opening_catalog::stage_reply_payload(
-                db,
-                rep,
-                &plan.selected_name,
-                color,
-                &plan.new_reply,
-            )? == plan.new_card,
-            "Opening reply identity changed"
-        ),
+        Stage::NewReply => {
+            let destination = plan.destination.as_ref().expect("replacement stage");
+            ensure!(
+                opening_catalog::stage_reply_payload(
+                    db,
+                    rep,
+                    &destination.name,
+                    color,
+                    &destination.payload
+                )? == destination.card,
+                "Opening reply identity changed"
+            );
+        }
         Stage::RetainedLine(index) => {
             opening_catalog::stage_line(db, rep, color, generation, &plan.live_lines[index])?
         }
@@ -500,14 +562,16 @@ fn stage(
         Stage::ActiveReply(index) => {
             let id = &plan.live_cards[index];
             let context = plan.context_overrides.get(id).map(String::as_str);
-            if id == &plan.new_card {
+            if let Some(destination) = &plan.destination
+                && id == &destination.card
+            {
                 opening_catalog::stage_replacement_reply(
                     db,
                     rep,
                     color,
                     generation,
                     id,
-                    &plan.selected_name,
+                    &destination.name,
                     context,
                 )?;
             } else {
@@ -643,6 +707,86 @@ mod tests {
             [repertoire],
             |r| r.get(0),
         )?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removal_publishes_one_shared_prefix_and_preserves_accepted_history() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("remove-opening.sqlite3");
+        let mut db = Database::init(&path)?;
+        let moves = |list: &[&str]| list.iter().map(|movement| (*movement).to_owned()).collect();
+        let common = ["e2e4", "e7e5", "g1f3"];
+        let first = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"];
+        let second = ["e2e4", "e7e5", "g1f3", "g8f6", "f3e5"];
+        let unrelated = ["e2e4", "c7c5", "g1f3"];
+        let repertoire = save(&db, moves(&first), None)?;
+        save(&db, moves(&second), Some(&repertoire))?;
+        let unaffected = save(&db, moves(&unrelated), Some(&repertoire))?;
+        let position = chess::position_id(&chess::board_at(
+            &chess::Route {
+                fen: String::new(),
+                moves: moves(&common),
+            },
+            2,
+        )?);
+        let card = catalog::current_opening_reply(&db, &repertoire, &position)?
+            .unwrap()
+            .id;
+        let basis = catalog::card_editor_basis(&db, &card)?
+            .unwrap()
+            .opening
+            .unwrap();
+        let version = crate::card_revision::opening_version(basis.0, &basis.1);
+        let dataset = db::dataset(&db)?;
+        let preview = crate::opening_reply_edit::preview_removal(
+            &mut db,
+            crate::opening_reply_edit::RemoveQuery {
+                dataset: dataset.clone(),
+                card: card.clone(),
+                version: version.clone(),
+            },
+        )?;
+        assert_eq!(preview.affected.len(), 2);
+        assert!(preview.affected.iter().all(|line| line.keep == Some(2)));
+        study_marks::mark(&db, &card, &version)?;
+        db.execute("INSERT INTO learning VALUES (?1,3,5,300,400)", [&card])?;
+        let writer = Writer::start(db, None)?;
+        let command = writer
+            .foreground(move |db| {
+                let request = RemoveReply {
+                    dataset,
+                    card,
+                    preview: preview.basis,
+                    request: "d087dbcf-3219-4cfa-a729-000000000001".into(),
+                };
+                let command = request.command_id();
+                assert!(matches!(
+                    submit(db, ReplyCommand::Remove(request), true)?,
+                    Submission::Pending(_)
+                ));
+                Ok(command)
+            })
+            .await?;
+        assert!(run_worker(path.clone(), writer.clone()).await?);
+        let read = Database::read(&path)?;
+        let Status::Saved { receipt } = read_status(&read, &command)? else {
+            anyhow::bail!("Expected a saved removal");
+        };
+        assert_eq!(receipt["kind"], "removed");
+        assert_eq!(live_count(&read, &repertoire)?, 2);
+        assert!(catalog::current_opening_reply(&read, &repertoire, &position)?.is_none());
+        assert!(read.query_row(
+            "SELECT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
+            [&unaffected],
+            |r| r.get::<_, bool>(0)
+        )?);
+        assert!(read.query_row("SELECT EXISTS(SELECT 1 FROM learning l JOIN cards c ON c.id=l.card_id WHERE c.position_id=?1)", [&position], |r| r.get::<_, bool>(0))?);
+        assert_eq!(
+            read.query_row("SELECT count(*) FROM study_card_marks", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

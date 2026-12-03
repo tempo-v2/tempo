@@ -56,6 +56,11 @@ const statusKey = dataset => "tempo-line-edit-status:" + dataset;
 
 function validLineEdit(entry, dataset) {
   const command = entry?.command;
+  if (command?.kind === "remove_reply") {
+    return typeof entry.name === "string" && command.dataset === dataset &&
+      /^[a-f0-9]{64}$/.test(command.card) && /^[a-f0-9]{64}$/.test(command.preview) &&
+      /^[a-f0-9-]{36}$/.test(command.request);
+  }
   if (typeof entry?.name !== "string" || command?.dataset !== dataset ||
       typeof command.line_id !== "string" || !command.line_id ||
       !Number.isSafeInteger(command.revision) || command.revision < 0) return false;
@@ -138,6 +143,7 @@ function clearLineEditStatus(entry, command) {
 }
 
 function savedReceipt(result) {
+  if (result?.kind === "removed") return Number.isSafeInteger(result.revision) && result.revision >= 0;
   return typeof result?.id === "string" && result.id.length > 0 && Number.isSafeInteger(result.revision)
     && result.revision >= 0 && Number.isSafeInteger(result.requeued) && result.requeued >= 0;
 }
@@ -367,7 +373,8 @@ export function StudyOpeningEditor({ target, sounds, onCancel, onSaved, onPendin
   const [state, setState] = useState(null);
   const [load, setLoad] = useState(0);
   useEffect(() => visibleRead(async signal => {
-    const qs = new URLSearchParams({ dataset: target.dataset, card: target.card });
+    const qs = new URLSearchParams({ dataset: target.dataset, card: target.card,
+      ...(target.version ? { version: target.version } : {}) });
     try {
       const line = await readViewWithRetry("openings/edit?" + qs, signal);
       if (!signal.aborted) setState(line);

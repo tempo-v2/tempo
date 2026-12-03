@@ -366,10 +366,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [editStatusError, setEditStatusError] = useState("");
   function finishRecoveredEdit(result, entry) {
     const scope = result.repertoire;
-    notify(entry.name + " saved.");
+    notify(entry.name + (result.kind === "removed" ? " deleted." : " saved."));
     setOpening(current => {
       if (current?.id === entry.command.line_id || (scope && current?.repertoire_id === scope.id &&
-        current?.color === scope.color && entry.command.kind === "replace_reply")) return null;
+        current?.color === scope.color && ["replace_reply", "remove_reply"].includes(entry.command.kind))) return null;
       return current;
     });
     refreshSavedRepertoire(scope);

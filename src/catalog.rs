@@ -1365,6 +1365,46 @@ pub(crate) fn retire_authored_tactic(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct CardEditorBasis {
+    pub kind: String,
+    pub title: String,
+    pub opening: Option<(i64, String)>,
+    pub answers: String,
+    pub personal_tactic: bool,
+}
+
+pub(crate) fn card_editor_basis(db: &Connection, card: &str) -> Result<Option<CardEditorBasis>> {
+    Ok(db.query_row(
+        "SELECT c.kind,substr(c.title,1,256),c.answer_version,c.answers,r.epoch,
+           EXISTS(SELECT 1 FROM tactics t WHERE t.id=c.id AND t.game_id IS NULL AND t.game_ply IS NULL)
+         FROM active_cards c LEFT JOIN current_opening_catalog_reply r ON r.card=c.id
+         WHERE c.id=?1",
+        [card], |row| {
+            let epoch: Option<i64> = row.get(4)?;
+            let answer: Option<String> = row.get(2)?;
+            Ok(CardEditorBasis { kind: row.get(0)?, title: row.get(1)?,
+                opening: epoch.zip(answer), answers: row.get(3)?, personal_tactic: row.get(5)? })
+        },
+    ).optional()?)
+}
+
+pub(crate) fn card_answer_route(db: &Connection, card: &str) -> Result<Route> {
+    let (fen, answers): (String, String) = db.query_row(
+        "SELECT fen,answers FROM active_cards WHERE id=?1",
+        [card],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let answers: Vec<String> = serde_json::from_str(&answers)?;
+    let movement = answers
+        .into_iter()
+        .next()
+        .context("The card has no saved move")?;
+    Ok(Route {
+        fen,
+        moves: vec![movement],
+    })
+}
+
 pub fn authored_tactic(db: &Connection, id: &str) -> Result<Tactic> {
     Ok(db.query_row(
         &format!("SELECT {TACTIC_FIELDS} FROM tactics WHERE id=?1 AND game_id IS NULL"),

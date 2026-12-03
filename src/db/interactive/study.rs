@@ -240,3 +240,57 @@ mod name_deadline_witness {
         Ok(())
     }
 }
+
+pub(crate) fn card_action(
+    writer: Writer,
+) -> Command<crate::study_card_actions::Command, crate::study_card_actions::Receipt> {
+    Command {
+        writer,
+        apply: crate::study_card_actions::apply,
+    }
+}
+
+pub(crate) fn marked_cards(
+    database: PathBuf,
+) -> Query<crate::study_card_actions::PageQuery, Vec<crate::study_card_actions::Marked>> {
+    Query {
+        database,
+        slot: optional_read::Reader::MarkedCards,
+        read: crate::study_card_actions::list,
+    }
+}
+
+pub(crate) fn marked_card_detail(
+    database: PathBuf,
+) -> Query<crate::study_card_actions::DetailQuery, crate::study_card_actions::Detail> {
+    Query {
+        database,
+        slot: optional_read::Reader::MarkedCardDetail,
+        read: crate::study_card_actions::detail,
+    }
+}
+
+pub(crate) fn card_notes(
+    database: PathBuf,
+) -> Query<crate::study_card_actions::FeedbackQuery, Option<crate::study_card_actions::Feedback>> {
+    Query {
+        database,
+        slot: optional_read::Reader::StudyCardNotes,
+        read: crate::study_card_actions::feedback,
+    }
+}
+
+pub(crate) fn replace_tactic(
+    writer: Writer,
+) -> Command<
+    (
+        crate::study_card_actions::TacticEditKey,
+        crate::tactic_import::Prepared,
+    ),
+    crate::study_card_actions::Receipt,
+> {
+    Command {
+        writer,
+        apply: crate::study_card_actions::apply_tactic_edit,
+    }
+}

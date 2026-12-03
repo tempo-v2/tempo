@@ -146,6 +146,40 @@ pub fn for_review(db: &Connection, review: i64) -> Result<Option<i64>> {
         )
         .optional()?)
 }
+pub(crate) struct ReviewProgress {
+    pub play: i64,
+    pub step: i64,
+    pub version: String,
+    pub finished: bool,
+}
+
+pub(crate) fn review_progress(db: &Connection, review: i64) -> Result<Option<ReviewProgress>> {
+    Ok(db
+        .query_row(
+            "SELECT id,ply,version,result IS NOT NULL FROM lichess_plays WHERE review=?1",
+            [review],
+            |row| {
+                Ok(ReviewProgress {
+                    play: row.get(0)?,
+                    step: row.get(1)?,
+                    version: row.get(2)?,
+                    finished: row.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn published_version(db: &Connection, card: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT version FROM lichess_cards WHERE card=?1",
+            [card],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 pub fn issue_review(db: &Connection, card: &str, review: i64) -> Result<()> {
     db.execute("INSERT INTO lichess_plays(puzzle,version,mode,review) SELECT puzzle,version,'study',?2 FROM lichess_cards WHERE card=?1",
         params![card,review])?;

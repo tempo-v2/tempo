@@ -236,3 +236,13 @@ query!(
     CaptureReceipt,
     |db, (request, dataset)| crate::tactic_capture::recover(db, &dataset, &request)
 );
+
+pub(crate) fn preview_opening_removal(
+    database: PathBuf,
+) -> Query<crate::opening_reply_edit::RemoveQuery, crate::opening_reply_edit::RemovalPreview> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningRemovalPreview,
+        read: crate::opening_reply_edit::preview_removal,
+    }
+}

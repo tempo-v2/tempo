@@ -32,15 +32,144 @@ pub struct ReplyEditPlan {
     pub reply_revision: i64,
     pub head: i64,
     pub old_card: String,
-    pub new_card: String,
-    pub line_id: String,
-    pub(crate) selected_name: String,
-    pub(crate) new_reply: catalog::OpeningCard,
+    pub old_version: String,
+    pub destination: Option<ReplacementReply>,
+    pub impact: Vec<RemovedContinuation>,
     pub live_lines: Vec<String>,
     pub(crate) rewritten: Vec<(String, catalog::OpeningPlan)>,
     pub live_cards: Vec<String>,
     pub retired_cards: Vec<String>,
     pub context_overrides: BTreeMap<String, String>,
+}
+
+pub(crate) struct ReplacementReply {
+    pub card: String,
+    pub line: String,
+    pub name: String,
+    pub payload: catalog::OpeningCard,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RemovedContinuation {
+    pub name: String,
+    pub route: chess::Route,
+    pub keep: Option<usize>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveReply {
+    pub dataset: String,
+    pub request: String,
+    pub card: String,
+    pub preview: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RemoveQuery {
+    pub dataset: String,
+    pub card: String,
+    pub version: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RemovalPreview {
+    pub basis: String,
+    pub affected: Vec<RemovedContinuation>,
+    pub removed_cards: usize,
+}
+
+pub(crate) fn preview_removal(db: &mut Connection, input: RemoveQuery) -> Result<RemovalPreview> {
+    let plan = prepare_removal(db, &input.dataset, &input.card, &|| Ok(()))?;
+    ensure!(plan.old_version == input.version, Rejected::Stale);
+    Ok(RemovalPreview {
+        basis: removal_basis(&plan),
+        removed_cards: plan.retired_cards.len(),
+        affected: plan.impact,
+    })
+}
+
+fn removal_basis(plan: &ReplyEditPlan) -> String {
+    chess::id(&[
+        "remove-opening-basis-v1",
+        &plan.old_card,
+        &plan.old_version,
+        &plan.revision.to_string(),
+        &plan.reply_revision.to_string(),
+        &plan.head.to_string(),
+    ])
+}
+
+fn is_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_request(request: &str) -> bool {
+    request.len() == 36
+        && request.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')
+            }
+        })
+}
+
+impl RemoveReply {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            valid_request(&self.request)
+                && self.dataset.len() <= 64
+                && is_token(&self.card)
+                && is_token(&self.preview),
+            Rejected::Invalid("Invalid repertoire deletion.".into())
+        );
+        Ok(())
+    }
+
+    pub(crate) fn command_id(&self) -> String {
+        chess::id(&[
+            "remove-opening-reply-v1",
+            &self.dataset,
+            &self.request,
+            &self.card,
+            &self.preview,
+        ])
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        db: &Connection,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ReplyEditPlan> {
+        self.validate()?;
+        let plan = prepare_removal(db, &self.dataset, &self.card, check)?;
+        ensure!(removal_basis(&plan) == self.preview, Rejected::Stale);
+        Ok(plan)
+    }
+}
+
+fn prepare_removal(
+    db: &Connection,
+    dataset: &str,
+    card: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<ReplyEditPlan> {
+    ensure!(
+        dataset.len() <= 64 && is_token(card),
+        Rejected::Invalid("Invalid opening card.".into())
+    );
+    let tx = db.unchecked_transaction()?;
+    ensure!(db::dataset(&tx)? == dataset, Rejected::OtherDataset);
+    let (repertoire, color, position, answers): (String, String, String, String) = tx.query_row(
+        "SELECT repertoire_id,color,position_id,answers FROM active_cards WHERE id=?1 AND kind='opening'",
+        [card], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?.ok_or(Rejected::Stale)?;
+    let answers: Vec<String> = serde_json::from_str(&answers)?;
+    let movement = answers.into_iter().next().ok_or(Rejected::Stale)?;
+    let old = Reply { position, movement };
+    ensure!(old.card(&repertoire) == card, Rejected::Stale);
+    prepare_change(&tx, repertoire, color, old, None, check)
 }
 
 struct SavedLine {
@@ -85,16 +214,8 @@ impl ReplaceReply {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let valid_request = self.request.len() == 36
-            && self.request.bytes().enumerate().all(|(index, byte)| {
-                if matches!(index, 8 | 13 | 18 | 23) {
-                    byte == b'-'
-                } else {
-                    byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')
-                }
-            });
         ensure!(
-            valid_request
+            valid_request(&self.request)
                 && !self.dataset.is_empty()
                 && self.dataset.len() <= 64
                 && !self.line_id.is_empty()
@@ -133,170 +254,16 @@ impl ReplaceReply {
             .ok_or(Rejected::Stale)?;
         let revision = opening_replacement::revision(&tx, &repertoire)?;
         ensure!(revision == self.revision, Rejected::Stale);
-        let reply_revision = opening_catalog::reply_revision(&tx, &repertoire)?;
-        let head = opening_catalog::head(&tx, &repertoire, &color)?;
         let selected: chess::Route = serde_json::from_str(&route)?;
         let (old, new) = self.replies(&selected, start_at, &color)?;
-        let old_card = old.card(&repertoire);
-        let new_card = new.card(&repertoire);
-        let current = catalog::current_opening_reply(&tx, &repertoire, &old.position)?;
-        ensure!(
-            current.is_some_and(|reply| !reply.quarantined && reply.id == old_card),
-            Rejected::Stale
-        );
-
-        let mut live_lines = Vec::new();
-        let mut rewritten = BTreeMap::new();
-        let mut removed_support = BTreeSet::new();
-        let mut surviving_routes = Vec::new();
-        let mut surviving_support = Support::new();
-        let mut selected_line = None;
-        for mut line in saved_lines(&tx, &repertoire, &color, check)? {
-            let mut replies = Vec::new();
-            let mut cut = None;
-            chess::visit_route(&line.route, |ply, board, movement| {
-                check()?;
-                if chess::color_name(board.turn()) == color {
-                    let position = chess::position_id(board);
-                    let movement = chess::uci(movement);
-                    if cut.is_none() && old.occurs(&position, &movement) {
-                        cut = Some(ply);
-                    }
-                    if ply >= line.start_at {
-                        replies.push((Reply { position, movement }.card(&repertoire), ply));
-                    }
-                }
-                Ok(())
-            })?;
-            if let Some(ply) = cut {
-                removed_support.extend(replies.iter().map(|(card, _)| card.clone()));
-                let is_selected = line.id == self.line_id;
-                if ply < line.start_at && !is_selected {
-                    continue;
-                }
-                line.start_at = line.start_at.min(ply);
-                line.route.moves.truncate(ply);
-                line.route.moves.push(new.movement.clone());
-                replies.retain(|(_, reply_ply)| *reply_ply < ply);
-                replies.push((new_card.clone(), ply));
-                let plan = catalog::prepare_opening(&catalog::OpeningInput {
-                    name: line.name,
-                    color: color.clone(),
-                    route: line.route.clone(),
-                    start_at: line.start_at,
-                })?;
-                let (id, _) = catalog::opening_destination(&tx, &plan, Some(&repertoire))?;
-                if is_selected {
-                    let payload = plan
-                        .cards
-                        .last()
-                        .context("The replacement learner reply is missing")?;
-                    selected_line = Some((id.clone(), plan.name.clone(), payload.clone()));
-                    rewritten.insert(id, plan);
-                } else {
-                    rewritten.entry(id).or_insert(plan);
-                }
-            } else {
-                live_lines.push(line.id);
-            }
-            for (card, ply) in replies {
-                surviving_support
-                    .entry(card)
-                    .or_insert((surviving_routes.len(), ply));
-            }
-            surviving_routes.push(line.route);
-        }
-        let (line_id, selected_name, new_reply) =
-            selected_line.context("The selected authored reply was not found in its line")?;
-        ensure!(!surviving_support.contains_key(&old_card), Rejected::Stale);
-
-        let mut retired_cards = Vec::new();
-        let mut live_cards = Vec::new();
-        let mut context_overrides = BTreeMap::new();
-        let mut context_work = 0;
-        let mut context_bytes = 0;
-        opening_catalog::visit_replies(
+        prepare_change(
             &tx,
-            &repertoire,
-            &color,
-            MAX_PLIES + 1,
-            MAX_CARD_CONTEXT_BYTES,
-            |card, source| {
-                check()?;
-                ensure!(
-                    live_cards.len() + retired_cards.len() < MAX_PLIES,
-                    Rejected::OverBudget
-                );
-                let source = match source {
-                    opening_catalog::ReplyContext::Missing => None,
-                    opening_catalog::ReplyContext::Text(source) => Some(source),
-                    opening_catalog::ReplyContext::Oversized => {
-                        return Err(Rejected::OverBudget.into());
-                    }
-                };
-                context_bytes += source.map_or(0, str::len);
-                ensure!(
-                    context_bytes <= MAX_TOTAL_CONTEXT_BYTES,
-                    Rejected::OverBudget
-                );
-                let support = surviving_support.get(card);
-                let discarded = removed_support.contains(card);
-                if support.is_none() && discarded {
-                    retired_cards.push(card.to_owned());
-                    return Ok(());
-                }
-                let source =
-                    source.and_then(|source| serde_json::from_str::<chess::Route>(source).ok());
-                let crosses = match source {
-                    Some(route) => {
-                        context_work += route.moves.len();
-                        ensure!(context_work <= MAX_CONTEXT_WORK, Rejected::OverBudget);
-                        context_crosses(&route, &old, check)?
-                    }
-                    None => None,
-                };
-                match support {
-                    Some(&(route, ply))
-                        if crosses == Some(true) || crosses.is_none() && discarded =>
-                    {
-                        context_overrides
-                            .insert(card.to_owned(), context_at(&surviving_routes[route], ply)?);
-                    }
-                    None if crosses == Some(true) => {
-                        retired_cards.push(card.to_owned());
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-                live_cards.push(card.to_owned());
-                Ok(())
-            },
-        )?;
-        ensure!(retired_cards.contains(&old_card), Rejected::Stale);
-        let &(route, ply) = surviving_support
-            .get(&new_card)
-            .context("The replacement reply must have a surviving authored route")?;
-        context_overrides.insert(new_card.clone(), context_at(&surviving_routes[route], ply)?);
-        live_cards.push(new_card.clone());
-        live_cards.sort_unstable();
-        live_cards.dedup();
-        Ok(ReplyEditPlan {
             repertoire,
             color,
-            revision,
-            reply_revision,
-            head,
-            old_card,
-            new_card,
-            line_id,
-            selected_name,
-            new_reply,
-            live_lines,
-            rewritten: rewritten.into_iter().collect(),
-            live_cards,
-            retired_cards,
-            context_overrides,
-        })
+            old,
+            Some((&self.line_id, new)),
+            check,
+        )
     }
 
     fn replies(
@@ -330,6 +297,205 @@ impl ReplaceReply {
             Reply { position, movement },
         ))
     }
+}
+
+fn prepare_change(
+    tx: &Connection,
+    repertoire: String,
+    color: String,
+    old: Reply,
+    replacement: Option<(&str, Reply)>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<ReplyEditPlan> {
+    let revision = opening_replacement::revision(tx, &repertoire)?;
+    let reply_revision = opening_catalog::reply_revision(tx, &repertoire)?;
+    let head = opening_catalog::head(tx, &repertoire, &color)?;
+    let old_card = old.card(&repertoire);
+    let current = catalog::current_opening_reply(tx, &repertoire, &old.position)?;
+    ensure!(
+        current.is_some_and(|reply| !reply.quarantined && reply.id == old_card),
+        Rejected::Stale
+    );
+    let (epoch, answer): (i64, String) = tx.query_row(
+        "SELECT r.epoch,c.answer_version FROM current_opening_catalog_reply r
+         JOIN cards c ON c.id=r.card WHERE r.card=?1",
+        [&old_card],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let old_version = crate::card_revision::opening_version(epoch, &answer);
+    let new_card = replacement
+        .as_ref()
+        .map(|(_, reply)| reply.card(&repertoire));
+    let mut impact = Vec::new();
+    let mut live_lines = Vec::new();
+    let mut rewritten = BTreeMap::new();
+    let mut removed_support = BTreeSet::new();
+    let mut surviving_routes = Vec::new();
+    let mut surviving_support = Support::new();
+    let mut selected_line = None;
+    for mut line in saved_lines(tx, &repertoire, &color, check)? {
+        let mut replies = Vec::new();
+        let mut cut = None;
+        chess::visit_route(&line.route, |ply, board, movement| {
+            check()?;
+            if chess::color_name(board.turn()) == color {
+                let position = chess::position_id(board);
+                let movement = chess::uci(movement);
+                if cut.is_none() && old.occurs(&position, &movement) {
+                    cut = Some(ply);
+                }
+                if ply >= line.start_at {
+                    replies.push((Reply { position, movement }.card(&repertoire), ply));
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(ply) = cut {
+            removed_support.extend(replies.iter().map(|(card, _)| card.clone()));
+            replies.retain(|(_, reply_ply)| *reply_ply < ply);
+            let selected = replacement.as_ref().is_some_and(|(id, _)| *id == line.id);
+            if replacement.is_none() {
+                impact.push(RemovedContinuation {
+                    name: line.name.clone(),
+                    route: line.route.clone(),
+                    keep: (!replies.is_empty()).then_some(ply),
+                });
+                if replies.is_empty() {
+                    continue;
+                }
+            } else if ply < line.start_at && !selected {
+                continue;
+            }
+            line.start_at = line.start_at.min(ply);
+            line.route.moves.truncate(ply);
+            if let Some((_, reply)) = &replacement {
+                line.route.moves.push(reply.movement.clone());
+                replies.push((new_card.clone().expect("replacement card"), ply));
+            }
+            let plan = catalog::prepare_opening(&catalog::OpeningInput {
+                name: line.name,
+                color: color.clone(),
+                route: line.route.clone(),
+                start_at: line.start_at,
+            })?;
+            let (id, _) = catalog::opening_destination(tx, &plan, Some(&repertoire))?;
+            if selected {
+                let payload = plan
+                    .cards
+                    .last()
+                    .context("The replacement learner reply is missing")?;
+                selected_line = Some(ReplacementReply {
+                    card: new_card.clone().expect("replacement card"),
+                    line: id.clone(),
+                    name: plan.name.clone(),
+                    payload: payload.clone(),
+                });
+                rewritten.insert(id, plan);
+            } else {
+                rewritten.entry(id).or_insert(plan);
+            }
+        } else {
+            live_lines.push(line.id);
+        }
+        for (card, ply) in replies {
+            surviving_support
+                .entry(card)
+                .or_insert((surviving_routes.len(), ply));
+        }
+        surviving_routes.push(line.route);
+    }
+    ensure!(
+        replacement.is_some() == selected_line.is_some(),
+        Rejected::Stale
+    );
+    ensure!(!surviving_support.contains_key(&old_card), Rejected::Stale);
+
+    let mut retired_cards = Vec::new();
+    let mut live_cards = Vec::new();
+    let mut context_overrides = BTreeMap::new();
+    let mut context_work = 0;
+    let mut context_bytes = 0;
+    opening_catalog::visit_replies(
+        tx,
+        &repertoire,
+        &color,
+        MAX_PLIES + 1,
+        MAX_CARD_CONTEXT_BYTES,
+        |card, source| {
+            check()?;
+            ensure!(
+                live_cards.len() + retired_cards.len() < MAX_PLIES,
+                Rejected::OverBudget
+            );
+            let source = match source {
+                opening_catalog::ReplyContext::Missing => None,
+                opening_catalog::ReplyContext::Text(source) => Some(source),
+                opening_catalog::ReplyContext::Oversized => {
+                    return Err(Rejected::OverBudget.into());
+                }
+            };
+            context_bytes += source.map_or(0, str::len);
+            ensure!(
+                context_bytes <= MAX_TOTAL_CONTEXT_BYTES,
+                Rejected::OverBudget
+            );
+            let support = surviving_support.get(card);
+            let discarded = removed_support.contains(card);
+            if support.is_none() && discarded {
+                retired_cards.push(card.to_owned());
+                return Ok(());
+            }
+            let source =
+                source.and_then(|source| serde_json::from_str::<chess::Route>(source).ok());
+            let crosses = match source {
+                Some(route) => {
+                    context_work += route.moves.len();
+                    ensure!(context_work <= MAX_CONTEXT_WORK, Rejected::OverBudget);
+                    context_crosses(&route, &old, check)?
+                }
+                None => None,
+            };
+            match support {
+                Some(&(route, ply)) if crosses == Some(true) || crosses.is_none() && discarded => {
+                    context_overrides
+                        .insert(card.to_owned(), context_at(&surviving_routes[route], ply)?);
+                }
+                None if crosses == Some(true) => {
+                    retired_cards.push(card.to_owned());
+                    return Ok(());
+                }
+                _ => {}
+            }
+            live_cards.push(card.to_owned());
+            Ok(())
+        },
+    )?;
+    ensure!(retired_cards.contains(&old_card), Rejected::Stale);
+    if let Some(new_card) = new_card {
+        let &(route, ply) = surviving_support
+            .get(&new_card)
+            .context("The replacement reply must have a surviving authored route")?;
+        context_overrides.insert(new_card.clone(), context_at(&surviving_routes[route], ply)?);
+        live_cards.push(new_card);
+    }
+    live_cards.sort_unstable();
+    live_cards.dedup();
+    Ok(ReplyEditPlan {
+        repertoire,
+        color,
+        revision,
+        reply_revision,
+        head,
+        old_card,
+        old_version,
+        destination: selected_line,
+        impact,
+        live_lines,
+        rewritten: rewritten.into_iter().collect(),
+        live_cards,
+        retired_cards,
+        context_overrides,
+    })
 }
 
 fn saved_lines(
@@ -480,7 +646,7 @@ mod tests {
         let edit = command.prepare(&db, &|| Ok(()))?;
         assert_eq!(db.total_changes(), before);
         assert_eq!(edit.old_card, old_card);
-        assert_eq!(edit.selected_name, "First route");
+        assert_eq!(edit.destination.as_ref().unwrap().name, "First route");
         assert_eq!(edit.live_lines, [independent_id]);
         assert_eq!(edit.retired_cards.len(), 2);
         assert!(edit.retired_cards.contains(&old_card));
@@ -499,7 +665,10 @@ mod tests {
         let mut alternate = command.clone();
         alternate.movement = "b1c3".into();
         let alternate = alternate.prepare(&db, &|| Ok(()))?;
-        assert_ne!(edit.new_card, alternate.new_card);
+        assert_ne!(
+            edit.destination.as_ref().unwrap().card,
+            alternate.destination.as_ref().unwrap().card
+        );
         assert_eq!(edit.retired_cards, alternate.retired_cards);
 
         // An archived origin can still be the source of a current retained card's
@@ -598,10 +767,13 @@ mod tests {
         let plan = command.prepare(&db, &|| Ok(()))?;
         assert!(plan.live_lines.is_empty());
         assert_eq!(plan.rewritten.len(), 1);
-        assert_eq!(plan.rewritten[0].0, plan.line_id);
+        assert_eq!(plan.rewritten[0].0, plan.destination.as_ref().unwrap().line);
         assert_eq!(plan.rewritten[0].1.name, "Selected route");
         assert_eq!(plan.retired_cards.len(), 3);
-        assert_eq!(plan.live_cards, [plan.new_card]);
+        assert_eq!(
+            plan.live_cards,
+            [plan.destination.as_ref().unwrap().card.clone()]
+        );
         Ok(())
     }
 }

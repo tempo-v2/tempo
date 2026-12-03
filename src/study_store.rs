@@ -72,6 +72,63 @@ pub(crate) fn state(db: &Connection) -> Result<Option<i64>> {
     Ok(db.query_row("SELECT active FROM study", [], |r| r.get(0))?)
 }
 
+pub(crate) fn targets_card(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM study s JOIN attempts a ON a.id=s.active WHERE a.card_id=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn card_controls(db: &Connection) -> Result<Option<crate::study::IssuedCard>> {
+    use crate::card_revision::tactic_version;
+    use crate::study::{ActivityAddress, IssuedCard};
+    let row = db
+        .query_row(
+            "SELECT a.id,a.card_id,a.result IS NOT NULL,a.issued_answers
+         FROM study s JOIN attempts a ON a.id=s.active",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((attempt, card, accepted, answers)) = row else {
+        return Ok(None);
+    };
+    let progress = crate::full_line_store::review_progress(db, attempt)?;
+    let shown = accepted || progress.as_ref().is_some_and(|progress| progress.finished);
+    Ok(Some(IssuedCard {
+        address: ActivityAddress::Tactic {
+            attempt,
+            play: progress.as_ref().map(|p| p.play),
+            step: progress.as_ref().map(|p| p.step),
+            answered: shown,
+        },
+        card,
+        version: tactic_version(
+            progress.as_ref().map(|p| p.version.as_str()),
+            answers.as_deref().unwrap_or(""),
+        ),
+        kind: "tactic",
+        shown,
+        work: work(db, attempt)?,
+    }))
+}
+
+pub(crate) fn close_card_controls(db: &Connection, attempt: i64) -> Result<()> {
+    ensure!(
+        db.execute("UPDATE study SET active=NULL WHERE active=?1", [attempt])? == 1,
+        Conflict::Attempt
+    );
+    Ok(())
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ActiveRepairAttempt {
     attempt: i64,
@@ -113,13 +170,7 @@ pub(crate) fn close_repair_attempt(
     attempt: Option<&ActiveRepairAttempt>,
 ) -> Result<()> {
     if let Some(attempt) = attempt {
-        ensure!(
-            db.execute(
-                "UPDATE study SET active=NULL WHERE active=?1",
-                [attempt.attempt]
-            )? == 1,
-            Conflict::Attempt
-        );
+        close_card_controls(db, attempt.attempt)?;
     }
     Ok(())
 }

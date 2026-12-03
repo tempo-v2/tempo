@@ -169,3 +169,51 @@ preserves the original saved commands.
 
 Use the affected Rust receipt, selection and migration tests and JavaScript
 unit tests. Check layout and audio manually when those behaviors change.
+
+## Card actions and marked review
+
+**Bury**, **Mark**, and **Edit** address the scheduled card. An opening lead-in
+can display a different reply without changing that address. Study validates
+the issued run and revision or attempt, play, step and answer state. Card
+titles, source labels and Queue selection provenance have no authority.
+
+Bury closes presentation and releases its opaque lease without grading
+unanswered work. Queue records a hold through the end of the server-local
+Study day. The hold filters the prepared order, pending work, due and new
+lanes and Add more. It invalidates the original build basis and preserves
+the existing Learning schedule, pending obligations and introduction
+commitments. Normal planning restores eligibility the next day. A buried
+reply can remain part of another exercise's authored opening context.
+
+Mark records the exact issued content revision and keeps the current exercise
+open. Repeated Mark commands share the same list entry. Done clears the mark.
+Annotations survive Done and bind to the archived content revision. The
+marked list uses newest-first keyset pages of up to 30 entries with opaque
+list addresses. Card detail loads one addressed published route. Each card
+can hold 4 KiB of explanation, 4 KiB of annotation text and 32 arrows or square
+highlights associated with exact route positions. Study requests this optional
+projection separately. The server returns notes and markings only for the
+matching issued revision after its scheduled answer is shown. A failed read
+leaves Study available and creates no accepted effect.
+
+Opening the editor or reviewing a marked card that would disclose the active
+scheduled answer requires confirmation and closes that exercise before the
+answer is delivered. Study keeps previous accepted moves and assessments.
+The existing Openings editor opens at the scheduled card. Personal tactic
+replacements use the authored-PGN verifier and the current publication and
+retirement contracts. Supplied tactic removal is permanent Queue eligibility
+state. An explicit replacement moves the mark while the prior annotations
+remain tied to their original revision.
+
+Card actions use the existing writer, its eight waiting admissions and
+two-second claim deadline. Ordinary actions have a 16 KiB body and one
+addressed card, one active exercise, and one receipt. Notes and list views
+use separate immediately admitted physical slots, zero lock wait, a 250 ms
+whole-operation deadline, a two-million-step SQL cap and the existing 2 MiB
+response limit. Tactic replacement uses the existing 1 MiB authored-PGN input
+limit, verifier admission and deadline and the 128-row publication budget.
+Commands journal their immutable request before delivery. Receipt replay
+creates no additional effects. After Bury acceptance, retry uses Next if
+delivery of the new exercise is interrupted. Visibility and unmount cancel
+disposable reads. Pending commands remain recoverable by their own identity
+when a view closes.

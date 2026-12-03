@@ -182,7 +182,7 @@ export async function recoverPuzzleActions(scope, {
   return false;
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation }) {
+export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, cardActions }) {
   const [delivery, setDelivery] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const inFlight = useRef(null);
@@ -296,6 +296,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
         <button disabled={blocked || pending || Boolean(issue)} onClick={() => move(null)}>Reveal answer</button>
         {retryControl}
       </div>}
+    {cardActions?.(pending || Boolean(issue))}
     {children}
   </ExerciseLayout>;
 }

@@ -74,9 +74,10 @@ and retains the prior hold and Learning records as history.
 
 ## Correcting a repertoire move from Study
 
-Desktop Study offers **Edit repertoire move** after the saved answer is shown.
-Openings resolves the exact published reply against the active dataset and
-opens the existing editor on the board before that move. The lookup uses
+Study offers **Edit** for the scheduled opening reply. During blind recall,
+explicit confirmation ends the exercise without grading unanswered moves.
+Openings resolves the exact published reply and incarnation against the active
+dataset and opens the existing editor on the board before that move. The lookup uses
 `GET /api/openings/edit`, one read slot with immediate admission, a 250 ms
 deadline, two million SQL steps, indexed line references and one saved route
 of at most 1,024 plies. A shared reply opens at the same canonical position.
@@ -105,5 +106,16 @@ exercise resumes as usual. A corrected position can come back immediately
 when no other prepared work is ready. If Current or context identifies a
 different active dataset, Study keeps the save confirmed and stops its
 automatic return before adopting an exercise or issuing work in that dataset.
-The Study tab opens the active dataset on request. Cancel returns to the
-original exercise.
+The Study tab opens the active dataset on request. Cancel returns to Study.
+An exercise that was already disclosed can resume if it is still current.
+
+**Study → Marked cards → Delete** previews the affected saved lines. Each line
+ends before the first occurrence of the reply. A line with no practiceable
+prefix is archived. Shared prefixes and unrelated lines remain available.
+Confirmation binds the preview to the exact reply incarnation, line and reply
+revisions, and active generation. The existing staged publication worker
+publishes all affected lines and replies together. The accepted receipt clears
+the mark for the removed card. Archive, Learning history and accepted Study
+receipts remain addressable. Preview uses its own optional read slot and the
+same addressed route and context limits as reply replacement. Publishing
+inherits the existing 120-second deadline and 128-row transaction limit.

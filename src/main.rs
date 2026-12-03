@@ -1,6 +1,7 @@
 mod application;
 mod book_miss;
 mod capture_publication;
+mod card_revision;
 mod catalog;
 mod chess;
 mod coverage;
@@ -34,6 +35,7 @@ mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
 mod opening_line;
+mod study_marks;
 use opening_study as opening_session;
 mod opening_miss;
 mod opening_playback;
@@ -53,6 +55,7 @@ mod repertoire_similarity;
 mod review;
 mod scanner;
 mod study;
+mod study_card_actions;
 mod study_store;
 mod tactic_audit;
 mod tactic_capture;
@@ -95,6 +98,17 @@ type ApiResult = std::result::Result<Json<Value>, ApiError>;
 struct ApiError(anyhow::Error);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(error) = self.0.downcast_ref::<study_card_actions::Rejected>() {
+            let status = match error {
+                study_card_actions::Rejected::Invalid => StatusCode::BAD_REQUEST,
+                _ => StatusCode::CONFLICT,
+            };
+            return (
+                status,
+                Json(json!({"code":error.code(),"error":error.to_string()})),
+            )
+                .into_response();
+        }
         if let Some(e) = self.0.downcast_ref::<drill::Conflict>() {
             return (
                 StatusCode::CONFLICT,
@@ -462,6 +476,13 @@ async fn edit_opening(
     api.edit_opening(input).await
 }
 
+async fn preview_opening_removal(
+    State(api): State<application::PreviewOpeningRemoval>,
+    Query(input): Query<opening_reply_edit::RemoveQuery>,
+) -> ViewResult {
+    api.read(input).await
+}
+
 async fn opening_edit_status(
     State(api): State<application::OpeningEditStatus>,
     Query(input): Query<opening_reply_job::Lookup>,
@@ -680,6 +701,15 @@ async fn cancel_opening_priority(
     api.cancel_opening_priority(goal, query).await
 }
 
+async fn replace_personal_tactic(
+    State(api): State<application::ReplacePersonalTactic>,
+    Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
+    Json(input): Json<study_card_actions::TacticEdit>,
+) -> ApiResult {
+    api.replace(input, deadline - tactic_import::DELIVERY_TIME)
+        .await
+}
+
 async fn save_pgn_capture(
     State(api): State<application::SavePgnCapture>,
     Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
@@ -864,6 +894,34 @@ async fn opening_handoff(
         api.read(step).await.into_response(),
     )
 }
+async fn study_card_action(
+    State(api): State<application::StudyCardAction>,
+    Json(input): Json<study_card_actions::Command>,
+) -> ApiResult {
+    api.apply(input).await
+}
+
+async fn marked_cards(
+    State(api): State<application::MarkedCards>,
+    Query(query): Query<study_card_actions::PageQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
+async fn marked_card_detail(
+    State(api): State<application::MarkedCardDetail>,
+    Query(query): Query<study_card_actions::DetailQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
+async fn study_card_notes(
+    State(api): State<application::StudyCardNotes>,
+    Query(query): Query<study_card_actions::FeedbackQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
 async fn game_departure(
     State(api): State<application::GameDeparture>,
     Query(step): Query<opening_line::StepQuery>,
@@ -1511,6 +1569,15 @@ fn browser_routes(app: &App) -> Router<App> {
                     receive_pgn,
                 )),
         )
+        .route(
+            "/api/tactics/replace",
+            post(replace_personal_tactic)
+                .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(
+                    app.tactics_pgn_receive(),
+                    receive_pgn,
+                )),
+        )
         .route("/api/tactics/packs", get(pack_index))
         .route("/api/tactics/packs/{theme}", get(pack_theme))
         .route("/api/tactics/packs/{theme}/{band}", get(pack_members))
@@ -1519,6 +1586,17 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
+        .route(
+            "/api/study/card-action",
+            post(study_card_action).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/study/marked", get(marked_cards))
+        .route(
+            "/api/openings/removal-preview",
+            get(preview_opening_removal),
+        )
+        .route("/api/study/marked/card", get(marked_card_detail))
+        .route("/api/study/card-notes", get(study_card_notes))
         .route("/api/study/opening-handoff", get(opening_handoff))
         .route("/api/study/opening-label", get(opening_label))
         .route("/api/study/game-departure", get(game_departure))

@@ -109,7 +109,7 @@ command!(
 
 command!(
     replace_opening_reply,
-    (crate::opening_reply_edit::ReplaceReply, bool),
+    (crate::opening_reply_job::ReplyCommand, bool),
     crate::opening_reply_job::Submission,
     |db, (input, available)| crate::opening_reply_job::submit(db, input, available)
 );

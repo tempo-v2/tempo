@@ -338,3 +338,13 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
 .line-review-table table { width: 100%; border-collapse: collapse; text-align: left; }
 .line-review-table :is(th, td) { padding: .4rem .55rem; border-bottom: 1px solid #c9d0c5; }
 .line-review-table td { white-space: nowrap; }
+
+.study-card-controls { margin-block-start: 1rem; }
+.card-annotation p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.card-annotation-board { width: min(100%, 32rem); }
+.card-annotation-editor { display: grid; gap: 1rem; }
+.card-annotation-editor textarea { display: block; width: 100%; margin-block: .25rem .75rem; }
+.marked-card-list { display: grid; gap: .5rem; padding-inline-start: 1.25rem; }
+@media (min-width: 55rem) {
+  .card-annotation-editor { grid-template-columns: minmax(18rem, 32rem) minmax(18rem, 1fr); }
+}

@@ -155,6 +155,30 @@ pub fn requeue_corrected_opening(
     save_repeat(db, card, None, now, offset)
 }
 
+/// Apply one eligibility change; order and lane publication recheck their basis.
+pub(crate) fn hold_card(
+    db: &Connection,
+    card: &str,
+    kind: &str,
+    until: Option<&str>,
+) -> Result<()> {
+    let changed = db.execute(
+        "INSERT INTO study_card_holds VALUES (?1,?2)
+         ON CONFLICT(card) DO UPDATE SET until_day=excluded.until_day
+         WHERE study_card_holds.until_day IS NOT NULL
+           AND (excluded.until_day IS NULL OR excluded.until_day>study_card_holds.until_day)",
+        (card, until),
+    )?;
+    if changed != 0 {
+        db.execute(
+            "UPDATE daily_clock SET coverage=coverage+1,
+             openings=openings+(?1='opening'),tactics=tactics+(?1='tactic') WHERE singleton=1",
+            [kind],
+        )?;
+    }
+    Ok(())
+}
+
 fn current(db: &Connection) -> Result<Option<Selected>> {
     let selected = db.query_row(
         "SELECT q.work,q.card_id,q.kind FROM queue_issued q CROSS JOIN prepared_queue p ON p.card_id=q.card_id

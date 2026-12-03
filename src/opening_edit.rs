@@ -38,6 +38,7 @@ impl std::error::Error for Rejected {}
 pub struct Locate {
     dataset: String,
     card: String,
+    version: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -84,6 +85,19 @@ pub fn locate(db: &mut Connection, input: Locate) -> Result<Located> {
     else {
         return Ok(Located::Unavailable);
     };
+    if let Some(version) = input.version {
+        let epoch: Option<i64> = tx
+            .query_row(
+                "SELECT epoch FROM current_opening_catalog_reply WHERE card=?1",
+                [&input.card],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if epoch.is_none_or(|epoch| crate::card_revision::opening_version(epoch, &reply) != version)
+        {
+            return Ok(Located::Unavailable);
+        }
+    }
     let Some(id) = tx
         .query_row(
             "SELECT live.id
@@ -401,7 +415,15 @@ mod tests {
             |row| row.get(0),
         )?;
         let dataset = db::dataset(&db)?;
-        let Located::Editable { id, ply, .. } = locate(&mut db, Locate { dataset, card })? else {
+        let Located::Editable { id, ply, .. } = locate(
+            &mut db,
+            Locate {
+                dataset,
+                card,
+                version: None,
+            },
+        )?
+        else {
             anyhow::bail!("A shared reply should open an editor");
         };
         assert_eq!(id, root.min(sibling));

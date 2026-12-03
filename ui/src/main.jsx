@@ -5,6 +5,8 @@ import "./style.css";
 import { Study } from "./study.jsx";
 import { Drill } from "./drill.jsx";
 import { StudyOpeningEditor } from "./edit_opening.jsx";
+import { MarkedCards } from "./marked_cards.jsx";
+import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
 import { Openings, Tactics } from "./library.jsx";
 import { Games } from "./games.jsx";
 import { Settings } from "./settings.jsx";
@@ -26,6 +28,7 @@ function App({ privateAccess }) {
   const openingPlayback = useOpeningPlayback(page);
   const pieceGlide = usePieceGlide();
   const [openingEdit, setOpeningEdit] = useState(null);
+  const [marked, setMarked] = useState(null);
   const [openingEdited, setOpeningEdited] = useState(null);
   const [openingTab,setOpeningTab] = useState("Library");
   const [captureOpener, setCaptureOpener] = useState(null);
@@ -55,7 +58,7 @@ function App({ privateAccess }) {
     setPage("Tactics");
   }
   function addOpening(route) { setCreateOpening(true); setOpeningTab("Library"); setDraft(route); setPage("Openings"); }
-  function editOpening(target) {
+  function editCard(target) {
     setOpeningEdited(null);
     setOpeningEdit(target);
   }
@@ -64,20 +67,28 @@ function App({ privateAccess }) {
     <header><div className="header-actions"><strong>Tempo</strong>
       <button className="primary" onClick={openCapture}>Capture</button>
     </div><nav aria-label="Main navigation">
-      {tabs.map((tab) => <button key={tab} onClick={() => { setPage(tab); setCreateOpening(false); setOpeningEdit(null); setOpeningEdited(null); }}
+      {tabs.map((tab) => <button key={tab} onClick={() => { setPage(tab); setCreateOpening(false); setOpeningEdit(null); setMarked(null); setOpeningEdited(null); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
       {page === "Drill" && <Drill overlayOpen={Boolean(captureOpener)} playbackDelayMs={openingPlayback.delay} />}
-      {page === "Study" && openingEdit && <StudyOpeningEditor target={openingEdit} sounds={sounds}
+      {page === "Study" && openingEdit?.kind === "opening" && <StudyOpeningEditor target={openingEdit} sounds={sounds}
         onCancel={() => setOpeningEdit(null)}
-        onPendingSave={() => { setOpeningEdit(null); setOpeningTab("Library"); setPage("Openings"); }}
+        onPendingSave={() => { setOpeningEdit(null); setMarked(null); setOpeningTab("Library"); setPage("Openings"); }}
         onSaved={line => {
-          setOpeningEdited({ ...openingEdit, requeued: line.requeued });
+          if (!marked) setOpeningEdited({ ...openingEdit, requeued: line.requeued });
           setOpeningEdit(null);
         }} />}
-      {page === "Study" && !openingEdit && <Study key={openingEdited ? "edited-return" : "study"}
-        onEditOpening={editOpening} openingEdited={openingEdited}
+      {page === "Study" && openingEdit?.kind === "tactic" && <PersonalTacticEditor target={openingEdit}
+        onBack={() => setOpeningEdit(null)} onSaved={() => { setOpeningEdit(null); }} />}
+      {page === "Study" && openingEdit?.kind === "delete_opening" && <DeleteOpeningCard target={openingEdit}
+        onBack={() => setOpeningEdit(null)} onSaved={() => setOpeningEdit(null)} />}
+      {page === "Study" && marked && !openingEdit && <MarkedCards dataset={marked}
+        onBack={() => setMarked(null)}
+        onEdit={detail => editCard({ ...detail.target, dataset: marked, kind: detail.kind })}
+        onDeleteOpening={detail => editCard({ ...detail.target, dataset: marked, kind: "delete_opening", title: detail.title })} />}
+      {page === "Study" && !openingEdit && !marked && <Study key={openingEdited ? "edited-return" : "study"}
+        onEditCard={editCard} onMarkedCards={setMarked} openingEdited={openingEdited}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         onAddOpening={() => addOpening(null)}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}
