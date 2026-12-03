@@ -21,6 +21,8 @@ execute and pass:
   the selected card.
 - Current remains available without optional Catalog name reads.
 - Opening issuance and recovery use the correct repertoire at a shared position.
+- A prepared opening remains issuable and gradable with oversized or unreadable legacy
+  card titles. Replay preserves the accepted receipt after reopening the database.
 - The real private router admits the owner to shared browser operations and
   denies invalid admission and host-only opening-miss operations.
 - Archive freshness and replay stay independent of Runner status and private acceptance facts.

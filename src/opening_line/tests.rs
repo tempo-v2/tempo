@@ -941,6 +941,103 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
 }
 
 #[test]
+fn prepared_opening_and_receipt_do_not_depend_on_card_titles() -> Result<()> {
+    use crate::{daily_store, queue_store, review};
+
+    for (title, movement, expected) in [
+        ("🧩".repeat(MAX_EXERCISE_BYTES / 4), "e2e4", "Good"),
+        (String::new(), "e2e4", "Good"),
+        ("Changed title".into(), "d2d4", "Again"),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("opening-display.sqlite3");
+        let mut db = db::Database::init(&database)?;
+        let now = chrono::Utc::now().timestamp();
+        catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Repertoire heading".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into()],
+                },
+            },
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        db.execute("UPDATE cards SET title=?1 WHERE kind='opening'", [&title])?;
+
+        // The broad compatibility views appear in some Queue statements.
+        // Deny a consumer's title projection, including any new direct read.
+        let deny_title = |event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                column_name: "title",
+                ..
+            } if event.accessor.is_none() => Authorization::Deny,
+            _ => Authorization::Allow,
+        };
+        if title.len() < MAX_EXERCISE_BYTES {
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(deny_title));
+        }
+        let dataset = db::dataset(&db)?;
+        let next = || study::Next {
+            dataset: Some(dataset.clone()),
+            after: None,
+        };
+        let issued = serde_json::to_value(review::next_at(&mut db, next(), now)?.unwrap())?;
+        assert_eq!(issued["opening"]["repertoire_label"], "Repertoire heading");
+        assert_eq!(issued["opening"]["role"], "teach");
+        assert_eq!(issued["title"], "");
+        let run = issued["opening"]["run"].as_i64().unwrap();
+        let exercise: String = db.query_row(
+            "SELECT exercise FROM opening_session_run WHERE id=?1",
+            [run],
+            |row| row.get(0),
+        )?;
+        assert!(
+            serde_json::from_str::<Value>(&exercise)?
+                .get("title")
+                .is_none()
+        );
+        // A retained run may still carry the old field.
+        db.execute(
+            "UPDATE opening_session_run SET exercise=json_set(exercise,'$.title','legacy title') WHERE id=?1",
+            [run],
+        )?;
+        let resumed = serde_json::to_value(review::next_at(&mut db, next(), now)?.unwrap())?;
+        assert_eq!(resumed, issued);
+
+        let command = || Command {
+            dataset: dataset.clone(),
+            run,
+            revision: 0,
+            action: json!({"kind":"play","movement":movement}),
+        };
+        let accepted = review::opening_command_at(&mut db, command(), now)?;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], expected);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM learning", [], |row| row
+                .get::<_, i64>(0))?,
+            1
+        );
+        drop(db);
+        let mut reopened = db::Database::open(&database)?;
+        reopened.authorizer(Some(deny_title));
+        let writes = reopened.total_changes();
+        assert_eq!(
+            review::opening_command_at(&mut reopened, command(), now)?,
+            accepted
+        );
+        assert_eq!(reopened.total_changes(), writes);
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_projected_labels_leave_opening_issuance_and_recovery_available() -> Result<()> {
     let mut f = Fixture::new()?;
     let cards = f.route(&["e2e4"])?;
