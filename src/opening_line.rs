@@ -580,6 +580,22 @@ pub fn disclosed_step(
     }))
 }
 
+pub(crate) fn mark_address(
+    db: &Connection,
+    run: i64,
+    revision: i64,
+) -> Result<Option<(String, String)>> {
+    let row = db.query_row(
+        "SELECT target, json_extract(exercise, '$.content[#-1].version'),
+                coalesce(json_extract(exercise, '$.content[#-1].epoch'),0)
+         FROM opening_session_run WHERE id=?1 AND ?2 BETWEEN 0 AND json_extract(state,'$.revision')",
+        (run, revision),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+    ).optional()?;
+    Ok(row
+        .map(|(card, answer, epoch)| (card, crate::card_revision::opening_version(epoch, &answer))))
+}
+
 pub(crate) fn targets_card(db: &Connection, card: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
@@ -654,6 +670,27 @@ pub(crate) fn guard_marked_detail(
     }
     let blind_prefix = run.state.phase == Phase::Prompt && run.state.role == Some(Role::Recall);
     Ok(blind_prefix.then_some(issued))
+}
+
+/// A whole authored route can include the answer to any active blind
+/// exercise in its repertoire. Authoring is explicit and keeps its own read.
+pub(crate) fn guard_authoring(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    now: i64,
+) -> Result<Option<crate::study::IssuedCard>> {
+    let related = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
+          WHERE c.singleton=1 AND r.day=?1 AND json_extract(r.exercise,'$.repertoire')=?2
+            AND json_extract(r.exercise,'$.color')=?3
+            AND json_extract(r.state,'$.phase') IN ('prompt','correction','accepted'))",
+        (learning::day_at(now)?, repertoire, color), |row| row.get::<_, bool>(0),
+    )?;
+    if !related {
+        return Ok(None);
+    }
+    Ok(card_controls(db, None, now)?.filter(|issued| !issued.shown))
 }
 
 pub(crate) fn close_card_controls(db: &Connection, run: i64) -> Result<()> {

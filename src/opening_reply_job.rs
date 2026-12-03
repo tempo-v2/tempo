@@ -1168,6 +1168,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("retained-reply-repair.sqlite3");
         let mut predecessor = Database::predecessor(&path, version)?;
+        Database::add_card_action_fixture(&predecessor)?;
         let original = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"]
             .map(String::from)
             .to_vec();
@@ -1252,6 +1253,7 @@ mod tests {
         assert_eq!(db::Database::version(&seed)?, version);
         queue_store::requeue_corrected_opening(&seed, &replacement, false, now)?;
         while !queue_store::seed_batch(&mut seed)? {}
+        Database::remove_card_action_fixture(&seed)?;
         drop(seed);
         drop(old);
         drop(writer);

@@ -1,3 +1,4 @@
+import { authorizeCardEditor } from "./study_card_actions.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, readView, readViewWithRetry, visibleRead } from "./api.js";
@@ -379,16 +380,27 @@ export function StudyOpeningEditor({ target, sounds, onCancel, onSaved, onPendin
       const line = await readViewWithRetry("openings/edit?" + qs, signal);
       if (!signal.aborted) setState(line);
     } catch (error) {
-      if (!signal.aborted) setState({ kind: "failed", message: error.message });
+      if (!signal.aborted) setState({ kind: "failed", message: error.message, code: error.code });
     }
   }), [target, load]);
+  async function unlock() {
+    setState(null);
+    try {
+      await authorizeCardEditor(target);
+      setLoad(load + 1);
+    } catch (error) {
+      setState({ kind: "failed", message: error.message, code: error.code });
+    }
+  }
   if (state?.kind === "editable") return <EditOpening line={state} initialPly={state.ply} saveLabel="Save and return to Study"
     sounds={sounds} onCancel={onCancel} onReload={onPendingSave} onSaved={onSaved} />;
   const message = !state ? "Loading the saved line…"
     : state.kind === "failed" ? state.message : "The saved line for this move is unavailable.";
   return <section aria-label="Edit repertoire line"><h1>Edit line</h1>
     <p role={state ? "alert" : "status"}>{message}</p>
-    {state?.kind === "failed" && <button onClick={() => { setState(null); setLoad(load + 1); }}>Retry</button>}
+    {state?.kind === "failed" && (state.code === "card_answer_hidden"
+      ? <button onClick={unlock}>End exercise and open editor</button>
+      : <button onClick={() => { setState(null); setLoad(load + 1); }}>Retry</button>)}
     <button onClick={onCancel}>Back to Study</button>
   </section>;
 }

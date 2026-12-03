@@ -36,9 +36,9 @@ impl std::error::Error for Rejected {}
 
 #[derive(Deserialize)]
 pub struct Locate {
-    dataset: String,
-    card: String,
-    version: Option<String>,
+    pub(crate) dataset: String,
+    pub(crate) card: String,
+    pub(crate) version: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -58,12 +58,11 @@ pub enum Located {
 }
 
 // This is an explicit authoring read. It has no access to Study's runs or attempts.
-pub fn locate(db: &mut Connection, input: Locate) -> Result<Located> {
+pub(crate) fn locate(tx: &Connection, input: Locate) -> Result<Located> {
     if input.dataset.len() > 64 || input.card.len() != 64 {
         return Ok(Located::Unavailable);
     }
-    let tx = db.transaction()?;
-    if db::dataset(&tx)? != input.dataset {
+    if db::dataset(tx)? != input.dataset {
         return Ok(Located::Unavailable);
     }
     let Some((position, repertoire, color, reply)) = tx
@@ -144,7 +143,7 @@ pub fn locate(db: &mut Connection, input: Locate) -> Result<Located> {
             return Ok(Located::Editable {
                 dataset: input.dataset,
                 id,
-                revision: opening_replacement::revision(&tx, &repertoire)?,
+                revision: opening_replacement::revision(tx, &repertoire)?,
                 name,
                 color,
                 route,

@@ -222,7 +222,9 @@ impl PreviewOpeningRemoval {
         crate::optional_read::read_until(
             crate::optional_read::Reader::OpeningRemovalPreview,
             self.0.clone(),
-            move |db, stopped| crate::opening_reply_edit::preview_removal(db, input, stopped),
+            move |db, stopped| {
+                crate::study_card_actions::preview_opening_removal(db, input, stopped)
+            },
         )
         .await
         .map(json_view)
@@ -1291,6 +1293,13 @@ impl MarkedCards {
 store_capability!(MarkedCardDetail, study_storage::Query<card_actions::DetailQuery, card_actions::Detail>, study_storage::marked_card_detail, database);
 impl MarkedCardDetail {
     pub(super) async fn read(&self, input: card_actions::DetailQuery) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(TacticForEdit, study_storage::Query<card_actions::TacticEditorQuery, card_actions::TacticEditor>, study_storage::tactic_editor, database);
+impl TacticForEdit {
+    pub(super) async fn read(&self, input: card_actions::TacticEditorQuery) -> ViewResult {
         self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }

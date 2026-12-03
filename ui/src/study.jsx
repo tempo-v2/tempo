@@ -607,10 +607,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       try {
         receipt = await deliverCardAction(saved);
       } catch (error) {
-        if (![400, 404, 409, 422].includes(error.status)) {
-          if (saved.action.kind !== "mark") throw error;
-          notify("Mark is still pending. Click Mark to retry.");
-        }
+        if (![400, 404, 409, 422].includes(error.status)) throw error;
       }
       if (!mounted.current) return;
       if (acceptCardAction(receipt, dataset)) return;
@@ -922,26 +919,55 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       onEditCard?.({ dataset, ...receipt.target, kind: receipt.card_kind });
       return true;
     }
-    if (receipt?.kind === "marked") notify("Added to Marked cards.");
     return false;
   }
+
+  const [marking, setMarking] = useState(false);
+  const [failedMark, setFailedMark] = useState(null);
+  const markDelivery = useRef(false);
+  async function markCard(requested) {
+    const dataset = requested?.dataset ?? recoveryBasis.current;
+    if (!dataset || markDelivery.current) return;
+    markDelivery.current = true;
+    setMarking(true);
+    let saved;
+    try {
+      saved = await pendingCardAction(dataset, "mark");
+      if (saved) await deliverCardAction(saved);
+      if (requested && JSON.stringify(saved?.action) !== JSON.stringify(requested.action)) {
+        saved = requested;
+        await deliverCardAction(requested);
+      }
+      if (mounted.current && dataset === recoveryBasis.current) {
+        setFailedMark(null);
+        if (saved) notify("Added to Marked cards.");
+      }
+    } catch (error) {
+      if (mounted.current && dataset === recoveryBasis.current) {
+        const retryable = ![400, 404, 409, 422].includes(error.status);
+        setFailedMark(retryable ? (saved ?? requested ?? null) : null);
+        notify(retryable ? "Mark is still pending. Study can continue." : error.message);
+      }
+    } finally {
+      markDelivery.current = false;
+      if (mounted.current) setMarking(false);
+    }
+  }
+
+  const recoverMark = useEffectEvent(() => { void markCard(null); });
+  useEffect(() => {
+    if (recoveryDataset) recoverMark();
+  }, [recoveryDataset]);
 
   function manageCard(kind) {
     if (!card) return;
     const dataset = card.dataset;
     const activity = activityAddress(card);
     let command = cardAction(dataset, { kind, activity, ...(kind === "edit" ? { confirm: false } : {}) });
+    if (kind === "mark") { void markCard(command); return; }
     void run(async () => {
       let receipt;
       try {
-        const saved = await pendingCardAction(dataset);
-        if (saved?.action?.kind === "mark") {
-          const marked = await deliverCardAction(saved);
-          if (kind === "mark" && JSON.stringify(saved.action.activity) === JSON.stringify(activity)) {
-            if (mounted.current) acceptCardAction(marked, dataset);
-            return;
-          }
-        }
         receipt = await deliverCardAction(command);
       } catch (error) {
         if (error.code === "stale_attempt" || error.code === "stale_card_version") {
@@ -963,7 +989,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const cardActions = unavailable => card && <div className="controls study-card-controls" aria-label="Card actions">
     <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
       onClick={() => manageCard("bury")}>Bury</button>
-    <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
+    <button disabled={unavailable || pending || marking || overlayOpen || Boolean(staleDataset || error)}
       onClick={() => manageCard("mark")}>Mark</button>
     {(card.opening || card.editable === true) &&
       <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
@@ -981,6 +1007,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</button>}
       </div>
     </div>
+    {failedMark && <div role="status">Mark is pending.{" "}
+      <button disabled={marking || overlayOpen} onClick={() => markCard(failedMark)}>Retry Mark</button>
+    </div>}
     {recoveryError && <div role="status">
       A saved Study command is still pending.{" "}
       <button disabled={pending || overlayOpen || Boolean(staleDataset)}

@@ -51,3 +51,9 @@ export function deliverCardAction(command) {
   void delivery.finally(() => deliveries.delete(command.request)).catch(() => {});
   return delivery;
 }
+
+export function authorizeCardEditor({ dataset, card, version }) {
+  return deliverCardAction(cardAction(dataset, {
+    kind: "open_authoring", target: { card, version }, confirm: true,
+  }));
+}

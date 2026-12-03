@@ -294,3 +294,13 @@ pub(crate) fn replace_tactic(
         apply: crate::study_card_actions::apply_tactic_edit,
     }
 }
+
+pub(crate) fn tactic_editor(
+    database: PathBuf,
+) -> Query<crate::study_card_actions::TacticEditorQuery, crate::study_card_actions::TacticEditor> {
+    Query {
+        database,
+        slot: optional_read::Reader::TacticForEdit,
+        read: crate::study_card_actions::tactic_editor,
+    }
+}

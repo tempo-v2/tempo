@@ -109,6 +109,24 @@ impl Database {
         Ok(db)
     }
 
+    /// Borrow the minimum current card-action schema when a migration test
+    /// seeds retained work through the current runtime.
+    #[cfg(test)]
+    pub(crate) fn add_card_action_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(STUDY_CARD_ACTIONS)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_card_action_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP TABLE study_card_holds; DROP TABLE study_card_marks;
+             DROP TABLE study_card_annotations; DROP TABLE study_card_action_receipts;
+             ALTER TABLE cards DROP COLUMN personal_editable;",
+        )?;
+        Ok(())
+    }
+
     fn create(path: &Path, version: i32) -> Result<Connection> {
         let db = Connection::open(path)?;
         Self::configure(&db)?;

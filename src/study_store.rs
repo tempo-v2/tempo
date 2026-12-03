@@ -76,6 +76,35 @@ pub(crate) fn state(db: &Connection) -> Result<Option<i64>> {
     Ok(db.query_row("SELECT active FROM study", [], |r| r.get(0))?)
 }
 
+pub(crate) fn mark_address(
+    db: &Connection,
+    attempt: i64,
+    play: Option<i64>,
+    step: Option<i64>,
+) -> Result<Option<(String, String)>> {
+    let row = db.query_row(
+        "SELECT a.card_id,a.issued_answers FROM attempts a WHERE a.id=?1 AND a.assessment_kind='review'
+         AND (EXISTS(SELECT 1 FROM study_work WHERE attempt=a.id) OR EXISTS(SELECT 1 FROM study WHERE active=a.id))",
+        [attempt], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    ).optional()?;
+    let Some((card, answers)) = row else {
+        return Ok(None);
+    };
+    let progress = crate::full_line_store::review_progress(db, attempt)?;
+    let version = match (progress, play, step) {
+        (Some(progress), Some(play), Some(step))
+            if play == progress.play && (0..=progress.step).contains(&step) =>
+        {
+            crate::card_revision::tactic_version(Some(&progress.version), "")
+        }
+        (None, None, None) => {
+            crate::card_revision::tactic_version(None, answers.as_deref().unwrap_or(""))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((card, version)))
+}
+
 pub(crate) fn targets_card(db: &Connection, card: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM study s JOIN attempts a ON a.id=s.active WHERE a.card_id=?1)",

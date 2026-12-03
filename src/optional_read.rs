@@ -78,11 +78,12 @@ pub enum Reader {
     MarkedCardDetail,
     StudyCardNotes,
     OpeningRemovalPreview,
+    TacticForEdit,
 }
 
 impl Reader {
     pub(super) fn slot(self) -> &'static Semaphore {
-        const LANES: usize = Reader::OpeningRemovalPreview as usize + 1;
+        const LANES: usize = Reader::TacticForEdit as usize + 1;
         static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
         &SLOTS[self as usize]
     }

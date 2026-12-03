@@ -901,13 +901,14 @@ mod tests {
                  VALUES('issued','tactic','Issued','white',?1,'issued',json_array('e2e4'))",
                 [&fen],
             )?;
-            test_day(&mut db)?;
             if predecessor.is_some() {
+                db::Database::add_card_action_fixture(&db)?;
                 // This test uses the current issuer to seed an older on-disk fixture.
                 db.execute_batch(
                     "ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
                 )?;
             }
+            test_day(&mut db)?;
             let issued = next(
                 &mut db,
                 Next {
@@ -920,6 +921,7 @@ mod tests {
                 db.execute_batch(
                     "ALTER TABLE opening_session_run DROP COLUMN issued_repertoire_label;",
                 )?;
+                db::Database::remove_card_action_fixture(&db)?;
             }
             let day: String = db.query_row(
                 "SELECT current_day FROM daily_clock WHERE singleton=1",

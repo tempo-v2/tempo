@@ -915,6 +915,13 @@ async fn marked_card_detail(
     api.read(query).await
 }
 
+async fn tactic_for_edit(
+    State(api): State<application::TacticForEdit>,
+    Query(query): Query<study_card_actions::TacticEditorQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
 async fn study_card_notes(
     State(api): State<application::StudyCardNotes>,
     Query(query): Query<study_card_actions::FeedbackQuery>,
@@ -1597,6 +1604,7 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route("/api/study/marked/card", get(marked_card_detail))
         .route("/api/study/card-notes", get(study_card_notes))
+        .route("/api/tactics/edit", get(tactic_for_edit))
         .route("/api/study/opening-handoff", get(opening_handoff))
         .route("/api/study/opening-label", get(opening_label))
         .route("/api/study/game-departure", get(game_departure))

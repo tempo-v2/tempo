@@ -4,7 +4,7 @@ import { pendingCardAction } from "./answer-journal.js";
 import { AnnotationBoard } from "./marked_cards.jsx";
 import { position } from "./board.jsx";
 import { deliverLineEdit, retryLineEditCleanup, useLineEditStatus, usePendingLineEdit } from "./edit_opening.jsx";
-import { cardAction, deliverCardAction } from "./study_card_actions.js";
+import { authorizeCardEditor, cardAction, deliverCardAction } from "./study_card_actions.js";
 
 export function PersonalTacticEditor({ target, onBack, onSaved }) {
   const [detail, setDetail] = useState(null);
@@ -34,7 +34,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
           setPgn(action.pgn);
           return;
         }
-        const view = await readView("study/marked/card?" + query, signal);
+        const view = await readView("tactics/edit?" + query, signal);
         const game = position(view.route);
         if (!signal.aborted) {
           setDetail(view);
@@ -42,7 +42,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
           setPgn(game.pgn());
         }
       } catch (error) {
-        if (!signal.aborted) setIssue(error.message);
+        if (!signal.aborted) setIssue(error);
       }
     });
   }, [target, reload]);
@@ -61,9 +61,23 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
       if (mounted.current) onSaved();
     } catch (error) {
       if (mounted.current) {
-        setIssue(error.message);
+        setIssue(error);
         if ([400, 404, 409, 422].includes(error.status)) setAttempt(null);
       }
+    } finally {
+      busy.current = false;
+      if (mounted.current) setPending(false);
+    }
+  }
+  async function unlock() {
+    if (busy.current) return;
+    busy.current = true;
+    setPending(true);
+    try {
+      await authorizeCardEditor(target);
+      if (mounted.current) { setIssue(null); setReload(value => value + 1); }
+    } catch (error) {
+      if (mounted.current) setIssue(error);
     } finally {
       busy.current = false;
       if (mounted.current) setPending(false);
@@ -72,9 +86,9 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
   return <section aria-label="Edit personal puzzle">
     <h1>Edit puzzle</h1>
     {detail && <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={[]} />}
-    {issue && <p role="alert">{issue} {!detail && !attempt && <button onClick={() => {
-      setIssue(null); setReload(value => value + 1);
-    }}>Retry load</button>}</p>}
+    {issue && <p role="alert">{issue.message} {!detail && !attempt && (issue.code === "card_answer_hidden"
+      ? <button disabled={pending} onClick={unlock}>End exercise and open editor</button>
+      : <button onClick={() => { setIssue(null); setReload(value => value + 1); }}>Retry load</button>)}</p>}
     {!detail && !attempt && !issue && <p role="status">Loading puzzle…</p>}
     {(detail || attempt || pgn) && <form onSubmit={save}>
       <label>Name <input value={name} maxLength={160} required disabled={pending || Boolean(attempt)}
@@ -112,13 +126,13 @@ export function DeleteOpeningCard({ target, onBack, onSaved }) {
         const result = await readView("openings/removal-preview?" + query, signal);
         if (!signal.aborted) setPreview(result);
       } catch (error) {
-        if (!signal.aborted) setIssue(error.message);
+        if (!signal.aborted) setIssue(error);
       }
     });
   }, [target, entry, reload]);
   const checking = useLineEditStatus(entry, {
-    onSaved, onRead: setIssue,
-    onRejected: error => { setAttempt(null); setPreview(null); setIssue(error.message); },
+    onSaved, onRead: message => setIssue(message || null),
+    onRejected: error => { setAttempt(null); setPreview(null); setIssue(error); },
     onMissing: () => setIssue("The removal has no status yet. Retry the saved request."),
   });
   async function remove() {
@@ -136,7 +150,7 @@ export function DeleteOpeningCard({ target, onBack, onSaved }) {
       if (mounted.current && result.kind === "removed") onSaved();
     } catch (error) {
       if (mounted.current) {
-        setIssue(error.message);
+        setIssue(error);
         if (["stale_opening_edit", "invalid_opening_edit"].includes(error.code)) {
           setAttempt(null);
           setPreview(null);
@@ -147,11 +161,25 @@ export function DeleteOpeningCard({ target, onBack, onSaved }) {
       if (mounted.current) setPending(false);
     }
   }
+  async function unlock() {
+    if (busy.current) return;
+    busy.current = true;
+    setPending(true);
+    try {
+      await authorizeCardEditor(target);
+      if (mounted.current) { setIssue(null); setReload(value => value + 1); }
+    } catch (error) {
+      if (mounted.current) setIssue(error);
+    } finally {
+      busy.current = false;
+      if (mounted.current) setPending(false);
+    }
+  }
   return <section aria-label="Delete opening card">
     <h1>Delete opening card</h1>
-    {issue && <p role="alert">{issue} {!entry && <button onClick={() => {
-      setIssue(null); setReload(value => value + 1);
-    }}>Reload preview</button>}</p>}
+    {issue && <p role="alert">{issue.message ?? issue} {!entry && (issue.code === "card_answer_hidden"
+      ? <button disabled={pending} onClick={unlock}>End exercise and open preview</button>
+      : <button onClick={() => { setIssue(null); setReload(value => value + 1); }}>Reload preview</button>)}</p>}
     {!preview && !issue && !entry && <p role="status">Preparing repertoire preview…</p>}
     {preview && <>
       <p>{preview.affected.length} saved {preview.affected.length === 1 ? "line" : "lines"} affected.

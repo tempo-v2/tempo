@@ -32,7 +32,7 @@ query!(
     opening_edit::Locate,
     opening_edit::Located,
     OpeningForEdit,
-    opening_edit::locate
+    crate::study_card_actions::locate_opening
 );
 query!(
     opening_edit_status,

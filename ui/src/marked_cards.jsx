@@ -27,7 +27,8 @@ export function AnnotationBoard({ route, color, ply, onPly, shapes }) {
 export function CardAnnotations({ annotation }) {
   const [ply, setPly] = useState(0);
   if (!annotation) return null;
-  const { notes, route } = annotation;
+  const { route, saved_notes } = annotation;
+  const { notes } = saved_notes;
   if (!notes.explanation && !notes.annotation && !notes.shapes.length) return null;
   return <section aria-label="Card notes" className="card-annotation">
     {notes.explanation && <p>{notes.explanation}</p>}
@@ -69,8 +70,8 @@ export function useCardFeedback(card, available) {
 }
 
 function NoteEditor({ detail, submit, disabled }) {
-  const [notes, setNotes] = useState(detail.notes);
-  const [revision, setRevision] = useState(detail.revision);
+  const [notes, setNotes] = useState(detail.saved_notes.notes);
+  const [revision, setRevision] = useState(detail.saved_notes.revision);
   const [ply, setPly] = useState(0);
   const [orig, setOrig] = useState("e2");
   const [dest, setDest] = useState("");
@@ -257,7 +258,9 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
     {selected && !selected.current && <p>This version is no longer in Study.</p>}
     {detail && <>
       <h2>{detail.title || "Study card"}</h2>
-      <NoteEditor key={detail.target.version} detail={detail} submit={submit} disabled={pending || Boolean(issue && retry.current)} />
+      {detail.saved_notes ? <NoteEditor key={detail.target.version} detail={detail} submit={submit}
+        disabled={pending || Boolean(issue && retry.current)} />
+        : <p role="status">Saved notes are unavailable. You can still edit or remove the card.</p>}
     </>}
     {selected && <div className="controls">
       {detail?.editable && <button disabled={pending} onClick={() => onEdit(detail)}>Edit moves</button>}

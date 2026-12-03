@@ -63,6 +63,10 @@ pub(crate) enum Action {
         mark: i64,
         confirm: bool,
     },
+    OpenAuthoring {
+        target: CardKey,
+        confirm: bool,
+    },
     Done {
         mark: i64,
     },
@@ -222,6 +226,51 @@ fn require_version(db: &Connection, target: &CardKey) -> Result<Item> {
         .ok_or(Rejected::Stale.into())
 }
 
+fn blind_authoring(db: &Connection, target: &CardKey, now: i64) -> Result<Option<IssuedCard>> {
+    let item = require_version(db, target)?;
+    ensure!(item.kind == "opening", Rejected::Unavailable);
+    let (repertoire, color) =
+        catalog::opening_authoring_scope(db, &target.card)?.ok_or(Rejected::Stale)?;
+    opening_line::guard_authoring(db, &repertoire, &color, now)
+}
+
+pub(crate) fn locate_opening(
+    db: &mut Connection,
+    input: crate::opening_edit::Locate,
+) -> Result<crate::opening_edit::Located> {
+    let tx = db.transaction()?;
+    if let Some(version) = &input.version {
+        study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
+        let target = CardKey {
+            card: input.card.clone(),
+            version: version.clone(),
+        };
+        ensure!(
+            blind_authoring(&tx, &target, chrono::Utc::now().timestamp())?.is_none(),
+            Rejected::Blind
+        );
+    }
+    crate::opening_edit::locate(&tx, input)
+}
+
+pub(crate) fn preview_opening_removal(
+    db: &mut Connection,
+    input: crate::opening_reply_edit::RemoveQuery,
+    stopped: &dyn Fn() -> bool,
+) -> Result<crate::opening_reply_edit::RemovalPreview> {
+    let tx = db.transaction()?;
+    study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
+    let target = CardKey {
+        card: input.card.clone(),
+        version: input.version.clone(),
+    };
+    ensure!(
+        blind_authoring(&tx, &target, chrono::Utc::now().timestamp())?.is_none(),
+        Rejected::Blind
+    );
+    crate::opening_reply_edit::preview_removal(&tx, input, stopped)
+}
+
 fn validate_identity(db: &Connection, dataset: &str, request: &str) -> Result<()> {
     ensure!(
         dataset.len() <= 128
@@ -268,9 +317,19 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
     }
     let reply = match &command.action {
         Action::Mark { activity } => {
-            let issued = current(&tx, Some(activity), now)?.ok_or(Conflict::Attempt)?;
-            let target = address(&issued);
-            study_marks::mark(&tx, &target.card, &target.version)?;
+            let target = match activity {
+                ActivityAddress::Opening { run, revision } => {
+                    opening_line::mark_address(&tx, *run, *revision)?
+                }
+                ActivityAddress::Tactic {
+                    attempt,
+                    play,
+                    step,
+                    ..
+                } => study_store::mark_address(&tx, *attempt, *play, *step)?,
+            };
+            let (card, version) = target.ok_or(Conflict::Attempt)?;
+            study_marks::mark(&tx, &card, &version)?;
             Receipt::Marked
         }
         Action::Bury { activity } => {
@@ -298,6 +357,20 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
             let target = marked_target(&tx, *mark)?.ok_or(Rejected::Stale)?;
             require_version(&tx, &target)?;
             if let Some(issued) = blind_card(&tx, &target.card, now)? {
+                ensure!(*confirm, Rejected::Blind);
+                close(&tx, &issued, now)?;
+            }
+            Receipt::Review
+        }
+        Action::OpenAuthoring { target, confirm } => {
+            let item = require_version(&tx, target)?;
+            ensure!(item.editable, Rejected::Unavailable);
+            let blind = if item.kind == "opening" {
+                blind_authoring(&tx, target, now)?
+            } else {
+                blind_card(&tx, &target.card, now)?
+            };
+            if let Some(issued) = blind {
                 ensure!(*confirm, Rejected::Blind);
                 close(&tx, &issued, now)?;
             }
@@ -462,8 +535,7 @@ pub(crate) struct Detail {
     #[serde(flatten)]
     item: Item,
     route: chess::Route,
-    #[serde(flatten)]
-    notes: SavedNotes,
+    saved_notes: Option<SavedNotes>,
 }
 
 pub(crate) fn detail(db: &mut Connection, query: DetailQuery) -> Result<Detail> {
@@ -481,8 +553,48 @@ pub(crate) fn detail(db: &mut Connection, query: DetailQuery) -> Result<Detail> 
     );
     let item = require_version(&tx, &target)?;
     let route = route_for(&tx, &item)?;
-    let notes = read_notes(&tx, &target)?;
-    Ok(Detail { item, route, notes })
+    let saved_notes = read_notes(&tx, &target).ok();
+    Ok(Detail {
+        item,
+        route,
+        saved_notes,
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TacticEditorQuery {
+    dataset: String,
+    card: String,
+    version: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TacticEditor {
+    title: String,
+    route: chess::Route,
+}
+
+pub(crate) fn tactic_editor(db: &mut Connection, query: TacticEditorQuery) -> Result<TacticEditor> {
+    let tx = db.transaction()?;
+    study::check_dataset(Some(&query.dataset), &db::dataset(&tx)?)?;
+    let target = CardKey {
+        card: query.card,
+        version: query.version,
+    };
+    let item = require_version(&tx, &target)?;
+    ensure!(
+        item.kind == "tactic" && item.editable,
+        Rejected::Unavailable
+    );
+    ensure!(
+        blind_card(&tx, &target.card, chrono::Utc::now().timestamp())?.is_none(),
+        Rejected::Blind
+    );
+    let route = route_for(&tx, &item)?;
+    Ok(TacticEditor {
+        title: item.title,
+        route,
+    })
 }
 
 fn route_for(db: &Connection, item: &Item) -> Result<chess::Route> {
@@ -529,7 +641,11 @@ pub(crate) fn feedback(db: &mut Connection, query: FeedbackQuery) -> Result<Opti
         return Ok(None);
     };
     let route = route_for(&tx, &item)?;
-    Ok(Some(Detail { item, route, notes }))
+    Ok(Some(Detail {
+        item,
+        route,
+        saved_notes: Some(notes),
+    }))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -720,6 +836,22 @@ mod tests {
             serde_json::to_string(&replayed)?
         );
         assert_eq!(db.total_changes(), 0);
+        let late_mark = intent(
+            &db,
+            2,
+            Action::Mark {
+                activity: issued.address,
+            },
+        )?;
+        assert!(matches!(
+            apply_at(&mut db, late_mark, now)?,
+            Receipt::Marked
+        ));
+        assert_eq!(
+            db.query_row("SELECT card FROM study_card_marks", [], |row| row
+                .get::<_, String>(0))?,
+            "a"
+        );
         prepare(&mut db, now)?;
         assert_eq!(queue_store::counts(&db, now)?.unwrap()["reviews"], 1);
         let other = next(&mut db, now)?.expect("other due card");
@@ -873,6 +1005,30 @@ mod tests {
             .downcast::<Rejected>()?,
             Rejected::Blind
         ));
+        let open = crate::opening_edit::Locate {
+            dataset: dataset.clone(),
+            card: prefix.card.clone(),
+            version: Some(prefix.version.clone()),
+        };
+        assert!(matches!(
+            locate_opening(&mut db, open)
+                .err()
+                .unwrap()
+                .downcast::<Rejected>()?,
+            Rejected::Blind
+        ));
+        let remove = crate::opening_reply_edit::RemoveQuery {
+            dataset: dataset.clone(),
+            card: prefix.card,
+            version: prefix.version,
+        };
+        assert!(matches!(
+            preview_opening_removal(&mut db, remove, &|| false)
+                .err()
+                .unwrap()
+                .downcast::<Rejected>()?,
+            Rejected::Blind
+        ));
         let ActivityAddress::Opening { run, revision } = issued.address else {
             unreachable!()
         };
@@ -911,8 +1067,14 @@ mod tests {
         ));
         assert!(current(&db, None, now)?.is_none());
         let saved = detail(&mut db, query())?;
-        assert_eq!(saved.notes.notes.shapes[0].orig, "g1");
-        assert_eq!(saved.notes.notes.explanation, "Nf3 attacks e5");
+        assert_eq!(
+            saved.saved_notes.as_ref().unwrap().notes.shapes[0].orig,
+            "g1"
+        );
+        assert_eq!(
+            saved.saved_notes.unwrap().notes.explanation,
+            "Nf3 attacks e5"
+        );
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM attempts WHERE result IS NOT NULL",
@@ -921,6 +1083,54 @@ mod tests {
             )?,
             0
         );
+        Ok(())
+    }
+    #[test]
+    fn personal_tactic_editor_uses_published_moves_even_if_annotations_are_invalid() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("personal-edit.sqlite3"))?;
+        let original = chess::Route {
+            fen: chess::fen(&chess::position("")?),
+            moves: vec!["e2e4".into()],
+        };
+        let tx = db.transaction()?;
+        let puzzle = catalog::apply_authored_tactic(
+            &tx,
+            &catalog::prepare_tactic(catalog::TacticInput {
+                name: "Personal capture",
+                route: &original,
+                answers: &original.moves,
+                source: None,
+            })?,
+            Some("https://lichess.org/training/test"),
+        )?;
+        let target = metadata(&tx, &puzzle.id)?.unwrap().target;
+        tx.execute(
+            "INSERT INTO study_card_annotations VALUES (?1,?2,1,'incomplete')",
+            (&target.card, &target.version),
+        )?;
+        tx.commit()?;
+        let dataset = db::dataset(&db)?;
+        let editor = tactic_editor(
+            &mut db,
+            TacticEditorQuery {
+                dataset: dataset.clone(),
+                card: target.card.clone(),
+                version: target.version.clone(),
+            },
+        )?;
+        assert_eq!(editor.route, original);
+        let detail = detail(
+            &mut db,
+            DetailQuery {
+                dataset,
+                card: Some(target.card),
+                version: Some(target.version),
+                mark: None,
+            },
+        )?;
+        assert!(detail.saved_notes.is_none());
+        assert!(detail.item.editable);
         Ok(())
     }
 }

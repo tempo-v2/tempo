@@ -1369,6 +1369,19 @@ pub(crate) fn retire_authored_tactic(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn opening_authoring_scope(
+    db: &Connection,
+    card: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(db
+        .query_row(
+            "SELECT repertoire_id,color FROM active_cards WHERE id=?1 AND kind='opening'",
+            [card],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 pub(crate) struct CardEditorBasis {
     pub kind: String,
     pub title: String,

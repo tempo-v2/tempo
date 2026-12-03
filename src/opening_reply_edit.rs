@@ -80,7 +80,7 @@ pub(crate) struct RemovalPreview {
 }
 
 pub(crate) fn preview_removal(
-    db: &mut Connection,
+    db: &Connection,
     input: RemoveQuery,
     stopped: &dyn Fn() -> bool,
 ) -> Result<RemovalPreview> {
@@ -150,7 +150,8 @@ impl RemoveReply {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<ReplyEditPlan> {
         self.validate()?;
-        let plan = prepare_removal(db, &self.dataset, &self.card, check)?;
+        let tx = db.unchecked_transaction()?;
+        let plan = prepare_removal(&tx, &self.dataset, &self.card, check)?;
         ensure!(removal_basis(&plan) == self.preview, Rejected::Stale);
         Ok(plan)
     }
@@ -166,9 +167,8 @@ fn prepare_removal(
         dataset.len() <= 64 && is_token(card),
         Rejected::Invalid("Invalid opening card.".into())
     );
-    let tx = db.unchecked_transaction()?;
-    ensure!(db::dataset(&tx)? == dataset, Rejected::OtherDataset);
-    let (repertoire, color, position, answers): (String, String, String, String) = tx.query_row(
+    ensure!(db::dataset(db)? == dataset, Rejected::OtherDataset);
+    let (repertoire, color, position, answers): (String, String, String, String)  = db.query_row(
         "SELECT repertoire_id,color,position_id,answers FROM active_cards WHERE id=?1 AND kind='opening'",
         [card], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional()?.ok_or(Rejected::Stale)?;
@@ -176,7 +176,7 @@ fn prepare_removal(
     let movement = answers.into_iter().next().ok_or(Rejected::Stale)?;
     let old = Reply { position, movement };
     ensure!(old.card(&repertoire) == card, Rejected::Stale);
-    prepare_change(&tx, repertoire, color, old, None, check)
+    prepare_change(db, repertoire, color, old, None, check)
 }
 
 struct SavedLine {
