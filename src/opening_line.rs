@@ -193,6 +193,38 @@ pub(crate) struct PassContent {
     pub targets: Vec<(usize, String)>,
 }
 
+struct SingletonContext {
+    answer_version: String,
+    epoch: i64,
+    text: Option<String>,
+}
+
+fn singleton_context(db: &Connection, card: &str) -> Result<Option<SingletonContext>> {
+    // Use the published context when present, even if it exceeds the budget.
+    // Applying octet_length to the view's COALESCE would materialize its input.
+    db.query_row(
+        "SELECT c.answer_version,m.epoch,
+             CASE WHEN m.context IS NULL THEN
+                       CASE WHEN octet_length(c.context)<=?2 THEN c.context END
+                  WHEN octet_length(m.context)<=?2 THEN m.context END
+         FROM active_cards a
+         CROSS JOIN cards c ON c.id=a.id
+         CROSS JOIN opening_catalog_head h ON (h.repertoire,h.color)=(coalesce(c.repertoire_id,''),c.color)
+         CROSS JOIN opening_catalog_reply m ON (m.repertoire,m.color,m.generation,m.card)=(h.repertoire,h.color,h.generation,c.id)
+         WHERE a.id=?1 AND a.kind='opening'",
+        (card, MAX_CONTEXT_BYTES),
+        |r| {
+            Ok(SingletonContext {
+                answer_version: r.get(0)?,
+                epoch: r.get(1)?,
+                text: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 fn hydrate(
     db: &Connection,
     card: &str,
@@ -232,14 +264,8 @@ fn hydrate(
         let terminal = route.moves.pop().ok_or(ContextUnavailable)?;
         (route, Some(terminal), pass.version.clone())
     } else {
-        let context: String = db
-            .query_row(
-                "SELECT context FROM active_cards WHERE id=?1 AND kind='opening'
-                 AND length(CAST(context AS BLOB))<=?2",
-                (card, MAX_CONTEXT_BYTES),
-                |row| row.get(0),
-            )
-            .optional()?
+        let context = singleton_context(db, card)?
+            .and_then(|context| context.text)
             .ok_or(ContextUnavailable)?;
         let route = serde_json::from_str(&context).context(ContextUnavailable)?;
         (route, None, chess::id(&[&context]))
@@ -862,25 +888,12 @@ fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
         .last()
         .and_then(Option::as_ref)
         .expect("target content");
-    let row = db
-        .query_row(
-            "SELECT c.answer_version,c.context,
-                (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id)
-             FROM active_cards c WHERE c.id=?1 AND c.kind='opening'",
-            [&run.target],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    if !row.is_some_and(|(version, context, epoch)| {
-        version == target.version
-            && epoch == target.epoch
-            && context.is_some_and(|context| chess::id(&[&context]) == run.exercise.context_version)
+    if !singleton_context(db, &run.target)?.is_some_and(|context| {
+        context.answer_version == target.version
+            && context.epoch == target.epoch
+            && context
+                .text
+                .is_some_and(|text| chess::id(&[&text]) == run.exercise.context_version)
     }) {
         return Ok(false);
     }
