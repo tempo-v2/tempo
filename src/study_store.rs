@@ -14,7 +14,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
     let row = db
         .query_row(
             "SELECT a.id,c.kind,CASE WHEN c.title_after_answer=0 THEN c.title ELSE '' END,
-                 c.color,c.fen,a.result,a.submission
+                 c.color,c.fen,a.result,a.submission,c.personal_editable
          FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id",
             [],
             |r| {
@@ -26,60 +26,177 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
+                    r.get::<_, bool>(7)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(attempt, kind, title, color, fen, result, submission)| {
-        // Openings have exactly one consumer: the contextual opening exercise.
-        ensure!(kind == "tactic", Conflict::Attempt);
-        let activity = if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
-            Activity::FullLine {
-                result: (),
-                puzzle: crate::full_line_store::resume(db, play)?,
-            }
-        } else {
-            Activity::SingleAnswer {
-                result: result
-                    .as_deref()
-                    .map(|saved| {
-                        accepted_view(
-                            db,
-                            attempt,
-                            serde_json::from_str(saved)?,
-                            &fen,
-                            submission.as_deref(),
-                        )
-                    })
-                    .transpose()?,
-            }
-        };
-        Ok(Review {
-            attempt,
-            dataset: crate::db::dataset(db)?,
-            kind,
-            title,
-            color,
-            legal: chess::legal(&chess::position(&fen)?),
-            fen,
-            activity,
-        })
-    })
+    row.map(
+        |(attempt, kind, title, color, fen, result, submission, editable)| {
+            // Openings have exactly one consumer: the contextual opening exercise.
+            ensure!(kind == "tactic", Conflict::Attempt);
+            let activity = if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
+                Activity::FullLine {
+                    result: (),
+                    puzzle: crate::full_line_store::resume(db, play)?,
+                }
+            } else {
+                Activity::SingleAnswer {
+                    result: result
+                        .as_deref()
+                        .map(|saved| {
+                            accepted_view(
+                                db,
+                                attempt,
+                                serde_json::from_str(saved)?,
+                                &fen,
+                                submission.as_deref(),
+                            )
+                        })
+                        .transpose()?,
+                }
+            };
+            Ok(Review {
+                attempt,
+                dataset: crate::db::dataset(db)?,
+                kind,
+                title,
+                color,
+                legal: chess::legal(&chess::position(&fen)?),
+                fen,
+                activity,
+                editable,
+                study_day: crate::learning::day_at(chrono::Utc::now().timestamp())?,
+            })
+        },
+    )
     .transpose()
 }
 
 /// Project only the catalog address of an accepted ordinary tactic review.
 pub(crate) fn answered_tactic(db: &Connection, attempt: i64) -> Result<Option<String>> {
-    Ok(db.query_row(
-        "SELECT a.card_id FROM attempts a JOIN cards c ON c.id=a.card_id
+    Ok(db
+        .query_row(
+            "SELECT a.card_id FROM attempts a JOIN cards c ON c.id=a.card_id
          WHERE a.id=?1 AND a.assessment_kind='review' AND a.result IS NOT NULL AND c.kind='tactic'",
-        [attempt],
-        |row| row.get(0),
-    ).optional()?)
+            [attempt],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 pub(crate) fn state(db: &Connection) -> Result<Option<i64>> {
     Ok(db.query_row("SELECT active FROM study", [], |r| r.get(0))?)
+}
+
+pub(crate) fn mark_address(
+    db: &Connection,
+    attempt: i64,
+    play: Option<i64>,
+    step: Option<i64>,
+) -> Result<Option<(String, String)>> {
+    let row = db.query_row(
+        "SELECT a.card_id,a.issued_answers FROM attempts a WHERE a.id=?1 AND a.assessment_kind='review'
+         AND (EXISTS(SELECT 1 FROM study_work WHERE attempt=a.id) OR EXISTS(SELECT 1 FROM study WHERE active=a.id))",
+        [attempt], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    ).optional()?;
+    let Some((card, answers)) = row else {
+        return Ok(None);
+    };
+    let progress = crate::full_line_store::review_progress(db, attempt)?;
+    let version = match (progress, play, step) {
+        (Some(progress), Some(play), Some(step))
+            if play == progress.play && (0..=progress.step).contains(&step) =>
+        {
+            crate::card_revision::tactic_version(Some(&progress.version), "")
+        }
+        (None, None, None) => {
+            crate::card_revision::tactic_version(None, answers.as_deref().unwrap_or(""))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((card, version)))
+}
+
+pub(crate) fn targets_card(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM study s JOIN attempts a ON a.id=s.active WHERE a.card_id=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn card_controls(db: &Connection) -> Result<Option<crate::study::IssuedCard>> {
+    use crate::card_revision::tactic_version;
+    use crate::study::{ActivityAddress, IssuedCard};
+    let row = db
+        .query_row(
+            "SELECT a.id,a.card_id,a.result IS NOT NULL,a.issued_answers
+         FROM study s JOIN attempts a ON a.id=s.active",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((attempt, card, accepted, answers)) = row else {
+        return Ok(None);
+    };
+    let progress = crate::full_line_store::review_progress(db, attempt)?;
+    let shown = accepted || progress.as_ref().is_some_and(|progress| progress.finished);
+    Ok(Some(IssuedCard {
+        address: ActivityAddress::Tactic {
+            attempt,
+            play: progress.as_ref().map(|p| p.play),
+            step: progress.as_ref().map(|p| p.step),
+            answered: shown,
+        },
+        card,
+        version: tactic_version(
+            progress.as_ref().map(|p| p.version.as_str()),
+            answers.as_deref().unwrap_or(""),
+        ),
+        kind: "tactic",
+        shown,
+        work: work(db, attempt)?,
+        opening_day: None,
+    }))
+}
+
+pub(crate) fn blind_position(
+    db: &Connection,
+) -> Result<Option<(crate::study::ActivityAddress, String)>> {
+    let Some(issued) = card_controls(db)?.filter(|issued| !issued.shown) else {
+        return Ok(None);
+    };
+    let crate::study::ActivityAddress::Tactic { play, attempt, .. } = issued.address else {
+        return Ok(None);
+    };
+    let position = if let Some(play) = play {
+        let issued = crate::full_line_store::load(db, play)?;
+        chess::board_at(&issued.route, issued.ply)?
+    } else {
+        let fen: String = db.query_row(
+            "SELECT c.fen FROM attempts a JOIN cards c ON c.id=a.card_id WHERE a.id=?1",
+            [attempt],
+            |row| row.get(0),
+        )?;
+        chess::position(&fen)?
+    };
+    Ok(Some((issued.address, chess::position_id(&position))))
+}
+
+pub(crate) fn close_card_controls(db: &Connection, attempt: i64) -> Result<()> {
+    ensure!(
+        db.execute("UPDATE study SET active=NULL WHERE active=?1", [attempt])? == 1,
+        Conflict::Attempt
+    );
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,13 +240,7 @@ pub(crate) fn close_repair_attempt(
     attempt: Option<&ActiveRepairAttempt>,
 ) -> Result<()> {
     if let Some(attempt) = attempt {
-        ensure!(
-            db.execute(
-                "UPDATE study SET active=NULL WHERE active=?1",
-                [attempt.attempt]
-            )? == 1,
-            Conflict::Attempt
-        );
+        close_card_controls(db, attempt.attempt)?;
     }
     Ok(())
 }

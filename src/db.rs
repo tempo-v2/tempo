@@ -4,7 +4,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 57;
+pub(crate) const SCHEMA: i32 = 58;
+const STUDY_CARD_ACTIONS: &str = include_str!("study_card_actions.sql");
 const GAME_ARCHIVE_BASIS: &str = include_str!("game_archive_basis.sql");
 const APPROVED_OPENING_EDITS: &str = include_str!("approved_opening_edits.sql");
 const STUDY_ANSWER_ARCHIVE: &str = include_str!("study_answer_archive.sql");
@@ -79,7 +80,10 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn predecessor(path: &Path, version: i32) -> Result<Connection> {
-        ensure!((34..57).contains(&version), "Unsupported test predecessor");
+        ensure!(
+            (34..SCHEMA).contains(&version),
+            "Unsupported test predecessor"
+        );
         let db = Self::create(path, version)?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
@@ -103,6 +107,24 @@ impl Database {
             )?;
         }
         Ok(db)
+    }
+
+    /// Borrow the minimum current card-action schema when a migration test
+    /// seeds retained work through the current runtime.
+    #[cfg(test)]
+    pub(crate) fn add_card_action_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(STUDY_CARD_ACTIONS)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_card_action_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP TABLE study_card_holds; DROP TABLE study_card_marks;
+             DROP TABLE study_card_annotations; DROP TABLE study_card_action_receipts;
+             ALTER TABLE cards DROP COLUMN personal_editable;",
+        )?;
+        Ok(())
     }
 
     fn create(path: &Path, version: i32) -> Result<Connection> {
@@ -220,6 +242,9 @@ impl Database {
         if version >= 57 {
             db.execute_batch(include_str!("fork_solutions.sql"))?;
         }
+        if version >= 58 {
+            db.execute_batch(STUDY_CARD_ACTIONS)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -258,7 +283,9 @@ impl Database {
             if version < 13 {
                 tx.execute_batch(include_str!("lichess_start_revision.sql"))?;
             }
-            tx.execute_batch(include_str!("fork_solutions.sql"))?;
+            if version < 57 {
+                tx.execute_batch(include_str!("fork_solutions.sql"))?;
+            }
             if version < 14 {
                 tx.execute_batch(include_str!("card_availability.sql"))?;
                 tx.execute_batch(include_str!("tactic_qualification.sql"))?;
@@ -403,7 +430,10 @@ impl Database {
             if version < 56 {
                 tx.execute_batch(include_str!("position_notes.sql"))?;
             }
-            crate::capture_publication::upgrade_fork_solutions(&tx)?;
+            if version < 57 {
+                crate::capture_publication::upgrade_fork_solutions(&tx)?;
+            }
+            tx.execute_batch(STUDY_CARD_ACTIONS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -494,6 +524,7 @@ impl Database {
         tx.execute_batch(GAME_ARCHIVE_BASIS)?;
         tx.execute_batch(include_str!("position_notes.sql"))?;
         crate::capture_publication::upgrade_fork_solutions(&tx)?;
+        tx.execute_batch(STUDY_CARD_ACTIONS)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

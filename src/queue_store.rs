@@ -77,7 +77,13 @@ pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
 /// charges, or reserves other targets to fill a speculative repeat deck.
 /// The saved draw counts subsequent real target selections, not context moves.
 pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Result<RepeatOutcome> {
-    if !can_repeat(db, card)? {
+    if !can_repeat(db, card)?
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
+            [card],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
         return Ok(RepeatOutcome::None);
     }
     if let Some(obligation) = db
@@ -153,6 +159,30 @@ pub fn requeue_corrected_opening(
         0
     };
     save_repeat(db, card, None, now, offset)
+}
+
+/// Apply one eligibility change; order and lane publication recheck their basis.
+pub(crate) fn hold_card(
+    db: &Connection,
+    card: &str,
+    kind: &str,
+    until: Option<&str>,
+) -> Result<()> {
+    let changed = db.execute(
+        "INSERT INTO study_card_holds VALUES (?1,?2)
+         ON CONFLICT(card) DO UPDATE SET until_day=excluded.until_day
+         WHERE study_card_holds.until_day IS NOT NULL
+           AND (excluded.until_day IS NULL OR excluded.until_day>study_card_holds.until_day)",
+        (card, until),
+    )?;
+    if changed != 0 {
+        db.execute(
+            "UPDATE daily_clock SET coverage=coverage+1,
+             openings=openings+(?1='opening'),tactics=tactics+(?1='tactic') WHERE singleton=1",
+            [kind],
+        )?;
+    }
+    Ok(())
 }
 
 fn current(db: &Connection) -> Result<Option<Selected>> {

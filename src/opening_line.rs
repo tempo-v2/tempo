@@ -65,8 +65,6 @@ pub struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub edit_card: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub arrival: Option<chess::Route>,
 }
 
@@ -473,15 +471,6 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
     let guide = (state.phase == Phase::Correction
         || state.phase == Phase::Prompt && matches!(state.role, Some(Role::Teach | Role::Show)))
     .then(|| step.movement.clone());
-    // Expose the authored reply reference only when its answer is already shown.
-    let edit_card = (state.phase == Phase::Correction
-        || state.phase == Phase::Prompt && state.role == Some(Role::Teach))
-    .then(|| {
-        run.exercise.content[state.index]
-            .as_ref()
-            .map(|content| content.card.clone())
-    })
-    .flatten();
     let feedback = state.feedback.as_ref().map(|f| Feedback {
         before: f.before.clone(),
         moves: f.moves.clone(),
@@ -493,6 +482,8 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
         attempt: run.id,
         dataset: db::dataset(db)?,
         kind: "opening".into(),
+        editable: true,
+        study_day: run.day,
         title: run.exercise.title,
         color: run.exercise.color,
         fen: chess::fen(&board),
@@ -514,7 +505,6 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
                 feedback,
                 assessment: run.assessment,
                 guide,
-                edit_card,
                 arrival,
             },
         },
@@ -589,6 +579,114 @@ pub fn disclosed_step(
             fact.version.clone(),
         )
     }))
+}
+
+pub(crate) fn mark_address(
+    db: &Connection,
+    run: i64,
+    revision: i64,
+) -> Result<Option<(String, String)>> {
+    let row = db.query_row(
+        "SELECT target, json_extract(exercise, '$.content[#-1].version'),
+                coalesce(json_extract(exercise, '$.content[#-1].epoch'),0)
+         FROM opening_session_run WHERE id=?1 AND ?2 BETWEEN 0 AND json_extract(state,'$.revision')",
+        (run, revision),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+    ).optional()?;
+    Ok(row
+        .map(|(card, answer, epoch)| (card, crate::card_revision::opening_version(epoch, &answer))))
+}
+
+/// The final issued decision is the card being managed, even during its lead-in.
+pub(crate) fn card_controls(
+    db: &Connection,
+    expected: Option<(i64, i64)>,
+    now: i64,
+) -> Result<Option<crate::study::IssuedCard>> {
+    let Some(run) = load(db, false)? else {
+        return Ok(None);
+    };
+    if expected.is_some_and(|address| address != (run.id, run.state.revision)) {
+        return Err(Conflict::Attempt.into());
+    }
+    let target = run
+        .exercise
+        .content
+        .last()
+        .and_then(Option::as_ref)
+        .ok_or(Conflict::Attempt)?;
+    let shown = run.state.index + 1 == run.exercise.steps.len()
+        && (matches!(
+            run.state.phase,
+            Phase::Correction | Phase::Accepted | Phase::Complete
+        ) || run.state.phase == Phase::Prompt && run.state.role == Some(Role::Teach))
+        && run.day == learning::day_at(now)?;
+    Ok(Some(crate::study::IssuedCard {
+        address: crate::study::ActivityAddress::Opening {
+            run: run.id,
+            revision: run.state.revision,
+        },
+        card: target.card.clone(),
+        version: crate::card_revision::opening_version(target.epoch, &target.version),
+        kind: "opening",
+        shown,
+        work: (!run.settled).then_some(run.work),
+        opening_day: Some(run.day),
+    }))
+}
+
+/// Positions whose replies are still hidden in the addressed issued exercise.
+pub(crate) fn blind_positions(
+    db: &Connection,
+    now: i64,
+) -> Result<Option<(crate::study::ActivityAddress, Vec<String>)>> {
+    let Some(run) = load(db, false)? else {
+        return Ok(None);
+    };
+    if run.day != learning::day_at(now)?
+        || matches!(
+            run.state.phase,
+            Phase::Changed | Phase::Closed | Phase::Complete
+        )
+    {
+        return Ok(None);
+    }
+    let target_shown = run.state.index + 1 == run.exercise.steps.len()
+        && (matches!(run.state.phase, Phase::Correction | Phase::Accepted)
+            || run.state.phase == Phase::Prompt && run.state.role == Some(Role::Teach));
+    let mut positions = Vec::new();
+    if !target_shown && let Some(Some(target)) = run.exercise.content.last() {
+        positions.push(target.position.clone());
+    }
+    if run.state.phase == Phase::Prompt
+        && run.state.role == Some(Role::Recall)
+        && let Some(Some(prefix)) = run.exercise.content.get(run.state.index)
+    {
+        positions.push(prefix.position.clone());
+    }
+    Ok((!positions.is_empty()).then_some((
+        crate::study::ActivityAddress::Opening {
+            run: run.id,
+            revision: run.state.revision,
+        },
+        positions,
+    )))
+}
+
+pub(crate) fn close_card_controls(db: &Connection, run: i64) -> Result<()> {
+    let mut issued = load(db, false)?
+        .filter(|issued| issued.id == run)
+        .ok_or(Conflict::Attempt)?;
+    issued
+        .state
+        .apply(&issued.exercise.steps, &Action::Leave, false)
+        .map_err(|_| Conflict::Attempt)?;
+    db.execute(
+        "UPDATE opening_session_run SET state=?2,settled=1 WHERE id=?1",
+        (run, serde_json::to_string(&issued.state)?),
+    )?;
+    db.execute("DELETE FROM opening_session_current WHERE run=?1", [run])?;
+    Ok(())
 }
 
 pub fn current(db: &Connection) -> Result<Option<Review>> {

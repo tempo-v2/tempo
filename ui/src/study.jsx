@@ -1,3 +1,6 @@
+import { activityAddress, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
+import { pendingCardAction } from "./answer-journal.js";
+import { CardAnnotations, useCardFeedback } from "./marked_cards.jsx";
 import {
   decodeOpeningLine, deliverOpeningAction, finishOpeningHandoff, openingActionDelivery, OpeningLineBoard,
   settledOpeningLeave,
@@ -260,7 +263,7 @@ async function readCurrent(signal) {
   }
 }
 
-export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditOpening, openingEdited }) {
+export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited }) {
   const { notify, dismiss } = useNotifications();
   const [card, setCard] = useState(null);
   const [lastTactic, setLastTactic] = useState(null);
@@ -616,6 +619,23 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   async function resumeStudy() {
     const active = await loadCurrent();
     if (!mounted.current) return;
+    const dataset = active?.dataset ?? await refreshDataset();
+    const saved = await pendingCardAction(dataset).catch(() => null);
+    if (!mounted.current) return;
+    if (saved) {
+      let receipt;
+      try {
+        receipt = await deliverCardAction(saved);
+      } catch (error) {
+        if (!cardActionRejected(error, saved.action.kind)) throw error;
+      }
+      if (!mounted.current) return;
+      if (acceptCardAction(receipt, dataset)) return;
+      if (active) {
+        await refreshOpening();
+        return;
+      }
+    }
     if (active) {
       await adoptView(active);
       if (returningFromEdit(active) && shownCard.current === active) {
@@ -624,7 +644,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       return;
     }
     showCard(null);
-    const dataset = await refreshDataset();
     if (!mounted.current) return;
     // The accepted Leave handoff uses this same dataset-fenced Next envelope.
     // Current can be empty even while a local journal transaction is unavailable.
@@ -908,6 +927,95 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     }
   }
 
+  function acceptCardAction(receipt, dataset) {
+    if (dataset !== recoveryBasis.current) return false;
+    if (receipt?.kind === "buried") {
+      showCard(null);
+      notify("Buried until the next Study day.");
+      setQueuedNext({ after: null, dataset });
+      return true;
+    }
+    if (receipt?.kind === "editor") {
+      onEditCard?.({ dataset, ...receipt.target, kind: receipt.card_kind });
+      return true;
+    }
+    return false;
+  }
+
+  const [marking, setMarking] = useState(false);
+  const [failedMark, setFailedMark] = useState(null);
+  const markDelivery = useRef(false);
+  async function markCard(requested) {
+    const dataset = requested?.dataset ?? recoveryBasis.current;
+    if (!dataset || markDelivery.current) return;
+    markDelivery.current = true;
+    setMarking(true);
+    let saved;
+    try {
+      saved = await pendingCardAction(dataset, "mark");
+      if (saved) await deliverCardAction(saved);
+      if (requested && JSON.stringify(saved?.action) !== JSON.stringify(requested.action)) {
+        saved = requested;
+        await deliverCardAction(requested);
+      }
+      if (mounted.current && dataset === recoveryBasis.current) {
+        setFailedMark(null);
+        if (saved) notify("Added to Marked cards.");
+      }
+    } catch (error) {
+      if (mounted.current && dataset === recoveryBasis.current) {
+        const retryable = !cardActionRejected(error);
+        setFailedMark(retryable ? (saved ?? requested ?? null) : null);
+        notify(retryable ? "Mark is still pending. Study can continue." : error.message);
+      }
+    } finally {
+      markDelivery.current = false;
+      if (mounted.current) setMarking(false);
+    }
+  }
+
+  const recoverMark = useEffectEvent(() => { void markCard(null); });
+  useEffect(() => {
+    if (recoveryDataset) recoverMark();
+  }, [recoveryDataset]);
+
+  function manageCard(kind) {
+    if (!card) return;
+    const dataset = card.dataset;
+    const activity = activityAddress(card);
+    let command = cardAction(dataset, { kind, activity, ...(kind === "edit" ? { confirm: false } : kind === "bury" ? { day: card.study_day } : {}) });
+    if (kind === "mark") { void markCard(command); return; }
+    void run(async () => {
+      let receipt;
+      try {
+        receipt = await deliverCardAction(command);
+      } catch (error) {
+        if (["stale_attempt", "stale_card_version", "stale_study_day"].includes(error.code)) {
+          await refreshOpening();
+          return;
+        }
+        if (error.code !== "card_answer_hidden") throw error;
+        if (!window.confirm("Editing reveals the answer. End this exercise without grading unanswered moves and open the editor?")) return;
+        command = cardAction(dataset, { kind, activity, confirm: true });
+        receipt = await deliverCardAction(command);
+      }
+      if (mounted.current) acceptCardAction(receipt, dataset);
+    });
+  }
+
+  const cardFeedback = useCardFeedback(card, !overlayOpen);
+  const annotations = cardFeedback && <CardAnnotations
+    key={cardFeedback.target.version} annotation={cardFeedback} />;
+  const cardActions = unavailable => card && <div className="controls study-card-controls" aria-label="Card actions">
+    <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
+      onClick={() => manageCard("bury")}>Bury</button>
+    <button disabled={unavailable || pending || marking || overlayOpen || Boolean(staleDataset || error)}
+      onClick={() => manageCard("mark")}>Mark</button>
+    {(card.opening || card.editable === true) &&
+      <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
+        onClick={() => manageCard("edit")}>Edit</button>}
+  </div>;
+
   useEffect(() => {
     if (!lastTactic) return;
     // This optional lookup follows a settled result. It can outlive Next and
@@ -938,8 +1046,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         {confirmedCounts && <span>{formatStudyCount(confirmedCounts.new)} new · {formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>}
         {!editedReturn.current && <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset}
           ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
+        {onMarkedCards && <button disabled={pending || overlayOpen || !recoveryDataset}
+          onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</button>}
       </div>
     </div>
+    {failedMark && <div role="status">Mark is pending.{" "}
+      <button disabled={marking || overlayOpen} onClick={() => markCard(failedMark)}>Retry Mark</button>
+    </div>}
     {noteButton && !showingTacticResult && <div className="controls">{noteButton}</div>}
     {recoveryError && <div role="status">
       A saved Study command is still pending.{" "}
@@ -958,15 +1071,16 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     blocked={pending || Boolean(staleDataset || error)}
     overlay={studyCovered} nextButton={nextButton}
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
-    onEdit={onEditOpening && (() => onEditOpening({ dataset: card.dataset, card: card.opening.edit_card }))}
+    cardActions={cardActions}
     send={action => run(() => applyOpeningAction(card, action))}>
     {error && <div role="alert">{error.message} {retryControl}</div>}
+    {annotations}
   </OpeningLineBoard>);
   if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds}
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
     onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}
-    heading={heading}
+    heading={heading} cardActions={cardActions}
     onSolved={() => {
       if (card.puzzle.payoff) {
         noticeId.current = notify(payoffDescription(card.puzzle.solution).payoff, openingConfirmationMs);
@@ -978,6 +1092,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
         disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}</>}>
     {error && <div role={preparingNext ? "status" : "alert"}>{error.message} {retryControl}</div>}
+    {annotations}
   </PuzzleBoard>);
 
   const feedback = card?.result && answerPresentation(card.fen, card.result.answers, card.result.display_move);
@@ -1018,6 +1133,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </ExerciseFeedback> : <div className="controls">
         <button disabled={pending || Boolean(error || staleDataset)} onClick={() => answer(null)}>Reveal answer</button>
       </div>}
+      {cardActions(Boolean(awaitingResult))}
+      {annotations}
     </>}
   </ExerciseLayout>);
 }

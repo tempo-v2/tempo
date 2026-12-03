@@ -15,6 +15,10 @@ export async function api(path, data, signal, { requireJson = data === undefined
     error.status = response.status;
     error.code = body?.code;
     error.verification = body?.verification;
+    if (error.code === "card_answer_hidden") {
+      error.activity = body?.activity;
+      error.authorization = body?.authorization;
+    }
     if (error.code === "opening_reply_conflict") error.replies = body.replies;
     throw error;
   }

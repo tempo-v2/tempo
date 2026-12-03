@@ -1,6 +1,7 @@
 mod application;
 mod book_miss;
 mod capture_publication;
+mod card_revision;
 mod catalog;
 mod chess;
 mod coverage;
@@ -34,6 +35,7 @@ mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
 mod opening_line;
+mod study_marks;
 use opening_study as opening_session;
 mod opening_miss;
 mod opening_playback;
@@ -54,6 +56,7 @@ mod repertoire_similarity;
 mod review;
 mod scanner;
 mod study;
+mod study_card_actions;
 mod study_store;
 mod tactic_audit;
 mod tactic_capture;
@@ -96,6 +99,23 @@ type ApiResult = std::result::Result<Json<Value>, ApiError>;
 struct ApiError(anyhow::Error);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(error) = self.0.downcast_ref::<study_card_actions::Rejected>() {
+            let (activity, authorization) = match error {
+                study_card_actions::Rejected::Blind(activity, token) => {
+                    (Some(activity), token.as_deref())
+                }
+                _ => (None, None),
+            };
+            let status = match error {
+                study_card_actions::Rejected::Invalid => StatusCode::BAD_REQUEST,
+                _ => StatusCode::CONFLICT,
+            };
+            return (
+                status,
+                Json(json!({"code":error.code(),"error":error.to_string(),"activity":activity,"authorization":authorization})),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<position_notes::Error>() {
             let (status, code) = match error {
                 position_notes::Error::Invalid => (StatusCode::BAD_REQUEST, "note_invalid"),
@@ -475,6 +495,13 @@ async fn edit_opening(
     api.edit_opening(input).await
 }
 
+async fn preview_opening_removal(
+    State(api): State<application::PreviewOpeningRemoval>,
+    Query(input): Query<opening_reply_edit::RemoveQuery>,
+) -> ViewResult {
+    api.read(input).await
+}
+
 async fn opening_edit_status(
     State(api): State<application::OpeningEditStatus>,
     Query(input): Query<opening_reply_job::Lookup>,
@@ -691,6 +718,31 @@ async fn cancel_opening_priority(
     Json(query): Json<opening_miss::DatasetQuery>,
 ) -> ApiResult {
     api.cancel_opening_priority(goal, query).await
+}
+
+async fn replace_personal_tactic(
+    State(api): State<application::ReplacePersonalTactic>,
+    Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
+    Json(input): Json<study_card_actions::TacticEdit>,
+) -> ApiResult {
+    api.replace(input, deadline - tactic_import::DELIVERY_TIME)
+        .await
+        .map_err(|error| match error.0.downcast::<tactic_import::Rejection>() {
+            Ok(rejection) => {
+                use tactic_import::Verdict::*;
+                let reason = match rejection.verdict {
+                    InvalidSolution => "The replacement PGN is invalid.",
+                    SetupMismatch => "The replacement must begin with the solver’s move.",
+                    Inconclusive => "Tempo could not verify the replacement solution.",
+                    Unavailable => "Puzzle verification is temporarily unavailable. Retry the saved change.",
+                    Verified => unreachable!("verified is not a rejection"),
+                };
+                ApiError(tactic_import::Rejection {
+                    verdict: rejection.verdict, reason: reason.to_owned(), proposed: None, current: None,
+                }.into())
+            }
+            Err(other) => ApiError(other),
+        })
 }
 
 async fn save_pgn_capture(
@@ -910,6 +962,41 @@ async fn opening_handoff(
         api.read(step).await.into_response(),
     )
 }
+async fn study_card_action(
+    State(api): State<application::StudyCardAction>,
+    Json(input): Json<study_card_actions::Command>,
+) -> ApiResult {
+    api.apply(input).await
+}
+
+async fn marked_cards(
+    State(api): State<application::MarkedCards>,
+    Query(query): Query<study_card_actions::PageQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
+async fn marked_card_detail(
+    State(api): State<application::MarkedCardDetail>,
+    Query(query): Query<study_card_actions::DetailQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
+async fn tactic_for_edit(
+    State(api): State<application::TacticForEdit>,
+    Query(query): Query<study_card_actions::TacticEditorQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
+async fn study_card_notes(
+    State(api): State<application::StudyCardNotes>,
+    Query(query): Query<study_card_actions::FeedbackQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
 async fn game_departure(
     State(api): State<application::GameDeparture>,
     Query(step): Query<opening_line::StepQuery>,
@@ -1557,6 +1644,15 @@ fn browser_routes(app: &App) -> Router<App> {
                     receive_pgn,
                 )),
         )
+        .route(
+            "/api/tactics/replace",
+            post(replace_personal_tactic)
+                .layer(DefaultBodyLimit::max(TACTIC_PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(
+                    app.tactics_pgn_receive(),
+                    receive_pgn,
+                )),
+        )
         .route("/api/tactics/packs", get(pack_index))
         .route("/api/tactics/packs/{theme}", get(pack_theme))
         .route("/api/tactics/packs/{theme}/{band}", get(pack_members))
@@ -1565,6 +1661,18 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
+        .route(
+            "/api/study/card-action",
+            post(study_card_action).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/study/marked", get(marked_cards))
+        .route(
+            "/api/openings/removal-preview",
+            get(preview_opening_removal),
+        )
+        .route("/api/study/marked/card", get(marked_card_detail))
+        .route("/api/study/card-notes", get(study_card_notes))
+        .route("/api/tactics/edit", get(tactic_for_edit))
         .route("/api/study/opening-handoff", get(opening_handoff))
         .route("/api/study/opening-label", get(opening_label))
         .route("/api/study/game-departure", get(game_departure))
@@ -1945,6 +2053,226 @@ mod preview_tests {
 
     // These HTTP tests share the process-wide preview permit.
     static TACTIC_PREVIEW_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("direct-opening-edit.sqlite3");
+        let db = Database::init(&database)?;
+        let line = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Starting line".into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into(), "e7e5".into(), "g1f3".into()],
+                },
+                start_at: 0,
+            },
+            None,
+        )?;
+        let dataset = db::dataset(&db)?;
+        let revision = opening_replacement::revision(&db, &line)?;
+        let new_moves = json!(["e2e4", "e7e6", "g1f3"]);
+        let command = |family: &str, moves: &Value| {
+            chess::id(&[
+                family,
+                &dataset,
+                &line,
+                &revision.to_string(),
+                &moves.to_string(),
+            ])
+        };
+        let historical = [
+            (
+                json!(["d2d4"]),
+                json!({"id":"retained-line","revision":revision,"requeued":2}),
+            ),
+            (
+                json!(["g1f3"]),
+                json!({"id":"early-line","revision":revision}),
+            ),
+        ];
+        for (moves, receipt) in &historical {
+            opening_replacement::record_receipt(
+                &db,
+                &command("saved-line-edit-v1", moves),
+                receipt,
+            )?;
+        }
+        let app = Arc::new(Runtime::new(
+            database.clone(),
+            writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+            let url = format!("http://127.0.0.1:{port}/api/openings/edit");
+            let post = |body: &Value| client.post(&url).json(body).send();
+            let edit = json!({"kind":"edit_route","dataset":dataset,"line_id":line,"revision":revision,"moves":new_moves});
+            let first: Value = post(&edit).await?.error_for_status()?.json().await?;
+            assert_eq!(first["kind"], "route_edited");
+            assert_eq!(first["repertoire"], json!({"id":line,"color":"white"}));
+            assert_eq!(post(&edit).await?.error_for_status()?.json::<Value>().await?, first);
+            for (moves, receipt) in &historical {
+                let old = json!({"dataset":dataset,"line_id":line,"revision":revision,"moves":moves});
+                assert_eq!(post(&old).await?.error_for_status()?.text().await?, receipt.to_string());
+            }
+
+            let saved = Database::read(&database)?;
+            assert_eq!(opening_replacement::receipt(&saved, &command("saved-line-route-edit-v2", &new_moves))?, Some(json!({
+                "id":first["id"],"revision":first["revision"],"requeued":0,
+            })));
+            assert_eq!(saved.query_row("SELECT count(*) FROM gap_save_receipt", [], |row| row.get::<_, usize>(0))?, 3);
+            Ok(())
+        }.await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn personal_tactic_rename_preserves_learning_and_replays_without_engine() -> Result<()> {
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("personal-tactic-rename.sqlite3");
+        let mut db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let route = chess::Route {
+            fen: chess::fen(&chess::position("")?),
+            moves: vec!["e2e4".into()],
+        };
+        let tx = db.transaction()?;
+        let puzzle = catalog::apply_authored_tactic(
+            &tx,
+            &catalog::prepare_tactic(catalog::TacticInput {
+                name: "Original",
+                route: &route,
+                answers: &route.moves,
+                source: None,
+            })?,
+            None,
+        )?;
+        tactic_capture::bind_solution(&tx, &puzzle)?;
+        let published = full_line_store::published_version(&tx, &puzzle.id)?.unwrap();
+        let version = card_revision::tactic_version(Some(&published), "");
+        study_marks::mark(&tx, &puzzle.id, &version)?;
+        tx.execute("INSERT INTO learning VALUES (?1,1,5,10,20)", [&puzzle.id])?;
+        study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+        tx.commit()?;
+
+        let app = Arc::new(Runtime::new(
+            database.clone(),
+            writer::Writer::start(db, None)?,
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let url = format!("http://127.0.0.1:{port}/api/tactics/replace");
+            let post = |body: &Value| client.post(&url).json(body).send();
+            let input = json!({
+                "dataset":dataset,"request":"80101c99-a004-48b3-8063-60d14daf1a01",
+                "name":"  New title  ","pgn":"1. e4 *",
+                "target":{"card":puzzle.id,"version":version},
+            });
+            let mut other = input.clone();
+            other["pgn"] = json!("1. d4 *");
+            let matching = post(&input).await?;
+            let different = post(&other).await?;
+            assert_eq!(matching.status(), StatusCode::CONFLICT);
+            assert_eq!(different.status(), matching.status());
+            let blind = matching.json::<Value>().await?;
+            assert_eq!(blind["code"], "card_answer_hidden");
+            assert_eq!(different.json::<Value>().await?, blind);
+            client
+                .post(format!("http://127.0.0.1:{port}/api/study/card-action"))
+                .json(&json!({
+                    "dataset":dataset,"request":"80101c99-a004-48b3-8063-60d14daf1a04",
+                    "action":{"kind":"open_authoring","target":input["target"],
+                        "activity":blind["activity"],"authorization":blind["authorization"]},
+                }))
+                .send()
+                .await?
+                .error_for_status()?;
+            let first = post(&input)
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(first, json!({"kind":"renamed","target":input["target"]}));
+            let replay = post(&input)
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(replay, first);
+
+            let mut stale = input.clone();
+            stale["request"] = json!("80101c99-a004-48b3-8063-60d14daf1a02");
+            stale["target"]["version"] = json!("puzzle:old");
+            stale["name"] = json!("Stale name");
+            let response = post(&stale).await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.json::<Value>().await?["code"],
+                "stale_card_version"
+            );
+
+            let mut changed = input.clone();
+            changed["request"] = json!("80101c99-a004-48b3-8063-60d14daf1a03");
+            changed["pgn"] = json!("1. e4 (1. d4) *");
+            assert_eq!(
+                post(&changed).await?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+
+            let db = Database::read(&database)?;
+            assert_eq!(catalog::tactics(&db, "")?[0].name, "New title");
+            assert_eq!(
+                catalog::card_editor_basis(&db, &puzzle.id)?.unwrap().title,
+                "New title"
+            );
+            assert_eq!(
+                full_line_store::published_version(&db, &puzzle.id)?,
+                Some(published)
+            );
+            assert_eq!(
+                db.query_row("SELECT card,version FROM study_card_marks", [], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?,
+                (puzzle.id.clone(), version)
+            );
+            assert_eq!(
+                db.query_row("SELECT card_id,due_at FROM learning", [], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?,
+                (puzzle.id, 20)
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM study_card_action_receipts",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                2
+            );
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
 
     #[tokio::test]
     async fn study_current_and_opening_label_have_independent_admission() -> Result<()> {

@@ -185,3 +185,74 @@ preserves the original saved commands.
 
 Use the affected Rust receipt, selection and migration tests and JavaScript
 unit tests. Check layout and audio manually when those behaviors change.
+
+## Card actions and marked review
+
+**Bury**, **Mark**, and **Edit** address the scheduled card. An opening lead-in
+can display a different reply without changing that address. Study validates
+the issued run and revision or attempt, play, step and answer state. Card
+titles, source labels and Queue selection provenance have no authority.
+
+Bury binds the displayed local Study day before it closes presentation and releases its opaque lease without grading
+unanswered work. Queue records a hold through the end of the server-local
+Study day. The hold filters the prepared order, pending work, due and new
+lanes and Add more. It invalidates the original build basis and preserves
+the existing Learning schedule, pending obligations and introduction
+commitments. Normal planning restores eligibility the next day. Counts inspect at most 10,001 candidates in each review window and report preparing when truncation and holds make the summary incomplete. A buried
+reply can remain part of another exercise's authored opening context.
+
+Mark records the exact issued content revision and keeps the current exercise
+open. Repeated Mark commands share the same list entry. Done clears the mark.
+Annotations survive Done and bind to the archived content revision. Card annotations and the existing shared game-position notes keep their own saved identities and editors. The
+marked list uses newest-first keyset pages of up to 30 entries with opaque
+list addresses. Card detail loads one addressed published route. Each card
+can hold 4 KiB of explanation, 4 KiB of annotation text and 32 arrows or square
+highlights associated with exact route positions. Study requests this optional
+projection separately. The server returns notes and markings only for the
+matching issued revision after its scheduled answer is shown. A failed read
+leaves Study available and creates no accepted effect.
+
+Opening the editor or reviewing a marked card that would disclose the active
+scheduled answer or the visible blind opening prefix, including the same
+position in another repertoire, requires confirmation and closes that
+exercise before the answer is delivered. Confirmation binds the requested
+view, exact authored version, dataset and issued activity revision. Study
+keeps previous accepted moves and assessments. The existing Openings editor
+opens at the scheduled card.
+
+Personal tactic edits check current blind positions during preparation and
+again inside the writer transaction before applying changes. Replacement
+and removal also check the exact active attempt they would close. If the
+command would disclose a blind answer or close an unanswered target attempt,
+the writer returns `card_answer_hidden` with the addressed activity and
+authorization token before any write. The user can authorize ending that
+exact exercise, then retry the same saved command. A later blind attempt
+requires its own confirmation.
+
+Catalog saves a title-only change for the same published route and retains
+the card identity, version, mark, annotations and Learning. The title change
+is independent of the authored-PGN verifier. Move replacements use that
+verifier and the current publication and retirement contracts. An explicit
+replacement moves the mark and prior annotations stay with their original
+revision. Explicit captures, including a puzzle saved from a Lichess URL,
+are personal copies. Game-generated puzzles and provider packs are supplied
+content. Catalog publishes the editor capability with the card independently
+of annotations. Supplied tactic removal is permanent Queue eligibility state.
+
+Card actions use the existing writer, its eight waiting admissions and
+two-second claim deadline. Ordinary actions have a 16 KiB body and one
+addressed card, one active exercise, and one receipt. Notes and list views
+use separate immediately admitted physical slots, zero lock wait, a 250 ms
+whole-operation deadline, a two-million-step SQL cap and the existing 2 MiB
+response limit. Tactic replacement uses the existing 1 MiB authored-PGN input
+limit, verifier admission and deadline and the 128-row publication budget.
+Commands journal their immutable request before delivery and clear it after
+the matching receipt. Bury confirms the calendar day after the submitted
+Study day. An annotation save confirms the revision immediately after the
+submitted revision. A staged repertoire reply replacement confirms a changed
+line and a one-step revision change. Direct route edits confirm a changed line
+and an advanced revision. Current direct route edits use `route_edited`.
+Receipt replay creates no additional effects. After Bury acceptance, retry
+uses Next if delivery of the new exercise is interrupted. Visibility and
+unmount cancel disposable reads. Pending commands remain recoverable by
+their own identity when a view closes.

@@ -1194,6 +1194,7 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("db");
             let mut db = Database::predecessor(&path, 56)?;
+            Database::add_card_action_fixture(&db)?;
             let (work, evidence) = unproved_fork_fixture(&db)?;
             let plan = catalog::prepare_tactic(catalog::TacticInput {
                 name: "Earlier fork",
@@ -1249,6 +1250,7 @@ mod tests {
                 )?,
                 1
             );
+            Database::remove_card_action_fixture(&db)?;
             drop(db);
 
             Database::migrate_games(&path)?;
@@ -1312,7 +1314,9 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("db");
             let mut db = if retained {
-                Database::predecessor(&path, 56)?
+                let db = Database::predecessor(&path, 56)?;
+                Database::add_card_action_fixture(&db)?;
+                db
             } else {
                 Database::init(&path)?
             };
@@ -1372,6 +1376,7 @@ mod tests {
                  WHERE game_id=?1 AND ply=?2",
                 params![work.game, work.ply, best, serde_json::to_string(&evidence)?],
             )?;
+            Database::remove_card_action_fixture(&db)?;
             drop(db);
             Database::migrate_games(&path)?;
             let db = Database::init(&path)?;

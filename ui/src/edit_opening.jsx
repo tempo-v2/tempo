@@ -1,3 +1,4 @@
+import { authorizeCardEditor } from "./study_card_actions.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, readView, readViewWithRetry, visibleRead } from "./api.js";
@@ -56,6 +57,11 @@ const statusKey = dataset => "tempo-line-edit-status:" + dataset;
 
 function validLineEdit(entry, dataset) {
   const command = entry?.command;
+  if (command?.kind === "remove_reply") {
+    return typeof entry.name === "string" && command.dataset === dataset &&
+      /^[a-f0-9]{64}$/.test(command.card) && /^[a-f0-9]{64}$/.test(command.preview) &&
+      /^[a-f0-9-]{36}$/.test(command.request);
+  }
   if (typeof entry?.name !== "string" || command?.dataset !== dataset ||
       typeof command.line_id !== "string" || !command.line_id ||
       !Number.isSafeInteger(command.revision) || command.revision < 0) return false;
@@ -91,7 +97,7 @@ export function retryLineEditCleanup(dataset) {
 }
 
 function knownStatus(entry, serialized = JSON.stringify(entry)) {
-  if (!entry) return null;
+  if (!entry || !stagedLineEdit(entry.command)) return null;
   try {
     const record = JSON.parse(localStorage.getItem(statusKey(entry.command.dataset)));
     return record?.entry === serialized && typeof record.command === "string" && /^[a-f0-9]{64}$/.test(record.command)
@@ -137,9 +143,29 @@ function clearLineEditStatus(entry, command) {
   });
 }
 
-function savedReceipt(result) {
-  return typeof result?.id === "string" && result.id.length > 0 && Number.isSafeInteger(result.revision)
-    && result.revision >= 0 && Number.isSafeInteger(result.requeued) && result.requeued >= 0;
+function stagedLineEdit(command) {
+  return command.kind === "replace_reply" || command.kind === "remove_reply";
+}
+
+function savedReceipt(command, result) {
+  if (!Number.isSafeInteger(result?.revision) || result.revision < 0) return false;
+  const scope = result.repertoire;
+  const hasScope = typeof scope?.id === "string" && scope.id.length > 0 && ["white", "black"].includes(scope.color);
+  const changedLine = typeof result.id === "string" && result.id.length > 0 && result.id !== command.line_id;
+  switch (command.kind) {
+    case "remove_reply": return result.kind === "removed" && hasScope;
+    case "replace_reply":
+      return result.kind === undefined && changedLine && hasScope && [0, 1].includes(result.requeued)
+        && result.revision === command.revision + 1;
+    case "edit_route":
+      return result.kind === "route_edited" && changedLine && hasScope && result.requeued === 0
+        && result.revision > command.revision;
+    case undefined:
+      // Untagged requests can replay either retained predecessor receipt shape.
+      return result.kind === undefined && scope === undefined && changedLine && result.revision > command.revision
+        && (result.requeued === undefined || (Number.isSafeInteger(result.requeued) && result.requeued >= 0));
+    default: return false;
+  }
 }
 
 export async function deliverLineEdit(entry) {
@@ -154,8 +180,9 @@ export async function deliverLineEdit(entry) {
   });
   if (known) return { kind: "pending", command: known };
   try {
-    const result = await api("openings/edit", command, undefined, { requireJson: true });
-    if (result?.kind === "pending" && /^[a-f0-9]{64}$/.test(result.command)) {
+    const result = await api("openings/edit", command);
+    if (stagedLineEdit(command) && result?.kind === "pending" && typeof result.command === "string"
+        && /^[a-f0-9]{64}$/.test(result.command)) {
       await editJournal(entry, ({ status, current, serialized, announce }) => {
         if (current !== serialized) return;
         const known = knownStatus(entry, serialized);
@@ -167,7 +194,7 @@ export async function deliverLineEdit(entry) {
       });
       return result;
     }
-    if (!savedReceipt(result)) throw new Error("Save confirmation was incomplete. Retry this save.");
+    if (!savedReceipt(command, result)) throw new Error("Save confirmation was incomplete. Retry this save.");
     settleLineEdit(entry);
     return result;
   } catch (problem) {
@@ -178,7 +205,7 @@ export async function deliverLineEdit(entry) {
 
 export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissing, command: received = null }) {
   const known = useSyncExternalStore(watchPending, () => knownStatus(entry));
-  const command = received ?? known;
+  const command = entry && stagedLineEdit(entry.command) ? received ?? known : null;
   const saved = useEffectEvent(onSaved);
   const rejected = useEffectEvent(onRejected);
   const read = useEffectEvent(onRead);
@@ -197,7 +224,7 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
       try {
         const status = await readView("openings/edit/status?" + query, signal);
         if (status?.kind === "pending") return read("");
-        if (status?.kind === "saved" && savedReceipt(status.receipt)) {
+        if (status?.kind === "saved" && savedReceipt(entry.command, status.receipt)) {
           const matched = settleLineEdit(entry);
           settled = true;
           if (mounted.current && (matched || received)) saved(status.receipt, entry);
@@ -367,21 +394,33 @@ export function StudyOpeningEditor({ target, sounds, onCancel, onSaved, onPendin
   const [state, setState] = useState(null);
   const [load, setLoad] = useState(0);
   useEffect(() => visibleRead(async signal => {
-    const qs = new URLSearchParams({ dataset: target.dataset, card: target.card });
+    const qs = new URLSearchParams({ dataset: target.dataset, card: target.card,
+      ...(target.version ? { version: target.version } : {}) });
     try {
       const line = await readViewWithRetry("openings/edit?" + qs, signal);
       if (!signal.aborted) setState(line);
     } catch (error) {
-      if (!signal.aborted) setState({ kind: "failed", message: error.message });
+      if (!signal.aborted) setState({ kind: "failed", message: error.message, code: error.code, activity: error.activity, authorization: error.authorization });
     }
   }), [target, load]);
+  async function unlock() {
+    setState(null);
+    try {
+      await authorizeCardEditor(target, state);
+      setLoad(load + 1);
+    } catch (error) {
+      setState({ kind: "failed", message: error.message, code: error.code, activity: error.activity, authorization: error.authorization });
+    }
+  }
   if (state?.kind === "editable") return <EditOpening line={state} initialPly={state.ply} saveLabel="Save and return to Study"
     sounds={sounds} onCancel={onCancel} onReload={onPendingSave} onSaved={onSaved} />;
   const message = !state ? "Loading the saved line…"
     : state.kind === "failed" ? state.message : "The saved line for this move is unavailable.";
   return <section aria-label="Edit repertoire line"><h1>Edit line</h1>
     <p role={state ? "alert" : "status"}>{message}</p>
-    {state?.kind === "failed" && <button onClick={() => { setState(null); setLoad(load + 1); }}>Retry</button>}
+    {state?.kind === "failed" && (state.code === "card_answer_hidden"
+      ? <button onClick={unlock}>End exercise and open editor</button>
+      : <button onClick={() => { setState(null); setLoad(load + 1); }}>Retry</button>)}
     <button onClick={onCancel}>Back to Study</button>
   </section>;
 }

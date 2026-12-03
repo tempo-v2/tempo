@@ -306,3 +306,40 @@ export function resolveOpeningLeave(leave) {
     };
   });
 }
+
+export const cardActionScope = command => {
+  if (command.action.kind === "mark") return "mark";
+  if (command.action.kind === "open_authoring") return "editor-disclosure";
+  return ["bury", "edit"].includes(command.action.kind) ? "study" : "manage";
+};
+const cardActionKey = (dataset, scope) => ["card-action", scope, dataset];
+
+export function pendingCardAction(dataset, scope = "study") {
+  return journal(["metadata"], "readonly", tx => tx.objectStore("metadata").get(cardActionKey(dataset, scope)));
+}
+
+export async function saveCardAction(command) {
+  let admitted = false;
+  await journal(["metadata"], "readwrite", tx => {
+    const metadata = tx.objectStore("metadata");
+    const key = cardActionKey(command.dataset, cardActionScope(command));
+    const read = metadata.get(key);
+    read.onsuccess = () => {
+      if (read.result && read.result.request !== command.request) return;
+      admitted = true;
+      if (!read.result) metadata.put(command, key);
+    };
+  });
+  if (!admitted) throw new SavedStudyDecision();
+}
+
+export function acknowledgeCardAction(command) {
+  return journal(["metadata"], "readwrite", tx => {
+    const metadata = tx.objectStore("metadata");
+    const key = cardActionKey(command.dataset, cardActionScope(command));
+    const read = metadata.get(key);
+    read.onsuccess = () => {
+      if (read.result?.request === command.request) metadata.delete(key);
+    };
+  });
+}

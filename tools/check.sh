@@ -31,6 +31,15 @@ case "${1:-develop}" in
     check_boundary review::tests::issued_branch_finishes_only_at_its_payoff_and_replays
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
+    check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
+    check_boundary study_card_actions::tests::scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure
+    check_boundary study_card_actions::tests::personal_tactic_editor_uses_published_moves_even_if_annotations_are_invalid
+    check_boundary preview_tests::personal_tactic_rename_preserves_learning_and_replays_without_engine
+    check_boundary study_card_actions::tests::prepared_tactic_edit_rechecks_newly_blind_study_before_writing
+    check_boundary study_card_actions::tests::removing_a_game_tactic_requires_consent_for_the_new_blind_attempt
+    check_boundary study_card_actions::tests::study_summary_caps_inspection_of_held_pending_cards
+    check_boundary opening_reply_job::tests::removal_publishes_one_shared_prefix_and_preserves_accepted_history
+    check_boundary preview_tests::direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
     check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
@@ -41,7 +50,7 @@ case "${1:-develop}" in
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- games.test.js
+    time npm --prefix ui test -- games.test.js study-card-actions.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

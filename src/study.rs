@@ -1,6 +1,31 @@
 use crate::{chess, learning::Rating};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ActivityAddress {
+    Opening {
+        run: i64,
+        revision: i64,
+    },
+    Tactic {
+        attempt: i64,
+        play: Option<i64>,
+        step: Option<i64>,
+        answered: bool,
+    },
+}
+
+pub(crate) struct IssuedCard {
+    pub address: ActivityAddress,
+    pub card: String,
+    pub version: String,
+    pub kind: &'static str,
+    pub shown: bool,
+    pub work: Option<i64>,
+    pub opening_day: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum Conflict {
     Dataset,
@@ -185,6 +210,8 @@ pub struct Review {
     pub color: String,
     pub fen: String,
     pub legal: Vec<String>,
+    pub editable: bool,
+    pub study_day: String,
     #[serde(flatten)]
     pub activity: Activity,
 }

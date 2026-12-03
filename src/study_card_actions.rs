@@ -1,0 +1,1625 @@
+//! Application composition for user-directed management of one issued card.
+use crate::{
+    card_revision::{opening_version, tactic_version},
+    catalog, chess, db, full_line_store, learning, opening_line, queue_store,
+    study::{self, ActivityAddress, Conflict, IssuedCard},
+    study_marks, study_store, tactic_capture, tactic_import,
+};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug)]
+pub(crate) enum Rejected {
+    Invalid,
+    Unavailable,
+    Stale,
+    Blind(ActivityAddress, Option<String>),
+    StaleDay,
+}
+impl Rejected {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid_card_action",
+            Self::Unavailable => "card_action_unavailable",
+            Self::Stale => "stale_card_version",
+            Self::Blind(..) => "card_answer_hidden",
+            Self::StaleDay => "stale_study_day",
+        }
+    }
+}
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "Check the card action and its input.",
+            Self::Unavailable => "This action is unavailable for this card.",
+            Self::Stale => "The card changed. Reopen it before making changes.",
+            Self::Blind(..) => "Opening this card reveals the answer to the current exercise.",
+            Self::StaleDay => "The Study day changed. Reload the card before burying it.",
+        })
+    }
+}
+impl std::error::Error for Rejected {}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Command {
+    pub dataset: String,
+    pub request: String,
+    pub action: Action,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Action {
+    Bury {
+        activity: ActivityAddress,
+        day: String,
+    },
+    Mark {
+        activity: ActivityAddress,
+    },
+    Edit {
+        activity: ActivityAddress,
+        confirm: bool,
+    },
+    Review {
+        mark: i64,
+        activity: ActivityAddress,
+        authorization: String,
+    },
+    OpenAuthoring {
+        target: CardKey,
+        activity: ActivityAddress,
+        authorization: String,
+    },
+    Done {
+        mark: i64,
+    },
+    Annotate {
+        target: CardKey,
+        revision: i64,
+        notes: Notes,
+    },
+    RemoveTactic {
+        target: CardKey,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CardKey {
+    pub card: String,
+    pub version: String,
+}
+
+impl CardKey {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.card.is_empty()
+                && self.card.len() <= 128
+                && !self.version.is_empty()
+                && self.version.len() <= 160,
+            Rejected::Invalid
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Notes {
+    explanation: String,
+    annotation: String,
+    shapes: Vec<Shape>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Shape {
+    ply: usize,
+    orig: String,
+    dest: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Receipt {
+    Buried { until: String },
+    Marked,
+    Editor { target: CardKey, card_kind: String },
+    Review,
+    Done,
+    Annotated { revision: i64 },
+    Removed,
+    Renamed { target: CardKey },
+    Replaced { target: CardKey },
+}
+
+fn address(issued: &IssuedCard) -> CardKey {
+    CardKey {
+        card: issued.card.clone(),
+        version: issued.version.clone(),
+    }
+}
+
+fn current(
+    db: &Connection,
+    expected: Option<&ActivityAddress>,
+    now: i64,
+) -> Result<Option<IssuedCard>> {
+    let anchor = match expected {
+        Some(ActivityAddress::Opening { run, revision }) => Some((*run, *revision)),
+        _ => None,
+    };
+    let opening = opening_line::card_controls(db, anchor, now)?;
+    let issued = match opening {
+        Some(issued) => Some(issued),
+        None => study_store::card_controls(db)?,
+    };
+    ensure!(
+        expected.is_none()
+            || issued
+                .as_ref()
+                .is_some_and(|issued| Some(&issued.address) == expected),
+        Conflict::Attempt
+    );
+    Ok(issued)
+}
+
+fn current_tactic_to_close(db: &Connection, target: &CardKey) -> Result<Option<IssuedCard>> {
+    if !study_store::targets_card(db, &target.card)? {
+        return Ok(None);
+    }
+    let issued = study_store::card_controls(db)?.ok_or(Conflict::Attempt)?;
+    if !issued.shown {
+        return Err(disclosure_required(db, target, issued.address, "authoring")?.into());
+    }
+    Ok(Some(issued))
+}
+
+// This token binds the confirmed route disclosure to the one validated
+// authored version and active activity. Accepted commands replay by receipt
+// even after restart. An unaccepted token from an earlier process must reload.
+fn authorization(
+    db: &Connection,
+    target: &CardKey,
+    activity: &ActivityAddress,
+    surface: &str,
+) -> Result<String> {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let encoded = serde_json::to_vec(&(db::dataset(db)?, target, activity, surface))?;
+    Ok(blake3::keyed_hash(KEY.get_or_init(rand::random), &encoded)
+        .to_hex()
+        .to_string())
+}
+
+fn disclosure_required(
+    db: &Connection,
+    target: &CardKey,
+    activity: ActivityAddress,
+    surface: &str,
+) -> Result<Rejected> {
+    let token = authorization(db, target, &activity, surface)?;
+    Ok(Rejected::Blind(activity, Some(token)))
+}
+
+fn blind_positions(db: &Connection, now: i64) -> Result<Option<(ActivityAddress, Vec<String>)>> {
+    if opening_line::has_current(db)? {
+        return opening_line::blind_positions(db, now);
+    }
+    Ok(study_store::blind_position(db)?.map(|(activity, position)| (activity, vec![position])))
+}
+
+fn check_tactic_edit_disclosure(
+    db: &Connection,
+    target: &CardKey,
+    route_positions: &[String],
+    now: i64,
+) -> Result<()> {
+    if let Some((activity, hidden)) = blind_positions(db, now)?
+        && hidden
+            .iter()
+            .any(|position| route_positions.contains(position))
+    {
+        return Err(disclosure_required(db, target, activity, "authoring")?.into());
+    }
+    Ok(())
+}
+
+fn check_disclosure<'a>(
+    db: &Connection,
+    target: &CardKey,
+    surface: &str,
+    routes: impl IntoIterator<Item = &'a chess::Route>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
+    let Some((activity, positions)) = blind_positions(db, chrono::Utc::now().timestamp())? else {
+        return Ok(());
+    };
+    for route in routes {
+        let mut board = chess::position(&route.fen)?;
+        for movement in &route.moves {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            if positions.contains(&chess::position_id(&board)) {
+                return Err(disclosure_required(db, target, activity, surface)?.into());
+            }
+            let movement = chess::parse_move(&board, movement)?;
+            use pgn_reader::shakmaty::Position;
+            board.play_unchecked(movement);
+        }
+    }
+    Ok(())
+}
+
+fn confirm_authoring(
+    db: &Connection,
+    target: &CardKey,
+    activity: &ActivityAddress,
+    token: &str,
+    surface: &str,
+    now: i64,
+) -> Result<()> {
+    ensure!(
+        token == authorization(db, target, activity, surface)?,
+        Rejected::Stale
+    );
+    if let Some(issued) = current(db, None, now)?.filter(|issued| !issued.shown) {
+        ensure!(issued.address == *activity, Conflict::Attempt);
+        close(db, &issued, now)?;
+    }
+    Ok(())
+}
+
+fn close(db: &Connection, issued: &IssuedCard, now: i64) -> Result<()> {
+    match issued.address {
+        ActivityAddress::Opening { run, .. } => opening_line::close_card_controls(db, run)?,
+        ActivityAddress::Tactic { attempt, .. } => study_store::close_card_controls(db, attempt)?,
+    }
+    if let Some(work) = issued.work {
+        queue_store::finish(db, work, false, now)?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(crate) struct Item {
+    pub target: CardKey,
+    title: String,
+    kind: String,
+    editable: bool,
+}
+
+fn metadata(db: &Connection, card: &str) -> Result<Option<Item>> {
+    let Some(basis) = catalog::card_editor_basis(db, card)? else {
+        return Ok(None);
+    };
+    let version = match basis.opening {
+        Some((epoch, answer)) => opening_version(epoch, &answer),
+        None => tactic_version(
+            full_line_store::published_version(db, card)?.as_deref(),
+            &basis.answers,
+        ),
+    };
+    let editable = basis.kind == "opening" || basis.personal_tactic;
+    Ok(Some(Item {
+        target: CardKey {
+            card: card.to_owned(),
+            version,
+        },
+        title: basis.title,
+        kind: basis.kind,
+        editable,
+    }))
+}
+
+fn require_version(db: &Connection, target: &CardKey) -> Result<Item> {
+    target.validate()?;
+    metadata(db, &target.card)?
+        .filter(|item| item.target == *target)
+        .ok_or(Rejected::Stale.into())
+}
+
+pub(crate) fn locate_opening(
+    db: &mut Connection,
+    input: crate::opening_edit::Locate,
+) -> Result<crate::opening_edit::Located> {
+    let tx = db.transaction()?;
+    let card = input.card.clone();
+    let located = crate::opening_edit::locate(&tx, input)?;
+    if let crate::opening_edit::Located::Editable { route, .. } = &located {
+        let target = metadata(&tx, &card)?.ok_or(Rejected::Stale)?.target;
+        check_disclosure(&tx, &target, "authoring", [route], &|| false)?;
+    }
+    Ok(located)
+}
+
+pub(crate) fn preview_opening_removal(
+    db: &mut Connection,
+    input: crate::opening_reply_edit::RemoveQuery,
+    stopped: &dyn Fn() -> bool,
+) -> Result<crate::opening_reply_edit::RemovalPreview> {
+    let tx = db.transaction()?;
+    study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
+    let target = CardKey {
+        card: input.card.clone(),
+        version: input.version.clone(),
+    };
+    let preview = crate::opening_reply_edit::preview_removal(&tx, input, stopped)?;
+    check_disclosure(
+        &tx,
+        &target,
+        "authoring",
+        preview.affected.iter().map(|impact| &impact.route),
+        stopped,
+    )?;
+    Ok(preview)
+}
+
+fn validate_identity(db: &Connection, dataset: &str, request: &str) -> Result<()> {
+    ensure!(
+        dataset.len() <= 128
+            && request.len() == 36
+            && request.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
+        Rejected::Invalid
+    );
+    Ok(study::check_dataset(Some(dataset), &db::dataset(db)?)?)
+}
+
+fn replay(db: &Connection, request: &str, encoded: &str) -> Result<Option<Receipt>> {
+    let existing = db
+        .query_row(
+            "SELECT command,receipt FROM study_card_action_receipts WHERE request=?1",
+            [request],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((original, receipt)) = existing else {
+        return Ok(None);
+    };
+    ensure!(encoded == original, Conflict::Submission);
+    Ok(Some(serde_json::from_str(&receipt)?))
+}
+
+fn remember(db: &Connection, request: &str, encoded: &str, reply: &Receipt) -> Result<()> {
+    db.execute(
+        "INSERT INTO study_card_action_receipts VALUES (?1,?2,?3)",
+        (request, encoded, serde_json::to_string(reply)?),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn apply(db: &mut Connection, command: Command) -> Result<Receipt> {
+    apply_at(db, command, chrono::Utc::now().timestamp())
+}
+
+fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    validate_identity(&tx, &command.dataset, &command.request)?;
+    let encoded = serde_json::to_string(&command)?;
+    if let Some(receipt) = replay(&tx, &command.request, &encoded)? {
+        return Ok(receipt);
+    }
+    let reply = match &command.action {
+        Action::Mark { activity } => {
+            let target = match activity {
+                ActivityAddress::Opening { run, revision } => {
+                    opening_line::mark_address(&tx, *run, *revision)?
+                }
+                ActivityAddress::Tactic {
+                    attempt,
+                    play,
+                    step,
+                    ..
+                } => study_store::mark_address(&tx, *attempt, *play, *step)?,
+            };
+            let (card, version) = target.ok_or(Conflict::Attempt)?;
+            study_marks::mark(&tx, &card, &version)?;
+            Receipt::Marked
+        }
+        Action::Bury { activity, day } => {
+            ensure!(*day == learning::day_at(now)?, Rejected::StaleDay);
+            let issued = current(&tx, Some(activity), now)?.ok_or(Conflict::Attempt)?;
+            ensure!(
+                issued
+                    .opening_day
+                    .as_ref()
+                    .is_none_or(|issued_day| issued_day == day),
+                Rejected::StaleDay
+            );
+            let (_, until) = learning::next_study_day(now)?;
+            close(&tx, &issued, now)?;
+            queue_store::hold_card(&tx, &issued.card, issued.kind, Some(&until))?;
+            Receipt::Buried { until }
+        }
+        Action::Edit { activity, confirm } => {
+            let issued = current(&tx, Some(activity), now)?.ok_or(Conflict::Attempt)?;
+            let target = address(&issued);
+            let item = require_version(&tx, &target)?;
+            ensure!(item.editable, Rejected::Unavailable);
+            if !issued.shown {
+                ensure!(*confirm, Rejected::Blind(issued.address.clone(), None));
+                close(&tx, &issued, now)?;
+            }
+            Receipt::Editor {
+                target,
+                card_kind: item.kind,
+            }
+        }
+        Action::Review {
+            mark,
+            activity,
+            authorization,
+        } => {
+            let target = marked_target(&tx, *mark)?.ok_or(Rejected::Stale)?;
+            require_version(&tx, &target)?;
+            confirm_authoring(&tx, &target, activity, authorization, "marked", now)?;
+            Receipt::Review
+        }
+        Action::OpenAuthoring {
+            target,
+            activity,
+            authorization,
+        } => {
+            let item = require_version(&tx, target)?;
+            // Nonpersonal tactics can request this token only from a refused removal.
+            ensure!(
+                item.editable || item.kind == "tactic",
+                Rejected::Unavailable
+            );
+            confirm_authoring(&tx, target, activity, authorization, "authoring", now)?;
+            Receipt::Review
+        }
+        Action::Done { mark } => {
+            if let Some(target) = marked_target(&tx, *mark)? {
+                study_marks::unmark(&tx, &target.card, &target.version)?;
+            }
+            Receipt::Done
+        }
+        Action::Annotate {
+            target,
+            revision,
+            notes,
+        } => {
+            let item = require_version(&tx, target)?;
+            let route = route_for(&tx, &item)?;
+            validate_notes(notes, &route)?;
+            let saved = read_notes(&tx, target)?;
+            ensure!(*revision == saved.revision, Rejected::Stale);
+            let revision = saved.revision + 1;
+            tx.execute(
+                "INSERT INTO study_card_annotations VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(card,version) DO UPDATE SET revision=excluded.revision,notes=excluded.notes",
+                (&target.card, &target.version, revision, serde_json::to_string(notes)?),
+            )?;
+            Receipt::Annotated { revision }
+        }
+        Action::RemoveTactic { target } => {
+            let item = require_version(&tx, target)?;
+            ensure!(item.kind == "tactic", Rejected::Unavailable);
+            if let Some(issued) = current_tactic_to_close(&tx, target)? {
+                close(&tx, &issued, now)?;
+            }
+            if item.editable {
+                catalog::retire_authored_tactic(&tx, &target.card)?;
+                queue_store::cancel(&tx, &target.card)?;
+            } else {
+                queue_store::hold_card(&tx, &target.card, "tactic", None)?;
+                queue_store::cancel(&tx, &target.card)?;
+            }
+            study_marks::unmark(&tx, &target.card, &target.version)?;
+            Receipt::Removed
+        }
+    };
+    remember(&tx, &command.request, &encoded, &reply)?;
+    tx.commit()?;
+    Ok(reply)
+}
+
+fn validate_notes(notes: &Notes, route: &chess::Route) -> Result<()> {
+    let square = |text: &str| {
+        let bytes = text.as_bytes();
+        bytes.len() == 2 && (b'a'..=b'h').contains(&bytes[0]) && (b'1'..=b'8').contains(&bytes[1])
+    };
+    ensure!(
+        notes.explanation.len() <= 4096
+            && notes.annotation.len() <= 4096
+            && notes.shapes.len() <= 32
+            && notes
+                .shapes
+                .iter()
+                .all(|shape| shape.ply <= route.moves.len()
+                    && square(&shape.orig)
+                    && shape
+                        .dest
+                        .as_deref()
+                        .is_none_or(|dest| square(dest) && dest != shape.orig)),
+        Rejected::Invalid
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(crate) struct SavedNotes {
+    revision: i64,
+    notes: Notes,
+}
+
+fn read_notes(db: &Connection, target: &CardKey) -> Result<SavedNotes> {
+    let row = db
+        .query_row(
+            "SELECT revision,notes FROM study_card_annotations WHERE card=?1 AND version=?2",
+            (&target.card, &target.version),
+            |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((revision, notes)) => Ok(SavedNotes {
+            revision,
+            notes: serde_json::from_str(&notes)?,
+        }),
+        None => Ok(SavedNotes {
+            revision: 0,
+            notes: Notes::default(),
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PageQuery {
+    dataset: String,
+    before: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Marked {
+    id: i64,
+    title: String,
+    current: bool,
+}
+
+pub(crate) fn list(db: &mut Connection, query: PageQuery) -> Result<Vec<Marked>> {
+    let tx = db.transaction()?;
+    study::check_dataset(Some(&query.dataset), &db::dataset(&tx)?)?;
+    let mut page = tx.prepare(
+        "SELECT m.id,m.card,m.version,CASE WHEN c.title_after_answer=0 THEN substr(c.title,1,256) ELSE 'Tactic' END FROM study_card_marks m
+        JOIN cards c ON c.id=m.card WHERE m.id<?1 ORDER BY m.id DESC LIMIT 30",
+    )?;
+    let mut rows = page.query([query.before.unwrap_or(i64::MAX)])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        let target = CardKey {
+            card: row.get(1)?,
+            version: row.get(2)?,
+        };
+        let current = metadata(&tx, &target.card)?.is_some_and(|item| item.target == target);
+        items.push(Marked {
+            id: row.get(0)?,
+            title: row.get(3)?,
+            current,
+        });
+    }
+    Ok(items)
+}
+
+fn marked_target(db: &Connection, mark: i64) -> Result<Option<CardKey>> {
+    Ok(db
+        .query_row(
+            "SELECT card,version FROM study_card_marks WHERE id=?1",
+            [mark],
+            |row| {
+                Ok(CardKey {
+                    card: row.get(0)?,
+                    version: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DetailQuery {
+    dataset: String,
+    mark: Option<i64>,
+    card: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Detail {
+    #[serde(flatten)]
+    item: Item,
+    route: chess::Route,
+    saved_notes: Option<SavedNotes>,
+}
+
+pub(crate) fn detail(db: &mut Connection, query: DetailQuery) -> Result<Detail> {
+    let tx = db.transaction()?;
+    study::check_dataset(Some(&query.dataset), &db::dataset(&tx)?)?;
+    let target = match (query.mark, query.card, query.version) {
+        (Some(mark), None, None) => marked_target(&tx, mark)?.ok_or(Rejected::Stale)?,
+        (None, Some(card), Some(version)) => CardKey { card, version },
+        _ => return Err(Rejected::Invalid.into()),
+    };
+    target.validate()?;
+    let item = require_version(&tx, &target)?;
+    let route = route_for(&tx, &item)?;
+    check_disclosure(&tx, &target, "marked", [&route], &|| false)?;
+    let saved_notes = read_notes(&tx, &target).ok();
+    Ok(Detail {
+        item,
+        route,
+        saved_notes,
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TacticEditorQuery {
+    dataset: String,
+    card: String,
+    version: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TacticEditor {
+    title: String,
+    route: chess::Route,
+}
+
+pub(crate) fn tactic_editor(db: &mut Connection, query: TacticEditorQuery) -> Result<TacticEditor> {
+    let tx = db.transaction()?;
+    study::check_dataset(Some(&query.dataset), &db::dataset(&tx)?)?;
+    let target = CardKey {
+        card: query.card,
+        version: query.version,
+    };
+    let item = require_version(&tx, &target)?;
+    ensure!(
+        item.kind == "tactic" && item.editable,
+        Rejected::Unavailable
+    );
+    let route = route_for(&tx, &item)?;
+    check_disclosure(&tx, &target, "authoring", [&route], &|| false)?;
+    Ok(TacticEditor {
+        title: item.title,
+        route,
+    })
+}
+
+fn route_for(db: &Connection, item: &Item) -> Result<chess::Route> {
+    if item.kind == "tactic"
+        && let Some(publication) = full_line_store::card_publication(db, &item.target.card)?
+    {
+        return Ok(publication.route);
+    }
+    if item.kind == "tactic" && item.editable {
+        return Ok(catalog::authored_tactic(db, &item.target.card)?.route);
+    }
+    catalog::card_answer_route(db, &item.target.card)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct FeedbackQuery {
+    dataset: String,
+    run: Option<i64>,
+    revision: Option<i64>,
+    attempt: Option<i64>,
+}
+
+pub(crate) fn feedback(db: &mut Connection, query: FeedbackQuery) -> Result<Option<Detail>> {
+    let tx = db.transaction()?;
+    study::check_dataset(Some(&query.dataset), &db::dataset(&tx)?)?;
+    let Some(issued) = current(&tx, None, chrono::Utc::now().timestamp())? else {
+        return Ok(None);
+    };
+    let addressed = match issued.address {
+        ActivityAddress::Opening { run, revision } => {
+            query.run == Some(run) && query.revision == Some(revision)
+        }
+        ActivityAddress::Tactic { attempt, .. } => query.attempt == Some(attempt),
+    };
+    if !addressed || !issued.shown {
+        return Ok(None);
+    }
+    let target = address(&issued);
+    let notes = read_notes(&tx, &target)?;
+    if notes.revision == 0 {
+        return Ok(None);
+    }
+    let Some(item) = metadata(&tx, &target.card)?.filter(|item| item.target == target) else {
+        return Ok(None);
+    };
+    let route = route_for(&tx, &item)?;
+    Ok(Some(Detail {
+        item,
+        route,
+        saved_notes: Some(notes),
+    }))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TacticEdit {
+    pub dataset: String,
+    pub request: String,
+    pub target: CardKey,
+    pub name: String,
+    pub pgn: String,
+}
+
+pub(crate) struct TacticEditKey {
+    pub request: String,
+    dataset: String,
+    target: CardKey,
+    fingerprint: String,
+    route_positions: Vec<String>,
+}
+
+pub(crate) enum TacticEditChange<Replacement> {
+    Rename { name: String, route: chess::Route },
+    Replace(Replacement),
+}
+
+impl TacticEdit {
+    pub(crate) fn prepare(
+        self,
+        db: &Connection,
+    ) -> Result<Result<(TacticEditKey, TacticEditChange<tactic_import::Parsed>), Receipt>> {
+        validate_identity(db, &self.dataset, &self.request)?;
+        self.target.validate()?;
+        tactic_import::ensure_pgn_size(&self.pgn).map_err(tactic_import::Rejection::invalid)?;
+        let fingerprint =
+            chess::id(&["replace-personal-tactic-v1", &serde_json::to_string(&self)?]);
+        if let Some(receipt) = replay(db, &self.request, &fingerprint)? {
+            return Ok(Err(receipt));
+        }
+        let item = require_version(db, &self.target)?;
+        ensure!(
+            item.kind == "tactic" && item.editable,
+            Rejected::Unavailable
+        );
+        let route = route_for(db, &item)?;
+        let mut route_positions = Vec::with_capacity(route.moves.len());
+        chess::visit_route(&route, |_, board, _| {
+            route_positions.push(chess::position_id(board));
+            Ok(())
+        })?;
+        check_tactic_edit_disclosure(
+            db,
+            &self.target,
+            &route_positions,
+            chrono::Utc::now().timestamp(),
+        )?;
+        let parsed = tactic_import::parse(
+            tactic_import::Input {
+                name: Some(self.name),
+                format: Some(tactic_import::Format::GenericPgn),
+                first_move_is_setup: Some(false),
+                source: tactic_import::OptionsInput {
+                    pgn: self.pgn,
+                    puzzle_url: None,
+                },
+            },
+            false,
+        )
+        .map_err(tactic_import::Rejection::invalid)?;
+        let change = match parsed.title_for_unchanged_route(&route) {
+            Some(name) => TacticEditChange::Rename {
+                name: name.to_owned(),
+                route,
+            },
+            None => TacticEditChange::Replace(parsed),
+        };
+        Ok(Ok((
+            TacticEditKey {
+                request: self.request,
+                dataset: self.dataset,
+                target: self.target,
+                fingerprint,
+                route_positions,
+            },
+            change,
+        )))
+    }
+}
+
+pub(crate) fn apply_tactic_edit(
+    db: &mut Connection,
+    (key, change): (TacticEditKey, TacticEditChange<tactic_import::Prepared>),
+) -> Result<Receipt> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    validate_identity(&tx, &key.dataset, &key.request)?;
+    if let Some(receipt) = replay(&tx, &key.request, &key.fingerprint)? {
+        return Ok(receipt);
+    }
+    let before = tx.total_changes();
+    let previous = require_version(&tx, &key.target)?;
+    ensure!(
+        previous.kind == "tactic" && previous.editable,
+        Rejected::Unavailable
+    );
+    let now = chrono::Utc::now().timestamp();
+    let issued = if matches!(&change, TacticEditChange::Replace(_)) {
+        current_tactic_to_close(&tx, &key.target)?
+    } else {
+        None
+    };
+    check_tactic_edit_disclosure(&tx, &key.target, &key.route_positions, now)?;
+    let receipt = match change {
+        TacticEditChange::Rename { name, route } => {
+            ensure!(route_for(&tx, &previous)? == route, Rejected::Stale);
+            catalog::rename_authored_tactic(&tx, &previous.target.card, &name)?;
+            Receipt::Renamed { target: key.target }
+        }
+        TacticEditChange::Replace(prepared) => {
+            let puzzle = prepared.publish(&tx)?;
+            ensure!(puzzle.id != previous.target.card, Rejected::Invalid);
+            // An existing identical personal puzzle keeps its own Learning and publication.
+            tactic_capture::bind_solution(&tx, &puzzle)?;
+            if let Some(issued) = issued {
+                close(&tx, &issued, now)?;
+            }
+            catalog::retire_authored_tactic(&tx, &previous.target.card)?;
+            queue_store::cancel(&tx, &previous.target.card)?;
+            let target = metadata(&tx, &puzzle.id)?.ok_or(Rejected::Stale)?.target;
+            study_marks::replace(
+                &tx,
+                (&key.target.card, &key.target.version),
+                Some((&target.card, &target.version)),
+            )?;
+            Receipt::Replaced { target }
+        }
+    };
+    remember(&tx, &key.request, &key.fingerprint, &receipt)?;
+    catalog::check_opening_write_budget(&tx, before)?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{daily_store, review, study::Next};
+
+    fn intent(db: &Connection, serial: u64, action: Action) -> Result<Command> {
+        Ok(Command {
+            dataset: db::dataset(db)?,
+            request: format!("e087dbcf-3219-4cfa-a729-{serial:012x}"),
+            action,
+        })
+    }
+
+    fn next(db: &mut Connection, now: i64) -> Result<Option<study::Review>> {
+        review::next_at(
+            db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            now,
+        )
+    }
+
+    fn prepare(db: &mut Connection, now: i64) -> Result<()> {
+        while !queue_store::seed_batch(db)? {}
+        daily_store::prepare_test_day(db, now)
+    }
+
+    fn add_tactic(db: &Connection, card: &str, due: i64) -> Result<()> {
+        let fen = chess::fen(&chess::position("")?);
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES(?1,'tactic',?1,'white',?2,?1,'[\"e2e4\"]')",
+            (card, fen),
+        )?;
+        db.execute(
+            "INSERT INTO learning VALUES (?1,1,5,?2,?3)",
+            (card, due - 60, due),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("bury.sqlite3");
+        let now = chrono::Utc::now().timestamp();
+        let db = db::Database::predecessor(&path, 56)?;
+        add_tactic(&db, "a", now - 172_800)?;
+        add_tactic(&db, "b", now - 86_400)?;
+        db.execute(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+            VALUES('saved-game','W','B','white',zeroblob(8),'saved-game','*')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO position_notes VALUES ('saved-game',0,1,'Game position context')",
+            [],
+        )?;
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        let original_note: String = db.query_row(
+            "SELECT text FROM position_notes WHERE game='saved-game' AND ply=0",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(original_note, "Game position context");
+        prepare(&mut db, now)?;
+        let active = next(&mut db, now)?.expect("issue due card");
+        let issued = current(&db, None, now)?.unwrap();
+        assert_eq!(issued.card, "a");
+        let bury = |db: &Connection| {
+            intent(
+                db,
+                1,
+                Action::Bury {
+                    activity: issued.address.clone(),
+                    day: learning::day_at(now)?,
+                },
+            )
+        };
+        let (tomorrow, _) = learning::next_study_day(now)?;
+        let expired = bury(&db)?;
+        let rejected = apply_at(&mut db, expired, tomorrow);
+        assert!(matches!(
+            rejected.unwrap_err().downcast::<Rejected>()?,
+            Rejected::StaleDay
+        ));
+        let request = bury(&db)?;
+        let reply = apply_at(&mut db, request, now)?;
+        assert!(matches!(reply, Receipt::Buried { .. }));
+        let stale = study::AnswerIntentV1 {
+            dataset: db::dataset(&db)?,
+            attempt: active.attempt,
+            action: study::AnswerAction::Reveal,
+        };
+        assert!(
+            review::answer(&mut db, stale)
+                .err()
+                .is_some_and(|error| error.is::<Conflict>())
+        );
+        drop(db);
+
+        let mut db = db::Database::open(&path)?;
+        let request = bury(&db)?;
+        let replayed = apply_at(&mut db, request, tomorrow)?;
+        assert_eq!(
+            serde_json::to_string(&reply)?,
+            serde_json::to_string(&replayed)?
+        );
+        assert_eq!(db.total_changes(), 0);
+        let late_mark = intent(
+            &db,
+            2,
+            Action::Mark {
+                activity: issued.address,
+            },
+        )?;
+        assert!(matches!(
+            apply_at(&mut db, late_mark, now)?,
+            Receipt::Marked
+        ));
+        assert_eq!(
+            db.query_row("SELECT card FROM study_card_marks", [], |row| row
+                .get::<_, String>(0))?,
+            "a"
+        );
+        prepare(&mut db, now)?;
+        assert_eq!(queue_store::counts(&db, now)?.unwrap()["reviews"], 1);
+        let other = next(&mut db, now)?.expect("other due card");
+        assert_eq!(current(&db, None, now)?.unwrap().card, "b");
+        let dataset = db::dataset(&db)?;
+        review::answer(
+            &mut db,
+            study::AnswerIntentV1 {
+                dataset: dataset.clone(),
+                attempt: other.attempt,
+                action: study::AnswerAction::Play("e2e4".into()),
+            },
+        )?;
+        prepare(&mut db, now)?;
+        assert!(
+            review::next_at(
+                &mut db,
+                Next {
+                    after: Some(other.attempt),
+                    dataset: Some(dataset.clone())
+                },
+                now
+            )?
+            .is_none()
+        );
+        let (tomorrow, _) = learning::next_study_day(now)?;
+        prepare(&mut db, tomorrow)?;
+        assert!(
+            review::next_at(
+                &mut db,
+                Next {
+                    after: None,
+                    dataset: Some(dataset)
+                },
+                tomorrow
+            )?
+            .is_some()
+        );
+        assert_eq!(current(&db, None, tomorrow)?.unwrap().card, "a");
+        let original: Option<String> = db.query_row(
+            "SELECT result FROM attempts WHERE id=?1",
+            [active.attempt],
+            |row| row.get(0),
+        )?;
+        assert!(original.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("opening-mark.sqlite3");
+        let now = chrono::Utc::now().timestamp();
+        let mut db = db::Database::init(&path)?;
+        let route = chess::Route {
+            fen: String::new(),
+            moves: ["e2e4", "e7e5", "g1f3"].map(String::from).to_vec(),
+        };
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Study test".into(),
+                color: "white".into(),
+                route: route.clone(),
+                start_at: 0,
+            },
+            None,
+        )?;
+        for (ply, due) in [(0, now + 86_400), (2, now - 86_400)] {
+            let position = chess::position_id(&chess::board_at(&route, ply)?);
+            db.execute("INSERT INTO learning SELECT id,3,5,?1,?2 FROM cards WHERE repertoire_id=?3 AND position_id=?4",
+                (now - 172_800, due, &repertoire, position))?;
+        }
+        prepare(&mut db, now)?;
+        let view = serde_json::to_value(next(&mut db, now)?.unwrap())?;
+        assert_eq!(view["opening"]["index"], 0);
+        let issued = current(&db, None, now)?.unwrap();
+        assert!(!issued.shown);
+        for serial in 1..=2 {
+            let mark = intent(
+                &db,
+                serial,
+                Action::Mark {
+                    activity: issued.address.clone(),
+                },
+            )?;
+            apply_at(&mut db, mark, now)?;
+        }
+        let (mark, target_card): (i64, String) =
+            db.query_row("SELECT id,card FROM study_card_marks", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        assert_eq!(target_card, issued.card);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM study_card_marks", [], |row| row
+                .get::<_, i64>(0))?,
+            1
+        );
+        let target = address(&issued);
+        let annotate = intent(
+            &db,
+            3,
+            Action::Annotate {
+                target: target.clone(),
+                revision: 0,
+                notes: Notes {
+                    explanation: "Nf3 attacks e5".into(),
+                    annotation: "Develop the knight".into(),
+                    shapes: vec![Shape {
+                        ply: 0,
+                        orig: "g1".into(),
+                        dest: Some("f3".into()),
+                    }],
+                },
+            },
+        )?;
+        apply_at(&mut db, annotate, now)?;
+        let same_route = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Second repertoire".into(),
+                color: "white".into(),
+                route: route.clone(),
+                start_at: 0,
+            },
+            None,
+        )?;
+        let same_position = chess::position_id(&chess::board_at(&route, 2)?);
+        let equivalent = catalog::current_opening_reply(&db, &same_route, &same_position)?
+            .unwrap()
+            .id;
+        assert_ne!(equivalent, issued.card);
+        let equivalent = metadata(&db, &equivalent)?.unwrap().target;
+        study_marks::mark(&db, &equivalent.card, &equivalent.version)?;
+        let equivalent_mark = db.last_insert_rowid();
+        let dataset = db::dataset(&db)?;
+        assert!(matches!(
+            detail(
+                &mut db,
+                DetailQuery {
+                    dataset: dataset.clone(),
+                    mark: Some(equivalent_mark),
+                    card: None,
+                    version: None
+                }
+            )
+            .err()
+            .unwrap()
+            .downcast::<Rejected>()?,
+            Rejected::Blind(..)
+        ));
+        let query = || DetailQuery {
+            dataset: dataset.clone(),
+            mark: Some(mark),
+            card: None,
+            version: None,
+        };
+        assert!(matches!(
+            detail(&mut db, query())
+                .err()
+                .unwrap()
+                .downcast::<Rejected>()?,
+            Rejected::Blind(..)
+        ));
+        let prefix_position = chess::position_id(&chess::board_at(&route, 0)?);
+        let prefix_card = catalog::current_opening_reply(&db, &repertoire, &prefix_position)?
+            .unwrap()
+            .id;
+        let prefix = metadata(&db, &prefix_card)?.unwrap().target;
+        study_marks::mark(&db, &prefix.card, &prefix.version)?;
+        let prefix_mark = db.last_insert_rowid();
+        assert!(matches!(
+            detail(
+                &mut db,
+                DetailQuery {
+                    dataset: dataset.clone(),
+                    mark: Some(prefix_mark),
+                    card: None,
+                    version: None
+                }
+            )
+            .err()
+            .unwrap()
+            .downcast::<Rejected>()?,
+            Rejected::Blind(..)
+        ));
+        let open = crate::opening_edit::Locate {
+            dataset: dataset.clone(),
+            card: prefix.card.clone(),
+            version: Some(prefix.version.clone()),
+        };
+        assert!(matches!(
+            locate_opening(&mut db, open)
+                .err()
+                .unwrap()
+                .downcast::<Rejected>()?,
+            Rejected::Blind(..)
+        ));
+        let versionless = crate::opening_edit::Locate {
+            dataset: dataset.clone(),
+            card: prefix.card.clone(),
+            version: None,
+        };
+        assert!(matches!(
+            locate_opening(&mut db, versionless)
+                .err()
+                .unwrap()
+                .downcast::<Rejected>()?,
+            Rejected::Blind(..)
+        ));
+        let activity = match &issued.address {
+            ActivityAddress::Opening { run, revision } => ActivityAddress::Opening {
+                run: *run,
+                revision: revision + 1,
+            },
+            _ => unreachable!(),
+        };
+        let wrong_scope = intent(
+            &db,
+            9,
+            Action::OpenAuthoring {
+                target: prefix.clone(),
+                activity: issued.address.clone(),
+                authorization: authorization(&db, &prefix, &issued.address, "marked")?,
+            },
+        )?;
+        assert!(matches!(
+            apply_at(&mut db, wrong_scope, now)
+                .unwrap_err()
+                .downcast::<Rejected>()?,
+            Rejected::Stale
+        ));
+        let stale_confirmation = intent(
+            &db,
+            8,
+            Action::OpenAuthoring {
+                target: prefix.clone(),
+                authorization: authorization(&db, &prefix, &activity, "authoring")?,
+                activity,
+            },
+        )?;
+        assert!(matches!(
+            apply_at(&mut db, stale_confirmation, now)
+                .unwrap_err()
+                .downcast::<Conflict>()?,
+            Conflict::Attempt
+        ));
+        assert_eq!(current(&db, None, now)?.unwrap().address, issued.address);
+        let remove = crate::opening_reply_edit::RemoveQuery {
+            dataset: dataset.clone(),
+            card: prefix.card,
+            version: prefix.version,
+        };
+        assert!(matches!(
+            preview_opening_removal(&mut db, remove, &|| false)
+                .err()
+                .unwrap()
+                .downcast::<Rejected>()?,
+            Rejected::Blind(..)
+        ));
+        let ActivityAddress::Opening { run, revision } = issued.address else {
+            unreachable!()
+        };
+        let feedback_query = FeedbackQuery {
+            dataset: dataset.clone(),
+            run: Some(run),
+            revision: Some(revision),
+            attempt: None,
+        };
+        assert!(feedback(&mut db, feedback_query)?.is_none());
+        let edit = intent(
+            &db,
+            4,
+            Action::Edit {
+                activity: issued.address.clone(),
+                confirm: false,
+            },
+        )?;
+        assert!(matches!(
+            apply_at(&mut db, edit, now)
+                .unwrap_err()
+                .downcast::<Rejected>()?,
+            Rejected::Blind(..)
+        ));
+        let edit = intent(
+            &db,
+            5,
+            Action::Edit {
+                activity: issued.address,
+                confirm: true,
+            },
+        )?;
+        assert!(matches!(
+            apply_at(&mut db, edit, now)?,
+            Receipt::Editor { .. }
+        ));
+        assert!(current(&db, None, now)?.is_none());
+        let saved = detail(&mut db, query())?;
+        assert_eq!(
+            saved.saved_notes.as_ref().unwrap().notes.shapes[0].orig,
+            "g1"
+        );
+        assert_eq!(
+            saved.saved_notes.unwrap().notes.explanation,
+            "Nf3 attacks e5"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM attempts WHERE result IS NOT NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        Ok(())
+    }
+    #[test]
+    fn personal_tactic_editor_uses_published_moves_even_if_annotations_are_invalid() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("personal-edit.sqlite3"))?;
+        let original = chess::Route {
+            fen: chess::fen(&chess::position("")?),
+            moves: vec!["e2e4".into()],
+        };
+        let tx = db.transaction()?;
+        let puzzle = catalog::apply_authored_tactic(
+            &tx,
+            &catalog::prepare_tactic(catalog::TacticInput {
+                name: "Personal capture",
+                route: &original,
+                answers: &original.moves,
+                source: None,
+            })?,
+            Some("https://lichess.org/training/test"),
+        )?;
+        let target = metadata(&tx, &puzzle.id)?.unwrap().target;
+        tx.execute(
+            "INSERT INTO study_card_annotations VALUES (?1,?2,1,'incomplete')",
+            (&target.card, &target.version),
+        )?;
+        tx.commit()?;
+        let dataset = db::dataset(&db)?;
+        let measure_editor = |db: &mut Connection| -> Result<usize> {
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counter = steps.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let result = tactic_editor(
+                db,
+                TacticEditorQuery {
+                    dataset: dataset.clone(),
+                    card: target.card.clone(),
+                    version: target.version.clone(),
+                },
+            );
+            db.progress_handler(0, None::<fn() -> bool>);
+            assert_eq!(result?.route, original);
+            Ok(steps.load(Relaxed))
+        };
+        let small = measure_editor(&mut db)?;
+        db.execute(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<4000)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             SELECT printf('opening-%d',i),'opening','Unrelated','white',?1,
+                    printf('position-%d',i),json_array('e2e4') FROM seq",
+            [&original.fen],
+        )?;
+        let large = measure_editor(&mut db)?;
+        assert!(
+            large <= 750 && large <= small + 10,
+            "Addressed tactic editor used {small} VM steps with an empty opening Catalog and {large} with 4000 unrelated openings"
+        );
+        let detail = detail(
+            &mut db,
+            DetailQuery {
+                dataset,
+                card: Some(target.card),
+                version: Some(target.version),
+                mark: None,
+            },
+        )?;
+        assert!(detail.saved_notes.is_none());
+        assert!(detail.item.editable);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_tactic_edit_rechecks_newly_blind_study_before_writing() -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        for replace in [false, true] {
+            let files = tempfile::tempdir()?;
+            let path = files.path().join("edit-race.sqlite3");
+            let mut db = db::Database::init(&path)?;
+            let original = chess::Route {
+                fen: chess::fen(&chess::position("")?),
+                moves: vec!["e2e4".into()],
+            };
+            let tx = db.transaction()?;
+            let puzzle = catalog::apply_authored_tactic(
+                &tx,
+                &catalog::prepare_tactic(catalog::TacticInput {
+                    name: "Personal puzzle",
+                    route: &original,
+                    answers: &original.moves,
+                    source: None,
+                })?,
+                None,
+            )?;
+            tactic_capture::bind_solution(&tx, &puzzle)?;
+            tx.commit()?;
+            let target = metadata(&db, &puzzle.id)?.unwrap().target;
+            study_marks::mark(&db, &target.card, &target.version)?;
+            prepare(&mut db, now)?;
+            let prepare_edit = || -> Result<_> {
+                let read = db::Database::read(&path)?;
+                let snapshot = read.unchecked_transaction()?;
+                let (key, change) = TacticEdit {
+                    dataset: db::dataset(&snapshot)?,
+                    request: "c84def9e-0012-4141-ad4e-000000000001".into(),
+                    target: target.clone(),
+                    name: "Edited puzzle".into(),
+                    pgn: if replace { "1. d4 *" } else { "1. e4 *" }.into(),
+                }
+                .prepare(&snapshot)?
+                .expect("unaccepted edit");
+                let change = match change {
+                    TacticEditChange::Rename { name, route } => {
+                        assert!(!replace);
+                        TacticEditChange::Rename { name, route }
+                    }
+                    TacticEditChange::Replace(parsed) => {
+                        assert!(replace);
+                        TacticEditChange::Replace(parsed.verified_fixture()?)
+                    }
+                };
+                Ok((key, change))
+            };
+            let prepared = prepare_edit()?;
+            next(&mut db, now)?.expect("issue the original while the edit is in flight");
+            let issued = study_store::card_controls(&db)?.unwrap();
+            assert!(!issued.shown);
+            assert_eq!(issued.card, target.card);
+            assert!(issued.work.is_some());
+
+            let before = db.total_changes();
+            let error = apply_tactic_edit(&mut db, prepared)
+                .expect_err("new blind attempt must stay active");
+            let Rejected::Blind(activity, Some(authorization)) = error.downcast::<Rejected>()?
+            else {
+                panic!("expected typed authoring authorization");
+            };
+            assert_eq!(activity, issued.address);
+            assert_eq!(db.total_changes(), before);
+            assert_eq!(study_store::card_controls(&db)?.unwrap().address, activity);
+
+            let consent = intent(
+                &db,
+                24,
+                Action::OpenAuthoring {
+                    target: target.clone(),
+                    activity,
+                    authorization,
+                },
+            )?;
+            assert!(matches!(apply_at(&mut db, consent, now)?, Receipt::Review));
+            assert!(study_store::card_controls(&db)?.is_none());
+            let accepted = apply_tactic_edit(&mut db, prepare_edit()?)?;
+            let edited = match accepted {
+                Receipt::Renamed { target: edited } if !replace => {
+                    assert_eq!(edited, target);
+                    edited
+                }
+                Receipt::Replaced { target: edited } if replace => {
+                    assert_ne!(edited.card, target.card);
+                    edited
+                }
+                _ => panic!("unexpected edit receipt"),
+            };
+            assert_eq!(metadata(&db, &edited.card)?.unwrap().title, "Edited puzzle");
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM learning", [], |row| row
+                    .get::<_, usize>(0))?,
+                0
+            );
+            assert_eq!(
+                db.query_row("SELECT card FROM study_card_marks", [], |row| row
+                    .get::<_, String>(0))?,
+                edited.card
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_game_tactic_requires_consent_for_the_new_blind_attempt() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("remove-race.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        add_tactic(&db, "game-tactic", now - 1)?;
+        let item = metadata(&db, "game-tactic")?.unwrap();
+        assert!(!item.editable);
+        let target = item.target;
+        study_marks::mark(&db, &target.card, &target.version)?;
+        let remove = |db: &Connection| {
+            intent(
+                db,
+                30,
+                Action::RemoveTactic {
+                    target: target.clone(),
+                },
+            )
+        };
+        let pending = remove(&db)?;
+        prepare(&mut db, now)?;
+        next(&mut db, now)?.expect("issue the marked tactic before its removal arrives");
+        let issued = study_store::card_controls(&db)?.unwrap();
+        assert!(!issued.shown);
+        assert_eq!(issued.card, target.card);
+        let before = db.total_changes();
+        let error = apply_at(&mut db, pending, now).expect_err("removal cannot close blind Study");
+        let Rejected::Blind(activity, Some(authorization)) = error.downcast::<Rejected>()? else {
+            panic!("expected typed authoring authorization");
+        };
+        assert_eq!(activity, issued.address);
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(study_store::card_controls(&db)?.unwrap().address, activity);
+        let consent = intent(
+            &db,
+            31,
+            Action::OpenAuthoring {
+                target: target.clone(),
+                activity,
+                authorization,
+            },
+        )?;
+        assert!(matches!(apply_at(&mut db, consent, now)?, Receipt::Review));
+        let retry = remove(&db)?;
+        assert!(matches!(apply_at(&mut db, retry, now)?, Receipt::Removed));
+        assert!(study_store::card_controls(&db)?.is_none());
+        assert!(db.query_row(
+            "SELECT until_day IS NULL FROM study_card_holds WHERE card='game-tactic'",
+            [],
+            |row| row.get::<_, bool>(0)
+        )?);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM study_card_marks", [], |row| row
+                .get::<_, usize>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn study_summary_caps_inspection_of_held_pending_cards() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("summary.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let (_, tomorrow) = learning::next_study_day(now)?;
+        prepare(&mut db, now)?;
+        fn add(db: &mut Connection, start: i64, end: i64, until: &str) -> Result<()> {
+            let tx = db.transaction()?;
+            tx.execute(
+                "WITH RECURSIVE seq(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM seq WHERE i<?2)
+                 INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 SELECT printf('held%08d',i),'tactic','Held','white',?3,printf('pos%08d',i),json_array('e2e4') FROM seq",
+                (start, end, chess::fen(&chess::position("")?)),
+            )?;
+            let key = |n| format!("held{n:08}");
+            tx.execute(
+                "INSERT INTO study_card_holds SELECT id,?3 FROM cards WHERE id BETWEEN ?1 AND ?2",
+                (key(start), key(end), until),
+            )?;
+            tx.execute(
+                "INSERT INTO queue_pending SELECT card_id,kind,availability_version,0,0,NULL
+                 FROM prepared_queue WHERE card_id BETWEEN ?1 AND ?2",
+                (key(start), key(end)),
+            )?;
+            tx.commit()?;
+            Ok(())
+        }
+        let measure = |db: &Connection| -> Result<usize> {
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counter = steps.clone();
+            db.progress_handler(
+                1000,
+                Some(move || {
+                    counter.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let result = queue_store::counts(db, now)?.unwrap();
+            db.progress_handler(0, None::<fn() -> bool>);
+            assert_eq!(result["new"], 0);
+            assert_eq!(result["reviews"], 0);
+            assert_eq!(result["preparing"], true);
+            Ok(steps.load(Relaxed))
+        };
+        add(&mut db, 1, 10020, &tomorrow)?;
+        let small = measure(&db)?;
+        add(&mut db, 10021, 20020, &tomorrow)?;
+        let large = measure(&db)?;
+        assert!(
+            large <= small + 5,
+            "summary steps grew from {small}k to {large}k"
+        );
+        Ok(())
+    }
+}

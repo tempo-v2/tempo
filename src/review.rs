@@ -329,9 +329,11 @@ mod tests {
     #[test]
     fn issued_branch_finishes_only_at_its_payoff_and_replays() -> Result<()> {
         use crate::full_line::{Branch, PublishedExercise};
+        use rusqlite::hooks::{AuthContext, Authorization};
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("branches.sqlite3");
-        let mut db = db::Database::init(&path)?;
+        let mut db = db::Database::predecessor(&path, 57)?;
+        db::Database::add_card_action_fixture(&db)?;
         let branches = vec![
             Branch {
                 moves: vec!["d8d4".into()],
@@ -380,7 +382,11 @@ mod tests {
             db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, i64>(0))?,
             0
         );
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        db::Database::remove_card_action_fixture(&db)?;
         drop(db);
+        db::Database::migrate_games(&path)?;
+        db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
         deny_game_tactic_origins(&db);
         let final_move = move_full_line(&mut db, move_at(2, "h4d4"), FullLineSurface::Study)?;
@@ -996,13 +1002,14 @@ mod tests {
                  VALUES('issued','tactic','Issued','white',?1,'issued',json_array('e2e4'))",
                 [&fen],
             )?;
-            test_day(&mut db)?;
             if predecessor.is_some() {
+                db::Database::add_card_action_fixture(&db)?;
                 // This test uses the current issuer to seed an older on-disk fixture.
                 db.execute_batch(
                     "ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
                 )?;
             }
+            test_day(&mut db)?;
             let issued = next(
                 &mut db,
                 Next {
@@ -1015,6 +1022,7 @@ mod tests {
                 db.execute_batch(
                     "ALTER TABLE opening_session_run DROP COLUMN issued_repertoire_label;",
                 )?;
+                db::Database::remove_card_action_fixture(&db)?;
             }
             let day: String = db.query_row(
                 "SELECT current_day FROM daily_clock WHERE singleton=1",

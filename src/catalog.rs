@@ -1298,6 +1298,10 @@ pub fn apply_authored_tactic(
     let saved = authored_tactic_revision(db, &id)?.ok_or(AuthoredTacticConflict)?;
     ensure!(!saved.retired, RetiredTactic);
     ensure!(plan.matches_authored(&saved)?, AuthoredTacticConflict);
+    db.execute(
+        "UPDATE cards SET personal_editable=1 WHERE id=?1 AND personal_editable=0",
+        [&id],
+    )?;
     if let Some(source_url) = source_url {
         db.execute(
             "UPDATE tactics SET source_url=?2 WHERE id=?1 AND source_url IS NULL",
@@ -1383,6 +1387,78 @@ pub(crate) fn retire_authored_tactic(db: &Connection, id: &str) -> Result<()> {
         "Expected an active authored tactic to retire"
     );
     Ok(())
+}
+
+pub(crate) fn rename_authored_tactic(
+    db: &rusqlite::Transaction<'_>,
+    id: &str,
+    title: &str,
+) -> Result<()> {
+    let title = name(title)?;
+    ensure!(
+        db.execute(
+            "UPDATE tactics SET name=?2 WHERE id=?1 AND retired=0 AND game_id IS NULL AND game_ply IS NULL",
+            (id, title),
+        )? == 1,
+        "Expected an active authored tactic to rename"
+    );
+    ensure!(
+        db.execute(
+            "UPDATE cards SET title=?2 WHERE id=?1 AND personal_editable=1",
+            (id, title),
+        )? == 1,
+        "Expected a personal Study card to rename"
+    );
+    Ok(())
+}
+
+pub(crate) struct CardEditorBasis {
+    pub kind: String,
+    pub title: String,
+    pub opening: Option<(i64, String)>,
+    pub answers: String,
+    pub personal_tactic: bool,
+}
+
+pub(crate) fn card_editor_basis(db: &Connection, card: &str) -> Result<Option<CardEditorBasis>> {
+    Ok(db
+        .query_row(
+            "SELECT c.kind,substr(c.title,1,256),c.answer_version,c.answers,
+                    CASE WHEN c.kind='opening' THEN (
+                        SELECT epoch FROM current_opening_catalog_reply WHERE card=?1
+                    ) END, raw.personal_editable
+             FROM cards raw JOIN active_cards c ON c.id=raw.id WHERE raw.id=?1",
+            [card],
+            |row| {
+                let epoch: Option<i64> = row.get(4)?;
+                let answer: Option<String> = row.get(2)?;
+                Ok(CardEditorBasis {
+                    kind: row.get(0)?,
+                    title: row.get(1)?,
+                    opening: epoch.zip(answer),
+                    answers: row.get(3)?,
+                    personal_tactic: row.get(5)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn card_answer_route(db: &Connection, card: &str) -> Result<Route> {
+    let (fen, answers): (String, String) = db.query_row(
+        "SELECT fen,answers FROM active_cards WHERE id=?1",
+        [card],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let answers: Vec<String> = serde_json::from_str(&answers)?;
+    let movement = answers
+        .into_iter()
+        .next()
+        .context("The card has no saved move")?;
+    Ok(Route {
+        fen,
+        moves: vec![movement],
+    })
 }
 
 pub fn authored_tactic(db: &Connection, id: &str) -> Result<Tactic> {
