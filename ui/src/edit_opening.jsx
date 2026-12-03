@@ -151,16 +151,18 @@ function savedReceipt(command, result) {
   if (!Number.isSafeInteger(result?.revision) || result.revision < 0) return false;
   const scope = result.repertoire;
   const hasScope = typeof scope?.id === "string" && scope.id.length > 0 && ["white", "black"].includes(scope.color);
-  const hasLine = typeof result.id === "string" && result.id.length > 0;
+  const changedLine = typeof result.id === "string" && result.id.length > 0 && result.id !== command.line_id;
   switch (command.kind) {
     case "remove_reply": return result.kind === "removed" && hasScope;
     case "replace_reply":
-      return result.kind === undefined && hasLine && hasScope && [0, 1].includes(result.requeued)
+      return result.kind === undefined && changedLine && hasScope && [0, 1].includes(result.requeued)
         && result.revision === command.revision + 1;
-    case "edit_route": return result.kind === "route_edited" && hasLine && hasScope && result.requeued === 0;
+    case "edit_route":
+      return result.kind === "route_edited" && changedLine && hasScope && result.requeued === 0
+        && result.revision > command.revision;
     case undefined:
       // Untagged requests can replay either retained predecessor receipt shape.
-      return result.kind === undefined && scope === undefined && hasLine
+      return result.kind === undefined && scope === undefined && changedLine && result.revision > command.revision
         && (result.requeued === undefined || (Number.isSafeInteger(result.requeued) && result.requeued >= 0));
     default: return false;
   }

@@ -249,8 +249,9 @@ limit, verifier admission and deadline and the 128-row publication budget.
 Commands journal their immutable request before delivery and clear it after
 the matching receipt. Bury confirms the calendar day after the submitted
 Study day. An annotation save confirms the revision immediately after the
-submitted revision. A staged repertoire reply replacement confirms the same
-one-step revision change. Current direct route edits use `route_edited`.
+submitted revision. A staged repertoire reply replacement confirms a changed
+line and a one-step revision change. Direct route edits confirm a changed line
+and an advanced revision. Current direct route edits use `route_edited`.
 Receipt replay creates no additional effects. After Bury acceptance, retry
 uses Next if delivery of the new exercise is interrupted. Visibility and
 unmount cancel disposable reads. Pending commands remain recoverable by

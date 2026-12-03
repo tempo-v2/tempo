@@ -178,8 +178,8 @@ test("opening edit receipts settle only their originating command variant", asyn
       }
     });
 
-    await t.test("staged replacement requires the publication revision after its base", async sub => {
-      const direct = [{ ...replaced, revision: replace.command.revision }, replaced];
+    await t.test("staged replacement requires a changed line and the next publication revision", async sub => {
+      const direct = [{ ...replaced, revision: replace.command.revision }, { ...replaced, id: replace.command.line_id }, replaced];
       sub.mock.method(globalThis, "fetch", async (path, options) => {
         assert.equal(path, "/api/openings/edit");
         assert.deepEqual(JSON.parse(options.body), replace.command);
@@ -188,12 +188,39 @@ test("opening edit receipts settle only their originating command variant", asyn
       try {
         await assert.rejects(deliverLineEdit(replace), /Save confirmation was incomplete/);
         assert.equal(storage.get(key), JSON.stringify(replace));
+        await assert.rejects(deliverLineEdit(replace), /Save confirmation was incomplete/);
+        assert.equal(storage.get(key), JSON.stringify(replace));
         assert.deepEqual(await deliverLineEdit(replace), replaced);
         assert.equal(storage.has(key), false);
       } finally {
         storage.clear();
       }
     });
+
+    const legacy = { name: "Opening", command: { dataset, line_id: "line", revision: 4, moves: ["e2e4"] } };
+    for (const [name, entry, correct] of [["current", directEdit, routeEdited],
+      ["predecessor", legacy, { id: "new-line", revision: 6 }]]) {
+      await t.test(`${name} route editing requires a changed line and an advanced revision`, async sub => {
+        const posted = [];
+        const replies = [{ ...correct, id: entry.command.line_id }, { ...correct, revision: entry.command.revision }, correct];
+        sub.mock.method(globalThis, "fetch", async (path, options) => {
+          assert.equal(path, "/api/openings/edit");
+          posted.push(JSON.parse(options.body));
+          return Response.json(replies.shift());
+        });
+        try {
+          for (let invalid = 0; invalid < 2; invalid++) {
+            await assert.rejects(deliverLineEdit(entry), /Save confirmation was incomplete/);
+            assert.equal(storage.get(key), JSON.stringify(entry));
+          }
+          assert.deepEqual(await deliverLineEdit(entry), correct);
+          assert.deepEqual(posted, [entry.command, entry.command, entry.command]);
+          assert.equal(storage.has(key), false);
+        } finally {
+          storage.clear();
+        }
+      });
+    }
 
     await t.test("mounted status retains a removal until that command has a removal receipt", async sub => {
       const token = "c".repeat(64);
@@ -236,7 +263,6 @@ test("opening edit receipts settle only their originating command variant", asyn
     });
 
     await t.test("retained route edits accept both direct predecessor receipt shapes", async sub => {
-      const legacy = { name: "Opening", command: { dataset, line_id: "line", revision: 4, moves: ["e2e4"] } };
       const accepted = [{ id: "new-line", revision: 6 }, { id: "new-line", revision: 6, requeued: 3 }];
       const direct = [{ kind: "pending", command: "c".repeat(64) }, ...accepted];
       sub.mock.method(globalThis, "fetch", async (path, options) => {
