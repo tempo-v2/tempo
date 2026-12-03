@@ -28,16 +28,17 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
         const saved = await pendingCardAction(target.dataset, "manage");
         if (signal.aborted) return;
         const action = saved?.action;
-        const matching = action?.kind === "replace_tactic" &&
-          action.target.card === target.card && action.target.version === target.version;
-        if (matching) setAttempt(saved);
-        // A saved delivery can be retried without displaying its solution.
-        // Reopened drafts still need the server's current disclosure check.
+        if (action?.kind === "replace_tactic" &&
+            action.target.card === target.card && action.target.version === target.version) {
+          // Retry the exact saved payload without rendering its private PGN.
+          setAttempt(saved);
+          return;
+        }
         const view = await readView("tactics/edit?" + query, signal);
         if (!signal.aborted) {
           setDetail(view);
-          setName(matching ? action.name : view.title);
-          setPgn(matching ? action.pgn : position(view.route).pgn());
+          setName(view.title);
+          setPgn(position(view.route).pgn());
         }
       } catch (error) {
         if (!signal.aborted) setIssue(error);
@@ -60,7 +61,10 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
     } catch (error) {
       if (mounted.current) {
         setIssue(error);
-        if ([400, 404, 409, 422].includes(error.status)) setAttempt(null);
+        if ([400, 404, 409, 422].includes(error.status)) {
+          setAttempt(null);
+          if (!detail) setReload(value => value + 1);
+        }
       }
     } finally {
       busy.current = false;

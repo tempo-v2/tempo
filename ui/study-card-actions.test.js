@@ -163,7 +163,7 @@ test("mounted Study continues grading after a failed Mark", async t => {
   }
 });
 
-test("a recovered tactic edit withholds its saved PGN during a newer blind attempt", async t => {
+test("recovering a tactic replacement never displays its saved PGN", async t => {
   const { parseHTML } = await import("linkedom");
   const { act, createElement } = await import("react");
   const { createRoot } = await import("react-dom/client");
@@ -207,12 +207,12 @@ test("a recovered tactic edit withholds its saved PGN during a newer blind attem
   const root = createRoot(document.querySelector("main"));
   try {
     await act(async () => { root.render(createElement(module.exports.PersonalTacticEditor, { target })); });
-    assert.deepEqual(requests, ["/api/tactics/edit"]);
+    assert.deepEqual(requests, [], "retrying a saved change does not need a route read");
     assert.equal(document.querySelector("textarea"), null);
     assert.doesNotMatch(document.querySelector("main").textContent, /e4 e5/);
     const buttons = [...document.querySelectorAll("button")].map(button => button.textContent);
     assert.ok(buttons.includes("Retry saved change"));
-    assert.ok(buttons.includes("End exercise and open editor"));
+    assert.ok(!buttons.includes("End exercise and open editor"));
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {
