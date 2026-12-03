@@ -338,7 +338,6 @@ fn reject_external_assessment(db: &Connection, attempt: i64) -> Result<()> {
     Ok(())
 }
 
-/// Assign an external assessment identity in the caller's acceptance transaction.
 pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerState> {
     check_dataset(Some(&input.dataset), &crate::db::dataset(db)?)?;
     if crate::full_line_store::for_review(db, input.attempt)?.is_some() {

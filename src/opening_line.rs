@@ -129,20 +129,22 @@ fn read_content(
     repertoire: &str,
     color: &str,
     position: &str,
-) -> Result<Option<Content>> {
+    answer_limit: usize,
+) -> Result<Option<(Content, usize)>> {
     let row = db
         .query_row(
-            "SELECT c.id,c.answer_version,c.position_id,c.answers,
+            "SELECT c.id,c.answer_version,c.position_id,
+             CASE WHEN octet_length(c.answers)<=?4 THEN c.answers END,
              (SELECT epoch FROM current_opening_catalog_reply WHERE card=c.id),
              EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id)
          FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
-            (repertoire, color, position),
+            (repertoire, color, position, answer_limit),
             |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(3)?,
                     r.get(4)?,
                     r.get(5)?,
                 ))
@@ -150,14 +152,18 @@ fn read_content(
         )
         .optional()?;
     row.map(|(card, version, position, answers, epoch, introduced)| {
-        Ok(Content {
-            card,
-            version,
-            epoch,
-            position,
-            answers: serde_json::from_str(&answers)?,
-            introduced,
-        })
+        let answers = answers.ok_or(ContextUnavailable)?;
+        Ok((
+            Content {
+                card,
+                version,
+                epoch,
+                position,
+                answers: serde_json::from_str(&answers)?,
+                introduced,
+            },
+            answers.len(),
+        ))
     })
     .transpose()
 }
@@ -194,21 +200,24 @@ fn hydrate(
 ) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
     let row = db
         .query_row(
-            "SELECT c.title,c.color,c.fen,c.position_id,c.repertoire_id,c.answer_version,c.answers,
+            "SELECT c.title,c.color,
+             CASE WHEN octet_length(c.fen)<=?3 THEN c.fen END,
+             c.position_id,c.repertoire_id,c.answer_version,
+             CASE WHEN octet_length(c.answers)<=?2 THEN c.answers END,
              published.epoch, EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id), published.study_label
          FROM active_cards c
          CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
          WHERE c.id=?1 AND c.kind='opening'",
-            [card],
+            (card, MAX_EXERCISE_BYTES, MAX_CONTEXT_BYTES),
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(6)?,
                     r.get::<_, i64>(7)?,
                     r.get::<_, bool>(8)?,
                     decode_label(r.get_ref(9)?),
@@ -240,6 +249,9 @@ fn hydrate(
         matches!(color.as_str(), "white" | "black"),
         ContextUnavailable
     );
+    let fen = fen.ok_or(ContextUnavailable)?;
+    let answers = answers.ok_or(ContextUnavailable)?;
+    let mut answer_budget = MAX_EXERCISE_BYTES - answers.len();
     let answers: Vec<String> = serde_json::from_str(&answers).context(ContextUnavailable)?;
     ensure!(
         !answers.is_empty() && !version.is_empty(),
@@ -254,7 +266,17 @@ fn hydrate(
         let movement_text = chess::uci(movement);
         ensure!(&movement_text == input, ContextUnavailable);
         if chess::color_name(board.turn()) == color {
-            let fact = read_content(db, &repertoire, &color, &chess::position_id(&board))?;
+            let fact = read_content(
+                db,
+                &repertoire,
+                &color,
+                &chess::position_id(&board),
+                answer_budget,
+            )?
+            .map(|(fact, bytes)| {
+                answer_budget -= bytes;
+                fact
+            });
             let target = pass.and_then(|pass| pass.targets.iter().find(|(index, _)| *index == ply));
             if let Some((_, target)) = target {
                 ensure!(
@@ -817,11 +839,16 @@ pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
 }
 
 fn source_current(db: &Connection, line: &str, version: &str) -> Result<bool> {
-    let route = db.query_row(
-        "SELECT route FROM active_opening_routes WHERE id=?1 AND length(CAST(route AS BLOB))<=?2",
-        (line, MAX_CONTEXT_BYTES),
-        |r| r.get::<_, String>(0),
-    ).optional()?;
+    let route = db
+        .query_row(
+            "SELECT CASE WHEN octet_length(o.canonical_route)<=?2 THEN o.canonical_route
+                     WHEN o.canonical_route IS NULL AND octet_length(o.route)<=?2 THEN o.route END
+         FROM active_opening_routes a JOIN openings o ON o.id=a.id WHERE a.id=?1",
+            (line, MAX_CONTEXT_BYTES),
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
     Ok(route.is_some_and(|route| chess::id(&[&route]) == version))
 }
 
@@ -864,13 +891,18 @@ fn step_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     let Some(issued) = &run.exercise.content[index] else {
         return Ok(true);
     };
-    let current = read_content(
+    let current = match read_content(
         db,
         &run.exercise.repertoire,
         &run.exercise.color,
         &issued.position,
-    )?;
-    Ok(current.is_some_and(|current| {
+        MAX_EXERCISE_BYTES,
+    ) {
+        Ok(current) => current,
+        Err(error) if error.is::<ContextUnavailable>() => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(current.is_some_and(|(current, _)| {
         current.card == issued.card
             && current.version == issued.version
             && current.epoch == issued.epoch

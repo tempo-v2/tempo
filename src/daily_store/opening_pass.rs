@@ -105,10 +105,10 @@ fn planner_parents(
     remaining: &mut usize,
 ) -> Result<Vec<String>> {
     let mut query = db.prepare_cached(
-        "SELECT parents FROM daily_new
-         WHERE day=?1 AND generation=?2 AND card_id=?3 AND committed=0",
+        "SELECT CASE WHEN octet_length(parents)<=?4 THEN parents END
+         FROM daily_new WHERE day=?1 AND generation=?2 AND card_id=?3 AND committed=0",
     )?;
-    let mut rows = query.query((&day.key, day.opening_head, card))?;
+    let mut rows = query.query((&day.key, day.opening_head, card, *remaining))?;
     let row = rows.next()?.ok_or(Preparing)?;
     let ValueRef::Text(parents) = row.get_ref(0)? else {
         return Err(Preparing.into());
@@ -192,7 +192,7 @@ fn prepare_scope(
     deadline: Instant,
 ) -> Result<HashMap<usize, Candidate>> {
     let mut stmt = db.prepare_cached(
-        "SELECT m.line,o.canonical_route,o.start_at
+        "SELECT m.line,octet_length(o.canonical_route),o.start_at
          FROM opening_catalog_head h
          CROSS JOIN opening_catalog_line m ON
              (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
@@ -200,28 +200,37 @@ fn prepare_scope(
          WHERE (h.repertoire,h.color)=(?1,?2)",
     )?;
     let mut rows = stmt.query((repertoire, color))?;
+    // Read only route metadata from the scope cursor. The addressed projection
+    // below uses the remaining budget after processing each preceding route.
+    let mut load_route = db.prepare_cached(
+        "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route END
+         FROM openings WHERE id=?1",
+    )?;
     let mut best = HashMap::<usize, Candidate>::new();
     let anchor_ids: HashSet<_> = anchors.iter().map(|&i| entries[i].card.as_str()).collect();
     let mut reply = db.prepare_cached(
-        "SELECT c.id,EXISTS(SELECT 1 FROM learning WHERE card_id=c.id),c.answers
+        "SELECT c.id,EXISTS(SELECT 1 FROM learning WHERE card_id=c.id),
+             CASE WHEN octet_length(c.answers)<=?4 THEN c.answers END
          FROM active_opening_position c
          WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
     )?;
     while let Some(row) = rows.next()? {
         ensure!(Instant::now() < deadline, Preparing);
-        let route = match row.get_ref(1)? {
-            ValueRef::Null => continue,
-            ValueRef::Text(bytes) => std::str::from_utf8(bytes).map_err(|_| Preparing)?,
-            _ => return Err(Preparing.into()),
+        let Some(route_bytes) = row.get::<_, Option<usize>>(1)? else {
+            continue;
         };
-        ensure!(
-            route.len() <= MAX_ROUTE_BYTES && route.len() <= *remaining,
-            Preparing
-        );
-        *remaining -= route.len();
-        let version = chess::id(&[route]);
-        let route: chess::Route = serde_json::from_str(route).map_err(|_| Preparing)?;
+        let allowance = MAX_ROUTE_BYTES.min(*remaining);
+        ensure!(route_bytes <= allowance, Preparing);
         let line: String = row.get(0)?;
+        let mut route_rows = load_route.query((&line, allowance))?;
+        let route_row = route_rows.next()?.ok_or(Preparing)?;
+        let ValueRef::Text(route) = route_row.get_ref(0)? else {
+            return Err(Preparing.into());
+        };
+        ensure!(route.len() == route_bytes, Preparing);
+        *remaining -= route_bytes;
+        let version = chess::id(&[std::str::from_utf8(route).map_err(|_| Preparing)?]);
+        let route: chess::Route = serde_json::from_slice(route).map_err(|_| Preparing)?;
         let start_at: usize = row.get(2)?;
         let mut occurrences = Vec::new();
         let mut seen = HashSet::new();
@@ -231,7 +240,8 @@ fn prepare_scope(
             if chess::color_name(board.turn()) != color {
                 return Ok(());
             }
-            let mut replies = reply.query((repertoire, color, chess::position_id(board)))?;
+            let mut replies =
+                reply.query((repertoire, color, chess::position_id(board), *remaining))?;
             let Some(row) = replies.next()? else {
                 return Ok(());
             };
