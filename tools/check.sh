@@ -36,6 +36,7 @@ case "${1:-develop}" in
     check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
     check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
+    check_boundary preview_tests::study_preparation_start_failure_leaves_health_and_context_available
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary preview_tests::external_opening_miss_routes_are_absent_from_private_web
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts

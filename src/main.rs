@@ -1206,44 +1206,13 @@ fn start_game_workers(
     (games, recovery)
 }
 
-async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
-    ensure!(
-        path.join("index.html").is_file(),
-        "build the UI first with npm --prefix ui ci and npm --prefix ui run build"
-    );
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
-    let port = listener.local_addr()?.port();
-    let private = match private_web::listen(&path).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("Lean private web unavailable: {error:#}");
-            None
-        }
-    };
-    let db = if db.exists() {
-        db.canonicalize()?
-    } else {
-        let directory = db
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        directory
-            .canonicalize()?
-            .join(db.file_name().context("enter a database file name")?)
-    };
-    // Fence the previous worker before any schema or data writes.
-    let database_lock = lock_database(&db)?;
-    let connection = Database::init(&db)?;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let (shutdown, mut plan_shutdown) = tokio::sync::watch::channel(false);
-    let (writer, writer_thread) =
-        writer::Writer::start_joinable(connection, Some(database_lock), shutdown.subscribe())?;
-    let plan_writer = writer.clone();
-    let plan_db = db.clone();
+fn start_study_preparation(
+    plan_db: PathBuf,
+    plan_writer: writer::Writer,
+    mut plan_shutdown: tokio::sync::watch::Receiver<bool>,
+) -> io::Result<std::thread::JoinHandle<Result<()>>> {
     let plan_runtime = tokio::runtime::Handle::current();
-    let preparation = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("tempo-prepare-study".into())
         .spawn(move || -> Result<()> {
             let _runtime = plan_runtime.enter();
@@ -1273,7 +1242,68 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
                 }
             }
             daily_store::run(&plan_db, plan_writer, plan_shutdown)
-        })?;
+        })
+}
+
+async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
+    ensure!(
+        path.join("index.html").is_file(),
+        "build the UI first with npm --prefix ui ci and npm --prefix ui run build"
+    );
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let stop = async {
+        tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
+    };
+    serve_on(db, listener, without_worker, stop, start_study_preparation).await
+}
+
+async fn serve_on(
+    db: PathBuf,
+    listener: tokio::net::TcpListener,
+    without_worker: bool,
+    stop: impl Future<Output = ()>,
+    start_preparation: impl FnOnce(
+        PathBuf,
+        writer::Writer,
+        tokio::sync::watch::Receiver<bool>,
+    ) -> io::Result<std::thread::JoinHandle<Result<()>>>,
+) -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
+    let port = listener.local_addr()?.port();
+    let private = match private_web::listen(&path).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("Lean private web unavailable: {error:#}");
+            None
+        }
+    };
+    let db = if db.exists() {
+        db.canonicalize()?
+    } else {
+        let directory = db
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        directory
+            .canonicalize()?
+            .join(db.file_name().context("enter a database file name")?)
+    };
+    // Fence the previous worker before any schema or data writes.
+    let database_lock = lock_database(&db)?;
+    let connection = Database::init(&db)?;
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let (writer, writer_thread) =
+        writer::Writer::start_joinable(connection, Some(database_lock), shutdown.subscribe())?;
+    let preparation = match start_preparation(db.clone(), writer.clone(), shutdown.subscribe()) {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            eprintln!("Could not start Study queue preparation: {error}");
+            None
+        }
+    };
     let forecast = match daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe()) {
         Ok(thread) => Some(thread),
         Err(error) => {
@@ -1356,7 +1386,7 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
             Ok::<_, io::Error>(())
         },
         async {
-            tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
+            stop.await;
             shutdown.send_replace(true);
             if let Some(wake) = &edit_wake {
                 wake.notify();
@@ -1386,10 +1416,7 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
                 failed.push(format!("{name} panicked"));
             }
         }
-        for thread in [Some(preparation), games_thread, cleaner]
-            .into_iter()
-            .flatten()
-        {
+        for thread in [preparation, games_thread, cleaner].into_iter().flatten() {
             let name = thread.thread().name().unwrap_or("worker").to_owned();
             match thread.join() {
                 Ok(Ok(())) => {}
@@ -1942,6 +1969,63 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn study_preparation_start_failure_leaves_health_and_context_available() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let expected_dataset = db::dataset(&Database::init(&database)?)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (stop, stopping) = oneshot::channel();
+        let server = tokio::spawn(serve_on(
+            database,
+            listener,
+            true,
+            async {
+                let _ = stopping.await;
+            },
+            |_, _, _| {
+                Err(io::Error::other(
+                    "injected Study preparation thread failure",
+                ))
+            },
+        ));
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()?;
+            let health = client
+                .get(format!("{origin}/api/health"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(health, json!({"status":"ready","profile":"lean"}));
+            let context = client
+                .get(format!("{origin}/api/context"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(context, json!({"dataset":expected_dataset}));
+            let next = client
+                .post(format!("{origin}/api/study/next"))
+                .json(&json!({"dataset":expected_dataset}))
+                .send()
+                .await?;
+            assert_eq!(next.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(next.json::<Value>().await?["code"], "study_preparing");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let _ = stop.send(());
+        let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
+        result?;
+        stopped
+    }
 
     // These HTTP tests share the process-wide preview permit.
     static TACTIC_PREVIEW_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
