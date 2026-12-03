@@ -1252,17 +1252,33 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
         "build the UI first with npm --prefix ui ci and npm --prefix ui run build"
     );
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let private = match private_web::listen(&path).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("Lean private web unavailable: {error:#}");
+            None
+        }
+    };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let stop = async {
         tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
     };
-    serve_on(db, listener, without_worker, stop, start_study_preparation).await
+    serve_on(
+        db,
+        listener,
+        private,
+        without_worker,
+        stop,
+        start_study_preparation,
+    )
+    .await
 }
 
 async fn serve_on(
     db: PathBuf,
     listener: tokio::net::TcpListener,
+    private: Option<(tokio::net::TcpListener, private_web::Access)>,
     without_worker: bool,
     stop: impl Future<Output = ()>,
     start_preparation: impl FnOnce(
@@ -1273,13 +1289,6 @@ async fn serve_on(
 ) -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
     let port = listener.local_addr()?.port();
-    let private = match private_web::listen(&path).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("Lean private web unavailable: {error:#}");
-            None
-        }
-    };
     let db = if db.exists() {
         db.canonicalize()?
     } else {
@@ -1981,6 +1990,7 @@ mod preview_tests {
         let server = tokio::spawn(serve_on(
             database,
             listener,
+            None,
             true,
             async {
                 let _ = stopping.await;
