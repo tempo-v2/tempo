@@ -1,11 +1,12 @@
 use super::Query;
 use crate::{
     book_miss, catalog, db, full_line, full_line_store, game_feedback, games, job_store, jobs,
-    lichess_catalog, opening_edit, opening_miss, opening_playback, optional_read::Reader, queue,
-    queue_store,
+    lichess_catalog, opening_edit, opening_miss, opening_playback,
+    optional_read::{self, Reader},
+    queue, queue_store,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
 macro_rules! query {
     ($name:ident, $input:ty, $output:ty, $lane:ident, $read:expr) => {
@@ -146,13 +147,34 @@ query!(
 query!(book_miss_settings, (), Value, BookMissSettings, |db, ()| {
     book_miss::settings(db)
 });
-query!(
-    archives,
-    String,
-    Vec<games::Replay>,
-    GamesArchive,
-    |db, after| games::archive(db, &after, 50)
-);
+pub(crate) struct GamesArchive(PathBuf);
+
+pub(crate) fn archives(database: PathBuf) -> GamesArchive {
+    GamesArchive(database)
+}
+
+impl GamesArchive {
+    pub(crate) async fn execute(
+        &self,
+        input: games::ArchiveQuery,
+    ) -> anyhow::Result<(String, Option<Vec<u8>>)> {
+        optional_read::project_before(
+            Reader::GamesArchive,
+            self.0.clone(),
+            Instant::now() + optional_read::DEADLINE,
+            optional_read::VM_BUDGET,
+            move |db, _| games::archive(db, input),
+            |page, deadline, cancelled| {
+                let bytes = page
+                    .rows
+                    .map(|rows| optional_read::encode(rows, deadline, cancelled))
+                    .transpose()?;
+                Ok((page.basis, bytes))
+            },
+        )
+        .await
+    }
+}
 query!(
     fork_review,
     games::fork_review::Filter,

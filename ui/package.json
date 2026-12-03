@@ -13,6 +13,7 @@
     "react-dom": "19.2.6"
   },
   "devDependencies": {
-    "esbuild": "0.27.3"
+    "esbuild": "0.27.3",
+    "linkedom": "0.18.15"
   }
 }

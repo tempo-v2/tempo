@@ -4,7 +4,9 @@ import { useBoardDetails } from "./exercise_layout.jsx";
 import { play, position, Replay } from "./board.jsx";
 import { BetterCaptures } from "./better_captures.jsx";
 import { GameFeedback } from "./game_feedback.jsx";
-import { More, useList } from "./library.jsx";
+import { More } from "./library.jsx";
+import { emptyArchive, observeGameArchive } from "./game_archive.js";
+import { decodeGameJobs } from "./game_job_status.js";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -15,7 +17,9 @@ function jobLabel(job) {
     case "compare_new": return "Compare repertoires";
     case "fork_new": return "Scan for forks";
     case "publish": return "Publish tactics";
-    default: return job.provider === "archive" ? "Scan games" : labels[job.provider];
+    default:
+      if (job.provider === "archive") return "Scan games";
+      return Object.hasOwn(labels, job.provider) ? labels[job.provider] : "Games job";
   }
 }
 
@@ -37,7 +41,18 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const { desktop, ref: details } = useBoardDetails(game?.id);
   const [controlsTarget, setControlsTarget] = useState(null);
   const [mode, setMode] = useState("games");
-  const list = useList("games", mode === "games");
+  const [archive, setArchive] = useState(emptyArchive);
+  const archiveReader = useRef(null);
+  useEffect(() => {
+    if (mode !== "games") return;
+    const reader = observeGameArchive(setArchive);
+    archiveReader.current = reader;
+    return () => {
+      reader.close();
+      archiveReader.current = null;
+    };
+  }, [mode]);
+  const list = { ...archive, load: append => archiveReader.current?.load(append) };
   const hasArchivedGames = list.rows.length > 0;
   const [context, setContext] = useState(null);
   const [contextRetry, setContextRetry] = useState(0);
@@ -52,6 +67,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
   const importDetails = useRef(null);
   const importInteracted = useRef(false);
   const [jobs, setJobs] = useState([]);
+  const [jobsError, setJobsError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const refreshJobs = useRef(null);
@@ -106,7 +122,6 @@ export function Games({ jump, addOpening, settings, sounds }) {
     let timer;
     let pending;
     let dirty = false;
-    let prior = "";
     async function poll() {
       clearTimeout(timer);
       if (!live || document.hidden || pending) return;
@@ -116,12 +131,10 @@ export function Games({ jump, addOpening, settings, sounds }) {
       try {
         const result = await readView("games/jobs", request.signal);
         if (!live || request.signal.aborted) return;
-        const fingerprint = JSON.stringify(result.map(({ id, added, status }) => [id, added, status]));
-        if (prior && prior !== fingerprint) list.load();
-        prior = fingerprint;
-        setJobs(result);
+        setJobs(decodeGameJobs(result));
+        setJobsError("");
       } catch (error) {
-        if (live && !request.signal.aborted && error.code !== "view_unavailable") setError(error.message);
+        if (live && !request.signal.aborted && error.code !== "view_unavailable") setJobsError(error.message);
       } finally {
         pending = null;
         if (live && !document.hidden) timer = setTimeout(poll, dirty ? 0 : 2000);
@@ -205,6 +218,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
     if (next === mode) return;
     clearReplay();
     setContext(null);
+    setArchive(emptyArchive);
     setMode(next);
   }
   const scan = jobs.find(entry => entry.operation === "scan");
@@ -306,6 +320,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
           </form>
         </details>
         {error && <p className="error" role="alert">{error}</p>}
+        {jobsError && <p className="error" role="alert">{jobsError}</p>}
         {jobs.length > 0 && <details><summary>Recent jobs</summary>
           <TempoDataTable label="Recent jobs" rows={jobs} rowKey={row => row.id}
             columnOrder={["job", "status", "result", "action"]} maxRows={20} sortable
