@@ -125,7 +125,7 @@ impl Fixture {
 
     fn command(&mut self, input: Value) -> Result<Applied> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
-        let applied = apply(&tx, serde_json::from_value(input)?, self.now, assess)?;
+        let applied = apply(&tx, serde_json::from_value(input)?, self.now, assess, None)?;
         tx.commit()?;
         Ok(applied)
     }
@@ -662,7 +662,7 @@ fn assessment_failure_rolls_back_session_receipt_coverage_and_learning() -> Resu
     let command: Command = serde_json::from_value(f.input(&first, json!({"kind":"reveal"})))?;
     {
         let tx = f.db.transaction_with_behavior(Immediate)?;
-        assert!(apply(&tx, command, f.now, reject).is_err());
+        assert!(apply(&tx, command, f.now, reject, None).is_err());
     }
     assert_eq!(before, f.schedules()?);
     assert_eq!(f.count("opening_session_receipt")?, 0);

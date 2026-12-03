@@ -1,7 +1,7 @@
 //! Opening exercise progression. This module receives values only.
 //!
-//! An exercise has one target, its final decision. Every preceding decision is
-//! contextual recall or an explicitly shown move. Selection and persistence are
+//! An exercise ends at its final target. Intermediate decisions can be targets
+//! or contextual moves. Selection and persistence are
 //! intentionally absent from this module.
 use serde::{Deserialize, Serialize};
 
@@ -129,6 +129,7 @@ impl State {
         next_covered: bool,
     ) -> Result<Effects, Invalid> {
         let step = steps.get(self.index).ok_or(Invalid::Action)?;
+        let terminal = self.index + 1 == steps.len();
         let mut effects = Effects::default();
         match action {
             Action::Leave if self.phase != Phase::Closed => {
@@ -165,7 +166,7 @@ impl State {
                 }
                 let feedback = self.feedback.as_mut().ok_or(Invalid::Action)?;
                 feedback.moves = step.route_moves();
-                self.phase = if step.target {
+                self.phase = if terminal {
                     Phase::Complete
                 } else {
                     Phase::Accepted
@@ -188,7 +189,7 @@ impl State {
                 let correct = played.is_some_and(|movement| step.answers.contains(movement));
                 let assessment = (step.target || !correct).then_some(correct);
                 let alternate = correct && played != Some(&step.movement);
-                let restore = alternate && !step.target;
+                let restore = alternate && !terminal;
                 let moves = if correct && !restore {
                     if alternate {
                         vec![played.expect("correct answer").clone()]
@@ -207,7 +208,7 @@ impl State {
                 });
                 self.phase = if !correct || restore {
                     Phase::Correction
-                } else if step.target {
+                } else if terminal {
                     Phase::Complete
                 } else {
                     Phase::Accepted
@@ -227,5 +228,62 @@ impl State {
         }
         self.revision += 1;
         Ok(effects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_intermediate_target_is_assessed_and_advances_after_correction() {
+        let steps = [
+            Step {
+                fen: String::new(),
+                movement: "c2c3".into(),
+                opponent: Some("g8f6".into()),
+                answers: vec!["c2c3".into()],
+                introduced: true,
+                target: true,
+            },
+            Step {
+                fen: String::new(),
+                movement: "b2b4".into(),
+                opponent: None,
+                answers: vec!["b2b4".into()],
+                introduced: false,
+                target: true,
+            },
+        ];
+        let mut state = State::new(&steps[0], true);
+        assert_eq!(state.role, Some(Role::Scheduled));
+        let missed = state.apply(&steps, &Action::Reveal, false).unwrap();
+        assert_eq!(missed.assessment, Some(false));
+        assert!(missed.target_answered);
+        assert_eq!(state.phase, Phase::Correction);
+        let corrected = state
+            .apply(
+                &steps,
+                &Action::Play {
+                    movement: "c2c3".into(),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(corrected.assessment, None);
+        assert_eq!(state.phase, Phase::Accepted);
+        state.apply(&steps, &Action::Advance, false).unwrap();
+        assert_eq!(state.role, Some(Role::Teach));
+        let taught = state
+            .apply(
+                &steps,
+                &Action::Play {
+                    movement: "b2b4".into(),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(taught.assessment, Some(true));
+        assert_eq!(state.phase, Phase::Complete);
     }
 }

@@ -30,6 +30,9 @@ case "${1:-develop}" in
     check_boundary capture_publication::tests::supported_played_answer_preserves_existing_practice_card_only
     check_boundary review::tests::issued_branch_finishes_only_at_its_payoff_and_replays
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
+    check_boundary review::tests::italian_reviews_and_introduction_share_one_authored_pass
+    check_boundary review::tests::ready_tactic_next_survives_opening_route_preparation_denial
+    check_boundary review::tests::schema_58_opening_prompt_and_accepted_receipt_survive_grouping_migration
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
@@ -52,7 +55,7 @@ case "${1:-develop}" in
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- games.test.js study-card-actions.test.js
+    time npm --prefix ui test -- games.test.js study-card-actions.test.js opening-line.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

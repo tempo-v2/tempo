@@ -279,7 +279,10 @@ pub fn opening_command_at(
     now: i64,
 ) -> Result<serde_json::Value> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    let applied = opening_line::apply(&tx, input, now, opening_assessment)?;
+    let next_work = opening_line::next_target(&tx, &input, now)?
+        .map(|card| queue_store::advance_opening_pass(&tx, &card, now))
+        .transpose()?;
+    let applied = opening_line::apply(&tx, input, now, opening_assessment, next_work)?;
     if let Some((work, completed)) = applied.finished {
         queue_store::finish(&tx, work, completed, now)?;
     }
@@ -306,7 +309,19 @@ pub fn next_at(db: &mut Connection, input: Next, now: i64) -> Result<Option<Revi
     let view = match selected {
         Some(target) if target.kind == "opening" => {
             study_store::issue_at(&tx, None, now)?;
-            Some(opening_line::start(&tx, &target.card, target.work, now)?)
+            let pass = target.opening_pass.map(|pass| opening_line::PassContent {
+                line: pass.line,
+                version: pass.version,
+                route: pass.route,
+                targets: pass.targets,
+            });
+            Some(opening_line::start_pass(
+                &tx,
+                &target.card,
+                target.work,
+                now,
+                pass,
+            )?)
         }
         Some(target) => {
             study_store::issue_at(&tx, Some((&target.card, &target.kind)), now)?;
@@ -1937,6 +1952,312 @@ mod tests {
         );
         assert_eq!(writes, db.total_changes());
         assert_eq!(study_store::current(&db)?.unwrap().attempt, last.attempt);
+        Ok(())
+    }
+
+    #[test]
+    fn italian_reviews_and_introduction_share_one_authored_pass() -> Result<()> {
+        for (anchor, chain) in [
+            ("c2c3", false),
+            ("b2b4", false),
+            ("f3g5", false),
+            ("c2c3", true),
+        ] {
+            italian_pass(anchor, chain)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ready_tactic_next_survives_opening_route_preparation_denial() -> Result<()> {
+        for pending_tactic in [false, true] {
+            tactic_with_unavailable_openings(pending_tactic)?;
+        }
+        Ok(())
+    }
+
+    fn tactic_with_unavailable_openings(pending_tactic: bool) -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("openings-unavailable.sqlite3"))?;
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Unavailable openings".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('tactic','tactic','Tactic','white',?1,'tactic',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        if pending_tactic {
+            for n in 0..70 {
+                crate::catalog::save_opening(
+                    &db,
+                    &crate::catalog::OpeningInput {
+                        name: format!("Repertoire {n}"),
+                        color: "white".into(),
+                        route: chess::parse_gap_pgn("1. d4 *")?.main,
+                        start_at: 0,
+                    },
+                    None,
+                )?;
+            }
+        }
+        let now = Utc::now().timestamp();
+        while !queue_store::seed_batch(&mut db)? {}
+        if pending_tactic {
+            db.execute("INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+                SELECT card_id,kind,availability_version,0,CASE kind WHEN 'tactic' THEN 1 ELSE 0 END,NULL
+                FROM prepared_queue", [])?;
+        }
+        daily_store::prepare_test_day(&mut db, now)?;
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext| match event.action {
+            AuthAction::Read {
+                table_name: "openings",
+                column_name: "canonical_route",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        daily_store::order::prepare_test(&mut db, now)?;
+        let next = next_at(
+            &mut db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            now,
+        )?
+        .unwrap();
+        assert_eq!(next.kind, "tactic");
+        assert_eq!(
+            db.query_row("SELECT complete FROM study_order_state", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_58_opening_prompt_and_accepted_receipt_survive_grouping_migration() -> Result<()> {
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("predecessor.sqlite3");
+        let mut db = db::Database::predecessor(&path, 58)?;
+        let now = Utc::now().timestamp();
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "One move".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let tx = db.transaction()?;
+        let card = tx.query_row("SELECT id FROM active_cards", [], |r| r.get::<_, String>(0))?;
+        let work = tx.query_row(
+            "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at)
+             SELECT card_id,kind,availability_version,schedule_version,?2
+             FROM prepared_queue WHERE card_id=?1 RETURNING work",
+            (&card, now),
+            |r| r.get::<_, i64>(0),
+        )?;
+        let issued = serde_json::to_value(opening_line::start(&tx, &card, work, now)?)?;
+        tx.commit()?;
+        let answer = json!({"dataset":issued["dataset"], "run":issued["opening"]["run"],
+            "revision":issued["opening"]["revision"], "action":{"kind":"play","movement":"e2e4"}});
+        let seen = opening_command_at(&mut db, serde_json::from_value(answer.clone())?, now)?;
+        assert_eq!(seen["view"]["opening"]["feedback"]["rating"], "Good");
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        let before = db.total_changes();
+        assert_eq!(
+            opening_command_at(&mut db, serde_json::from_value(answer)?, now)?,
+            seen
+        );
+        let current: Value = serde_json::to_value(opening_line::current_at(&db, now)?)?;
+        assert_eq!(current["opening"]["phase"], "complete");
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    fn italian_pass(anchor: &str, chain: bool) -> Result<()> {
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("grouped.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let pgn = chess::parse_gap_pgn(
+            "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 (3... Nf6 4. Ng5) 4. c3 Nf6 5. d4 exd4 6. b4 *",
+        )?;
+        let root = crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Italian".into(),
+                color: "white".into(),
+                route: pgn.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        for route in pgn.variations {
+            crate::catalog::save_opening(
+                &db,
+                &crate::catalog::OpeningInput {
+                    name: "Two Knights".into(),
+                    color: "white".into(),
+                    route,
+                    start_at: 0,
+                },
+                Some(&root),
+            )?;
+        }
+        let now = Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,
+            CASE WHEN json_extract(answers,'$[0]') IN ('c2c3','f3g5') THEN ?2 ELSE ?3 END
+            FROM active_cards WHERE json_extract(answers,'$[0]')<>'b2b4'
+              AND (NOT ?4 OR json_extract(answers,'$[0]')<>'d2d4')",
+            (now - 172800, now - 86400, now + 86400, chain),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        db.execute("UPDATE daily_due SET ordinal=ordinal+100", [])?;
+        db.execute(
+            "UPDATE daily_due SET ordinal=0 WHERE card_id=(SELECT id FROM active_cards
+                WHERE json_extract(answers,'$[0]')=?1)",
+            [anchor],
+        )?;
+        db.execute(
+            "UPDATE daily_day SET mix_balance=?1",
+            [if anchor == "b2b4" {
+                1_000_000
+            } else {
+                -1_000_000
+            }],
+        )?;
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        assert_eq!(
+            db.query_row(
+                "SELECT json_extract(c.answers,'$[0]') FROM study_order_state s
+             JOIN study_order_entry e ON (e.generation,e.ordinal)=(s.head,s.cursor)
+             JOIN cards c ON c.id=e.card",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            anchor
+        );
+        let open = |db: &mut Connection| -> Result<Value> {
+            Ok(serde_json::to_value(next_at(
+                db,
+                Next {
+                    after: None,
+                    dataset: None,
+                },
+                now,
+            )?)?)
+        };
+        let act = |db: &mut Connection, view: &Value, action: Value| -> Result<Value> {
+            Ok(opening_command_at(
+                db,
+                serde_json::from_value(json!({
+                    "dataset":view["dataset"], "run":view["opening"]["run"],
+                    "revision":view["opening"]["revision"], "action":action
+                }))?,
+                now,
+            )?["view"]
+                .clone())
+        };
+        let mut runs = Vec::new();
+        for branch in [anchor == "f3g5", anchor != "f3g5"] {
+            let mut view = open(&mut db)?;
+            let run = view["opening"]["run"].clone();
+            let prefix = if runs.is_empty() { "recall" } else { "replay" };
+            assert_eq!(
+                view["opening"]["prompts"],
+                if branch { 4 } else { 6 },
+                "{view}"
+            );
+            let mut expected = vec![(prefix, "e2e4"), (prefix, "g1f3"), (prefix, "f1c4")];
+            if branch {
+                expected.push(("scheduled", "f3g5"));
+            } else {
+                expected.extend([
+                    ("scheduled", "c2c3"),
+                    (if chain { "teach" } else { "recall" }, "d2d4"),
+                    ("teach", "b2b4"),
+                ]);
+            }
+            for (index, &(role, movement)) in expected.iter().enumerate() {
+                assert_eq!(view["opening"]["run"], run);
+                assert_eq!(view["opening"]["role"], role, "{view}");
+                assert_eq!(
+                    view["opening"]["guide"],
+                    if role == "teach" {
+                        json!(movement)
+                    } else {
+                        Value::Null
+                    }
+                );
+                let action = if role == "replay" {
+                    json!({"kind":"replay"})
+                } else {
+                    json!({"kind":"play","movement":movement})
+                };
+                let reply = act(&mut db, &view, action.clone())?;
+                if movement == "c2c3" {
+                    drop(db);
+                    db = db::Database::init(&path)?;
+                }
+                if role == "scheduled" || role == "teach" {
+                    assert_eq!(reply["opening"]["feedback"]["rating"], "Good");
+                    let writes = db.total_changes();
+                    assert_eq!(act(&mut db, &view, action)?, reply);
+                    assert_eq!(db.total_changes(), writes);
+                }
+                view = reply;
+                if index + 1 < expected.len() {
+                    let advance = json!({"kind":"advance"});
+                    if chain && movement == "d2d4" {
+                        db.execute("UPDATE daily_clock SET openings=openings+1", [])?;
+                        let before = db.total_changes();
+                        assert!(
+                            act(&mut db, &view, advance.clone())
+                                .unwrap_err()
+                                .is::<daily_store::Preparing>()
+                        );
+                        assert_eq!(db.total_changes(), before);
+                        daily_store::prepare_test_day(&mut db, now)?;
+                    }
+                    view = act(&mut db, &view, advance)?;
+                }
+            }
+            assert_eq!(view["opening"]["phase"], "complete");
+            assert!(act(&mut db, &view, json!({"kind":"leave"}))?.is_null());
+            daily_store::order::prepare_test(&mut db, now)?;
+            runs.push(run);
+        }
+        assert_ne!(runs[0], runs[1]);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM attempts WHERE result IS NOT NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            if chain { 4 } else { 3 }
+        );
         Ok(())
     }
 
