@@ -66,6 +66,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                 fen,
                 activity,
                 editable,
+                study_day: crate::learning::day_at(chrono::Utc::now().timestamp())?,
             })
         },
     )
@@ -163,6 +164,7 @@ pub(crate) fn card_controls(db: &Connection) -> Result<Option<crate::study::Issu
         kind: "tactic",
         shown,
         work: work(db, attempt)?,
+        opening_day: None,
     }))
 }
 

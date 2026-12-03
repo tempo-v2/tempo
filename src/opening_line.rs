@@ -483,6 +483,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
         dataset: db::dataset(db)?,
         kind: "opening".into(),
         editable: true,
+        study_day: run.day,
         title: run.exercise.title,
         color: run.exercise.color,
         fen: chess::fen(&board),
@@ -637,6 +638,7 @@ pub(crate) fn card_controls(
         kind: "opening",
         shown,
         work: (!run.settled).then_some(run.work),
+        opening_day: Some(run.day),
     }))
 }
 

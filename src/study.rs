@@ -23,6 +23,7 @@ pub(crate) struct IssuedCard {
     pub kind: &'static str,
     pub shown: bool,
     pub work: Option<i64>,
+    pub opening_day: Option<String>,
 }
 
 #[derive(Debug)]
@@ -210,6 +211,7 @@ pub struct Review {
     pub fen: String,
     pub legal: Vec<String>,
     pub editable: bool,
+    pub study_day: String,
     #[serde(flatten)]
     pub activity: Activity,
 }

@@ -62,3 +62,102 @@ test("a known Bury receipt survives journal cleanup failure and is never reposte
     delete globalThis.testCardJournal;
   }
 });
+
+test("mounted Study continues grading after a failed Mark", async t => {
+  const { parseHTML } = await import("linkedom");
+  const { act, createElement } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const uiDir = fileURLToPath(new URL(".", import.meta.url));
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  const fakeGlobals = {
+    window, document,
+    HTMLElement: window.HTMLElement,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0),
+    cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  const previous = Object.fromEntries(Object.keys(fakeGlobals).map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, fakeGlobals);
+  const { outputFiles: [bundle] } = await build({
+    stdin: { contents: `export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";`,
+      resolveDir: uiDir },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
+    loader: { ".svg": "dataurl" }, write: false,
+    plugins: [{
+      name: "Study journal adapters",
+      setup(plugin) {
+        plugin.onResolve({ filter: /^\.\/(answer-journal|puzzle-journal)\.js$/ },
+          args => ({ path: args.path, namespace: "fixture" }));
+        plugin.onLoad({ filter: /journal\.js$/, namespace: "fixture" }, args => ({
+          resolveDir: uiDir,
+          contents: args.path.includes("answer")
+            ? `export * from "./src/answer-journal.js";
+               export const pendingCardAction = async () => null;
+               export const saveCardAction = async () => {};
+               export const acknowledgeCardAction = async () => {};
+               export const nextSavedAnswer = async () => null;
+               export const nextOpeningAction = async () => null;
+               export const savedOpeningLeave = async () => null;
+               export const importPredecessorAnswer = async () => {};
+               export const saveAnswer = async intent => intent;
+               export const resolveAnswer = async () => {};`
+            : `export * from "./src/puzzle-journal.js";
+               export const nextPuzzleCommand = async () => null;`,
+        }));
+      },
+    }],
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { Study, Notifications } = module.exports;
+  const commands = [];
+  const dataset = "test-dataset";
+  const day = "2026-12-03";
+  const card = {
+    dataset, attempt: 21, kind: "tactic", title: "", color: "white",
+    fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    legal: ["e2e4"], activity_mode: "single_answer", result: null, editable: true, study_day: day,
+  };
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    const url = new URL(path, "http://tempo.test");
+    switch (url.pathname) {
+      case "/api/study": return Response.json(card);
+      case "/api/study/counts": return Response.json({ dataset, day, reviews: 1, new: 0, preparing: false, opening_order: "standard" });
+      case "/api/study/card-action":
+        commands.push(JSON.parse(options.body));
+        return Response.json({ error: "Writer temporarily busy" }, { status: 503 });
+      case "/api/study/answer":
+        commands.push(JSON.parse(options.body));
+        return Response.json({ rating: "Again", display_move: "e2e4", answers: ["e2e4"] });
+      case "/api/study/card-notes":
+        return Response.json({ error: "Optional notes unavailable" }, { status: 503 });
+      case "/api/study/notes/21/address":
+        return Response.json({ code: "note_missing" }, { status: 404 });
+      default: assert.fail("Unexpected Study request " + path);
+    }
+  });
+  const root = createRoot(document.querySelector("main"));
+  const button = name => [...document.querySelectorAll("button")].find(element => element.textContent === name);
+  const click = name => button(name).dispatchEvent(new window.Event("click", { bubbles: true }));
+  try {
+    const sounds = { play() {}, cancel() {} };
+    await act(async () => { root.render(createElement(Notifications, null, createElement(Study, { sounds }))); });
+    assert.ok(button("Edit"), "editor availability comes from the issued card");
+    await act(async () => { click("Mark"); });
+    assert.equal(commands[0].action.kind, "mark");
+    assert.equal(button("Reveal answer").disabled, false);
+    assert.ok(button("Retry Mark"));
+    await act(async () => { click("Reveal answer"); });
+    assert.equal(commands[1].attempt, 21);
+    assert.match(document.querySelector("main").textContent, /Again/);
+    assert.ok(button("Edit"), "optional notes failure leaves Edit available");
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
+});

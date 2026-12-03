@@ -983,14 +983,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     if (!card) return;
     const dataset = card.dataset;
     const activity = activityAddress(card);
-    let command = cardAction(dataset, { kind, activity, ...(kind === "edit" ? { confirm: false } : {}) });
+    let command = cardAction(dataset, { kind, activity, ...(kind === "edit" ? { confirm: false } : kind === "bury" ? { day: card.study_day } : {}) });
     if (kind === "mark") { void markCard(command); return; }
     void run(async () => {
       let receipt;
       try {
         receipt = await deliverCardAction(command);
       } catch (error) {
-        if (error.code === "stale_attempt" || error.code === "stale_card_version") {
+        if (["stale_attempt", "stale_card_version", "stale_study_day"].includes(error.code)) {
           await refreshOpening();
           return;
         }

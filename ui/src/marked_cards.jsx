@@ -251,7 +251,7 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
     {selected && issue?.code === "card_answer_hidden" && <div>
       <p>Opening this card reveals the answer and ends the current exercise without grading unanswered moves.</p>
       <button disabled={pending} onClick={() => submit(
-        { kind: "review", mark: selected.id, activity: issue.activity }, () => setReload(value => value + 1),
+        { kind: "review", mark: selected.id, activity: issue.activity, authorization: issue.authorization }, () => setReload(value => value + 1),
       )}>End exercise and open card</button>
     </div>}
     {selected && selected.current && !detail && !issue && <p role="status">Loading card…</p>}

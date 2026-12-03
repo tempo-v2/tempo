@@ -193,7 +193,7 @@ can display a different reply without changing that address. Study validates
 the issued run and revision or attempt, play, step and answer state. Card
 titles, source labels and Queue selection provenance have no authority.
 
-Bury closes presentation and releases its opaque lease without grading
+Bury binds the displayed local Study day before it closes presentation and releases its opaque lease without grading
 unanswered work. Queue records a hold through the end of the server-local
 Study day. The hold filters the prepared order, pending work, due and new
 lanes and Add more. It invalidates the original build basis and preserves
@@ -214,7 +214,7 @@ leaves Study available and creates no accepted effect.
 
 Opening the editor or reviewing a marked card that would disclose the active
 scheduled answer or the visible blind opening prefix, including the same position in another repertoire, requires confirmation and
-closes that exercise before the answer is delivered. Confirmation binds the issued activity and revision, so another tab cannot redirect it to a newer exercise. Study keeps previous accepted moves and assessments.
+closes that exercise before the answer is delivered. Confirmation binds the requested view, exact authored version, dataset and issued activity revision, so another tab cannot redirect it to a newer exercise or an unrelated card. Study keeps previous accepted moves and assessments.
 The existing Openings editor opens at the scheduled card. Personal tactic
 replacements use the authored-PGN verifier and the current publication and
 retirement contracts. Explicit captures, including a puzzle saved from a

@@ -14,7 +14,8 @@ pub(crate) enum Rejected {
     Invalid,
     Unavailable,
     Stale,
-    Blind(ActivityAddress),
+    Blind(ActivityAddress, Option<String>),
+    StaleDay,
 }
 impl Rejected {
     pub(crate) fn code(&self) -> &'static str {
@@ -22,7 +23,8 @@ impl Rejected {
             Self::Invalid => "invalid_card_action",
             Self::Unavailable => "card_action_unavailable",
             Self::Stale => "stale_card_version",
-            Self::Blind(_) => "card_answer_hidden",
+            Self::Blind(..) => "card_answer_hidden",
+            Self::StaleDay => "stale_study_day",
         }
     }
 }
@@ -32,7 +34,8 @@ impl std::fmt::Display for Rejected {
             Self::Invalid => "Check the card action and its input.",
             Self::Unavailable => "This action is unavailable for this card.",
             Self::Stale => "The card changed. Reopen it before making changes.",
-            Self::Blind(_) => "Opening this card reveals the answer to the current exercise.",
+            Self::Blind(..) => "Opening this card reveals the answer to the current exercise.",
+            Self::StaleDay => "The Study day changed. Reload the card before burying it.",
         })
     }
 }
@@ -51,6 +54,7 @@ pub(crate) struct Command {
 pub(crate) enum Action {
     Bury {
         activity: ActivityAddress,
+        day: String,
     },
     Mark {
         activity: ActivityAddress,
@@ -62,10 +66,12 @@ pub(crate) enum Action {
     Review {
         mark: i64,
         activity: ActivityAddress,
+        authorization: String,
     },
     OpenAuthoring {
         target: CardKey,
         activity: ActivityAddress,
+        authorization: String,
     },
     Done {
         mark: i64,
@@ -167,8 +173,26 @@ fn current_target(db: &Connection, card: &str, now: i64) -> Result<Option<Issued
     Ok(None)
 }
 
+// This token binds the confirmed route disclosure to the one validated
+// authored version and active activity. Accepted commands replay by receipt
+// even after restart. An unaccepted token from an earlier process must reload.
+fn authorization(
+    db: &Connection,
+    target: &CardKey,
+    activity: &ActivityAddress,
+    surface: &str,
+) -> Result<String> {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let encoded = serde_json::to_vec(&(db::dataset(db)?, target, activity, surface))?;
+    Ok(blake3::keyed_hash(KEY.get_or_init(rand::random), &encoded)
+        .to_hex()
+        .to_string())
+}
+
 fn check_disclosure<'a>(
     db: &Connection,
+    target: &CardKey,
+    surface: &str,
     routes: impl IntoIterator<Item = &'a chess::Route>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -185,7 +209,8 @@ fn check_disclosure<'a>(
         for movement in &route.moves {
             ensure!(!stopped(), crate::optional_read::Unavailable);
             if positions.contains(&chess::position_id(&board)) {
-                return Err(Rejected::Blind(activity).into());
+                let token = authorization(db, target, &activity, surface)?;
+                return Err(Rejected::Blind(activity, Some(token)).into());
             }
             let movement = chess::parse_move(&board, movement)?;
             use pgn_reader::shakmaty::Position;
@@ -195,12 +220,20 @@ fn check_disclosure<'a>(
     Ok(())
 }
 
-fn confirm_authoring(db: &Connection, activity: &ActivityAddress, now: i64) -> Result<()> {
+fn confirm_authoring(
+    db: &Connection,
+    target: &CardKey,
+    activity: &ActivityAddress,
+    token: &str,
+    surface: &str,
+    now: i64,
+) -> Result<()> {
+    ensure!(
+        token == authorization(db, target, activity, surface)?,
+        Rejected::Stale
+    );
     if let Some(issued) = current(db, None, now)?.filter(|issued| !issued.shown) {
-        ensure!(
-            issued.address == *activity,
-            Rejected::Blind(issued.address.clone())
-        );
+        ensure!(issued.address == *activity, Conflict::Attempt);
         close(db, &issued, now)?;
     }
     Ok(())
@@ -260,9 +293,11 @@ pub(crate) fn locate_opening(
     input: crate::opening_edit::Locate,
 ) -> Result<crate::opening_edit::Located> {
     let tx = db.transaction()?;
+    let card = input.card.clone();
     let located = crate::opening_edit::locate(&tx, input)?;
     if let crate::opening_edit::Located::Editable { route, .. } = &located {
-        check_disclosure(&tx, [route], &|| false)?;
+        let target = metadata(&tx, &card)?.ok_or(Rejected::Stale)?.target;
+        check_disclosure(&tx, &target, "authoring", [route], &|| false)?;
     }
     Ok(located)
 }
@@ -274,9 +309,15 @@ pub(crate) fn preview_opening_removal(
 ) -> Result<crate::opening_reply_edit::RemovalPreview> {
     let tx = db.transaction()?;
     study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
+    let target = CardKey {
+        card: input.card.clone(),
+        version: input.version.clone(),
+    };
     let preview = crate::opening_reply_edit::preview_removal(&tx, input, stopped)?;
     check_disclosure(
         &tx,
+        &target,
+        "authoring",
         preview.affected.iter().map(|impact| &impact.route),
         stopped,
     )?;
@@ -344,8 +385,16 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
             study_marks::mark(&tx, &card, &version)?;
             Receipt::Marked
         }
-        Action::Bury { activity } => {
+        Action::Bury { activity, day } => {
+            ensure!(*day == learning::day_at(now)?, Rejected::StaleDay);
             let issued = current(&tx, Some(activity), now)?.ok_or(Conflict::Attempt)?;
+            ensure!(
+                issued
+                    .opening_day
+                    .as_ref()
+                    .is_none_or(|issued_day| issued_day == day),
+                Rejected::StaleDay
+            );
             let (_, until) = learning::next_study_day(now)?;
             close(&tx, &issued, now)?;
             queue_store::hold_card(&tx, &issued.card, issued.kind, Some(&until))?;
@@ -357,7 +406,7 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
             let item = require_version(&tx, &target)?;
             ensure!(item.editable, Rejected::Unavailable);
             if !issued.shown {
-                ensure!(*confirm, Rejected::Blind(issued.address.clone()));
+                ensure!(*confirm, Rejected::Blind(issued.address.clone(), None));
                 close(&tx, &issued, now)?;
             }
             Receipt::Editor {
@@ -365,16 +414,24 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
                 card_kind: item.kind,
             }
         }
-        Action::Review { mark, activity } => {
+        Action::Review {
+            mark,
+            activity,
+            authorization,
+        } => {
             let target = marked_target(&tx, *mark)?.ok_or(Rejected::Stale)?;
             require_version(&tx, &target)?;
-            confirm_authoring(&tx, activity, now)?;
+            confirm_authoring(&tx, &target, activity, authorization, "marked", now)?;
             Receipt::Review
         }
-        Action::OpenAuthoring { target, activity } => {
+        Action::OpenAuthoring {
+            target,
+            activity,
+            authorization,
+        } => {
             let item = require_version(&tx, target)?;
             ensure!(item.editable, Rejected::Unavailable);
-            confirm_authoring(&tx, activity, now)?;
+            confirm_authoring(&tx, target, activity, authorization, "authoring", now)?;
             Receipt::Review
         }
         Action::Done { mark } => {
@@ -551,7 +608,7 @@ pub(crate) fn detail(db: &mut Connection, query: DetailQuery) -> Result<Detail> 
     target.validate()?;
     let item = require_version(&tx, &target)?;
     let route = route_for(&tx, &item)?;
-    check_disclosure(&tx, [&route], &|| false)?;
+    check_disclosure(&tx, &target, "marked", [&route], &|| false)?;
     let saved_notes = read_notes(&tx, &target).ok();
     Ok(Detail {
         item,
@@ -586,7 +643,7 @@ pub(crate) fn tactic_editor(db: &mut Connection, query: TacticEditorQuery) -> Re
         Rejected::Unavailable
     );
     let route = route_for(&tx, &item)?;
-    check_disclosure(&tx, [&route], &|| false)?;
+    check_disclosure(&tx, &target, "authoring", [&route], &|| false)?;
     Ok(TacticEditor {
         title: item.title,
         route,
@@ -821,9 +878,17 @@ mod tests {
                 1,
                 Action::Bury {
                     activity: issued.address.clone(),
+                    day: learning::day_at(now)?,
                 },
             )
         };
+        let (tomorrow, _) = learning::next_study_day(now)?;
+        let expired = bury(&db)?;
+        let rejected = apply_at(&mut db, expired, tomorrow);
+        assert!(matches!(
+            rejected.unwrap_err().downcast::<Rejected>()?,
+            Rejected::StaleDay
+        ));
         let request = bury(&db)?;
         let reply = apply_at(&mut db, request, now)?;
         assert!(matches!(reply, Receipt::Buried { .. }));
@@ -841,7 +906,7 @@ mod tests {
 
         let mut db = db::Database::open(&path)?;
         let request = bury(&db)?;
-        let replayed = apply_at(&mut db, request, now)?;
+        let replayed = apply_at(&mut db, request, tomorrow)?;
         assert_eq!(
             serde_json::to_string(&reply)?,
             serde_json::to_string(&replayed)?
@@ -1012,7 +1077,7 @@ mod tests {
             .err()
             .unwrap()
             .downcast::<Rejected>()?,
-            Rejected::Blind(_)
+            Rejected::Blind(..)
         ));
         let query = || DetailQuery {
             dataset: dataset.clone(),
@@ -1025,7 +1090,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .downcast::<Rejected>()?,
-            Rejected::Blind(_)
+            Rejected::Blind(..)
         ));
         let prefix_position = chess::position_id(&chess::board_at(&route, 0)?);
         let prefix_card = catalog::current_opening_reply(&db, &repertoire, &prefix_position)?
@@ -1047,7 +1112,7 @@ mod tests {
             .err()
             .unwrap()
             .downcast::<Rejected>()?,
-            Rejected::Blind(_)
+            Rejected::Blind(..)
         ));
         let open = crate::opening_edit::Locate {
             dataset: dataset.clone(),
@@ -1059,7 +1124,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .downcast::<Rejected>()?,
-            Rejected::Blind(_)
+            Rejected::Blind(..)
         ));
         let versionless = crate::opening_edit::Locate {
             dataset: dataset.clone(),
@@ -1071,7 +1136,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .downcast::<Rejected>()?,
-            Rejected::Blind(_)
+            Rejected::Blind(..)
         ));
         let activity = match &issued.address {
             ActivityAddress::Opening { run, revision } => ActivityAddress::Opening {
@@ -1080,19 +1145,35 @@ mod tests {
             },
             _ => unreachable!(),
         };
+        let wrong_scope = intent(
+            &db,
+            9,
+            Action::OpenAuthoring {
+                target: prefix.clone(),
+                activity: issued.address.clone(),
+                authorization: authorization(&db, &prefix, &issued.address, "marked")?,
+            },
+        )?;
+        assert!(matches!(
+            apply_at(&mut db, wrong_scope, now)
+                .unwrap_err()
+                .downcast::<Rejected>()?,
+            Rejected::Stale
+        ));
         let stale_confirmation = intent(
             &db,
             8,
             Action::OpenAuthoring {
                 target: prefix.clone(),
+                authorization: authorization(&db, &prefix, &activity, "authoring")?,
                 activity,
             },
         )?;
         assert!(matches!(
             apply_at(&mut db, stale_confirmation, now)
                 .unwrap_err()
-                .downcast::<Rejected>()?,
-            Rejected::Blind(_)
+                .downcast::<Conflict>()?,
+            Conflict::Attempt
         ));
         assert_eq!(current(&db, None, now)?.unwrap().address, issued.address);
         let remove = crate::opening_reply_edit::RemoveQuery {
@@ -1105,7 +1186,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .downcast::<Rejected>()?,
-            Rejected::Blind(_)
+            Rejected::Blind(..)
         ));
         let ActivityAddress::Opening { run, revision } = issued.address else {
             unreachable!()
@@ -1129,7 +1210,7 @@ mod tests {
             apply_at(&mut db, edit, now)
                 .unwrap_err()
                 .downcast::<Rejected>()?,
-            Rejected::Blind(_)
+            Rejected::Blind(..)
         ));
         let edit = intent(
             &db,

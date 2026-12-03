@@ -74,7 +74,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
     busy.current = true;
     setPending(true);
     try {
-      await authorizeCardEditor(target, issue?.activity);
+      await authorizeCardEditor(target, issue);
       if (mounted.current) { setIssue(null); setReload(value => value + 1); }
     } catch (error) {
       if (mounted.current) setIssue(error);
@@ -166,7 +166,7 @@ export function DeleteOpeningCard({ target, onBack, onSaved }) {
     busy.current = true;
     setPending(true);
     try {
-      await authorizeCardEditor(target, issue?.activity);
+      await authorizeCardEditor(target, issue);
       if (mounted.current) { setIssue(null); setReload(value => value + 1); }
     } catch (error) {
       if (mounted.current) setIssue(error);
