@@ -8,12 +8,107 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
-test("mounted opening Study advances an intermediate grade within the same run", async t => {
+const dataset = "italian";
+const run = 7;
+const day = "2026-12-03";
+
+function italianCommands(title, miss) {
+  const chess = new Chess();
+  for (const move of ["e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5"]) chess.move(move);
+  const beforeReview = chess.fen();
+  const reviewLegal = chess.moves({ verbose: true }).map(move => move.lan);
+  for (const move of ["c3", "Nf6", "d4", "exd4"]) chess.move(move);
+  const beforeTeach = chess.fen();
+  const teachLegal = chess.moves({ verbose: true }).map(move => move.lan);
+  chess.move("b4");
+  const afterTeach = chess.fen();
+  function card(fen, legal, opening) {
+    const label = title(opening.revision);
+    return {
+      activity_mode: "opening_line", kind: "opening", result: null, editable: true,
+      dataset, attempt: run, color: "white", study_day: day, fen, legal,
+      ...(label === undefined ? {} : { title: label }),
+      opening: { run, prompts: 6, repertoire_label: "Italian repertoire",
+        assessment: null, feedback: null, ...opening },
+    };
+  }
+  const initial = card(beforeReview, reviewLegal, {
+    revision: 6, index: 3, phase: "prompt", role: "scheduled",
+  });
+  const reviewFeedback = {
+    before: beforeReview, moves: ["c2c3", "g8f6"],
+    correct: !miss, rating: miss ? "Again" : "Good", shown: miss ? "c2c3" : null,
+  };
+  const afterReview = new Chess(beforeReview);
+  afterReview.move("c3");
+  afterReview.move("Nf6");
+
+  const steps = [];
+  let revision = 6;
+  if (miss) steps.push([{ kind: "reveal" }, card(beforeReview, reviewLegal, {
+    revision: ++revision, index: 3, phase: "correction", role: null, guide: "c2c3",
+    assessment: 21, feedback: { ...reviewFeedback, moves: [] },
+  }), [21, "Again"]]);
+  steps.push([{ kind: "play", movement: "c2c3" }, card(afterReview.fen(), [], {
+    revision: ++revision, index: 3, phase: "accepted", role: null,
+    assessment: 21, feedback: reviewFeedback,
+  }), miss ? null : [21, "Good"]]);
+  // The next learner decision after c3 is contextual d4. It carries no grade.
+  steps.push([{ kind: "advance" }, card(afterReview.fen(), afterReview.moves({ verbose: true }).map(move => move.lan), {
+    revision: ++revision, index: 4, phase: "prompt", role: "recall",
+  })]);
+  steps.push([{ kind: "play", movement: "d2d4" }, card(beforeTeach, [], {
+    revision: ++revision, index: 4, phase: "accepted", role: null,
+    feedback: { before: afterReview.fen(), moves: ["d2d4", "e5d4"], correct: true, rating: null, shown: null },
+  })]);
+  steps.push([{ kind: "advance" }, card(beforeTeach, teachLegal, {
+    revision: ++revision, index: 5, phase: "prompt", role: "teach", guide: "b2b4",
+  })]);
+  steps.push([{ kind: "play", movement: "b2b4" }, card(afterTeach, [], {
+    revision: ++revision, index: 5, phase: "complete", role: null, assessment: 22,
+    feedback: { before: beforeTeach, moves: ["b2b4"], correct: true, rating: "Good", shown: null },
+  }), [22, "Good"]]);
+  steps.push([{ kind: "leave" }, null]);
+  return { initial, steps };
+}
+
+test("mounted Study delivers the same opening commands and effects for every title", { timeout: 30000 }, async t => {
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
-    absWorkingDir: uiDir, entryPoints: ["src/opening_line.jsx"],
+    stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";',
+      resolveDir: uiDir },
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
     loader: { ".svg": "dataurl" }, write: false,
+    plugins: [{
+      name: "isolate Study journal persistence",
+      setup(plugin) {
+        plugin.onResolve({ filter: /^\.\/(answer-journal|puzzle-journal)\.js$/ },
+          args => ({ path: args.path, namespace: "fixture" }));
+        plugin.onLoad({ filter: /journal\.js$/, namespace: "fixture" }, args => ({
+          resolveDir: uiDir,
+          contents: args.path.includes("answer")
+            ? `export * from "./src/answer-journal.js";
+               export const importPredecessorAnswer = async () => {};
+               export const nextSavedAnswer = async () => null;
+               export const pendingCardAction = async () => null;
+               export const nextOpeningAction = async (dataset, after, decision) => {
+                 const entry = globalThis.openingJournal.pending;
+                 if (entry?.intent.dataset !== dataset || after?.intent.revision >= entry?.intent.revision ||
+                     (decision && (entry.intent.run !== decision.run || entry.intent.revision !== decision.revision))) return null;
+                 return entry;
+               };
+               export const savedOpeningLeave = async () => globalThis.openingJournal.leave;
+               export const saveOpeningAction = entry => globalThis.openingJournal.save(entry);
+               export const resolveOpeningAction = intent => globalThis.openingJournal.resolve(intent);
+               export const hasPendingOpeningLeave = async () => !!globalThis.openingJournal.pending;
+               export const acknowledgeOpeningLeave = intent => globalThis.openingJournal.handoff(intent);
+               export const hasOpeningLeave = async () => !!globalThis.openingJournal.leave;
+               export const resolveOpeningLeave = async () => { globalThis.openingJournal.leave = null; };`
+            : `export * from "./src/puzzle-journal.js";
+               export const nextPuzzleCommand = async () => null;`,
+        }));
+      },
+    }],
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
@@ -22,67 +117,163 @@ test("mounted opening Study advances an intermediate grade within the same run",
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
+    openingJournal: null,
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
-  const requests = [];
-  t.mock.method(globalThis, "fetch", async path => {
-    requests.push(String(path));
-    return Response.json(null);
-  });
-  const module = { exports: {} };
-  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-  const { OpeningLineBoard, decodeOpeningLine } = module.exports;
-  const chess = new Chess();
-  for (const move of ["e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5"]) chess.move(move);
-  const position = () => ({ fen: chess.fen(), legal: chess.moves({ verbose: true }).map(move => move.lan) });
-  const beforeReview = chess.fen();
-  for (const move of ["c3", "Nf6"]) chess.move(move);
-  const beforeRecall = position();
-  for (const move of ["d4", "exd4"]) chess.move(move);
-  const beforeTeach = position();
-  const base = { activity_mode: "opening_line", kind: "opening", result: null,
-    dataset: "italian", attempt: 1, color: "white" };
-  const line = { run: 1, prompts: 6, repertoire_label: "Italian" };
-  const board = document.querySelector("main");
-  const root = createRoot(board);
-  const commands = [];
-  const render = card => root.render(createElement(OpeningLineBoard, {
-    card: decodeOpeningLine(card, base.dataset),
-    sounds: { play() {}, cancel() {} }, send: command => commands.push(command),
-    playbackDelayMs: 0, completionPauseMs: 0,
-  }));
-  async function waitForAdvance() {
-    for (let tick = 0; tick < 180 && !commands.length; tick += 1) {
+
+  function button(name) {
+    return [...document.querySelectorAll("button")].find(element => element.textContent === name);
+  }
+  function click(name) {
+    assert.ok(button(name) && !button(name).disabled, name);
+    button(name).dispatchEvent(new window.Event("click", { bubbles: true }));
+  }
+  async function until(predicate, label) {
+    for (let tick = 0; tick < 180 && !predicate(); tick += 1) {
       await act(() => new Promise(resolve => setTimeout(resolve, 10)));
     }
-    assert.deepEqual(commands.splice(0), [{ kind: "advance" }]);
+    assert.ok(predicate(), label);
   }
+  async function move(keys) {
+    const board = document.querySelector('[aria-label="Interactive chessboard"]');
+    await until(() => board.getAttribute("aria-disabled") === "false", "opening board is interactive");
+    for (const key of keys) {
+      await act(async () => {
+        const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "key", { value: key });
+        board.dispatchEvent(event);
+      });
+    }
+  }
+
   try {
-    await act(async () => render({ ...base, fen: beforeRecall.fen, legal: [],
-      opening: { ...line, revision: 7, index: 3, phase: "accepted", role: null, assessment: 21,
-        feedback: { before: beforeReview, moves: ["c2c3", "g8f6"], correct: true, rating: "Good", shown: null } },
-    }));
-    await waitForAdvance();
-    await act(async () => render({ ...base, ...beforeRecall,
-      opening: { ...line, revision: 8, index: 4, phase: "prompt", role: "recall", feedback: null, assessment: null },
-    }));
-    assert.match(board.textContent, /Your move/);
-    assert.doesNotMatch(board.textContent, /Play b4/);
-    await act(async () => render({ ...base, fen: beforeTeach.fen, legal: [],
-      opening: { ...line, revision: 9, index: 4, phase: "accepted", role: null, assessment: null,
-        feedback: { before: beforeRecall.fen, moves: ["d2d4", "e5d4"], correct: true, rating: null, shown: null } },
-    }));
-    await waitForAdvance();
-    await act(async () => render({ ...base, ...beforeTeach,
-      opening: { ...line, revision: 10, index: 5, phase: "prompt", role: "teach", guide: "b2b4",
-        feedback: null, assessment: null },
-    }));
-    assert.match(board.textContent, /Play b4/);
-    assert.deepEqual(commands, []);
-    assert.ok(requests.every(path => path.includes("/api/study/game-departure")));
+    for (const miss of [false, true]) {
+      let baseline;
+      for (const title of [
+        () => "Italian opening",
+        revision => revision === 6 ? "Before rename" : "After rename",
+        () => undefined,
+      ]) {
+        const module = { exports: {} };
+        new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+        const { Study, Notifications } = module.exports;
+        const { initial, steps } = italianCommands(title, miss);
+        let current = initial;
+        const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
+        let lostReviewReceipt;
+        globalThis.openingJournal = {
+          pending: null,
+          leave: null,
+          async save(entry) {
+            if (this.pending) assert.deepEqual(this.pending, entry, "the pending envelope is immutable");
+            else {
+              this.pending = structuredClone(entry);
+              trace.saved.push(this.pending);
+            }
+            return { saved: this.pending, status: "pending" };
+          },
+          async resolve(intent) {
+            assert.deepEqual(this.pending.intent, intent);
+            this.pending = null;
+            trace.resolved.push(intent);
+          },
+          async handoff(intent) {
+            await this.resolve(intent);
+            this.leave = intent;
+            return true;
+          },
+        };
+        const http = t.mock.method(globalThis, "fetch", async (path, options) => {
+          const url = new URL(path, "http://tempo.test");
+          switch (url.pathname) {
+            case "/api/context": return Response.json({ dataset });
+            case "/api/study": return Response.json(current);
+            case "/api/study/counts":
+              return Response.json({ dataset, day, reviews: 1, new: 1, preparing: false });
+            case "/api/study/opening-label": return Response.json("Italian repertoire");
+            case "/api/study/card-notes":
+            case "/api/study/game-departure": return Response.json(null);
+            case "/api/study/next": {
+              const next = JSON.parse(options.body);
+              assert.deepEqual(next, { dataset, after: null });
+              trace.next.push(next);
+              if (trace.next.length === 1) throw new TypeError("Next delivery interrupted");
+              return Response.json(null);
+            }
+            case "/api/study/opening-line": {
+              const intent = JSON.parse(options.body);
+              assert.deepEqual(intent, globalThis.openingJournal.pending.intent);
+              trace.posted.push(intent);
+              if (lostReviewReceipt?.revision === intent.revision) {
+                assert.deepEqual(intent, trace.commands[0], "recover the original unanswered delivery");
+                return Response.json(lostReviewReceipt);
+              }
+              const [action, view, effect] = steps[trace.commands.length];
+              assert.deepEqual(intent, { dataset, run, revision: current.opening.revision, action });
+              trace.commands.push(intent);
+              if (effect) trace.effects.push(effect);
+              current = view;
+              const receipt = { ...intent, view };
+              if (miss && action.kind === "reveal") {
+                lostReviewReceipt = receipt;
+                throw new TypeError("Assessment receipt lost after acceptance");
+              }
+              return Response.json(receipt);
+            }
+            default:
+              if (url.pathname.startsWith("/api/study/notes/")) {
+                return Response.json({ code: "note_missing" }, { status: 404 });
+              }
+              if (url.pathname.startsWith("/api/study/opening-handoff")) return Response.json(true);
+              assert.fail("Unexpected Study request " + path);
+          }
+        });
+        const root = createRoot(document.querySelector("main"));
+        try {
+          const sounds = { play() {}, cancel() {} };
+          await act(async () => root.render(createElement(Notifications, null,
+            createElement(Study, { sounds, playbackDelayMs: 0 }))));
+          await until(() => button("Reveal answer"), "blind c3 review arrives");
+          if (miss) {
+            await act(async () => click("Reveal answer"));
+            await until(() => button("Retry") || button("Play shown move"), "uncertain answer can recover");
+            assert.equal(trace.next.length, 0);
+            if (!button("Play shown move")) await act(async () => click("Retry"));
+            await until(() => button("Play shown move"), "Again produces guided correction");
+            assert.match(document.querySelector("main").textContent, /Marked for review/);
+            await act(async () => click("Play shown move"));
+          } else {
+            await move(["ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "Enter"]);
+          }
+          await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
+          assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
+          await move(["ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
+          await until(() => current?.opening.role === "teach" && document.querySelector("main").textContent.includes("Play b4"), "b4 is taught in the same run");
+          assert.equal(button("Reveal answer"), undefined);
+          await move(["ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
+          await until(() => trace.next.length === 1 && button("Retry"),
+            "accepted Teach and Leave lead to the interrupted Next");
+          assert.equal(trace.commands.length, steps.length);
+          assert.equal(globalThis.openingJournal.pending, null);
+          assert.deepEqual(trace.effects, [[21, miss ? "Again" : "Good"], [22, "Good"]]);
+          assert.deepEqual(trace.resolved, trace.commands);
+          assert.deepEqual(trace.saved.map(entry => entry.intent), trace.commands);
+          assert.deepEqual(trace.posted, miss ? [trace.commands[0], ...trace.commands] : trace.commands);
+          const beforeNextRetry = trace.posted.length;
+          await act(async () => click("Retry"));
+          await until(() => trace.next.length === 2 && !globalThis.openingJournal.leave,
+            "retry Next and finish the opening handoff");
+          assert.equal(trace.posted.length, beforeNextRetry, "known answers and Leave are never resent for a failed Next");
+          if (baseline) assert.deepEqual(trace, baseline);
+          else baseline = trace;
+        } finally {
+          await act(async () => root.unmount());
+          http.mock.restore();
+        }
+      }
+    }
   } finally {
-    await act(async () => root.unmount());
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete globalThis[key];
       else globalThis[key] = value;
