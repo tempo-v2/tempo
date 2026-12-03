@@ -31,7 +31,8 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
     let (generation, cursor, size, complete): (i64, i64, i64, bool) = db
         .query_row(
             "SELECT head,cursor,size,complete FROM study_order_state
-         WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1 AND head IS NOT NULL",
+         WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1
+           AND authored_prefix_ready=1 AND head IS NOT NULL",
             [key],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -385,6 +386,7 @@ impl Input {
 fn needs_plan(db: &Connection, key: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
+             OR authored_prefix_ready=0
              OR (cursor=size AND complete=0)
          FROM study_order_state WHERE singleton=1",
         [key],
@@ -407,6 +409,7 @@ fn reserve(
          WHERE singleton=1
            AND (SELECT current_day FROM daily_clock)=?1
            AND (?2 OR head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
+              OR authored_prefix_ready=0
               OR (cursor=size AND complete=0))
          RETURNING generation,revision",
             (key, replace_lane, forecast),
@@ -453,7 +456,7 @@ fn publish(
 ) -> Result<bool> {
     Ok(db.execute(
         "UPDATE study_order_state SET head=?1,basis=?2,day=?3,cursor=0,size=?4,complete=?5,
-             opening_unavailable=?7,grouped_ready=1
+             opening_unavailable=?7,grouped_ready=1,authored_prefix_ready=1
          WHERE singleton=1 AND (required_stage IS ?1 OR forecast_stage IS ?1) AND revision=?2
          AND (SELECT current_day FROM daily_clock)=?3
          AND (SELECT selected FROM queue_state WHERE singleton=1)=?6
