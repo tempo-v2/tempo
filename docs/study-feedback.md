@@ -213,16 +213,31 @@ matching issued revision after its scheduled answer is shown. A failed read
 leaves Study available and creates no accepted effect.
 
 Opening the editor or reviewing a marked card that would disclose the active
-scheduled answer or the visible blind opening prefix, including the same position in another repertoire, requires confirmation and
-closes that exercise before the answer is delivered. Confirmation binds the requested view, exact authored version, dataset and issued activity revision, so another tab cannot redirect it to a newer exercise or an unrelated card. Study keeps previous accepted moves and assessments.
-The existing Openings editor opens at the scheduled card. Personal tactic
-replacements use the authored-PGN verifier and the current publication and
-retirement contracts. Explicit captures, including a puzzle saved from a
-Lichess URL, are personal copies. Game-generated puzzles and provider packs
-are supplied content. The Catalog publishes the editor shortcut capability
-with the card, independently of annotations. Supplied tactic removal is
-permanent Queue eligibility state. An explicit replacement moves the mark while the prior annotations
-remain tied to their original revision.
+scheduled answer or the visible blind opening prefix, including the same
+position in another repertoire, requires confirmation and closes that
+exercise before the answer is delivered. Confirmation binds the requested
+view, exact authored version, dataset and issued activity revision. Study
+keeps previous accepted moves and assessments. The existing Openings editor
+opens at the scheduled card.
+
+Personal tactic edits check current blind positions during preparation and
+again inside the writer transaction before applying changes. Replacement
+and removal also check the exact active attempt they would close. If the
+command would disclose a blind answer or close an unanswered target attempt,
+the writer returns `card_answer_hidden` with the addressed activity and
+authorization token before any write. The user can authorize ending that
+exact exercise, then retry the same saved command. A later blind attempt
+requires its own confirmation.
+
+Catalog saves a title-only change for the same published route and retains
+the card identity, version, mark, annotations and Learning. The title change
+is independent of the authored-PGN verifier. Move replacements use that
+verifier and the current publication and retirement contracts. An explicit
+replacement moves the mark and prior annotations stay with their original
+revision. Explicit captures, including a puzzle saved from a Lichess URL,
+are personal copies. Game-generated puzzles and provider packs are supplied
+content. Catalog publishes the editor capability with the card independently
+of annotations. Supplied tactic removal is permanent Queue eligibility state.
 
 Card actions use the existing writer, its eight waiting admissions and
 two-second claim deadline. Ordinary actions have a 16 KiB body and one
