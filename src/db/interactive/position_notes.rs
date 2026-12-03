@@ -127,7 +127,7 @@ mod tests {
     async fn game_and_answered_study_share_only_the_addressed_private_note() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("dataset.sqlite");
-        let mut db = Database::init(&path)?;
+        let mut db = Database::predecessor(&path, 55)?;
         let dataset = db::dataset(&db)?;
         let add_game = |db: &Connection, opponent| -> Result<String> {
             let pgn = format!("[White \"Learner\"]\n[Black \"{opponent}\"]\n\n1. e4 e5 1/2-1/2");
@@ -166,6 +166,11 @@ mod tests {
             },
         )?;
         let before = serde_json::to_value(study_store::current(&db)?)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(db::dataset(&db)?, dataset);
+        assert_eq!(serde_json::to_value(study_store::current(&db)?)?, before);
         let app = Arc::new(Runtime::new(
             path.clone(),
             crate::writer::Writer::start(db, None)?,
