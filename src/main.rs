@@ -2384,10 +2384,10 @@ mod preview_tests {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
         let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
-        for (played, grade) in [
-            (Some("e2e4"), "Good"),
-            (Some("d2d4"), "Again"),
-            (None, "Again"),
+        for (played, grade, remove_membership) in [
+            (Some("e2e4"), "Good", false),
+            (Some("d2d4"), "Again", false),
+            (None, "Again", true),
         ] {
             let root = tempfile::tempdir()?;
             let path = root.path().join("study.sqlite3");
@@ -2408,7 +2408,11 @@ mod preview_tests {
                     column_name: "title" | "title_after_answer",
                 }
                 | AuthAction::Read {
-                    table_name: "opening_catalog_head" | "opening_catalog_reply",
+                    table_name:
+                        "opening_catalog_head"
+                        | "opening_catalog_reply"
+                        | "opening_order"
+                        | "opening_next_study_day",
                     ..
                 } => Authorization::Deny,
                 _ => Authorization::Allow,
@@ -2466,8 +2470,11 @@ mod preview_tests {
                 assert_eq!(stale.json::<Value>().await?["code"], "stale_dataset");
 
                 writer
-                    .foreground(|db| {
+                    .foreground(move |db| {
                         db.execute("UPDATE cards SET title_after_answer=1 WHERE id='t'", [])?;
+                        if remove_membership {
+                            db.execute("DELETE FROM prepared_queue WHERE card_id='t'", [])?;
+                        }
                         Ok(())
                     })
                     .await?;
