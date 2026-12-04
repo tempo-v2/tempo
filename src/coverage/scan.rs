@@ -86,6 +86,16 @@ struct Snapshot {
     input: Option<Vec<u8>>,
 }
 
+fn check_dataset(scan: &Scan, actual: &str) -> Result<()> {
+    if scan.variant.is_some() {
+        ensure!(
+            scan.dataset.as_deref() == Some(actual),
+            crate::opening_variants::DatasetChanged
+        );
+    }
+    Ok(())
+}
+
 // Read one coherent identity. Only a cache miss needs the addressed cards.
 fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
     life.check()?;
@@ -93,6 +103,8 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
     let guard = life.clone();
     db.progress_handler(1000, Some(move || guard.check().is_err()));
     let tx = db.transaction()?;
+    let dataset = db::dataset(&tx)?;
+    check_dataset(scan, &dataset)?;
     catalog::existing_repertoire(&tx, &scan.repertoire, &scan.color)?;
     let revision = revision(&tx, &scan.repertoire)?;
     let variant_basis = scan
@@ -102,7 +114,7 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
         .transpose()?;
     let mut id = chess::id(&[
         CURRENT_MODEL,
-        &db::dataset(&tx)?,
+        &dataset,
         &revision.to_string(),
         &serde_json::to_string(scan)?,
     ]);
@@ -300,6 +312,9 @@ fn run(
     let reply = writer.submit(false, move |c: &mut Connection| {
         life.check()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if scan.variant.is_some() {
+            check_dataset(&scan, &db::dataset(&tx)?)?;
+        }
         ensure!(
             revision(&tx, &scan.repertoire)? == expected,
             crate::catalog::Stale
@@ -414,17 +429,22 @@ mod tests {
         let path = folder.path().join("variant-ownership.sqlite");
         let db = Database::init(&path)?;
         let route = |pgn| Ok::<_, anyhow::Error>(chess::parse_gap_pgn(pgn)?.main);
-        let base = catalog::save_opening(
-            &db,
-            &catalog::OpeningInput {
-                name: "Italian".into(),
-                color: "white".into(),
-                start_at: 0,
-                route: route("1. e4 e5 2. Nf3 Nc6 3. Bc4")?,
-            },
-            None,
-        )?;
-        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('variant',?1,'white','Variant')", [&base])?;
+        let opening = catalog::OpeningInput {
+            name: "Italian".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: route("1. e4 e5 2. Nf3 Nc6 3. Bc4")?,
+        };
+        let base = catalog::save_opening(&db, &opening, None)?;
+        let dataset = db::dataset(&db)?;
+        let other_path = folder.path().join("another-dataset.sqlite");
+        let other = Database::init(&other_path)?;
+        let other_dataset = db::dataset(&other)?;
+        assert_ne!(dataset, other_dataset);
+        assert_eq!(catalog::save_opening(&other, &opening, None)?, base);
+        for db in [&db, &other] {
+            db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('variant',?1,'white','Variant')", [&base])?;
+        }
 
         let (_owner, caller) = watch::channel(());
         let (_service, shutdown) = watch::channel(false);
@@ -441,6 +461,7 @@ mod tests {
             repertoire: base.clone(),
             color: "white".into(),
             variant: Some("variant".into()),
+            dataset: Some(dataset.clone()),
             through: 6,
             route: chess::Route {
                 fen,
@@ -456,6 +477,25 @@ mod tests {
 {pgn}"#)
             })
         };
+
+        let mut pinned = scan_from(start("1. e4")?, "e7e5");
+        let original = snapshot(&path, &pinned, &life)?;
+        let worker_input: serde_json::Value = serde_json::from_slice(&original.input.unwrap())?;
+        assert!(worker_input.get("dataset").is_none());
+        assert!(
+            matches!(snapshot(&other_path, &pinned, &life), Err(error)
+                if error.is::<crate::opening_variants::DatasetChanged>()),
+            "A variant scan reached another dataset with the same repertoire and variant IDs"
+        );
+        pinned.dataset = Some(other_dataset);
+        let addressed = snapshot(&other_path, &pinned, &life)?;
+        assert_ne!(original.id, addressed.id);
+        pinned.dataset = None;
+        assert!(
+            matches!(snapshot(&other_path, &pinned, &life), Err(error)
+                if error.is::<crate::opening_variants::DatasetChanged>()),
+            "A variant scan accepted a missing dataset"
+        );
 
         let flank = start("1. c4")?;
         let unrelated = scan_from(flank.clone(), "e7e5");
@@ -555,6 +595,7 @@ mod tests {
             repertoire: base,
             color: "white".into(),
             variant: Some("variant".into()),
+            dataset: Some(db::dataset(&db)?),
             through: 3,
             route: route("1. Nf3 d5 2. g3")?,
         };
@@ -643,6 +684,7 @@ mod tests {
                 replaces: true,
             },
         )?;
+        let dataset = db::dataset(&db)?;
         let writer = crate::writer::Writer::start(db, None)?;
         let draft = json!({
             "address":{"kind":"override","base":base,"color":"white","variant":"new","ply":2},
@@ -677,6 +719,7 @@ mod tests {
                 repertoire: base.clone(),
                 color: "white".into(),
                 variant: Some(variant.into()),
+                dataset: Some(dataset.clone()),
                 route: lead.clone(),
                 through: 6,
             };
@@ -726,6 +769,7 @@ mod tests {
             repertoire: base.clone(),
             color: "white".into(),
             variant: Some("retained".into()),
+            dataset: Some(dataset.clone()),
             route: child_lead,
             through: 6,
         };

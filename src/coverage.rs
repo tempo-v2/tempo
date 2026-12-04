@@ -16,6 +16,10 @@ pub struct Scan {
     pub color: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    // An admission fence for variant scans. The report ID already binds the
+    // authoritative dataset, and the forecast worker does not consume it.
+    #[serde(default, skip_serializing)]
+    dataset: Option<String>,
     pub(crate) route: chess::Route,
     through: u32,
 }
@@ -435,6 +439,7 @@ mod tests {
         let db = Database::init(&directory.path().join("views.sqlite"))?;
         let scan = Scan {
             variant: None,
+            dataset: None,
             repertoire: "fixture".into(),
             color: "white".into(),
             through: 10,
@@ -519,6 +524,7 @@ mod tests {
         let start = chess::position("")?;
         let scan = Scan {
             variant: None,
+            dataset: None,
             repertoire: catalog::save_opening(
                 &c,
                 &catalog::OpeningInput {
