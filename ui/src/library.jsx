@@ -175,7 +175,8 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
-export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraft, onBackToBoard, onBrowserSaveAccepted }) {
+export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraft, onBackToBoard,
+  browserSettlement, onBrowserSaveSettled }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
   const renameView = useRef(0);
@@ -237,6 +238,18 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   const [replacementEntry, setReplacementEntry] = useState(fromGame?.replacementEntry ?? null);
   const [replacementSaved, setReplacementSaved] = useState(Boolean(fromGame?.replacementSaved));
   const [saveRequest, setSaveRequest] = useState(fromGame?.saveRequest ?? null);
+  const [browserAddress] = useState(() => fromGame?.source === "browser"
+    ? { dataset: fromGame.dataset, continuationId: fromGame.continuationId } : null);
+  useLayoutEffect(() => {
+    if (!saveRequest || !browserAddress || browserSettlement?.dataset !== browserAddress.dataset ||
+      browserSettlement.continuationId !== browserAddress.continuationId ||
+      JSON.stringify(browserSettlement.saveRequest) !== JSON.stringify(saveRequest)) return;
+    setSaveRequest(null);
+    if (browserSettlement.accepted) {
+      setCreating(false);
+      setDraftPaused(false);
+    } else setDraftError(browserSettlement.error);
+  }, [browserAddress, browserSettlement, saveRequest]);
   const continuationId = fromGame?.continuationId;
   const holdDraft = Boolean(replacementEntry || saveRequest);
   const retainedDestination = fromGame && "retainedDestination" in fromGame ? fromGame.retainedDestination : fromGame?.destination;
@@ -251,6 +264,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   const [savedRevision, setSavedRevision] = useState(0);
   useLayoutEffect(() => sounds.cancel, [sounds, opening, color]);
   const drafting = creating && !draftPaused && !opening;
+  const draftPresentation = useRef(0);
+  useLayoutEffect(() => { draftPresentation.current += 1; }, [draft, drafting, editing]);
   const game = drafting ? position(draft) : null;
   const legal = game?.moves({ verbose: true }).map(({ from, to, promotion }) => from + to + (promotion ?? ""));
 
@@ -398,6 +413,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   async function save(event) {
     event.preventDefault();
     if (busy || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) || (browserDataset && replacementEntry)) return;
+    const originatingPresentation = draftPresentation.current;
+    const originActive = () => mounted.current && draftPresentation.current === originatingPresentation;
     cancelSource();
     setDraftError("");
     setReplyConflict(null);
@@ -416,13 +433,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     try {
       if (!saveRequest) {
         request.start_at = await effectiveStart();
-        if (!mounted.current) return;
+        if (!originActive()) return;
         if (request.start_at >= request.route.moves.length) throw new Error("Play your reply before saving the continuation.");
         if (browserDataset) {
           const checkpoint = browserDraft({ saveRequest: request });
           await retainContinuation(checkpoint);
           browserSavePrepared = true;
-          if (!mounted.current) return;
+          if (!originActive()) return;
           setSaveRequest(request);
           try { onBrowserDraft(checkpoint); } catch { /* The durable request is already retained. */ }
         }
@@ -434,7 +451,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       if (browserDataset) {
         try {
           await settleLineSave(browserDataset, continuationId, request.request, true);
-          onBrowserSaveAccepted(browserDraft({ saveRequest: request }), mounted.current);
+          onBrowserSaveSettled(browserDraft({ saveRequest: request }), { accepted: true, originActive: originActive() });
         } catch {
           if (mounted.current) notify("Line saved. The retained continuation could not be cleared.");
           return;
@@ -449,11 +466,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       if (browserDataset && rejected) {
         try {
           await settleLineSave(browserDataset, continuationId, request.request, false);
-          if (mounted.current) setSaveRequest(null);
         } catch {
           if (mounted.current) setDraftError("Could not settle this saved request in the browser. Retry the exact save.");
           return;
         }
+        try { onBrowserSaveSettled(browserDraft({ saveRequest: request }), { accepted: false, error: error.message }); }
+        catch { if (mounted.current) notify("Save rejected. The parked continuation could not be updated."); }
       }
       if (!mounted.current) return;
       setDraftError(error.message);
@@ -472,7 +490,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       if (error.code === "content_over_budget" && (!browserDataset || rejected)) setOfflineDraft(request);
       return;
     } finally { if (mounted.current) setBusy(false); }
-    if (!mounted.current) return;
+    if (!originActive()) return;
     notify("Line is in your repertoire. New responses enter the next daily queue.");
     if (browserDataset) return;
     setCreating(true);

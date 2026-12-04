@@ -61,6 +61,7 @@ function App({ privateAccess }) {
   const [game, setGame] = useState(null);
   const [createOpening, setCreateOpening] = useState(false);
   const [draft, setDraft] = useState(null);
+  const [browserSettlement, setBrowserSettlement] = useState(null);
   const parkedDrafts = useRef(new Map());
   const openingView = useRef({ page, openingTab, draft });
   useLayoutEffect(() => { openingView.current = { page, openingTab, draft }; }, [page, openingTab, draft]);
@@ -79,27 +80,39 @@ function App({ privateAccess }) {
       sessionStorage.removeItem(openingDraftKey);
     }
   }
-  function clearBrowserDraft(expected) {
+  function updateParkedBrowserDraft(expected, update) {
     const matches = value => sameContinuation(value, expected) && sameSaveRequest(value, expected);
     const { dataset } = expected;
-    setDraft(current => matches(current) ? null : current);
-    if (matches(parkedDrafts.current.get(dataset))) parkedDrafts.current.delete(dataset);
+    if (matches(openingView.current.draft)) openingView.current = { ...openingView.current, draft: update(openingView.current.draft) };
+    setDraft(current => matches(current) ? update(current) : current);
+    const parked = parkedDrafts.current.get(dataset);
+    if (matches(parked)) {
+      const next = update(parked);
+      if (next) parkedDrafts.current.set(dataset, next);
+      else parkedDrafts.current.delete(dataset);
+    }
     for (const key of [openingDraftFor(dataset), openingDraftKey]) {
-      if (matches(readBrowserDraft(key))) sessionStorage.removeItem(key);
+      const current = readBrowserDraft(key);
+      if (!matches(current)) continue;
+      const next = update(current);
+      if (next) sessionStorage.setItem(key, JSON.stringify(next));
+      else sessionStorage.removeItem(key);
     }
     if (sessionStorage.getItem(lastOpeningDraftKey) === dataset && !savedBrowserDraft(dataset)) {
       sessionStorage.removeItem(lastOpeningDraftKey);
     }
   }
-  function browserSaveAccepted(expected, editorMounted) {
+  function browserSaveSettled(expected, { accepted, originActive, error }) {
     const active = openingView.current;
-    const returnToBoard = editorMounted && active.page === "Openings" && active.openingTab === "Library" &&
+    const currentEditor = active.page === "Openings" && active.openingTab === "Library" &&
       sameContinuation(active.draft, expected) && sameSaveRequest(active.draft, expected);
-    clearBrowserDraft(expected);
-    if (returnToBoard) openBoard();
+    if (currentEditor) setBrowserSettlement({ dataset: expected.dataset, continuationId: expected.continuationId,
+      saveRequest: expected.saveRequest, accepted, error });
+    updateParkedBrowserDraft(expected, current => accepted ? null : { ...current, saveRequest: null });
+    if (currentEditor && accepted && originActive) openBoard();
   }
   function backToBoard() {
-    try { clearBrowserDraft(draft); } catch { /* Explicitly leaving the editor. */ }
+    try { updateParkedBrowserDraft(draft, () => null); } catch { /* Explicitly leaving the editor. */ }
     openBoard();
   }
   function openBoard() {
@@ -188,7 +201,7 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
         onBrowserDraft={draft?.source === "browser" ? parkDraft : undefined}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}
-        onBrowserSaveAccepted={browserSaveAccepted} onSaved={() => setDraft(null)} />}
+        browserSettlement={browserSettlement} onBrowserSaveSettled={browserSaveSettled} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
         openGame={openGame} openCapture={openCapture} captured={captured}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump} />}

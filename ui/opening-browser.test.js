@@ -704,6 +704,61 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     saveOpeningReply = null;
     await submit("Retry save");
     assert.deepEqual(deliveries.at(-1), detachedRequest);
+
+    async function holdBrowserRetry(continuationId) {
+      await act(async () => {
+        local.set(journalKey, JSON.stringify({ ...lateDraft, continuationId }));
+        window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+      });
+      await click("Openings");
+      await click("Resume line draft");
+      saveOpeningReply = () => Response.json({}, { status: 502 });
+      await submit("Add line");
+      const expected = deliveries.at(-1);
+      saveOpeningReply = () => new Promise(resolve => { resolveOpeningSave = resolve; });
+      await submit("Retry save");
+      assert.deepEqual(deliveries.at(-1), expected);
+    }
+    const confirmed = { id: "accepted-retry", repertoire: { id: "saved", color: "white" } };
+
+    await holdBrowserRetry("paused-in-saved-lines");
+    await click("Browse moves");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines");
+    await act(async () => resolveOpeningSave(Response.json(confirmed)));
+    assert.equal(local.has(journalKey), false);
+    assert.equal(document.querySelector("h1").textContent, "Openings", "a paused draft cannot redirect Library");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines", "the selected repertoire remains open");
+    assert.equal(Boolean(button("Resume line draft")), false);
+
+    await holdBrowserRetry("paused-then-resumed");
+    await click("Browse moves");
+    await click("Resume line draft");
+    await act(async () => resolveOpeningSave(Response.json(confirmed)));
+    assert.equal(document.querySelector("h1").textContent, "Openings", "returning to the draft does not regain its original presentation");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines");
+    assert.equal(Boolean(button("Retry save")), false);
+    assert.equal(Boolean(button("Add line")), false);
+
+    for (const accepted of [true, false]) {
+      await holdBrowserRetry(accepted ? "reopened-accepted" : "reopened-rejected");
+      await click("Browse");
+      await click("Resume line draft");
+      assert.ok(button("Retry save"), "the reopened editor initially holds the same unresolved command");
+      await act(async () => resolveOpeningSave(accepted ? Response.json(confirmed) :
+        Response.json({ code: "invalid_opening_edit", error: "Change this line." }, { status: 400 })));
+      assert.equal(Boolean(button("Retry save")), false, "matching settlement retires the reopened editor's pending controls");
+      if (accepted) {
+        assert.equal(local.has(journalKey), false);
+        assert.equal(document.querySelector("h1").textContent, "Openings");
+        assert.equal(Boolean(button("Add line")), false, "an accepted browser command cannot become an ordinary add");
+      } else {
+        assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null);
+        assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+        assert.equal(button("Undo").disabled, false);
+        assert.equal(button("Add line").disabled, false);
+        assert.match(document.body.textContent, /Change this line/);
+      }
+    }
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());
