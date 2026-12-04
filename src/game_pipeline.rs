@@ -595,6 +595,7 @@ pub(crate) mod tests {
         db.execute_batch(include_str!("fork_findings.sql"))?;
         db.execute_batch(include_str!("archived_capture_positions.sql"))?;
         db.execute_batch(include_str!("fork_review.sql"))?;
+        db.execute_batch(include_str!("game_mates.sql"))?;
         db.execute("INSERT INTO metadata VALUES ('fixture')", [])?;
         Ok(())
     }

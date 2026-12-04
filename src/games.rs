@@ -847,7 +847,7 @@ mod tests {
 
         // Runner state is different and its HTTP capability is physically unavailable.
         migrated.execute(
-            "INSERT INTO jobs(id,provider,username,operation,status,added) VALUES (1,'pgn','Learner','import','running',12)",
+            "INSERT INTO jobs(provider,username,operation,status,added) VALUES ('pgn','Learner','import','running',12)",
             [],
         )?;
         let _jobs_slot = Reader::GamesStatus.slot().acquire().await?;
