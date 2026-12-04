@@ -87,6 +87,7 @@ mod tests {
                     "cards",
                     "lichess_plays",
                     "game_tactic_feedback",
+                    "feedback_fixture",
                 ]
                 .contains(&table_name) =>
             {
@@ -97,6 +98,7 @@ mod tests {
             }
             _ => Authorization::Allow,
         }));
+        let mut first_miss = None;
         for (action, expected) in [
             (AnswerAction::Play(tried.into()), Some(tried)),
             (AnswerAction::Play(played.into()), Some(played)),
@@ -115,6 +117,7 @@ mod tests {
             let accepted = serde_json::to_value(review::answer(&mut db, intent())?)?;
             let feedback = serde_json::to_value(read(&mut reader, key())?)?;
             if let Some(move_) = expected {
+                first_miss.get_or_insert(attempt);
                 assert_eq!(feedback["best"], best);
                 assert_eq!(feedback["game"]["first_move"], played);
                 assert_eq!(feedback["best_score"]["white"], 31);
@@ -131,6 +134,29 @@ mod tests {
                 accepted
             );
         }
+        let missed = || (dataset.clone(), first_miss.unwrap());
+        let before = serde_json::to_value(read(&mut reader, missed())?)?;
+        // Replace the projection with an equivalent view that reads Games.
+        // The consumer must reject the dependency even if the scores match.
+        db.execute_batch(
+            "ALTER TABLE game_tactic_feedback RENAME TO feedback_fixture;
+             CREATE VIEW game_tactic_feedback AS
+             SELECT card,fen,best,version,played,depth,
+                    CASE WHEN EXISTS(SELECT id FROM games) THEN scores END AS scores,targets
+             FROM feedback_fixture;",
+        )?;
+        let error = read(&mut reader, missed())
+            .err()
+            .expect("Games read must be denied");
+        assert!(
+            error.to_string().contains("games") && error.to_string().contains("prohibited"),
+            "{error}"
+        );
+        db.execute_batch(
+            "DROP VIEW game_tactic_feedback;
+             ALTER TABLE feedback_fixture RENAME TO game_tactic_feedback;",
+        )?;
+        assert_eq!(serde_json::to_value(read(&mut reader, missed())?)?, before);
         Ok(())
     }
 }
