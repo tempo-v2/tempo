@@ -632,6 +632,7 @@ mod tests {
             let preview = preview.error_for_status()?.json::<Value>().await?;
             let variants = variants.error_for_status()?.json::<Value>().await?;
             let replacements = replacements.error_for_status()?.json::<Value>().await?;
+            assert_eq!(variants["dataset"], dataset, "variant list must identify its dataset");
             assert_eq!(variants["variants"][0]["id"], variant["id"]);
             assert_eq!(replacements["replacements"], json!([]));
             drop(comparison);
@@ -693,8 +694,14 @@ mod tests {
             }.await;
             let wrong_compare = http.post(format!("http://127.0.0.1:{other_port}/api/coverage/variants/compare"))
                 .json(&command).send().await;
+            let other_variants = http.get(format!("http://127.0.0.1:{other_port}/api/coverage/variants/{base}/white"))
+                .send().await;
             other_server.abort();
             other_engine.abort();
+            let other_variants = other_variants?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(other_variants["dataset"], other_dataset);
+            assert_ne!(other_variants["dataset"], variants["dataset"]);
+            assert_eq!(other_variants["variants"], json!([]));
             let wrong_compare = wrong_compare?;
             assert_eq!(wrong_compare.status(), StatusCode::CONFLICT);
             assert_eq!(wrong_compare.json::<Value>().await?["code"], "variant_dataset_changed");

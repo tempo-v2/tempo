@@ -622,7 +622,11 @@ pub async fn load(database: std::path::PathBuf, base: String, color: String) -> 
     crate::optional_read::read(
         crate::optional_read::Reader::VariantList,
         database,
-        move |db| Ok(serde_json::json!({"variants":list(db,&base,&color)?})),
+        move |db| {
+            let tx = db.transaction()?;
+            let dataset = crate::db::dataset(&tx)?;
+            Ok(serde_json::json!({"dataset":dataset,"variants":list(&tx,&base,&color)?}))
+        },
     )
     .await
     .map(crate::application::json_view)
