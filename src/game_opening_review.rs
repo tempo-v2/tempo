@@ -369,7 +369,8 @@ impl PatternBook {
                 move_number,
                 played_color,
                 ply: ply + usize::from(observing_opponent),
-                actionable: (kind != "gap" || matched.authored_continuation)
+                actionable: (kind == "extension" || matched.authored_continuation)
+                    && (kind != "miss" || edges.len() == 1)
                     && !board.legal_moves().is_empty(),
             }));
         }

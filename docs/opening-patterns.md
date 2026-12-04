@@ -16,11 +16,12 @@ An opponent departure becomes a gap when a matching saved line continues at or
 after its authored start. Opponent replies are grouped by the position before
 the reply and open the editor at the first uncovered learner decision. An
 existing authored reply at that decision removes the actionable gap. Learner
-misses require the exact authored reply at the decision. Setup moves and
-ambiguous departures stay available in game replay. Misses group by position
-and prepared answer, then show their individual played moves. A complete saved
-prefix supplies an extension only when the game contains another learner
-decision. Canonical position identities group exact transpositions.
+misses require a single expected reply on the matched prefix, at or after the
+start of a continuing line's authored moves. Setup moves and ambiguous
+departures stay available in game replay. Misses group by position and prepared
+answer, then show their individual played moves. A complete saved prefix
+supplies an extension only when the game contains another learner decision.
+Canonical position identities group exact transpositions.
 
 Opening Study's retained-play reader supplies an immutable accepted command
 identity, Study day, issued answer version, position, and legal graded play.

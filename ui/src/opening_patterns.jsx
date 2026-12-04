@@ -32,7 +32,23 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft }) {
   const [shown, setShown] = useState(null);
   const [retry, setRetry] = useState(0);
   const action = useRef(null);
-  useEffect(() => () => action.current?.abort(), []);
+  useEffect(() => {
+    const cancel = () => {
+      action.current?.abort();
+      action.current = null;
+    };
+    const onVisibility = () => {
+      if (document.hidden && action.current) {
+        cancel();
+        setBusy(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancel();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   useEffect(() => visibleRead(async signal => {
     try {
@@ -47,6 +63,7 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft }) {
   }, undefined, { refreshOnReturn: true }), [scope, days, provider, row.id, offset, retry]);
 
   async function draft(example) {
+    if (document.hidden) return;
     action.current?.abort();
     const controller = new AbortController();
     action.current = controller;
@@ -55,6 +72,7 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft }) {
     try {
       const game = await readView("games/archive/" + encodeURIComponent(example.reference) + "?"
         + new URLSearchParams({ dataset: scope.dataset }), controller.signal);
+      if (controller.signal.aborted || document.hidden) return;
       if (game.dataset !== scope.dataset || !Array.isArray(game.route?.moves)
         || !Number.isInteger(example.ply) || example.ply > game.route.moves.length) {
         throw new Error("This game position is unavailable.");
@@ -63,9 +81,12 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft }) {
         start_at: example.ply, color: book.color, destination: book,
         ...(row.kind === "gap" ? { uncoveredReply: example.played } : {}) });
     } catch (failure) {
-      if (!controller.signal.aborted) setError(failure.message);
+      if (!controller.signal.aborted && !document.hidden) setError(failure.message);
     } finally {
-      if (!controller.signal.aborted) setBusy(false);
+      if (action.current === controller) {
+        action.current = null;
+        setBusy(false);
+      }
     }
   }
 

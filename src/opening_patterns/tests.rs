@@ -641,7 +641,8 @@ fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> 
 #[test]
 fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let db = db::Database::init(&dir.path().join("branch.sqlite"))?;
+    let path = dir.path().join("branch.sqlite");
+    let db = db::Database::init(&path)?;
     let repertoire = catalog::save_opening(
         &db,
         &catalog::OpeningInput {
@@ -663,7 +664,7 @@ fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
     archive(&db, "Setup varies", "1. d4")?;
     archive(&db, "Prepared move varies", "1. e4 e5 2. Nc3")?;
     let book = PatternBook::capture_for_patterns(&db, &scope.repertoire, &scope.color, &|| false)?;
-    let (_, rows) = game_page(
+    let (cursor, rows) = game_page(
         &db,
         &scope,
         &book,
@@ -682,6 +683,98 @@ fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
         rows[1].pattern,
         chess::id(&["miss", &rows[1].position, &reply.version])
     );
+    let save = |name: &str, pgn: &str, start_at, repertoire: Option<&str>| {
+        catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: name.into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn(pgn)?.main,
+                start_at,
+            },
+            repertoire,
+        )
+    };
+    let transposed = Scope {
+        repertoire: save(
+            "Only castling is authored",
+            "1. Nf3 d5 2. g3 Nf6 3. Bg2 c5 4. O-O *",
+            6,
+            None,
+        )?,
+        ..scope
+    };
+    save(
+        "Other move order authors Bg2",
+        "1. g3 Nf6 2. Nf3 d5 3. Bg2 *",
+        0,
+        Some(&transposed.repertoire),
+    )?;
+    let setup_game = archive(&db, "Setup transposition", "1. Nf3 d5 2. g3 Nf6 3. d3")?;
+    let authored_game = archive(&db, "Authored transposition", "1. g3 Nf6 2. Nf3 d5 3. d3")?;
+    let terminal_game = archive(
+        &db,
+        "After the lead-in",
+        "1. Nf3 d5 2. g3 Nf6 3. Bg2 c5 4. d3",
+    )?;
+    let check = || -> Result<Vec<Evidence>> {
+        let reader = db::Database::read(&path)?;
+        let book = PatternBook::capture_for_patterns(
+            &reader,
+            &transposed.repertoire,
+            &transposed.color,
+            &|| false,
+        )?;
+        let through = basis(&reader, &transposed, Source::Games)?.through;
+        Ok(game_page(
+            &reader,
+            &transposed,
+            &book,
+            cursor,
+            through,
+            "0001-01-01",
+            &|| false,
+        )?
+        .1)
+    };
+    let rows = check()?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        (rows[0].reference.as_str(), rows[0].kind),
+        (setup_game.as_str(), "none")
+    );
+    assert_eq!(
+        (rows[1].reference.as_str(), rows[1].kind),
+        (authored_game.as_str(), "miss")
+    );
+    assert_eq!(rows[1].expected, "Bg2");
+    assert_eq!(
+        (rows[2].reference.as_str(), rows[2].kind),
+        (terminal_game.as_str(), "miss")
+    );
+    assert_eq!(rows[2].expected, "O-O");
+    let replay = crate::game_opening_review::read(
+        &mut db::Database::read(&path)?,
+        crate::game_feedback::Pair {
+            game: setup_game,
+            repertoire: transposed.repertoire.clone(),
+        },
+        Default::default(),
+        &|| false,
+    )?;
+    let replay = serde_json::to_value(replay)?;
+    assert_eq!(replay["outcome"], "departure");
+    assert_eq!(replay["prepared"], json!(["Bg2"]));
+
+    save(
+        "Author Bg2 in the first move order",
+        "1. Nf3 d5 2. g3 Nf6 3. Bg2 *",
+        4,
+        Some(&transposed.repertoire),
+    )?;
+    let rows = check()?;
+    assert_eq!((rows[0].kind, rows[1].kind), ("miss", "miss"));
+    assert_eq!(rows[0].pattern, rows[1].pattern);
     Ok(())
 }
 

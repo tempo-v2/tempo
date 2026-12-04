@@ -33,7 +33,9 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
   let draft;
   let basis = "today";
   let offered;
-  let gameRead;
+  let hidden = false;
+  const gameReads = [];
+  Object.defineProperty(document, "hidden", { get: () => hidden });
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const request = new URL(path, "http://tempo.test");
     switch (request.pathname) {
@@ -64,8 +66,9 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
             {id:"miss",kind:"miss",games:0,study:1,expected:"Nf3",example_move:"Nc3",
               move_count:1,last_seen:"2026-12-04"}]});
       case "/api/games/archive/first":
-        gameRead = request.searchParams.get("dataset");
-        return Response.json(replay);
+        return new Promise(resolve => {
+          gameReads.push({ dataset: request.searchParams.get("dataset"), signal: options.signal, resolve });
+        });
       default:
         assert.fail("Unexpected Opening Patterns request " + request.pathname);
     }
@@ -85,7 +88,26 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
     offered = [...document.querySelectorAll("button")].find(button => button.textContent.trim() === "Add line");
     assert.ok(offered);
     await act(async () => { offered.click(); });
-    assert.equal(gameRead, replay.dataset);
+    assert.equal(gameReads[0].dataset, replay.dataset);
+    assert.equal(offered.disabled, true);
+    await act(async () => {
+      hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    const aborted = gameReads[0].signal.aborted;
+    await act(async () => { gameReads[0].resolve(Response.json(replay)); });
+    assert.deepEqual([aborted, draft], [true, undefined], "hiding cancels the lookup and prevents a late editor handoff");
+    await act(async () => { offered.click(); });
+    assert.equal(gameReads.length, 1, "a hidden panel admits no draft lookup");
+    await act(async () => {
+      hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(gameReads.length, 1, "returning does not automatically open the editor");
+    assert.equal(offered.disabled, false);
+    await act(async () => { offered.click(); });
+    assert.equal(gameReads[1].dataset, replay.dataset);
+    await act(async () => { gameReads[1].resolve(Response.json(replay)); });
     assert.deepEqual(draft, { ...replay.route, start_at: 4, color: "white", destination: book, uncoveredReply: "Nf6" });
     await act(async () => {
       [...document.querySelectorAll(".pattern-row")].find(button => button.textContent.includes("Nf3")).click();
