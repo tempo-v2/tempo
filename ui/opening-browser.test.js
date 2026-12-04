@@ -1060,7 +1060,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       await act(() => new Promise(resolve => setTimeout(resolve, 10)));
     }
     await click("Review your missed move");
-    assert.match(document.body.textContent, /return to the game to add the full played line/);
+    assert.match(document.body.textContent, /return to the game to check the full played line against this repertoire/);
     await click("Back to game");
     await click("1. e4");
     for (let tick = 0; tick < 50 && !button("Review your missed move"); tick += 1) {

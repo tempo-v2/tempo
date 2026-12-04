@@ -342,7 +342,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           </div>
           {selected && matched === shown.length && <p>These moves are already in {selected.example_line}.</p>}
           {selected && noNewMove && !resumableDraft && analysis.lastGameMove &&
-            <p>Play your reply here, or return to the game to add the full played line.</p>}
+            <p>Play your reply here, or return to the game to check the full played line against this repertoire.</p>}
           {selected && departed && noNewMove && !analysis.lastGameMove && <p>Play your reply to add this continuation.</p>}
           <OpeningAnalysis game={game} route={route} book={selected} dataset={dataset}
             staleSources={staleSources} onScopedDatasetChanged={(source, scopedDataset) =>
