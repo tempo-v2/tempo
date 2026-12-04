@@ -1695,6 +1695,16 @@ pub(crate) fn revise_game_fork(
     exercise: &crate::full_line::PublishedExercise,
     label: &str,
 ) -> Result<()> {
+    revise_game_line(db, card, exercise, &exercise.route().moves[..1], label)
+}
+
+fn revise_game_line(
+    db: &rusqlite::Transaction<'_>,
+    card: &str,
+    exercise: &crate::full_line::PublishedExercise,
+    answers: &[String],
+    label: &str,
+) -> Result<()> {
     let route = exercise.route();
     let previous = crate::full_line_store::published_version(db, card)?;
     if let Some(previous) = previous {
@@ -1714,8 +1724,96 @@ pub(crate) fn revise_game_fork(
         params![card, serde_json::to_string(route)?, label],
     )?;
     db.execute(
-        "UPDATE cards SET answers=json_array(?2),title=?3,title_after_answer=1 WHERE id=?1",
-        params![card, route.moves[0], label],
+        "UPDATE cards SET answers=?2,title=?3,title_after_answer=1 WHERE id=?1",
+        params![card, serde_json::to_string(answers)?, label],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn withdraw_game_material_at(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE tactics SET retired=1 WHERE game_id=?1 AND game_ply=?2 AND retired=0",
+        params![game, ply],
+    )? == 1)
+}
+
+fn archive_game_tactic_content(db: &rusqlite::Transaction<'_>, card: &str) -> Result<()> {
+    let (published, answers): (Option<String>, String) = db.query_row(
+        "SELECT l.version,c.answers FROM cards c LEFT JOIN lichess_cards l ON l.card=c.id WHERE c.id=?1",
+        [card],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let version = crate::card_revision::tactic_version(published.as_deref(), &answers);
+    db.execute(
+        "INSERT INTO archived_game_tactic_content
+         SELECT t.id,?2,t.name,t.route,c.title,c.answers,c.title_after_answer
+         FROM tactics t JOIN cards c ON c.id=t.id WHERE t.id=?1
+         ON CONFLICT DO NOTHING",
+        params![card, version],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn publish_game_mate(
+    db: &rusqlite::Transaction<'_>,
+    game: &str,
+    ply: usize,
+    played: &str,
+    exercise: &crate::full_line::PublishedExercise,
+    answers: &[String],
+    label: &str,
+) -> Result<()> {
+    let plan = prepare_tactic(TacticInput {
+        name: label,
+        route: exercise.route(),
+        answers,
+        source: Some((game, ply, played)),
+    })?;
+    let existing: Option<String> = db
+        .query_row(
+            "SELECT id FROM tactics WHERE game_id=?1 AND game_ply=?2",
+            params![game, ply],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        ensure!(id == plan.id, "Conflicting game tactic identity");
+        archive_game_tactic_content(db, &id)?;
+        revise_game_line(db, &id, exercise, answers, label)?;
+        db.execute(
+            "UPDATE tactics SET retired=0,game_discovery=1 WHERE id=?1",
+            [&id],
+        )?;
+    } else {
+        let id = apply_tactic(db, &plan)?;
+        db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
+        db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
+        crate::full_line_store::bind_existing_card(db, exercise, &id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_game_fork_with_capture(
+    db: &rusqlite::Transaction<'_>,
+    card: &str,
+    ply: usize,
+    fen: String,
+    best: String,
+) -> Result<()> {
+    let label = format!("Missed capture · move {}", ply / 2 + 1);
+    let route = Route {
+        fen,
+        moves: vec![best.clone()],
+    };
+    archive_game_tactic_content(db, card)?;
+    db.execute("DELETE FROM lichess_cards WHERE card=?1", [card])?;
+    db.execute(
+        "UPDATE tactics SET name=?2,route=?3,game_discovery=0 WHERE id=?1",
+        params![card, label, serde_json::to_string(&route)?],
+    )?;
+    db.execute(
+        "UPDATE cards SET answers=json_array(?2),title=?3 WHERE id=?1",
+        params![card, best, label],
     )?;
     Ok(())
 }
@@ -1757,7 +1855,7 @@ pub fn discover_game_tactic(
 /// Apply already-qualified catalog content. The caller routes any addressed
 /// lifecycle effects through their owners before accepting the qualification.
 pub fn qualify_game_tactic(
-    db: &Connection,
+    db: &rusqlite::Transaction<'_>,
     game: &str,
     ply: usize,
     fen: &str,
@@ -1802,11 +1900,12 @@ pub fn qualify_game_tactic(
         "Published tactic position changed"
     );
     if discovery {
-        return Ok(if answer.is_some() {
-            GameTacticQualification::Kept
-        } else {
-            GameTacticQualification::Absent
-        });
+        let Some(best) = answer else {
+            return Ok(GameTacticQualification::Absent);
+        };
+        replace_game_fork_with_capture(db, &id, ply, saved_fen, best.to_owned())?;
+        db.execute("UPDATE tactics SET retired=0 WHERE id=?1", [&id])?;
+        return Ok(GameTacticQualification::Narrowed);
     }
     let Some(answer) = answer else {
         db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&id])?;

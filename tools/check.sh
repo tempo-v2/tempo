@@ -19,11 +19,19 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    check_boundary chess::mates::tests::shortest_distance_and_all_roots_are_proved
+    check_boundary game_pipeline::tests::mates_from_real_import_deduplicate_and_issue_every_shortest_branch
+    check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
+    check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
+    check_boundary capture_publication::tests::saved_longer_mate_outweighs_material_in_both_submission_orders
+    check_boundary job_store::tests::mate_maintenance_retry_does_not_compete_for_foreground_admission
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives
     check_boundary chess::forks::tests::a_legal_defense_that_draws_the_exchange_blocks_the_payoff
     check_boundary chess::forks::tests::taking_the_last_piece_into_stalemate_is_not_a_payoff
     check_boundary chess::forks::tests::a_mating_capture_keeps_its_actual_material_gain
     check_boundary capture_publication::tests::schema_62_preserves_the_issued_fork_and_updates_future_issuance
+    check_boundary capture_publication::tests::retained_fork_converted_to_capture_discloses_its_accepted_scores
+    check_boundary capture_publication::tests::retained_capture_qualification_and_mate_audit_settle_in_either_order
     check_boundary db::interactive::tactic_feedback::tests::accepted_misses_disclose_only_saved_scores
     check_boundary capture_publication::tests::pictured_forks_publish_only_the_best_root_with_its_payoff
     check_boundary capture_publication::tests::retained_unproved_fork_withdraws_only_future_study_work

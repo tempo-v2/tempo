@@ -6,6 +6,12 @@ use std::time::Instant;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Observation {
+    Mate(MateFinding),
+    NoShortMate {
+        ply: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        capture: Option<CaptureFinding>,
+    },
     Repertoire {
         ply: usize,
         position: String,
@@ -20,13 +26,26 @@ pub enum Observation {
         played: String,
         roots: Vec<chess::forks::ForkRoot>,
     },
-    Capture {
-        ply: usize,
-        position: String,
-        fen: String,
-        played: String,
-        captures: Vec<String>,
-    },
+    Capture(CaptureFinding),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CaptureFinding {
+    pub ply: usize,
+    pub position: String,
+    pub fen: String,
+    pub played: String,
+    pub captures: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct MateFinding {
+    pub ply: usize,
+    pub position: String,
+    pub fen: String,
+    pub played: String,
+    pub proof: chess::mates::Proof,
+    pub covered: bool,
 }
 
 /// The authored reply supplied by Openings for one learner position.
@@ -84,13 +103,19 @@ pub enum Detector {
     Repertoire,
     Capture,
     Fork,
+    Mate,
 }
 
 pub type TacticProgram = fn(&Decision, Instant) -> Result<Vec<Observation>>;
 
 pub fn tactic_program(detector: Detector, version: i64) -> Result<TacticProgram> {
     match (detector, version) {
-        (Detector::Capture, 1) => Ok(|decision, _| Ok(capture(decision).into_iter().collect())),
+        (Detector::Capture, 1) => Ok(|decision, _| {
+            Ok(capture(decision)
+                .map(Observation::Capture)
+                .into_iter()
+                .collect())
+        }),
         (Detector::Fork, 1) => Ok(forks),
         _ => anyhow::bail!("unsupported tactic detector version"),
     }
@@ -100,30 +125,7 @@ impl Detector {
     pub fn current_version(self) -> i64 {
         match self {
             Self::Repertoire => REPERTOIRE_VERSION,
-            Self::Capture | Self::Fork => 1,
-        }
-    }
-
-    pub fn job(self, archive: bool) -> &'static str {
-        match (self, archive) {
-            (Self::Repertoire, true) => "compare_all",
-            (Self::Capture, true) => "capture_all",
-            (Self::Repertoire, false) => "compare_new",
-            (Self::Capture, false) => "capture_new",
-            (Self::Fork, true) => "fork_all",
-            (Self::Fork, false) => "fork_new",
-        }
-    }
-
-    pub fn from_job(operation: &str) -> Option<(Self, bool)> {
-        match operation {
-            "compare_all" => Some((Self::Repertoire, true)),
-            "capture_all" => Some((Self::Capture, true)),
-            "compare_new" => Some((Self::Repertoire, false)),
-            "capture_new" => Some((Self::Capture, false)),
-            "fork_all" => Some((Self::Fork, true)),
-            "fork_new" => Some((Self::Fork, false)),
-            _ => None,
+            Self::Capture | Self::Fork | Self::Mate => 1,
         }
     }
 
@@ -131,8 +133,12 @@ impl Detector {
         matches!(
             (self, observation),
             (Self::Repertoire, Observation::Repertoire { .. })
-                | (Self::Capture, Observation::Capture { .. })
+                | (Self::Capture, Observation::Capture(_))
                 | (Self::Fork, Observation::Fork { .. })
+                | (
+                    Self::Mate,
+                    Observation::Mate(_) | Observation::NoShortMate { .. }
+                )
         )
     }
 }
@@ -210,9 +216,9 @@ pub fn compare(decision: &Decision, reply: AuthoredReply) -> RepertoireDecision 
     }
 }
 
-pub fn capture(decision: &Decision) -> Option<Observation> {
+pub fn capture(decision: &Decision) -> Option<CaptureFinding> {
     let captures = chess::missed_captures(&decision.board, decision.played);
-    (!captures.is_empty()).then(|| Observation::Capture {
+    (!captures.is_empty()).then(|| CaptureFinding {
         ply: decision.ply,
         position: decision.position.clone(),
         fen: chess::fen(&decision.board),
@@ -232,6 +238,35 @@ fn forks(decision: &Decision, deadline: Instant) -> Result<Vec<Observation>> {
             played: decision.uci.clone(),
             roots,
         });
+    }
+    Ok(findings)
+}
+
+pub(crate) fn scan_mates(decisions: &[Decision], deadline: Instant) -> Result<Vec<Observation>> {
+    let mut covered = false;
+    let mut findings = Vec::new();
+    for decision in decisions {
+        match chess::mates::prove(&decision.board, deadline)? {
+            Some(proof) => {
+                let missed = !proof.accepts(&decision.uci);
+                findings.push(Observation::Mate(MateFinding {
+                    ply: decision.ply,
+                    position: decision.position.clone(),
+                    fen: chess::fen(&decision.board),
+                    played: decision.uci.clone(),
+                    proof,
+                    covered,
+                }));
+                covered |= missed;
+            }
+            None => {
+                covered = false;
+                findings.push(Observation::NoShortMate {
+                    ply: decision.ply,
+                    capture: None,
+                });
+            }
+        }
     }
     Ok(findings)
 }

@@ -14,6 +14,7 @@ fn directory(db: &Path) -> PathBuf {
     db.with_extension("uploads")
 }
 
+pub(crate) const MAX_PGN: usize = 64 * 1024 * 1024;
 const FILES: usize = 4;
 const BYTES: usize = 256 * 1024 * 1024;
 const WORKER_BYTES: usize = 32 * 1024 * 1024;
@@ -127,7 +128,7 @@ impl Staging {
 
     pub fn manual(&self, pgn: &str) -> Result<Staged> {
         ensure!(
-            !pgn.trim().is_empty() && pgn.len() <= crate::jobs::MAX_PGN,
+            !pgn.trim().is_empty() && pgn.len() <= MAX_PGN,
             "enter PGN up to 64 MiB"
         );
         self.stage(pgn.as_bytes())
@@ -180,7 +181,7 @@ impl Staging {
             Some((_, lease)) => lease.upgrade().ok_or(Unavailable)?,
             None => {
                 let lease = Arc::new(());
-                inventory.insert(id, crate::jobs::MAX_PGN, Arc::downgrade(&lease))?;
+                inventory.insert(id, MAX_PGN, Arc::downgrade(&lease))?;
                 lease
             }
         };

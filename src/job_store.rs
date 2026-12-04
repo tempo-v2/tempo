@@ -1,15 +1,168 @@
-use crate::{
-    db::Database,
-    game_feedback::{self, Claim, Pair},
-    game_pipeline::{self, FeedbackCursor},
-    jobs::{Job, JobView, NewJob, valid_user},
-    providers::Provider,
-    scanner::TacticProgram,
-};
+use crate::{providers::Provider, scanner::Detector};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::path::Path;
-use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartJob {
+    pub provider: String,
+    pub operation: String,
+}
+
+pub enum NewJob {
+    Command(StartJob),
+    Upload { username: String, file: String },
+}
+
+#[derive(Serialize)]
+pub struct JobView {
+    pub id: i64,
+    pub provider: String,
+    pub operation: String,
+    pub status: String,
+    pub added: i64,
+    pub existing: i64,
+    pub rejected: i64,
+    pub found: i64,
+    pub error: Option<String>,
+}
+
+pub struct Job {
+    pub id: i64,
+    pub provider: String,
+    pub username: String,
+    pub operation: String,
+    pub window_offset: u64,
+    pub window_rejected: usize,
+    pub replay_upload: bool,
+}
+
+pub fn valid_user(user: &str) -> Result<&str> {
+    let user = user.trim();
+    ensure!(
+        !user.is_empty()
+            && user.len() <= 80
+            && user
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+        "enter a valid player name"
+    );
+    Ok(user)
+}
+
+#[derive(Clone)]
+pub(crate) enum Admission {
+    Unavailable,
+    Enabled,
+    Worker(tokio::sync::watch::Receiver<bool>),
+}
+
+impl Admission {
+    pub(crate) fn check(&self) -> std::result::Result<(), WorkerUnavailable> {
+        let available = match self {
+            Self::Unavailable => false,
+            Self::Enabled => true,
+            Self::Worker(ready) => ready.has_changed().is_ok() && *ready.borrow(),
+        };
+        available.then_some(()).ok_or(WorkerUnavailable)
+    }
+}
+
+#[derive(Debug)]
+pub struct WorkerUnavailable;
+
+impl std::fmt::Display for WorkerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Games processing is unavailable. Retry when the service is ready.")
+    }
+}
+
+impl std::error::Error for WorkerUnavailable {}
+
+// A new capture can write a finding, a qualification row and a counter update.
+// Keep the remaining eight writes available for the scan checkpoint.
+pub(crate) fn scan_operation(detector: Detector, archive: bool) -> &'static str {
+    match (detector, archive) {
+        (Detector::Repertoire, true) => "compare_all",
+        (Detector::Capture, true) => "capture_all",
+        (Detector::Repertoire, false) => "compare_new",
+        (Detector::Capture, false) => "capture_new",
+        (Detector::Fork, true) => "fork_all",
+        (Detector::Fork, false) => "fork_new",
+        (Detector::Mate, true) => "mate_all",
+        (Detector::Mate, false) => "mate_new",
+    }
+}
+
+pub(crate) fn scan_detector(operation: &str) -> Option<(Detector, bool)> {
+    match operation {
+        "compare_all" => Some((Detector::Repertoire, true)),
+        "capture_all" => Some((Detector::Capture, true)),
+        "compare_new" => Some((Detector::Repertoire, false)),
+        "capture_new" => Some((Detector::Capture, false)),
+        "fork_all" => Some((Detector::Fork, true)),
+        "fork_new" => Some((Detector::Fork, false)),
+        "mate_all" | "mate_backfill" => Some((Detector::Mate, true)),
+        "mate_new" | "mate_audit" => Some((Detector::Mate, false)),
+        _ => None,
+    }
+}
+
+pub const MAX_FINDINGS_PER_APPLY: usize = 40;
+pub const MAX_APPLY_ROWS: u64 = 128;
+
+pub fn pending_game(db: &Connection, job: i64) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT game_id FROM job_games WHERE job_id=?1 AND scanned=0 ORDER BY game_id LIMIT 1",
+            [job],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FeedbackCursor {
+    pub game: String,
+    pub(crate) after: String,
+    pub(crate) waiting: Option<FeedbackWait>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FeedbackWait {
+    pub(crate) repertoire: String,
+    pub(crate) generation: i64,
+}
+
+pub fn feedback_cursor(db: &Connection, job: i64) -> Result<Option<FeedbackCursor>> {
+    let cursor: Option<String> = db.query_row(
+        "SELECT feedback_cursor FROM jobs WHERE id=?1",
+        [job],
+        |row| row.get(0),
+    )?;
+    Ok(cursor.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+pub(crate) fn save_feedback_cursor(
+    db: &Connection,
+    job: i64,
+    cursor: Option<&FeedbackCursor>,
+) -> Result<()> {
+    db.execute(
+        "UPDATE jobs SET feedback_cursor=?2 WHERE id=?1",
+        params![job, cursor.map(serde_json::to_string).transpose()?],
+    )?;
+    Ok(())
+}
+
+pub fn retry_feedback_feeder(db: &Connection, job: i64) -> Result<()> {
+    if let Some(mut cursor) = feedback_cursor(db, job)? {
+        cursor.waiting = None;
+        save_feedback_cursor(db, job, Some(&cursor))?;
+    }
+    Ok(())
+}
 
 pub fn settings(db: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
     let mut q = db.prepare("SELECT provider,username FROM settings")?;
@@ -69,14 +222,15 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
         "WITH visible(id) AS (
             SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_visible_latest
-                WHERE operation NOT IN ('compare_all','capture_all','fork_all','compare_game') ORDER BY id DESC LIMIT 12
+                WHERE operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all' ORDER BY id DESC LIMIT 12
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_visible_failed
-                WHERE status='failed' AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game')
+                WHERE status='failed' AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all'
                 ORDER BY id DESC LIMIT 12
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_active_user
-                WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game') AND status IN ('queued','running')
+                WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND status IN ('queued','running')
                 LIMIT 4
             )
          )
@@ -102,7 +256,8 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
 fn user_job_capacity_available(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_user
-         WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game') AND status IN ('queued','running')
+         WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND status IN ('queued','running')
          LIMIT 1 OFFSET 3)",
         [],
         |r| r.get::<_, bool>(0).map(|full| !full),
@@ -123,7 +278,8 @@ fn active_user_job(
     Ok(db
         .query_row(
             "SELECT id FROM jobs INDEXED BY jobs_active_user
-             WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game') AND status IN ('queued','running')
+             WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND status IN ('queued','running')
                AND provider=?1 AND operation=?2 AND username=?3
              ORDER BY status,id LIMIT 1",
             params![provider, operation, username],
@@ -132,11 +288,7 @@ fn active_user_job(
         .optional()?)
 }
 
-pub fn start(
-    db: &mut Connection,
-    input: NewJob,
-    admission: &crate::jobs::Admission,
-) -> Result<i64> {
+pub fn start(db: &mut Connection, input: NewJob, admission: &Admission) -> Result<i64> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let ready = admission.check();
     if ready.is_ok() {
@@ -240,7 +392,8 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let user_batch = tx
         .query_row(
-            "SELECT parent_id IS NULL AND operation NOT IN ('publish','compare_game') FROM jobs WHERE id=?1",
+            "SELECT parent_id IS NULL AND operation NOT IN ('publish','compare_game','mate_audit','mate_backfill')
+             FROM jobs WHERE id=?1",
             [id],
             |r| r.get::<_, bool>(0),
         )
@@ -259,11 +412,11 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
         )
         .optional()?;
     if let Some(lane) = comparison_lane {
-        game_pipeline::retry_feedback_feeder(&tx, lane)?;
+        retry_feedback_feeder(&tx, lane)?;
     }
     let lanes = tx.execute(
         "UPDATE jobs SET status='queued',error=NULL
-         WHERE parent_id=?1 AND operation IN ('compare_all','capture_all','fork_all') AND status='failed'
+         WHERE parent_id=?1 AND operation IN ('compare_all','capture_all','fork_all','mate_all') AND status='failed'
            AND EXISTS(SELECT 1 FROM jobs p WHERE p.id=?1 AND p.status='failed')",
         [id],
     )?;
@@ -276,12 +429,12 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
         ensure!(
             tx.execute(
                 "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed'
-                 AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game')",
+                 AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all'",
                 [id],
             )? == 1,
             "the job is not waiting for retry"
         );
-        game_pipeline::retry_feedback_feeder(&tx, id)?;
+        retry_feedback_feeder(&tx, id)?;
     }
     tx.commit()?;
     Ok(())
@@ -293,14 +446,14 @@ fn refresh_scan_parent(db: &Connection, child: i64) -> Result<()> {
         "UPDATE jobs SET
          status=CASE
            WHEN EXISTS(SELECT 1 FROM jobs lane WHERE lane.parent_id=jobs.id
-                        AND lane.operation IN ('compare_all','capture_all','fork_all') AND lane.status='failed') THEN 'failed'
+                        AND lane.operation IN ('compare_all','capture_all','fork_all','mate_all') AND lane.status='failed') THEN 'failed'
            WHEN NOT EXISTS(SELECT 1 FROM jobs lane WHERE lane.parent_id=jobs.id
-                            AND lane.operation IN ('compare_all','capture_all','fork_all') AND lane.status!='done') THEN 'done'
+                            AND lane.operation IN ('compare_all','capture_all','fork_all','mate_all') AND lane.status!='done') THEN 'done'
            ELSE 'running' END,
          error=(SELECT lane.error FROM jobs lane WHERE lane.parent_id=jobs.id
-                AND lane.operation IN ('compare_all','capture_all','fork_all') AND lane.status='failed'
+                AND lane.operation IN ('compare_all','capture_all','fork_all','mate_all') AND lane.status='failed'
                 ORDER BY lane.id LIMIT 1)
-         WHERE id=(SELECT parent_id FROM jobs WHERE id=?1 AND operation IN ('compare_all','capture_all','fork_all'))",
+         WHERE id=(SELECT parent_id FROM jobs WHERE id=?1 AND operation IN ('compare_all','capture_all','fork_all','mate_all'))",
         [child],
     )?;
     Ok(())
@@ -483,142 +636,6 @@ pub fn archive_page(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub struct JobReads(Connection);
-impl JobReads {
-    pub fn open(path: &Path) -> Result<Self> {
-        Ok(Self(Database::read_with_busy_timeout(
-            path,
-            Duration::ZERO,
-        )?))
-    }
-
-    pub fn within_turn<T>(&self, deadline: Instant, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.0.busy_timeout(Duration::ZERO)?;
-        self.0
-            .progress_handler(1_000, Some(move || Instant::now() >= deadline));
-        let result = work();
-        self.0.progress_handler(0, None::<fn() -> bool>);
-        result
-    }
-
-    pub fn cursor(&self, id: i64) -> Result<Option<String>> {
-        Ok(self
-            .0
-            .query_row("SELECT cursor FROM jobs WHERE id=?1", [id], |row| {
-                row.get(0)
-            })?)
-    }
-
-    pub fn upload(&self, id: i64) -> Result<Option<String>> {
-        Ok(self
-            .0
-            .query_row("SELECT upload_file FROM jobs WHERE id=?1", [id], |row| {
-                row.get(0)
-            })?)
-    }
-
-    pub fn inline_upload(&self, id: i64) -> Result<Option<String>> {
-        Ok(self
-            .0
-            .query_row("SELECT payload FROM jobs WHERE id=?1", [id], |row| {
-                row.get(0)
-            })?)
-    }
-
-    pub fn checkpoint(&self, provider: &str, user: &str) -> Result<Option<i64>> {
-        Ok(self
-            .0
-            .query_row(
-                "SELECT through_at FROM provider_checkpoint WHERE provider=?1 AND username=?2",
-                params![provider, user],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
-
-    pub fn archive_end(&self) -> Result<i64> {
-        archive_end(&self.0)
-    }
-
-    pub fn archive_page(&self, after: i64, through: i64, limit: u8) -> Result<Vec<ArchiveGame>> {
-        archive_page(&self.0, after, through, limit)
-    }
-
-    pub fn archive_ordinal(&self, id: &str) -> Result<i64> {
-        Ok(self
-            .0
-            .query_row("SELECT ordinal FROM games WHERE id=?1", [id], |row| {
-                row.get(0)
-            })?)
-    }
-
-    pub fn capture_plan(
-        &self,
-        game: &str,
-        capture: TacticProgram,
-        deadline: Instant,
-    ) -> Result<Vec<u8>> {
-        game_pipeline::prepare_capture(&self.0, game, capture, deadline)
-    }
-
-    pub fn feedback_cursor(&self, job: i64) -> Result<Option<FeedbackCursor>> {
-        game_pipeline::feedback_cursor(&self.0, job)
-    }
-
-    pub fn feedback_claim(&self, job: i64) -> Result<Claim> {
-        game_feedback::claim(&self.0, job)
-    }
-
-    pub fn decode_feedback(
-        &self,
-        job: i64,
-        claim: Claim,
-        file: String,
-        before: usize,
-        bytes: Vec<u8>,
-    ) -> Result<game_feedback::Batch> {
-        game_feedback::Batch::decode(&self.0, job, claim, file, before, bytes)
-    }
-    pub fn mismatch_prefixes(
-        &self,
-        game: &str,
-        version: i64,
-        findings: &[crate::scanner::Observation],
-    ) -> Result<crate::games::miss_counts::Prefixes> {
-        if version != crate::scanner::REPERTOIRE_VERSION {
-            return Ok(Default::default());
-        }
-        crate::games::miss_counts::prefixes(
-            &self.0,
-            game,
-            findings.iter().filter_map(|item| match item {
-                crate::scanner::Observation::Repertoire { ply, .. } => Some(*ply),
-                _ => None,
-            }),
-        )
-    }
-
-    pub fn feedback_plan(&self, pair: Pair, deadline: Instant) -> Result<Vec<u8>> {
-        game_feedback::prepare(&self.0, pair, deadline)
-    }
-
-    pub fn detector_checkpoint(&self, job: i64) -> Result<(i64, Option<(String, String)>)> {
-        let (version, game, file): (i64, Option<String>, Option<String>) = self.0.query_row(
-            "SELECT detector_version,detector_game,upload_file FROM jobs WHERE id=?1",
-            [job],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        ensure!(
-            game.is_some() == file.is_some(),
-            "incomplete sealed detector checkpoint"
-        );
-        Ok((version, game.zip(file)))
-    }
-
-    pub fn pending_game(&self, job: i64) -> Result<Option<String>> {
-        game_pipeline::pending_game(&self.0, job)
-    }
-}
 #[cfg(test)]
 mod tests {
     fn start(db: &mut Connection, input: NewJob) -> Result<i64> {
@@ -626,6 +643,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::db::Database;
 
     #[test]
     fn archive_page_work_is_independent_of_games_past_the_cutoff() -> Result<()> {
@@ -642,12 +660,11 @@ mod tests {
              INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
              SELECT printf('z%06d',i),'w','b','white',zeroblob(8),'[]','*' FROM n",
         )?;
-        let db = JobReads(db);
         let operations = [(0, 65, 1), (65, 65, 1), (0, 65, ARCHIVE_RESUME_PAGE)];
         let mut baseline = Vec::new();
         for with_new_games in [false, true] {
             if with_new_games {
-                db.0.execute_batch(
+                db.execute_batch(
                     "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
                      INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
                      SELECT printf('a%06d',i),'w','b','white',zeroblob(8),'[]','*' FROM n",
@@ -655,7 +672,7 @@ mod tests {
             }
             let steps = Arc::new(AtomicUsize::new(0));
             let count = steps.clone();
-            db.0.progress_handler(
+            db.progress_handler(
                 1,
                 Some(move || {
                     count.fetch_add(1, Relaxed);
@@ -663,7 +680,7 @@ mod tests {
                 }),
             );
             for (index, (after, through, limit)) in operations.into_iter().enumerate() {
-                let page = db.archive_page(after, through, limit)?;
+                let page = archive_page(&db, after, through, limit)?;
                 let work = steps.swap(0, Relaxed);
                 let actual: Vec<_> = page
                     .into_iter()
@@ -688,9 +705,9 @@ mod tests {
                     "archive page after {after}, limit {limit}, new games {with_new_games}: {work} steps"
                 );
             }
-            db.0.progress_handler(0, None::<fn() -> bool>);
+            db.progress_handler(0, None::<fn() -> bool>);
         }
-        let page = db.archive_page(65, 66, 1)?;
+        let page = archive_page(&db, 65, 66, 1)?;
         assert_eq!(page.len(), 1);
         let game = &page[0];
         assert_eq!((game.ordinal, game.id.as_str()), (66, "a000001"));
@@ -725,6 +742,7 @@ mod tests {
         db.execute_batch(include_str!("capture_status.sql"))?;
         db.execute_batch(include_str!("fork_findings.sql"))?;
         db.execute_batch(include_str!("archived_capture_positions.sql"))?;
+        db.execute_batch(include_str!("game_mates.sql"))?;
         assert_eq!(recover_running(&mut db)?, 1);
 
         assert_eq!(next(&mut db, None)?.unwrap().id, 1);
@@ -753,6 +771,34 @@ mod tests {
             1
         );
         assert_eq!(next(&mut db, None)?.unwrap().id, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn mate_maintenance_retry_does_not_compete_for_foreground_admission() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("runner.sqlite3"))?;
+        db.execute_batch(
+            "INSERT INTO jobs(provider,username,operation,status) VALUES
+               ('pgn','one','upload','queued'), ('pgn','two','upload','queued'),
+               ('pgn','three','upload','queued'), ('pgn','four','upload','queued'),
+               ('archive','','mate_audit','failed'), ('archive','','mate_backfill','failed'),
+               ('pgn','five','upload','failed');",
+        )?;
+        assert!(!user_job_capacity_available(&db)?);
+        retry(&mut db, 5)?;
+        retry(&mut db, 6)?;
+        assert!(retry(&mut db, 7).is_err());
+        let status = |id| -> Result<String> {
+            Ok(
+                db.query_row("SELECT status FROM jobs WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })?,
+            )
+        };
+        assert_eq!(status(5)?, "queued");
+        assert_eq!(status(6)?, "queued");
+        assert_eq!(status(7)?, "failed");
         Ok(())
     }
 

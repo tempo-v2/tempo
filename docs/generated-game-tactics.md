@@ -16,7 +16,7 @@ deadline and 32 MiB output limit. It applies at most 40 findings and 128
 trigger-inclusive rows per turn. A new explicit archive scan uses its frozen
 ordinal cutoff. Imports enqueue scans through the existing Games intake.
 Existing capture jobs keep their exact versions and checkpoints. A new
-archive scan starts both tactic lanes. A failed fork turn cannot prevent
+archive scan starts capture, fork and mate lanes. A failed fork turn cannot prevent
 capture findings from being applied or qualified.
 
 Qualification pulls one indexed ready head per finding type, selects by
@@ -29,8 +29,8 @@ the same verdict on exact replay. Failed engine work retries independently.
 Study receives only published catalog exercises and their issued answers.
 
 Tactics publishes at most one exercise per game and ply. Fork discovery
-preserves any occupied occurrence, including a retired capture. Only the
-capture lifecycle can revise a capture-owned exercise. Study issues a fork
+preserves any occupied occurrence, including a retired capture. Capture qualification can revise material content, and a proved short mate
+can replace either material lesson at that occurrence. Study issues a fork
 exercise only when the saved evaluation and Chess verification produce a
 connected material-winning route against every legal defense. A connected
 material-winning capture may also deliver mate. A fresh finding publishes no
@@ -42,6 +42,39 @@ Chess proves the payoff against every legal defense and preserves certified
 finishes for the shown defense. The SAN solution and payoff feedback appear
 after the terminal result. Blind exercises keep the payoff and its category
 concealed.
+
+## Exact mates from games
+
+The mate scan independently examines the archived learner turns in order.
+Chess proves all immediate mates before considering M2. An M2 root must
+leave an immediate mate against every legal defense. The scanner marks the
+first miss in a continuous run; a played shortest move leaves the next
+position eligible. Catalog uses one standalone mate start per canonical
+position and preserves all source occurrences. An independent miss in
+another game can supply the M1 inside an M2 from a different game.
+
+Study receives one versioned line per shortest root and a general checkmate
+finish rule. The displayed defense is deterministic. Every legal mate at
+the final step succeeds. A shorter proved mate or any learner mate in the
+complete Stockfish material evidence takes precedence over hanging pieces
+and forks. When a qualified material root fits both motifs, hanging piece
+takes precedence. Publication changes the current Catalog content within
+the addressed occurrence and leaves issued versions and scheduling intact.
+
+Schema 63 temporarily holds retained game-derived cards and schedules a
+focused audit plus a frozen archive scan. When the short-mate scan clears a
+retained fork with pending capture qualification at the same occurrence, that
+card stays held while the scan advances. If an already qualified fork root
+also fits a hanging capture and the Capture scan has yet to reach it, the
+audit submits that archived decision through the normal Capture intake.
+Capture acceptance settles the same audit with its saved verdict. This
+retained-card audit can use the accepted fork scores if the capture verdict
+does not qualify a hanging capture. Fresh hanging captures require qualifying
+Capture evidence. A saved learner mate still takes precedence. Game-tactic detector
+lanes use the existing runner. Mate preparation uses one game, 60 seconds,
+1,024 plies and 32 MiB. Apply takes at most four findings and 128
+trigger-inclusive writes. Stockfish and other tactic jobs can be unavailable
+while short mate discovery and Study proceed.
 
 ## Review a missed tactic in Study
 
