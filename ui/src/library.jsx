@@ -17,7 +17,7 @@ import {
   checkRenameRecovery, deliverRename, repertoirePath, retryRenameCleanup, trimmedRepertoireName, usePendingRename,
 } from "./repertoire_name.js";
 
-const repertoireLinesPath = book => repertoirePath(book) + "/lines";
+const repertoireLinesPath = (book, dataset) => repertoirePath(book) + "/lines?" + new URLSearchParams({ dataset });
 
 const emptyList = { rows: [], error: null, busy: false, more: false };
 
@@ -46,11 +46,12 @@ function useList(endpoint) {
     let request;
     let refresh = true;
     let tail;
+    let retired = false;
     function update(project) {
       setList(prior => prior.session === session ? { ...prior, ...project(prior) } : prior);
     }
     async function read(append = false) {
-      if (!active) return;
+      if (!active || retired) return;
       if (!append) refresh = true;
       if (request || document.hidden || (append && !tail)) return;
       const current = new AbortController();
@@ -59,7 +60,7 @@ function useList(endpoint) {
       refresh = false;
       update(() => ({ busy: true }));
       try {
-        const query = appendPage ? "?" + new URLSearchParams({ after: tail }) : "";
+        const query = appendPage ? (endpoint.includes("?") ? "&" : "?") + new URLSearchParams({ after: tail }) : "";
         const page = await readView(endpoint + query, current.signal);
         if (!active || current.signal.aborted || refresh) return;
         tail = page.at(-1)?.id;
@@ -69,9 +70,12 @@ function useList(endpoint) {
           error: null,
         }));
       } catch (failure) {
-        if (active && !current.signal.aborted && !refresh) {
-          update(() => ({ error: { message: failure.message, append: appendPage } }));
-        }
+        if (!active || current.signal.aborted) return;
+        const error = { message: failure.message, append: appendPage, code: failure.code };
+        if (error.code === "stale_dataset") {
+          retired = true;
+          update(() => ({ ...emptyList, error }));
+        } else if (!refresh) update(() => ({ error }));
       } finally {
         request = undefined;
         if (active) {
@@ -102,7 +106,7 @@ function useList(endpoint) {
 }
 
 export function More({ list }) {
-  return <>{list.error && <p className="error" role="alert">{list.error.message}{" "}
+  return <>{list.error && list.error.code !== "stale_dataset" && <p className="error" role="alert">{list.error.message}{" "}
     <button disabled={list.busy} onClick={() => list.load(list.error.append)}>Retry list</button></p>}
     {list.more && <button disabled={list.busy} onClick={() => list.load(true)}>Load more</button>}</>;
 }
@@ -165,7 +169,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   const [renameError, setRenameError] = useState("");
   const [nameRefreshFailure, setNameRefreshFailure] = useState(null);
   const [nameRefresh, setNameRefresh] = useState(null);
-  const list = useList(selectedRepertoire ? repertoireLinesPath(selectedRepertoire) : null);
+  const list = useList(selectedRepertoire ? repertoireLinesPath(selectedRepertoire, selectedRepertoire.dataset) : null);
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
   } : initial);
@@ -175,14 +179,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   const [editing, setEditing] = useState(null);
   const [opening, setOpening] = useState(null);
   const [dataset, setDataset] = useState(null);
+  const [libraryProfileChanged, setLibraryProfileChanged] = useState(false);
   const [draftDataset, setDraftDataset] = useState(fromGame?.dataset ?? null);
   const matchingDraftDataset = !draftDataset || dataset === draftDataset;
   const { rows: repertoires, more: moreRepertoires, busy: loadingRepertoires,
     error: repertoireFailure, load: loadRepertoires, updateName } = useRepertoirePages(
-    undefined, matchingDraftDataset, undefined, draftDataset);
+    undefined, Boolean(dataset && matchingDraftDataset && !libraryProfileChanged && list.error?.code !== "stale_dataset"), undefined, dataset);
+  const catalogChanged = libraryProfileChanged || repertoireFailure?.code === "stale_dataset" || list.error?.code === "stale_dataset";
+  useEffect(() => {
+    if (catalogChanged) setLibraryProfileChanged(true);
+  }, [catalogChanged]);
+  const canUseLibrary = Boolean(dataset) && !catalogChanged;
   const draftProfileChanged = Boolean(draftDataset &&
-    (dataset && !matchingDraftDataset || repertoireFailure?.code === "stale_dataset"));
-  const canUseDraftProfile = matchingDraftDataset && !draftProfileChanged;
+    (dataset && !matchingDraftDataset || catalogChanged));
+  const canUseDraftProfile = matchingDraftDataset && !catalogChanged;
   const selectedBook = repertoires.find(entry => repertoireKey(entry) === selectedRepertoire?.key)
     ?? selectedRepertoire;
   const [destination, setDestination] = useState(fromGame?.destination ?? (fromGame ? null : "new"));
@@ -362,7 +372,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
 
   async function save(event) {
     event.preventDefault();
-    if (!destination || !canUseDraftProfile || (browserDataset && replacementEntry)) return;
+    if (!destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) || (browserDataset && replacementEntry)) return;
     cancelSource();
     setDraftError("");
     setReplyConflict(null);
@@ -372,7 +382,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     setOfflineDraft(null);
     const request = saveRequest ?? {
       name, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
-      ...(draftDataset ? { dataset: draftDataset } : {}),
+      ...(draftDataset || saveDestination ? { dataset: draftDataset ?? dataset } : {}),
       ...(browserDataset ? { request: crypto.randomUUID() } : {}),
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
     };
@@ -391,7 +401,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       result = await api("openings", request, undefined, { requireJson: Boolean(browserDataset) });
     } catch (error) {
       setDraftError(error.message);
-      if (draftDataset && error.code === "other_opening_dataset") {
+      if (request.dataset && error.code === "other_opening_dataset") {
         setDraftError("Return to the original Tempo profile to confirm this save.");
         return;
       }
@@ -428,12 +438,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       onBackToBoard();
     } else onSaved();
     if (request.destination.kind === "new") loadRepertoires();
-    refreshSavedRepertoire(result?.repertoire);
+    refreshSavedRepertoire(result?.repertoire, request.dataset ?? dataset);
   }
 
-  function refreshSavedRepertoire(scope) {
-    if (typeof scope?.id === "string" && scope.id && ["white", "black"].includes(scope.color)) {
-      list.refresh(repertoireLinesPath(scope));
+  function refreshSavedRepertoire(scope, expectedDataset) {
+    if (expectedDataset && typeof scope?.id === "string" && scope.id && ["white", "black"].includes(scope.color)) {
+      list.refresh(repertoireLinesPath(scope, expectedDataset));
     }
   }
   const [contextFailure, setContextFailure] = useState("");
@@ -442,6 +452,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     try {
       const context = await readViewWithRetry("context", signal);
       if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Could not check the current Tempo profile.");
+      if (dataset && dataset !== context.dataset) { setLibraryProfileChanged(true); return; }
       setDataset(context.dataset);
       setContextFailure("");
     } catch (failure) {
@@ -453,12 +464,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     const { entry, view } = nameRefresh;
     return visibleRead(async signal => {
       try {
-        const current = await readView(repertoirePath(entry), signal);
+        const current = await readView(repertoirePath(entry) + "?" + new URLSearchParams({ dataset: entry.command.dataset }), signal);
         if (!current) throw new Error("This repertoire is unavailable.");
         applyName(entry, current.example_line, current.name_revision);
         setNameRefreshFailure(null);
-      } catch {
-        if (!signal.aborted && renameView.current === view) setNameRefreshFailure(entry);
+      } catch (failure) {
+        if (signal.aborted) return;
+        if (failure.code === "stale_dataset") {
+          setLibraryProfileChanged(true);
+          setNameRefresh(null);
+        } else if (renameView.current === view) setNameRefreshFailure(entry);
       }
     });
   }, [nameRefresh]);
@@ -480,7 +495,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     setReplacementPreview(null);
     setReplyConflict(null);
     setDraftError("");
-    refreshSavedRepertoire(result.repertoire);
+    refreshSavedRepertoire(result.repertoire, entry.command.dataset);
     setSavedRevision(revision => revision + 1);
     return true;
   }
@@ -493,7 +508,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
         current?.color === scope.color && ["replace_reply", "remove_reply"].includes(entry.command.kind))) return null;
       return current;
     });
-    refreshSavedRepertoire(scope);
+    refreshSavedRepertoire(scope, entry.command.dataset);
     if (!browserDataset) onSaved();
   }
   function rejectBrowserReplacement(entry) {
@@ -574,7 +589,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       setEditing(null);
       setOpening(null);
 
-      refreshSavedRepertoire({ id: editing.repertoire_id, color: editing.color });
+      refreshSavedRepertoire({ id: editing.repertoire_id, color: editing.color }, editing.dataset);
     }}
     onSaved={(updated, entry) => {
       setEditing(null);
@@ -586,13 +601,14 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       setEditing(null);
       setOpening(updated.route ? updated : null);
       if (updated.route) setPly(updated.route.moves.length);
-      refreshSavedRepertoire(updated.repertoire);
+      refreshSavedRepertoire(updated.repertoire, entry.command.dataset);
       setSavedRevision(revision => revision + 1);
       onSaved();
     }} />;
   const hasBoard = Boolean(opening || drafting);
   const showGameDraft = uncoveredReply && drafting;
   function browseRepertoire(entry) {
+    if (entry && !canUseLibrary) return;
     cancelSource();
     setOpening(null);
     setDraftPaused(creating);
@@ -601,27 +617,29 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     dismiss(renameToast.current);
     setRenameError("");
     setNameRefreshFailure(null);
-    setSelectedRepertoire(entry ? { ...entry, key: repertoireKey(entry) } : null);
+    setSelectedRepertoire(entry ? { ...entry, dataset, key: repertoireKey(entry) } : null);
   }
   const trimmedRename = trimmedRepertoireName(rename?.name ?? "");
   const renameTooLong = !/^.{0,160}$/su.test(trimmedRename);
 
   function beginRename(entry) {
+    if (!canUseLibrary) return;
     dismiss(renameToast.current);
     setRenameError("");
-    setRename({ entry, name: entry.example_line });
+    setRename({ entry, dataset, name: entry.example_line });
   }
   async function saveRepertoireName(event) {
     event.preventDefault();
-    if (!dataset || renameBusy || renameBlocked || !trimmedRename || renameTooLong) return;
+    if (!canUseLibrary || rename.dataset !== dataset || renameBusy || renameBlocked || !trimmedRename || renameTooLong) return;
     const { id, color, name_revision } = rename.entry;
     await sendRename({
       id, color, command: {
-        dataset, request: crypto.randomUUID().replaceAll("-", ""), revision: name_revision, name: trimmedRename,
+        dataset: rename.dataset, request: crypto.randomUUID().replaceAll("-", ""), revision: name_revision, name: trimmedRename,
       },
     });
   }
   function applyName(entry, name, revision) {
+    if (entry.command.dataset !== dataset) return;
     updateName(entry, name, revision);
     setSelectedRepertoire(current => current?.key === repertoireKey(entry) && current.name_revision <= revision
       ? { ...current, example_line: name, name_revision: revision } : current);
@@ -631,6 +649,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     setNameRefresh({ entry, view });
   }
   async function sendRename(entry, retry = false) {
+    if (!canUseLibrary || entry.command.dataset !== dataset) return;
     setRenameBusy(true);
     setRenameError("");
     const view = renameView.current;
@@ -663,6 +682,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
           : "This repertoire is unavailable. Reopen Openings and try again.");
       }
     } catch (problem) {
+      if (problem.code === "stale_dataset") setLibraryProfileChanged(true);
       if (stillInView()) setRenameError(problem.message);
     } finally {
       setRenameBusy(false);
@@ -674,20 +694,21 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       value={rename.name} onChange={e => setRename({ ...rename, name: e.target.value })} /></label>
     {renameTooLong && <p id="repertoire-name-length" role="alert" className="error">Enter a name of 1–160 characters.</p>}
     <div className="controls">
-      <button className="primary" disabled={renameBusy || renameBlocked || !dataset || !trimmedRename || renameTooLong}>Save name</button>
+      <button className="primary" disabled={renameBusy || renameBlocked || !canUseLibrary || !trimmedRename || renameTooLong}>Save name</button>
       <button type="button" disabled={renameBusy} onClick={() => setRename(null)}>Cancel rename</button>
     </div>
   </form>;
   const savedLines = <section aria-label={selectedBook ? "Saved repertoire lines" : "Repertoires"} className="saved-repertoire-lines">
+    {catalogChanged && <p role="status">The Tempo profile changed. Reopen Openings to use the active repertoire library.</p>}
     {renameError && <p className="error" role="alert">{renameError}</p>}
-    {nameRefreshFailure && <p className="error" role="alert">Could not refresh the current repertoire name.{" "}
+    {canUseLibrary && nameRefreshFailure && <p className="error" role="alert">Could not refresh the current repertoire name.{" "}
       <button onClick={() => refreshName(nameRefreshFailure)}>Retry name refresh</button></p>}
     {renameRecovery.kind === "unavailable" && <p role="alert" className="error">Repertoire rename recovery is unavailable.{" "}
       <button onClick={checkRenameRecovery}>Check rename recovery again</button></p>}
     {renameRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved rename recovery entry.{" "}
       <button onClick={() => retryRenameCleanup(dataset)}>Retry rename cleanup</button></p>}
     {pendingRename && <p role="status">Rename confirmation pending for “{pendingRename.command.name}”.{" "}
-      <button disabled={renameBusy} onClick={() => sendRename(pendingRename, true)}>Retry rename</button></p>}
+      <button disabled={renameBusy || !canUseLibrary} onClick={() => sendRename(pendingRename, true)}>Retry rename</button></p>}
     {contextFailure && <p role="alert">{contextFailure}{" "}
       <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry profile check</button></p>}
     {lineEditRecovery.kind === "unavailable" && <p role="alert" className="error">Saved line edit recovery is unavailable.{" "}
@@ -701,7 +722,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     {selectedBook ? <>
       <div className="controls">
         <button onClick={() => browseRepertoire(null)}>All repertoires</button>
-        {!rename && <button disabled={renameBusy || renameBlocked} onClick={() => beginRename(selectedBook)}>Rename</button>}
+        {!rename && <button disabled={renameBusy || renameBlocked || !canUseLibrary} onClick={() => beginRename(selectedBook)}>Rename</button>}
       </div>
       <h2>{selectedBook.example_line} <small>{selectedBook.color === "white" ? "White" : "Black"}</small></h2>
       {renameForm}
@@ -732,16 +753,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
           color: { label: "Practice side", compare: (a, b) => a.color.localeCompare(b.color),
             render: entry => entry.color === "white" ? "White" : "Black" },
           actions: { label: "Actions", render: entry => <div className="repertoire-actions">
-            <button type="button" aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
+            <button type="button" disabled={!canUseLibrary} aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
               onClick={() => browseRepertoire(entry)}>Browse moves</button>
             {(!rename || choiceKey(rename.entry) !== choiceKey(entry)) && <button type="button"
-              disabled={renameBusy || renameBlocked}
+              disabled={renameBusy || renameBlocked || !canUseLibrary}
               aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
               onClick={() => beginRename(entry)}>Rename</button>}
           </div> },
         }} />
-      {repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
-      {(moreRepertoires || repertoireFailure) && <button disabled={loadingRepertoires}
+      {canUseLibrary && repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
+      {canUseLibrary && (moreRepertoires || repertoireFailure) && <button disabled={loadingRepertoires}
         onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
         {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}</button>}
     </>}
@@ -864,7 +885,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
               ? "Play your reply on the board or choose a move from similar positions."
               : "Play a move on the board or use moves from a PGN to start the line."}</p>}
             {replacementSaved && <p role="status">Reply replaced. Your continuation is ready to save.</p>}
-            <button className="primary" disabled={busy || !destination || !canUseDraftProfile ||
+            <button className="primary" disabled={busy || !destination || !canUseDraftProfile || (Boolean(saveDestination) && !canUseLibrary) ||
               draft.moves.length <= draft.start_at || Boolean(browserDataset && replacementEntry)}>
               {saveRequest && !busy ? "Retry save" : replacementSaved ? "Save continuation" : saveDestination ? "Add line" : "Save opening"}
             </button>

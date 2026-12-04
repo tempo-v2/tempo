@@ -149,7 +149,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   });
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
-    Event: window.Event, navigator: { locks: { request: async (_, callback) => callback() } },
+    Event: window.Event, navigator: { locks: { request: async (_, options, callback) =>
+      (typeof options === "function" ? options : callback)({}) } },
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
@@ -170,6 +171,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const similar = [];
   const repertoireReads = [];
   const feedbackRequests = [];
+  const savedLineReads = [];
+  const renameReads = [];
+  let switchAfterRename = false;
   const unexpected = [];
   const staleFeedback = () => Response.json({ code: "stale_dataset", error: "Dataset changed." }, { status: 409 });
   t.mock.method(globalThis, "fetch", async (path, request) => {
@@ -184,6 +188,25 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         repertoireReads.push({ expected, active: dataset });
         if (expected && expected !== dataset) return Response.json({ code: "stale_dataset" }, { status: 409 });
         return Response.json([{ id: "saved", color: "white", example_line: dataset === "A" ? "A repertoire" : "B repertoire", name_revision: 1 }]);
+      }
+      case "/api/openings/repertoires/saved/white/lines": {
+        const expected = url.searchParams.get("dataset");
+        const after = url.searchParams.get("after");
+        savedLineReads.push({ expected, after });
+        if (expected !== dataset) return staleFeedback();
+        return Response.json(Array.from({ length: 100 }, (_, index) => ({ dataset, id: `line-${index}`,
+          name: `${dataset} saved line ${index}`, repertoire_id: "saved", color: "white", start_at: 0, route: gameRoute })));
+      }
+      case "/api/openings/repertoires/saved/white": {
+        if (request.method === "POST") {
+          assert.equal(JSON.parse(request.body).dataset, "A");
+          if (switchAfterRename) dataset = "B";
+          return Response.json({ status: "saved", name: "Accepted rename", revision: 2 });
+        }
+        const expected = url.searchParams.get("dataset");
+        renameReads.push(expected);
+        if (expected !== dataset) return staleFeedback();
+        return Response.json({ id: "saved", color: "white", example_line: "Verified current name", name_revision: 2 });
       }
       case "/api/openings/engine-moves": return Response.json({ status: "unavailable" });
       case "/api/openings/maia": return Response.json({ kind: "unavailable" });
@@ -442,6 +465,44 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
       assert.equal(feedbackRequests.length, retired, "retired feedback cannot refresh on visibility");
     }
+
+    async function openLibrary() {
+      await click("Openings");
+      await click("Library");
+    }
+    await openLibrary();
+    assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
+    await click("Browse moves");
+    assert.deepEqual(savedLineReads, [{ expected: "A", after: null }]);
+    assert.match(document.body.textContent, /A saved line 0/);
+    dataset = "B";
+    await click("Load more");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99" });
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.doesNotMatch(document.body.textContent, /[AB] saved line 0/);
+    assert.equal(Boolean(button("Retry list")), false);
+
+    const renameKey = "tempo-repertoire-rename:A";
+    const rename = { id: "saved", color: "white", command: {
+      dataset: "A", request: "a".repeat(32), revision: 1, name: "Accepted rename",
+    } };
+    dataset = "A";
+    local.set(renameKey, JSON.stringify(rename));
+    await openLibrary();
+    switchAfterRename = true;
+    await click("Retry rename");
+    assert.deepEqual(renameReads, ["A"]);
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.equal(local.has(renameKey), false, "accepted rename settles even when its presentation refresh is stale");
+    assert.equal(Boolean(button("Retry name refresh")), false);
+
+    dataset = "A";
+    switchAfterRename = false;
+    local.set(renameKey, JSON.stringify(rename));
+    await openLibrary();
+    await click("Retry rename");
+    assert.deepEqual(renameReads, ["A", "A"]);
+    assert.match(document.body.textContent, /Verified current name/);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());
