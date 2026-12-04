@@ -1,3 +1,24 @@
+-- The schema-63 Submit receipt basis remains available after the fork work
+-- token changes. Only verdicts already accepted at cutover enter this archive.
+CREATE TABLE retained_fork_verdicts (
+    game_id TEXT NOT NULL,
+    ply INTEGER NOT NULL,
+    dataset TEXT NOT NULL,
+    detector_version INTEGER NOT NULL,
+    fen TEXT NOT NULL,
+    position_id TEXT NOT NULL,
+    played_move TEXT NOT NULL,
+    roots TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN
+        ('kept','published','equivalent','best_outside_candidates','played_best')),
+    PRIMARY KEY(game_id,ply)
+) STRICT, WITHOUT ROWID;
+
+INSERT INTO retained_fork_verdicts
+SELECT f.game_id,f.ply,m.dataset,f.detector_version,f.fen,f.position_id,f.played_move,f.roots,f.outcome
+FROM fork_findings f CROSS JOIN metadata m
+WHERE f.outcome IS NOT NULL;
+
 CREATE TABLE fork_payoff_recheck (
     game_id TEXT NOT NULL,
     ply INTEGER NOT NULL,

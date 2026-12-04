@@ -293,6 +293,49 @@ pub(crate) enum PreparedMaterial {
     },
 }
 
+fn retained_fork_verdict(db: &Connection, work: &Work) -> Result<Option<String>> {
+    const RETAINED_DEPTH: u8 = 10;
+    if work.kind != FindingKind::Fork || work.depth != RETAINED_DEPTH {
+        return Ok(None);
+    }
+    let retained = db
+        .query_row(
+            "SELECT dataset,detector_version,position_id,played_move,roots,outcome
+             FROM retained_fork_verdicts
+             WHERE game_id=?1 AND ply=?2 AND fen=?3 AND dataset=(SELECT dataset FROM metadata)",
+            params![work.game, work.ply, work.fen],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((dataset, detector, position, played, roots, outcome)) = retained else {
+        return Ok(None);
+    };
+    // This is the exact schema-63 identity. Its inputs come only from the
+    // frozen receipt basis and the matching address, never from a new card.
+    let token = chess::id(&[
+        &dataset,
+        &work.game,
+        &work.ply.to_string(),
+        &detector.to_string(),
+        "1",
+        &work.fen,
+        &position,
+        &played,
+        &roots,
+        "fork",
+    ]);
+    Ok((work.token == token).then_some(outcome))
+}
+
 pub(crate) fn prepare_submission(
     db: &Connection,
     work: &Work,
@@ -301,6 +344,9 @@ pub(crate) fn prepare_submission(
     deadline: Instant,
 ) -> Result<Option<PreparedMaterial>> {
     ensure!(Instant::now() < deadline, Unavailable);
+    if let Some(outcome) = retained_fork_verdict(db, work)? {
+        return Ok(Some(PreparedMaterial::Committed(outcome)));
+    }
     let candidate = addressed(db, work)?;
     if let Some(outcome) = candidate.result {
         return Ok(Some(PreparedMaterial::Committed(outcome)));
@@ -1373,6 +1419,122 @@ mod tests {
             })
             .await?;
         assert_eq!(serde_json::to_value(accepted)?["rating"], "Good");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tactic_socket_replays_only_committed_schema_63_fork_tokens_after_cutover() -> Result<()>
+    {
+        use crate::{tactic_worker_protocol as wire, tactic_worker_socket, writer::Writer};
+        use tokio::{net::UnixStream, time::timeout};
+
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let path = dir.path().join("db");
+        let predecessor = Database::predecessor(&path, 63)?;
+        let game = insert_unproved_fork(&predecessor)?;
+        predecessor.execute_batch(
+            "UPDATE fork_findings SET outcome='best_outside_candidates' WHERE ply=0;
+             INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+             SELECT game_id,1,detector_version,position_id,played_move,fen,roots
+             FROM fork_findings WHERE ply=0;",
+        )?;
+        let dataset = db::dataset(&predecessor)?;
+        let position = chess::position_id(&chess::position(UNPROVED_FEN)?);
+        let roots: String = predecessor.query_row(
+            "SELECT roots FROM fork_findings WHERE game_id=?1 AND ply=0",
+            [&game],
+            |row| row.get(0),
+        )?;
+        let predecessor_token = |ply: usize| Work {
+            kind: FindingKind::Fork,
+            game: game.clone(),
+            ply,
+            token: chess::id(&[
+                &dataset,
+                &game,
+                &ply.to_string(),
+                "1",
+                "1",
+                UNPROVED_FEN,
+                &position,
+                "b2b3",
+                &roots,
+                "fork",
+            ]),
+            fen: UNPROVED_FEN.into(),
+            depth: 10,
+        };
+        let committed = predecessor_token(0);
+        let unaccepted = predecessor_token(1);
+        let evidence = serde_json::to_value(unproved_evidence(&committed)?)?;
+        drop(predecessor);
+
+        Database::migrate_games(&path)?;
+        let writer = Writer::start(Database::init(&path)?, None)?;
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let _handoff = tactic_worker_socket::start(&path, writer, stop)?;
+        let request = |message| {
+            let socket = wire::socket_path(&path);
+            async move {
+                let mut stream = UnixStream::connect(socket).await?;
+                wire::send(&mut stream, &message).await?;
+                Ok::<Value, anyhow::Error>(wire::read(&mut stream).await?)
+            }
+        };
+        let submit = |work| wire::Request::Submit {
+            work,
+            evidence: evidence.clone(),
+            followups: vec![],
+        };
+        let mut reader = Database::open(&path)?;
+        let version = |db: &Connection| -> rusqlite::Result<i64> {
+            db.pragma_query_value(None, "data_version", |row| row.get(0))
+        };
+        let before = version(&reader)?;
+        let lock = reader.transaction_with_behavior(Immediate)?;
+        assert_eq!(
+            timeout(Duration::from_secs(1), request(submit(committed.clone()))).await??,
+            json!({"status":"ok","outcome":"best_outside_candidates"})
+        );
+        for invalid in [
+            unaccepted.clone(),
+            Work {
+                fen: format!("{UNPROVED_FEN} "),
+                ..committed.clone()
+            },
+            Work {
+                depth: 9,
+                ..committed.clone()
+            },
+            Work {
+                token: "unrelated".into(),
+                ..committed
+            },
+        ] {
+            assert_eq!(
+                request(submit(invalid)).await?,
+                json!({"status":"stale_work"})
+            );
+        }
+        lock.rollback()?;
+        assert_eq!(version(&reader)?, before);
+
+        let current: Work =
+            serde_json::from_value(request(wire::Request::Next).await?["work"].clone())?;
+        assert_eq!(current.ply, unaccepted.ply);
+        assert_ne!(current.token, unaccepted.token);
+        let published = request(submit(current.clone())).await?;
+        assert_eq!(published, json!({"status":"ok","outcome":"kept"}));
+
+        let before = version(&reader)?;
+        let lock = reader.transaction_with_behavior(Immediate)?;
+        assert_eq!(request(submit(current)).await?, published);
+        assert_eq!(
+            request(submit(unaccepted)).await?,
+            json!({"status":"stale_work"})
+        );
+        lock.rollback()?;
+        assert_eq!(version(&reader)?, before);
         Ok(())
     }
 
