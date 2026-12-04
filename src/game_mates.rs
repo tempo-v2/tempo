@@ -65,45 +65,37 @@ pub(crate) fn scored_mate(board: &Chess, roots: &[Root]) -> bool {
         .any(|root| matches!(root.score, Score::Mate {winner, ..} if winner == learner))
 }
 
-pub(crate) fn finish_material_audit(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
-    let saved = tx
+pub(crate) struct AuditCard {
+    pub card: String,
+    pub fen: String,
+    pub position: String,
+    pub played: String,
+    pub fork: bool,
+}
+
+pub(crate) fn audit_card(db: &Connection, game: &str, ply: usize) -> Result<Option<AuditCard>> {
+    Ok(db
         .query_row(
-            "SELECT t.id,c.fen,c.played_move,t.game_discovery,f.best,f.scores
+            "SELECT t.id,c.fen,c.position_id,c.played_move,t.game_discovery
          FROM tactics t JOIN game_mate_audit a ON a.card=t.id JOIN cards c ON c.id=t.id
-         LEFT JOIN lichess_cards l ON l.card=t.id
-         LEFT JOIN game_tactic_feedback f ON f.card=t.id AND f.fen=c.fen
-             AND f.version=coalesce(l.version,'') AND f.best=json_extract(c.answers,'$[0]')
          WHERE t.game_id=?1 AND t.game_ply=?2 AND a.outcome IS NULL",
             params![game, ply],
             |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, bool>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
+                Ok(AuditCard {
+                    card: row.get(0)?,
+                    fen: row.get(1)?,
+                    position: row.get(2)?,
+                    played: row.get(3)?,
+                    fork: row.get(4)?,
+                })
             },
         )
-        .optional()?;
-    let Some((card, fen, played, fork, best, scores)) = saved else {
-        return Ok(());
-    };
-    let board = chess::position(&fen)?;
-    let mut outcome = "withdrawn";
-    if let Some((best, roots)) =
-        best.zip(scores.and_then(|scores| serde_json::from_str::<Vec<Root>>(&scores).ok()))
-        && !scored_mate(&board, &roots)
-    {
-        let played = chess::parse_move(&board, &played)?;
-        if fork && chess::missed_captures(&board, played).contains(&best) {
-            catalog::replace_game_fork_with_capture(tx, &card, ply, fen, best)?;
-            outcome = "replaced";
-        } else {
-            outcome = "kept";
-        }
-        tx.execute("UPDATE tactics SET retired=0 WHERE id=?1", [&card])?;
+        .optional()?)
+}
+
+pub(crate) fn settle_material_audit(tx: &Transaction<'_>, card: &str, outcome: &str) -> Result<()> {
+    if outcome != "withdrawn" {
+        tx.execute("UPDATE tactics SET retired=0 WHERE id=?1", [card])?;
     }
     tx.execute(
         "UPDATE game_mate_audit SET outcome=?2 WHERE card=?1 AND outcome IS NULL",

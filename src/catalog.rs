@@ -1796,15 +1796,6 @@ pub(crate) fn replace_game_fork_with_capture(
         "UPDATE cards SET answers=json_array(?2),title=?3 WHERE id=?1",
         params![card, best, label],
     )?;
-    // The old full-line feedback remains addressable to previously issued
-    // versions. Publish the same evaluated root under the capture version.
-    db.execute(
-        "INSERT INTO game_tactic_feedback
-         SELECT f.card,f.fen,f.best,'',f.played,f.depth,f.scores,'[]'
-         FROM game_tactic_feedback f WHERE f.card=?1 AND f.fen=?2 AND f.best=?3 AND f.version='2'
-         ON CONFLICT DO NOTHING",
-        params![card, route.fen, best],
-    )?;
     Ok(())
 }
 
@@ -1845,7 +1836,7 @@ pub fn discover_game_tactic(
 /// Apply already-qualified catalog content. The caller routes any addressed
 /// lifecycle effects through their owners before accepting the qualification.
 pub fn qualify_game_tactic(
-    db: &Connection,
+    db: &rusqlite::Transaction<'_>,
     game: &str,
     ply: usize,
     fen: &str,
@@ -1890,11 +1881,12 @@ pub fn qualify_game_tactic(
         "Published tactic position changed"
     );
     if discovery {
-        return Ok(if answer.is_some() {
-            GameTacticQualification::Kept
-        } else {
-            GameTacticQualification::Absent
-        });
+        let Some(best) = answer else {
+            return Ok(GameTacticQualification::Absent);
+        };
+        replace_game_fork_with_capture(db, &id, ply, saved_fen, best.to_owned())?;
+        db.execute("UPDATE tactics SET retired=0 WHERE id=?1", [&id])?;
+        return Ok(GameTacticQualification::Narrowed);
     }
     let Some(answer) = answer else {
         db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&id])?;

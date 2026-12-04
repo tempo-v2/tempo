@@ -196,7 +196,7 @@ pub const MAX_APPLY_ROWS: u64 = 128;
 
 pub(crate) fn max_findings_per_apply(detector: Detector) -> usize {
     if detector == Detector::Mate {
-        8
+        4
     } else {
         MAX_FINDINGS_PER_APPLY
     }
@@ -308,7 +308,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                     batch.version == Detector::Mate.current_version(),
                     "unsupported mate audit"
                 );
-                game_mates::finish_material_audit(&tx, &batch.game, *ply)?;
+                crate::capture_publication::finish_material_audit(&tx, &batch.game, *ply)?;
             }
             Observation::Repertoire {
                 ply,
@@ -667,7 +667,7 @@ pub(crate) mod tests {
         let mut db = Database::init(&path)?;
         let start = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
         let finish = "3k4/8/3K4/5Q2/8/8/8/8 w - - 2 2";
-        let mut import = |fen, moves| -> Result<(String, i64)> {
+        let import = |db: &mut Connection, fen, moves| -> Result<(String, i64)> {
             db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','running')", [])?;
             let parent = db.last_insert_rowid();
             let pgn = format!(
@@ -675,14 +675,12 @@ pub(crate) mod tests {
             );
             let game =
                 games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
-            archive_upload(&mut db, &game, parent, 50)?;
-            let scan = stage(&db, parent, "mate_new")?;
-            run_mate_scan(&mut db, &game.game.id, scan)?;
+            archive_upload(db, &game, parent, 50)?;
+            let scan = stage(db, parent, "mate_new")?;
+            run_mate_scan(db, &game.game.id, scan)?;
             Ok((game.game.id, scan))
         };
-        let (miss, scan) = import(start, "1. Kc6 Kd8 2. Qf5")?;
-        let (played, _) = import(start, "1. Qf5 Kd8 2. Qe6")?;
-        let (repeat, _) = import(finish, "2. Qf6+")?;
+        let (miss, scan) = import(&mut db, start, "1. Kc6 Kd8 2. Qf5")?;
         let outcome = |db: &Connection, game: &str, ply| -> Result<(String, i64)> {
             Ok(db.query_row(
                 "SELECT outcome,distance FROM game_mate_findings WHERE game_id=?1 AND ply=?2",
@@ -692,31 +690,14 @@ pub(crate) mod tests {
         };
         assert_eq!(outcome(&db, &miss, 0)?, ("published".into(), 2));
         assert_eq!(outcome(&db, &miss, 2)?, ("covered".into(), 1));
-        assert_eq!(outcome(&db, &played, 0)?, ("played".into(), 2));
-        assert_eq!(outcome(&db, &played, 2)?, ("published".into(), 1));
-        assert_eq!(outcome(&db, &repeat, 0)?, ("duplicate".into(), 1));
         run_mate_scan(&mut db, &miss, scan)?;
-        let count: i64 =
-            db.query_row("SELECT count(*) FROM game_mate_cards", [], |row| row.get(0))?;
-        assert_eq!(count, 2);
         let card: String = db.query_row(
             "SELECT card FROM game_mate_cards WHERE distance=2",
             [],
             |row| row.get(0),
         )?;
-        study_store::issue(&db, Some((&card, "tactic")))?;
-        let attempt = study_store::state(&db)?.unwrap();
-        let play = full_line_store::for_review(&db, attempt)?.unwrap();
-        let dataset = crate::db::dataset(&db)?;
-        let command = |step, played: &str| Move {
-            dataset: dataset.clone(),
-            play,
-            step,
-            played: Some(played.to_owned()),
-        };
-        let answer = |db: &mut Connection, step, played| {
-            review::move_full_line(db, command(step, played), review::FullLineSurface::Study)
-        };
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
         // Keep the issuing and grading consumer independent of the game jobs and history.
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let deny_game_work = |context: AuthContext<'_>| match context.action {
@@ -729,6 +710,27 @@ pub(crate) mod tests {
         };
         db.flush_prepared_statement_cache();
         db.authorizer(Some(deny_game_work));
+        let issued = review::next(
+            &mut db,
+            crate::study::Next {
+                after: None,
+                dataset: None,
+            },
+        )?
+        .expect("prepared game mate");
+        assert_eq!(issued.fen, start);
+        let attempt = study_store::state(&db)?.unwrap();
+        let play = full_line_store::for_review(&db, attempt)?.unwrap();
+        let dataset = crate::db::dataset(&db)?;
+        let command = |step, played: &str| Move {
+            dataset: dataset.clone(),
+            play,
+            step,
+            played: Some(played.to_owned()),
+        };
+        let answer = |db: &mut Connection, step, played| {
+            review::move_full_line(db, command(step, played), review::FullLineSurface::Study)
+        };
         let setup = answer(&mut db, 0, "c5f5")?.view;
         assert_eq!(setup.step, 2);
         assert!(setup.result.is_none() && setup.solution.is_none() && setup.payoff.is_none());
@@ -748,6 +750,100 @@ pub(crate) mod tests {
         assert_eq!(solved.solution.unwrap().moves, ["c5f5", "e8d8", "f5f8"]);
         let before = db.total_changes();
         assert_eq!(answer(&mut db, 2, "f5f8")?.view.step, 3);
+        assert_eq!(db.total_changes(), before);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let (played, _) = import(&mut db, start, "1. Qf5 Kd8 2. Qe6")?;
+        let (repeat, _) = import(&mut db, finish, "2. Qf6+")?;
+        assert_eq!(outcome(&db, &played, 0)?, ("played".into(), 2));
+        assert_eq!(outcome(&db, &played, 2)?, ("published".into(), 1));
+        assert_eq!(outcome(&db, &repeat, 0)?, ("duplicate".into(), 1));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM game_mate_cards", [], |row| row
+                .get::<_, usize>(0))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two() -> Result<()> {
+        use crate::{
+            db::Database,
+            review,
+            study::{AnswerAction, AnswerIntentV1, Next},
+            study_store,
+        };
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut db = Database::predecessor(&path, 62)?;
+        let fen = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+        let old_answer = "d6e6";
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2"
+        );
+        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        games::accept_game(&db, &game)?;
+        let game = game.game.id;
+        let plan = catalog::prepare_tactic(catalog::TacticInput {
+            name: "Earlier material",
+            route: &chess::Route {
+                fen: fen.into(),
+                moves: vec![old_answer.into()],
+            },
+            answers: &[old_answer.into()],
+            source: Some((&game, 0, "d6c6")),
+        })?;
+        let card = catalog::apply_tactic(&db, &plan)?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        let issued = review::next(
+            &mut db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+        )?
+        .unwrap();
+        assert!(matches!(
+            issued.activity,
+            crate::study::Activity::SingleAnswer { .. }
+        ));
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        assert!(catalog::tactics(&db, "")?.is_empty());
+        assert_eq!(study_store::current(&db)?.unwrap().attempt, issued.attempt);
+        let scan = db.query_row(
+            "SELECT id FROM jobs WHERE operation='mate_audit'",
+            [],
+            |row| row.get(0),
+        )?;
+        run_mate_scan(&mut db, &game, scan)?;
+        let next_version: String = db.query_row(
+            "SELECT version FROM lichess_cards WHERE card=?1",
+            [&card],
+            |row| row.get(0),
+        )?;
+        assert_eq!(next_version, "short-mate-1");
+        let retained = study_store::current(&db)?.unwrap();
+        assert!(matches!(
+            retained.activity,
+            crate::study::Activity::SingleAnswer { .. }
+        ));
+        let command = || AnswerIntentV1 {
+            attempt: retained.attempt,
+            dataset: retained.dataset.clone(),
+            action: AnswerAction::Play(old_answer.into()),
+        };
+        let accepted = serde_json::to_value(review::answer(&mut db, command())?)?;
+        assert_eq!(accepted["rating"], "Good");
+        assert_eq!(accepted["answers"], serde_json::json!([old_answer]));
+        let before = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(review::answer(&mut db, command())?)?,
+            accepted
+        );
         assert_eq!(db.total_changes(), before);
         Ok(())
     }

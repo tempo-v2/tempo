@@ -29,8 +29,8 @@ the same verdict on exact replay. Failed engine work retries independently.
 Study receives only published catalog exercises and their issued answers.
 
 Tactics publishes at most one exercise per game and ply. Fork discovery
-preserves any occupied occurrence, including a retired capture. Only the
-capture lifecycle can revise a capture-owned exercise. Study issues a fork
+preserves any occupied occurrence, including a retired capture. Capture qualification can revise material content, and a proved short mate
+can replace either material lesson at that occurrence. Study issues a fork
 exercise only when the saved evaluation and Chess verification produce a
 connected material-winning route against every legal defense. A connected
 material-winning capture may also deliver mate. A fresh finding publishes no
@@ -64,7 +64,7 @@ the addressed occurrence and leaves issued versions and scheduling intact.
 Schema 63 temporarily holds retained game-derived cards and schedules a
 focused audit plus a frozen archive scan. All three game-tactic detector
 lanes use the existing runner. Mate preparation uses one game, 60 seconds,
-1,024 plies and 32 MiB. Apply takes at most eight findings and 128
+1,024 plies and 32 MiB. Apply takes at most four findings and 128
 trigger-inclusive writes. Stockfish and other tactic jobs can be unavailable
 while short mate discovery and Study proceed.
 
