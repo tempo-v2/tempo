@@ -69,12 +69,12 @@ pub struct Reply {
     pub variant: bool,
 }
 
-type SharedRoutes = BTreeMap<String, (std::sync::Arc<chess::Route>, usize, String)>;
+type WitnessRoutes = BTreeMap<String, (std::sync::Arc<chess::Route>, usize, String)>;
 
 pub struct Book {
     pub replies: BTreeMap<String, Reply>,
-    shared: SharedRoutes,
-    local: BTreeMap<String, (std::sync::Arc<chess::Route>, usize)>,
+    shared: WitnessRoutes,
+    local: WitnessRoutes,
     pub quarantined: BTreeSet<String>,
 }
 
@@ -187,7 +187,7 @@ fn explicit_replies(color: &str, lines: &[Line]) -> Result<BTreeMap<String, Repl
 fn follows_replacement(
     line: &Line,
     anchors: &BTreeMap<String, Reply>,
-    shared: &SharedRoutes,
+    shared: &WitnessRoutes,
 ) -> Result<bool> {
     if line.replaces {
         return Ok(true);
@@ -216,7 +216,7 @@ fn follows_replacement(
 fn walk_local(
     color: &str,
     line: &Line,
-    shared: &SharedRoutes,
+    shared: &WitnessRoutes,
     mut visit: impl FnMut(String, &Chess, &str, usize) -> Result<()>,
 ) -> Result<usize> {
     let mut end = line.route.moves.len();
@@ -344,7 +344,7 @@ fn resolve_lines(
             }
             local
                 .entry(position)
-                .or_insert_with(|| (route.clone(), ply));
+                .or_insert_with(|| (route.clone(), ply, chess::fen(board)));
             Ok(())
         })?;
     }
@@ -507,6 +507,10 @@ impl Book {
         self.shared.values().map(|(_, _, fen)| fen.as_str())
     }
 
+    pub fn local_fens(&self) -> impl Iterator<Item = &str> {
+        self.local.values().map(|(_, _, fen)| fen.as_str())
+    }
+
     pub fn shared_fen(&self, position: &str) -> Option<&str> {
         self.shared.get(position).map(|(_, _, fen)| fen.as_str())
     }
@@ -522,7 +526,7 @@ impl Book {
             let position = chess::position_id(board);
             if let Some((shared, ply, _)) = self.shared.get(&position) {
                 scope = Scope::Shared(prefix(shared, *ply));
-            } else if let Some((local, ply)) = self.local.get(&position) {
+            } else if let Some((local, ply, _)) = self.local.get(&position) {
                 scope = Scope::Variant(prefix(local, *ply));
             }
             if !movement.is_empty() {

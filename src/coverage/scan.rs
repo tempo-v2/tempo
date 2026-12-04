@@ -107,7 +107,7 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
         &serde_json::to_string(scan)?,
     ]);
     if let Some(basis) = &variant_basis {
-        id = chess::id(&["variant-coverage-v1", &id, &serde_json::to_string(basis)?]);
+        id = chess::id(&["variant-coverage-v2", &id, &serde_json::to_string(basis)?]);
     }
     let cached: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM coverage_report WHERE id=?1)",
@@ -147,7 +147,7 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
             append_card(
                 &mut input,
                 json!({"id":position,"fen":reply.fen,"answers":[reply.movement],
-                "quarantined":false,"variant_owned":reply.variant}),
+                "quarantined":false}),
             )?;
         }
         for position in &book.quarantined {
@@ -164,8 +164,15 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
         }
         input.extend_from_slice(br#"],"shared":"#);
         let shared = serde_json::to_vec(&book.shared_fens().collect::<Vec<_>>())?;
-        ensure!(input.len() + shared.len() < BYTES, ScanFailure::TooLarge);
+        let local = serde_json::to_vec(&book.local_fens().collect::<Vec<_>>())?;
+        let local_field = br#","local":"#;
+        ensure!(
+            input.len() + shared.len() + local_field.len() + local.len() < BYTES,
+            ScanFailure::TooLarge
+        );
         input.extend(shared);
+        input.extend_from_slice(local_field);
+        input.extend(local);
         input.push(b'}');
     } else {
         input.extend_from_slice(br#","cards":["#);
@@ -372,6 +379,35 @@ pub async fn start(
 mod tests {
     use super::*;
 
+    fn seed_local_gap(db: &Connection, id: &str, scan: &Scan, moves: &[String]) -> Result<()> {
+        let variant = scan.variant.as_deref().unwrap();
+        let basis = crate::opening_variants::basis(db, &scan.repertoire, &scan.color, variant)?;
+        let lead = chess::Route {
+            fen: scan.route.fen.clone(),
+            moves: scan.route.moves.iter().chain(moves).cloned().collect(),
+        };
+        let fen = chess::fen(&chess::board_at(&lead, lead.moves.len())?);
+        let forecast = serde_json::from_value::<Forecast>(json!({
+            "model":CURRENT_MODEL, "gaps":[{"fen":fen,"moves":moves,"probability":1.0,"variant_owned":true}],
+            "reach":{},"paths":[],"ended":0.,"conflict":0.,"unresolved":0.
+        }))?;
+        db.execute(
+            "INSERT INTO coverage_report VALUES(?1,?2,?3,?4,?5)",
+            (
+                id,
+                &scan.repertoire,
+                basis.replies,
+                serde_json::to_string(scan)?,
+                serde_json::to_string(&forecast)?,
+            ),
+        )?;
+        db.execute(
+            "INSERT INTO coverage_variant_report VALUES(?1,?2,?3,?4)",
+            (id, variant, basis.lines, basis.variant),
+        )?;
+        Projection::prepare(&forecast)?.insert(db, id)
+    }
+
     #[tokio::test]
     async fn variant_scan_and_gap_save_require_an_authored_route_witness() -> Result<()> {
         let folder = tempfile::tempdir()?;
@@ -411,30 +447,6 @@ mod tests {
                 moves: vec![move_.into()],
             },
         };
-        let seed_report = |db: &Connection, id: &str, scan: &Scan| -> Result<()> {
-            let variant = scan.variant.as_deref().unwrap();
-            let basis = crate::opening_variants::basis(db, &scan.repertoire, &scan.color, variant)?;
-            let fen = chess::fen(&chess::board_at(&scan.route, scan.route.moves.len())?);
-            let forecast = serde_json::from_value::<Forecast>(json!({
-                "model":CURRENT_MODEL, "gaps":[{"fen":fen,"moves":[],"probability":1.0,"variant_owned":true}],
-                "reach":{},"paths":[],"ended":0.,"conflict":0.,"unresolved":0.
-            }))?;
-            db.execute(
-                "INSERT INTO coverage_report VALUES(?1,?2,?3,?4,?5)",
-                (
-                    id,
-                    &scan.repertoire,
-                    basis.replies,
-                    serde_json::to_string(scan)?,
-                    serde_json::to_string(&forecast)?,
-                ),
-            )?;
-            db.execute(
-                "INSERT INTO coverage_variant_report VALUES(?1,?2,?3,?4)",
-                (id, variant, basis.lines, basis.variant),
-            )?;
-            Projection::prepare(&forecast)?.insert(db, id)
-        };
         let draft = |report: &str, fen: &str, pgn: &str| {
             json!({
                 "address":{"kind":"gap","report":report,"gap":0},
@@ -452,7 +464,7 @@ mod tests {
             matches!(forecast, Err(error) if error.is::<crate::opening_variants::UnownedScope>())
         );
         // An old report's owner flag cannot authorize an edit on its own.
-        seed_report(&db, "unrelated", &unrelated)?;
+        seed_local_gap(&db, "unrelated", &unrelated, &[])?;
         let rejected = crate::variant_authoring::preview(
             path.clone(),
             serde_json::from_value(draft("unrelated", &flank, "1... e5 2. Nc3"))?,
@@ -483,7 +495,7 @@ mod tests {
         let forecast: serde_json::Value =
             serde_json::from_slice(&snapshot(&path, &local, &life)?.input.unwrap())?;
         assert_eq!(forecast["variant_owned"], true);
-        seed_report(&db, "local", &local)?;
+        seed_local_gap(&db, "local", &local, &[])?;
         let draft = draft("local", &ruy, "3... a6 4. Ba4");
         let writer = crate::writer::Writer::start(db, None)?;
         let Json(preview) =
@@ -510,6 +522,90 @@ mod tests {
             crate::opening_variants::removal(&db, "variant", &replacement)?.len(),
             2
         );
+        shared_transposition_can_save_to_local_endpoint().await
+    }
+
+    async fn shared_transposition_can_save_to_local_endpoint() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("forecast-ownership.sqlite");
+        let db = Database::init(&path)?;
+        let route = |pgn| Ok::<_, anyhow::Error>(chess::parse_gap_pgn(pgn)?.main);
+        let opening = |pgn| {
+            Ok::<_, anyhow::Error>(catalog::OpeningInput {
+                name: "Base".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: route(pgn)?,
+            })
+        };
+        let base = catalog::save_opening(&db, &opening("1. Nf3 d5 2. g3")?, None)?;
+        catalog::save_opening(&db, &opening("1. Nf3 c5 2. c4")?, Some(&base))?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('variant',?1,'white','Variant')", [&base])?;
+        let local = route("1. Nf3 c5 2. g3 d5")?;
+        crate::opening_variants::insert_line(
+            &db,
+            "variant",
+            &crate::opening_variants::Line {
+                route: local.clone(),
+                start_at: 2,
+                replaces: true,
+            },
+        )?;
+        let scan = Scan {
+            repertoire: base,
+            color: "white".into(),
+            variant: Some("variant".into()),
+            through: 3,
+            route: route("1. Nf3 d5 2. g3")?,
+        };
+        let (_owner, caller) = watch::channel(());
+        let (_service, shutdown) = watch::channel(false);
+        let life = Lifetime {
+            deadline: Instant::now() + Duration::from_secs(5),
+            caller,
+            shutdown,
+        };
+        let payload: serde_json::Value =
+            serde_json::from_slice(&snapshot(&path, &scan, &life)?.input.unwrap())?;
+        assert_eq!(payload["variant_owned"], false);
+        let positions = payload["local"].as_array().unwrap();
+        for ply in 2..=4 {
+            let fen = chess::fen(&chess::board_at(&local, ply)?);
+            // Includes the deliberate replacement, the following opponent
+            // position, and the endpoint without a saved learner response.
+            assert!(positions.contains(&json!(fen)));
+        }
+        let endpoint = chess::position_id(&chess::board_at(&local, 4)?);
+        assert!(
+            !payload["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|card| card["id"] == endpoint)
+        );
+
+        let moves = ["c7c5".into()];
+        seed_local_gap(&db, "transposed", &scan, &moves)?;
+        let writer = crate::writer::Writer::start(db, None)?;
+        let draft = json!({
+            "address":{"kind":"gap","report":"transposed","gap":0},
+            "pgn":"1. Nf3 d5 2. g3 c5 3. Bg2"
+        });
+        let Json(preview) =
+            crate::variant_authoring::preview(path.clone(), serde_json::from_value(draft.clone())?)
+                .await
+                .map_err(|error| error.0)?;
+        assert_eq!(preview["destination"], "variant");
+        let Json(receipt) = crate::variant_authoring::save(
+            path,
+            writer,
+            serde_json::from_value(json!({
+                "draft":draft,"command":preview["command"],"dataset":preview["dataset"]
+            }))?,
+        )
+        .await
+        .map_err(|error| error.0)?;
+        assert_eq!(receipt["destination"], "variant");
         Ok(())
     }
 
@@ -593,6 +689,10 @@ mod tests {
                 .find(|card| card["id"] == position)
                 .cloned()
                 .unwrap_or_default();
+            if !card.is_null() {
+                assert!(request["shared"].as_array().unwrap().contains(&card["fen"]));
+                assert!(!request["local"].as_array().unwrap().contains(&card["fen"]));
+            }
             Ok((snapshot.id, card))
         };
         let stored = |variant: &str| -> Result<chess::Route> {
@@ -636,7 +736,6 @@ mod tests {
         for variant in ["new", "retained"] {
             let (report, card) = forecast_input(variant)?;
             assert_eq!(card["answers"], json!(["f1g2"]));
-            assert_eq!(card["variant_owned"], false);
             before.push(report);
         }
 
@@ -665,7 +764,6 @@ mod tests {
             let (report, card) = forecast_input(variant)?;
             assert_ne!(report, previous_report);
             assert_eq!(card["answers"], json!(["f1h3"]));
-            assert_eq!(card["variant_owned"], false);
         }
 
         writer

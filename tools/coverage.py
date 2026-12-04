@@ -97,6 +97,7 @@ def forecast(data, predict, limit=3000):
         raise ValueError("Choose a horizon that includes another move of yours")
     cards = {key(chess.Board(card["fen"])): card for card in data["cards"]}
     shared = {key(chess.Board(fen)) for fen in data.get("shared", [])}
+    local = {key(chess.Board(fen)) for fen in data.get("local", [])}
     sequence = itertools.count()
     pending = [(-1., next(sequence), (), (), data.get("variant_owned", False))]
     gaps, reach, completed = {}, {}, {}
@@ -108,16 +109,19 @@ def forecast(data, predict, limit=3000):
         board = start.copy()
         for move in line:
             board.push_uci(move)
-        if shared and key(board) in shared:
+        position = key(board)
+        if position in shared:
             variant_owned = False
+        elif position in local:
+            variant_owned = True
         mass = -negative
         if board.is_game_over():
             ended += mass
             continue
         if board.turn == learner:
-            card = cards.get(key(board))
+            card = cards.get(position)
             if card is None:
-                gap = gaps.setdefault((key(board), variant_owned), dict(fen=board.fen(), moves=line, probability=0.))
+                gap = gaps.setdefault((position, variant_owned), dict(fen=board.fen(), moves=line, probability=0.))
                 if variant_owned:
                     gap["variant_owned"] = True
                 gap["probability"] += mass
@@ -125,7 +129,6 @@ def forecast(data, predict, limit=3000):
             if card["quarantined"] or len(card["answers"]) != 1:
                 conflict += mass
                 continue
-            variant_owned = card.get("variant_owned", False)
             identity = card["id"]
             if identity not in path:
                 reach[identity] = reach.get(identity, 0.) + mass
