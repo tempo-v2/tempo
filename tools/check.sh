@@ -24,6 +24,7 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::saved_longer_mate_outweighs_material_in_both_submission_orders
+    check_boundary capture_publication::tests::late_capture_mate_supersedes_a_retained_fork_in_either_order
     check_boundary job_store::tests::mate_maintenance_retry_does_not_compete_for_foreground_admission
     check_boundary jobs::tests::mate_maintenance_leaves_a_ready_window_at_saturated_tactic_allowance
     check_boundary jobs::tests::mate_maintenance_can_advance_while_opening_projection_stays_unavailable

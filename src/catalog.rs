@@ -1634,6 +1634,7 @@ pub enum GameTacticQualification {
     Published,
     Kept,
     Narrowed,
+    ReplacedFork,
     Removed { card: String },
 }
 
@@ -1934,7 +1935,7 @@ pub fn qualify_game_tactic(
         };
         replace_game_fork_with_capture(db, &id, ply, saved_fen, best.to_owned())?;
         db.execute("UPDATE tactics SET retired=0 WHERE id=?1", [&id])?;
-        return Ok(GameTacticQualification::Narrowed);
+        return Ok(GameTacticQualification::ReplacedFork);
     }
     let Some(answer) = answer else {
         db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&id])?;
