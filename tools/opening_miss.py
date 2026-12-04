@@ -99,7 +99,7 @@ class LocalTempo:
             raise TransportError(f"Unable to read Tempo's response: {error}") from error
 
     def dataset(self):
-        value = self.request("/api/tactics/capture-context").get("dataset")
+        value = self.request("/api/context").get("dataset")
         if not isinstance(value, str) or not value:
             raise ClientError("Tempo returned no current dataset identity.")
         return value
@@ -126,10 +126,11 @@ def rows(path):
             yield row
 
 
-def archive(source, selection):
+def archive(source, selection, dataset):
     game_id, repertoire_id = selection["game_id"], selection["repertoire_id"]
-    pair = [urllib.parse.quote(value, safe="") for value in (game_id, repertoire_id)]
-    view = source.request(f"/api/games/archive/{pair[0]}/feedback/{pair[1]}")
+    game_path = urllib.parse.quote(game_id, safe="")
+    view = source.request(status_path(f"/api/games/archive/{game_path}/feedback", repertoire_id,
+                                      dataset))
     if not view.get("current") or not view.get("report"):
         raise ClientError("No current completed comparison. Request it in Games, then prepare again.")
     basis = view["completed"]
@@ -159,14 +160,14 @@ def archive(source, selection):
         }
 
 
-def selected_events(tempo, selection):
+def selected_events(tempo, selection, dataset):
     match selection.get("kind"):
         case "manual":
             event_id = str(uuid.UUID(selection["event_id"]))
             yield {"event": ["manual", event_id], "card_id": selection["card_id"],
                    "source": {"kind": "manual", "event_id": event_id}}
         case "archived_game":
-            yield from archive(tempo, selection)
+            yield from archive(tempo, selection, dataset)
         case _:
             raise ClientError("Selection kind must be manual or archived_game.")
 
@@ -218,7 +219,7 @@ def prepare(tempo, selections, manifest):
             raise ClientError("Use a new manifest path to preserve the previous selections and journal.")
         for selection in rows(selections):
             try:
-                for event in selected_events(tempo, selection):
+                for event in selected_events(tempo, selection, dataset):
                     key = tuple(event.pop("event"))
                     if key in seen:
                         continue

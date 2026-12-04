@@ -140,8 +140,8 @@ def forecast(data, predict):
 
 if __name__ == "__main__":
     signal.alarm(300)
-    tools = types.ModuleType("tempo_coverage")
-    exec(compile(sys.argv[2], "<embedded coverage model>", "exec"), vars(tools))
+    tools = types.ModuleType("maia_model")
+    exec(compile(sys.argv[2], "<embedded Maia model>", "exec"), vars(tools))
     root = pathlib.Path(sys.argv[1])
     request = json.load(sys.stdin)
     if request["profile"] != PROFILE:

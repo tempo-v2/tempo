@@ -43,8 +43,9 @@ color. It has one physical worker, four admitted scopes, and a 60-second
 deadline including queue waits. Each scoped turn reads at most 16 archived games
 or 16 retained Study receipts, uses the existing authored route capture limits,
 and has a two-second deadline including writer delivery. Each publication owns
-only its addressed projection evidence and cursor. Source revisions are checked
-again in the writer transaction. An interrupted preparation resumes from the
+only its addressed projection evidence and cursor. Publication and reclamation
+check the addressed dataset inside the writer transaction. Publication also
+checks the source revisions. An interrupted preparation resumes from the
 persisted cursor for a matching source basis. Old evidence is reclaimed in small
 batches. Preparation does not change the archive, authored content, Study state,
 Learning, or Queue.
@@ -63,6 +64,13 @@ reads examples only for an expanded row. Each repertoire page checks the
 context dataset in the same snapshot as its choices. A replacement or a stale
 dataset response discards the old scope and reloads application context.
 Filter, dataset, readiness, and visibility changes cancel obsolete disposable
-reads. Replay and Add line use
-the existing Games and Openings operations, with the recorded game, ply, and
-selected destination. The optional page starts no engine or provider work.
+reads. Replay and Add line use the existing Games and Openings operations,
+with the verified game dataset, recorded game, ply, and selected destination.
+The optional page starts no engine or provider work.
+
+Repertoire choices, opening review and position comparison on a replay use
+its verified dataset. These reads check the address in their existing bounded
+read transaction before reading the game or repertoire. The explicit Compare
+command checks the same dataset in the writer transaction before checking the
+revision, generation or job admission. A mismatch retires the feedback panel
+while the replay remains available.

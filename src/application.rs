@@ -28,6 +28,7 @@ static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
 pub(super) type App = Arc<Runtime>;
 pub(super) struct Runtime {
     database: PathBuf,
+    explorer: Option<crate::explorer_provider::Endpoint>,
     pub(super) drill: crate::drill::Service,
     opening_engine: Option<opening_engine::Endpoint>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -50,6 +51,7 @@ impl Runtime {
     ) -> Self {
         Self {
             drill: crate::drill::Service::new(database.clone()),
+            explorer: None,
             database,
             opening_engine: None,
             shutdown: tokio::sync::watch::channel(false).0,
@@ -67,6 +69,14 @@ impl Runtime {
             games_pgn_receive: Arc::new(Semaphore::new(1)),
             tactics_pgn_receive: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    pub(super) fn with_explorer(
+        mut self,
+        explorer: Option<crate::explorer_provider::Endpoint>,
+    ) -> Self {
+        self.explorer = explorer;
+        self
     }
 
     pub(super) fn with_opening_reply_worker(
@@ -263,24 +273,40 @@ impl Repertoires {
     }
 }
 
-store_capability!(Repertoire, Query<(String, String), Option<catalog::Repertoire>>, queries::repertoire, database);
+store_capability!(
+    Repertoire,
+    Query<(String, String, Option<String>), Option<catalog::Repertoire>>,
+    queries::repertoire,
+    database
+);
 
 impl Repertoire {
-    pub(super) async fn repertoire(&self, id: String, color: String) -> ViewResult {
+    pub(super) async fn repertoire(
+        &self,
+        id: String,
+        color: String,
+        dataset: Option<String>,
+    ) -> ViewResult {
         self.0
-            .execute((id, color))
+            .execute((id, color, dataset))
             .await
             .map(json_view)
             .map_err(ApiError)
     }
 }
 
-store_capability!(RepertoireLines, Query<(String, String, String), Vec<catalog::Opening>>, queries::repertoire_lines, database);
+store_capability!(RepertoireLines, Query<(String, String, String, String), Vec<catalog::Opening>>, queries::repertoire_lines, database);
 
 impl RepertoireLines {
-    pub(super) async fn lines(&self, id: String, color: String, page: Page) -> ViewResult {
+    pub(super) async fn lines(
+        &self,
+        id: String,
+        color: String,
+        dataset: String,
+        after: String,
+    ) -> ViewResult {
         self.0
-            .execute((id, color, page.after))
+            .execute((id, color, dataset, after))
             .await
             .map(json_view)
             .map_err(ApiError)
@@ -404,12 +430,14 @@ impl EditOpeningOperation {
 pub(super) struct SaveOpeningOperation {
     save: Command<commands::OpeningSave, catalog::SavedOpening>,
     content_preparation: Arc<Semaphore>,
+    database: PathBuf,
 }
 
 impl FromRef<App> for SaveOpeningOperation {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::save_opening(app.writer.clone()),
+            database: app.database.clone(),
             content_preparation: app.content_preparation.clone(),
         }
     }
@@ -417,16 +445,43 @@ impl FromRef<App> for SaveOpeningOperation {
 
 impl SaveOpeningOperation {
     pub(super) async fn save_opening(&self, input: SaveOpening) -> ApiResult {
+        let identity = input.identity().map_err(ApiError)?;
+        let receipt_checked = if let Some(identity) = identity.clone() {
+            match crate::optional_read::read_value(
+                crate::optional_read::Reader::OpeningBrowserSaveReceipt,
+                self.database.clone(),
+                move |db, _| identity.replay(db),
+            )
+            .await
+            {
+                Ok(Some(receipt)) => return command_json(receipt),
+                Ok(None) => true,
+                Err(error) if error.is::<crate::optional_read::Unavailable>() => false,
+                Err(error) => return Err(ApiError(error)),
+            }
+        } else {
+            true
+        };
         let plan = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
-            move || catalog::prepare_opening(&input.opening),
+            move || {
+                catalog::prepare_opening(&input.opening).map_err(|error| {
+                    if receipt_checked {
+                        db::interactive::opening_authoring::InvalidSave(error.to_string()).into()
+                    } else {
+                        crate::optional_read::Unavailable.into()
+                    }
+                })
+            },
         )
         .await?;
         let request = commands::OpeningSave {
             plan,
             destination: input.destination,
             source: input.source_opening,
+            dataset: input.dataset,
+            identity,
         };
         command_json(self.save.execute(request).await.map_err(ApiError)?)
     }
@@ -1132,6 +1187,81 @@ impl FeedbackView {
             .await
             .map(json_view)
             .map_err(ApiError)
+    }
+}
+
+pub(super) struct ExplorerProvider(Option<crate::explorer_provider::Endpoint>);
+impl FromRef<App> for ExplorerProvider {
+    fn from_ref(app: &App) -> Self {
+        Self(app.explorer.clone())
+    }
+}
+impl ExplorerProvider {
+    pub(super) async fn moves(
+        self,
+        input: crate::explorer_provider::Query,
+    ) -> Result<Json<crate::explorer_provider::View>, ApiError> {
+        match self.0 {
+            Some(endpoint) => endpoint.moves(input).await.map(Json).map_err(ApiError),
+            None => Ok(Json(crate::explorer_provider::View::Unavailable)),
+        }
+    }
+    pub(super) async fn connection(
+        self,
+        command: Option<crate::explorer_provider::ConnectionCommand>,
+    ) -> Result<Json<crate::explorer_provider::ConnectionStatus>, ApiError> {
+        self.0
+            .ok_or_else(|| ApiError(crate::optional_read::Unavailable.into()))?
+            .connection(command)
+            .await
+            .map(Json)
+            .map_err(ApiError)
+    }
+}
+
+pub(super) struct OpeningBrowser(PathBuf);
+
+impl FromRef<App> for OpeningBrowser {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
+
+impl OpeningBrowser {
+    pub(super) async fn book(&self, input: crate::opening_browser::Input) -> ViewResult {
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::OpeningBrowser,
+            self.0.clone(),
+            move |db, stopped| crate::opening_browser::read(db, input, stopped),
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
+    }
+
+    pub(super) async fn anchor(&self, input: crate::opening_browser::AnchorInput) -> ViewResult {
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::OpeningBrowserAnchor,
+            self.0.clone(),
+            move |db, stopped| crate::opening_browser::anchor(db, input, stopped),
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
+    }
+
+    pub(super) async fn conflict(
+        &self,
+        input: crate::opening_browser::ConflictInput,
+    ) -> ViewResult {
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::OpeningBrowserConflict,
+            self.0.clone(),
+            move |db, stopped| crate::opening_browser::conflict(db, input, stopped),
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
     }
 }
 

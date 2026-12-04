@@ -1,6 +1,7 @@
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import call, patch
 
 import opening_miss as client
 
@@ -31,6 +32,34 @@ def delivery(payload, kind, next_version=5):
 
 
 class JournalTests(unittest.TestCase):
+    def test_prepare_keeps_its_dataset_for_archive_reads_and_stops_on_mismatch(self):
+        tempo = client.LocalTempo("http://127.0.0.1:9000")
+
+        def request(route):
+            if route == "/api/context":
+                return {"dataset": "original dataset"}
+            if route == "/api/tactics/capture-context":
+                raise client.ReplyError(503, {"code": "view_unavailable"})
+            if route.startswith("/api/games/archive/"):
+                raise client.ReplyError(409, {"code": "stale_dataset"})
+            self.fail(f"Unexpected request to {route}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            selections = Path(directory) / "selections.jsonl"
+            manifest = Path(directory) / "manifest.jsonl"
+            selections.write_bytes(client.encode({
+                "kind": "archived_game", "game_id": "game/1", "repertoire_id": "book/2",
+            }) + b"\n")
+            with patch.object(tempo, "request", side_effect=request) as transport:
+                with self.assertRaises(client.ReplyError) as stale:
+                    client.prepare(tempo, selections, manifest)
+                self.assertEqual(stale.exception.code, "stale_dataset")
+                self.assertEqual(transport.call_args_list, [
+                    call("/api/context"),
+                    call("/api/games/archive/game%2F1/feedback/book%2F2?dataset=original+dataset"),
+                ])
+            self.assertFalse(manifest.exists())
+
     def test_torn_result_replays_exact_payload_then_chains_next_unsent(self):
         first, second = command(1), command(2)
         entries = [{"delivery": "preview", "command": item} for item in [first, second]]

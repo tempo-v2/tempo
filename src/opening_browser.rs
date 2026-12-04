@@ -1,0 +1,577 @@
+//! Read the published, standard-start book by exact canonical move order.
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{catalog, chess, db, optional_read::Unavailable};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Input {
+    dataset: String,
+    moves: Vec<String>,
+    book: Option<Address>,
+    after: Option<Address>,
+    line_after: Option<LineCursor>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Address {
+    id: String,
+    color: String,
+}
+
+impl Address {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.id.is_empty()
+                && self.id.len() <= 128
+                && matches!(self.color.as_str(), "white" | "black"),
+            "Invalid repertoire address"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct LineCursor {
+    path: String,
+    id: String,
+    revision: i64,
+}
+
+#[derive(Serialize)]
+struct Line {
+    id: String,
+    name: String,
+    moves: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Book {
+    repertoire: catalog::Repertoire,
+    matched: Option<usize>,
+    next: Vec<String>,
+    lines: Vec<Line>,
+    more_lines: Option<LineCursor>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum View {
+    Page { books: Vec<Book>, more_books: bool },
+    OtherDataset,
+    MissingBook,
+    Changed,
+}
+
+fn path_key(moves: &[String]) -> Result<String> {
+    let mut key = serde_json::to_string(moves)?;
+    key.pop();
+    Ok(key)
+}
+
+// The same inclusive/exclusive canonical JSON bounds used for authored Drill
+// paths. Only the Catalog generation supplies membership.
+fn has_path(db: &Connection, book: &Address, root: &str, key: &str) -> Result<bool> {
+    let mut query = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+         ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+         WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
+           AND m.drill_path>=?4 AND m.drill_path<?5)",
+    )?;
+    Ok(
+        query.query_row((&book.id, &book.color, root, key, format!("{key}~")), |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+fn longest(
+    db: &Connection,
+    book: &Address,
+    root: &str,
+    moves: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<usize>> {
+    if !has_path(db, book, root, "[")? {
+        return Ok(None);
+    }
+    let (mut low, mut high) = (0, moves.len() + 1);
+    while high - low > 1 {
+        ensure!(!stopped(), Unavailable);
+        let pivot = (low + high) / 2;
+        if has_path(db, book, root, &path_key(&moves[..pivot])?)? {
+            low = pivot;
+        } else {
+            high = pivot;
+        }
+    }
+    Ok(Some(low))
+}
+
+fn lines(
+    db: &Connection,
+    book: &catalog::Repertoire,
+    root: &str,
+    key: &str,
+    after: Option<&LineCursor>,
+    limit: usize,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Vec<Line>, Option<LineCursor>)> {
+    let mut query = db.prepare_cached(
+        "SELECT m.drill_path,m.line FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+         ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+         WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
+           AND m.drill_path>=?4 AND m.drill_path<?5
+           AND (m.drill_path,m.line)>(?6,?7)
+         ORDER BY m.drill_path,m.line LIMIT ?8",
+    )?;
+    let upper = format!("{key}~");
+    let (tail_path, tail_id) =
+        after.map_or(("", ""), |tail| (tail.path.as_str(), tail.id.as_str()));
+    let mut rows = query.query(params![
+        book.id,
+        book.color,
+        root,
+        key.max(tail_path),
+        upper,
+        tail_path,
+        tail_id,
+        limit + 1
+    ])?;
+    let mut result = Vec::new();
+    let mut last = None;
+    while let Some(row) = rows.next()? {
+        ensure!(!stopped(), Unavailable);
+        if result.len() == limit {
+            return Ok((result, last));
+        }
+        let path: String = row.get(0)?;
+        let id: String = row.get(1)?;
+        let name = db.query_row(
+            "SELECT name FROM published_opening_payloads WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )?;
+        result.push(Line {
+            id: id.clone(),
+            name,
+            moves: serde_json::from_str(&path)?,
+        });
+        last = Some(LineCursor {
+            path,
+            id,
+            revision: 0,
+        });
+    }
+    Ok((result, None))
+}
+
+pub(crate) fn read(db: &mut Connection, input: Input, stopped: &dyn Fn() -> bool) -> Result<View> {
+    ensure!(
+        !input.dataset.is_empty() && input.dataset.len() <= 64,
+        "Invalid profile"
+    );
+    if let Some(book) = &input.book {
+        book.validate()?;
+    }
+    if let Some(after) = &input.after {
+        after.validate()?;
+    }
+    if let Some(after) = &input.line_after {
+        ensure!(
+            input.book.is_some() && after.id.len() <= 128 && after.path.len() <= 8192,
+            "Invalid line page"
+        );
+    }
+    let start = chess::position("")?;
+    let route = chess::Route {
+        fen: chess::fen(&start),
+        moves: input.moves,
+    };
+    chess::visit_route(&route, |ply, _, movement| {
+        ensure!(
+            chess::uci(movement) == route.moves[ply],
+            "Expected canonical moves"
+        );
+        Ok(())
+    })?;
+    let tx = db.transaction()?;
+    if db::dataset(&tx)? != input.dataset {
+        return Ok(View::OtherDataset);
+    }
+    let selected = input.book.is_some();
+    let repertoires = if let Some(book) = &input.book {
+        let Some(book) = catalog::repertoire(&tx, &book.id, &book.color)? else {
+            return Ok(View::MissingBook);
+        };
+        vec![book]
+    } else {
+        let (id, color) = input
+            .after
+            .as_ref()
+            .map_or(("", ""), |a| (a.id.as_str(), a.color.as_str()));
+        catalog::repertoire_page(
+            &tx,
+            catalog::RepertoireSelection::All {
+                after: id.to_owned(),
+                after_color: color.to_owned(),
+            },
+        )?
+    };
+    let more_books = !selected && repertoires.len() == 50;
+    let mut books = Vec::new();
+    for repertoire in repertoires {
+        ensure!(!stopped(), Unavailable);
+        let address = Address {
+            id: repertoire.id.clone(),
+            color: repertoire.color.clone(),
+        };
+        let matched = longest(&tx, &address, &route.fen, &route.moves, stopped)?;
+        let mut next = Vec::new();
+        let mut examples = Vec::new();
+        let mut more_lines = None;
+        if let Some(ply) = matched.filter(|&ply| selected || ply == route.moves.len()) {
+            let key = path_key(&route.moves[..ply])?;
+            if selected {
+                let revision =
+                    catalog::game_review_revision(&tx, &repertoire.id, &repertoire.color)?;
+                if input
+                    .line_after
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.revision != revision)
+                {
+                    return Ok(View::Changed);
+                }
+                let board = chess::board_at(&route, ply)?;
+                let mut path = route.moves[..ply].to_vec();
+                for movement in chess::legal(&board) {
+                    ensure!(!stopped(), Unavailable);
+                    path.push(movement);
+                    if has_path(&tx, &address, &route.fen, &path_key(&path)?)? {
+                        next.push(path.last().expect("candidate was appended").clone());
+                    }
+                    path.pop();
+                }
+                (examples, more_lines) = lines(
+                    &tx,
+                    &repertoire,
+                    &route.fen,
+                    &key,
+                    input.line_after.as_ref(),
+                    20,
+                    stopped,
+                )?;
+                if let Some(cursor) = &mut more_lines {
+                    cursor.revision = revision;
+                }
+            } else {
+                (examples, _) = lines(&tx, &repertoire, &route.fen, &key, None, 1, stopped)?;
+            }
+        }
+        books.push(Book {
+            repertoire,
+            matched,
+            next,
+            lines: examples,
+            more_lines,
+        });
+    }
+    Ok(View::Page { books, more_books })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AnchorInput {
+    dataset: String,
+    book: Address,
+    moves: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Anchor {
+    Branch { start_at: usize },
+    Covered,
+    OtherDataset,
+}
+
+pub(crate) fn anchor(
+    db: &mut Connection,
+    input: AnchorInput,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Anchor> {
+    use pgn_reader::shakmaty::Position;
+    input.book.validate()?;
+    let route = chess::Route {
+        fen: chess::fen(&chess::position("")?),
+        moves: input.moves,
+    };
+    chess::visit_route(&route, |ply, _, movement| {
+        ensure!(
+            chess::uci(movement) == route.moves[ply],
+            "Expected canonical moves"
+        );
+        Ok(())
+    })?;
+    let tx = db.transaction()?;
+    if db::dataset(&tx)? != input.dataset {
+        return Ok(Anchor::OtherDataset);
+    }
+    catalog::existing_repertoire(&tx, &input.book.id, &input.book.color)?;
+    let start_at = match longest(&tx, &input.book, &route.fen, &route.moves, stopped)? {
+        None => 0,
+        Some(ply) if ply == route.moves.len() => return Ok(Anchor::Covered),
+        Some(ply) => {
+            let board = chess::board_at(&route, ply)?;
+            ply + usize::from(chess::color_name(board.turn()) != input.book.color)
+        }
+    };
+    Ok(Anchor::Branch { start_at })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConflictInput {
+    dataset: String,
+    book: Address,
+    moves: Vec<String>,
+    start_at: usize,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ConflictView {
+    Clear,
+    OtherDataset,
+    Conflict {
+        ply: usize,
+        saved: String,
+        proposed: String,
+        witness: Option<Witness>,
+    },
+}
+
+#[derive(Serialize)]
+pub(crate) struct Witness {
+    line_id: String,
+    ply: usize,
+    revision: i64,
+    name: String,
+    route: chess::Route,
+    start_at: usize,
+}
+
+// Check the prospective authoring suffix against current learner replies,
+// including a conflict at a transposed position with a different route.
+pub(crate) fn conflict(
+    db: &mut Connection,
+    input: ConflictInput,
+    stopped: &dyn Fn() -> bool,
+) -> Result<ConflictView> {
+    input.book.validate()?;
+    let tx = db.transaction()?;
+    if db::dataset(&tx)? != input.dataset {
+        return Ok(ConflictView::OtherDataset);
+    }
+    let revision = catalog::game_review_revision(&tx, &input.book.id, &input.book.color)?;
+    let route = chess::Route {
+        fen: "".into(),
+        moves: input.moves,
+    };
+    let mut found = None;
+    chess::visit_route(&route, |ply, board, movement| {
+        use pgn_reader::shakmaty::Position;
+        ensure!(!stopped(), Unavailable);
+        if found.is_some()
+            || ply < input.start_at
+            || chess::color_name(board.turn()) != input.book.color
+        {
+            return Ok(());
+        }
+        let position = chess::position_id(board);
+        let proposed = chess::uci(movement);
+        if let Some(saved) =
+            catalog::authored_reply_position(&tx, &input.book.id, &input.book.color, &position)?
+            && saved.movement != proposed
+        {
+            let card = catalog::opening_card_id(&input.book.id, &position, &saved.version);
+            found = Some((ply, position, card, saved.movement, proposed));
+        }
+        Ok(())
+    })?;
+    let Some((ply, position, card, saved, proposed)) = found else {
+        return Ok(ConflictView::Clear);
+    };
+    let mut query = tx.prepare_cached(
+        "SELECT membership.line,
+                CASE WHEN octet_length(coalesce(o.canonical_route,o.route))<=16384
+                     THEN coalesce(o.canonical_route,o.route) END, o.start_at
+         FROM opening_reply_line membership
+         CROSS JOIN opening_catalog_head h
+         CROSS JOIN opening_catalog_line active
+           ON (active.repertoire,active.color,active.generation,active.line) =
+              (h.repertoire,h.color,h.generation,membership.line)
+         CROSS JOIN openings o ON o.id=active.line
+         WHERE membership.card=?1 AND (h.repertoire,h.color)=(?2,?3)
+         ORDER BY membership.line LIMIT 65",
+    )?;
+    let mut rows = query.query((&card, &input.book.id, &input.book.color))?;
+    let mut witness = None;
+    for _ in 0..64 {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        ensure!(!stopped(), Unavailable);
+        let line_id: String = row.get(0)?;
+        let start_at: usize = row.get(2)?;
+        let Some(encoded) = row.get::<_, Option<String>>(1)? else {
+            continue;
+        };
+        let route: chess::Route = serde_json::from_str(&encoded)?;
+        let mut index_of_move = None;
+        chess::visit_route(&route, |index, board, movement| {
+            ensure!(!stopped(), Unavailable);
+            if index >= start_at
+                && chess::uci(movement) == saved
+                && chess::position_id(board) == position
+            {
+                index_of_move.get_or_insert(index);
+            }
+            Ok(())
+        })?;
+        if let Some(ply) = index_of_move {
+            let name = tx
+                .query_row(
+                    "SELECT name FROM published_opening_payloads WHERE id=?1",
+                    [&line_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(Unavailable)?;
+            witness = Some(Witness {
+                line_id,
+                ply,
+                revision,
+                name,
+                route,
+                start_at,
+            });
+            break;
+        }
+    }
+    Ok(ConflictView::Conflict {
+        ply,
+        saved,
+        proposed,
+        witness,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn published_path_and_conflict_use_only_addressed_openings() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("browse.sqlite3");
+        let writer = Database::init(&path)?;
+        let save = |name: &str, moves: &[&str], book: Option<&str>, start_at| {
+            catalog::save_opening(
+                &writer,
+                &catalog::OpeningInput {
+                    name: name.into(),
+                    color: "white".into(),
+                    route: chess::Route {
+                        fen: "".into(),
+                        moves: moves.iter().map(ToString::to_string).collect(),
+                    },
+                    start_at,
+                },
+                book,
+            )
+        };
+        let prefix = ["e2e4", "c7c6", "g1f3", "d7d5", "e4d5", "c6d5", "d2d4"];
+        let saved = [&prefix[..], &["b8c6", "f1b5"]].concat();
+        let played = [&prefix[..], &["g8f6", "b1c3", "b8c6", "f1b5"]].concat();
+        let book = save("Caro-Kann", &saved, None, 0)?;
+        let line = &book;
+        let dataset = db::dataset(&writer)?;
+        let make_input = |moves: &[&str]| -> Result<Input> {
+            Ok(serde_json::from_value(json!({
+                "dataset": dataset, "book": {"id":book, "color":"white"}, "moves": moves,
+            }))?)
+        };
+        let lookup = |moves: &[&str]| -> Result<Value> {
+            let mut reader = Database::read(&path)?;
+            reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read { table_name, .. }
+                    if [
+                        "metadata",
+                        "repertoire_choices",
+                        "opening_catalog_head",
+                        "opening_catalog_line",
+                        "opening_line_revision",
+                        "published_opening_payloads",
+                        "openings",
+                        "opening_line_label",
+                        "opening_catalog_route_label",
+                        "opening_catalog_publication",
+                    ]
+                    .contains(&table_name) =>
+                {
+                    Authorization::Allow
+                }
+                AuthAction::Select
+                | AuthAction::Function { .. }
+                | AuthAction::Transaction { .. } => Authorization::Allow,
+                _ => Authorization::Deny,
+            }));
+            let result = read(&mut reader, make_input(moves)?, &|| false)?;
+            assert_eq!(reader.total_changes(), 0);
+            Ok(serde_json::to_value(result)?)
+        };
+        let departure = lookup(&played)?;
+        assert_eq!(departure["books"][0]["matched"], 7);
+        assert_eq!(departure["books"][0]["next"], json!(["b8c6"]));
+        assert_eq!(departure["books"][0]["lines"][0]["name"], "Caro-Kann");
+        let end = lookup(&[&saved[..], &["g8f6"]].concat())?;
+        assert_eq!(end["books"][0]["matched"], saved.len());
+        assert_eq!(end["books"][0]["next"], json!([]));
+        let other_order = [
+            "g1f3", "c7c6", "e2e4", "d7d5", "e4d5", "c6d5", "d2d4", "b8c6",
+        ];
+        assert_eq!(lookup(&other_order)?["books"][0]["matched"], 0);
+        let alternative = [&saved[..8], &["c2c4", "g8f6", "b1c3"]].concat();
+        let mut reader = Database::read(&path)?;
+        let conflict_result = conflict(
+            &mut reader,
+            serde_json::from_value(json!({
+                "dataset": dataset, "book": {"id":book, "color":"white"},
+                "moves": alternative, "start_at": 8,
+            }))?,
+            &|| false,
+        )?;
+        let conflict_result = serde_json::to_value(conflict_result)?;
+        assert_eq!(conflict_result["saved"], "f1b5");
+        assert_eq!(conflict_result["proposed"], "c2c4");
+        assert_eq!(conflict_result["witness"]["line_id"], *line);
+        assert_eq!(conflict_result["witness"]["ply"], 8);
+        save("Caro-Kann after Nf6", &played, Some(&book), 8)?;
+        let now_covered = lookup(&played)?;
+        assert_eq!(now_covered["books"][0]["matched"], played.len());
+        assert_eq!(
+            now_covered["books"][0]["lines"][0]["name"],
+            "Caro-Kann after Nf6"
+        );
+        Ok(())
+    }
+}

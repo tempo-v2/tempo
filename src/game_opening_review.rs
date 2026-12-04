@@ -30,8 +30,9 @@ enum Outcome {
     },
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 pub struct Query {
+    dataset: String,
     known_basis: Option<String>,
 }
 
@@ -51,11 +52,12 @@ pub fn read(
         "Invalid review address or basis"
     );
     let snapshot = db.transaction()?;
+    db::check_dataset(&snapshot, &query.dataset)?;
     let color = games::learner_color(&snapshot, &pair.game)?;
     let revision = catalog::game_review_revision(&snapshot, &pair.repertoire, &color)?;
     let basis = chess::id(&[
         "games-opening-review-v1",
-        &db::dataset(&snapshot)?,
+        &query.dataset,
         &pair.game,
         &pair.repertoire,
         &revision.to_string(),
@@ -127,6 +129,7 @@ mod tests {
         let games::Acceptance::Added(game) = games::accept_game(&writer, &candidate)? else {
             anyhow::bail!("expected a new archived game");
         };
+        let dataset = db::dataset(&writer)?;
         let check = |repertoire: &str, known_basis: Option<String>| -> Result<Value> {
             let mut reader = Database::read(&path)?;
             let allow_routes = known_basis.is_none();
@@ -184,7 +187,10 @@ mod tests {
                     game: game.clone(),
                     repertoire: repertoire.into(),
                 },
-                Query { known_basis },
+                Query {
+                    dataset: dataset.clone(),
+                    known_basis,
+                },
                 &|| false,
             )?;
             assert_eq!(reader.total_changes(), 0);

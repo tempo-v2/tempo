@@ -85,7 +85,7 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatas
       if (!Array.isArray(game.route?.moves) || !Number.isInteger(example.ply) || example.ply > game.route.moves.length) {
         throw new Error("This game position is unavailable.");
       }
-      onDraft({ fen: game.route.fen, moves: game.route.moves.slice(0, example.ply),
+      onDraft({ dataset: scope.dataset, fen: game.route.fen, moves: game.route.moves.slice(0, example.ply),
         start_at: example.ply, color: book.color, destination: book,
         ...(row.kind === "gap" ? { uncoveredReply: example.played } : {}) });
     } catch (failure) {

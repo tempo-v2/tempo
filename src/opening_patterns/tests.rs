@@ -759,7 +759,7 @@ fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
             game: setup_game,
             repertoire: transposed.repertoire.clone(),
         },
-        Default::default(),
+        serde_json::from_value(json!({"dataset": &transposed.dataset}))?,
         &|| false,
     )?;
     let replay = serde_json::to_value(replay)?;
@@ -836,7 +836,7 @@ fn game_preparation_requires_an_authored_continuation_for_gaps() -> Result<()> {
             game: setup_departure,
             repertoire: scope.repertoire.clone(),
         },
-        Default::default(),
+        serde_json::from_value(json!({"dataset": &scope.dataset}))?,
         &|| false,
     )?;
     let replay = serde_json::to_value(replay)?;
@@ -871,20 +871,30 @@ fn opening_patterns_writer_respects_deadline_and_keeps_shared_lock_budget() -> R
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("patterns.sqlite");
     let mut db = db::Database::init(&path)?;
+    let scope = Scope {
+        dataset: db::dataset(&db)?,
+        repertoire: "a".repeat(64),
+        color: "white".into(),
+    };
     let mut blocker = db::Database::init(&path)?;
     let lock = blocker.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     db.busy_timeout(Duration::from_secs(2))?;
     let entered = std::cell::Cell::new(false);
-    let blocked = write_before(&mut db, Instant::now() + Duration::from_secs(1), |_| {
-        entered.set(true);
-        Ok(())
-    });
+    let blocked = write_before(
+        &mut db,
+        Instant::now() + Duration::from_secs(1),
+        &scope,
+        |_| {
+            entered.set(true);
+            Ok(())
+        },
+    );
     assert!(blocked.is_err());
     assert!(!entered.get());
     drop(lock);
 
     let deadline = Instant::now() + Duration::from_millis(30);
-    let expired = write_before(&mut db, deadline, |tx| {
+    let expired = write_before(&mut db, deadline, &scope, |tx| {
         entered.set(true);
         tx.execute("INSERT INTO opening_pattern_progress VALUES ('fixture','white','games','fixture',0,0,'ready')", [])?;
         thread::sleep(
@@ -907,6 +917,82 @@ fn opening_patterns_writer_respects_deadline_and_keeps_shared_lock_budget() -> R
     assert_eq!(
         db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?,
         2000
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn opening_patterns_writer_rejects_a_different_dataset_with_the_same_basis() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = db::Database::init(&dir.path().join("source.sqlite3"))?;
+    let writer_path = dir.path().join("writer.sqlite3");
+    let target = db::Database::init(&writer_path)?;
+    let scope = Scope {
+        dataset: db::dataset(&source)?,
+        repertoire: save_main_line(&source)?,
+        color: "white".into(),
+    };
+    assert_ne!(scope.dataset, db::dataset(&target)?);
+    assert_eq!(scope.repertoire, save_main_line(&target)?);
+    let planned = basis(&source, &scope, Source::Study)?;
+    assert!(planned == basis(&target, &scope, Source::Study)?);
+    let seed_expired = |db: &Connection, scope: &Scope| -> Result<()> {
+        db.execute(
+            "INSERT INTO opening_pattern_evidence
+             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL)",
+            (&scope.repertoire, &scope.color),
+        )?;
+        Ok(())
+    };
+    seed_expired(&target, &scope)?;
+    let target_writer = writer::Writer::start(target, None)?;
+
+    let (publication, reclamation) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (_stop, shutdown) = watch::channel(false);
+        let turn_on_writer = || {
+            turn(
+                &source,
+                &target_writer,
+                &scope,
+                Source::Study,
+                &mut BookCache(None),
+                &shutdown,
+                Instant::now() + TURN,
+            )
+        };
+        let publication = turn_on_writer();
+
+        // The second turn sees ready progress and takes the cleanup path.
+        assert!(publish(
+            &source,
+            &scope,
+            Source::Study,
+            &planned,
+            planned.through,
+            "ready",
+            &[],
+        )?);
+        seed_expired(&source, &scope)?;
+        let reclamation = turn_on_writer();
+        Ok((publication, reclamation))
+    })
+    .await??;
+
+    assert_eq!(
+        [publication, reclamation]
+            .map(|result| matches!(result, Err(error) if error.is::<db::DatasetMismatch>())),
+        [true, true],
+        "both Patterns writer paths must reject a different dataset even when the basis matches"
+    );
+    let reader = db::Database::read(&writer_path)?;
+    assert_eq!(
+        reader.query_row(
+            "SELECT (SELECT count(*) FROM opening_pattern_progress),
+                    (SELECT count(*) FROM opening_pattern_evidence WHERE basis='expired')",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?,
+        (0, 1)
     );
     Ok(())
 }

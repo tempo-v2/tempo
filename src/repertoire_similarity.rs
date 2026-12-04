@@ -564,6 +564,7 @@ pub fn cli(input: impl Read) -> Result<Analysis, Error> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowseRequest {
+    dataset: String,
     fen: String,
     repertoire_id: String,
     color: String,
@@ -580,10 +581,22 @@ enum Coverage {
 }
 
 #[derive(Serialize)]
-struct BrowseReply {
-    #[serde(flatten)]
-    analysis: Analysis,
-    coverage: Coverage,
+#[serde(rename_all = "snake_case")]
+enum BrowseStatus {
+    DatasetChanged,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum BrowseReply {
+    DatasetChanged {
+        status: BrowseStatus,
+    },
+    Evidence {
+        #[serde(flatten)]
+        analysis: Analysis,
+        coverage: Coverage,
+    },
 }
 
 pub async fn browse(database: std::path::PathBuf, request: BrowseRequest) -> crate::ViewResult {
@@ -595,6 +608,11 @@ pub async fn browse(database: std::path::PathBuf, request: BrowseRequest) -> cra
         database.clone(),
         move |db, stopped| {
             let tx = db.transaction()?;
+            if db::dataset(&tx)? != request.dataset {
+                return Ok(BrowseReply::DatasetChanged {
+                    status: BrowseStatus::DatasetChanged,
+                });
+            }
             let snapshot = snapshot(&tx, &request.repertoire_id, &request.color)?;
             let id = chess::position_id(&position.0);
             let coverage = match catalog::current_opening_reply(&tx, &request.repertoire_id, &id)? {
@@ -612,7 +630,7 @@ pub async fn browse(database: std::path::PathBuf, request: BrowseRequest) -> cra
             } else {
                 analyze_until(position, snapshot, Options::default(), stopped)?
             };
-            Ok(BrowseReply { analysis, coverage })
+            Ok(BrowseReply::Evidence { analysis, coverage })
         },
     )
     .await

@@ -351,6 +351,20 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
   .card-annotation-editor { grid-template-columns: minmax(18rem, 32rem) minmax(18rem, 1fr); }
 }
 
+.opening-browser-moves {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem;
+  margin-block: .75rem;
+  max-height: 12rem;
+  overflow: auto;
+}
+.opening-browser-moves [aria-current="step"] { outline: 2px solid currentColor; }
+.opening-departure-ply { font-weight: bold; text-decoration: underline; }
+.opening-analysis .analysis-status:empty { display: none; }
+.opening-analysis .controls label { white-space: nowrap; }
+.opening-browser .line-review-table { margin-block: .75rem; }
+
 .opening-patterns { max-width: 74rem; margin: 0 auto; }
 .pattern-filters, .pattern-counts, .pattern-source-status {
   display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: center;

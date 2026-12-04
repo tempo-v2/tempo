@@ -1,4 +1,4 @@
-//! The read-only serving adapter for the forecast worker's versioned saved predictions.
+//! Maia owns the model profile and the read-only serving contract for published predictions.
 use crate::chess;
 use pgn_reader::shakmaty::Chess;
 use rusqlite::{Connection, OpenFlags};
@@ -8,9 +8,10 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
-// This adapter consumes the saved distribution format also used by tools/coverage.py.
+// This adapter consumes the saved distribution format published by tools/maia_model.py.
 // The profile includes the weights digest, rating, history length and cache format.
-pub(crate) const CONTRACT: &str = include_str!("../../tools/saved_maia_policy.json");
+pub(crate) const CONTRACT: &str = include_str!("../tools/saved_maia_policy.json");
+pub(crate) const WORKER: &str = include_str!("../tools/maia_model.py");
 
 #[derive(serde::Deserialize)]
 struct Contract {

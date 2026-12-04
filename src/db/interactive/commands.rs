@@ -116,6 +116,8 @@ command!(
 
 pub(crate) struct OpeningSave {
     pub(crate) plan: catalog::OpeningPlan,
+    pub(crate) dataset: Option<String>,
+    pub(crate) identity: Option<super::opening_authoring::SaveIdentity>,
     pub(crate) destination: Option<catalog::OpeningDestination>,
     pub(crate) source: Option<String>,
 }
@@ -155,6 +157,8 @@ command!(
             &input.plan,
             input.destination.as_ref(),
             input.source.as_deref(),
+            input.dataset.as_deref(),
+            input.identity.as_ref(),
             true,
         )
     }

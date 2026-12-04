@@ -57,15 +57,25 @@ fn deadline() -> Instant {
 }
 
 fn get(db: &mut Connection, pair: &Pair) -> Result<View> {
-    read(db, pair.clone(), ReadQuery::default())
+    let dataset = db::dataset(db)?;
+    read(
+        db,
+        pair.clone(),
+        ReadQuery {
+            dataset,
+            known_result: None,
+        },
+    )
 }
 
 fn start(db: &mut Connection, pair: &Pair) -> Result<i64> {
+    let dataset = db::dataset(db)?;
     let view = get(db, pair)?.status;
     let accepted = request(
         db,
         pair.clone(),
         Request {
+            dataset,
             revision: view.revision,
             generation: view.generation,
         },
@@ -116,12 +126,14 @@ fn scores_occurrences_and_keeps_repertoires_separate() -> Result<()> {
         "UPDATE cards SET opening_retired=1 WHERE repertoire_id=?1",
         [&empty],
     )?;
+    let dataset = db::dataset(&db)?;
     let selection = choices(
         &mut db,
         game_id.clone(),
         ChoicesQuery {
+            dataset,
+            after: String::new(),
             selected: Some(black.clone()),
-            ..ChoicesQuery::default()
         },
     )?;
     assert_eq!(selection.choices.len(), 3);
@@ -260,6 +272,7 @@ fn snapshot_survives_edit_failed_replacement_and_recovery() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("restart");
     let mut db = Database::init(&path)?;
+    let dataset = db::dataset(&db)?;
     let pair = Pair {
         game: game(&db, "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6")?,
         repertoire: opening(&db, "Early", "white", &["d2d4", "d7d5", "c2c4"])?,
@@ -280,6 +293,7 @@ fn snapshot_survives_edit_failed_replacement_and_recovery() -> Result<()> {
         &mut db,
         pair.clone(),
         Request {
+            dataset: dataset.clone(),
             revision: original.revision,
             generation: original.generation,
         },
@@ -371,6 +385,7 @@ fn snapshot_survives_edit_failed_replacement_and_recovery() -> Result<()> {
             &mut db,
             pair.clone(),
             Request {
+                dataset,
                 revision: current.status.revision,
                 generation: current.status.generation,
             }
@@ -599,6 +614,7 @@ fn bounded_apply_restarts_without_publishing_a_partial_report() -> Result<()> {
 fn coalesces_before_admission_and_keeps_import_capacity_separate() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut db = Database::init(&temp.path().join("capacity"))?;
+    let dataset = db::dataset(&db)?;
     let game = game(&db, "1. e4 e5")?;
     let mut pairs = Vec::new();
     for index in 0..5 {
@@ -614,6 +630,7 @@ fn coalesces_before_admission_and_keeps_import_capacity_separate() -> Result<()>
         &mut db,
         pairs[0].clone(),
         Request {
+            dataset: dataset.clone(),
             revision: 1,
             generation: Some(1),
         },
@@ -624,6 +641,7 @@ fn coalesces_before_admission_and_keeps_import_capacity_separate() -> Result<()>
         &mut db,
         pairs[4].clone(),
         Request {
+            dataset,
             revision: new.revision,
             generation: new.generation,
         },

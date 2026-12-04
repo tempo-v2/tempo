@@ -28,6 +28,14 @@ case "${1:-develop}" in
     check_boundary job_store::tests::mate_maintenance_retry_does_not_compete_for_foreground_admission
     check_boundary jobs::tests::mate_maintenance_leaves_a_ready_window_at_saturated_tactic_allowance
     check_boundary jobs::tests::mate_maintenance_can_advance_while_opening_projection_stays_unavailable
+    check_boundary opening_browser::tests::published_path_and_conflict_use_only_addressed_openings
+    check_boundary explorer_provider::tests::credential_is_private_and_exposes_only_connection_status
+    check_boundary explorer_provider::tests::credential_profiles_and_reserved_paths_cannot_alias
+    check_boundary explorer_provider::tests::credentials_require_observed_profile_and_active_dataset
+    check_boundary preview_tests::explorer_setup_requires_the_registered_database_file
+    check_boundary preview_tests::similar_moves_checks_dataset_before_reading_the_repertoire
+    check_boundary db::interactive::opening_authoring::tests::browser_save_receipt_does_not_restore_a_retired_line
+    check_boundary preview_tests::browser_opening_save_rejects_invalid_input_and_recovers_accepted_receipts
     check_boundary opening_variants::tests::linked_variant_keeps_shared_replies_and_cuts_only_the_replaced_branch
     check_boundary opening_variants::tests::reaches_shared_coverage_by_transposition
     check_boundary coverage::scan::tests::variant_reentry_follows_changed_shared_coverage_without_restoring_discarded_moves
@@ -35,6 +43,7 @@ case "${1:-develop}" in
     check_boundary opening_variants::tests::queens_gambit_variant_inherits_the_london_englund_reply
     check_boundary variant_authoring::tests::http_variant_saves_are_fenced_and_replay_without_publishing_cards
     time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py
+    time uv run --project tools/python --locked --no-dev python -B tools/test_opening_miss.py
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives
     check_boundary chess::forks::tests::a_legal_defense_that_draws_the_exchange_blocks_the_payoff
     check_boundary chess::forks::tests::taking_the_last_piece_into_stalemate_is_not_a_payoff
@@ -87,6 +96,7 @@ case "${1:-develop}" in
     check_boundary db::interactive::study::name_deadline_witness::tactical_current_reads_no_catalog_title_columns
     check_boundary preview_tests::study_preparation_start_failure_leaves_health_and_context_available
     check_boundary preview_tests::repertoire_page_rejects_another_dataset_without_returning_choices
+    check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary drill::tests::color_drill_rotates_and_replays_filters_at_the_introduction_boundary
     check_boundary preview_tests::drill_commands_share_ingress_deadline_and_fence_session_replacement
@@ -99,13 +109,15 @@ case "${1:-develop}" in
     check_boundary opening_patterns::tests::study_patterns_freshness_tracks_graded_plays_in_the_selected_scope
     check_boundary opening_patterns::tests::game_preparation_requires_an_authored_continuation_for_gaps
     check_boundary game_opening_review::tests::review_reads_only_the_addressed_game_and_live_authored_routes
+    check_boundary preview_tests::game_feedback_rejects_stale_datasets_before_reads_and_admission
     check_boundary opening_patterns::tests::patterns_schema_migrates_without_rewriting_saved_repertoires
     check_boundary opening_patterns::tests::route_setup_moves_are_not_prepared_answers
     check_boundary opening_patterns::tests::opening_patterns_writer_respects_deadline_and_keeps_shared_lock_budget
+    check_boundary opening_patterns::tests::opening_patterns_writer_rejects_a_different_dataset_with_the_same_basis
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js study-card-actions.test.js opening-line.test.js drill.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js settings.test.js study-card-actions.test.js opening-line.test.js drill.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

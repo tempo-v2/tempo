@@ -12,6 +12,7 @@ export async function api(path, data, signal, { requireJson = data === undefined
   signal?.throwIfAborted();
   if (!response.ok) {
     const error = new Error(body?.error ?? `Request failed (${response.status}).`);
+    if (typeof body?.error === "string") error.serverMessage = body.error;
     error.status = response.status;
     error.code = body?.code;
     error.verification = body?.verification;

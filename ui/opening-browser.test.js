@@ -1,0 +1,1037 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+
+test("mounted Openings plays while profile confirmation is pending and restores only an idle matching board", async t => {
+  const dir = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: dir, entryPoints: ["src/opening_browser.jsx"],
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { OpeningBrowser } = module.exports;
+  const departedMoves = ["e2e4", "e7e5", "g1f3"];
+  const departedSan = ["1. e4", "1… e5", "2. Nf3"];
+
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next } of [
+    { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
+    { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
+    { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
+    { label: "idle board cannot resume another dataset", dataset: "B", moves: [], san: [], selected: false },
+    { label: "profile failure and retry preserve local moves", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], failedCheck: true },
+    { label: "a learner move after the saved line ends is a neutral departure", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: [] },
+    { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
+  ]) {
+    await t.test(label, async t => {
+      const { window, document } = parseHTML("<html><body><main></main></body></html>");
+      window.matchMedia = () => ({ matches: true });
+      const storageKey = "tempo-opening-browser";
+      const savedBook = { id: "old-repertoire", color: "white", example_line: "Saved opening" };
+      const savedMoves = next ? departedMoves : ["e2e4"];
+      const values = new Map([[storageKey, JSON.stringify({ dataset: "A", game: savedMoves, gamePly: savedMoves.length,
+        selected: savedBook, sources: { stockfish: false, similar: false, maia: false } })]]);
+      const reads = [];
+      const writes = [];
+      const globals = {
+        window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+        requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+        getComputedStyle: () => ({ getPropertyValue: () => "" }),
+        ResizeObserver: class { observe() {} disconnect() {} },
+        localStorage: { getItem: key => { reads.push(key); return null; } },
+        sessionStorage: {
+          getItem: key => { reads.push(key); return values.get(key) ?? null; },
+          setItem: (key, value) => { writes.push(key); values.set(key, value); },
+        },
+      };
+      const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+      for (const [key, value] of Object.entries(globals)) {
+        Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+      }
+      const requests = [];
+      let confirmProfile;
+      const bookReads = [];
+      t.mock.method(globalThis, "fetch", (path, request) => {
+        requests.push(path);
+        if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
+        if (path === "/api/openings/browse") {
+          bookReads.push(JSON.parse(request.body));
+          return Promise.resolve(Response.json({ kind: "page", books: next ? [{ repertoire: savedBook, matched: 2, next, lines: [] }] : [] }));
+        }
+        assert.fail("Unexpected request " + path);
+      });
+      const root = createRoot(document.querySelector("main"));
+      const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
+      const played = () => [...document.querySelectorAll('[aria-label="Game moves"] button')].map(button => button.textContent);
+      const button = label => [...document.querySelectorAll("button")].find(button => button.textContent === label);
+      const click = label => { assert.ok(button(label) && !button(label).disabled, label); button(label).click(); };
+      async function waitForBook(count) {
+        for (let tick = 0; tick < 50 && bookReads.length < count; tick += 1) {
+          await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+        }
+        assert.equal(bookReads.length, count);
+      }
+      const drafts = [];
+      try {
+        await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} }, onDraft: draft => drafts.push(draft) })));
+        assert.equal(board()?.getAttribute("aria-disabled"), "false", "board can play before profile confirmation");
+        assert.deepEqual(played(), []);
+        assert.equal(document.querySelector('[aria-label="Repertoire"]').options.length, 1);
+        if (edit) {
+          for (const key of ["ArrowUp", "Enter", "ArrowUp", "Enter"]) {
+            await act(async () => {
+              const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+              Object.defineProperty(event, "key", { value: key });
+              board().dispatchEvent(event);
+            });
+          }
+          // Chessground delivers a selected move asynchronously.
+          await act(() => new Promise(resolve => setTimeout(resolve, 5)));
+          assert.deepEqual(played(), ["1. a3"]);
+          if (edit === "reset") {
+            await act(async () => click("Start over"));
+            assert.deepEqual(played(), []);
+          }
+        }
+        assert.deepEqual(requests, ["/api/context"]);
+        assert.deepEqual(reads, []);
+        assert.deepEqual(writes, []);
+
+        if (failedCheck) {
+          await act(async () => confirmProfile(Response.json({ error: "Profile check failed" }, { status: 500 })));
+          assert.match(document.querySelector('[role="alert"]').textContent, /Profile check failed/);
+          assert.deepEqual(played(), san);
+          assert.deepEqual(writes, []);
+          await act(async () => click("Retry profile"));
+        }
+        await act(async () => confirmProfile(Response.json({ dataset })));
+        assert.deepEqual(played(), san);
+        assert.equal(document.querySelector('[aria-label="Repertoire"]').options.length, selected ? 2 : 1);
+        assert.deepEqual(writes, [storageKey]);
+        const persisted = JSON.parse(values.get(storageKey));
+        assert.equal(persisted.dataset, dataset);
+        assert.deepEqual(persisted.game, moves);
+        assert.deepEqual(persisted.selected, selected ? savedBook : null);
+        await waitForBook(1);
+        assert.deepEqual(bookReads[0], { dataset, moves, book: selected ? { id: savedBook.id, color: savedBook.color } : null });
+        assert.deepEqual(requests, failedCheck
+          ? ["/api/context", "/api/context", "/api/openings/browse"]
+          : ["/api/context", "/api/openings/browse"]);
+        if (next) {
+          const hasSavedReply = next.length > 0;
+          assert.equal(Boolean(button("Review your missed move")), hasSavedReply, "only a saved reply can be missed");
+          assert.match(document.body.textContent, hasSavedReply ? /First move out of book.*Book moves.*Bc4/ : /Book ends here/);
+          await act(async () => click(hasSavedReply ? "Review your missed move" : "Analyze departure"));
+          await waitForBook(2);
+          assert.deepEqual(bookReads[1].moves, moves.slice(0, 2), "analysis rewinds to the learner's decision");
+          await act(async () => click("Try your game move · Nf3"));
+          await waitForBook(3);
+          assert.deepEqual(bookReads[2].moves, moves);
+          await act(async () => click(hasSavedReply ? "Save line and review reply replacement" : "Add to repertoire"));
+          assert.equal(drafts.length, 1);
+          assert.deepEqual(drafts[0].moves, moves);
+          assert.equal(drafts[0].start_at, 2);
+          assert.equal(drafts[0].possibleReplacement, hasSavedReply);
+        }
+      } finally {
+        await act(async () => root.unmount());
+        for (const [key, descriptor] of Object.entries(previous)) {
+          if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+          else delete globalThis[key];
+        }
+      }
+    });
+  }
+});
+
+test("mounted App fences opening drafts and resumes post-settlement edits across navigation and reload", { timeout: 6000 }, async t => {
+  const dir = fileURLToPath(new URL("./src", import.meta.url));
+  const source = await readFile(new URL("./src/main.jsx", import.meta.url), "utf8");
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: dir,
+    stdin: { contents: source.slice(0, source.indexOf('\nconst root = document.getElementById("root")')) +
+      "\nexport { App, Notifications };", resolveDir: dir, loader: "jsx" },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".css": "empty" }, write: false,
+  });
+  const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  const legacyKey = "tempo-opening-browser-draft";
+  const parkedA = legacyKey + ":dataset:A";
+  const journalKey = "tempo-opening-continuation:A";
+  const aDraft = { dataset: "A", source: "browser", continuationId: "a-draft", start_at: 0,
+    moves: ["e2e4"], destination: "new", color: "white", name: "A draft" };
+  const pending = { ...aDraft, saveRequest: { dataset: "A", request: "a-save", name: aDraft.name,
+    route: { moves: aDraft.moves }, color: "white", destination: { kind: "new" }, start_at: 0 } };
+  const session = new Map([[legacyKey, JSON.stringify(aDraft)]]);
+  const local = new Map([[journalKey, JSON.stringify(pending)], ["tempo-v2-board-sounds", "false"]]);
+  let replacementCleanupFails = false;
+  let holdContinuationWrite = false;
+  let releaseContinuationWrite;
+  let holdLineEditWrite = false;
+  let releaseLineEditWrite;
+  const storage = values => ({
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => {
+      if (replacementCleanupFails && values === local && key === journalKey && !JSON.parse(value).replacementEntry) {
+        throw new Error("Fixture continuation storage failure");
+      }
+      values.set(key, value);
+    },
+    removeItem: key => values.delete(key),
+  });
+  const globals = {
+    window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    Event: window.Event, navigator: { locks: { request: async (key, options, callback) => {
+      const write = typeof options === "function" ? options : callback;
+      if (key === journalKey && holdContinuationWrite) {
+        return new Promise((resolve, reject) => { releaseContinuationWrite = () => Promise.resolve().then(() => write({})).then(resolve, reject); });
+      }
+      if (key === "tempo-line-edit:A" && holdLineEditWrite) {
+        return new Promise((resolve, reject) => { releaseLineEditWrite = () => Promise.resolve().then(() => write({})).then(resolve, reject); });
+      }
+      return write({});
+    } } },
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} },
+    sessionStorage: storage(session), localStorage: storage(local),
+  };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  let dataset = "B";
+  let holdContext = true;
+  let confirmContext;
+  let switchAfterPatternGame = false;
+  let staleFeedbackRead;
+  const gameRoute = { fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    moves: ["e2e4", "e7e5", "g1f3", "g8f6"] };
+  const deliveries = [];
+  const similar = [];
+  const repertoireReads = [];
+  const feedbackRequests = [];
+  const savedLineReads = [];
+  const renameReads = [];
+  let switchAfterRename = false;
+  let foreignSavedLinePage = false;
+  let replacementCase;
+  let resolveReplacement;
+  let holdConflictRead = false;
+  let releaseConflictRead;
+  let conflictSignal;
+  let saveOpeningReply;
+  let resolveOpeningSave;
+  let resolveAnchor;
+  let holdAnchor = false;
+  const replacementRequests = [];
+  const replacementStatus = "a".repeat(64);
+  const unexpected = [];
+  const staleFeedback = () => Response.json({ code: "stale_dataset", error: "Dataset changed." }, { status: 409 });
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const url = new URL(path, "http://tempo.test");
+    switch (url.pathname) {
+      case "/api/context": return holdContext
+        ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
+        : Response.json({ dataset });
+      case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
+      case "/api/openings/browse/anchor":
+        return holdAnchor ? new Promise(resolve => { resolveAnchor = resolve; }) : Response.json({ kind: "branch", start_at: 0 });
+      case "/api/openings/browse/conflict": {
+        const preview = { kind: "conflict", proposed: "e2e4", witness: { line_id: "saved-line", revision: 3,
+          name: "Saved line", ply: 0, start_at: 0, route: { fen: gameRoute.fen, moves: ["d2d4"] } } };
+        if (holdConflictRead) {
+          conflictSignal = request.signal;
+          return new Promise(resolve => { releaseConflictRead = () => resolve(Response.json(preview)); });
+        }
+        return Response.json(preview);
+      }
+      case "/api/openings/edit": {
+        const command = JSON.parse(request.body);
+        replacementRequests.push(command);
+        if (replacementCase === "lost") throw new TypeError("Reply lost");
+        if (replacementCase === "malformed") return Response.json({ code: "stale_opening_edit" }, { status: 502 });
+        if (replacementCase === "malformed-body") return Response.json({ code: "stale_opening_edit" }, { status: 409 });
+        if (replacementCase === "malformed-status") return Response.json({ code: "stale_opening_edit", error: "Invalid proxy reply." }, { status: 502 });
+        if (replacementCase === "accepted") {
+          return Response.json({ id: "changed-reply", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 });
+        }
+        if (replacementCase === "wrong-scope-direct" || replacementCase === "wrong-color-direct") {
+          const repertoire = replacementCase === "wrong-color-direct" ? { id: "saved", color: "black" } : { id: "foreign", color: "white" };
+          return Response.json({ id: "changed-reply", repertoire, requeued: 0, revision: 4 });
+        }
+        if (replacementCase === "detached") return new Promise(resolve => { resolveReplacement = resolve; });
+        if (replacementCase === "direct") return Response.json({ code: "stale_opening_edit", error: "Reply changed." }, { status: 409 });
+        return Response.json({ kind: "pending", command: replacementStatus });
+      }
+      case "/api/openings/edit/status":
+        assert.equal(url.searchParams.get("dataset"), "A");
+        assert.equal(url.searchParams.get("command"), replacementStatus);
+        if (replacementCase === "profile") {
+          return Response.json({ kind: "failed", code: "other_opening_dataset", error: "Original profile unavailable." });
+        }
+        if (replacementCase === "wrong-scope-poll" || replacementCase === "accepted-poll") {
+          const id = replacementCase === "accepted-poll" ? "saved" : "foreign";
+          return Response.json({ kind: "saved", receipt: { id: "changed-reply", repertoire: { id, color: "white" }, requeued: 0, revision: 4 } });
+        }
+        return Response.json({ kind: "failed", code: "opening_edit_failed", error: "Replacement failed." });
+      case "/api/openings/repertoires": {
+        const expected = url.searchParams.get("dataset");
+        repertoireReads.push({ expected, active: dataset });
+        if (expected && expected !== dataset) return Response.json({ code: "stale_dataset" }, { status: 409 });
+        const rows = [{ id: "saved", color: "white", example_line: dataset === "A" ? "A repertoire" : "B repertoire", name_revision: 1 }];
+        if (holdAnchor) rows.push({ id: "alternate", color: "white", example_line: "Another A repertoire", name_revision: 1 });
+        return Response.json(rows);
+      }
+      case "/api/openings/repertoires/saved/white/lines": {
+        const expected = url.searchParams.get("dataset");
+        const after = url.searchParams.get("after");
+        savedLineReads.push({ expected, after });
+        if (expected !== dataset) return staleFeedback();
+        if (foreignSavedLinePage) return Response.json([{ dataset: "B", id: "foreign", name: "Foreign saved line" }]);
+        return Response.json(Array.from({ length: 100 }, (_, index) => ({ dataset, id: `line-${index}`,
+          name: `${dataset} saved line ${index}`, repertoire_id: "saved", color: "white", start_at: 0, route: gameRoute })));
+      }
+      case "/api/openings/repertoires/saved/white": {
+        if (request.method === "POST") {
+          assert.equal(JSON.parse(request.body).dataset, "A");
+          if (switchAfterRename) dataset = "B";
+          return Response.json({ status: "saved", name: "Accepted rename", revision: 2 });
+        }
+        const expected = url.searchParams.get("dataset");
+        renameReads.push(expected);
+        if (expected !== dataset) return staleFeedback();
+        return Response.json({ id: "saved", color: "white", example_line: "Verified current name", name_revision: 2 });
+      }
+      case "/api/openings/engine-moves": return Response.json({ status: "unavailable" });
+      case "/api/openings/maia": return Response.json({ kind: "unavailable" });
+      case "/api/openings/similar-moves":
+        similar.push(JSON.parse(request.body));
+        return Response.json({ status: "dataset_changed" });
+      case "/api/openings/patterns":
+        if (request.method === "POST") return Response.json({ status: "preparing" });
+        if (url.searchParams.has("pattern")) return Response.json({ dataset: "A", games_state: "ready", study_state: "ready",
+          moves: [], examples: [{ source: "games", reference: "pattern-game", ply: 4, played: "Nf6", day: "2026-12-04" }] });
+        return Response.json({ dataset: "A", basis: "current", games: { state: "ready", evaluated: 7 },
+          study: { state: "ready", evaluated: 2 }, rows: [{ id: "gap", kind: "gap", games: 3, study: 0,
+            example_move: "Nf6", move_count: 1, last_seen: "2026-12-04" }] });
+      case "/api/games/archive/pattern-game":
+        assert.equal(url.searchParams.get("dataset"), "A");
+        if (switchAfterPatternGame) dataset = "B";
+        return Response.json({ dataset: "A", id: "pattern-game", route: gameRoute,
+          white: "White", black: "Black", learner_color: "white" });
+      case "/api/games/archive/pattern-game/repertoires": {
+        const expected = url.searchParams.get("dataset");
+        feedbackRequests.push({ operation: "choices", dataset: expected });
+        if (expected !== dataset || staleFeedbackRead === "choices") return staleFeedback();
+        return Response.json({ game: "pattern-game", learner_color: "white", more: false,
+          choices: [{ id: "saved", color: "white", example_line: "A repertoire" }] });
+      }
+      case "/api/games/archive/pattern-game/opening-review/saved": {
+        const expected = url.searchParams.get("dataset");
+        feedbackRequests.push({ operation: "opening review", dataset: expected });
+        if (expected !== dataset || staleFeedbackRead === "opening review") return staleFeedback();
+        return Response.json({ game: "pattern-game", repertoire: "saved", basis: "a".repeat(64), outcome: "departure",
+          color: "black", ply: 3, move_number: 2, played: "Nf6", prepared: ["Nc6"] });
+      }
+      case "/api/games/archive/pattern-game/feedback/saved": {
+        if (request.method === "POST") {
+          const body = JSON.parse(request.body);
+          feedbackRequests.push({ operation: "comparison command", ...body });
+          if (body.dataset !== dataset) return staleFeedback();
+        } else {
+          const expected = url.searchParams.get("dataset");
+          feedbackRequests.push({ operation: "comparison read", dataset: expected });
+          if (expected !== dataset || staleFeedbackRead === "comparison read") return staleFeedback();
+        }
+        return Response.json({ game: "pattern-game", repertoire: "saved", learner_color: "white",
+          state: "not_compared", current: false, revision: 7, generation: 4 });
+      }
+      case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "basis" } });
+      case "/api/games/jobs": return Response.json([]);
+      case "/api/openings": {
+        const command = JSON.parse(request.body);
+        deliveries.push(command);
+        if (saveOpeningReply) return saveOpeningReply(command);
+        if (command.dataset && command.dataset !== dataset) {
+          return Response.json({ code: "other_opening_dataset" }, { status: 409 });
+        }
+        if (command.request === "a-save") {
+          return Response.json({ code: "invalid_opening_edit", error: "Edit this line and try again." }, { status: 400 });
+        }
+        return Response.json({ id: "accepted-opening", repertoire: { id: command.destination.repertoire_id ?? "new-opening", color: command.color } });
+      }
+      default: unexpected.push(path); return Response.json({}, { status: 404 });
+    }
+  });
+  const button = label => [...document.querySelectorAll("button")].find(button => button.textContent === label);
+  const click = label => act(async () => {
+    const target = button(label);
+    assert.ok(target && !target.disabled, label);
+    target.click();
+  });
+  const submit = label => act(async () => {
+    const target = button(label);
+    assert.ok(target && !target.disabled, label);
+    target.closest("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  });
+  async function playA3() {
+    const board = document.querySelector('[aria-label="Interactive chessboard"]');
+    for (const key of ["ArrowUp", "Enter", "ArrowUp", "Enter"]) {
+      await act(async () => {
+        const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "key", { value: key });
+        board.dispatchEvent(event);
+      });
+    }
+    await act(() => new Promise(resolve => setTimeout(resolve, 5)));
+  }
+  async function openPatternEvidence() {
+    await click("Opening Patterns");
+    await act(async () => document.querySelector(".pattern-row").click());
+  }
+  function openComparison() {
+    return act(async () => {
+      const comparison = document.querySelector(".game-comparison");
+      comparison.open = true;
+      comparison.dispatchEvent(new window.Event("toggle", { bubbles: true }));
+    });
+  }
+  const module = { exports: {} };
+  let root;
+  try {
+    new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+    const { App, Notifications } = module.exports;
+    async function mount() {
+      root = createRoot(document.querySelector("#root"));
+      await act(async () => root.render(createElement(Notifications, null, createElement(App))));
+    }
+    await mount();
+    const headingBeforeContext = document.querySelector("h1")?.textContent;
+    // The Browse tab still has to fence the draft even if a stale startup view appeared.
+    if (headingBeforeContext !== "Browse openings") await click("Browse");
+    assert.equal(Boolean(button("Resume line draft")), false, "unverified profile cannot offer the old draft");
+    assert.equal(headingBeforeContext, "Browse openings", "startup never opens the old Library draft before verification");
+    holdContext = false;
+    await act(async () => confirmContext());
+    assert.equal(Boolean(button("Resume line draft")), false, "B cannot resume A's draft");
+    await playA3();
+    await click("Analyze position");
+    await click("Add to repertoire");
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+    assert.doesNotMatch(document.body.textContent, /belongs to another Tempo profile/);
+    assert.equal(session.get(legacyKey), JSON.stringify(aDraft), "B parking leaves the old A draft intact");
+    assert.equal(local.get(journalKey), JSON.stringify(pending));
+
+    const bForm = button("Save opening").closest("form");
+    const selectDestination = value => act(async () => {
+      const select = bForm.querySelector("select");
+      select.querySelector(`option[value="${value}"]`).selected = true;
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await selectDestination("saved/white");
+    await click("Find similar moves");
+    assert.deepEqual(similar, [{ dataset: "B", fen: "rnbqkbnr/pppppppp/8/8/8/P7/1PPPPPPP/RNBQKBNR b KQkq - 0 1",
+      repertoire_id: "saved", color: "white" }]);
+    assert.match(document.body.textContent, /profile changed/);
+    await selectDestination("new");
+    await submit("Save opening");
+    assert.equal(document.querySelector("h1").textContent, "Browse openings");
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].dataset, "B");
+    assert.deepEqual(deliveries[0].route.moves, ["a2a3"]);
+    assert.equal(session.get(legacyKey), JSON.stringify(aDraft));
+    assert.equal(local.get(journalKey), JSON.stringify(pending));
+
+    await act(async () => root.unmount());
+    dataset = "A";
+    await mount();
+    assert.equal(document.querySelector("h1").textContent, "Browse openings");
+    await click("Resume line draft");
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+    assert.ok(button("Retry save") && !button("Retry save").disabled, "only A can retry the exact original save");
+    assert.equal(session.has(legacyKey), false, "resuming A migrates its own legacy parked draft");
+    assert.deepEqual(JSON.parse(session.get(parkedA)).saveRequest, pending.saveRequest);
+    assert.equal(local.get(journalKey), JSON.stringify(pending));
+
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), pending.saveRequest);
+    assert.match(document.body.textContent, /Edit this line and try again\./);
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null);
+    await click("Undo");
+    await playA3();
+    assert.deepEqual(JSON.parse(session.get(parkedA)).moves, ["a2a3"]);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).moves, ["e2e4"]);
+    await click("Browse");
+    await click("Resume line draft");
+    assert.deepEqual(JSON.parse(session.get(parkedA)).moves, ["a2a3"], "Browse resumes the edited line after definite rejection");
+
+    await act(async () => root.unmount());
+    await mount();
+    await click("Resume line draft");
+    await submit("Save opening");
+    assert.equal(deliveries.at(-1).dataset, "A");
+    assert.notEqual(deliveries.at(-1).request, pending.saveRequest.request);
+    assert.deepEqual(deliveries.at(-1).route.moves, ["a2a3"], "reload keeps the edited line for the next delivery");
+
+    // The receipt may settle the journal before a tab writes new session state.
+    const replaced = { ...aDraft, replacementSaved: true, replacementEntry: null };
+    const replacementEntry = { command: { dataset: "A", request: "accepted-replacement" } };
+    const edited = { ...aDraft, name: "Edited suffix", moves: ["e2e4", "e7e5"], replacementSaved: false, replacementEntry };
+    local.set(journalKey, JSON.stringify(replaced));
+    session.set(legacyKey + ":last", "A");
+    session.set(parkedA, JSON.stringify({ ...edited, continuationId: "another-continuation" }));
+    await act(async () => root.unmount());
+    await mount();
+    await click("Resume line draft");
+    assert.deepEqual(JSON.parse(session.get(parkedA)).moves, aDraft.moves, "a different continuation cannot supply edits");
+
+    session.set(parkedA, JSON.stringify(edited));
+    await act(async () => root.unmount());
+    await mount();
+    await click("Resume line draft");
+    assert.match(document.body.textContent, /Reply replaced\. Your continuation is ready to save\./);
+    assert.equal(Boolean(button("Resume reply replacement")), false);
+    await submit("Save continuation");
+    assert.equal(deliveries.at(-1).name, "Edited suffix");
+    assert.deepEqual(deliveries.at(-1).route.moves, ["e2e4", "e7e5"]);
+
+    await openPatternEvidence();
+    switchAfterPatternGame = true;
+    const readsBeforeSwitch = repertoireReads.length;
+    const writesBeforeSwitch = deliveries.length;
+    await click("Add line");
+    await playA3();
+    assert.match(document.body.textContent, /belongs to another Tempo profile/);
+    assert.match(document.body.textContent, /A repertoire/);
+    assert.doesNotMatch(document.body.textContent, /B repertoire/);
+    assert.equal(repertoireReads.length, readsBeforeSwitch, "foreign Library cannot query destination choices");
+    assert.equal(button("Find similar moves").disabled, true);
+    assert.equal(button("Add line").disabled, true);
+    await act(async () => button("Add line").closest("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+    assert.equal(deliveries.length, writesBeforeSwitch, "the submit handler fences a foreign profile too");
+
+    dataset = "A";
+    switchAfterPatternGame = false;
+    await openPatternEvidence();
+    await click("Add line");
+    assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
+    await playA3();
+    dataset = "B";
+    await submit("Add line");
+    assert.equal(deliveries.at(-1).dataset, "A", "the endpoint sees the draft address even after Library verified A");
+    assert.match(document.body.textContent, /Return to the original Tempo profile/);
+    dataset = "A";
+    await submit("Add line");
+    assert.deepEqual(deliveries.at(-1), { dataset: "A", name: "", color: "white", start_at: 4,
+      route: { ...gameRoute, moves: [...gameRoute.moves, "a2a3"] }, destination: { kind: "existing", repertoire_id: "saved" } });
+
+    await openPatternEvidence();
+    await click("Replay game");
+    assert.equal(document.querySelector("h1").textContent, "Games");
+    assert.equal(Boolean(button("Review a game before importing")), true);
+    assert.deepEqual(feedbackRequests, [
+      { operation: "choices", dataset: "A" }, { operation: "opening review", dataset: "A" },
+    ]);
+    assert.match(document.body.textContent, /Opponent played an uncovered reply/);
+    await openComparison();
+    assert.deepEqual(feedbackRequests.at(-1), { operation: "comparison read", dataset: "A" });
+    assert.equal(feedbackRequests.length, 3);
+    dataset = "B";
+    await click("Compare game");
+    assert.deepEqual(feedbackRequests.at(-1), { operation: "comparison command", dataset: "A", revision: 7, generation: 4 });
+    assert.equal(feedbackRequests.length, 4, "typed mismatch never refreshes feedback against the new profile");
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.doesNotMatch(document.body.textContent, /Opponent played an uncovered reply/);
+    assert.equal(Boolean(button("Compare game")), false);
+    assert.equal(Boolean(button("Add line for Nf6")), false);
+    await click("Add line from board position");
+    assert.match(document.body.textContent, /belongs to another Tempo profile/, "Games replay keeps the same draft address");
+
+    dataset = "A";
+    for (const operation of ["choices", "opening review", "comparison read"]) {
+      staleFeedbackRead = operation;
+      const before = feedbackRequests.length;
+      await openPatternEvidence();
+      await click("Replay game");
+      if (operation === "comparison read") await openComparison();
+      assert.deepEqual(feedbackRequests.at(-1), { operation, dataset: "A" });
+      assert.equal(feedbackRequests.length - before, ["choices", "opening review", "comparison read"].indexOf(operation) + 1);
+      assert.match(document.body.textContent, /Tempo profile changed/);
+      assert.equal(Boolean(button("Compare game")), false);
+      assert.equal(Boolean(button("Add line from board position")), true);
+      const retired = feedbackRequests.length;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      assert.equal(feedbackRequests.length, retired, "retired feedback cannot refresh on visibility");
+    }
+
+    async function openLibrary() {
+      await click("Openings");
+      await click("Library");
+    }
+    await openLibrary();
+    assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
+    await click("Browse moves");
+    assert.deepEqual(savedLineReads, [{ expected: "A", after: null }]);
+    assert.match(document.body.textContent, /A saved line 0/);
+    dataset = "B";
+    await click("Load more");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99" });
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.doesNotMatch(document.body.textContent, /[AB] saved line 0/);
+    assert.equal(Boolean(button("Retry list")), false);
+
+    dataset = "A";
+    foreignSavedLinePage = true;
+    await openLibrary();
+    await click("Browse moves");
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.doesNotMatch(document.body.textContent, /Foreign saved line/);
+    foreignSavedLinePage = false;
+
+    const renameKey = "tempo-repertoire-rename:A";
+    const rename = { id: "saved", color: "white", command: {
+      dataset: "A", request: "a".repeat(32), revision: 1, name: "Accepted rename",
+    } };
+    dataset = "A";
+    local.set(renameKey, JSON.stringify(rename));
+    await openLibrary();
+    switchAfterRename = true;
+    await click("Retry rename");
+    assert.deepEqual(renameReads, ["A"]);
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.equal(local.has(renameKey), false, "accepted rename settles even when its presentation refresh is stale");
+    assert.equal(Boolean(button("Retry name refresh")), false);
+
+    dataset = "A";
+    switchAfterRename = false;
+    local.set(renameKey, JSON.stringify(rename));
+    await openLibrary();
+    await click("Retry rename");
+    assert.deepEqual(renameReads, ["A", "A"]);
+    assert.match(document.body.textContent, /Verified current name/);
+
+    const replacementDraft = { ...aDraft, destination: { id: "saved", color: "white", example_line: "A repertoire" },
+      possibleReplacement: true };
+    async function openReplacementDraft() {
+      await act(async () => {
+        local.set(journalKey, JSON.stringify(replacementDraft));
+        window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+      });
+      await click("Openings");
+      await click("Resume line draft");
+    }
+    async function openReplacement() {
+      await openReplacementDraft();
+      await click("Review reply replacement");
+      assert.equal(document.querySelector("h1").textContent, "Edit line");
+      await click("Confirm reply replacement");
+    }
+    for (const outcome of ["direct", "polled", "detached", "lost"]) {
+      replacementCase = outcome;
+      const before = replacementRequests.length;
+      await openReplacement();
+      assert.equal(replacementRequests.length, before + 1);
+      const command = replacementRequests.at(-1);
+      assert.equal(command.kind, "replace_reply");
+      assert.equal(command.dataset, "A");
+      if (outcome === "detached") {
+        await click("Openings");
+        await act(async () => resolveReplacement(Response.json({ code: "stale_opening_edit", error: "Reply changed." }, { status: 409 })));
+      } else if (outcome === "lost") {
+        assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry.command, command);
+        assert.match(document.body.textContent, /Reply lost/);
+        await click("Return to saved lines");
+        replacementCase = "polled";
+        await click("Resume reply replacement");
+        assert.deepEqual(replacementRequests.at(-1), command, "an uncertain delivery reuses the exact command");
+      }
+      assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null, `${outcome} definitive rejection clears the exact continuation command`);
+      if (outcome === "direct") {
+        await click("Return to saved lines");
+        assert.equal(Boolean(button("Resume reply replacement")), false);
+      }
+    }
+
+    replacementCase = "direct";
+    replacementCleanupFails = true;
+    await openReplacement();
+    assert.match(document.body.textContent, /could not clear the rejected reply replacement/);
+    const rejectedCommand = replacementRequests.at(-1);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry.command, rejectedCommand);
+    replacementCleanupFails = false;
+    await click("Return to saved lines");
+    await click("Resume reply replacement");
+    assert.deepEqual(replacementRequests.at(-1), rejectedCommand);
+    assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null);
+
+    replacementCase = "profile";
+    await openReplacement();
+    const mismatchedCommand = replacementRequests.at(-1);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry.command, mismatchedCommand);
+    assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A")).command, mismatchedCommand);
+
+    local.delete("tempo-line-edit:A");
+    local.delete("tempo-line-edit-status:A");
+    const lateDraft = { ...aDraft, continuationId: "late-save", destination: { id: "saved", color: "white", example_line: "A repertoire" } };
+    local.set(journalKey, JSON.stringify(lateDraft));
+    await click("Openings");
+    await click("Resume line draft");
+    const ambiguous = [
+      () => Response.json({}),
+      () => Response.json({ id: "line", repertoire: { id: "saved", color: "black" } }),
+      () => Response.json({ id: "line", repertoire: { id: "other", color: "white" } }),
+      () => Response.json({}, { status: 409 }),
+      () => new Response("missing JSON", { status: 422 }),
+      () => Response.json({ code: "opening_reply_conflict" }, { status: 409 }),
+      () => Response.json({ code: "opening_reply_conflict", error: "Conflict.", replies: { saved: 123 } }, { status: 409 }),
+      () => Response.json({ code: "invalid_opening_edit", error: 123 }, { status: 400 }),
+      () => Response.json({ code: "invalid_opening_save" }, { status: 400 }),
+      () => Response.json({ code: "invalid_opening_save", error: "Incomplete service reply." }, { status: 502 }),
+      () => Response.json({ code: "view_unavailable", error: "Could not check the save receipt yet." }, { status: 503 }),
+      () => Response.json({ code: "unexpected_problem", error: "Unknown rejection." }, { status: 422 }),
+      () => Response.json({ code: "other_opening_dataset", error: "Return to original profile." }, { status: 409 }),
+      () => { throw new TypeError("Save response lost"); },
+    ];
+    let lateCommand;
+    for (const reply of ambiguous) {
+      saveOpeningReply = reply;
+      await submit(lateCommand ? "Retry save" : "Add line");
+      lateCommand ??= deliveries.at(-1);
+      assert.deepEqual(deliveries.at(-1), lateCommand);
+      assert.deepEqual(JSON.parse(local.get(journalKey) ?? "null")?.saveRequest, lateCommand, "ambiguous response retains the exact browser add");
+      assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+      assert.equal(Boolean(button("Retry save")), true);
+    }
+
+    saveOpeningReply = () => new Promise(resolve => { resolveOpeningSave = resolve; });
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), lateCommand);
+    await openPatternEvidence();
+    const newerDraft = { ...lateDraft, name: "Newer parked line",
+      saveRequest: { ...lateCommand, request: "newer-request", name: "Newer parked line" } };
+    session.set(parkedA, JSON.stringify(newerDraft));
+    await act(async () => resolveOpeningSave(Response.json({ id: "late-accepted", repertoire: { id: "saved", color: "white" } })));
+    assert.equal(local.has(journalKey), false, "detached acceptance settles the exact durable command");
+    assert.equal(document.querySelector("h1").textContent, "Opening Patterns", "detached acceptance cannot navigate");
+    assert.equal(session.get(parkedA), JSON.stringify(newerDraft), "a newer parked request for the same continuation survives");
+
+    await click("Add line");
+    await playA3();
+    await submit("Add line");
+    assert.equal(deliveries.at(-1).request, undefined);
+    await click("Browse");
+    await click("Resume line draft");
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+    await act(async () => resolveOpeningSave(Response.json({ id: "late-ordinary", repertoire: { id: "saved", color: "white" } })));
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line", "late ordinary save cannot clear a newer draft view");
+    assert.equal(Boolean(button("Retry save")), true);
+    assert.equal(JSON.parse(session.get(parkedA)).saveRequest.request, "newer-request");
+
+    const beforeDetachedPrepare = deliveries.length;
+    const unsubmitted = { ...lateDraft, continuationId: "detach-before-delivery" };
+    local.set(journalKey, JSON.stringify(unsubmitted));
+    holdAnchor = true;
+    await click("Openings");
+    await click("Resume line draft");
+    await act(async () => {
+      const select = button("Add line").closest("form").querySelector("select");
+      select.querySelector('option[value="alternate/white"]').selected = true;
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await submit("Add line");
+    await openPatternEvidence();
+    holdAnchor = false;
+    await act(async () => resolveAnchor(Response.json({ kind: "branch", start_at: 0 })));
+    assert.equal(deliveries.length, beforeDetachedPrepare, "a detached anchor read cannot start delivery");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, undefined);
+    assert.equal(document.querySelector("h1").textContent, "Opening Patterns");
+
+    await click("Openings");
+    await click("Resume line draft");
+    holdContinuationWrite = true;
+    await submit("Add line");
+    await openPatternEvidence();
+    holdContinuationWrite = false;
+    await act(async () => releaseContinuationWrite());
+    assert.equal(deliveries.length, beforeDetachedPrepare, "detached retention leaves delivery for explicit recovery");
+    assert.equal(document.querySelector("h1").textContent, "Opening Patterns");
+    const detachedRequest = JSON.parse(local.get(journalKey)).saveRequest;
+    assert.equal(typeof detachedRequest.request, "string");
+    await click("Openings");
+    await click("Resume line draft");
+    saveOpeningReply = null;
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), detachedRequest);
+
+    async function holdBrowserRetry(continuationId) {
+      await act(async () => {
+        local.set(journalKey, JSON.stringify({ ...lateDraft, continuationId }));
+        window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+      });
+      await click("Openings");
+      await click("Resume line draft");
+      saveOpeningReply = () => Response.json({}, { status: 502 });
+      await submit("Add line");
+      const expected = deliveries.at(-1);
+      saveOpeningReply = () => new Promise(resolve => { resolveOpeningSave = resolve; });
+      await submit("Retry save");
+      assert.deepEqual(deliveries.at(-1), expected);
+    }
+    const confirmed = { id: "accepted-retry", repertoire: { id: "saved", color: "white" } };
+
+    await holdBrowserRetry("paused-in-saved-lines");
+    await click("Browse moves");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines");
+    await act(async () => resolveOpeningSave(Response.json(confirmed)));
+    assert.equal(local.has(journalKey), false);
+    assert.equal(document.querySelector("h1").textContent, "Openings", "a paused draft cannot redirect Library");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines", "the selected repertoire remains open");
+    assert.equal(Boolean(button("Resume line draft")), false);
+
+    await holdBrowserRetry("paused-then-resumed");
+    await click("Browse moves");
+    await click("Resume line draft");
+    await act(async () => resolveOpeningSave(Response.json(confirmed)));
+    assert.equal(document.querySelector("h1").textContent, "Openings", "returning to the draft does not regain its original presentation");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines");
+    assert.equal(Boolean(button("Retry save")), false);
+    assert.equal(Boolean(button("Add line")), false);
+
+    for (const accepted of [true, false]) {
+      await holdBrowserRetry(accepted ? "reopened-accepted" : "reopened-rejected");
+      await click("Browse");
+      await click("Resume line draft");
+      assert.ok(button("Retry save"), "the reopened editor initially holds the same unresolved command");
+      await act(async () => resolveOpeningSave(accepted ? Response.json(confirmed) :
+        Response.json({ code: "invalid_opening_edit", error: "Change this line." }, { status: 400 })));
+      assert.equal(Boolean(button("Retry save")), false, "matching settlement retires the reopened editor's pending controls");
+      if (accepted) {
+        assert.equal(local.has(journalKey), false);
+        assert.equal(document.querySelector("h1").textContent, "Openings");
+        assert.equal(Boolean(button("Add line")), false, "an accepted browser command cannot become an ordinary add");
+      } else {
+        assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null);
+        assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+        assert.equal(button("Undo").disabled, false);
+        assert.equal(button("Add line").disabled, false);
+        assert.match(document.body.textContent, /Change this line/);
+      }
+    }
+
+    replacementCase = "accepted";
+    for (const lock of ["continuation", "primary"]) {
+      const before = replacementRequests.length;
+      holdContinuationWrite = lock === "continuation";
+      holdLineEditWrite = lock === "primary";
+      await openReplacement();
+      assert.equal(replacementRequests.length, before, "the held lock precedes delivery");
+      await openPatternEvidence();
+      await click("Add line");
+      assert.match(document.body.textContent, /New line after Nf6/);
+      holdContinuationWrite = false;
+      holdLineEditWrite = false;
+      await act(async () => lock === "continuation" ? releaseContinuationWrite() : releaseLineEditWrite());
+      assert.equal(replacementRequests.length, before, `${lock} lock released after detachment cannot dispatch replacement`);
+      assert.match(document.body.textContent, /New line after Nf6/, "the new ordinary draft survives the old retention");
+      assert.equal(document.querySelector("h1").textContent, "Openings");
+      const exact = JSON.parse(local.get(journalKey)).replacementEntry.command;
+      assert.equal(exact.kind, "replace_reply");
+      await click("Openings");
+      await click("Resume line draft");
+      await click("Resume reply replacement");
+      assert.deepEqual(replacementRequests.at(-1), exact);
+      assert.equal(replacementRequests.length, before + 1);
+      assert.match(document.body.textContent, /Reply replaced/);
+    }
+    await openReplacement();
+    assert.match(document.body.textContent, /Reply replaced/, "an active confirmation still completes normally");
+
+    replacementCase = "detached";
+    await openReplacement();
+    await openPatternEvidence();
+    await click("Add line");
+    await act(async () => resolveReplacement(Response.json({ id: "detached-reply", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 })));
+    const acceptedReplacement = JSON.parse(local.get(journalKey));
+    assert.equal(acceptedReplacement.replacementEntry, null, "an observed detached acceptance settles the continuation");
+    assert.equal(acceptedReplacement.replacementSaved, true);
+    assert.match(document.body.textContent, /New line after Nf6/, "detached acceptance must leave the newer draft visible");
+
+    replacementCase = "malformed";
+    await openReplacement();
+    const exactMalformed = replacementRequests.at(-1);
+    assert.deepEqual(JSON.parse(local.get(journalKey))?.replacementEntry?.command, exactMalformed, "malformed direct reply retains the continuation");
+    assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A") ?? "null")?.command, exactMalformed, "malformed direct reply retains the primary journal");
+    for (const malformed of ["malformed-body", "malformed-status"]) {
+      replacementCase = malformed;
+      await click("Retry save");
+      assert.deepEqual(replacementRequests.at(-1), exactMalformed);
+      assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry.command, exactMalformed);
+      assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A")).command, exactMalformed);
+    }
+    replacementCase = "direct";
+    await click("Retry save");
+    assert.deepEqual(replacementRequests.at(-1), exactMalformed);
+    assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null, "typed 409 settles the exact retry");
+
+    await openReplacementDraft();
+    holdConflictRead = true;
+    await click("Review reply replacement");
+    await click("Browse moves");
+    holdConflictRead = false;
+    await act(async () => releaseConflictRead());
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line", "late preview cannot open Edit line from the shelf");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines");
+    assert.equal(conflictSignal.aborted, true, "shelf navigation cancels the disposable preview");
+
+    await openReplacementDraft();
+    holdConflictRead = true;
+    saveOpeningReply = () => Response.json({ code: "opening_reply_conflict", error: "Reply conflict.",
+      replies: { saved: "d4", proposed: "e4" } }, { status: 409 });
+    await submit("Add line");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "definite add rejection settles before optional preview");
+    await click("Browse moves");
+    holdConflictRead = false;
+    await act(async () => releaseConflictRead());
+    assert.equal(conflictSignal.aborted, true, "shelf navigation cancels the post-rejection preview");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines");
+    await click("Resume line draft");
+    await click("Review reply replacement");
+    assert.equal(document.querySelector("h1").textContent, "Edit line", "the current presentation can request a fresh preview");
+
+    for (const accepted of [true, false]) {
+      replacementCase = "detached";
+      await openReplacement();
+      await click("Browse");
+      await click("Resume line draft");
+      assert.ok(button("Resume reply replacement"), "the reopened draft initially shows the exact pending replacement");
+      assert.equal(button("Add line").disabled, true);
+      await act(async () => resolveReplacement(accepted
+        ? Response.json({ id: "late-replacement", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 })
+        : Response.json({ code: "stale_opening_edit", error: "Reply changed while this was open." }, { status: 409 })));
+      assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null);
+      assert.equal(Boolean(button("Resume reply replacement")), false, "the reopened draft retires controls for the exact terminal replacement");
+      assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+      const parked = JSON.parse(session.get(parkedA));
+      assert.equal(parked.replacementEntry, null);
+      assert.equal(Boolean(parked.replacementSaved), accepted);
+      assert.equal(button(accepted ? "Save continuation" : "Add line").disabled, false);
+      assert.match(document.body.textContent, accepted ? /Reply replaced/ : /Reply changed while this was open/);
+    }
+
+    replacementCase = "detached";
+    await openReplacement();
+    const priorReplacement = JSON.parse(local.get(journalKey));
+    await click("Browse");
+    const newerReplacement = { ...priorReplacement.replacementEntry,
+      command: { ...priorReplacement.replacementEntry.command, request: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" } };
+    await act(async () => {
+      local.set(journalKey, JSON.stringify({ ...priorReplacement, replacementEntry: newerReplacement }));
+      window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+    });
+    await click("Resume line draft");
+    await act(async () => resolveReplacement(Response.json({ id: "prior-replacement", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 })));
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry, newerReplacement, "a receipt cannot settle a different retained replacement");
+    assert.deepEqual(JSON.parse(session.get(parkedA)).replacementEntry, newerReplacement, "a receipt cannot settle a different parked replacement");
+    assert.equal(Boolean(button("Resume reply replacement")), true);
+
+    replacementCase = "wrong-scope-direct";
+    await openReplacement();
+    const directScopeCommand = replacementRequests.at(-1);
+    assert.equal(Object.hasOwn(directScopeCommand, "expectedRepertoire"), false, "receipt scope never changes the native command fingerprint");
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry?.command, directScopeCommand, "wrong-scope direct receipt keeps exact continuation");
+    assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A") ?? "null")?.expectedRepertoire, { id: "saved", color: "white" });
+    assert.match(document.body.textContent, /Save confirmation was incomplete/);
+    replacementCase = "wrong-color-direct";
+    await click("Retry save");
+    assert.deepEqual(replacementRequests.at(-1), directScopeCommand);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry?.command, directScopeCommand, "a same-ID wrong-color receipt is not accepted");
+    replacementCase = "accepted";
+    await click("Retry save");
+    assert.deepEqual(replacementRequests.at(-1), directScopeCommand);
+    assert.equal(JSON.parse(local.get(journalKey)).replacementSaved, true);
+
+    replacementCase = "wrong-scope-poll";
+    await openReplacement();
+    const pollScopeCommand = replacementRequests.at(-1);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry?.command, pollScopeCommand, "wrong-scope polled receipt keeps exact continuation");
+    assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A") ?? "null")?.expectedRepertoire, { id: "saved", color: "white" });
+    assert.match(document.body.textContent, /Could not check this save yet/);
+    replacementCase = "accepted-poll";
+    const sentBeforeRecovery = replacementRequests.length;
+    await click("Return to saved lines");
+    assert.equal(replacementRequests.length, sentBeforeRecovery, "a matching polled receipt resolves without another delivery");
+    assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null);
+    assert.equal(JSON.parse(local.get(journalKey)).replacementSaved, true);
+
+    async function openInvalidAdd(draft) {
+      await act(async () => {
+        local.set(journalKey, JSON.stringify(draft));
+        window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+      });
+      await click("Openings");
+      await click("Resume line draft");
+    }
+    function changeAddField(label, value) {
+      return act(async () => {
+        const control = [...document.querySelectorAll("form label")].find(element => element.textContent.startsWith(label)).querySelector("select");
+        assert.equal(control.disabled, false, label);
+        control.querySelector(`option[value="${value}"]`).selected = true;
+        control.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+    }
+    function acceptAdd(command) {
+      return Response.json({ id: "corrected-opening", repertoire: { id: command.destination.repertoire_id ?? "corrected-repertoire", color: command.color } });
+    }
+    await openInvalidAdd({ ...aDraft, continuationId: "invalid-practice-color" });
+    await changeAddField("Practice color", "black");
+    saveOpeningReply = command => command.color === "black"
+      ? Response.json({ code: "invalid_opening_save", error: "This line has no new moves for Black." }, { status: 400 })
+      : acceptAdd(command);
+    await submit("Save opening");
+    const invalidColor = deliveries.at(-1);
+    assert.equal(invalidColor.color, "black");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "typed wrong color releases the rejected request");
+    assert.deepEqual(JSON.parse(local.get(journalKey)).moves, ["e2e4"]);
+    assert.match(document.body.textContent, /no new moves for Black/);
+    assert.equal(Boolean(button("Retry save")), false);
+    await changeAddField("Practice color", "white");
+    await submit("Save opening");
+    assert.notEqual(deliveries.at(-1).request, invalidColor.request);
+    assert.equal(deliveries.at(-1).color, "white");
+    assert.deepEqual(deliveries.at(-1).route, invalidColor.route);
+    assert.equal(local.has(journalKey), false);
+
+    await openInvalidAdd({ ...aDraft, continuationId: "deleted-destination",
+      destination: { id: "deleted", color: "white", example_line: "Deleted A repertoire" } });
+    saveOpeningReply = command => command.destination.repertoire_id === "deleted"
+      ? Response.json({ code: "invalid_opening_save", error: "The destination repertoire no longer exists." }, { status: 400 })
+      : acceptAdd(command);
+    await submit("Add line");
+    const deletedDestination = deliveries.at(-1);
+    assert.deepEqual(deletedDestination.destination, { kind: "existing", repertoire_id: "deleted" });
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "typed deleted destination releases the rejected request");
+    assert.deepEqual(JSON.parse(local.get(journalKey)).moves, ["e2e4"]);
+    assert.match(document.body.textContent, /destination repertoire no longer exists/);
+    assert.equal(Boolean(button("Retry save")), false);
+    await changeAddField("Repertoire", "saved/white");
+    await submit("Add line");
+    assert.notEqual(deliveries.at(-1).request, deletedDestination.request);
+    assert.deepEqual(deliveries.at(-1).destination, { kind: "existing", repertoire_id: "saved" });
+    assert.deepEqual(deliveries.at(-1).route, deletedDestination.route);
+    assert.equal(local.has(journalKey), false);
+    assert.deepEqual(unexpected, []);
+  } finally {
+    if (root) await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});

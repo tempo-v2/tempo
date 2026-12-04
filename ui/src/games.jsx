@@ -42,7 +42,7 @@ function jobResult(job) {
 const gameLabel = row => `${row.white} vs ${row.black}`;
 const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
-export function Games({ jump, addOpening, settings, sounds, onOpeningPatterns }) {
+export function Games({ jump, addOpening, settings, sounds, openBoard, onOpeningPatterns }) {
   const [game, setGame] = useState(null);
   const [noteAddress, setNoteAddress] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
@@ -200,7 +200,7 @@ export function Games({ jump, addOpening, settings, sounds, onOpeningPatterns })
     if (variation) return;
     addOpening({
       fen: game.route.fen, moves: game.route.moves.slice(0, at), start_at: at,
-      color: game.learner_color, destination, uncoveredReply,
+      dataset: game.dataset, color: game.learner_color, destination, uncoveredReply,
     });
   }
   async function job(path, body) {
@@ -322,6 +322,7 @@ export function Games({ jump, addOpening, settings, sounds, onOpeningPatterns })
         <details ref={importDetails} onPointerDownCapture={preserveImportDisclosure}
           onFocusCapture={preserveImportDisclosure} onClickCapture={preserveImportDisclosure}>
           <summary>Import games</summary>
+          {openBoard && <p><button type="button" onClick={openBoard}>Review a game before importing</button></p>}
           {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
             <strong>{labels[provider]}</strong>
             <button disabled={busy} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>

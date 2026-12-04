@@ -13,6 +13,7 @@ mod db;
 mod drill;
 mod drill_routes;
 mod drill_signals;
+mod explorer_provider;
 mod full_line;
 mod full_line_store;
 mod game_departure;
@@ -31,12 +32,15 @@ mod learning;
 mod legacy;
 mod lichess_catalog;
 mod lichess_play;
+mod maia_model;
 mod maintenance_pacing;
 mod opening_book;
+mod opening_browser;
 mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
 mod opening_line;
+mod opening_maia;
 mod opening_patterns;
 mod study_marks;
 use opening_study as opening_session;
@@ -49,7 +53,6 @@ mod opening_replacement;
 mod opening_reply_edit;
 mod opening_reply_job;
 mod opening_variants;
-mod variant_authoring;
 mod optional_read;
 mod position_notes;
 mod private_web;
@@ -71,6 +74,7 @@ mod tactic_qualification;
 mod tactic_worker_protocol;
 mod tactic_worker_socket;
 mod uploads;
+mod variant_authoring;
 mod writer;
 
 use anyhow::{Context, Result, ensure};
@@ -249,6 +253,16 @@ impl IntoResponse for ApiError {
             };
             return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
         }
+        if let Some(error) = self
+            .0
+            .downcast_ref::<db::interactive::opening_authoring::InvalidSave>()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code":"invalid_opening_save","error":error.to_string()})),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<opening_edit::Rejected>() {
             let (status, code) = match error {
                 opening_edit::Rejected::OtherDataset => {
@@ -359,6 +373,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<explorer_provider::ProfileChanged>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"explorer_profile_changed", "error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<optional_read::Unavailable>() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -464,10 +485,29 @@ struct Page {
 
 #[derive(Deserialize)]
 struct SaveOpening {
+    dataset: Option<String>,
+    request: Option<String>,
     #[serde(flatten)]
     opening: catalog::OpeningInput,
     source_opening: Option<String>,
     destination: Option<catalog::OpeningDestination>,
+}
+
+impl SaveOpening {
+    fn identity(&self) -> Result<Option<db::interactive::opening_authoring::SaveIdentity>> {
+        self.request
+            .as_deref()
+            .map(|request| {
+                db::interactive::opening_authoring::SaveIdentity::new(
+                    self.dataset.as_deref().unwrap_or(""),
+                    request,
+                    &self.opening,
+                    self.destination.as_ref(),
+                    self.source_opening.as_deref(),
+                )
+            })
+            .transpose()
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -478,6 +518,18 @@ struct RepertoirePage {
     after: String,
     #[serde(default)]
     color: String,
+}
+
+#[derive(Deserialize)]
+struct RepertoireNameQuery {
+    dataset: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RepertoireLinesPage {
+    dataset: String,
+    #[serde(default)]
+    after: String,
 }
 
 async fn repertoires(
@@ -508,16 +560,17 @@ async fn repertoires(
 async fn repertoire(
     State(api): State<application::Repertoire>,
     UrlPath((id, color)): UrlPath<(String, String)>,
+    Query(query): Query<RepertoireNameQuery>,
 ) -> ViewResult {
-    api.repertoire(id, color).await
+    api.repertoire(id, color, query.dataset).await
 }
 
 async fn repertoire_lines(
     State(api): State<application::RepertoireLines>,
     UrlPath((id, color)): UrlPath<(String, String)>,
-    Query(page): Query<Page>,
+    Query(page): Query<RepertoireLinesPage>,
 ) -> ViewResult {
-    api.lines(id, color, page).await
+    api.lines(id, color, page.dataset, page.after).await
 }
 
 async fn rename_repertoire(
@@ -1441,6 +1494,20 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     .await
 }
 
+fn registered_explorer(
+    database: &Path,
+    connection: &rusqlite::Connection,
+) -> Result<explorer_provider::Endpoint> {
+    let dataset = db::dataset(connection)?;
+    let endpoint = explorer_provider::Endpoint::new(database.to_owned(), &dataset)?;
+    ensure!(
+        db::opened_file_is_current(connection)?,
+        "The registered database file changed during Lichess Explorer setup"
+    );
+    endpoint.verify_registration()?;
+    Ok(endpoint)
+}
+
 async fn serve_on(
     db: PathBuf,
     listener: tokio::net::TcpListener,
@@ -1469,6 +1536,13 @@ async fn serve_on(
     // Fence the previous worker before any schema or data writes.
     let database_lock = lock_database(&db)?;
     let connection = Database::init(&db)?;
+    let explorer = match registered_explorer(&db, &connection) {
+        Ok(endpoint) => Some(endpoint),
+        Err(error) => {
+            eprintln!("Lichess Explorer unavailable: {error:#}");
+            None
+        }
+    };
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let (writer, writer_thread) =
         writer::Writer::start_joinable(connection, Some(database_lock), shutdown.subscribe())?;
@@ -1534,6 +1608,7 @@ async fn serve_on(
             }
         };
     let (runtime, tactic_handoff) = Runtime::new(db, writer.clone(), staging)
+        .with_explorer(explorer)
         .with_opening_patterns(patterns_wake)
         .with_opening_reply_worker(edit_wake.clone())
         .with_workers(shutdown.clone());
@@ -1825,12 +1900,30 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/study/answer", post(answer))
         .route("/api/study/opening-line", post(opening_line_command))
         .route("/api/coverage", post(http_analysis::start_coverage))
-        .route("/api/coverage/variants", post(http_analysis::create_variant))
-        .route("/api/coverage/variants/{base}/{color}", get(http_analysis::list_variants))
-        .route("/api/coverage/variants/{variant}", get(http_analysis::list_variant_replacements))
-        .route("/api/coverage/variants/preview", post(http_analysis::preview_variant).layer(DefaultBodyLimit::max(128 * 1024)))
-        .route("/api/coverage/variants/compare", post(http_analysis::compare_variant).layer(DefaultBodyLimit::max(128 * 1024)))
-        .route("/api/coverage/variants/save", post(http_analysis::save_variant).layer(DefaultBodyLimit::max(128 * 1024)))
+        .route(
+            "/api/coverage/variants",
+            post(http_analysis::create_variant),
+        )
+        .route(
+            "/api/coverage/variants/{base}/{color}",
+            get(http_analysis::list_variants),
+        )
+        .route(
+            "/api/coverage/variants/{variant}",
+            get(http_analysis::list_variant_replacements),
+        )
+        .route(
+            "/api/coverage/variants/preview",
+            post(http_analysis::preview_variant).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/api/coverage/variants/compare",
+            post(http_analysis::compare_variant).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/api/coverage/variants/save",
+            post(http_analysis::save_variant).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route("/api/coverage/{id}", get(http_analysis::coverage_report))
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
         .route(
@@ -1863,6 +1956,32 @@ fn browser_routes(app: &App) -> Router<App> {
             get(http_analysis::gap_save_progress),
         )
         .route("/api/openings", post(save_opening))
+        .route(
+            "/api/openings/maia",
+            post(http_analysis::opening_maia).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/openings/explorer",
+            post(http_analysis::explorer_moves).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/settings/lichess-explorer",
+            get(http_analysis::explorer_connection)
+                .post(http_analysis::save_explorer_connection)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/openings/browse",
+            post(http_analysis::opening_book).layer(DefaultBodyLimit::max(24 * 1024)),
+        )
+        .route(
+            "/api/openings/browse/anchor",
+            post(http_analysis::opening_anchor).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/openings/browse/conflict",
+            post(http_analysis::opening_conflict).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route(
             "/api/openings/edit",
             get(opening_for_edit)
@@ -2145,12 +2264,15 @@ async fn main() -> Result<()> {
             let id = match kind.as_str() {
                 "opening" => {
                     let request: SaveOpening = serde_json::from_reader(input)?;
+                    let identity = request.identity()?;
                     let plan = catalog::prepare_opening(&request.opening)?;
                     db::interactive::opening_authoring::apply_in_destination(
                         &mut database,
                         &plan,
                         request.destination.as_ref(),
                         request.source_opening.as_deref(),
+                        request.dataset.as_deref(),
+                        identity.as_ref(),
                         false,
                     )?
                     .id
@@ -2195,6 +2317,116 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[test]
+    fn explorer_setup_requires_the_registered_database_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let database = root.join("active.sqlite3");
+        let original = Database::init(&database)?;
+        // Keep the old connection open for the race without carrying its WAL
+        // contents into the later independent check of the replacement.
+        original.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let original_dataset = db::dataset(&original)?;
+        assert!(registered_explorer(&database, &original).is_ok());
+
+        let replacement = root.join("replacement.sqlite3");
+        let replaced_dataset = db::dataset(&Database::init(&replacement)?)?;
+        assert_ne!(original_dataset, replaced_dataset);
+        std::fs::rename(replacement, &database)?;
+
+        // The connection still supplies A's metadata while the filename now
+        // addresses B's inode, as in a replacement during service setup.
+        assert_eq!(db::dataset(&original)?, original_dataset);
+        let rejected = registered_explorer(&database, &original);
+        assert!(
+            rejected.is_err(),
+            "Explorer setup must reject a split registration"
+        );
+        assert!(!root.join(".tempo-lichess-explorer").exists());
+        drop(original);
+        let current = Database::init(&database)?;
+        assert_eq!(db::dataset(&current)?, replaced_dataset);
+        assert!(registered_explorer(&database, &current).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn similar_moves_checks_dataset_before_reading_the_repertoire() -> Result<()> {
+        use axum::{
+            body::{Body, to_bytes},
+            handler::Handler,
+        };
+        let root = tempfile::tempdir()?;
+        let first = Database::init(&root.path().join("first.sqlite3"))?;
+        let stale_dataset = db::dataset(&first)?;
+        let second_path = root.path().join("second.sqlite3");
+        let second = Database::init(&second_path)?;
+        let dataset = db::dataset(&second)?;
+        assert_ne!(stale_dataset, dataset);
+        let _ = catalog::save_opening(
+            &second,
+            &catalog::OpeningInput {
+                name: "Saved line".into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into()],
+                },
+                start_at: 0,
+            },
+            None,
+        )?;
+        let repertoire = catalog::repertoires_for_color(&second, "white", "")?
+            .pop()
+            .context("missing fixture repertoire")?;
+        let app = Arc::new(Runtime::new(
+            second_path,
+            writer::Writer::start(second, None)?,
+            None,
+        ));
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let post = |body: Value| {
+            let request = Request::post("/api/openings/similar-moves")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            Handler::call(http_analysis::browse_similar_moves, request, app.clone())
+        };
+        assert_eq!(
+            post(json!({"fen":fen,"repertoire_id":repertoire.id,"color":"white"}))
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let stale = post(
+            json!({"dataset":stale_dataset,"fen":fen,"repertoire_id":"missing","color":"white"}),
+        )
+        .await;
+        assert_eq!(
+            stale.status(),
+            StatusCode::OK,
+            "Similar must reject a stale dataset before looking up the missing repertoire"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&to_bytes(stale.into_body(), 1024).await?)?,
+            json!({"status":"dataset_changed"})
+        );
+        let missing =
+            post(json!({"dataset":dataset,"fen":fen,"repertoire_id":"missing","color":"white"}))
+                .await;
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        let valid = post(
+            json!({"dataset":dataset,"fen":fen,"repertoire_id":repertoire.id,"color":"white"}),
+        )
+        .await;
+        assert_eq!(valid.status(), StatusCode::OK);
+        let result: Value = serde_json::from_slice(&to_bytes(valid.into_body(), 16 * 1024).await?)?;
+        assert_eq!(result["basis"]["dataset"], dataset);
+        assert_eq!(result["status"], "ranked");
+        assert_eq!(result["moves"][0]["first_move"], "e2e4");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn study_preparation_start_failure_leaves_health_and_context_available() -> Result<()> {
@@ -2335,6 +2567,264 @@ mod preview_tests {
         let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
         result?;
         stopped
+    }
+
+    #[tokio::test]
+    async fn library_repertoire_reads_reject_a_stale_dataset() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stale_dataset = db::dataset(&Database::init(&root.path().join("previous.sqlite3"))?)?;
+        let database = root.path().join("active.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        assert_ne!(dataset, stale_dataset);
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Active repertoire".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let writer = writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(database, writer, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let endpoint =
+                format!("http://127.0.0.1:{port}/api/openings/repertoires/{repertoire}/white");
+            let lines = format!("{endpoint}/lines");
+            let mut observed = Vec::new();
+            for response in [
+                client
+                    .get(&endpoint)
+                    .query(&[("dataset", &stale_dataset)])
+                    .send()
+                    .await?,
+                client
+                    .get(&lines)
+                    .query(&[("dataset", &stale_dataset)])
+                    .send()
+                    .await?,
+                client
+                    .get(&lines)
+                    .query(&[("dataset", &stale_dataset), ("after", &repertoire)])
+                    .send()
+                    .await?,
+            ] {
+                let status = response.status();
+                let payload: Value = response.json().await?;
+                observed.push((status, payload["code"].clone()));
+            }
+            assert_eq!(
+                observed,
+                vec![(StatusCode::CONFLICT, json!("stale_dataset")); 3],
+                "stale Library reads must stop before loading a name or checking a lines cursor"
+            );
+
+            let gaps: Value = client
+                .get(&endpoint)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let name: Value = client
+                .get(&endpoint)
+                .query(&[("dataset", &dataset)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(name["id"], repertoire);
+            assert_eq!(gaps, name);
+            assert_eq!(
+                client.get(&lines).send().await?.status(),
+                StatusCode::BAD_REQUEST
+            );
+            let page: Value = client
+                .get(&lines)
+                .query(&[("dataset", &dataset)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(page.as_array().unwrap().len(), 1);
+            assert_eq!(page[0]["id"], repertoire);
+            assert_eq!(page[0]["dataset"], dataset);
+            let tail: Value = client
+                .get(&lines)
+                .query(&[("dataset", &dataset), ("after", &repertoire)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(tail, json!([]));
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn browser_opening_save_rejects_invalid_input_and_recovers_accepted_receipts()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("opening-save.sqlite3");
+        let db = Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Saved repertoire".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let writer = writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(path.clone(), writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let url = format!("http://127.0.0.1:{port}/api/openings");
+            let post = |body: &Value| client.post(&url).json(body).send();
+            let payload = |request: &str, name: &str, color: &str, moves: &[&str], target: &str| {
+                json!({"dataset":dataset,"request":request,"name":name,"color":color,
+                    "route":{"fen":"","moves":moves},"start_at":0,
+                    "destination":{"kind":"existing","repertoire_id":target}})
+            };
+            let wrong_side = payload(
+                "88077437-550b-4477-a0db-fb2019850cd1",
+                "Wrong side",
+                "black",
+                &["e2e4"],
+                &repertoire,
+            );
+            let blank_name = payload(
+                "88077437-550b-4477-a0db-fb2019850cd2",
+                " \t",
+                "white",
+                &["e2e4"],
+                &repertoire,
+            );
+            let missing = payload(
+                "88077437-550b-4477-a0db-fb2019850cd3",
+                "New continuation",
+                "white",
+                &["e2e4", "e7e5", "g1f3"],
+                "missing",
+            );
+            let reader = Database::read(&path)?;
+            let counts = || {
+                reader.query_row(
+                    "SELECT (SELECT count(*) FROM openings), (SELECT count(*) FROM cards),
+                        (SELECT count(*) FROM gap_save_receipt)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+            };
+            let baseline = counts()?;
+            let mut rejections = Vec::new();
+            for input in [&wrong_side, &blank_name, &missing] {
+                let response = post(input).await?;
+                let status = response.status();
+                let failure: Value = response.json().await?;
+                assert!(
+                    !failure["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                );
+                rejections.push((status, failure["code"].clone()));
+            }
+            assert_eq!(
+                (rejections, counts()?),
+                (
+                    vec![(StatusCode::BAD_REQUEST, json!("invalid_opening_save")); 3],
+                    baseline
+                ),
+                "definitive opening Save rejections must be typed and leave no effects"
+            );
+
+            let mut corrected = missing;
+            corrected["destination"]["repertoire_id"] = json!(repertoire);
+            writer
+                .submit(false, |db| {
+                    db.execute_batch(
+                        "CREATE TRIGGER fail_browser_receipt BEFORE INSERT ON gap_save_receipt
+                     BEGIN SELECT RAISE(ABORT, 'injected browser receipt failure'); END;",
+                    )?;
+                    Ok(())
+                })?
+                .wait()
+                .await?;
+            let storage = post(&corrected).await?;
+            assert_eq!(storage.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(storage.json::<Value>().await?.get("code").is_none());
+            assert_eq!(counts()?, baseline);
+            writer
+                .submit(false, |db| {
+                    db.execute_batch("DROP TRIGGER fail_browser_receipt")?;
+                    Ok(())
+                })?
+                .wait()
+                .await?;
+
+            let _lookup = optional_read::Reader::OpeningBrowserSaveReceipt
+                .slot()
+                .try_acquire()?;
+            let uncertain = post(&wrong_side).await?;
+            assert_eq!(uncertain.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(uncertain.json::<Value>().await?["code"], "view_unavailable");
+            assert_eq!(counts()?, baseline);
+            let accepted: Value = post(&corrected).await?.error_for_status()?.json().await?;
+            assert_eq!(accepted["repertoire"]["id"], repertoire);
+            let effects = counts()?;
+            assert_eq!(effects.0, baseline.0 + 1);
+            assert_eq!(effects.1, baseline.1 + 1);
+            assert_eq!(effects.2, baseline.2 + 1);
+            writer
+                .submit(false, move |db| {
+                    assert_eq!(db.execute(
+                    "DELETE FROM repertoire_choices WHERE repertoire_id=?1 AND color='white'",
+                    [repertoire],
+                )?, 1);
+                    Ok(())
+                })?
+                .wait()
+                .await?;
+            let replayed: Value = post(&corrected).await?.error_for_status()?.json().await?;
+            assert_eq!(replayed, accepted);
+            assert_eq!(counts()?, effects);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        result
     }
 
     // These HTTP tests share the process-wide preview permit.
@@ -2972,6 +3462,7 @@ mod preview_tests {
             anyhow::bail!("fixture game was not archived");
         };
         let revision = catalog::authored_reply_revision(&database_connection, &repertoire)?;
+        let dataset = db::dataset(&database_connection)?;
         let writer = writer::Writer::start(database_connection, None)?;
         let (ready, worker) = tokio::sync::watch::channel(false);
         let app = Arc::new(
@@ -2993,7 +3484,7 @@ mod preview_tests {
             let post = |route: &str, body| http.post(format!("{origin}{route}")).json(&body).send();
             let sync = || json!({"provider":"lichess","operation":"new"});
             let feedback_route = format!("games/archive/{game}/feedback/{repertoire}");
-            let feedback = || json!({"revision":revision});
+            let feedback = || json!({"dataset":dataset,"revision":revision});
             let unavailable = async |response: reqwest::Response| -> Result<()> {
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(
@@ -3062,6 +3553,103 @@ mod preview_tests {
             }
             assert_eq!(jobs()?, 2);
             Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn game_feedback_rejects_stale_datasets_before_reads_and_admission() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stale_dataset = db::dataset(&Database::init(&root.path().join("previous.sqlite3"))?)?;
+        let database = root.path().join("active.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        assert_ne!(dataset, stale_dataset);
+        let repertoire = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Fixture","color":"white",
+                "route":{"fen":"","moves":["e2e4","e7e5","g1f3"]}
+            }))?,
+            None,
+        )?;
+        let revision = catalog::authored_reply_revision(&db, &repertoire)?;
+        let pgn =
+            "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n\n1. e4 e5 1/2-1/2";
+        let archived = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+            anyhow::bail!("fixture game was not archived");
+        };
+        let writer = writer::Writer::start(db, None)?;
+        let (_ready, worker) = tokio::sync::watch::channel(true);
+        let app = Arc::new(Runtime::new(database.clone(), writer, None).with_games_worker(worker));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let archive = format!("http://127.0.0.1:{port}/api/games/archive/{game}");
+            let choices = format!("{archive}/repertoires");
+            let opening = format!("{archive}/opening-review/{repertoire}");
+            let comparison = format!("{archive}/feedback/{repertoire}");
+            let get = |route: &str, dataset: &str| {
+                client.get(route).query(&[("dataset", dataset)]).send()
+            };
+            let post = |dataset: &str| {
+                client
+                    .post(&comparison)
+                    .json(&json!({"dataset":dataset,"revision":revision}))
+                    .send()
+            };
+            let reader = Database::read(&database)?;
+            let jobs = || {
+                reader.query_row(
+                    "SELECT count(*) FROM jobs WHERE operation='compare_game'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            };
+            let mut stale = Vec::new();
+            for response in [
+                get(&choices, &stale_dataset).await?,
+                get(&opening, &stale_dataset).await?,
+                get(&comparison, &stale_dataset).await?,
+                post(&stale_dataset).await?,
+            ] {
+                let status = response.status();
+                let reply: Value = response.json().await?;
+                stale.push((status, reply["code"].clone()));
+            }
+            assert_eq!(
+                (stale, jobs()?),
+                (vec![(StatusCode::CONFLICT, json!("stale_dataset")); 4], 0),
+                "stale replay must not read active feedback or admit a comparison"
+            );
+            for route in [&choices, &opening, &comparison] {
+                assert_eq!(
+                    client.get(route).send().await?.status(),
+                    StatusCode::BAD_REQUEST
+                );
+                assert_eq!(get(route, &dataset).await?.status(), StatusCode::OK);
+            }
+            assert_eq!(
+                client
+                    .post(&comparison)
+                    .json(&json!({"revision":revision}))
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            assert_eq!(jobs()?, 0);
+            assert_eq!(post(&dataset).await?.status(), StatusCode::OK);
+            assert_eq!(jobs()?, 1);
+            Ok::<_, anyhow::Error>(())
         }
         .await;
         server.abort();

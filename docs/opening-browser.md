@@ -1,0 +1,130 @@
+# Opening browser and manual analysis
+
+Openings starts on a playable standard-position board with optional algebraic
+move entry, even while the profile check is pending or unavailable. The browser
+keeps the game and the working analysis line separately. After application
+context verifies the dataset, an untouched board may restore the matching
+session. Moves, resets, board options and in-progress notation entered during
+the wait take precedence. Before verification, the browser reads and writes no
+saved board state and makes no repertoire lookups. The repertoire filter uses
+the exact canonical move order from the standard root. A pinned repertoire identifies
+the earliest uncovered move and the saved continuations at that point. An
+exhausted saved line has its own message. Linked variants and other starting
+positions remain available through their existing workflows.
+
+## Read operations
+
+The browser reads application context for dataset identity. The Openings
+Catalog owns the addressed repertoire, published route membership, and exact
+reply facts. The book query accepts the active dataset, up to 1,024 canonical
+moves, and a repertoire address or a repertoire page cursor. It checks one
+indexed page of up to 50 repertoire choices. Matching rows use an indexed
+prefix range. A selected repertoire supplies up to 20 line previews and one
+cursor tied to the addressed revision. The indexed lower bound follows the
+cursor even when multiple lines share one path. A newer revision restarts the
+page. A learner departure is described as a missed move only when the
+repertoire has a prepared continuation at that position.
+
+Changing the draft destination uses a separate addressed anchor read that
+needs only prefix membership and legal move order. A rejected save can request
+a conflict witness. That operation walks the proposed authoring suffix,
+checks indexed learner replies, and seeks by the first conflicting card in
+published line membership. It verifies up to 64 candidate routes, each capped
+at 16 KiB and the canonical move limit. A witness identifies a line, current
+revision and exact replacement ply. Work limits or an unavailable witness
+leave the rejected save and draft available for review.
+
+Each read has a dedicated physical reader, no queue, a 250 ms whole-operation
+deadline, two million SQLite steps, and a 2 MiB serialized reply limit. Browser
+request bodies are capped at 24 KiB for book pages and 16 KiB for anchors
+and conflict queries. The browser coalesces book reads and applies a reply
+only to its originating dataset, route, and repertoire. It refreshes on mount,
+visibility return or Retry, with no polling. The book lookup reads only
+dataset and published repertoire facts. It does not need game import, PGN
+interpretation, Learning, Queue, Stockfish, Maia or Lichess.
+
+## Optional analysis
+
+The visible analysis view reuses the Stockfish and similarity endpoints and
+their existing independent limits. Similar moves are addressed by verified
+dataset, repertoire and practice color. The read transaction checks the
+dataset before reading any repertoire or authored replies. Scores use White's
+perspective. Maia probabilities use
+the existing verified 1500 profile and the configured recent history. Maia
+owns its published distribution format and model admission. An absent saved
+distribution may use one isolated process with immediate admission, the
+existing shared physical model lock, an eight-second deadline, and a 16 KiB
+response cap. The preview process reads model files and publishes no cache or
+Tempo content. It retains its local slot through termination and reap.
+
+Lichess rated games use one optional credential per dataset and canonical
+database address, saved through Settings. A fresh, uncached status reports
+whether a token is saved and carries an opaque identity for the active profile.
+The adapter derives that identity
+from the service instance serving the registered database and the addressed
+database file identity. A service restart or database replacement invalidates it.
+Save and Remove carry the observed identity. The adapter rejects stale commands
+before touching credential storage. Settings retains the draft and requires a
+status reload before a new write. The host reads the dataset identity from
+the already-open registered database during service setup. SQLite verifies
+the registration still addresses its open file between two guarded file
+identity checks. A disagreement leaves Explorer unavailable. A mode-0600
+credential file in the private reserved `.tempo-lichess-explorer` directory
+beside the database is named from that dataset identity and the full
+canonical database address. A restarted service retains the credential for
+the same dataset at the same address after an atomic migration or restore.
+A different dataset at that address starts without a credential. A running
+adapter becomes unavailable if its registered database file is replaced.
+A database inside that directory or a redirected, linked, or
+foreign credential entry makes the adapter unavailable. Saving and removal
+touch only an entry the adapter owns. The adapter sends up to 256 credential
+bytes only to the fixed HTTPS Lichess endpoint. Rated requests require the
+board's verified dataset and position. The adapter returns a dataset change
+before admission, credential access or external dispatch when the verified
+dataset differs from its registration. The rated adapter admits one
+request, uses a five-second deadline and a 64 KiB response cap, validates
+legal moves and counts, and observes rate-limit backoff. Masters uses the existing
+independent anonymous browser adapter. Each shows sample size and
+win/draw/loss for the selected practice side. Browser requests cancel on
+position change, hide or unmount. An unavailable source leaves the other
+sources, board and authoring controls available.
+
+## Authoring and recovery
+
+The handoff provides the chosen complete route and exact continuation start
+to the existing Openings form. An addressed draft from Browse, Games or
+Opening Patterns carries its original dataset. The Library destination page
+checks that dataset in the same read snapshot before looking up repertoires.
+Saved-line navigation and retained rename refresh also check the dataset in
+their own read snapshot before loading Catalog facts.
+The save checks the draft dataset in the writer transaction before opening
+publication. A conflicting learner reply uses the existing
+revision-checked replacement command. Confirmation is fixed to the proposed
+move. The browser retains the original continuation and exact replacement
+request per dataset before delivery. Leaving the originating view cancels
+its conflict preview. Leaving before delivery keeps a retained command
+available for explicit resume. A replacement receipt must match the original
+repertoire and practice color. Its outcome reaches the reopened form for
+that command. The remaining line is a separate explicit save. Openings can
+recover a retained in-flight draft after the original tab closes. Browse offers only
+drafts for the dataset verified by application context. A session draft can
+open Browse on reload. The Library editor opens after the user resumes a
+matching draft. Session draft saves and cleanup affect only that dataset.
+Pending commands resume with their original payload. Once the journal settles
+the command, Browse resumes edits saved in that tab for the same dataset and
+continuation, keeping the journal's replacement outcome.
+
+The browser retains the exact add command, including its resolved anchor,
+before delivery. Browser commands carry a dataset and UUID through the ordinary
+authoring entry point. The Store checks the exact versioned acceptance receipt
+before applying freshness or Catalog effects and records it in the same
+transaction as publication. One receipt write counts toward the existing
+128-write limit. An accepted retry returns its original result even if
+a later edit archived the line. A changed payload using the same UUID is
+rejected. The browser requires the saved line and repertoire from the accepted
+response before it clears the exact request. An incomplete response preserves
+the frozen request for retry. A typed authoring rejection releases that exact
+request so the user can correct the draft. A reopened form drops its pending
+controls when its exact request settles. A result received after leaving
+the form leaves the active view in place. Existing no-request callers continue
+to use the existing line authoring contract.

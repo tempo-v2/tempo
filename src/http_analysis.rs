@@ -4,6 +4,8 @@ use anyhow::Result;
 use axum::{
     Json,
     extract::{Path, State},
+    http::header::CACHE_CONTROL,
+    response::{IntoResponse, Response},
 };
 
 pub(super) async fn coverage_report(
@@ -177,4 +179,54 @@ pub(super) async fn list_variant_replacements(
     Path(variant): Path<String>,
 ) -> ViewResult {
     app.call(variant).await
+}
+
+pub(super) async fn opening_book(
+    State(app): State<application::OpeningBrowser>,
+    Json(input): Json<crate::opening_browser::Input>,
+) -> ViewResult {
+    app.book(input).await
+}
+
+pub(super) async fn opening_conflict(
+    State(app): State<application::OpeningBrowser>,
+    Json(input): Json<crate::opening_browser::ConflictInput>,
+) -> ViewResult {
+    app.conflict(input).await
+}
+
+pub(super) async fn opening_maia(
+    Json(input): Json<crate::chess::Route>,
+) -> Result<Json<crate::opening_maia::View>, ApiError> {
+    crate::opening_maia::read(input)
+        .await
+        .map(Json)
+        .map_err(ApiError)
+}
+
+pub(super) async fn explorer_moves(
+    State(app): State<application::ExplorerProvider>,
+    Json(input): Json<crate::explorer_provider::Query>,
+) -> Result<Json<crate::explorer_provider::View>, ApiError> {
+    app.moves(input).await
+}
+
+pub(super) async fn explorer_connection(
+    State(app): State<application::ExplorerProvider>,
+) -> Result<Response, ApiError> {
+    Ok(([(CACHE_CONTROL, "no-store")], app.connection(None).await?).into_response())
+}
+
+pub(super) async fn save_explorer_connection(
+    State(app): State<application::ExplorerProvider>,
+    Json(command): Json<crate::explorer_provider::ConnectionCommand>,
+) -> Result<Json<crate::explorer_provider::ConnectionStatus>, ApiError> {
+    app.connection(Some(command)).await
+}
+
+pub(super) async fn opening_anchor(
+    State(app): State<application::OpeningBrowser>,
+    Json(input): Json<crate::opening_browser::AnchorInput>,
+) -> ViewResult {
+    app.anchor(input).await
 }

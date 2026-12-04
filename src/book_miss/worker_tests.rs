@@ -148,14 +148,15 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
             .and_then(|entry| entry["id"].as_str())
             .context("Imported game is missing")?;
         let feedback = format!("games/archive/{game}/feedback/{repertoire}");
-        let current = get(&feedback).await?;
+        let feedback_status = format!("{feedback}?dataset={dataset}");
+        let current = get(&feedback_status).await?;
         post(
             &feedback,
-            json!({"revision":current["revision"], "generation":current["generation"]}),
+            json!({"dataset":dataset, "revision":current["revision"], "generation":current["generation"]}),
         )
         .await?;
         until_ready(async || {
-            let state = get(&feedback).await?;
+            let state = get(&feedback_status).await?;
             Ok(state["current"] == true && state["report"].is_object())
         })
         .await

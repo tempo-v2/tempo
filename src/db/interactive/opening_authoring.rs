@@ -88,29 +88,119 @@ pub(crate) fn save_opening(
     apply_opening(db, &catalog::prepare_opening(input)?, repertoire, false)
 }
 
+#[derive(Clone)]
+pub(crate) struct SaveIdentity {
+    dataset: String,
+    key: String,
+    fingerprint: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct InvalidSave(pub(crate) String);
+
+impl std::fmt::Display for InvalidSave {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidSave {}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SaveReceipt {
+    fingerprint: String,
+    result: SavedOpening,
+}
+
+impl SaveIdentity {
+    pub(crate) fn new(
+        dataset: &str,
+        request: &str,
+        opening: &catalog::OpeningInput,
+        destination: Option<&OpeningDestination>,
+        source: Option<&str>,
+    ) -> Result<Self> {
+        use crate::opening_edit::Rejected;
+        ensure!(
+            !dataset.is_empty()
+                && dataset.len() <= 64
+                && request.len() == 36
+                && request.bytes().enumerate().all(|(index, byte)| {
+                    if matches!(index, 8 | 13 | 18 | 23) {
+                        byte == b'-'
+                    } else {
+                        byte.is_ascii_hexdigit()
+                    }
+                }),
+            Rejected::Invalid("Invalid opening save identity.".into())
+        );
+        let encoded = serde_json::to_string(&(opening, destination, source))?;
+        Ok(Self {
+            dataset: dataset.to_owned(),
+            key: crate::chess::id(&["opening-browser-save-v1", dataset, request]),
+            fingerprint: crate::chess::id(&["opening-browser-save-payload-v1", &encoded]),
+        })
+    }
+
+    pub(crate) fn replay(&self, db: &Connection) -> Result<Option<SavedOpening>> {
+        use crate::opening_edit::Rejected;
+        ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
+        let Some(result) = opening_replacement::receipt(db, &self.key)? else {
+            return Ok(None);
+        };
+        let receipt: SaveReceipt = serde_json::from_value(result)?;
+        ensure!(
+            receipt.fingerprint == self.fingerprint,
+            Rejected::Invalid(
+                "This save identity was already used for a different opening line.".into()
+            )
+        );
+        Ok(Some(receipt.result))
+    }
+}
+
 pub(crate) fn apply_in_destination(
     db: &mut Connection,
     plan: &OpeningPlan,
     destination: Option<&OpeningDestination>,
     source: Option<&str>,
+    dataset: Option<&str>,
+    identity: Option<&SaveIdentity>,
     online: bool,
 ) -> Result<SavedOpening> {
     let tx = db.transaction_with_behavior(Immediate)?;
+    if let Some(dataset) = dataset {
+        ensure!(
+            db::dataset(&tx)? == dataset,
+            crate::opening_edit::Rejected::OtherDataset
+        );
+    }
+    if let Some(identity) = identity
+        && let Some(receipt) = identity.replay(&tx)?
+    {
+        return Ok(receipt);
+    }
     let repertoire = match (destination, source) {
         (Some(OpeningDestination::Existing { repertoire_id }), None) => {
-            catalog::existing_repertoire(&tx, repertoire_id, &plan.color)?;
+            catalog::existing_repertoire(&tx, repertoire_id, &plan.color).map_err(|error| {
+                if error.is::<catalog::MissingRepertoire>() {
+                    InvalidSave(error.to_string()).into()
+                } else {
+                    error
+                }
+            })?;
             Some(repertoire_id.clone())
         }
         (Some(OpeningDestination::New) | None, None) => None,
         (None, Some(source)) => Some(catalog::branch_repertoire(&tx, source, &plan.color)?),
         (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
     };
-    let result = apply_line(
-        &tx,
-        plan,
-        repertoire.as_deref(),
-        online.then_some(ONLINE_WRITE_LIMIT),
-    )?;
+    let budget = online.then_some(ONLINE_WRITE_LIMIT - usize::from(identity.is_some()));
+    let result = apply_line(&tx, plan, repertoire.as_deref(), budget)?;
+    if let Some(identity) = identity {
+        let reply = serde_json::json!({ "fingerprint": identity.fingerprint, "result": result });
+        opening_replacement::record_receipt(&tx, &identity.key, &reply)?;
+    }
     tx.commit()?;
     Ok(result)
 }
@@ -397,6 +487,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn browser_save_receipt_does_not_restore_a_retired_line() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("authoring.sqlite3"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let mut input = catalog::OpeningInput {
+            name: "New line in browser".into(),
+            color: "white".into(),
+            route: crate::chess::Route {
+                fen: "".into(),
+                moves: vec!["e2e4".into()],
+            },
+            start_at: 0,
+        };
+        let destination = OpeningDestination::New;
+        let request = "88077437-550b-4477-a0db-fb2019850cd1";
+        let identity = SaveIdentity::new(&dataset, request, &input, Some(&destination), None)?;
+        let plan = catalog::prepare_opening(&input)?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_browser_receipt BEFORE INSERT ON gap_save_receipt
+            BEGIN SELECT RAISE(ABORT, 'injected browser receipt failure'); END;",
+        )?;
+        assert!(
+            apply_in_destination(
+                &mut db,
+                &plan,
+                Some(&destination),
+                None,
+                Some(&dataset),
+                Some(&identity),
+                true
+            )
+            .is_err()
+        );
+        let lines: i64 =
+            db.query_row("SELECT count(*) FROM authored_openings", [], |r| r.get(0))?;
+        assert_eq!(lines, 0);
+        db.execute_batch("DROP TRIGGER fail_browser_receipt")?;
+        let accepted = apply_in_destination(
+            &mut db,
+            &plan,
+            Some(&destination),
+            None,
+            Some(&dataset),
+            Some(&identity),
+            true,
+        )?;
+        opening_catalog::archive_line(&db, &accepted.id)?;
+        let before = db.total_changes();
+        let replayed = apply_in_destination(
+            &mut db,
+            &plan,
+            Some(&destination),
+            None,
+            Some(&dataset),
+            Some(&identity),
+            true,
+        )?;
+        assert_eq!(accepted.id, replayed.id);
+        assert_eq!(db.total_changes(), before);
+        let lines: i64 =
+            db.query_row("SELECT count(*) FROM authored_openings", [], |r| r.get(0))?;
+        assert_eq!(lines, 0);
+        // The predecessor path has no receipt. Exercise it on the same
+        // archived line to witness the restore the browser retry must avoid.
+        let legacy =
+            apply_in_destination(&mut db, &plan, Some(&destination), None, None, None, true)?;
+        assert_eq!(legacy.id, accepted.id);
+        let lines: i64 =
+            db.query_row("SELECT count(*) FROM authored_openings", [], |r| r.get(0))?;
+        assert_eq!(lines, 1);
+        input.name = "Changed request".into();
+        let changed = SaveIdentity::new(&dataset, request, &input, Some(&destination), None)?;
+        assert!(changed.replay(&db).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn catalog_restore_has_no_direct_queue_access_and_save_reconciles_exact_work()
     -> Result<()> {
@@ -502,6 +669,8 @@ mod tests {
         let writer = Writer::start(db, None)?;
         let saved = commands::save_opening(writer)
             .execute(commands::OpeningSave {
+                dataset: None,
+                identity: None,
                 plan,
                 destination: Some(OpeningDestination::Existing {
                     repertoire_id: repertoire.clone(),

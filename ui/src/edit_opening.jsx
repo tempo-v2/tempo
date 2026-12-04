@@ -47,13 +47,18 @@ function parseMoves(line, text, focus) {
   return draft;
 }
 
-const rejectedEdits = new Set([
-  "invalid_opening_edit", "stale_opening_edit", "opening_edit_over_budget", "opening_reply_conflict",
-  "superseded_opening_edit", "opening_edit_expired", "opening_edit_failed",
+const directRejectionStatuses = new Map([
+  ["invalid_opening_edit", [400, 409]], ["opening_edit_over_budget", [413, 409]],
+  ["stale_opening_edit", [409]], ["opening_reply_conflict", [409]], ["superseded_opening_edit", [409]],
+  ["opening_edit_expired", [409]], ["opening_edit_failed", [409]],
 ]);
+export const terminalLineEditRejection = problem =>
+  Boolean(directRejectionStatuses.get(problem?.code)?.includes(problem?.status) && problem.serverMessage?.trim());
 const journalEvent = "tempo-line-edit";
 const journalKey = dataset => journalEvent + ":" + dataset;
 const statusKey = dataset => "tempo-line-edit-status:" + dataset;
+const validRepertoireScope = scope => typeof scope?.id === "string" && Boolean(scope.id.trim()) &&
+  ["white", "black"].includes(scope.color);
 
 function validLineEdit(entry, dataset) {
   const command = entry?.command;
@@ -68,7 +73,8 @@ function validLineEdit(entry, dataset) {
   if (command.kind === "replace_reply") {
     return Number.isSafeInteger(command.ply) && command.ply >= 0 && command.ply < 1024 &&
       typeof command.movement === "string" && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(command.movement) &&
-      typeof command.request === "string" && /^[a-f0-9-]{36}$/.test(command.request);
+      typeof command.request === "string" && /^[a-f0-9-]{36}$/.test(command.request) &&
+      (entry.expectedRepertoire === undefined || validRepertoireScope(entry.expectedRepertoire));
   }
   return (command.kind === undefined || command.kind === "edit_route") && Array.isArray(command.moves) &&
     command.moves.length > 0 && command.moves.length <= 1024 && command.moves.every(move => typeof move === "string");
@@ -147,16 +153,17 @@ function stagedLineEdit(command) {
   return command.kind === "replace_reply" || command.kind === "remove_reply";
 }
 
-function savedReceipt(command, result) {
+function savedReceipt({ command, expectedRepertoire }, result) {
   if (!Number.isSafeInteger(result?.revision) || result.revision < 0) return false;
   const scope = result.repertoire;
-  const hasScope = typeof scope?.id === "string" && scope.id.length > 0 && ["white", "black"].includes(scope.color);
-  const changedLine = typeof result.id === "string" && result.id.length > 0 && result.id !== command.line_id;
+  const hasScope = validRepertoireScope(scope);
+  const changedLine = typeof result.id === "string" && Boolean(result.id.trim()) && result.id !== command.line_id;
   switch (command.kind) {
     case "remove_reply": return result.kind === "removed" && hasScope;
     case "replace_reply":
       return result.kind === undefined && changedLine && hasScope && [0, 1].includes(result.requeued)
-        && result.revision === command.revision + 1;
+        && result.revision === command.revision + 1 && (expectedRepertoire === undefined ||
+          (expectedRepertoire?.id === scope.id && expectedRepertoire?.color === scope.color));
     case "edit_route":
       return result.kind === "route_edited" && changedLine && hasScope && result.requeued === 0
         && result.revision > command.revision;
@@ -168,7 +175,7 @@ function savedReceipt(command, result) {
   }
 }
 
-export async function deliverLineEdit(entry) {
+export async function deliverLineEdit(entry, originActive) {
   const { command } = entry;
   const known = await editJournal(entry, ({ key, current, serialized, announce }) => {
     if (current && current !== serialized) throw new Error("Return to saved lines to retry the previous save.");
@@ -178,6 +185,7 @@ export async function deliverLineEdit(entry) {
     }
     return knownStatus(entry, serialized);
   });
+  if (originActive && !originActive()) return { kind: "retained" };
   if (known) return { kind: "pending", command: known };
   try {
     const result = await api("openings/edit", command);
@@ -194,19 +202,20 @@ export async function deliverLineEdit(entry) {
       });
       return result;
     }
-    if (!savedReceipt(command, result)) throw new Error("Save confirmation was incomplete. Retry this save.");
+    if (!savedReceipt(entry, result)) throw new Error("Save confirmation was incomplete. Retry this save.");
     settleLineEdit(entry);
     return result;
   } catch (problem) {
-    if (rejectedEdits.has(problem.code)) settleLineEdit(entry);
+    if (terminalLineEditRejection(problem)) settleLineEdit(entry);
     throw problem;
   }
 }
 
-export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissing, command: received = null }) {
+export function useLineEditStatus(entry, { onSaved, onDetachedSaved, onRejected, onRead, onMissing, command: received = null }) {
   const known = useSyncExternalStore(watchPending, () => knownStatus(entry));
   const command = entry && stagedLineEdit(entry.command) ? received ?? known : null;
   const saved = useEffectEvent(onSaved);
+  const savedDetached = useEffectEvent(entry => onDetachedSaved?.(entry));
   const rejected = useEffectEvent(onRejected);
   const read = useEffectEvent(onRead);
   const missing = useEffectEvent(onMissing);
@@ -224,14 +233,18 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
       try {
         const status = await readView("openings/edit/status?" + query, signal);
         if (status?.kind === "pending") return read("");
-        if (status?.kind === "saved" && savedReceipt(entry.command, status.receipt)) {
+        if (status?.kind === "saved" && savedReceipt(entry, status.receipt)) {
           const matched = settleLineEdit(entry);
           settled = true;
-          if (mounted.current && (matched || received)) saved(status.receipt, entry);
+          if (matched || received) {
+            if (mounted.current) saved(status.receipt, entry);
+            else await savedDetached(entry);
+          }
         } else if (status?.kind === "failed" && typeof status.code === "string" && typeof status.error === "string") {
+          if (!directRejectionStatuses.has(status.code) || !status.error.trim()) return read(status.error);
           const matched = settleLineEdit(entry);
           settled = true;
-          if (mounted.current && (matched || received)) rejected(Object.assign(new Error(status.error), { code: status.code }));
+          if (matched || received) await rejected(Object.assign(new Error(status.error), { code: status.code }), entry);
         } else if (status?.kind === "missing") {
           const matched = await clearLineEditStatus(entry, command);
           settled = true;
@@ -247,13 +260,18 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
   return Boolean(command);
 }
 
-export function EditOpening({ line, initialPly = null, saveLabel = "Save changes", sounds, onCancel, onReload, onSaved }) {
+export function EditOpening({ line, initialPly = null, initialMovement, saveLabel = "Save changes",
+  sounds, onCancel, onReload, onSaved, onAttempt, onTerminalRejection, onDetachedAcceptance }) {
   const desktop = useDesktopBoard();
   const [promotionTarget, setPromotionTarget] = useState(null);
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
-  const [cursor, setCursor] = useState(initialPly);
+  const [cursor, setCursor] = useState(initialMovement ? initialPly + 1 : initialPly);
   const [reviewing, setReviewing] = useState(false);
-  const [draft, setDraft] = useState(() => parseMoves(line, previous.join(" "), initialPly));
+  const [draft, setDraft] = useState(() => {
+    if (!initialMovement) return parseMoves(line, previous.join(" "), initialPly);
+    const preview = position({ fen: line.route.fen, moves: [...line.route.moves.slice(0, initialPly), initialMovement] });
+    return parseMoves(line, notation(preview), initialPly);
+  });
   const [attempt, setAttempt] = useState(null);
   const [pendingCommand, setPendingCommand] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -264,6 +282,8 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const recoveryUnavailable = editRecovery.kind === "unavailable";
   const cleanupBlockingSave = ["cleanup", "settling"].includes(editRecovery.kind);
   const mounted = useRef(false);
+  const activeLine = useRef(line);
+  useLayoutEffect(() => { activeLine.current = line; }, [line]);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -281,7 +301,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const difference = moves.findIndex((move, index) => line.route.moves[index] !== move);
   const firstChanged = difference < 0 ? moves.length : difference;
   const locked = Boolean(issue || saving || attempt);
-  const playing = !locked && (!focused || ply === initialPly) && (!replacement || ply <= replacement.ply);
+  const playing = !initialMovement && !locked && (!focused || ply === initialPly) && (!replacement || ply <= replacement.ply);
   const history = game.history({ verbose: true });
   const reviewPly = !focused && !changed && !locked
     ? history.findLastIndex((move, index) => index <= ply && index >= line.start_at && move.color === line.color[0])
@@ -294,29 +314,45 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   function finish(result, entry) {
     if (!mounted.current) return;
     const route = entry.command.kind === "edit_route" ? { ...line.route, moves: entry.command.moves } : undefined;
-    onSaved({ ...line, ...result, route });
+    onSaved({ ...line, ...result, route }, entry);
   }
-  function reject(problem) {
+  function reject(problem, message = problem.message) {
     setAttempt(null);
     setPendingCommand(null);
     setStatusError("");
-    setFailure(problem.message);
+    setFailure(message);
     if (["stale_opening_edit", "superseded_opening_edit"].includes(problem.code)) setStale(true);
   }
+  async function rejectTerminal(problem, entry) {
+    let message = problem.message;
+    try { await onTerminalRejection?.(entry, problem.message); }
+    catch (failure) { message += " " + failure.message; }
+    if (mounted.current) reject(problem, message);
+  }
   const awaitingStatus = useLineEditStatus(attempt, {
-    command: pendingCommand, onSaved: finish, onRejected: reject, onRead: setStatusError,
+    command: pendingCommand, onSaved: finish, onRejected: rejectTerminal, onRead: setStatusError,
+    onDetachedSaved: onDetachedAcceptance,
     onMissing: () => { setPendingCommand(null); setFailure("The save could not be found. Retry the original save."); },
   });
   async function save() {
+    if (!mounted.current || saving) return;
     const basis = { dataset: line.dataset, line_id: line.id, revision: line.revision };
-    const entry = attempt ?? { name: line.name, command: replacement ? {
+    const scope = { id: line.repertoire_id, color: line.color };
+    const expectedRepertoire = replacement && validRepertoireScope(scope) ? scope : undefined;
+    const entry = attempt ?? { name: line.name, expectedRepertoire, command: replacement ? {
       kind: "replace_reply", ...basis, ply: replacement.ply, movement: replacement.movement, request: crypto.randomUUID(),
     } : { kind: "edit_route", ...basis, moves } };
     setSaving(true);
     setFailure("");
     try {
-      const result = await deliverLineEdit(entry);
-      if (!mounted.current) return;
+      const originActive = () => mounted.current && activeLine.current === line;
+      if (await onAttempt?.(entry, originActive) === false || !originActive()) return;
+      const result = await deliverLineEdit(entry, originActive);
+      if (result.kind === "retained") return;
+      if (!originActive()) {
+        if (result.kind !== "pending") await onDetachedAcceptance?.(entry);
+        return;
+      }
       if (result.kind === "pending") {
         setAttempt(entry);
         setPendingCommand(result.command);
@@ -324,6 +360,10 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
         finish(result, entry);
       }
     } catch (problem) {
+      if (terminalLineEditRejection(problem)) {
+        await rejectTerminal(problem, entry);
+        return;
+      }
       if (!mounted.current) return;
       if (entryPending(entry)) {
         setAttempt(entry);
@@ -340,7 +380,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
     sounds.play(moveCue(next.history({ verbose: true }).at(-1), next));
     change(notation(next));
   }
-  const positionControls = focused ? (ply > initialPly &&
+  const positionControls = focused ? (!initialMovement && ply > initialPly &&
     <button disabled={locked} onClick={() => setCursor(initialPly)}>Choose another move</button>) : <>
     {!issue && <label>Board position<select value={ply} disabled={locked}
       onChange={event => { setReviewing(false); setCursor(Number(event.target.value)); }}>
@@ -363,11 +403,11 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
         setReviewing(!reviewing);
       }}>{reviewing ? "Close move review" : "Review " + previous[reviewPly]}</button>}
       {reviewing && reviewPly === ply && reviewPly >= 0 &&
-        <LineMoveReview key={reviewPly} board={board} label={previous[reviewPly]} saved={moves[reviewPly]}
-          repertoire={line.repertoire_id} color={line.color} onUse={chooseMove} />}
-      <label>Line moves<textarea value={text} disabled={Boolean(saving || attempt)} maxLength={16384}
+        <LineMoveReview key={JSON.stringify([line.dataset, reviewPly])} board={board} label={previous[reviewPly]} saved={moves[reviewPly]}
+          dataset={line.dataset} repertoire={line.repertoire_id} color={line.color} onUse={chooseMove} />}
+      <label>Line moves<textarea value={text} readOnly={Boolean(initialMovement)} disabled={Boolean(saving || attempt)} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
-      <p>{focused ? "Choose a new repertoire move on the board or edit it in the notation."
+      <p>{focused ? (initialMovement ? "Confirm this reply to continue with your analysis line." : "Choose a new repertoire move on the board or edit it in the notation.")
         : "Edit the notation, or choose a board position and play a move."}</p>
       {!focused && <button disabled={locked || moves.length <= line.start_at}
         onClick={() => change(notation(position({ fen: line.route.fen, moves: moves.slice(0, -1) })))}>

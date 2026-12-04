@@ -10,7 +10,7 @@ from unittest import mock
 
 import chess
 
-from coverage import model_slot
+from maia_model import model_slot
 from daily_forecast import PROFILE, forecast
 
 
@@ -102,11 +102,12 @@ class DailyForecastTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             coverage = pathlib.Path(__file__).with_name("coverage.py").read_text()
+            model = pathlib.Path(__file__).with_name("maia_model.py").read_text()
             daily = pathlib.Path(__file__).with_name("daily_forecast.py").read_text()
             policy = pathlib.Path(__file__).with_name("saved_maia_policy.json").read_text()
             with model_slot(pathlib.Path(temporary)):
-                for call in ([sys.executable, "-c", coverage, temporary, policy],
-                             [sys.executable, "-c", daily, temporary, coverage, policy]):
+                for call in ([sys.executable, "-c", coverage, temporary, policy, model],
+                             [sys.executable, "-c", daily, temporary, model, policy]):
                     request = dict(profile=PROFILE, basis="test day", routes=[], replies=[], cards=[])
                     result = subprocess.run(call, input=json.dumps(request).encode(),
                                             capture_output=True, timeout=3, check=False)

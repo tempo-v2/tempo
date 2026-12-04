@@ -1,7 +1,7 @@
 //! Games' addressed feedback read and command, and the worker's sealed report.
 use crate::{
     catalog::{self, REPERTOIRE_PAGE, Repertoire},
-    chess,
+    chess, db,
     games::{
         self,
         miss_counts::{Mismatch, write_mismatch},
@@ -34,8 +34,9 @@ pub struct Pair {
     pub repertoire: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 pub struct ChoicesQuery {
+    pub dataset: String,
     #[serde(default)]
     pub after: String,
     pub selected: Option<String>,
@@ -56,6 +57,7 @@ pub fn choices(db: &mut Connection, game: String, input: ChoicesQuery) -> Result
         "invalid repertoire cursor"
     );
     let snapshot = db.transaction()?;
+    db::check_dataset(&snapshot, &input.dataset)?;
     let learner_color = games::learner_color(&snapshot, &game)?;
     let mut choices = catalog::repertoires_for_color(&snapshot, &learner_color, &input.after)?;
     let more = choices.len() > REPERTOIRE_PAGE;
@@ -222,6 +224,7 @@ fn scope(db: &Connection, pair: &Pair) -> Result<(String, i64)> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    pub dataset: String,
     pub revision: i64,
     pub generation: Option<i64>,
 }
@@ -233,6 +236,7 @@ pub fn request(
     admission: &RunnerAdmission,
 ) -> Result<Status> {
     let tx = db.transaction_with_behavior(Immediate)?;
+    db::check_dataset(&tx, &request.dataset)?;
     let (color, revision) = scope(&tx, &pair)?;
     let mut saved = work(&tx, &pair)?;
     if request.revision == revision
@@ -332,8 +336,9 @@ pub fn feed_settled(db: &Connection, pair: &Pair, generation: i64) -> Result<boo
     Ok(false)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 pub struct ReadQuery {
+    pub dataset: String,
     pub known_result: Option<i64>,
 }
 
@@ -346,6 +351,7 @@ pub struct View {
 
 pub fn read(db: &mut Connection, pair: Pair, input: ReadQuery) -> Result<View> {
     let snapshot = db.transaction()?;
+    db::check_dataset(&snapshot, &input.dataset)?;
     let (color, revision) = scope(&snapshot, &pair)?;
     let saved = work(&snapshot, &pair)?;
     let status = status(&snapshot, pair, color, revision, saved)?;

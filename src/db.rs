@@ -720,6 +720,26 @@ pub fn dataset(db: &Connection) -> Result<String> {
     Ok(db.query_row("SELECT dataset FROM metadata", [], |r| r.get(0))?)
 }
 
+pub(crate) fn opened_file_is_current(db: &Connection) -> Result<bool> {
+    use rusqlite::ffi;
+    let mut moved: std::ffi::c_int = 0;
+    // The live connection owns the handle throughout this call. HAS_MOVED
+    // expects a writable int and identifies the file opened by SQLite's VFS.
+    let status = unsafe {
+        ffi::sqlite3_file_control(
+            db.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&mut moved as *mut std::ffi::c_int).cast(),
+        )
+    };
+    ensure!(
+        status == ffi::SQLITE_OK,
+        "SQLite could not verify the registered database file ({status})"
+    );
+    Ok(moved == 0)
+}
+
 #[derive(Debug)]
 pub(crate) struct DatasetMismatch;
 

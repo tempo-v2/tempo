@@ -1,31 +1,33 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
 import {
-  EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, useLineEditStatus, usePendingLineEdit,
+  EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
+  useLineEditStatus, usePendingLineEdit,
 } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
+import { retainContinuation, settleLineSave, settleReplacement } from "./opening_continuation.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 import {
   checkRenameRecovery, deliverRename, repertoirePath, retryRenameCleanup, trimmedRepertoireName, usePendingRename,
 } from "./repertoire_name.js";
 
-const repertoireLinesPath = book => repertoirePath(book) + "/lines";
+const repertoireLinesPath = (book, dataset) => repertoirePath(book) + "/lines?" + new URLSearchParams({ dataset });
 
 const emptyList = { rows: [], error: null, busy: false, more: false };
 
-function useList(endpoint) {
-  const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint } }));
+function useList(endpoint, dataset) {
+  const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, dataset } }));
   const { session } = list;
-  if (session.endpoint !== endpoint) {
+  if (session.endpoint !== endpoint || session.dataset !== dataset) {
     // A newly opened list must render without rows from its previous session.
-    setList({ ...emptyList, session: { endpoint } });
+    setList({ ...emptyList, session: { endpoint, dataset } });
   }
   const controller = useRef(null);
   const activeSession = useRef(session);
@@ -40,16 +42,17 @@ function useList(endpoint) {
 
   useEffect(() => {
     if (!session.endpoint) return;
-    const { endpoint } = session;
+    const { endpoint, dataset } = session;
     let active = true;
     let request;
     let refresh = true;
     let tail;
+    let retired = false;
     function update(project) {
       setList(prior => prior.session === session ? { ...prior, ...project(prior) } : prior);
     }
     async function read(append = false) {
-      if (!active) return;
+      if (!active || retired) return;
       if (!append) refresh = true;
       if (request || document.hidden || (append && !tail)) return;
       const current = new AbortController();
@@ -58,9 +61,12 @@ function useList(endpoint) {
       refresh = false;
       update(() => ({ busy: true }));
       try {
-        const query = appendPage ? "?" + new URLSearchParams({ after: tail }) : "";
+        const query = appendPage ? (endpoint.includes("?") ? "&" : "?") + new URLSearchParams({ after: tail }) : "";
         const page = await readView(endpoint + query, current.signal);
         if (!active || current.signal.aborted || refresh) return;
+        if (dataset && Array.isArray(page) && page.some(line => line?.dataset !== dataset)) {
+          throw Object.assign(new Error("This repertoire belongs to another Tempo profile."), { code: "stale_dataset" });
+        }
         tail = page.at(-1)?.id;
         update(({ rows }) => ({
           rows: appendPage ? [...rows, ...page] : page,
@@ -68,9 +74,12 @@ function useList(endpoint) {
           error: null,
         }));
       } catch (failure) {
-        if (active && !current.signal.aborted && !refresh) {
-          update(() => ({ error: { message: failure.message, append: appendPage } }));
-        }
+        if (!active || current.signal.aborted) return;
+        const error = { message: failure.message, append: appendPage, code: failure.code };
+        if (error.code === "stale_dataset") {
+          retired = true;
+          update(() => ({ ...emptyList, error }));
+        } else if (!refresh) update(() => ({ error }));
       } finally {
         request = undefined;
         if (active) {
@@ -101,7 +110,7 @@ function useList(endpoint) {
 }
 
 export function More({ list }) {
-  return <>{list.error && <p className="error" role="alert">{list.error.message}{" "}
+  return <>{list.error && list.error.code !== "stale_dataset" && <p className="error" role="alert">{list.error.message}{" "}
     <button disabled={list.busy} onClick={() => list.load(list.error.append)}>Retry list</button></p>}
     {list.more && <button disabled={list.busy} onClick={() => list.load(true)}>Load more</button>}</>;
 }
@@ -127,6 +136,26 @@ function downloadOpeningDraft(draft) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function isBrowserSaveReceipt(receipt, request) {
+  const scope = receipt?.repertoire;
+  return typeof receipt?.id === "string" && Boolean(receipt.id.trim()) &&
+    typeof scope?.id === "string" && Boolean(scope.id.trim()) &&
+    ["white", "black"].includes(scope.color) && scope.color === request.color &&
+    (request.destination.kind === "new" || scope.id === request.destination.repertoire_id);
+}
+
+const browserSaveRejections = new Map([
+  ["invalid_opening_save", 400], ["invalid_opening_edit", 400], ["opening_reply_conflict", 409], ["content_over_budget", 413],
+]);
+
+function isBrowserSaveRejection(error) {
+  const status = browserSaveRejections.get(error.code);
+  if (status === undefined || status !== error.status || !error.serverMessage?.trim()) return false;
+  return error.code !== "opening_reply_conflict" || error.replies === undefined ||
+    (typeof error.replies?.saved === "string" && Boolean(error.replies.saved.trim()) &&
+      typeof error.replies?.proposed === "string" && Boolean(error.replies.proposed.trim()));
+}
+
 const initial = { fen: new Chess().fen(), moves: [], start_at: 0 };
 
 function decodeOpeningPreview(body) {
@@ -146,7 +175,8 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
-export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
+export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraft, onBackToBoard,
+  browserSettlement, onBrowserSaveSettled, onBrowserReplacementSettled }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
   const renameView = useRef(0);
@@ -164,7 +194,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [renameError, setRenameError] = useState("");
   const [nameRefreshFailure, setNameRefreshFailure] = useState(null);
   const [nameRefresh, setNameRefresh] = useState(null);
-  const list = useList(selectedRepertoire ? repertoireLinesPath(selectedRepertoire) : null);
+  const list = useList(selectedRepertoire ? repertoireLinesPath(selectedRepertoire, selectedRepertoire.dataset) : null,
+    selectedRepertoire?.dataset);
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
   } : initial);
@@ -173,8 +204,21 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [draftPaused, setDraftPaused] = useState(false);
   const [editing, setEditing] = useState(null);
   const [opening, setOpening] = useState(null);
+  const [dataset, setDataset] = useState(null);
+  const [libraryProfileChanged, setLibraryProfileChanged] = useState(false);
+  const [draftDataset, setDraftDataset] = useState(fromGame?.dataset ?? null);
+  const matchingDraftDataset = !draftDataset || dataset === draftDataset;
   const { rows: repertoires, more: moreRepertoires, busy: loadingRepertoires,
-    error: repertoireFailure, load: loadRepertoires, updateName } = useRepertoirePages();
+    error: repertoireFailure, load: loadRepertoires, updateName } = useRepertoirePages(
+    undefined, Boolean(dataset && matchingDraftDataset && !libraryProfileChanged && list.error?.code !== "stale_dataset"), undefined, dataset);
+  const catalogChanged = libraryProfileChanged || repertoireFailure?.code === "stale_dataset" || list.error?.code === "stale_dataset";
+  useEffect(() => {
+    if (catalogChanged) setLibraryProfileChanged(true);
+  }, [catalogChanged]);
+  const canUseLibrary = Boolean(dataset) && !catalogChanged;
+  const draftProfileChanged = Boolean(draftDataset &&
+    (dataset && !matchingDraftDataset || catalogChanged));
+  const canUseDraftProfile = matchingDraftDataset && !catalogChanged;
   const selectedBook = repertoires.find(entry => repertoireKey(entry) === selectedRepertoire?.key)
     ?? selectedRepertoire;
   const [destination, setDestination] = useState(fromGame?.destination ?? (fromGame ? null : "new"));
@@ -183,13 +227,41 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     : repertoires.find(entry => choiceKey(entry) === choiceKey(destination)) ?? destination;
   const choices = saveDestination && !repertoires.some((entry) => choiceKey(entry) === choiceKey(saveDestination))
     ? [saveDestination, ...repertoires] : repertoires;
-  const [name, setName] = useState("");
+  const [name, setName] = useState(fromGame?.name ?? "");
   const [color, setColor] = useState(fromGame?.color ?? "white");
   const [startingText, setStartingText] = useState("");
   const [ply, setPly] = useState(0);
   const [draftError, setDraftError] = useState("");
   const [lineEditError, setLineEditError] = useState("");
   const [replyConflict, setReplyConflict] = useState(null);
+  const [replacementPreview, setReplacementPreview] = useState(null);
+  const [replacementEntry, setReplacementEntry] = useState(fromGame?.replacementEntry ?? null);
+  const [replacementSaved, setReplacementSaved] = useState(Boolean(fromGame?.replacementSaved));
+  const [saveRequest, setSaveRequest] = useState(fromGame?.saveRequest ?? null);
+  const [browserAddress] = useState(() => fromGame?.source === "browser"
+    ? { dataset: fromGame.dataset, continuationId: fromGame.continuationId } : null);
+  useLayoutEffect(() => {
+    if (!browserAddress || browserSettlement?.dataset !== browserAddress.dataset ||
+      browserSettlement.continuationId !== browserAddress.continuationId) return;
+    if (replacementEntry && JSON.stringify(browserSettlement.replacementCommand) === JSON.stringify(replacementEntry.command)) {
+      setReplacementEntry(null);
+      if (browserSettlement.accepted) setReplacementSaved(true);
+      setReplacementPreview(null);
+      setReplyConflict(null);
+      setDraftError(browserSettlement.accepted ? "" : browserSettlement.error);
+      return;
+    }
+    if (!saveRequest || JSON.stringify(browserSettlement.saveRequest) !== JSON.stringify(saveRequest)) return;
+    setSaveRequest(null);
+    if (browserSettlement.accepted) {
+      setCreating(false);
+      setDraftPaused(false);
+    } else setDraftError(browserSettlement.error);
+  }, [browserAddress, browserSettlement, replacementEntry, saveRequest]);
+  const continuationId = fromGame?.continuationId;
+  const holdDraft = Boolean(replacementEntry || saveRequest);
+  const retainedDestination = fromGame && "retainedDestination" in fromGame ? fromGame.retainedDestination : fromGame?.destination;
+  const browserDataset = fromGame?.source === "browser" ? fromGame.dataset : null;
   const [offlineDraft, setOfflineDraft] = useState(null);
   const [busy, setBusy] = useState(false);
   const sourceRequest = useRef(null);
@@ -200,10 +272,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const [savedRevision, setSavedRevision] = useState(0);
   useLayoutEffect(() => sounds.cancel, [sounds, opening, color]);
   const drafting = creating && !draftPaused && !opening;
+  const draftPresentation = useRef(0);
+  useLayoutEffect(() => { draftPresentation.current += 1; }, [draft, drafting, editing]);
+  function captureDraftPresentation() {
+    const origin = draftPresentation.current;
+    return () => mounted.current && draftPresentation.current === origin;
+  }
   const game = drafting ? position(draft) : null;
   const legal = game?.moves({ verbose: true }).map(({ from, to, promotion }) => from + to + (promotion ?? ""));
 
   function appendMove(move) {
+    if (browserDataset && (busy || holdDraft)) return;
     const board = position(draft);
     const played = play(board, move);
     sounds.play(moveCue(played, board));
@@ -232,6 +311,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   function editDraft(next) {
     cancelSource();
     setReplyConflict(null);
+    setReplacementPreview(null);
     setDraft(next);
   }
   function addLine(source, branchAt) {
@@ -292,50 +372,171 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       finishSource(request);
     }
   }
+  function browserDraft(overrides = {}) {
+    return { ...draft, name, color, destination, source: "browser", dataset: browserDataset,
+      continuationId, replacementEntry, replacementSaved, saveRequest, retainedDestination,
+      possibleReplacement: fromGame?.possibleReplacement, ...overrides };
+  }
+  const parkBrowserDraft = useEffectEvent(() => {
+    if (!browserDataset || !onBrowserDraft) return;
+    try {
+      onBrowserDraft(browserDraft());
+    } catch {
+      if (replacementEntry) setDraftError("This browser could not retain the continuation for replacement recovery.");
+    }
+  });
+  useEffect(() => {
+    if (drafting) parkBrowserDraft();
+  }, [draft, name, color, destination, replacementEntry, replacementSaved, saveRequest, drafting]);
+
+  async function effectiveStart(signal) {
+    if (!browserDataset || !saveDestination) return browserDataset && destination === "new" ? 0 : draft.start_at;
+    if (retainedDestination && choiceKey(retainedDestination) === choiceKey(saveDestination)) return draft.start_at;
+    const deadline = AbortSignal.timeout(1000);
+    const reply = await api("openings/browse/anchor", {
+      dataset: browserDataset, moves: draft.moves, book: { id: saveDestination.id, color: saveDestination.color },
+    }, signal ? AbortSignal.any([signal, deadline]) : deadline, { requireJson: true });
+    if (reply.kind === "covered") throw new Error("These moves are already in this repertoire.");
+    if (reply.kind !== "branch") throw new Error("Could not check this repertoire. Try again.");
+    return reply.start_at;
+  }
+
+  async function readReplacement(startAt, signal) {
+    if (!browserDataset || !saveDestination) return null;
+    const preview = await api("openings/browse/conflict", { dataset: browserDataset, moves: draft.moves,
+      start_at: startAt, book: { id: saveDestination.id, color: saveDestination.color } },
+    AbortSignal.any([signal, AbortSignal.timeout(1000)]), { requireJson: true });
+    if (preview.kind === "conflict" && preview.witness) return preview;
+    if (preview.kind === "clear") return null;
+    throw new Error("The saved reply changed or could not be located. Review the repertoire and try again.");
+  }
+
+  async function checkReplacement() {
+    const originActive = captureDraftPresentation();
+    const request = beginSource();
+    const { signal } = request;
+    setBusy(true);
+    setDraftError("");
+    try {
+      const start = await effectiveStart(signal);
+      if (!originActive() || signal.aborted) return;
+      const preview = await readReplacement(start, signal);
+      if (!originActive() || signal.aborted) return;
+      setReplacementPreview(preview);
+      if (preview) previewReplacement(preview);
+      else setDraftError("There is no current reply conflict. You can add the line.");
+    } catch (error) {
+      if (originActive() && !signal.aborted) setDraftError(error.message);
+    } finally {
+      finishSource(request);
+      if (mounted.current) setBusy(false);
+    }
+  }
+
   async function save(event) {
     event.preventDefault();
-    if (!destination) return;
+    if (busy || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) || (browserDataset && replacementEntry)) return;
+    const originActive = captureDraftPresentation();
     cancelSource();
     setDraftError("");
     setReplyConflict(null);
+    setReplacementPreview(null);
 
     setBusy(true);
     setOfflineDraft(null);
-    const request = {
+    const request = saveRequest ?? {
       name, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
+      ...(draftDataset || saveDestination ? { dataset: draftDataset ?? dataset } : {}),
+      ...(browserDataset ? { request: crypto.randomUUID() } : {}),
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
     };
     let result;
+    let browserSavePrepared = Boolean(saveRequest);
     try {
-      result = await api("openings", request);
+      if (!saveRequest) {
+        request.start_at = await effectiveStart();
+        if (!originActive()) return;
+        if (request.start_at >= request.route.moves.length) throw new Error("Play your reply before saving the continuation.");
+        if (browserDataset) {
+          const checkpoint = browserDraft({ saveRequest: request });
+          await retainContinuation(checkpoint);
+          browserSavePrepared = true;
+          if (!originActive()) return;
+          setSaveRequest(request);
+          try { onBrowserDraft(checkpoint); } catch { /* The durable request is already retained. */ }
+        }
+      }
+      result = await api("openings", request, undefined, { requireJson: Boolean(browserDataset) });
+      if (browserDataset && !isBrowserSaveReceipt(result, request)) {
+        throw new Error("The save confirmation was incomplete. Retry this save.");
+      }
+      if (browserDataset) {
+        try {
+          await settleLineSave(browserDataset, continuationId, request.request, true);
+          onBrowserSaveSettled(browserDraft({ saveRequest: request }), { accepted: true, originActive: originActive() });
+        } catch {
+          if (mounted.current) notify("Line saved. The retained continuation could not be cleared.");
+          return;
+        }
+      }
     } catch (error) {
+      if (request.dataset && error.code === "other_opening_dataset") {
+        if (mounted.current) setDraftError("Return to the original Tempo profile to confirm this save.");
+        return;
+      }
+      const rejected = browserSavePrepared && isBrowserSaveRejection(error);
+      if (browserDataset && rejected) {
+        try {
+          await settleLineSave(browserDataset, continuationId, request.request, false);
+        } catch {
+          if (mounted.current) setDraftError("Could not settle this saved request in the browser. Retry the exact save.");
+          return;
+        }
+        try { onBrowserSaveSettled(browserDraft({ saveRequest: request }), { accepted: false, error: error.message }); }
+        catch { if (mounted.current) notify("Save rejected. The parked continuation could not be updated."); }
+      }
+      if (!originActive()) return;
       setDraftError(error.message);
       if (typeof error.replies?.saved === "string" && typeof error.replies?.proposed === "string") {
         setReplyConflict(error.replies);
       }
-      if (error.code === "content_over_budget") setOfflineDraft(request);
+      if (browserDataset && rejected && saveDestination && error.code === "opening_reply_conflict" && error.replies) {
+        const previewRead = beginSource();
+        const { signal } = previewRead;
+        try {
+          const preview = await readReplacement(request.start_at, signal);
+          if (!originActive() || signal.aborted) return;
+          setReplacementPreview(preview);
+          if (!preview) setDraftError("The saved reply changed. Review the repertoire and try again.");
+        } catch {
+          if (originActive() && !signal.aborted) setDraftError("Could not locate the saved reply. Keep your draft and try again.");
+        } finally { finishSource(previewRead); }
+      }
+      if (error.code === "content_over_budget" && (!browserDataset || rejected)) setOfflineDraft(request);
       return;
-    } finally { setBusy(false); }
-    setCreating(true);
+    } finally { if (mounted.current) setBusy(false); }
+    if (!originActive()) return;
     notify("Line is in your repertoire. New responses enter the next daily queue.");
+    if (browserDataset) return;
+    setCreating(true);
     setSavedRevision(revision => revision + 1);
     onSaved();
     if (request.destination.kind === "new") loadRepertoires();
-    refreshSavedRepertoire(result?.repertoire);
+    refreshSavedRepertoire(result?.repertoire, request.dataset ?? dataset);
   }
 
-  function refreshSavedRepertoire(scope) {
-    if (typeof scope?.id === "string" && scope.id && ["white", "black"].includes(scope.color)) {
-      list.refresh(repertoireLinesPath(scope));
+  function refreshSavedRepertoire(scope, expectedDataset) {
+    if (expectedDataset && typeof scope?.id === "string" && scope.id && ["white", "black"].includes(scope.color)) {
+      list.refresh(repertoireLinesPath(scope, expectedDataset));
     }
   }
-  const [dataset, setDataset] = useState(null);
   const [contextFailure, setContextFailure] = useState("");
   const [contextAttempt, setContextAttempt] = useState(0);
   useEffect(() => visibleRead(async signal => {
     try {
       const context = await readViewWithRetry("context", signal);
-      if (!context?.dataset) throw new Error("Could not check the current Tempo profile.");
+      if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Could not check the current Tempo profile.");
+      if (dataset && dataset !== context.dataset) { setLibraryProfileChanged(true); return; }
       setDataset(context.dataset);
       setContextFailure("");
     } catch (failure) {
@@ -347,12 +548,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     const { entry, view } = nameRefresh;
     return visibleRead(async signal => {
       try {
-        const current = await readView(repertoirePath(entry), signal);
+        const current = await readView(repertoirePath(entry) + "?" + new URLSearchParams({ dataset: entry.command.dataset }), signal);
         if (!current) throw new Error("This repertoire is unavailable.");
         applyName(entry, current.example_line, current.name_revision);
         setNameRefreshFailure(null);
-      } catch {
-        if (!signal.aborted && renameView.current === view) setNameRefreshFailure(entry);
+      } catch (failure) {
+        if (signal.aborted) return;
+        if (failure.code === "stale_dataset") {
+          setLibraryProfileChanged(true);
+          setNameRefresh(null);
+        } else if (renameView.current === view) setNameRefreshFailure(entry);
       }
     });
   }, [nameRefresh]);
@@ -364,7 +569,19 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
   const renameBlocked = renameRecovery.kind !== "empty";
   const [retryingEdit, setRetryingEdit] = useState(false);
   const [editStatusError, setEditStatusError] = useState("");
+  function finishBrowserReplacement(result, entry) {
+    if (!entry || (replacementEntry && entry.command.request !== replacementEntry.command.request)) return false;
+    void settleBrowserReplacement(entry, true).then(() => {
+      if (!mounted.current) return;
+      refreshSavedRepertoire(result.repertoire, entry.command.dataset);
+      setSavedRevision(revision => revision + 1);
+    }).catch(failure => {
+      if (mounted.current) setDraftError(failure.message);
+    });
+    return true;
+  }
   function finishRecoveredEdit(result, entry) {
+    if (replacementEntry && finishBrowserReplacement(result, entry)) return;
     const scope = result.repertoire;
     notify(entry.name + (result.kind === "removed" ? " deleted." : " saved."));
     setOpening(current => {
@@ -372,11 +589,30 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
         current?.color === scope.color && ["replace_reply", "remove_reply"].includes(entry.command.kind))) return null;
       return current;
     });
-    refreshSavedRepertoire(scope);
-    onSaved();
+    refreshSavedRepertoire(scope, entry.command.dataset);
+    if (!browserDataset) onSaved();
+  }
+  async function settleBrowserReplacement(entry, accepted, error) {
+    const command = entry?.command;
+    if (!browserDataset || !continuationId || command?.dataset !== browserDataset || command.kind !== "replace_reply" || !command.request) return false;
+    try { await settleReplacement(browserDataset, continuationId, command.request, accepted); }
+    catch { throw new Error(accepted ? "Reply replaced. This browser could not update the retained continuation."
+      : "This browser could not clear the rejected reply replacement from the retained continuation."); }
+    onBrowserReplacementSettled(browserDraft({ replacementEntry: entry }), { accepted, error });
+    return true;
+  }
+  const rejectBrowserReplacement = (entry, message) => settleBrowserReplacement(entry, false, message);
+  async function showReplacementRejection(problem, entry) {
+    let message = problem.message;
+    try { await rejectBrowserReplacement(entry, message); }
+    catch (failure) { message += " " + failure.message; }
+    if (mounted.current) setDraftError(message);
   }
   const checkingEdit = useLineEditStatus(editing ? null : pendingEdit, {
-    onSaved: finishRecoveredEdit, onRejected: problem => setLineEditError(problem.message), onRead: setEditStatusError,
+    onSaved: finishRecoveredEdit, onRejected: (problem, entry) => {
+      if (replacementEntry?.command.request === entry.command.request) return showReplacementRejection(problem, entry);
+      if (mounted.current) setLineEditError(problem.message);
+    }, onRead: setEditStatusError,
     onMissing: () => setLineEditError("The save could not be found. Retry the original save."),
   });
   async function retryLineEdit() {
@@ -389,6 +625,27 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       if (mounted.current) setLineEditError(problem.message);
     } finally { if (mounted.current) setRetryingEdit(false); }
   }
+  async function retryBrowserReplacement() {
+    if (!replacementEntry || busy || dataset !== browserDataset) return;
+    const originActive = captureDraftPresentation();
+    setBusy(true);
+    setDraftError("");
+    try {
+      const result = await deliverLineEdit(replacementEntry, originActive);
+      if (result.kind !== "pending" && result.kind !== "retained") finishBrowserReplacement(result, replacementEntry);
+    } catch (problem) {
+      if (terminalLineEditRejection(problem)) await showReplacementRejection(problem, replacementEntry);
+      else if (mounted.current) setDraftError(problem.message);
+    } finally { setBusy(false); }
+  }
+
+  function previewReplacement(preview = replacementPreview) {
+    const witness = preview?.witness;
+    if (!witness || !saveDestination || dataset !== browserDataset || lineEditBlocked) return;
+    setEditing({ ...witness, id: witness.line_id, dataset: browserDataset, color: saveDestination.color,
+      repertoire_id: saveDestination.id, initialMovement: preview.proposed });
+  }
+
   function openEditor(line) {
     cancelSource();
     setEditing(line);
@@ -410,23 +667,45 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     if (!desktop) replayHeading.current?.focus();
   }, [desktop, opening, ply]);
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
+    initialPly={editing.initialMovement ? editing.ply : null} initialMovement={editing.initialMovement}
+    saveLabel={editing.initialMovement ? "Confirm reply replacement" : undefined}
+    onTerminalRejection={editing.initialMovement ? rejectBrowserReplacement : undefined}
+    onDetachedAcceptance={editing.initialMovement ? entry => settleBrowserReplacement(entry, true).catch(() => {
+      /* The exact command remains available for recovery if browser storage is unavailable. */
+    }) : undefined}
+    onAttempt={editing.initialMovement ? async (entry, editorActive) => {
+      const presentationActive = captureDraftPresentation();
+      if (!presentationActive() || !editorActive()) return false;
+      const parked = browserDraft({ replacementEntry: entry });
+      await retainContinuation(parked);
+      if (!presentationActive() || !editorActive()) return false;
+      setReplacementEntry(entry);
+      try { onBrowserDraft(parked); } catch { /* The durable handoff is already retained. */ }
+    } : undefined}
     onReload={() => {
       setEditing(null);
       setOpening(null);
-      refreshSavedRepertoire({ id: editing.repertoire_id, color: editing.color });
+
+      refreshSavedRepertoire({ id: editing.repertoire_id, color: editing.color }, editing.dataset);
     }}
-    onSaved={updated => {
+    onSaved={(updated, entry) => {
+      setEditing(null);
+      if (editing.initialMovement) {
+        finishBrowserReplacement(updated, entry);
+        return;
+      }
       notify(updated.name + " saved.");
       setEditing(null);
       setOpening(updated.route ? updated : null);
       if (updated.route) setPly(updated.route.moves.length);
-      refreshSavedRepertoire(updated.repertoire);
+      refreshSavedRepertoire(updated.repertoire, entry.command.dataset);
       setSavedRevision(revision => revision + 1);
       onSaved();
     }} />;
   const hasBoard = Boolean(opening || drafting);
   const showGameDraft = uncoveredReply && drafting;
   function browseRepertoire(entry) {
+    if (entry && !canUseLibrary) return;
     cancelSource();
     setOpening(null);
     setDraftPaused(creating);
@@ -435,27 +714,29 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     dismiss(renameToast.current);
     setRenameError("");
     setNameRefreshFailure(null);
-    setSelectedRepertoire(entry ? { ...entry, key: repertoireKey(entry) } : null);
+    setSelectedRepertoire(entry ? { ...entry, dataset, key: repertoireKey(entry) } : null);
   }
   const trimmedRename = trimmedRepertoireName(rename?.name ?? "");
   const renameTooLong = !/^.{0,160}$/su.test(trimmedRename);
 
   function beginRename(entry) {
+    if (!canUseLibrary) return;
     dismiss(renameToast.current);
     setRenameError("");
-    setRename({ entry, name: entry.example_line });
+    setRename({ entry, dataset, name: entry.example_line });
   }
   async function saveRepertoireName(event) {
     event.preventDefault();
-    if (!dataset || renameBusy || renameBlocked || !trimmedRename || renameTooLong) return;
+    if (!canUseLibrary || rename.dataset !== dataset || renameBusy || renameBlocked || !trimmedRename || renameTooLong) return;
     const { id, color, name_revision } = rename.entry;
     await sendRename({
       id, color, command: {
-        dataset, request: crypto.randomUUID().replaceAll("-", ""), revision: name_revision, name: trimmedRename,
+        dataset: rename.dataset, request: crypto.randomUUID().replaceAll("-", ""), revision: name_revision, name: trimmedRename,
       },
     });
   }
   function applyName(entry, name, revision) {
+    if (entry.command.dataset !== dataset) return;
     updateName(entry, name, revision);
     setSelectedRepertoire(current => current?.key === repertoireKey(entry) && current.name_revision <= revision
       ? { ...current, example_line: name, name_revision: revision } : current);
@@ -465,6 +746,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
     setNameRefresh({ entry, view });
   }
   async function sendRename(entry, retry = false) {
+    if (!canUseLibrary || entry.command.dataset !== dataset) return;
     setRenameBusy(true);
     setRenameError("");
     const view = renameView.current;
@@ -497,6 +779,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           : "This repertoire is unavailable. Reopen Openings and try again.");
       }
     } catch (problem) {
+      if (problem.code === "stale_dataset") setLibraryProfileChanged(true);
       if (stillInView()) setRenameError(problem.message);
     } finally {
       setRenameBusy(false);
@@ -508,34 +791,35 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       value={rename.name} onChange={e => setRename({ ...rename, name: e.target.value })} /></label>
     {renameTooLong && <p id="repertoire-name-length" role="alert" className="error">Enter a name of 1–160 characters.</p>}
     <div className="controls">
-      <button className="primary" disabled={renameBusy || renameBlocked || !dataset || !trimmedRename || renameTooLong}>Save name</button>
+      <button className="primary" disabled={renameBusy || renameBlocked || !canUseLibrary || !trimmedRename || renameTooLong}>Save name</button>
       <button type="button" disabled={renameBusy} onClick={() => setRename(null)}>Cancel rename</button>
     </div>
   </form>;
   const savedLines = <section aria-label={selectedBook ? "Saved repertoire lines" : "Repertoires"} className="saved-repertoire-lines">
+    {catalogChanged && <p role="status">The Tempo profile changed. Reopen Openings to use the active repertoire library.</p>}
     {renameError && <p className="error" role="alert">{renameError}</p>}
-    {nameRefreshFailure && <p className="error" role="alert">Could not refresh the current repertoire name.{" "}
+    {canUseLibrary && nameRefreshFailure && <p className="error" role="alert">Could not refresh the current repertoire name.{" "}
       <button onClick={() => refreshName(nameRefreshFailure)}>Retry name refresh</button></p>}
     {renameRecovery.kind === "unavailable" && <p role="alert" className="error">Repertoire rename recovery is unavailable.{" "}
       <button onClick={checkRenameRecovery}>Check rename recovery again</button></p>}
     {renameRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved rename recovery entry.{" "}
       <button onClick={() => retryRenameCleanup(dataset)}>Retry rename cleanup</button></p>}
     {pendingRename && <p role="status">Rename confirmation pending for “{pendingRename.command.name}”.{" "}
-      <button disabled={renameBusy} onClick={() => sendRename(pendingRename, true)}>Retry rename</button></p>}
+      <button disabled={renameBusy || !canUseLibrary} onClick={() => sendRename(pendingRename, true)}>Retry rename</button></p>}
     {contextFailure && <p role="alert">{contextFailure}{" "}
       <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry profile check</button></p>}
     {lineEditRecovery.kind === "unavailable" && <p role="alert" className="error">Saved line edit recovery is unavailable.{" "}
       <button onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>}
     {lineEditRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved line edit recovery entry.{" "}
       <button onClick={() => retryLineEditCleanup(dataset)}>Retry line edit cleanup</button></p>}
-    {pendingEdit && <p role="status">{checkingEdit
+    {pendingEdit && !replacementEntry && <p role="status">{checkingEdit
       ? (editStatusError ? "Could not check this save yet. Tempo will retry." : `Saving ${pendingEdit.name}…`)
       : <>Save confirmation pending for {pendingEdit.name}.{" "}
         <button disabled={retryingEdit} onClick={retryLineEdit}>Retry save</button></>}</p>}
     {selectedBook ? <>
       <div className="controls">
         <button onClick={() => browseRepertoire(null)}>All repertoires</button>
-        {!rename && <button disabled={renameBusy || renameBlocked} onClick={() => beginRename(selectedBook)}>Rename</button>}
+        {!rename && <button disabled={renameBusy || renameBlocked || !canUseLibrary} onClick={() => beginRename(selectedBook)}>Rename</button>}
       </div>
       <h2>{selectedBook.example_line} <small>{selectedBook.color === "white" ? "White" : "Black"}</small></h2>
       {renameForm}
@@ -566,16 +850,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
           color: { label: "Practice side", compare: (a, b) => a.color.localeCompare(b.color),
             render: entry => entry.color === "white" ? "White" : "Black" },
           actions: { label: "Actions", render: entry => <div className="repertoire-actions">
-            <button type="button" aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
+            <button type="button" disabled={!canUseLibrary} aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
               onClick={() => browseRepertoire(entry)}>Browse moves</button>
             {(!rename || choiceKey(rename.entry) !== choiceKey(entry)) && <button type="button"
-              disabled={renameBusy || renameBlocked}
+              disabled={renameBusy || renameBlocked || !canUseLibrary}
               aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
               onClick={() => beginRename(entry)}>Rename</button>}
           </div> },
         }} />
-      {repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
-      {(moreRepertoires || repertoireFailure) && <button disabled={loadingRepertoires}
+      {canUseLibrary && repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
+      {canUseLibrary && (moreRepertoires || repertoireFailure) && <button disabled={loadingRepertoires}
         onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
         {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}</button>}
     </>}
@@ -597,12 +881,22 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
       setColor(selectedBook?.color ?? "white");
     }}>{selectedBook ? "Add a line" : "Create a line"}</button>}
   </section>;
+  async function discardBrowserDraft() {
+    try { await settleLineSave(browserDataset, continuationId, null, true); }
+    catch { setDraftError("Could not clear the retained continuation. Try again."); return; }
+    if (mounted.current) onBackToBoard();
+  }
+
   const draftControls = <div className="controls">
-    <button disabled={draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
-    <button onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new");  }}>Start over</button>
+    <button disabled={busy || holdDraft || draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
+    {!browserDataset && <button disabled={busy} onClick={() => {
+      resetDraft(initial); setDraftDataset(null); setUncoveredReply(undefined); setDestination(fromGame ? null : "new");
+    }}>Start over</button>}
     <span>{draft.moves.length - draft.start_at} continuation plies</span>
   </div>;
-  return <section aria-label="Openings"><h1>Openings</h1>
+  return <section aria-label="Openings"><h1>{browserDataset ? "Save analysis line" : "Openings"}</h1>
+    {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
+    {draftProfileChanged && <p role="alert">This draft belongs to another Tempo profile.</p>}
     <div className={hasBoard ? "split openings-layout" + (opening ? " opening-replay" : "") : undefined}>
       <div className="openings-board" hidden={!hasBoard}>
         {opening ? <>{!desktop && <>
@@ -629,20 +923,37 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
         </> : drafting && <ChessBoard game={game} legal={legal} orientation={color} identity="opening-editor"
           promotionTarget={controlsTarget}
           onRejectedMove={() => sounds.play("illegal")}
+          locked={Boolean(browserDataset && (busy || holdDraft))}
           onMove={appendMove} />}
       </div>
       <div className="openings-details" ref={details} tabIndex={desktop && hasBoard ? 0 : undefined}
         role="region" aria-label="Opening details">
         {desktop && opening && <h2 tabIndex={-1} ref={replayHeading}>{opening.name}</h2>}
+        {browserDataset && drafting && !holdDraft && (replacementPreview || fromGame?.possibleReplacement && saveDestination && !replacementSaved) &&
+          <div className="controls">
+            {replyConflict && <span>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></span>}
+            <button type="button" disabled={lineEditBlocked || busy || dataset !== browserDataset}
+              onClick={replacementPreview ? () => previewReplacement() : checkReplacement}>
+              Review reply replacement
+            </button>
+          </div>}
+        {replacementEntry && <p role="status">Reply replacement confirmation is pending.{" "}
+          {checkingEdit ? "Checking the original save…" : <button type="button"
+            disabled={busy || dataset !== browserDataset} onClick={retryBrowserReplacement}>Resume reply replacement</button>}
+          {editStatusError && <span>{editStatusError}</span>}
+        </p>}
         {showGameDraft && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
           {drafting && draftControls}
           {drafting && <form onSubmit={save}>
-            <label>Repertoire<select required value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
+            <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}
+              value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
+              if (!canUseDraftProfile) return;
               const next = e.target.value;
               const entry = choices.find((item) => choiceKey(item) === next);
               setReplyConflict(null);
+              setReplacementPreview(null);
               setDraftError("");
               setDestination(next === "new" ? "new" : entry ?? null);
               if (entry) setColor(entry.color);
@@ -651,29 +962,34 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
               {choices.map((entry) => <option key={choiceKey(entry)} value={choiceKey(entry)}>{entry.example_line} ({entry.color})</option>)}
               <option value="new">New repertoire</option>
             </select></label>
-            {repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
-            {(moreRepertoires || repertoireFailure) && <button type="button" disabled={loadingRepertoires}
+            {canUseDraftProfile && repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
+            {canUseDraftProfile && (moreRepertoires || repertoireFailure) && <button type="button" disabled={loadingRepertoires}
               onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
               {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}
             </button>}
-            {saveDestination && !busy && <SimilarMoves
-              key={JSON.stringify([draft, saveDestination.id, saveDestination.color, savedRevision])}
+            {saveDestination && !busy && !holdDraft && <SimilarMoves
+              key={JSON.stringify([dataset, draft, saveDestination.id, saveDestination.color, savedRevision])}
+              dataset={canUseDraftProfile ? dataset : null}
               game={game} repertoire={saveDestination} onUse={appendMove} />}
             <label>{saveDestination ? "Line name (required)" : "Opening name (required)"}
-              <input required maxLength={160} value={name} onChange={(e) => setName(e.target.value)} />
+              <input required maxLength={160} disabled={busy || holdDraft} value={name} onChange={(e) => setName(e.target.value)} />
             </label>
-            <label>Practice color<select disabled={Boolean(saveDestination)} value={color} onChange={(e) => setColor(e.target.value)}>
+            <label>Practice color<select disabled={Boolean(saveDestination) || holdDraft || busy} value={color} onChange={(e) => setColor(e.target.value)}>
               <option value="white">White</option><option value="black">Black</option>
             </select></label>
             {saveDestination && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
             {draft.moves.length <= draft.start_at && <p>{showGameDraft
               ? "Play your reply on the board or choose a move from similar positions."
               : "Play a move on the board or use moves from a PGN to start the line."}</p>}
-            <button className="primary" disabled={busy || !destination || draft.moves.length <= draft.start_at}>
-              {saveDestination ? "Add line" : "Save opening"}
+            {replacementSaved && <p role="status">Reply replaced. Your continuation is ready to save.</p>}
+            <button className="primary" disabled={busy || !destination || !canUseDraftProfile || (Boolean(saveDestination) && !canUseLibrary) ||
+              draft.moves.length <= draft.start_at || Boolean(browserDataset && replacementEntry)}>
+              {saveRequest && !busy ? "Retry save" : replacementSaved ? "Save continuation" : saveDestination ? "Add line" : "Save opening"}
             </button>
-            <button type="button" disabled={busy} onClick={() => {
+            <button type="button" disabled={busy || holdDraft} onClick={() => {
+              if (browserDataset) { void discardBrowserDraft(); return; }
               cancelSource();
+              setDraftDataset(null);
               setCreating(false);
               setDraftPaused(false);
               setStartingText("");
@@ -683,14 +999,15 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds }) {
             }}>Discard line draft</button>
           </form>}
           {drafting && <>
-            {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
+            {!browserDataset && replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
+
             {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
-            <details><summary>Start from PGN or FEN</summary>
+            {!browserDataset && <details><summary>Start from PGN or FEN</summary>
               <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
               <label>Upload opening PGN<input type="file" accept=".pgn,text/plain" onChange={readStartingFile} /></label>
               <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
               <button disabled={!startingText.trim()} onClick={() => chooseStart(true)}>Use these moves as the line</button>
-            </details>
+            </details>}
             {draftError && <p className="error" role="alert">{draftError}</p>}
           </>}
         </div>
