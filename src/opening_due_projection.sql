@@ -29,16 +29,18 @@ DROP TRIGGER queue_opening_day_insert;
 DROP TRIGGER queue_opening_day_update;
 DROP TRIGGER queue_opening_day_delete;
 CREATE TRIGGER queue_opening_day_insert AFTER INSERT ON opening_next_study_day BEGIN
-  UPDATE prepared_queue SET opening_due_at=new.due_at,
-    due_at=min((SELECT due_at FROM learning WHERE card_id=new.card),new.due_at)
-    WHERE card_id=new.card AND kind='opening' AND EXISTS(
-      SELECT 1 FROM cards WHERE id=new.card AND answer_version=new.version);
+  UPDATE prepared_queue SET (opening_due_at,due_at)=(
+    SELECT CASE WHEN c.answer_version=new.version THEN new.due_at END,
+      CASE WHEN c.answer_version=new.version THEN min(l.due_at,new.due_at) ELSE l.due_at END
+    FROM cards c LEFT JOIN learning l ON l.card_id=c.id WHERE c.id=new.card
+  ) WHERE card_id=new.card AND kind='opening';
 END;
 CREATE TRIGGER queue_opening_day_update AFTER UPDATE OF due_at,version ON opening_next_study_day BEGIN
-  UPDATE prepared_queue SET opening_due_at=new.due_at,
-    due_at=min((SELECT due_at FROM learning WHERE card_id=new.card),new.due_at)
-    WHERE card_id=new.card AND kind='opening' AND EXISTS(
-      SELECT 1 FROM cards WHERE id=new.card AND answer_version=new.version);
+  UPDATE prepared_queue SET (opening_due_at,due_at)=(
+    SELECT CASE WHEN c.answer_version=new.version THEN new.due_at END,
+      CASE WHEN c.answer_version=new.version THEN min(l.due_at,new.due_at) ELSE l.due_at END
+    FROM cards c LEFT JOIN learning l ON l.card_id=c.id WHERE c.id=new.card
+  ) WHERE card_id=new.card AND kind='opening';
 END;
 CREATE TRIGGER queue_opening_day_delete AFTER DELETE ON opening_next_study_day BEGIN
   UPDATE prepared_queue SET opening_due_at=NULL,
