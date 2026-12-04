@@ -522,6 +522,7 @@ pub fn submit(
     submit_prepared(db, work, evidence, prepared, deadline)
 }
 
+#[cfg(test)]
 pub(crate) fn submit_prepared(
     db: &mut Connection,
     work: &Work,
@@ -529,7 +530,20 @@ pub(crate) fn submit_prepared(
     prepared: Option<PreparedMaterial>,
     deadline: Instant,
 ) -> Result<String> {
-    apply_before(db, deadline, |tx| publish(tx, work, evidence, prepared))
+    submit_with_admission(db, work, evidence, prepared, deadline, |_| Ok(()))
+}
+
+pub(crate) fn submit_with_admission(
+    db: &mut Connection,
+    work: &Work,
+    evidence: &Evidence,
+    prepared: Option<PreparedMaterial>,
+    deadline: Instant,
+    admit: impl FnOnce(&Transaction<'_>) -> Result<()>,
+) -> Result<String> {
+    apply_before(db, deadline, |tx| {
+        publish(tx, work, evidence, prepared, admit)
+    })
 }
 
 fn publish(
@@ -537,6 +551,7 @@ fn publish(
     work: &Work,
     evidence: &Evidence,
     prepared: Option<PreparedMaterial>,
+    admit: impl FnOnce(&Transaction<'_>) -> Result<()>,
 ) -> Result<String> {
     let candidate = addressed(tx, work)?;
     if let Some(result) = candidate.result {
@@ -570,6 +585,13 @@ fn publish(
                 &board,
             )?
             .is_some_and(|(evidence, _)| scores_report_mate(&board, &evidence)));
+    let can_publish_fork =
+        !held && !mate_precedence && matches!(&prepared, Some(PreparedMaterial::Lesson { .. }));
+    if can_publish_fork
+        || (!candidate.recheck && (work.kind == FindingKind::Capture || mate_precedence))
+    {
+        admit(tx)?;
+    }
     if candidate.recheck {
         let prepared = if held || mate_precedence {
             None
@@ -1330,6 +1352,186 @@ mod tests {
         catalog::apply_tactic(db, &plan)
     }
 
+    async fn after_queue_offer<F>(mut submit: impl FnMut() -> F) -> Result<Value>
+    where
+        F: Future<Output = Result<Value>>,
+    {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let reply = submit().await?;
+                if reply["status"] != "queue_deferred" {
+                    return Ok(reply);
+                }
+                tokio::time::sleep(crate::maintenance_pacing::MAINTENANCE_PROBE).await;
+            }
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tactic_socket_offers_required_study_before_fork_publication_and_replays() -> Result<()>
+    {
+        use crate::{daily_store, maintenance_pacing::STUDY_OFFER, tactic_worker_protocol as wire};
+        use tokio::net::UnixStream;
+
+        for has_review in [true, false] {
+            let dir = tempfile::tempdir_in("/tmp")?;
+            let path = dir.path().join("db");
+            let mut db = Database::init(&path)?;
+            let now = chrono::Utc::now().timestamp();
+            let fen = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+            let pgn = format!(
+                "[White \"Opponent\"]\n[Black \"Learner\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... Qd4 1/2-1/2"
+            );
+            let game = crate::games::archive_game(
+                chess::parse_pgn(&pgn, false, 1)?.remove(0)?,
+                "Learner",
+            )?;
+            crate::games::accept_game(&db, &game)?;
+            let board = chess::position(fen)?;
+            let roots = chess::forks::roots(&board, test_deadline())?;
+            db.execute(
+                "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+                 VALUES(?1,0,1,?2,'d8d4',?3,?4)",
+                params![
+                    game.game.id,
+                    chess::position_id(&board),
+                    fen,
+                    serde_json::to_string(&roots)?
+                ],
+            )?;
+            let work = next(&db, now)?.unwrap();
+            let evidence = fixture_evidence(&work, "d8h4")?;
+            let Some(PreparedMaterial::NeedPosition(fen)) =
+                prepare_submission(&db, &work, &evidence, &[], test_deadline())?
+            else {
+                panic!("Expected the fork defense position");
+            };
+            let followup = fixture_evidence(
+                &Work {
+                    fen: fen.clone(),
+                    ..work.clone()
+                },
+                "h4d4",
+            )?;
+            let followups = vec![ScoredPosition {
+                fen,
+                evidence: serde_json::to_value(&followup)?,
+            }];
+            assert!(matches!(
+                prepare_submission(&db, &work, &evidence, &followups, test_deadline())?,
+                Some(PreparedMaterial::Lesson { .. })
+            ));
+            let evidence = serde_json::to_value(&evidence)?;
+            db.execute(
+                "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=1",
+                [],
+            )?;
+            if has_review {
+                db.execute(
+                    "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                     VALUES ('unrelated','tactic','Review','white',?1,'unrelated','[\"e2e4\"]')",
+                    [chess::fen(&chess::position("")?)],
+                )?;
+                db.execute(
+                    "INSERT INTO learning VALUES('unrelated',1,1,?1,?1)",
+                    [now - 60],
+                )?;
+            }
+            while !queue_store::seed_batch(&mut db)? {}
+            daily_store::prepare_test_day(&mut db, now)?;
+            assert!(matches!(
+                queue_store::maintenance_order(&db, now)?,
+                queue_store::MaintenanceOrder::Offer(_)
+            ));
+            let writer = crate::writer::Writer::start(db, None)?;
+            let (_shutdown, stop) = tokio::sync::watch::channel(false);
+            let _handoff = crate::tactic_worker_socket::start(&path, writer.clone(), stop)?;
+            let mut reader = Database::open(&path)?;
+            let submit = || async {
+                let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
+                wire::send(
+                    &mut stream,
+                    &wire::Request::Submit {
+                        work: work.clone(),
+                        evidence: evidence.clone(),
+                        followups: followups.clone(),
+                    },
+                )
+                .await?;
+                Ok::<Value, anyhow::Error>(wire::read(&mut stream).await?)
+            };
+            let deferred = json!({"status":"queue_deferred"});
+            let version = |db: &Connection| -> rusqlite::Result<i64> {
+                db.pragma_query_value(None, "data_version", |row| row.get(0))
+            };
+            let before = version(&reader)?;
+            assert_eq!(submit().await?, deferred);
+            assert_eq!(version(&reader)?, before);
+            assert_eq!(status(&reader)?["forks"]["unresolved"], 1);
+            assert_eq!(
+                daily_store::counts(&reader, now)?.unwrap()["preparing"],
+                false
+            );
+            let dataset = db::dataset(&reader)?;
+            let offered = writer
+                .foreground(move |db| {
+                    review::next_at(
+                        db,
+                        Next {
+                            after: None,
+                            dataset: Some(dataset),
+                        },
+                        now,
+                    )
+                })
+                .await?;
+            if has_review {
+                assert_eq!(
+                    study_store::test_attempt_card(&reader, offered.unwrap().attempt)?,
+                    "unrelated"
+                );
+                writer
+                    .foreground(|db| {
+                        db.execute(
+                            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                         VALUES ('later','tactic','Later','white',?1,'later','[\"e2e4\"]')",
+                            [chess::fen(&chess::position("")?)],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                assert!(matches!(
+                    queue_store::maintenance_order(&reader, now)?,
+                    queue_store::MaintenanceOrder::Preparing
+                ));
+                tokio::time::sleep(STUDY_OFFER).await;
+                let before = version(&reader)?;
+                assert_eq!(submit().await?, deferred);
+                assert_eq!(version(&reader)?, before);
+                writer
+                    .foreground(move |db| daily_store::prepare_test_day(db, now))
+                    .await?;
+                assert_eq!(submit().await?, deferred);
+            } else {
+                assert!(offered.is_none());
+            }
+            let accepted = after_queue_offer(submit).await?;
+            assert_eq!(accepted, json!({"status":"ok","outcome":"published"}));
+            assert_eq!(status(&reader)?["forks"]["published"], 1);
+            assert!(matches!(
+                queue_store::maintenance_order(&reader, now)?,
+                queue_store::MaintenanceOrder::Preparing
+            ));
+            let before = version(&reader)?;
+            let lock = reader.transaction_with_behavior(Immediate)?;
+            assert_eq!(submit().await?, accepted);
+            lock.rollback()?;
+            assert_eq!(version(&reader)?, before);
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tactic_socket_lock_leaves_writes_unaccepted_and_preserves_verdict_replay() -> Result<()>
     {
@@ -1343,6 +1545,7 @@ mod tests {
         assert!(queue_store::seed_batch(&mut database)?);
         study_store::issue(&database, Some((&card, "tactic")))?;
         let view = study_store::current(&database)?.unwrap();
+        crate::daily_store::prepare_test_day(&mut database, chrono::Utc::now().timestamp())?;
         let work = next(&database, 0)?.unwrap();
         let evidence = serde_json::to_value(fixture_evidence(&work, B)?)?;
         let writer = Writer::start(database, None)?;
@@ -1382,6 +1585,8 @@ mod tests {
 
         // The socket reply can be lost after publication. Read the durable transition
         // and then send the original work and evidence again.
+        assert_eq!(request(submit()).await?, json!({"status":"queue_deferred"}));
+        tokio::time::sleep(crate::maintenance_pacing::STUDY_OFFER).await;
         let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
         wire::send(&mut stream, &submit()).await?;
         drop(stream);
@@ -1541,12 +1746,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tactic_socket_definite_rejection_backs_off_and_next_can_publish() -> Result<()> {
         use crate::{tactic_worker_protocol as wire, tactic_worker_socket, writer::Writer};
-        use tokio::{net::UnixStream, time::timeout};
+        use tokio::net::UnixStream;
 
         for reject_before_writer in [true, false] {
             let dir = tempfile::tempdir_in("/tmp")?;
             let path = dir.path().join("db");
-            let database = Database::init(&path)?;
+            let mut database = Database::init(&path)?;
             existing(&database, Some(FEN))?;
             database.execute_batch(
                 "INSERT INTO missed_captures
@@ -1576,6 +1781,8 @@ mod tests {
                 B
             };
 
+            while !queue_store::seed_batch(&mut database)? {}
+            crate::daily_store::prepare_test_day(&mut database, chrono::Utc::now().timestamp())?;
             let writer = Writer::start(database, None)?;
             let (_shutdown, stop) = tokio::sync::watch::channel(false);
             let _handoff = tactic_worker_socket::start(&path, writer, stop)?;
@@ -1600,11 +1807,8 @@ mod tests {
             };
             let before =
                 reader.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
-            let rejected = timeout(
-                Duration::from_secs(2),
-                request(submit(work.clone(), rejected_root)?),
-            )
-            .await??;
+            let rejected =
+                after_queue_offer(|| request(submit(work.clone(), rejected_root).unwrap())).await?;
             assert_eq!(rejected, json!({"status":"retry","error":"protocol"}));
             assert_eq!(
                 reader.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?,
@@ -1628,7 +1832,7 @@ mod tests {
                 serde_json::from_value(request(wire::Request::Next).await?["work"].clone())?;
             assert_eq!(successor.ply, 1);
             let publish = || submit(successor.clone(), B);
-            let committed = request(publish()?).await?;
+            let committed = after_queue_offer(|| request(publish().unwrap())).await?;
             assert_eq!(committed, json!({"status":"ok","outcome":"published"}));
             assert_eq!(request(publish()?).await?, committed);
             assert!(request(wire::Request::Next).await?["work"].is_null());
@@ -1692,7 +1896,7 @@ mod tests {
         let evidence = fixture_evidence(&work, B)?;
         let deadline = Instant::now() + Duration::from_millis(250);
         let result = apply_before(&mut database, deadline, |tx| {
-            assert_eq!(publish(tx, &work, &evidence, None)?, "narrowed");
+            assert_eq!(publish(tx, &work, &evidence, None, |_| Ok(()))?, "narrowed");
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             Ok(())
         });

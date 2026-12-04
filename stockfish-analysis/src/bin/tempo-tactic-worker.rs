@@ -65,12 +65,20 @@ async fn report(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    Idle,
+    Finished,
+    Replay,
+    QueueDeferred,
+}
+
 async fn turn(
     path: &Path,
     engine: &Stockfish,
     admission: &Semaphore,
     pending: &mut Option<Message>,
-) -> Result<bool> {
+) -> Result<Turn> {
     let deadline = Instant::now() + Duration::from_secs(25);
     let (work, mut root, mut followups, mut next_fen) = match pending.as_ref() {
         Some(Message::Submit {
@@ -88,10 +96,10 @@ async fn turn(
             let mut reply = request(path, &Message::Next).await?;
             accepted(&reply)?;
             let Some(work) = serde_json::from_value::<Option<Work>>(reply["work"].take())? else {
-                return Ok(false);
+                return Ok(Turn::Idle);
             };
             if admission.available_permits() == 0 {
-                return Ok(false);
+                return Ok(Turn::Idle);
             }
             let fen = work.fen.clone();
             (work, None, Vec::new(), Some(fen))
@@ -129,14 +137,19 @@ async fn turn(
         };
         let reply = timeout_at(search_deadline, request_frame(path, &frame)).await;
         let Ok(Ok(value)) = reply else {
-            return Ok(true);
+            return Ok(Turn::Replay);
         };
         let Ok(reply) = serde_json::from_value::<wire::SubmitReply>(value) else {
-            return Ok(true);
+            return Ok(Turn::Replay);
         };
+        if matches!(reply, wire::SubmitReply::QueueDeferred) {
+            return Ok(Turn::QueueDeferred);
+        }
         *pending = None;
         match reply {
-            wire::SubmitReply::Ok { .. } | wire::SubmitReply::StaleWork => return Ok(true),
+            wire::SubmitReply::Ok { .. } | wire::SubmitReply::StaleWork => {
+                return Ok(Turn::Finished);
+            }
             wire::SubmitReply::Retry { error } => break error,
             wire::SubmitReply::NeedPosition { fen } if followups.len() < 2 => next_fen = Some(fen),
             _ => break Failure::InvalidEvidence,
@@ -147,7 +160,7 @@ async fn turn(
         error: failure,
     };
     accepted(&timeout_at(deadline, request(path, &retry)).await??)?;
-    Ok(true)
+    Ok(Turn::Finished)
 }
 
 async fn evaluate_roots(
@@ -546,11 +559,12 @@ async fn main() -> Result<()> {
     let mut pending = None;
     loop {
         match turn(&path, &engine, &admission, &mut pending).await {
-            Ok(true) if pending.is_some() => sleep(Duration::from_secs(2)).await,
-            Ok(true) => {}
-            Ok(false) if operation == "drain" => return report(&status).await,
+            Ok(Turn::QueueDeferred) => sleep(Duration::from_millis(250)).await,
+            Ok(Turn::Replay) => sleep(Duration::from_secs(2)).await,
+            Ok(Turn::Finished) => {}
+            Ok(Turn::Idle) if operation == "drain" => return report(&status).await,
             Err(err) if operation == "drain" => return Err(err),
-            Ok(false) => sleep(Duration::from_secs(5)).await,
+            Ok(Turn::Idle) => sleep(Duration::from_secs(5)).await,
             Err(err) => {
                 eprintln!("{err:#}");
                 sleep(Duration::from_secs(30)).await;
@@ -585,12 +599,22 @@ mod tests {
             }],
         });
         let original = serde_json::to_vec(pending.as_ref().unwrap())?;
-        for value in [
-            Some(serde_json::json!({"status":"unavailable"})),
-            None,
-            Some(serde_json::json!({"status":"ok", "outcome":"published"})),
+        for (value, outcome) in [
+            (
+                Some(serde_json::json!({"status":"unavailable"})),
+                Turn::Replay,
+            ),
+            (None, Turn::Replay),
+            (
+                Some(serde_json::json!({"status":"queue_deferred"})),
+                Turn::QueueDeferred,
+            ),
+            (
+                Some(serde_json::json!({"status":"ok", "outcome":"published"})),
+                Turn::Finished,
+            ),
         ] {
-            let complete = value.as_ref().and_then(|value| value["status"].as_str()) == Some("ok");
+            let complete = outcome == Turn::Finished;
             let deliver = async {
                 let (mut stream, _) = socket.accept().await?;
                 let mut frame = Vec::new();
@@ -604,7 +628,7 @@ mod tests {
             let (handled, delivered) =
                 tokio::join!(turn(&path, &engine, &admission, &mut pending), deliver);
             delivered?;
-            assert!(handled?);
+            assert_eq!(handled?, outcome);
             assert_eq!(pending.is_none(), complete);
         }
         fs::remove_file(path)?;
@@ -658,7 +682,7 @@ mod tests {
             let (handled, delivered) =
                 tokio::join!(turn(&path, &engine, &admission, &mut pending), deliver);
             delivered?;
-            assert!(handled?);
+            assert_eq!(handled?, Turn::Finished);
             assert!(pending.is_none());
 
             let next = async {
@@ -682,7 +706,7 @@ mod tests {
             let (handled, delivered) =
                 tokio::join!(turn(&path, &engine, &admission, &mut pending), next);
             delivered?;
-            assert!(!handled?);
+            assert_eq!(handled?, Turn::Idle);
         }
         fs::remove_file(path)?;
         Ok(())
@@ -830,7 +854,7 @@ mod tests {
                     .unwrap();
                 permits
             });
-        assert!(!work.unwrap());
+        assert_eq!(work.unwrap(), Turn::Idle);
         assert_eq!(observed, 1);
         fs::remove_file(socket).unwrap();
     }

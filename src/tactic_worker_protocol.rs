@@ -91,6 +91,7 @@ pub enum SubmitReply {
     Ok { outcome: Verdict },
     InvalidEvidence,
     StaleWork,
+    QueueDeferred,
     NeedPosition { fen: String },
     Retry { error: Failure },
 }

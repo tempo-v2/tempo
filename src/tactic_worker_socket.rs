@@ -2,6 +2,8 @@
 use crate::{
     capture_publication,
     db::Database,
+    maintenance_pacing::PublicationPacing,
+    queue_store,
     tactic_worker_protocol::{self as wire, Request},
     writer::Writer,
 };
@@ -12,6 +14,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, FileTypeExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -23,6 +26,17 @@ use tokio::{
 
 const IO_DEADLINE: Duration = Duration::from_secs(2);
 const SUBMIT_REPLY_MARGIN: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+struct QueueDeferred;
+
+impl std::fmt::Display for QueueDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Prepared Study order is being offered or rebuilt")
+    }
+}
+
+impl std::error::Error for QueueDeferred {}
 
 pub struct Handoff {
     pub owner: u32,
@@ -92,14 +106,22 @@ fn listen(
     mut stop: watch::Receiver<bool>,
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
+        let pacing = Arc::new(Mutex::new(PublicationPacing::default()));
         loop {
             let (stream, _) = tokio::select! {
                 biased;
                 _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
                 result = listener.accept() => result?,
             };
-            if let Err(error) =
-                handle(stream, database.clone(), writer.clone(), status, &mut stop).await
+            if let Err(error) = handle(
+                stream,
+                database.clone(),
+                writer.clone(),
+                status,
+                pacing.clone(),
+                &mut stop,
+            )
+            .await
             {
                 eprintln!("Tactic worker connection: {error:#}");
             }
@@ -112,6 +134,7 @@ async fn handle(
     database: PathBuf,
     writer: Writer,
     status: bool,
+    pacing: Arc<Mutex<PublicationPacing>>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let budget = if status {
@@ -138,8 +161,9 @@ async fn handle(
     } else {
         deadline
     };
-    let mut task =
-        tokio::task::spawn_blocking(move || dispatch(request, &database, &writer, work_deadline));
+    let mut task = tokio::task::spawn_blocking(move || {
+        dispatch(request, &database, &writer, pacing, work_deadline)
+    });
     let reply = match timeout_at(deadline.into(), &mut task).await {
         Ok(reply) => join_dispatch(reply)?,
         Err(_) => {
@@ -216,6 +240,7 @@ fn dispatch(
     request: Request,
     database: &Path,
     writer: &Writer,
+    pacing: Arc<Mutex<PublicationPacing>>,
     deadline: Instant,
 ) -> Result<Value> {
     ensure!(Instant::now() < deadline, crate::writer::Unavailable);
@@ -261,9 +286,27 @@ fn dispatch(
                 Err(error) => return uncommitted_submit(error, deadline),
             };
             let admission = writer.submit_before(true, deadline, None, move |db| {
-                capture_publication::submit_prepared(db, &work, &evidence, prepared, deadline)
+                capture_publication::submit_with_admission(
+                    db,
+                    &work,
+                    &evidence,
+                    prepared,
+                    deadline,
+                    |tx| {
+                        let ready =
+                            queue_store::maintenance_order(tx, chrono::Utc::now().timestamp())?;
+                        ensure!(
+                            pacing.lock().unwrap().admit(Instant::now(), ready),
+                            QueueDeferred
+                        );
+                        Ok(())
+                    },
+                )
             })?;
             let outcome = match tokio::runtime::Handle::current().block_on(admission.wait()) {
+                Err(error) if error.is::<QueueDeferred>() => {
+                    return Ok(serde_json::to_value(wire::SubmitReply::QueueDeferred)?);
+                }
                 Err(error) if error.is::<capture_publication::BeforeCommitRollback>() => {
                     return uncommitted_submit(error, deadline);
                 }
@@ -309,6 +352,7 @@ mod tests {
                 dir.path().join("missing-db"),
                 writer,
                 false,
+                Arc::default(),
                 &mut stop
             ),
             async {

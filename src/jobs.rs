@@ -1,8 +1,9 @@
 use crate::{
     game_feedback, game_pipeline,
     job_store::{self, ARCHIVE_RESUME_PAGE, ArchiveGame, FailedTurn, Job},
+    maintenance_pacing::PublicationPacing,
     providers::{self, Feed, Provider},
-    queue_store::{self, MaintenanceOrder, ReadyGeneration},
+    queue_store,
     scanner::{self, Detector, Observation, REPERTOIRE_VERSION},
     uploads::Staging,
     writer::Writer,
@@ -25,58 +26,15 @@ use reads::JobReads;
 const GAME_TURN: Duration = Duration::from_secs(60);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 const DAILY_SYNC_POLL: Duration = Duration::from_secs(60);
-const MAINTENANCE_PROBE: Duration = Duration::from_millis(250);
-const STUDY_OFFER: Duration = Duration::from_millis(500);
-
-#[derive(Clone, Copy, Default)]
-struct MateMaintenance {
-    offered: Option<(ReadyGeneration, Instant)>,
-    probe_at: Option<Instant>,
-}
-
-impl MateMaintenance {
-    fn wait(self, now: Instant) -> Option<Duration> {
-        self.probe_at
-            .filter(|deadline| *deadline > now)
-            .map(|deadline| deadline.duration_since(now))
-    }
-
-    fn admit(&mut self, now: Instant, ready: MaintenanceOrder) -> bool {
-        let generation = match ready {
-            MaintenanceOrder::Preparing => {
-                self.offered = None;
-                self.probe_at = Some(now + MAINTENANCE_PROBE);
-                return false;
-            }
-            MaintenanceOrder::NoTacticOffer => {
-                *self = Self::default();
-                return true;
-            }
-            MaintenanceOrder::Offer(generation) => generation,
-        };
-        let deadline = self
-            .offered
-            .filter(|(prior, _)| *prior == generation)
-            .map_or(now + STUDY_OFFER, |(_, deadline)| deadline);
-        if now >= deadline {
-            *self = Self::default();
-            return true;
-        }
-        self.offered = Some((generation, deadline));
-        self.probe_at = Some(deadline);
-        false
-    }
-}
-
 /// The optional Catalog batch can invalidate Queue's required order. Sample its
 /// owner within the very transaction that would apply the sealed checkpoint.
 fn apply_mate_maintenance(
     db: &mut Connection,
     batch: &game_pipeline::DetectorBatch,
-    mut pacing: MateMaintenance,
+    mut pacing: PublicationPacing,
     now: Instant,
     study_time: i64,
-) -> Result<MateMaintenance> {
+) -> Result<PublicationPacing> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let ready = queue_store::maintenance_order(&tx, study_time)?;
     if pacing.admit(now, ready) {
@@ -134,7 +92,7 @@ pub fn worker(
     let feed = Feed::new(shutdown.clone())?;
     ready.send_replace(true);
     let mut failed: Option<FailedTurn> = None;
-    let mut mate_maintenance = MateMaintenance::default();
+    let mut mate_maintenance = PublicationPacing::default();
     let mut next_sync_check = Instant::now();
     while !*shutdown.borrow() {
         if Instant::now() >= next_sync_check {
@@ -237,7 +195,7 @@ fn detector_turn(
     detector: Detector,
     whole_archive: bool,
     deadline: Instant,
-    mate_maintenance: &mut MateMaintenance,
+    mate_maintenance: &mut PublicationPacing,
 ) -> Result<bool> {
     let id = job.id;
     let (version, sealed) = db.detector_checkpoint(id)?;
@@ -516,7 +474,7 @@ fn run(
     staging: &Staging,
     job: &Job,
     deadline: Instant,
-    mate_maintenance: &mut MateMaintenance,
+    mate_maintenance: &mut PublicationPacing,
 ) -> Result<()> {
     let id = job.id;
     let mut upload_file = None;
@@ -898,6 +856,10 @@ fn provider_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        maintenance_pacing::{MAINTENANCE_PROBE, STUDY_OFFER},
+        queue_store::MaintenanceOrder,
+    };
 
     fn sealed_maintenance_batch(db: &mut Connection) -> Result<game_pipeline::DetectorBatch> {
         use crate::{chess, games};
@@ -1064,7 +1026,7 @@ mod tests {
         let pacing = apply_mate_maintenance(
             &mut db,
             &batch,
-            MateMaintenance::default(),
+            PublicationPacing::default(),
             start,
             study_time,
         )?;
@@ -1218,7 +1180,7 @@ mod tests {
             let pacing = apply_mate_maintenance(
                 &mut db,
                 &batch,
-                MateMaintenance::default(),
+                PublicationPacing::default(),
                 start,
                 study_time,
             )?;

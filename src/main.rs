@@ -31,6 +31,7 @@ mod learning;
 mod legacy;
 mod lichess_catalog;
 mod lichess_play;
+mod maintenance_pacing;
 mod opening_book;
 mod opening_catalog;
 mod opening_edit;
