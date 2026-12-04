@@ -675,7 +675,7 @@ export function Gaps() {
       {pickerLookupFailed && <button type="button" onClick={() => setPickerLookupRetry(count => count + 1)}>
         Retry saved repertoire lookup
       </button>}
-      {book && <VariantPicker canCreate={Boolean(variantSave.dataset)} key={repertoireKey(book)} book={book} variant={draft.variant} disabled={locked}
+      {book && <VariantPicker dataset={variantSave.dataset} retryContext={variantSave.retryContext} key={repertoireKey(book)} book={book} variant={draft.variant} disabled={locked}
         onSelect={variant => {setShowOverride(false);update({variant});}} />}
       {book && draft.variant && <button type="button" onClick={() => setShowOverride(value => !value)}>
         {showOverride ? "Close variant editor" : "Edit variant"}

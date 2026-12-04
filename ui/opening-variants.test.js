@@ -354,3 +354,61 @@ test("saved replacement listing offers explicit retry after temporary unavailabi
     delete globalThis.window;
   }
 });
+
+test("variant Create binds the active dataset and ignores late acceptance after a switch", async t => {
+  const { VariantPicker } = await componentModule();
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const book = { id: "same-base", color: "white" };
+  const sent = [];
+  const selected = [];
+  let contextReloads = 0;
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (request.method !== "POST") return Response.json({ variants: [] });
+    assert.equal(path, "/api/coverage/variants");
+    sent.push(JSON.parse(request.body));
+    if (sent.length === 1) return Response.json({ code: "variant_dataset_changed" }, { status: 409 });
+    if (sent.length === 2) return held;
+    if (sent.length === 3) return Response.json({ id: "wrong", dataset: "A", name: "Ruy Lopez" });
+    return Response.json({ id: "right", dataset: "B", name: "Ruy Lopez" });
+  });
+  const render = dataset => root.render(createElement(VariantPicker, {
+    dataset, book, variant: "", onSelect: id => selected.push(id),
+    retryContext: () => { contextReloads++; },
+  }));
+  const createButton = () => [...document.querySelectorAll("button")]
+    .find(button => button.textContent === "Create linked variant");
+  try {
+    await act(async () => render("A"));
+    await act(async () => {
+      const input = document.querySelector("input");
+      input.value = "Ruy Lopez";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    assert.equal(createButton().disabled, false);
+    await act(async () => createButton().click());
+    assert.deepEqual(sent[0], { base: "same-base", color: "white", name: "Ruy Lopez", dataset: "A" });
+    assert.equal(contextReloads, 1);
+    assert.deepEqual(selected, []);
+
+    await act(async () => createButton().click());
+    await act(async () => render("B"));
+    await act(async () => release(Response.json({ id: "late", dataset: "A", name: "Ruy Lopez" })));
+    assert.deepEqual(selected, []);
+
+    await act(async () => createButton().click());
+    assert.deepEqual(selected, []);
+    assert.match(document.body.textContent, /Create acknowledgement was incomplete/);
+    await act(async () => createButton().click());
+    assert.deepEqual(selected, ["right"]);
+    assert.deepEqual(sent.map(body => body.dataset), ["A", "A", "B", "B"]);
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});

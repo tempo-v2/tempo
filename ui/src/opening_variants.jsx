@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
 
@@ -170,13 +170,18 @@ export function useVariantSave(onSaved) {
   return { dataset, pending, saving, notice, save, contextError, retryContext };
 }
 
-export function VariantPicker({ book, variant, onSelect, disabled, canCreate }) {
+export function VariantPicker({ book, variant, onSelect, disabled, dataset, retryContext }) {
   const [rows, setRows] = useState([]);
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [generation, refresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const mounted = useRef(false);
+  const activeDataset = useRef(null);
+  useLayoutEffect(() => {
+    activeDataset.current = dataset;
+    return () => { activeDataset.current = null; };
+  }, [dataset]);
   const listEpoch = useRef(0);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
@@ -189,25 +194,31 @@ export function VariantPicker({ book, variant, onSelect, disabled, canCreate }) 
     } catch (error) {
       if (!signal.aborted) setError(error.message);
     }
-  }), [book.id, book.color, generation]);
+  }), [book.id, book.color, dataset, generation]);
 
   async function create() {
+    if (!dataset || dataset !== activeDataset.current || !name.trim() || busy) return;
     setBusy(true);
     setError("");
     try {
       const created = await api("coverage/variants", {
-        base: book.id, color: book.color, name,
+        base: book.id, color: book.color, name, dataset,
       }, undefined, { requireJson: true });
-      if (!mounted.current) return;
+      if (dataset !== activeDataset.current) return;
+      if (created?.dataset !== dataset || typeof created.id !== "string" || !created.id) {
+        throw new Error("Create acknowledgement was incomplete. Reload variants.");
+      }
       listEpoch.current++;
       setRows(current => [...current.filter(row => row.id !== created.id), created]);
       refresh(value => value + 1);
       setName("");
       onSelect(created.id);
     } catch (error) {
-      setError(error.message);
+      if (dataset !== activeDataset.current) return;
+      if (error.code === "variant_dataset_changed") retryContext();
+      else setError(error.message);
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   }
 
@@ -216,8 +227,8 @@ export function VariantPicker({ book, variant, onSelect, disabled, canCreate }) 
       <option value="">Base repertoire</option>
       {rows.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
     </select></label>
-    <label>New variant name <input maxLength={160} value={name} onChange={event => setName(event.target.value)} /></label>
-    <button type="button" disabled={!canCreate || !name.trim()} onClick={create}>Create linked variant</button>
+    <label>New variant name <input maxLength={160} value={name} onInput={event => setName(event.target.value)} /></label>
+    <button type="button" disabled={!dataset || !name.trim()} onClick={create}>Create linked variant</button>
     {error && <><p role="alert">{error}</p><button type="button" onClick={() => { setError(""); refresh(value => value + 1); }}>Reload variants</button></>}
   </fieldset>;
 }
