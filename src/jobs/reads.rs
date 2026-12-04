@@ -7,7 +7,7 @@ use crate::{
     scanner::TacticProgram,
 };
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     path::Path,
     time::{Duration, Instant},

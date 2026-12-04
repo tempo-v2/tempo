@@ -15,7 +15,7 @@ use crate::{
     scanner::{self, Detector, Observation, TacticProgram},
 };
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{Connection, TransactionBehavior::Immediate, params};
 
 fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
     if let Some((detector, _)) = Detector::from_job(operation) {
