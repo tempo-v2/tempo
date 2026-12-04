@@ -9,18 +9,19 @@ const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 export function Settings({ sounds, pieceGlide, openingPlayback, openExplorer, onBackToOpenings }) {
   const soundEnabled = useSyncExternalStore(sounds.subscribe, sounds.getEnabled);
   return <section className="settings-page"><h1>Settings</h1>
+    {onBackToOpenings && <button type="button" onClick={onBackToOpenings}>Back to opening analysis</button>}
     <label className="settings-toggle">
       <input type="checkbox" checked={soundEnabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
       Board sounds
     </label>
     <TimingSetting label="Piece glide duration" description="Applies in this browser."
       range={pieceGlideRange} value={pieceGlide.duration} save={pieceGlide.save} />
-    <ExplorerSettings focus={openExplorer} onBack={onBackToOpenings} />
+    <ExplorerSettings focus={openExplorer} />
     <InstallationSettings openingPlayback={openingPlayback} />
   </section>;
 }
 
-function ExplorerSettings({ focus, onBack }) {
+function ExplorerSettings({ focus }) {
   const [status, setStatus] = useState(null);
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
@@ -48,7 +49,6 @@ function ExplorerSettings({ focus, onBack }) {
     finally { setBusy(false); }
   }
   return <section aria-labelledby="lichess-explorer-settings">
-    {onBack && <button type="button" onClick={onBack}>Back to opening analysis</button>}
     <h2 id="lichess-explorer-settings">Lichess Explorer</h2>
     <p>{status?.configured ? "An API token is saved." : "Add a personal API token to see rated Lichess games in Openings."}</p>
     <ol>

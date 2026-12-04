@@ -116,6 +116,10 @@ function useBook(dataset, moves, selected) {
 
 export function OpeningBrowser({ sounds, onDraft, onSettings, onResumeDraft }) {
   const [context, setContext] = useState(null);
+  const [returning] = useState(() => {
+    try { return sessionStorage.getItem(storageKey) !== null; }
+    catch { return false; }
+  });
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
     try {
@@ -125,6 +129,7 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, onResumeDraft }) {
       if (!signal.aborted) setContext({ error: error.message });
     }
   }), [retry]);
+  if (returning && !context) return <p role="status">Restoring your opening board…</p>;
   return <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} onResumeDraft={onResumeDraft} />;
@@ -229,7 +234,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
       start = matched + Number(first.color !== selected.color[0]);
     }
     if (start >= shown.length) return;
-    onDraft({ ...route, start_at: start, color: selected?.color,
+    const possibleReplacement = departed && chosen.next.length > 0 && history[matched].color === selected?.color[0];
+    onDraft({ ...route, start_at: start, color: selected?.color, possibleReplacement,
       destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
   }
 

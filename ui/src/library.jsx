@@ -305,7 +305,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   }
   function browserDraft(overrides = {}) {
     return { ...draft, name, color, destination, source: "browser", dataset: browserDataset,
-      continuationId, replacementEntry, replacementSaved, saveRequest, retainedDestination, ...overrides };
+      continuationId, replacementEntry, replacementSaved, saveRequest, retainedDestination,
+      possibleReplacement: fromGame?.possibleReplacement, ...overrides };
   }
   const parkBrowserDraft = useEffectEvent(() => {
     if (!browserDataset || !onBrowserDraft) return;
@@ -328,6 +329,27 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     if (reply.kind === "covered") throw new Error("These moves are already in this repertoire.");
     if (reply.kind !== "branch") throw new Error("Could not check this repertoire. Try again.");
     return reply.start_at;
+  }
+
+  async function readReplacement(startAt) {
+    if (!browserDataset || !saveDestination) return null;
+    const preview = await api("openings/browse/conflict", { dataset: browserDataset, moves: draft.moves,
+      start_at: startAt, book: { id: saveDestination.id, color: saveDestination.color } },
+    AbortSignal.timeout(1000), { requireJson: true });
+    if (preview.kind === "conflict" && preview.witness) return preview;
+    if (preview.kind === "clear") return null;
+    throw new Error("The saved reply changed or could not be located. Review the repertoire and try again.");
+  }
+
+  async function checkReplacement() {
+    setBusy(true);
+    setDraftError("");
+    try {
+      const preview = await readReplacement(await effectiveStart());
+      setReplacementPreview(preview);
+      if (!preview) setDraftError("There is no current reply conflict. You can add the line.");
+    } catch (error) { setDraftError(error.message); }
+    finally { setBusy(false); }
   }
 
   async function save(event) {
@@ -374,11 +396,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       }
       if (browserDataset && saveDestination && error.code === "opening_reply_conflict" && error.replies) {
         try {
-          const preview = await api("openings/browse/conflict", { dataset: browserDataset, moves: request.route.moves,
-            start_at: request.start_at, book: { id: saveDestination.id, color: saveDestination.color } },
-          AbortSignal.timeout(1000), { requireJson: true });
-          if (preview.kind === "conflict" && preview.witness) setReplacementPreview(preview);
-          else setDraftError("The saved reply changed or could not be located. Review the repertoire and try again.");
+          const preview = await readReplacement(request.start_at);
+          setReplacementPreview(preview);
+          if (!preview) setDraftError("The saved reply changed. Review the repertoire and try again.");
         } catch {
           setDraftError("Could not locate the saved reply. Keep your draft and try again.");
         }
@@ -777,6 +797,14 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       <div className="openings-details" ref={details} tabIndex={desktop && hasBoard ? 0 : undefined}
         role="region" aria-label="Opening details">
         {desktop && opening && <h2 tabIndex={-1} ref={replayHeading}>{opening.name}</h2>}
+        {browserDataset && drafting && !holdDraft && (replacementPreview || fromGame?.possibleReplacement && saveDestination && !replacementSaved) &&
+          <div className="controls">
+            {replyConflict && <span>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></span>}
+            <button type="button" disabled={lineEditBlocked || busy || dataset !== browserDataset}
+              onClick={replacementPreview ? previewReplacement : checkReplacement}>
+              {replacementPreview ? "Review reply replacement" : "Check saved reply"}
+            </button>
+          </div>}
         {showGameDraft && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
@@ -830,9 +858,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
             }}>Discard line draft</button>
           </form>}
           {drafting && <>
-            {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
-            {replacementPreview && !replacementEntry && <button type="button" disabled={lineEditBlocked || busy}
-              onClick={previewReplacement}>Review reply replacement</button>}
+            {!browserDataset && replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
             {replacementEntry && !pendingEdit && <p role="status">Reply replacement confirmation is pending.{" "}
               <button type="button" disabled={busy} onClick={retryBrowserReplacement}>Recover replacement</button></p>}
             {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
