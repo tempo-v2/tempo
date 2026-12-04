@@ -69,9 +69,11 @@ pub struct Reply {
     pub variant: bool,
 }
 
+type SharedRoutes = BTreeMap<String, (std::sync::Arc<chess::Route>, usize, String)>;
+
 pub struct Book {
     pub replies: BTreeMap<String, Reply>,
-    shared: BTreeMap<String, (std::sync::Arc<chess::Route>, usize, String)>,
+    shared: SharedRoutes,
     pub quarantined: BTreeSet<String>,
 }
 
@@ -115,52 +117,86 @@ fn lines(db: &Connection, id: &str) -> Result<Vec<Line>> {
     Ok(lines)
 }
 
-fn local_replies(
-    color: &str,
-    lines: &[Line],
-) -> Result<(BTreeMap<String, Reply>, BTreeSet<String>)> {
-    let mut replies: BTreeMap<String, Reply> = BTreeMap::new();
-    let mut replacements = BTreeSet::new();
+fn record_local_reply(
+    replies: &mut BTreeMap<String, Reply>,
+    position: String,
+    board: &Chess,
+    movement: &str,
+) -> Result<()> {
+    if let Some(previous) = replies.get(&position) {
+        ensure!(
+            previous.movement == movement,
+            "The variant already has a different reply here."
+        );
+    } else {
+        replies.insert(
+            position,
+            Reply {
+                fen: chess::fen(board),
+                movement: movement.into(),
+                variant: true,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn explicit_replies(color: &str, lines: &[Line]) -> Result<BTreeMap<String, Reply>> {
+    let mut anchors = BTreeMap::new();
     for line in lines {
         ensure!(
             line.start_at < line.route.moves.len() && line.route.moves.len() <= PLY_LIMIT,
             "Supply an alternate move or continuation of at most 200 plies."
         );
-        walk(&line.route, |board, movement, ply| {
-            if ply == line.start_at {
-                ensure!(
-                    chess::color_name(board.turn()) == color,
-                    "Choose a move for your repertoire side."
-                );
-                if line.replaces {
-                    replacements.insert(chess::position_id(board));
-                }
-            }
-            if !movement.is_empty()
-                && ply >= line.start_at
-                && chess::color_name(board.turn()) == color
-            {
-                let position = chess::position_id(board);
-                if let Some(previous) = replies.get(&position) {
-                    ensure!(
-                        previous.movement == movement,
-                        "The variant already has a different reply here."
-                    );
-                } else {
-                    replies.insert(
-                        position,
-                        Reply {
-                            fen: chess::fen(board),
-                            movement: movement.into(),
-                            variant: true,
-                        },
-                    );
-                }
-            }
-            Ok(true)
-        })?;
+        if line.replaces {
+            let board = chess::board_at(&line.route, line.start_at)?;
+            ensure!(
+                chess::color_name(board.turn()) == color,
+                "Choose a move for your repertoire side."
+            );
+            let movement = chess::parse_move(&board, &line.route.moves[line.start_at])?;
+            record_local_reply(
+                &mut anchors,
+                chess::position_id(&board),
+                &board,
+                &chess::uci(movement),
+            )?;
+        }
     }
-    Ok((replies, replacements))
+    Ok(anchors)
+}
+
+/// A local continuation ends at its first return to a retained shared route.
+/// Its pasted tail is not an authored variant reply.
+fn walk_local(
+    color: &str,
+    line: &Line,
+    shared: &SharedRoutes,
+    mut visit: impl FnMut(String, &Chess, &str) -> Result<()>,
+) -> Result<usize> {
+    let mut end = line.route.moves.len();
+    walk(&line.route, |board, movement, ply| {
+        if ply < line.start_at {
+            return Ok(true);
+        }
+        let learner = chess::color_name(board.turn()) == color;
+        if ply == line.start_at {
+            ensure!(learner, "Choose a move for your repertoire side.");
+            if line.replaces {
+                return Ok(true);
+            }
+        }
+        let position = chess::position_id(board);
+        if shared.contains_key(&position) {
+            end = ply;
+            return Ok(false);
+        }
+        if learner && !movement.is_empty() {
+            visit(position, board, movement)?;
+        }
+        Ok(true)
+    })?;
+    Ok(end)
 }
 
 pub fn resolve(
@@ -180,7 +216,7 @@ fn resolve_lines(
     lines: &[Line],
     stopped: &dyn Fn() -> bool,
 ) -> Result<Book> {
-    let (local, replacements) = local_replies(color, lines)?;
+    let mut local = explicit_replies(color, lines)?;
     let mut candidates = BTreeMap::new();
     let mut quarantined = BTreeSet::new();
     let mut query = db.prepare(
@@ -219,7 +255,7 @@ fn resolve_lines(
         let route = std::sync::Arc::new(route);
         walk(&route, |board, movement, ply| {
             let position = chess::position_id(board);
-            if replacements.contains(&position) {
+            if local.contains_key(&position) {
                 if candidates.contains_key(&position) {
                     seen_replacements.insert(position);
                 }
@@ -243,29 +279,23 @@ fn resolve_lines(
         complete,
         "Base repertoire exceeds the variant route budget."
     );
-    if seen_replacements != replacements {
-        let position = replacements.difference(&seen_replacements).next().unwrap();
-        let reply = &local[position];
+    if let Some((_, reply)) = local
+        .iter()
+        .find(|(position, _)| !seen_replacements.contains(*position))
+    {
         anyhow::bail!(
             "The variant replacement {} at {} has no reachable base reply. Remove it from the variant or restore the base line.",
             reply.movement,
             reply.fen
         );
     }
-    for (position, reply) in local {
-        ensure!(
-            !retained_conflicts.contains(&position),
-            "Resolve the shared conflict before adding a variant reply here."
-        );
-        if let Some(inherited) = replies.get(&position) {
-            ensure!(
-                inherited.movement == reply.movement,
-                "Keep the shared reply or explicitly override it."
-            );
-        } else {
-            replies.insert(position, reply);
-        }
+    for line in lines {
+        ensure!(!stopped(), "Variant scan exceeded its deadline.");
+        walk_local(color, line, &shared, |position, board, movement| {
+            record_local_reply(&mut local, position, board, movement)
+        })?;
     }
+    replies.extend(local);
     Ok(Book {
         replies,
         shared,
@@ -366,22 +396,30 @@ pub fn archive_lines(db: &Connection, variant: &str, selected: &[String]) -> Res
     )?;
     Ok(())
 }
-pub fn validate_line(
+pub fn prepare_line(
     db: &Connection,
     base: &str,
     color: &str,
     variant: &str,
-    line: &Line,
+    line: Line,
     stopped: &dyn Fn() -> bool,
-) -> Result<()> {
+) -> Result<(Line, bool)> {
     let mut current = lines(db, variant)?;
     ensure!(
         current.len() < LINE_LIMIT,
         "Variant reaches its line limit."
     );
-    current.push(line.clone());
-    resolve_lines(db, base, color, &current, stopped)?;
-    Ok(())
+    current.push(line);
+    let book = resolve_lines(db, base, color, &current, stopped)?;
+    let mut line = current.pop().unwrap();
+    let end = walk_local(color, &line, &book.shared, |_, _, _| Ok(()))?;
+    ensure!(
+        line.start_at < end,
+        "This continuation begins in the shared repertoire."
+    );
+    let shared_reentry = end < line.route.moves.len();
+    line.route.moves.truncate(end);
+    Ok((line, shared_reentry))
 }
 
 pub fn insert_line(db: &Connection, variant: &str, line: &Line) -> Result<()> {
@@ -531,7 +569,7 @@ mod tests {
             replaces: true,
         };
         let before = db.total_changes();
-        validate_line(&db, &base, "white", "ruy", &line, &|| false)?;
+        let (line, _) = prepare_line(&db, &base, "white", "ruy", line, &|| false)?;
         insert_line(&db, "ruy", &line)?;
         assert_eq!(db.total_changes() - before, 2);
         let book = resolve(&db, &base, "white", "ruy", &|| false)?;
@@ -583,7 +621,7 @@ mod tests {
             start_at: 2,
             replaces: true,
         };
-        validate_line(&db, &base, "white", "qg", &line, &|| false)?;
+        let (line, _) = prepare_line(&db, &base, "white", "qg", line, &|| false)?;
         insert_line(&db, "qg", &line)?;
         let book = resolve(&db, &base, "white", "qg", &|| false)?;
         assert_eq!(book.replies[&canonical("1. d4 d5")?].movement, "c2c4");
@@ -608,7 +646,7 @@ mod tests {
             start_at: 2,
             replaces: true,
         };
-        validate_line(&db, &base, "white", "v", &line, &|| false)?;
+        let (line, _) = prepare_line(&db, &base, "white", "v", line, &|| false)?;
         insert_line(&db, "v", &line)?;
         let book = resolve(&db, &base, "white", "v", &|| false)?;
         let position = canonical("1. Nf3 c5 2. g3 d5")?;
@@ -620,7 +658,7 @@ mod tests {
             start_at: 4,
             replaces: true,
         };
-        validate_line(&db, &base, "white", "v", &independent, &|| false)?;
+        let (independent, _) = prepare_line(&db, &base, "white", "v", independent, &|| false)?;
         insert_line(&db, "v", &independent)?;
         let removed = removal(&db, "v", &canonical("1. Nf3 c5")?)?;
         assert_eq!(removed.len(), 1);

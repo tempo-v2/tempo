@@ -2,7 +2,7 @@
 use crate::{
     ApiError, catalog, chess,
     db::interactive::opening_authoring,
-    opening_variants::{self, Basis, Line, PLY_LIMIT, basis, insert_line, resolve, validate_line},
+    opening_variants::{self, Basis, Line, PLY_LIMIT, basis, insert_line, prepare_line, resolve},
     optional_read::Reader,
 };
 use anyhow::{Context, Result, ensure};
@@ -67,6 +67,7 @@ struct Edit {
     destination: String,
     comparison: Option<(String, [String; 2])>,
     variant_name: String,
+    shared_reentry: bool,
 }
 
 enum Mutation {
@@ -117,6 +118,7 @@ fn prepare_edit(
             destination: "variant".into(),
             comparison: None,
             variant_name: opening_variants::name(db, variant)?,
+            shared_reentry: false,
         });
     }
     ensure!(
@@ -237,11 +239,11 @@ fn prepare_edit(
         start_at,
         replaces,
     };
-    let mutation = if let Some(plan) = base_plan {
-        Mutation::WriteBase(plan)
+    let (mutation, shared_reentry) = if let Some(plan) = base_plan {
+        (Mutation::WriteBase(plan), false)
     } else {
-        validate_line(db, &base, &color, &variant, &line, stopped)?;
-        Mutation::WriteVariant(line)
+        let (line, shared_reentry) = prepare_line(db, &base, &color, &variant, line, stopped)?;
+        (Mutation::WriteVariant(line), shared_reentry)
     };
     let variant_name = opening_variants::name(db, &variant)?;
     let command = command(&dataset, draft, &basis)?;
@@ -256,6 +258,7 @@ fn prepare_edit(
         destination,
         comparison,
         variant_name,
+        shared_reentry,
     })
 }
 
@@ -297,6 +300,7 @@ pub async fn preview(database: std::path::PathBuf, draft: Draft) -> crate::ApiRe
         "removes":removes, "command":edit.command, "destination":edit.destination, "comparison":edit.comparison.is_some(),
         "variant_name":edit.variant_name, "moves":moves,
         "dataset":edit.dataset, "address":address, "draft":draft_id,
+        "shared_reentry":edit.shared_reentry,
     })))
 }
 

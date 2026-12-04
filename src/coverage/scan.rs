@@ -367,6 +367,148 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn variant_reentry_follows_changed_shared_coverage_without_restoring_discarded_moves()
+    -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("shared-reentry.sqlite");
+        let db = Database::init(&path)?;
+        let route = |pgn| Ok::<_, anyhow::Error>(chess::parse_gap_pgn(pgn)?.main);
+        let input = |pgn| {
+            Ok::<_, anyhow::Error>(catalog::OpeningInput {
+                name: "Base line".into(),
+                color: "white".into(),
+                route: route(pgn)?,
+                start_at: 0,
+            })
+        };
+        let base = catalog::save_opening(&db, &input("1. Nf3 d5 2. g3 c5 3. Bg2")?, None)?;
+        catalog::save_opening(&db, &input("1. Nf3 c5 2. c4 Nc6 3. Nc3")?, Some(&base))?;
+        for variant in ["new", "retained"] {
+            db.execute(
+                "INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white',?1)",
+                (variant, &base),
+            )?;
+        }
+        let pgn = "1. Nf3 c5 2. g3 d5 3. Bg2";
+        let old_route = route(pgn)?;
+        crate::opening_variants::insert_line(
+            &db,
+            "retained",
+            &crate::opening_variants::Line {
+                route: old_route.clone(),
+                start_at: 2,
+                replaces: true,
+            },
+        )?;
+        let writer = crate::writer::Writer::start(db, None)?;
+        let draft = json!({
+            "address":{"kind":"override","base":base,"color":"white","variant":"new","ply":2},
+            "pgn":pgn
+        });
+        let Json(preview) =
+            crate::variant_authoring::preview(path.clone(), serde_json::from_value(draft.clone())?)
+                .await
+                .map_err(|error| error.0)?;
+        assert_eq!(preview["shared_reentry"], true);
+        let Json(accepted) = crate::variant_authoring::save(
+            path.clone(),
+            writer.clone(),
+            serde_json::from_value(
+                json!({"draft":draft,"command":preview["command"],"dataset":preview["dataset"]}),
+            )?,
+        )
+        .await
+        .map_err(|error| error.0)?;
+        assert_eq!(accepted["destination"], "variant");
+        let lead = route("1. Nf3 c5 2. g3 d5")?;
+        let position = chess::position_id(&chess::board_at(&lead, lead.moves.len())?);
+        let (_owner, caller) = watch::channel(());
+        let (_service, shutdown) = watch::channel(false);
+        let life = Lifetime {
+            deadline: Instant::now() + Duration::from_secs(5),
+            caller,
+            shutdown,
+        };
+        let forecast_input = |variant: &str| -> Result<(String, serde_json::Value)> {
+            let scan = Scan {
+                repertoire: base.clone(),
+                color: "white".into(),
+                variant: Some(variant.into()),
+                route: lead.clone(),
+                through: 6,
+            };
+            let snapshot = snapshot(&path, &scan, &life)?;
+            let request: serde_json::Value = serde_json::from_slice(&snapshot.input.unwrap())?;
+            let card = request["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["id"] == position)
+                .cloned()
+                .unwrap_or_default();
+            Ok((snapshot.id, card))
+        };
+        let stored = |variant: &str| -> Result<chess::Route> {
+            let db = Database::read(&path)?;
+            let encoded: String = db.query_row(
+                "SELECT route FROM opening_variant_line WHERE variant=?1",
+                [variant],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&encoded)?)
+        };
+        assert_eq!(stored("new")?, lead);
+        assert_eq!(stored("retained")?, old_route);
+        let mut before = Vec::new();
+        for variant in ["new", "retained"] {
+            let (report, card) = forecast_input(variant)?;
+            assert_eq!(card["answers"], json!(["f1g2"]));
+            assert_eq!(card["variant_owned"], false);
+            before.push(report);
+        }
+
+        let changed = catalog::prepare_opening(&input("1. Nf3 d5 2. g3 c5 3. Bh3")?)?;
+        let edit_base = base.clone();
+        let edit_position = position.clone();
+        let shared = writer
+            .foreground(move |db| {
+                let tx = db.transaction()?;
+                let choices = [(edit_position, "f1h3".into())].into();
+                let plan = crate::opening_replacement::plan(
+                    &tx,
+                    &edit_base,
+                    "white",
+                    &choices,
+                    &[changed],
+                )?;
+                let lines = crate::db::interactive::opening_authoring::apply_replacement(
+                    &tx, &edit_base, &plan,
+                )?;
+                tx.commit()?;
+                Ok(lines)
+            })
+            .await?;
+        for (variant, previous_report) in ["new", "retained"].into_iter().zip(before) {
+            let (report, card) = forecast_input(variant)?;
+            assert_ne!(report, previous_report);
+            assert_eq!(card["answers"], json!(["f1h3"]));
+            assert_eq!(card["variant_owned"], false);
+        }
+
+        writer
+            .foreground(move |db| {
+                for line in shared {
+                    crate::opening_catalog::archive_line(db, &line)?;
+                }
+                Ok(())
+            })
+            .await?;
+        assert!(forecast_input("new")?.1.is_null());
+        assert_eq!(stored("new")?, lead);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn the_parent_deadline_reaps_a_child_blocked_on_model_input() -> Result<()> {
         let (_owner, caller) = watch::channel(());
         let (_service, shutdown) = watch::channel(false);
