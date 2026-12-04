@@ -17,7 +17,8 @@ pub(crate) struct ReadyGeneration(i64);
 
 pub(super) struct PublishedOrder {
     pub(super) generation: ReadyGeneration,
-    pub(super) selectable: bool,
+    pub(super) remaining: bool,
+    pub(super) complete: bool,
     pub(super) unavailable_openings: bool,
     pub(super) empty: bool,
 }
@@ -25,7 +26,7 @@ pub(super) struct PublishedOrder {
 pub(super) fn published_order(db: &Connection, key: &str) -> Result<Option<PublishedOrder>> {
     Ok(db
         .query_row(
-            "SELECT head,cursor<size OR complete=1,opening_unavailable,size=0
+            "SELECT head,cursor<size,complete,opening_unavailable,size=0
              FROM study_order_state
              WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1
                AND authored_prefix_ready=1 AND head IS NOT NULL",
@@ -33,9 +34,10 @@ pub(super) fn published_order(db: &Connection, key: &str) -> Result<Option<Publi
             |row| {
                 Ok(PublishedOrder {
                     generation: ReadyGeneration(row.get(0)?),
-                    selectable: row.get(1)?,
-                    unavailable_openings: row.get(2)?,
-                    empty: row.get(3)?,
+                    remaining: row.get(1)?,
+                    complete: row.get(2)?,
+                    unavailable_openings: row.get(3)?,
+                    empty: row.get(4)?,
                 })
             },
         )

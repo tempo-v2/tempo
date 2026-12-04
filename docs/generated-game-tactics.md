@@ -79,15 +79,14 @@ while short mate discovery and Study proceed.
 Before applying a nonempty automatic audit or archive backfill batch, the
 Games runner gives Study an opportunity to use the prepared order. In the
 transaction that would apply the batch, application composition asks Queue
-for the current day's ready order. Queue checks its published order and
-required lanes without reading Study attempts. The runner gives the same
-ready order 500 ms before one batch may apply. A stale or changed order
-restarts the wait, and a stale order is checked again after 250 ms. If the
-opening projection is unavailable, a current tactic offer gets the same
-window. A new current plan with no tactic offer can advance one batch once
-the due and tactic lanes are current. Waiting
-preserves the sealed file, byte offset and archive cursor. Unrelated Games
-jobs can still run, and empty scan turns advance without this check.
+for its current published order and checks that the due and tactic lanes are
+ready. This check uses Queue state and works while opening preparation is
+unavailable. A current order with a remaining entry gets 500 ms before one
+batch may apply. A changed order restarts that window. A stale order or a
+consumed partial window is checked again after 250 ms. An empty publication
+or a completed order with no remaining offer allows one batch immediately.
+Waiting preserves the sealed file, byte offset and archive cursor. Unrelated
+Games jobs can still run, and empty scan turns advance without this check.
 
 ## Review a missed tactic in Study
 

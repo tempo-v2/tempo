@@ -1145,7 +1145,9 @@ mod tests {
         use crate::{catalog, chess, daily_store, db::Database, review, study::Next};
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-        for has_tactics in [true, false] {
+        for (deny_before_lane, has_tactics) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
             let directory = tempfile::tempdir()?;
             let mut db = Database::init(&directory.path().join("db"))?;
             let study_time = Utc::now().timestamp();
@@ -1173,7 +1175,9 @@ mod tests {
                 }
             }
             while !queue_store::seed_batch(&mut db)? {}
-            daily_store::prepare_test_day(&mut db, study_time)?;
+            if !deny_before_lane {
+                daily_store::prepare_test_day(&mut db, study_time)?;
+            }
             let batch = sealed_maintenance_batch(&mut db)?;
 
             db.flush_prepared_statement_cache();
@@ -1185,8 +1189,26 @@ mod tests {
                 } => Authorization::Deny,
                 _ => Authorization::Allow,
             }));
-            db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+            if deny_before_lane {
+                let error = daily_store::prepare_test_day(&mut db, study_time).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("openings.canonical_route is prohibited"),
+                    "{error:#}"
+                );
+            } else {
+                db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+            }
             daily_store::order::prepare_test(&mut db, study_time)?;
+            let (lane_published, fallback): (bool, bool) = db.query_row(
+                "SELECT d.openings_version IS NOT NULL,o.opening_unavailable
+                 FROM daily_day d JOIN study_order_state o ON o.day=d.day",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(lane_published, !deny_before_lane);
+            assert_eq!(fallback, !deny_before_lane);
             assert_eq!(
                 daily_store::counts(&db, study_time)?.unwrap()["preparing"],
                 true

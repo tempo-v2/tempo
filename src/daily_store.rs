@@ -410,19 +410,16 @@ pub(crate) fn maintenance_order(db: &Connection, now: i64) -> Result<Maintenance
         return Ok(MaintenanceOrder::Preparing);
     };
     let clock = clock(db)?;
-    if order.unavailable_openings && due_and_tactics_ready(&day, &clock) {
-        if order.selectable {
-            return Ok(MaintenanceOrder::Offer(order.generation));
-        }
-        if order.empty {
-            // This basis produced no tactic offer. An exhausted previous
-            // window still has to publish a replacement before using this.
-            return Ok(MaintenanceOrder::NoTacticOffer);
-        }
+    if !due_and_tactics_ready(&day, &clock) {
+        return Ok(MaintenanceOrder::Preparing);
     }
-    if order.selectable && !order.unavailable_openings && all_lanes_ready(db, &day, &clock)? {
+    if order.remaining {
         return Ok(MaintenanceOrder::Offer(order.generation));
     }
+    if order.empty || order.complete {
+        return Ok(MaintenanceOrder::NoTacticOffer);
+    }
+    // A consumed partial window still has to publish a replacement.
     Ok(MaintenanceOrder::Preparing)
 }
 
@@ -477,7 +474,7 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
         json!(reviews)
     };
     let order_ready = order::published_order(db, &day.key)?
-        .is_some_and(|order| order.selectable && !order.unavailable_openings);
+        .is_some_and(|order| (order.remaining || order.complete) && !order.unavailable_openings);
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
         "opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
