@@ -93,6 +93,9 @@ case "${1:-develop}" in
     check_boundary preview_tests::external_opening_miss_routes_are_absent_from_private_web
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
     check_boundary opening_patterns::tests::prepared_patterns_group_repeated_moves_and_keep_sources_independent
+    check_boundary opening_patterns::tests::game_preparation_only_reads_needed_archive_facts
+    check_boundary opening_patterns::tests::game_preparation_requires_an_authored_continuation_for_gaps
+    check_boundary game_opening_review::tests::review_reads_only_the_addressed_game_and_live_authored_routes
     check_boundary opening_patterns::tests::patterns_schema_migrates_without_rewriting_saved_repertoires
     check_boundary opening_patterns::tests::route_setup_moves_are_not_prepared_answers
     check_boundary opening_patterns::tests::opening_patterns_writer_respects_deadline_and_keeps_shared_lock_budget

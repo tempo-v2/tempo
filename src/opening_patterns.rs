@@ -192,7 +192,8 @@ impl BookCache {
             .as_ref()
             .is_none_or(|(saved, rev, _)| saved != scope || rev != opening_revision)
         {
-            let book = PatternBook::capture(db, &scope.repertoire, &scope.color, stop)?;
+            let book =
+                PatternBook::capture_for_patterns(db, &scope.repertoire, &scope.color, stop)?;
             self.0 = Some((scope.clone(), opening_revision.into(), book));
         }
         Ok(&self.0.as_ref().expect("book captured").2)

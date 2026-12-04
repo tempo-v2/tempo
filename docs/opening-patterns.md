@@ -12,10 +12,12 @@ Games and Openings supply the selected color, canonical archive mainline, played
 day, source, and one repertoire's active authored routes and addressed replies.
 The shared opening comparison matches the exact authored prefix from the
 canonical root. A game contributes at most one first departure or extension.
-Opponent replies are grouped by the position before the reply and open the
-editor at the first uncovered learner decision. An existing authored reply at
-that decision removes the actionable gap. Learner misses require the exact authored reply at the decision. Setup moves
-and ambiguous departures stay available in game replay. Misses group by position
+An opponent departure becomes a gap when a matching saved line continues at or
+after its authored start. Opponent replies are grouped by the position before
+the reply and open the editor at the first uncovered learner decision. An
+existing authored reply at that decision removes the actionable gap. Learner
+misses require the exact authored reply at the decision. Setup moves and
+ambiguous departures stay available in game replay. Misses group by position
 and prepared answer, then show their individual played moves. A complete saved
 prefix supplies an extension only when the game contains another learner
 decision. Canonical position identities group exact transpositions.

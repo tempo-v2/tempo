@@ -210,9 +210,16 @@ mod tests {
 
 /// A captured repertoire for background archive comparison. The interactive review
 /// keeps its separate addressed budget and response contract.
+#[derive(Default)]
 pub(crate) struct PatternBook {
     roots: HashMap<String, usize>,
-    nodes: Vec<HashMap<String, usize>>,
+    nodes: Vec<PatternNode>,
+}
+
+#[derive(Default)]
+struct PatternNode {
+    edges: HashMap<String, usize>,
+    authored_continuation: bool,
 }
 
 pub(crate) enum BookOutcome {
@@ -237,37 +244,62 @@ pub(crate) struct OpeningObservation {
 }
 
 impl PatternBook {
-    pub(crate) fn capture(
+    fn capture(
         db: &Connection,
         repertoire: &str,
         color: &str,
         stopped: &dyn Fn() -> bool,
     ) -> Result<Self> {
-        let mut book = Self {
-            roots: Default::default(),
-            nodes: Vec::new(),
-        };
+        let mut book = Self::default();
         let complete = catalog::visit_authored_routes(db, repertoire, color, stopped, |route| {
-            let root = chess::position_id(&chess::position(&route.fen)?);
-            let mut node = *book.roots.entry(root).or_insert_with(|| {
-                book.nodes.push(Default::default());
-                book.nodes.len() - 1
-            });
-            for movement in route.moves {
-                ensure!(!stopped(), Unavailable);
-                if let Some(&existing) = book.nodes[node].get(&movement) {
-                    node = existing;
-                } else {
-                    let next = book.nodes.len();
-                    book.nodes.push(Default::default());
-                    book.nodes[node].insert(movement, next);
-                    node = next;
-                }
-            }
-            Ok(())
+            book.add_route(route, 0, stopped)
         })?;
         ensure!(complete, Unavailable);
         Ok(book)
+    }
+
+    pub(crate) fn capture_for_patterns(
+        db: &Connection,
+        repertoire: &str,
+        color: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let mut book = Self::default();
+        let complete = catalog::visit_game_pattern_routes(
+            db,
+            repertoire,
+            color,
+            stopped,
+            |route, start_at| book.add_route(route, start_at, stopped),
+        )?;
+        ensure!(complete, Unavailable);
+        Ok(book)
+    }
+
+    fn add_route(
+        &mut self,
+        route: chess::Route,
+        start_at: usize,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let root = chess::position_id(&chess::position(&route.fen)?);
+        let mut node = *self.roots.entry(root).or_insert_with(|| {
+            self.nodes.push(PatternNode::default());
+            self.nodes.len() - 1
+        });
+        for (ply, movement) in route.moves.into_iter().enumerate() {
+            ensure!(!stopped(), Unavailable);
+            self.nodes[node].authored_continuation |= ply >= start_at;
+            if let Some(&existing) = self.nodes[node].edges.get(&movement) {
+                node = existing;
+            } else {
+                let next = self.nodes.len();
+                self.nodes.push(PatternNode::default());
+                self.nodes[node].edges.insert(movement, next);
+                node = next;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn observe(
@@ -284,7 +316,8 @@ impl PatternBook {
         let mut moves = game.moves().enumerate();
         while let Some((ply, played)) = moves.next() {
             ensure!(!stopped(), Unavailable);
-            let edges = &self.nodes[node];
+            let matched = &self.nodes[node];
+            let edges = &matched.edges;
             if let Some(&next) = edges.get(&played) {
                 node = next;
                 board.play_unchecked(chess::parse_move(&board, &played)?);
@@ -336,7 +369,8 @@ impl PatternBook {
                 move_number,
                 played_color,
                 ply: ply + usize::from(observing_opponent),
-                actionable: !board.legal_moves().is_empty(),
+                actionable: (kind != "gap" || matched.authored_continuation)
+                    && !board.legal_moves().is_empty(),
             }));
         }
         Ok(BookOutcome::Followed)

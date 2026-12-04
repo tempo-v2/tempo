@@ -42,6 +42,59 @@ fn query(scope: &Scope, provider: Option<&str>, pattern: Option<&str>) -> Query 
 }
 
 #[test]
+fn game_preparation_only_reads_needed_archive_facts() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive-facts.sqlite");
+    let db = db::Database::init(&path)?;
+    let scope = Scope {
+        dataset: db::dataset(&db)?,
+        repertoire: save_main_line(&db)?,
+        color: "white".into(),
+    };
+    let game = archive(&db, "Opponent", "1. e4 e5 2. Nc3")?;
+    db.execute(
+        "UPDATE games SET source_url='https://example.invalid/metadata' WHERE id=?1",
+        [&game],
+    )?;
+    let origin = games::miss_origin(&db, &game)?;
+    assert_eq!(
+        origin.source_url.as_deref(),
+        Some("https://example.invalid/metadata")
+    );
+    let day = origin.chronology.source_date.unwrap();
+    let later = day.parse::<NaiveDate>()?.succ_opt().unwrap().to_string();
+    let through = basis(&db, &scope, Source::Games)?.through;
+    let book = PatternBook::capture_for_patterns(&db, &scope.repertoire, &scope.color, &|| false)?;
+    let reader = db::Database::read(&path)?;
+    reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "games",
+            column_name:
+                "id" | "ordinal" | "learner_color" | "white" | "black" | "played_on" | "occurrence"
+                | "game_ir",
+        } => Authorization::Allow,
+        AuthAction::Read {
+            table_name: "games",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+
+    let (cursor, rows) = game_page(&reader, &scope, &book, 0, through, &day, &|| false)?;
+    assert_eq!(cursor, through);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].kind, rows[0].day.as_str()), ("miss", day.as_str()));
+    assert_eq!(rows[0].reference, game);
+
+    let (cursor, rows) = game_page(&reader, &scope, &book, 0, through, &later, &|| false)?;
+    assert_eq!(cursor, through);
+    assert!(rows.is_empty());
+    Ok(())
+}
+
+#[test]
 fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("patterns.sqlite");
@@ -64,7 +117,7 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         archive(&db, name, moves)?;
     }
     let game_basis = basis(&db, &scope, Source::Games)?;
-    let book = PatternBook::capture(&db, &scope.repertoire, &scope.color, &|| false)?;
+    let book = PatternBook::capture_for_patterns(&db, &scope.repertoire, &scope.color, &|| false)?;
     let today = Local::now().date_naive().to_string();
     let (cursor, rows) = game_page(&db, &scope, &book, 0, game_basis.through, &today, &|| false)?;
     assert_eq!(cursor, game_basis.through);
@@ -318,7 +371,7 @@ fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
     };
     archive(&db, "Setup varies", "1. d4")?;
     archive(&db, "Prepared move varies", "1. e4 e5 2. Nc3")?;
-    let book = PatternBook::capture(&db, &scope.repertoire, &scope.color, &|| false)?;
+    let book = PatternBook::capture_for_patterns(&db, &scope.repertoire, &scope.color, &|| false)?;
     let (_, rows) = game_page(
         &db,
         &scope,
@@ -338,6 +391,94 @@ fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
         rows[1].pattern,
         chess::id(&["miss", &rows[1].position, &reply.version])
     );
+    Ok(())
+}
+
+#[test]
+fn game_preparation_requires_an_authored_continuation_for_gaps() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("authored-gap.sqlite");
+    let db = db::Database::init(&path)?;
+    let moves = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "d2d3"];
+    let save = |name: &str, moves: &[&str], start_at, repertoire: Option<&str>| {
+        catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: name.into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: moves.iter().map(|m| (*m).to_owned()).collect(),
+                },
+                start_at,
+            },
+            repertoire,
+        )
+    };
+    let scope = Scope {
+        dataset: db::dataset(&db)?,
+        repertoire: save("Branch with a lead-in", &moves, 4, None)?,
+        color: "white".into(),
+    };
+    let setup_departure = archive(&db, "Setup departure", "1. e4 c5 2. Nf3")?;
+    let authored_departure = archive(
+        &db,
+        "Authored departure",
+        "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3",
+    )?;
+    let check = || -> Result<Vec<Evidence>> {
+        let reader = db::Database::read(&path)?;
+        let book =
+            PatternBook::capture_for_patterns(&reader, &scope.repertoire, &scope.color, &|| false)?;
+        let through = basis(&reader, &scope, Source::Games)?.through;
+        Ok(game_page(&reader, &scope, &book, 0, through, "0001-01-01", &|| false)?.1)
+    };
+
+    let rows = check()?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].reference.as_str(), rows[0].kind),
+        (setup_departure.as_str(), "none")
+    );
+    assert_eq!(
+        (rows[1].reference.as_str(), rows[1].kind),
+        (authored_departure.as_str(), "gap")
+    );
+    assert_eq!((rows[1].played.as_str(), rows[1].ply), ("Nf6", Some(6)));
+
+    let replay = crate::game_opening_review::read(
+        &mut db::Database::read(&path)?,
+        crate::game_feedback::Pair {
+            game: setup_departure,
+            repertoire: scope.repertoire.clone(),
+        },
+        Default::default(),
+        &|| false,
+    )?;
+    let replay = serde_json::to_value(replay)?;
+    assert_eq!(replay["outcome"], "departure");
+    assert_eq!(replay["played"], "c5");
+
+    save(
+        "Earlier line ends here",
+        &moves[..1],
+        0,
+        Some(&scope.repertoire),
+    )?;
+    assert_eq!(check()?[0].kind, "none");
+
+    save(
+        "Earlier authorized start",
+        &moves,
+        0,
+        Some(&scope.repertoire),
+    )?;
+    let rows = check()?;
+    assert_eq!(
+        (rows[0].kind, rows[0].played.as_str(), rows[0].ply),
+        ("gap", "c5", Some(2))
+    );
+    assert_eq!(rows[1].kind, "gap");
     Ok(())
 }
 

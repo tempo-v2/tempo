@@ -392,29 +392,34 @@ pub struct MissChronology {
     pub origin: &'static str,
 }
 
+const ARCHIVED_CHRONOLOGY_FIELDS: &str = "substr(played_on,1,64),json_extract(occurrence,'$[0]'),
+    json_extract(occurrence,'$[1]'),json_extract(occurrence,'$[2]')";
+
+fn read_chronology(row: &rusqlite::Row<'_>) -> rusqlite::Result<MissChronology> {
+    Ok(miss_chronology(
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+    ))
+}
+
 /// Read only archived chronology and provenance. The date may be only a PGN date.
 pub fn miss_origin(db: &Connection, id: &str) -> Result<MissOrigin> {
-    let (source_url, played_on, utc, time, date) = db.query_row(
+    Ok(db.query_row(
         &format!(
-            "SELECT {DISPLAY_FIELDS},json_extract(occurrence,'$[0]'),
-                 json_extract(occurrence,'$[1]'),json_extract(occurrence,'$[2]')
+            "SELECT {ARCHIVED_CHRONOLOGY_FIELDS},
+                 CASE WHEN length(CAST(source_url AS BLOB))<=2048 THEN source_url END
              FROM games WHERE id=?1"
         ),
         [id],
         |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
+            Ok(MissOrigin {
+                source_url: row.get(4)?,
+                chronology: read_chronology(row)?,
+            })
         },
-    )?;
-    Ok(MissOrigin {
-        source_url,
-        chronology: miss_chronology(played_on, utc, time, date),
-    })
+    )?)
 }
 
 /// Read the archived source date for cue refresh.
@@ -1144,7 +1149,11 @@ pub(crate) fn pattern_page(
 
 pub(crate) fn pattern_day(db: &Connection, id: &str) -> Result<Option<String>> {
     use chrono::{Local, NaiveDateTime, TimeZone};
-    let chronology = miss_origin(db, id)?.chronology;
+    let chronology = db.query_row(
+        &format!("SELECT {ARCHIVED_CHRONOLOGY_FIELDS} FROM games WHERE id=?1"),
+        [id],
+        read_chronology,
+    )?;
     let Some(day) = chronology.source_date else {
         return Ok(None);
     };
