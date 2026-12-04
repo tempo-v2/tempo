@@ -2066,7 +2066,10 @@ mod tests {
                 tomorrow,
             )?
             .unwrap();
-            assert_eq!(issued.title, "carried");
+            assert_eq!(
+                crate::study_store::test_attempt_card(&db, issued.attempt)?,
+                "carried"
+            );
             assert_eq!(
                 db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
                     .get::<_, i64>(0))?,
@@ -2239,9 +2242,13 @@ mod tests {
                     .error_for_status()?
                     .json()
                     .await?;
-                ensure!(card["attempt"].is_number(), "{card}");
-                let title = card["title"].as_str().context("Missing Study title")?.to_owned();
+                let attempt = card["attempt"].as_i64().context("Missing Study attempt")?;
                 let rooted = card["activity_mode"] == "opening_line";
+                let target = if rooted {
+                    "opening".to_owned()
+                } else {
+                    crate::study_store::test_attempt_card(&read, attempt)?
+                };
                 let (path, answer) = if rooted {
                     let guide = card["opening"]["guide"].as_str().context("Missing introduction guide")?;
                     ("opening-line", json!({"run":card["attempt"],"dataset":card["dataset"],
@@ -2256,7 +2263,7 @@ mod tests {
                 };
                 let accepted = deliver().await?;
                 let rating = if rooted { &accepted["view"]["opening"]["feedback"]["rating"] } else { &accepted["rating"] };
-                ensure!(rating == "Good", "{title} {accepted}");
+                ensure!(rating == "Good", "{target} {accepted}");
                 ensure!(deliver().await? == accepted, "Answer replay changed the result");
                 if rooted {
                     let view = &accepted["view"];
@@ -2265,11 +2272,7 @@ mod tests {
                             "revision":view["opening"]["revision"],"action":{"kind":"leave"}}))
                         .send().await?.error_for_status()?;
                 }
-                seen.insert(if card["kind"] == "opening" {
-                    "opening".to_owned()
-                } else {
-                    title
-                });
+                seen.insert(target);
                 next = json!({"after":if rooted { Value::Null } else { card["attempt"].clone() },"dataset":card["dataset"]});
             }
             ensure!(
@@ -2412,13 +2415,15 @@ mod tests {
         let now = Utc::now().timestamp();
         prepare_test_day(&mut db, now)?;
         let fallback = peek(&db, now)?.unwrap().0;
-        // Keep the failure active across repeated claims. The prepared opening
-        // has already been published and never reads this authored view.
-        db.execute_batch(
-            "DROP VIEW active_opening_routes;
-             CREATE VIEW active_opening_routes AS
-             SELECT id,repertoire_id,color,json('invalid fixture') AS route,start_at FROM openings;",
-        )?;
+        // The forecast captures the bounded stored payload of a published route.
+        // Poison that payload after the fallback order has been published.
+        assert_eq!(
+            db.execute(
+                "UPDATE openings SET canonical_route='{}' WHERE canonical_route IS NOT NULL",
+                []
+            )?,
+            1
+        );
         let writer = Writer::start(db, None)?;
         tokio::task::spawn_blocking(move || -> Result<()> {
             let claim = || {
@@ -2433,7 +2438,12 @@ mod tests {
             let failure = claim()
                 .err()
                 .context("Forecast unexpectedly materialized")?;
-            assert!(failure.to_string().contains("malformed JSON"), "{failure}");
+            assert!(
+                failure
+                    .downcast_ref::<serde_json::Error>()
+                    .is_some_and(serde_json::Error::is_data),
+                "{failure:#}"
+            );
             assert!(
                 claim()?.is_none(),
                 "The failed capture must consume today's forecast"
@@ -3490,7 +3500,10 @@ mod tests {
         db.execute("INSERT INTO learning VALUES('b',1,1,?1,?1)", [now + 600])?;
         assert_eq!(remaining(&db)?, ["c"]);
         let next = open_study(&mut db)?.unwrap();
-        assert_eq!(next.title, "c");
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, next.attempt)?,
+            "c"
+        );
         assert!(answer_and_next(&mut db, next, "e2e4")?.is_none());
         assert_eq!(charged(&db, &current_day, "tactic")?, 1);
         Ok(())
@@ -3533,7 +3546,10 @@ mod tests {
             );
             let issued = open_study(&mut db);
             db.progress_handler(0, None::<fn() -> bool>);
-            assert_eq!(issued?.unwrap().title, "Due");
+            assert!(
+                crate::study_store::test_attempt_card(&db, issued?.unwrap().attempt)?
+                    .starts_with("card")
+            );
             steps.push(count.load(Relaxed));
         }
         assert!(steps[1] <= steps[0] + 64, "{steps:?}");

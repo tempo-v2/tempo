@@ -702,7 +702,10 @@ mod tests {
         db.flush_prepared_statement_cache();
         db.authorizer(Some(guard));
         let result = next_at(&mut db, input(), now)?;
-        assert_eq!(result.expect("published target").title, targets[1]);
+        assert_eq!(
+            study_store::test_attempt_card(&db, result.expect("published target").attempt)?,
+            targets[1]
+        );
         Ok(())
     }
 
@@ -1190,7 +1193,12 @@ mod tests {
                     action: crate::study::AnswerAction::Reveal,
                 },
             )?;
-            Ok((review.title, next_steps, steps.load(Relaxed)))
+            let answer_steps = steps.load(Relaxed);
+            Ok((
+                study_store::test_attempt_card(&db, review.attempt)?,
+                next_steps,
+                answer_steps,
+            ))
         }
 
         let small = measure(0, "a")?;
@@ -1252,7 +1260,7 @@ mod tests {
             },
         )?
         .unwrap();
-        assert_eq!(review.title, "Title");
+        assert_eq!(study_store::test_attempt_card(&db, review.attempt)?, "a");
         let accepted = answer(
             &mut db,
             AnswerIntentV1 {
@@ -1354,7 +1362,7 @@ mod tests {
             dataset: None,
         };
         let first = next(&mut db, open())?.expect("pending target");
-        assert_eq!(first.title, "First");
+        assert_eq!(study_store::test_attempt_card(&db, first.attempt)?, "a");
         assert_eq!(next(&mut db, open())?.unwrap().attempt, first.attempt);
         assert_eq!(
             db.query_row("SELECT count(*) FROM queue_issued", [], |r| r
@@ -1384,7 +1392,7 @@ mod tests {
             },
         )?
         .expect("second pending target");
-        assert_eq!(second.title, "Second");
+        assert_eq!(study_store::test_attempt_card(&db, second.attempt)?, "b");
         assert_eq!(
             db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
                 .get::<_, i64>(0))?,
@@ -1897,7 +1905,7 @@ mod tests {
             now,
         )?
         .unwrap();
-        assert_eq!(first.title, "First tactic");
+        assert_eq!(study_store::test_attempt_card(&db, first.attempt)?, "first");
         let answer_intent = || AnswerIntentV1 {
             attempt: first.attempt,
             dataset: first.dataset.clone(),
@@ -1943,7 +1951,7 @@ mod tests {
             now,
         )?
         .unwrap();
-        assert_eq!(last.title, "Last tactic");
+        assert_eq!(study_store::test_attempt_card(&db, last.attempt)?, "last");
         assert_ne!(last.attempt, first.attempt);
         let writes = db.total_changes();
         assert_eq!(
@@ -2182,7 +2190,11 @@ mod tests {
         for issue_before_migration in [false, true] {
             let fixture = tempfile::tempdir()?;
             let path = fixture.path().join("evans-predecessor.sqlite3");
-            let mut db = db::Database::init(&path)?;
+            let mut db = db::Database::predecessor(&path, 59)?;
+            // The predecessor's card triggers populate this fresh fixture.
+            // Borrow the addressed-order flag only while constructing its plan.
+            db.execute("UPDATE prepared_queue_state SET ready=1", [])?;
+            db.execute_batch(include_str!("authored_prefix_order.sql"))?;
             let now = Utc::now().timestamp();
             let day = daily_store::day_at(now)?;
             prepare_evans(&mut db, now, EvansPrefix::Exact)?;
@@ -2205,10 +2217,7 @@ mod tests {
             } else {
                 None
             };
-            db.execute_batch(
-                "ALTER TABLE study_order_state DROP COLUMN authored_prefix_ready;
-                 PRAGMA user_version=59;",
-            )?;
+            db.execute_batch("ALTER TABLE study_order_state DROP COLUMN authored_prefix_ready;")?;
             let read_order = |db: &Connection| {
                 db.query_row(
                     "SELECT head,generation,basis,revision,cursor,size,grouped_ready FROM study_order_state",
@@ -2455,7 +2464,8 @@ mod tests {
             },
             None,
         )?;
-        while !queue_store::seed_batch(&mut db)? {}
+        // The schema 58 Catalog insert trigger already staged its only card.
+        db.execute("UPDATE prepared_queue_state SET ready=1", [])?;
         let tx = db.transaction()?;
         let card = tx.query_row("SELECT id FROM active_cards", [], |r| r.get::<_, String>(0))?;
         let work = tx.query_row(

@@ -33,6 +33,10 @@ case "${1:-develop}" in
     check_boundary review::tests::evans_gambit_introductions_share_the_saved_prefix_and_continuation
     check_boundary review::tests::italian_reviews_and_introduction_share_one_authored_pass
     check_boundary daily_store::opening_pass::tests::planner_prerequisites_are_metered_and_recover_on_the_same_slot
+    check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available
+    check_boundary daily_store::tests::failed_forecast_capture_consumes_only_the_optional_daily_claim
+    check_boundary puzzle_repair::tests::schema_37_upgrade_repair_and_replay_preserve_original_and_destination_history
+    check_boundary db::tests::schema_60_opening_due_projection_preserves_addressed_work
     check_boundary review::tests::ready_tactic_next_survives_opening_route_preparation_denial
     check_boundary review::tests::ready_tactic_next_survives_oversized_waiting_opening_prerequisites
     check_boundary review::tests::schema_58_opening_prompt_and_accepted_receipt_survive_grouping_migration
@@ -47,6 +51,7 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::removing_a_game_tactic_requires_consent_for_the_new_blind_attempt
     check_boundary study_card_actions::tests::study_summary_caps_inspection_of_held_pending_cards
     check_boundary opening_reply_job::tests::removal_publishes_one_shared_prefix_and_preserves_accepted_history
+    check_boundary opening_reply_job::tests::schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs
     check_boundary preview_tests::direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
@@ -55,6 +60,8 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
     check_boundary opening_line::tests::prepared_opening_and_receipt_do_not_depend_on_card_titles
     check_boundary opening_line::tests::singleton_context_caps_authoritative_payload_on_issue_and_resume
+    check_boundary preview_tests::tactical_study_acceptance_and_resume_do_not_read_catalog_titles
+    check_boundary db::interactive::study::name_deadline_witness::tactical_current_reads_no_catalog_title_columns
     check_boundary preview_tests::study_preparation_start_failure_leaves_health_and_context_available
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary preview_tests::external_opening_miss_routes_are_absent_from_private_web

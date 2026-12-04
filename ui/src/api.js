@@ -54,7 +54,7 @@ export async function readViewWithRetry(path, signal) {
   return readView(path, signal);
 }
 
-export function visibleRead(load, refreshMs) {
+export function visibleRead(load, refreshMs, { refreshOnReturn = false } = {}) {
   let request;
   let timer;
   let settled = false;
@@ -62,13 +62,13 @@ export function visibleRead(load, refreshMs) {
     if (document.hidden) {
       clearTimeout(timer);
       request?.abort();
-      if (refreshMs) settled = false;
+      if (refreshMs || refreshOnReturn) settled = false;
     } else if (!request && !settled) {
       const current = new AbortController();
       request = current;
       void load(current.signal).finally(() => {
         request = undefined;
-        settled = !current.signal.aborted;
+        settled = !current.signal.aborted && !(refreshOnReturn && document.hidden);
         if (!active || document.hidden) return;
         if (!settled) refresh();
         else if (refreshMs) timer = setTimeout(() => {

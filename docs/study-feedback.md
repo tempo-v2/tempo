@@ -51,6 +51,21 @@ insufficient.
   Leave when the accepted result is still available. Study exit or dataset
   invalidation dismisses it. Display adds zero reads, commands or durable state.
 
+## Tactical feedback titles
+
+Current, Next and Answer carry no live Catalog title. First tactical
+acceptance persists the issued assessment and its effects without a title.
+Existing title-bearing receipts replay with their saved value.
+
+For an accepted single-answer tactic, Study renders **Tactic** immediately
+unless the receipt has a saved title. While that result is visible it can
+read the title from `GET /api/study/tactic-title`, scoped to the dataset and
+current attempt. The read has one dedicated slot, a 250 ms deadline and a
+4 KiB title limit. It does not run for blind decisions or full-line puzzles.
+A missing or failed title leaves feedback and continuation available. The
+page cancels obsolete title reads, and a late reply cannot replace another
+attempt's heading.
+
 ## Verified game departures
 
 For an opening in Teach, correction or answered feedback, the visible board may

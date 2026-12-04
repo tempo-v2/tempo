@@ -4,7 +4,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 60;
+pub(crate) const SCHEMA: i32 = 61;
+const OPENING_DUE_PROJECTION: &str = include_str!("opening_due_projection.sql");
 const AUTHORED_PREFIX_ORDER: &str = include_str!("authored_prefix_order.sql");
 const STUDY_CARD_ACTIONS: &str = include_str!("study_card_actions.sql");
 const GAME_ARCHIVE_BASIS: &str = include_str!("game_archive_basis.sql");
@@ -260,6 +261,9 @@ impl Database {
         if version >= 60 {
             db.execute_batch(AUTHORED_PREFIX_ORDER)?;
         }
+        if version >= 61 {
+            db.execute_batch(OPENING_DUE_PROJECTION)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -454,7 +458,10 @@ impl Database {
             if version < 59 {
                 tx.execute_batch(include_str!("grouped_opening_pass.sql"))?;
             }
-            tx.execute_batch(AUTHORED_PREFIX_ORDER)?;
+            if version < 60 {
+                tx.execute_batch(AUTHORED_PREFIX_ORDER)?;
+            }
+            tx.execute_batch(OPENING_DUE_PROJECTION)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -548,6 +555,7 @@ impl Database {
         tx.execute_batch(STUDY_CARD_ACTIONS)?;
         tx.execute_batch(include_str!("grouped_opening_pass.sql"))?;
         tx.execute_batch(AUTHORED_PREFIX_ORDER)?;
+        tx.execute_batch(OPENING_DUE_PROJECTION)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -788,6 +796,88 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_60_opening_due_projection_preserves_addressed_work() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("study.sqlite3");
+        let db = Database::predecessor(&path, 60)?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version)
+             VALUES('opening','opening','Fixture','white','fixture','p','[]','book','v1')",
+            [],
+        )?;
+        db.execute("INSERT INTO learning VALUES('opening',1,1,100,900)", [])?;
+        db.execute(
+            "INSERT INTO opening_next_study_day VALUES('opening','v1','2026-12-04',400)",
+            [],
+        )?;
+        let work = |db: &Connection| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT json_array(card_id,kind,active,due_at,rank,reserved,capture_order,
+                   availability_version,schedule_version)
+                 FROM prepared_queue WHERE card_id='opening'",
+                [],
+                |row| row.get(0),
+            )?)
+        };
+        let before = work(&db)?;
+        let previous_dataset = dataset(&db)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, 61);
+        assert_eq!(dataset(&db)?, previous_dataset);
+        assert_eq!(work(&db)?, before);
+        let due = || -> Result<(i64, Option<i64>)> {
+            Ok(db.query_row(
+                "SELECT due_at,opening_due_at FROM prepared_queue WHERE card_id='opening'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        assert_eq!(due()?, (400, Some(400)));
+        db.execute(
+            "UPDATE learning SET last_at=200,due_at=1200 WHERE card_id='opening'",
+            [],
+        )?;
+        assert_eq!(due()?, (400, Some(400)));
+        db.execute(
+            "UPDATE opening_next_study_day SET due_at=600 WHERE card='opening'",
+            [],
+        )?;
+        assert_eq!(due()?, (600, Some(600)));
+        db.execute(
+            "UPDATE opening_next_study_day SET version='obsolete' WHERE card='opening'",
+            [],
+        )?;
+        assert_eq!(due()?, (1200, None));
+        db.execute(
+            "UPDATE opening_next_study_day SET version='v1' WHERE card='opening'",
+            [],
+        )?;
+        assert_eq!(due()?, (600, Some(600)));
+        db.execute(
+            "UPDATE cards SET answer_version='v2' WHERE id='opening'",
+            [],
+        )?;
+        assert_eq!(due()?, (1200, None));
+        assert!(!has_opening_miss(&db, "opening")?);
+        db.execute(
+            "INSERT INTO opening_next_study_day VALUES('opening','v2','2026-12-05',800)",
+            [],
+        )?;
+        assert_eq!(due()?, (800, Some(800)));
+        db.execute(
+            "UPDATE learning SET last_at=300,due_at=700 WHERE card_id='opening'",
+            [],
+        )?;
+        assert_eq!(due()?, (700, Some(800)));
+        withdraw_opening_miss(&db, "opening")?;
+        assert_eq!(due()?, (700, None));
+        Ok(())
+    }
 
     #[test]
     fn schema_47_repertoire_names_keep_their_values_and_start_at_revision_zero() -> Result<()> {
