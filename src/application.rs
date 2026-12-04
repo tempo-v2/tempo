@@ -273,24 +273,40 @@ impl Repertoires {
     }
 }
 
-store_capability!(Repertoire, Query<(String, String), Option<catalog::Repertoire>>, queries::repertoire, database);
+store_capability!(
+    Repertoire,
+    Query<(String, String, Option<String>), Option<catalog::Repertoire>>,
+    queries::repertoire,
+    database
+);
 
 impl Repertoire {
-    pub(super) async fn repertoire(&self, id: String, color: String) -> ViewResult {
+    pub(super) async fn repertoire(
+        &self,
+        id: String,
+        color: String,
+        dataset: Option<String>,
+    ) -> ViewResult {
         self.0
-            .execute((id, color))
+            .execute((id, color, dataset))
             .await
             .map(json_view)
             .map_err(ApiError)
     }
 }
 
-store_capability!(RepertoireLines, Query<(String, String, String), Vec<catalog::Opening>>, queries::repertoire_lines, database);
+store_capability!(RepertoireLines, Query<(String, String, String, String), Vec<catalog::Opening>>, queries::repertoire_lines, database);
 
 impl RepertoireLines {
-    pub(super) async fn lines(&self, id: String, color: String, page: Page) -> ViewResult {
+    pub(super) async fn lines(
+        &self,
+        id: String,
+        color: String,
+        dataset: String,
+        after: String,
+    ) -> ViewResult {
         self.0
-            .execute((id, color, page.after))
+            .execute((id, color, dataset, after))
             .await
             .map(json_view)
             .map_err(ApiError)

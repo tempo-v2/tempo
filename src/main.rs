@@ -510,6 +510,18 @@ struct RepertoirePage {
     color: String,
 }
 
+#[derive(Deserialize)]
+struct RepertoireNameQuery {
+    dataset: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RepertoireLinesPage {
+    dataset: String,
+    #[serde(default)]
+    after: String,
+}
+
 async fn repertoires(
     State(api): State<application::Repertoires>,
     Query(page): Query<RepertoirePage>,
@@ -538,16 +550,17 @@ async fn repertoires(
 async fn repertoire(
     State(api): State<application::Repertoire>,
     UrlPath((id, color)): UrlPath<(String, String)>,
+    Query(query): Query<RepertoireNameQuery>,
 ) -> ViewResult {
-    api.repertoire(id, color).await
+    api.repertoire(id, color, query.dataset).await
 }
 
 async fn repertoire_lines(
     State(api): State<application::RepertoireLines>,
     UrlPath((id, color)): UrlPath<(String, String)>,
-    Query(page): Query<Page>,
+    Query(page): Query<RepertoireLinesPage>,
 ) -> ViewResult {
-    api.lines(id, color, page).await
+    api.lines(id, color, page.dataset, page.after).await
 }
 
 async fn rename_repertoire(
@@ -2544,6 +2557,113 @@ mod preview_tests {
         let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
         result?;
         stopped
+    }
+
+    #[tokio::test]
+    async fn library_repertoire_reads_reject_a_stale_dataset() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stale_dataset = db::dataset(&Database::init(&root.path().join("previous.sqlite3"))?)?;
+        let database = root.path().join("active.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        assert_ne!(dataset, stale_dataset);
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Active repertoire".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let writer = writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(database, writer, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let endpoint =
+                format!("http://127.0.0.1:{port}/api/openings/repertoires/{repertoire}/white");
+            let lines = format!("{endpoint}/lines");
+            let mut observed = Vec::new();
+            for response in [
+                client
+                    .get(&endpoint)
+                    .query(&[("dataset", &stale_dataset)])
+                    .send()
+                    .await?,
+                client
+                    .get(&lines)
+                    .query(&[("dataset", &stale_dataset)])
+                    .send()
+                    .await?,
+                client
+                    .get(&lines)
+                    .query(&[("dataset", &stale_dataset), ("after", &repertoire)])
+                    .send()
+                    .await?,
+            ] {
+                let status = response.status();
+                let payload: Value = response.json().await?;
+                observed.push((status, payload["code"].clone()));
+            }
+            assert_eq!(
+                observed,
+                vec![(StatusCode::CONFLICT, json!("stale_dataset")); 3],
+                "stale Library reads must stop before loading a name or checking a lines cursor"
+            );
+
+            let gaps: Value = client
+                .get(&endpoint)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let name: Value = client
+                .get(&endpoint)
+                .query(&[("dataset", &dataset)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(name["id"], repertoire);
+            assert_eq!(gaps, name);
+            assert_eq!(
+                client.get(&lines).send().await?.status(),
+                StatusCode::BAD_REQUEST
+            );
+            let page: Value = client
+                .get(&lines)
+                .query(&[("dataset", &dataset)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(page.as_array().unwrap().len(), 1);
+            assert_eq!(page[0]["id"], repertoire);
+            assert_eq!(page[0]["dataset"], dataset);
+            let tail: Value = client
+                .get(&lines)
+                .query(&[("dataset", &dataset), ("after", &repertoire)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(tail, json!([]));
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        result
     }
 
     // These HTTP tests share the process-wide preview permit.

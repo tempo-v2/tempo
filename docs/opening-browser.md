@@ -94,6 +94,8 @@ The handoff provides the chosen complete route and exact continuation start
 to the existing Openings form. An addressed draft from Browse, Games or
 Opening Patterns carries its original dataset. The Library destination page
 checks that dataset in the same read snapshot before looking up repertoires.
+Saved-line navigation and retained rename refresh also check the dataset in
+their own read snapshot before loading Catalog facts.
 The save checks the draft dataset in the writer transaction before opening
 publication. A conflicting learner reply uses the existing
 revision-checked replacement command. Confirmation is fixed to the proposed

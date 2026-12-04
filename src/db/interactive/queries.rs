@@ -22,10 +22,14 @@ macro_rules! query {
 
 query!(
     repertoire_lines,
-    (String, String, String),
+    (String, String, String, String),
     Vec<catalog::Opening>,
     Openings,
-    |db, (id, color, after)| catalog::repertoire_lines(db, &id, &color, &after)
+    |db, (id, color, dataset, after)| {
+        let snapshot = db.transaction()?;
+        db::check_dataset(&snapshot, &dataset)?;
+        catalog::repertoire_lines(&snapshot, &id, &color, &after)
+    }
 );
 query!(
     opening_for_edit,
@@ -76,10 +80,17 @@ impl Repertoires {
 }
 query!(
     repertoire,
-    (String, String),
+    (String, String, Option<String>),
     Option<catalog::Repertoire>,
     RepertoireChoice,
-    |db, (id, color)| catalog::repertoire(db, &id, &color)
+    |db, (id, color, dataset)| {
+        let Some(dataset) = dataset else {
+            return catalog::repertoire(db, &id, &color);
+        };
+        let snapshot = db.transaction()?;
+        db::check_dataset(&snapshot, &dataset)?;
+        catalog::repertoire(&snapshot, &id, &color)
+    }
 );
 query!(
     preview_opening_miss,
