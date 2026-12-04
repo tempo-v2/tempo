@@ -171,7 +171,8 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   }
   function retry() {
     if (["drill_session_expired", "drill_revision_conflict"].includes(failure.code)) {
-      startSelection.current = failure.operation === "filter" ? failure.body.repertoire_ids : selected;
+      startSelection.current = selected;
+      setFilterOpen(false);
       latest.current = null;
       setSessionId(crypto.randomUUID().replaceAll("-", ""));
     } else {

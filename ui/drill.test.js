@@ -137,3 +137,34 @@ test("mounted Drill edits oversized filters and replays only uncertain deliverie
     assert.equal(button("Repertoires (1)").getAttribute("aria-expanded"), "false");
   });
 });
+
+test("mounted Drill recovers an expired filter command with the last confirmed selection", async () => {
+  await withDrill({
+    repertoirePage: () => [choice("italian"), choice("gambit")],
+    filterReply: body => body.repertoire_ids.includes("gambit")
+      ? Response.json({ code: "drill_session_expired", error: "Session expired" }, { status: 409 })
+      : undefined,
+  }, async ({ document, calls, click, button }) => {
+    await click(button("White"));
+    await click(button("Repertoires"));
+    await click(document.querySelectorAll("input")[0]);
+    await click(button("Apply"));
+    await click(button("Repertoires (1)"));
+    const [italian, gambit] = document.querySelectorAll("input");
+    await click(italian);
+    await click(gambit);
+    await click(button("Apply"));
+    await click(button("Retry"));
+
+    const commands = calls.filter(call => call.path.startsWith("/api/drill/"));
+    assert.deepEqual(commands.map(call => call.path), [
+      "/api/drill/start", "/api/drill/filter", "/api/drill/filter", "/api/drill/start",
+    ]);
+    assert.deepEqual(commands[1].body.repertoire_ids, ["italian"]);
+    assert.deepEqual(commands[2].body.repertoire_ids, ["gambit"]);
+    assert.deepEqual(commands[3].body.repertoire_ids, ["italian"]);
+    assert.notEqual(commands[3].body.session_id, commands[0].body.session_id);
+    await click(button("Repertoires (1)"));
+    assert.deepEqual([...document.querySelectorAll("input")].map(input => input.checked), [true, false]);
+  });
+});
