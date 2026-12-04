@@ -240,12 +240,12 @@ impl OpeningEditStatus {
     }
 }
 
-store_capability!(Repertoires, Query<(String, String), Vec<catalog::Repertoire>>, queries::repertoires, database);
+store_capability!(Repertoires, Query<RepertoirePage, Vec<catalog::Repertoire>>, queries::repertoires, database);
 
 impl Repertoires {
     pub(super) async fn repertoires(&self, page: RepertoirePage) -> ViewResult {
         self.0
-            .execute((page.after, page.color))
+            .execute(page)
             .await
             .map(json_view)
             .map_err(ApiError)

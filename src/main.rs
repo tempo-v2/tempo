@@ -464,6 +464,7 @@ struct SaveOpening {
 
 #[derive(Default, Deserialize)]
 struct RepertoirePage {
+    learner_color: Option<String>,
     #[serde(default)]
     after: String,
     #[serde(default)]

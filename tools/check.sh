@@ -87,11 +87,13 @@ case "${1:-develop}" in
     check_boundary db::interactive::study::name_deadline_witness::tactical_current_reads_no_catalog_title_columns
     check_boundary preview_tests::study_preparation_start_failure_leaves_health_and_context_available
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
+    check_boundary drill::tests::color_drill_rotates_and_replays_filters_at_the_introduction_boundary
+    check_boundary drill::tests::replay_preserves_branch_and_consumes_zero_learning_or_queue_work
     check_boundary preview_tests::external_opening_miss_routes_are_absent_from_private_web
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js opening-variants.test.js study-card-actions.test.js opening-line.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js opening-variants.test.js study-card-actions.test.js opening-line.test.js drill.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;
