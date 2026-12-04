@@ -1095,11 +1095,10 @@ mod tests {
     }
 }
 
-/// Archive revision for freshness checks without opening any archived game.
+/// Freshness of the archived facts used by Opening Patterns.
 pub(crate) fn pattern_revision(db: &Connection) -> Result<String> {
     Ok(db.query_row(
-        "SELECT hex(basis)||':'||(SELECT revision FROM game_source_basis WHERE singleton=1)
-         FROM game_archive_basis WHERE singleton=1",
+        "SELECT CAST(revision AS TEXT) FROM game_source_basis WHERE singleton=1",
         [],
         |r| r.get(0),
     )?)

@@ -95,6 +95,127 @@ fn game_preparation_only_reads_needed_archive_facts() -> Result<()> {
 }
 
 #[test]
+fn game_patterns_freshness_tracks_only_the_evidence_facts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive-freshness.sqlite");
+    let mut db = db::Database::init(&path)?;
+    let scope = Scope {
+        dataset: db::dataset(&db)?,
+        repertoire: save_main_line(&db)?,
+        color: "white".into(),
+    };
+    let today = Local::now().date_naive();
+    let oldest = date_floor(today, 30).parse::<NaiveDate>()?;
+    let prior = oldest.pred_opt().unwrap();
+    let candidate = |metadata: &str| -> Result<games::Candidate> {
+        let text = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Date \"{}\"]\n{metadata}[Result \"1-0\"]\n\n1. e4 e5 2. Nc3 1-0",
+            oldest.format("%Y.%m.%d"),
+        );
+        games::archive_game(chess::parse_pgn(&text, false, 1)?.remove(0)?, "Learner")
+    };
+    let game = {
+        let tx = db.transaction()?;
+        let candidate = candidate("")?;
+        let games::Acceptance::Added(game) = games::accept_game(&tx, &candidate)? else {
+            anyhow::bail!("expected a new archived game");
+        };
+        games::record_import(&tx, &game, &candidate, games::ImportSource::Lichess)?;
+        tx.commit()?;
+        game
+    };
+    let enrich = |db: &mut Connection, metadata: &str| -> Result<()> {
+        let candidate = candidate(metadata)?;
+        let tx = db.transaction()?;
+        assert!(matches!(
+            games::accept_game(&tx, &candidate)?,
+            games::Acceptance::Existing(id) if id == game
+        ));
+        games::record_import(&tx, &game, &candidate, games::ImportSource::Lichess)?;
+        tx.commit()?;
+        Ok(())
+    };
+    let stop = || false;
+    let book = PatternBook::capture_for_patterns(&db, &scope.repertoire, &scope.color, &stop)?;
+    let prepare = |db: &Connection| -> Result<()> {
+        let revision = basis(db, &scope, Source::Games)?;
+        let (cursor, rows) =
+            game_page(db, &scope, &book, 0, revision.through, "0001-01-01", &stop)?;
+        assert!(publish(
+            db,
+            &scope,
+            Source::Games,
+            &revision,
+            cursor,
+            "ready",
+            &rows
+        )?);
+        Ok(())
+    };
+    let mut reader = db::Database::read(&path)?;
+    prepare(&db)?;
+    let baseline = read(&mut reader, query(&scope, Some("lichess"), None))?;
+    assert_eq!(baseline["games"], json!({"state":"ready", "evaluated":1}));
+    let pattern = baseline["rows"][0]["id"].as_str().unwrap();
+    let examples =
+        |reader: &mut Connection| read(reader, query(&scope, Some("lichess"), Some(pattern)));
+    let initial_examples = examples(&mut reader)?;
+    assert_eq!(initial_examples["examples"][0]["label"], "Opponent");
+    assert_eq!(initial_examples["examples"][0]["day"], oldest.to_string());
+    let archive_before = games::archive(&reader, serde_json::from_value(json!({}))?)?;
+
+    enrich(&mut db, "[Link \"https://lichess.org/test\"]\n")?;
+    let archive_after = games::archive(
+        &reader,
+        serde_json::from_value(json!({"known_basis": archive_before.basis}))?,
+    )?;
+    assert_ne!(archive_after.basis, archive_before.basis);
+    assert!(archive_after.rows.is_some());
+    let url_unchanged = read(&mut reader, query(&scope, Some("lichess"), None))? == baseline
+        && examples(&mut reader)? == initial_examples;
+    prepare(&db)?;
+    let before_round = read(&mut reader, query(&scope, Some("lichess"), None))?;
+
+    enrich(&mut db, "[Round \"12\"]\n[WhiteElo \"1800\"]\n")?;
+    assert_eq!(
+        db.query_row(
+            "SELECT json_extract(occurrence,'$[3]') FROM games WHERE id=?1",
+            [&game],
+            |row| row.get::<_, String>(0),
+        )?,
+        "12"
+    );
+    let round_unchanged = read(&mut reader, query(&scope, Some("lichess"), None))? == before_round
+        && examples(&mut reader)? == initial_examples;
+    prepare(&db)?;
+    let before_alias = read(&mut reader, query(&scope, Some("lichess"), None))?;
+    db.execute(
+        "UPDATE games SET white='Learner alias' WHERE id=?1",
+        [&game],
+    )?;
+    let learner_name_unchanged = read(&mut reader, query(&scope, Some("lichess"), None))?
+        == before_alias
+        && examples(&mut reader)? == initial_examples;
+    assert_eq!(
+        (url_unchanged, round_unchanged, learner_name_unchanged),
+        (true, true, true),
+        "URL, Round and learner name should leave a ready report and its evidence current"
+    );
+
+    enrich(
+        &mut db,
+        &format!("[UTCDate \"{}\"]\n", prior.format("%Y.%m.%d")),
+    )?;
+    let stale = read(&mut reader, query(&scope, Some("lichess"), None))?;
+    assert_eq!(stale["games"]["state"], "preparing");
+    prepare(&db)?;
+    let refreshed = read(&mut reader, query(&scope, Some("lichess"), None))?;
+    assert_eq!(refreshed["games"], json!({"state":"ready", "evaluated":0}));
+    assert_eq!(refreshed["rows"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("patterns.sqlite");
@@ -180,7 +301,8 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
-            table_name: "games" | "attempts" | "opening_session_run" | "learning",
+            table_name:
+                "games" | "game_archive_basis" | "attempts" | "opening_session_run" | "learning",
             ..
         } => Authorization::Deny,
         _ => Authorization::Allow,
