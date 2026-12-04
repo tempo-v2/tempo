@@ -292,13 +292,24 @@ pub(crate) fn repertoire_label(db: &Connection, id: &str, color: &str) -> Result
 /// Address only current visibility. The general Catalog view also projects
 /// titles and route payloads, which cannot gate availability or acceptance.
 pub(crate) fn study_available(db: &Connection, card: &str) -> Result<bool> {
+    let Some((kind, quarantined)) = db
+        .prepare_cached("SELECT kind,quarantined FROM cards WHERE id=?1 AND retired=0")?
+        .query_row([card], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if kind == "tactic" {
+        return Ok(!quarantined);
+    }
     Ok(db.prepare_cached(
         "SELECT EXISTS(
            SELECT 1 FROM cards c
-           LEFT JOIN opening_catalog_head h ON (h.repertoire,h.color)=(coalesce(c.repertoire_id,''),c.color)
-           LEFT JOIN opening_catalog_reply m ON (m.repertoire,m.color,m.generation,m.card)=(h.repertoire,h.color,h.generation,c.id)
-           WHERE c.id=?1 AND c.retired=0 AND coalesce(m.quarantined,c.quarantined)=0
-             AND (c.kind='tactic' OR m.card IS NOT NULL)
+           CROSS JOIN opening_catalog_head h ON (h.repertoire,h.color)=(coalesce(c.repertoire_id,''),c.color)
+           CROSS JOIN opening_catalog_reply m ON (m.repertoire,m.color,m.generation,m.card)=(h.repertoire,h.color,h.generation,c.id)
+           WHERE c.id=?1 AND m.quarantined=0
          )",
     )?.query_row([card], |row| row.get(0))?)
 }

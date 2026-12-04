@@ -2406,6 +2406,10 @@ mod preview_tests {
                 AuthAction::Read {
                     table_name: "cards",
                     column_name: "title" | "title_after_answer",
+                }
+                | AuthAction::Read {
+                    table_name: "opening_catalog_head" | "opening_catalog_reply",
+                    ..
                 } => Authorization::Deny,
                 _ => Authorization::Allow,
             }));

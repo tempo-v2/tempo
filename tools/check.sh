@@ -33,6 +33,9 @@ case "${1:-develop}" in
     check_boundary review::tests::evans_gambit_introductions_share_the_saved_prefix_and_continuation
     check_boundary review::tests::italian_reviews_and_introduction_share_one_authored_pass
     check_boundary daily_store::opening_pass::tests::planner_prerequisites_are_metered_and_recover_on_the_same_slot
+    check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available
+    check_boundary daily_store::tests::failed_forecast_capture_consumes_only_the_optional_daily_claim
+    check_boundary puzzle_repair::tests::schema_37_upgrade_repair_and_replay_preserve_original_and_destination_history
     check_boundary review::tests::ready_tactic_next_survives_opening_route_preparation_denial
     check_boundary review::tests::ready_tactic_next_survives_oversized_waiting_opening_prerequisites
     check_boundary review::tests::schema_58_opening_prompt_and_accepted_receipt_survive_grouping_migration

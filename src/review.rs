@@ -1022,11 +1022,9 @@ mod tests {
             )?;
             if predecessor.is_some() {
                 db::Database::add_card_action_fixture(&db)?;
-                // The predecessor's insert trigger populated its only prepared tactic.
-                // The current issuer needs a complete seed and its issued-label column.
+                // This test uses the current issuer to seed an older on-disk fixture.
                 db.execute_batch(
-                    "UPDATE prepared_queue_state SET ready=1;
-                     ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
+                    "ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
                 )?;
             }
             test_day(&mut db)?;
