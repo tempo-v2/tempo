@@ -361,6 +361,13 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
 }
 .opening-browser-moves [aria-current="step"] { outline: 2px solid currentColor; }
 .opening-departure-ply { font-weight: bold; text-decoration: underline; }
+.opening-move-arrows label > span {
+  display: inline-block;
+  inline-size: .75em;
+  block-size: .75em;
+  margin-inline-end: .4em;
+  border-radius: 50%;
+}
 .opening-analysis .analysis-status:empty { display: none; }
 .opening-analysis .controls label { white-space: nowrap; }
 .opening-browser .line-review-table { margin-block: .75rem; }
