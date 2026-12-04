@@ -1,7 +1,8 @@
 """Coverage arithmetic with explicit conditional opponent distributions."""
 import unittest
 import chess
-from coverage import forecast, key, recent_positions
+from coverage import forecast
+from maia_model import key, recent_positions
 
 
 class CoverageTest(unittest.TestCase):

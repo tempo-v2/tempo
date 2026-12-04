@@ -390,12 +390,14 @@ impl EditOpeningOperation {
 pub(super) struct SaveOpeningOperation {
     save: Command<commands::OpeningSave, catalog::SavedOpening>,
     content_preparation: Arc<Semaphore>,
+    database: PathBuf,
 }
 
 impl FromRef<App> for SaveOpeningOperation {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::save_opening(app.writer.clone()),
+            database: app.database.clone(),
             content_preparation: app.content_preparation.clone(),
         }
     }
@@ -403,6 +405,21 @@ impl FromRef<App> for SaveOpeningOperation {
 
 impl SaveOpeningOperation {
     pub(super) async fn save_opening(&self, input: SaveOpening) -> ApiResult {
+        let identity = input.identity().map_err(ApiError)?;
+        if let Some(identity) = identity.clone() {
+            match crate::optional_read::read_value(
+                crate::optional_read::Reader::OpeningBrowserSaveReceipt,
+                self.database.clone(),
+                move |db, _| identity.replay(db),
+            )
+            .await
+            {
+                Ok(Some(receipt)) => return command_json(receipt),
+                Ok(None) => {}
+                Err(error) if error.is::<crate::optional_read::Unavailable>() => {}
+                Err(error) => return Err(ApiError(error)),
+            }
+        }
         let plan = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
@@ -413,6 +430,8 @@ impl SaveOpeningOperation {
             plan,
             destination: input.destination,
             source: input.source_opening,
+            dataset: input.dataset,
+            identity,
         };
         command_json(self.save.execute(request).await.map_err(ApiError)?)
     }
@@ -1118,6 +1137,79 @@ impl FeedbackView {
             .await
             .map(json_view)
             .map_err(ApiError)
+    }
+}
+
+pub(super) struct ExplorerProvider(PathBuf);
+impl FromRef<App> for ExplorerProvider {
+    fn from_ref(app: &App) -> Self {
+        Self(crate::explorer_provider::credential_path(&app.database))
+    }
+}
+impl ExplorerProvider {
+    pub(super) async fn moves(
+        &self,
+        input: crate::explorer_provider::Query,
+    ) -> Result<Json<crate::explorer_provider::View>, ApiError> {
+        crate::explorer_provider::read(self.0.clone(), input)
+            .await
+            .map(Json)
+            .map_err(ApiError)
+    }
+    pub(super) async fn connection(
+        &self,
+        change: Option<crate::explorer_provider::Change>,
+    ) -> Result<Json<crate::explorer_provider::ConnectionStatus>, ApiError> {
+        crate::explorer_provider::connection(self.0.clone(), change)
+            .await
+            .map(Json)
+            .map_err(ApiError)
+    }
+}
+
+pub(super) struct OpeningBrowser(PathBuf);
+
+impl FromRef<App> for OpeningBrowser {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
+
+impl OpeningBrowser {
+    pub(super) async fn book(&self, input: crate::opening_browser::Input) -> ViewResult {
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::OpeningBrowser,
+            self.0.clone(),
+            move |db, stopped| crate::opening_browser::read(db, input, stopped),
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
+    }
+
+    pub(super) async fn anchor(&self, input: crate::opening_browser::AnchorInput) -> ViewResult {
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::OpeningBrowserAnchor,
+            self.0.clone(),
+            move |db, stopped| crate::opening_browser::anchor(db, input, stopped),
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
+    }
+
+    pub(super) async fn conflict(
+        &self,
+        input: crate::opening_browser::ConflictInput,
+    ) -> ViewResult {
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::OpeningBrowserConflict,
+            self.0.clone(),
+            move |db, stopped| crate::opening_browser::conflict(db, input, stopped),
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
     }
 }
 

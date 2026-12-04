@@ -16,7 +16,7 @@ impl std::fmt::Display for Stale {
 }
 impl std::error::Error for Stale {}
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct OpeningInput {
     pub name: String,
     pub color: String,
@@ -1208,13 +1208,13 @@ pub(crate) fn prepare_opening_write<'a>(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct RepertoireScope {
     pub(crate) id: String,
     pub(crate) color: String,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct SavedOpening {
     pub(crate) id: String,
     pub(crate) repertoire: RepertoireScope,
@@ -1301,7 +1301,7 @@ fn restore_reply_metadata(db: &Connection, card: &str, title: &str, context: &st
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum OpeningDestination {
     New,

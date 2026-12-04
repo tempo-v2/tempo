@@ -1,4 +1,3 @@
-pub(crate) mod saved;
 use crate::{ApiError, ApiResult, Database, ViewResult, catalog, chess, optional_read};
 use anyhow::{Context, Result, ensure};
 use axum::Json;

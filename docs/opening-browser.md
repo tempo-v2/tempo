@@ -1,0 +1,81 @@
+# Opening browser and manual analysis
+
+Openings starts on a standard-position board with optional algebraic move entry. The browser keeps the game and
+the working analysis line separately. The repertoire filter uses the exact
+canonical move order from the standard root. A pinned repertoire identifies
+the earliest uncovered move and the saved continuations at that point. An
+exhausted saved line has its own message. Linked variants and other starting
+positions remain available through their existing workflows.
+
+## Read operations
+
+The browser reads application context for dataset identity. The Openings
+Catalog owns the addressed repertoire, published route membership, and exact
+reply facts. The book query accepts the active dataset, up to 1,024 canonical
+moves, and a repertoire address or a repertoire page cursor. It checks one
+indexed page of up to 50 repertoire choices. Matching rows use an indexed
+prefix range. A selected repertoire supplies up to 20 line previews and one
+cursor tied to the addressed revision. The indexed lower bound follows the
+cursor even when multiple lines share one path. A newer revision restarts the
+page. Display names label the results.
+
+Changing the draft destination uses a separate addressed anchor read that
+needs only prefix membership and legal move order. A rejected save can request
+a conflict witness. That operation walks the proposed authoring suffix,
+checks indexed learner replies, and seeks by the first conflicting card in
+published line membership. It verifies up to 64 candidate routes, each capped
+at 16 KiB and the canonical move limit. A witness identifies a line, current
+revision and exact replacement ply. Work limits or an unavailable witness
+leave the rejected save and draft available for review.
+
+Each read has a dedicated physical reader, no queue, a 250 ms whole-operation
+deadline, two million SQLite steps, and a 2 MiB serialized reply limit. Browser
+request bodies are capped at 24 KiB for book pages and 16 KiB for anchors
+and conflict queries. The browser coalesces book reads and applies a reply
+only to its originating dataset, route, and repertoire. It refreshes on mount,
+visibility return or Retry, with no polling. The book lookup reads only
+dataset and published repertoire facts. It does not need game import, PGN
+interpretation, Learning, Queue, Stockfish, Maia or Lichess.
+
+## Optional analysis
+
+The visible analysis view reuses the Stockfish and similarity endpoints and
+their existing independent limits. Similar moves are addressed by repertoire
+and practice color. Scores use White's perspective. Maia probabilities use
+the existing verified 1500 profile and the configured recent history. Maia
+owns its published distribution format and model admission. An absent saved
+distribution may use one isolated process with immediate admission, the
+existing shared physical model lock, an eight-second deadline, and a 16 KiB
+response cap. The preview process reads model files and publishes no cache or
+Tempo content. It retains its local slot through termination and reap.
+
+Lichess rated games use one optional credential per Tempo database, saved
+through Settings. Only configured status returns to the browser. The host
+stores the credential in a mode-0600 file beside the database and sends it only
+to the fixed HTTPS Lichess endpoint. The rated adapter admits one request,
+uses a five-second deadline and a 64 KiB response cap, validates legal moves
+and counts, and observes rate-limit backoff. Masters uses the existing
+independent anonymous browser adapter. Each shows sample size and
+win/draw/loss for the selected practice side. Browser requests cancel on
+position change, hide or unmount. An unavailable source leaves the other
+sources, board and authoring controls available.
+
+## Authoring and recovery
+
+The handoff provides the chosen complete route and exact continuation start
+to the existing Openings form. A conflicting learner reply uses the existing
+revision-checked replacement command. Confirmation is fixed to the proposed
+move. The browser retains the original continuation and exact replacement
+request per dataset before delivery. After the replacement receipt, the
+remaining line is a separate explicit save. A retained in-flight draft can
+be found from Openings after the original tab closes.
+
+The browser retains the exact add command, including its resolved anchor,
+before delivery. Browser commands carry a dataset and UUID through the ordinary
+authoring entry point. The Store checks the exact versioned acceptance receipt
+before applying freshness or Catalog effects and records it in the same
+transaction as publication. One receipt write counts toward the existing
+128-write limit. An accepted retry returns its original result even if
+a later edit archived the line. A changed payload using the same UUID is
+rejected. Existing no-request callers continue to use the existing line
+authoring contract.

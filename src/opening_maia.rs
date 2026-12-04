@@ -1,0 +1,100 @@
+//! A single requested Maia distribution over a manually played route.
+use anyhow::{Result, ensure};
+use serde::Serialize;
+use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::Semaphore,
+    time::{Instant, timeout_at},
+};
+
+static SLOT: Semaphore = Semaphore::const_new(1);
+const MAX_REPLY: usize = 16 * 1024;
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum View {
+    Ready {
+        probabilities: BTreeMap<String, f64>,
+    },
+    Terminal,
+    Busy,
+    Unavailable,
+}
+
+pub(crate) async fn read(route: crate::chess::Route) -> Result<View> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let board = crate::chess::board_at(&route, route.moves.len())?;
+    let moves = crate::chess::legal(&board);
+    if moves.is_empty() {
+        return Ok(View::Terminal);
+    }
+    let Ok(slot) = SLOT.try_acquire() else {
+        return Ok(View::Busy);
+    };
+    // Keep the physical slot even if the browser or HTTP task disconnects.
+    let run = tokio::spawn(async move {
+        let _slot = slot;
+        evaluate(route, &moves, deadline)
+            .await
+            .unwrap_or(View::Unavailable)
+    });
+    Ok(run.await?)
+}
+
+async fn evaluate(route: crate::chess::Route, moves: &[String], deadline: Instant) -> Result<View> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(View::Unavailable);
+    };
+    let root = PathBuf::from(home).join("Library/Application Support/Tempo Lean/Maia3");
+    let mut child = Command::new(root.join("venv/bin/python"))
+        .args(["-c", include_str!("../tools/opening_maia.py")])
+        .arg(&root)
+        .arg(crate::maia_model::WORKER)
+        .arg(crate::maia_model::CONTRACT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child.stdin.take().expect("piped input");
+    let mut out = child
+        .stdout
+        .take()
+        .expect("piped output")
+        .take(MAX_REPLY as u64 + 1);
+    let payload = serde_json::to_vec(&route)?;
+    let exchange = async {
+        let mut bytes = Vec::new();
+        let send = async move {
+            input.write_all(&payload).await?;
+            input.shutdown().await
+        };
+        let (_, _) = tokio::try_join!(send, out.read_to_end(&mut bytes))?;
+        ensure!(bytes.len() <= MAX_REPLY, "Maia response exceeded its limit");
+        let status = child.wait().await?;
+        if status.code() == Some(75) {
+            return Ok(View::Busy);
+        }
+        ensure!(status.success(), "Maia analysis did not complete");
+        let probabilities: BTreeMap<String, f64> = serde_json::from_slice(&bytes)?;
+        ensure!(
+            probabilities.len() == moves.len()
+                && moves.iter().all(|movement| probabilities
+                    .get(movement)
+                    .is_some_and(|p| (0.0..=1.0).contains(p)))
+                && (probabilities.values().sum::<f64>() - 1.0).abs() < 1e-8,
+            "Maia returned an incomplete distribution"
+        );
+        Ok(View::Ready { probabilities })
+    };
+    match timeout_at(deadline, exchange).await {
+        Ok(Ok(view)) => Ok(view),
+        _ => {
+            let _ = child.start_kill();
+            child.wait().await?;
+            Ok(View::Unavailable)
+        }
+    }
+}

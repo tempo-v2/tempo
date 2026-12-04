@@ -13,6 +13,7 @@ mod db;
 mod drill;
 mod drill_routes;
 mod drill_signals;
+mod explorer_provider;
 mod full_line;
 mod full_line_store;
 mod game_departure;
@@ -31,12 +32,15 @@ mod learning;
 mod legacy;
 mod lichess_catalog;
 mod lichess_play;
+mod maia_model;
 mod maintenance_pacing;
 mod opening_book;
+mod opening_browser;
 mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
 mod opening_line;
+mod opening_maia;
 mod study_marks;
 use opening_study as opening_session;
 mod game_tactic_feedback;
@@ -48,7 +52,6 @@ mod opening_replacement;
 mod opening_reply_edit;
 mod opening_reply_job;
 mod opening_variants;
-mod variant_authoring;
 mod optional_read;
 mod position_notes;
 mod private_web;
@@ -70,6 +73,7 @@ mod tactic_qualification;
 mod tactic_worker_protocol;
 mod tactic_worker_socket;
 mod uploads;
+mod variant_authoring;
 mod writer;
 
 use anyhow::{Context, Result, ensure};
@@ -456,10 +460,29 @@ struct Page {
 
 #[derive(Deserialize)]
 struct SaveOpening {
+    dataset: Option<String>,
+    request: Option<String>,
     #[serde(flatten)]
     opening: catalog::OpeningInput,
     source_opening: Option<String>,
     destination: Option<catalog::OpeningDestination>,
+}
+
+impl SaveOpening {
+    fn identity(&self) -> Result<Option<db::interactive::opening_authoring::SaveIdentity>> {
+        self.request
+            .as_deref()
+            .map(|request| {
+                db::interactive::opening_authoring::SaveIdentity::new(
+                    self.dataset.as_deref().unwrap_or(""),
+                    request,
+                    &self.opening,
+                    self.destination.as_ref(),
+                    self.source_opening.as_deref(),
+                )
+            })
+            .transpose()
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1783,12 +1806,30 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/study/answer", post(answer))
         .route("/api/study/opening-line", post(opening_line_command))
         .route("/api/coverage", post(http_analysis::start_coverage))
-        .route("/api/coverage/variants", post(http_analysis::create_variant))
-        .route("/api/coverage/variants/{base}/{color}", get(http_analysis::list_variants))
-        .route("/api/coverage/variants/{variant}", get(http_analysis::list_variant_replacements))
-        .route("/api/coverage/variants/preview", post(http_analysis::preview_variant).layer(DefaultBodyLimit::max(128 * 1024)))
-        .route("/api/coverage/variants/compare", post(http_analysis::compare_variant).layer(DefaultBodyLimit::max(128 * 1024)))
-        .route("/api/coverage/variants/save", post(http_analysis::save_variant).layer(DefaultBodyLimit::max(128 * 1024)))
+        .route(
+            "/api/coverage/variants",
+            post(http_analysis::create_variant),
+        )
+        .route(
+            "/api/coverage/variants/{base}/{color}",
+            get(http_analysis::list_variants),
+        )
+        .route(
+            "/api/coverage/variants/{variant}",
+            get(http_analysis::list_variant_replacements),
+        )
+        .route(
+            "/api/coverage/variants/preview",
+            post(http_analysis::preview_variant).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/api/coverage/variants/compare",
+            post(http_analysis::compare_variant).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/api/coverage/variants/save",
+            post(http_analysis::save_variant).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route("/api/coverage/{id}", get(http_analysis::coverage_report))
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
         .route(
@@ -1821,6 +1862,32 @@ fn browser_routes(app: &App) -> Router<App> {
             get(http_analysis::gap_save_progress),
         )
         .route("/api/openings", post(save_opening))
+        .route(
+            "/api/openings/maia",
+            post(http_analysis::opening_maia).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/openings/explorer",
+            post(http_analysis::explorer_moves).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/settings/lichess-explorer",
+            get(http_analysis::explorer_connection)
+                .post(http_analysis::save_explorer_connection)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/openings/browse",
+            post(http_analysis::opening_book).layer(DefaultBodyLimit::max(24 * 1024)),
+        )
+        .route(
+            "/api/openings/browse/anchor",
+            post(http_analysis::opening_anchor).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/openings/browse/conflict",
+            post(http_analysis::opening_conflict).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route(
             "/api/openings/edit",
             get(opening_for_edit)
@@ -2103,12 +2170,15 @@ async fn main() -> Result<()> {
             let id = match kind.as_str() {
                 "opening" => {
                     let request: SaveOpening = serde_json::from_reader(input)?;
+                    let identity = request.identity()?;
                     let plan = catalog::prepare_opening(&request.opening)?;
                     db::interactive::opening_authoring::apply_in_destination(
                         &mut database,
                         &plan,
                         request.destination.as_ref(),
                         request.source_opening.as_deref(),
+                        request.dataset.as_deref(),
+                        identity.as_ref(),
                         false,
                     )?
                     .id

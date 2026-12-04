@@ -1,5 +1,5 @@
 //! Compose addressed Games and Maia facts for the opponent's current fork.
-use crate::{chess, coverage::saved, drill_routes::Move, games::miss_counts as game_misses};
+use crate::{chess, drill_routes::Move, games::miss_counts as game_misses, maia_model};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
@@ -18,7 +18,7 @@ pub fn branches(
 ) -> Result<Vec<Signal>> {
     let mut board = chess::position(root_fen)?;
     let root = chess::fen(&board);
-    let mut history = saved::History::default();
+    let mut history = maia_model::History::default();
     history.push(&board);
     ensure!(
         prefix.len() <= chess::MAX_PLIES,

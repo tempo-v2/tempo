@@ -6,7 +6,7 @@ import { useNotifications } from "./notifications.jsx";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
-export function Settings({ sounds, pieceGlide, openingPlayback }) {
+export function Settings({ sounds, pieceGlide, openingPlayback, openExplorer, onBackToOpenings }) {
   const soundEnabled = useSyncExternalStore(sounds.subscribe, sounds.getEnabled);
   return <section className="settings-page"><h1>Settings</h1>
     <label className="settings-toggle">
@@ -15,7 +15,58 @@ export function Settings({ sounds, pieceGlide, openingPlayback }) {
     </label>
     <TimingSetting label="Piece glide duration" description="Applies in this browser."
       range={pieceGlideRange} value={pieceGlide.duration} save={pieceGlide.save} />
+    <ExplorerSettings focus={openExplorer} onBack={onBackToOpenings} />
     <InstallationSettings openingPlayback={openingPlayback} />
+  </section>;
+}
+
+function ExplorerSettings({ focus, onBack }) {
+  const [status, setStatus] = useState(null);
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => visibleRead(async signal => {
+    try {
+      const value = await readView("settings/lichess-explorer", signal);
+      if (!signal.aborted) setStatus(value);
+    } catch (problem) {
+      if (!signal.aborted) setError(problem.message);
+    }
+  }), [attempt]);
+  async function save(change) {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const value = await api("settings/lichess-explorer", change, undefined, { requireJson: true });
+      setStatus(value);
+      setToken("");
+      setMessage(value.configured ? "Lichess token saved." : "Lichess token removed.");
+    } catch (failure) { setError(failure.message); }
+    finally { setBusy(false); }
+  }
+  return <section aria-labelledby="lichess-explorer-settings">
+    {onBack && <button type="button" onClick={onBack}>Back to opening analysis</button>}
+    <h2 id="lichess-explorer-settings">Lichess Explorer</h2>
+    <p>{status?.configured ? "An API token is saved." : "Add a personal API token to see rated Lichess games in Openings."}</p>
+    <ol>
+      <li><a href="https://lichess.org/account/oauth/token/create" target="_blank" rel="noreferrer">Create a Lichess API token</a> after signing in. Leave permissions unchecked.</li>
+      <li>Copy the token into the field below and save it.</li>
+    </ol>
+    <form onSubmit={event => { event.preventDefault(); void save({ kind: "save", token }); }}>
+      <label>Lichess API token<input type="password" autoComplete="off" spellCheck={false}
+        autoFocus={focus} maxLength={256} value={token} onChange={event => setToken(event.target.value)} /></label>
+      <div className="controls">
+        <button type="submit" disabled={busy || !token.trim()}>{status?.configured ? "Replace token" : "Save token"}</button>
+        {status?.configured && <button type="button" disabled={busy}
+          onClick={() => save({ kind: "remove" })}>Remove token</button>}
+      </div>
+    </form>
+    {message && <p role="status">{message}</p>}
+    {error && <p role="alert">{error}{" "}{!status && <button type="button"
+      onClick={() => { setError(""); setAttempt(n => n + 1); }}>Retry connection status</button>}</p>}
   </section>;
 }
 

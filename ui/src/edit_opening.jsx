@@ -247,13 +247,18 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
   return Boolean(command);
 }
 
-export function EditOpening({ line, initialPly = null, saveLabel = "Save changes", sounds, onCancel, onReload, onSaved }) {
+export function EditOpening({ line, initialPly = null, initialMovement, saveLabel = "Save changes",
+  sounds, onCancel, onReload, onSaved, onAttempt }) {
   const desktop = useDesktopBoard();
   const [promotionTarget, setPromotionTarget] = useState(null);
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
-  const [cursor, setCursor] = useState(initialPly);
+  const [cursor, setCursor] = useState(initialMovement ? initialPly + 1 : initialPly);
   const [reviewing, setReviewing] = useState(false);
-  const [draft, setDraft] = useState(() => parseMoves(line, previous.join(" "), initialPly));
+  const [draft, setDraft] = useState(() => {
+    if (!initialMovement) return parseMoves(line, previous.join(" "), initialPly);
+    const preview = position({ fen: line.route.fen, moves: [...line.route.moves.slice(0, initialPly), initialMovement] });
+    return parseMoves(line, notation(preview), initialPly);
+  });
   const [attempt, setAttempt] = useState(null);
   const [pendingCommand, setPendingCommand] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -281,7 +286,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   const difference = moves.findIndex((move, index) => line.route.moves[index] !== move);
   const firstChanged = difference < 0 ? moves.length : difference;
   const locked = Boolean(issue || saving || attempt);
-  const playing = !locked && (!focused || ply === initialPly) && (!replacement || ply <= replacement.ply);
+  const playing = !initialMovement && !locked && (!focused || ply === initialPly) && (!replacement || ply <= replacement.ply);
   const history = game.history({ verbose: true });
   const reviewPly = !focused && !changed && !locked
     ? history.findLastIndex((move, index) => index <= ply && index >= line.start_at && move.color === line.color[0])
@@ -294,7 +299,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
   function finish(result, entry) {
     if (!mounted.current) return;
     const route = entry.command.kind === "edit_route" ? { ...line.route, moves: entry.command.moves } : undefined;
-    onSaved({ ...line, ...result, route });
+    onSaved({ ...line, ...result, route }, entry);
   }
   function reject(problem) {
     setAttempt(null);
@@ -315,6 +320,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
     setSaving(true);
     setFailure("");
     try {
+      await onAttempt?.(entry);
       const result = await deliverLineEdit(entry);
       if (!mounted.current) return;
       if (result.kind === "pending") {
@@ -340,7 +346,7 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
     sounds.play(moveCue(next.history({ verbose: true }).at(-1), next));
     change(notation(next));
   }
-  const positionControls = focused ? (ply > initialPly &&
+  const positionControls = focused ? (!initialMovement && ply > initialPly &&
     <button disabled={locked} onClick={() => setCursor(initialPly)}>Choose another move</button>) : <>
     {!issue && <label>Board position<select value={ply} disabled={locked}
       onChange={event => { setReviewing(false); setCursor(Number(event.target.value)); }}>
@@ -365,9 +371,9 @@ export function EditOpening({ line, initialPly = null, saveLabel = "Save changes
       {reviewing && reviewPly === ply && reviewPly >= 0 &&
         <LineMoveReview key={reviewPly} board={board} label={previous[reviewPly]} saved={moves[reviewPly]}
           repertoire={line.repertoire_id} color={line.color} onUse={chooseMove} />}
-      <label>Line moves<textarea value={text} disabled={Boolean(saving || attempt)} maxLength={16384}
+      <label>Line moves<textarea value={text} readOnly={Boolean(initialMovement)} disabled={Boolean(saving || attempt)} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
-      <p>{focused ? "Choose a new repertoire move on the board or edit it in the notation."
+      <p>{focused ? (initialMovement ? "Confirm this reply to continue with your analysis line." : "Choose a new repertoire move on the board or edit it in the notation.")
         : "Edit the notation, or choose a board position and play a move."}</p>
       {!focused && <button disabled={locked || moves.length <= line.start_at}
         onClick={() => change(notation(position({ fen: line.route.fen, moves: moves.slice(0, -1) })))}>

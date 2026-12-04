@@ -42,7 +42,7 @@ function jobResult(job) {
 const gameLabel = row => `${row.white} vs ${row.black}`;
 const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
-export function Games({ jump, addOpening, settings, sounds }) {
+export function Games({ jump, addOpening, settings, sounds, openBoard }) {
   const [game, setGame] = useState(null);
   const [noteAddress, setNoteAddress] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
@@ -321,6 +321,7 @@ export function Games({ jump, addOpening, settings, sounds }) {
         <details ref={importDetails} onPointerDownCapture={preserveImportDisclosure}
           onFocusCapture={preserveImportDisclosure} onClickCapture={preserveImportDisclosure}>
           <summary>Import games</summary>
+          {openBoard && <p><button type="button" onClick={openBoard}>Review a game before importing</button></p>}
           {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
             <strong>{labels[provider]}</strong>
             <button disabled={busy} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
