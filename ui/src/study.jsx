@@ -75,10 +75,11 @@ function formatStudyCount(value) {
   return typeof value === "number" ? String(value) : `${value.at_least.toLocaleString("en-US")}+`;
 }
 
-function useStudyCounts(dataset) {
+function useStudyCounts(dataset, enabled) {
   const [snapshot, setSnapshot] = useState(null);
   const invalidate = useRef(null);
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let pending = null;
     let dirty = false;
@@ -144,7 +145,7 @@ function useStudyCounts(dataset) {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, []);
+  }, [enabled]);
   const matching = !dataset || snapshot?.latest.dataset === dataset ? snapshot : null;
   return [matching, invalidate];
 }
@@ -281,9 +282,10 @@ async function readCurrent(signal) {
   }
 }
 
-export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true }) {
+export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog }) {
   const { notify, dismiss } = useNotifications();
   const [card, setCard] = useState(null);
+  const [resuming, setResuming] = useState(false);
   const [lastTactic, setLastTactic] = useState(null);
   const [lastTacticNote, setLastTacticNote] = useState(null);
   const [noteAddress, setNoteAddress] = useState(null);
@@ -305,7 +307,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
-  const [counts, invalidateCounts] = useStudyCounts(card?.dataset ?? editedReturn.current);
+  const [counts, invalidateCounts] = useStudyCounts(card?.dataset ?? editedReturn.current, !tacticBacklog);
   const confirmedCounts = counts?.ready;
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [loaded, setLoaded] = useState(false);
@@ -479,7 +481,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
   async function requestNext(payload) {
     try {
-      const body = await api("study/next", payload, undefined, { requireJson: true });
+      const endpoint = tacticBacklog ? `study/next?source=${tacticBacklog.source}` : "study/next";
+      const body = await api(endpoint, payload, undefined, { requireJson: true });
       return decodeStudyReply(body, payload.dataset);
     } catch (error) {
       if (error.code === "stale_dataset") invalidateDataset(payload.dataset);
@@ -491,6 +494,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     return dataset === recoveryBasis.current && staleBasis.current?.dataset !== dataset;
   }
   function recordNextResult(view, dataset) {
+    setResuming(false);
     if (view === null) editedReturn.current = null;
     const day = counts?.latest.dataset === dataset ? counts.latest.day : null;
     setEmptyResult(view === null ? { dataset, day } : null);
@@ -640,7 +644,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     const dataset = active?.dataset ?? await refreshDataset();
     const saved = await pendingCardAction(dataset).catch(() => null);
     if (!mounted.current) return;
-    if (saved) {
+    if (saved && (saved.action.kind !== "edit" || onEditCard)) {
       let receipt;
       try {
         receipt = await deliverCardAction(saved);
@@ -655,6 +659,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       }
     }
     if (active) {
+      if (tacticBacklog) setResuming(true);
       await adoptView(active);
       if (returningFromEdit(active) && shownCard.current === active) {
         await applyOpeningAction(active, { kind: "leave" });
@@ -1030,7 +1035,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       onClick={() => manageCard("bury")}>Bury</button>
     <button disabled={unavailable || pending || marking || overlayOpen || Boolean(staleDataset || error)}
       onClick={() => manageCard("mark")}>Mark</button>
-    {(card.opening || card.editable === true) &&
+    {onEditCard && (card.opening || card.editable === true) &&
       <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
         onClick={() => manageCard("edit")}>Edit</button>}
   </div>;
@@ -1060,15 +1065,16 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}</>;
   const heading = <>
     <div className="study-title-row">
-      <h1>Study</h1>
-      <div className="study-queue-summary">
+      {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
+      {!tacticBacklog && <div className="study-queue-summary">
         {confirmedCounts && <span>{formatStudyCount(confirmedCounts.new)} new · {formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>}
         {!editedReturn.current && <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset}
           ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
         {onMarkedCards && <button disabled={pending || overlayOpen || !recoveryDataset}
           onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</button>}
-      </div>
+      </div>}
     </div>
+    {tacticBacklog && resuming && card && <p>Continuing your active Study card before the backlog.</p>}
     {failedMark && <div role="status">Mark is pending.{" "}
       <button disabled={marking || overlayOpen} onClick={() => markCard(failedMark)}>Retry Mark</button>
     </div>}
@@ -1137,7 +1143,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {loaded && !card && !error && <div className="study-action">
       <p role="status">{pending ? "Checking for study cards…" : counts?.latest.preparing
         ? "Preparing today’s study cards…" : emptyResult?.dataset === recoveryDataset
-          ? "No study cards are ready now." : "Check whether study cards are ready."}</p>
+          ? tacticBacklog ? "No due or new puzzles are ready in this backlog." : "No study cards are ready now."
+          : "Check whether study cards are ready."}</p>
       <div className="controls">
         <button onClick={() => next()} disabled={pending || Boolean(staleDataset)}>Check again</button>
         {onAddOpening && <button onClick={onAddOpening}>Add an opening</button>}

@@ -404,7 +404,9 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const click = name => button(name).dispatchEvent(new window.Event("click", { bubbles: true }));
   try {
     const sounds = { play() {}, cancel() {} };
-    const showStudy = props => act(async () => { root.render(createElement(Notifications, null, createElement(Study, { sounds, ...props }))); });
+    const showStudy = props => act(async () => {
+      root.render(createElement(Notifications, null, createElement(Study, { sounds, onEditCard() {}, ...props })));
+    });
     const analysis = () => [...document.querySelectorAll("a")].find(link => link.textContent === "Analyze on Lichess");
     function exportedGame(color) {
       const link = analysis();

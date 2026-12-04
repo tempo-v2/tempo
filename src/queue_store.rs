@@ -334,6 +334,105 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
     }
 }
 
+/// An explicit Tactics request. Ordinary Next still consumes the daily order.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TacticSource {
+    Captured,
+    Games,
+}
+
+impl TacticSource {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Captured => "captured",
+            Self::Games => "games",
+        }
+    }
+}
+
+// This command uses the current, transactionally maintained Queue projection.
+// It has no access to catalog payloads, Games state or the daily lane policy.
+pub(crate) fn select_tactic(
+    db: &Connection,
+    now: i64,
+    source: TacticSource,
+) -> Result<Option<Selected>> {
+    if let Some(current) = current(db)? {
+        return Ok(Some(current));
+    }
+    anyhow::ensure!(prepared(db)?, Preparing);
+    let day = daily_store::day_at(now)?;
+    let expired: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prepared_queue INDEXED BY prepared_tactic_source_expiry
+          WHERE tactic_source=?1 AND tactic_hold_until<=?2)",
+        (source.key(), &day),
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(!expired, Preparing);
+    for (operator, due) in [("<=", Some(now)), ("IS", None)] {
+        let sql = format!(
+            "SELECT card_id,availability_version,schedule_version
+             FROM prepared_queue INDEXED BY prepared_tactic_backlog
+             WHERE tactic_source=?1 AND active=1 AND reserved=0 AND tactic_hold_until IS NULL
+               AND due_at {operator} ?2
+             ORDER BY due_at,card_id LIMIT 1",
+        );
+        let candidate = db
+            .query_row(&sql, (source.key(), due), |row| {
+                Ok(daily_store::order::Entry {
+                    card: row.get(0)?,
+                    kind: "tactic".to_owned(),
+                    availability: row.get(1)?,
+                    schedule: row.get(2)?,
+                    balance: None,
+                    pending_after: None,
+                    pending_accepted_at: None,
+                    obligation: None,
+                    generation: 0,
+                    ordinal: 0,
+                    opening_pass: None,
+                    mix_before: None,
+                })
+            })
+            .optional()?;
+        let Some(entry) = candidate else { continue };
+        db.execute("DELETE FROM queue_issued", [])?;
+        daily_store::commit_slot(db, &entry.card, now)?;
+        let selected = issue(db, &entry, now)?;
+        // This did not consume the daily head. Its simulated successors must
+        // be rebuilt against the changed slot and real selection counter.
+        db.execute(
+            "UPDATE study_order_state SET revision=revision+1
+             WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
+            [],
+        )?;
+        return Ok(Some(selected));
+    }
+    Ok(None)
+}
+
+pub(crate) fn tactic_holds_need_release(db: &Connection, day: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prepared_queue
+         INDEXED BY prepared_tactic_backlog_expiry WHERE tactic_hold_until<=?1)",
+        [day],
+        |row| row.get(0),
+    )?)
+}
+
+/// The day worker refreshes only the Queue projection, in bounded writes.
+pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
+    db.execute(
+        "UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id IN (
+            SELECT card_id FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
+            WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT 32
+        )",
+        [day],
+    )?;
+    Ok(())
+}
+
 fn issue_pass_member(
     db: &Connection,
     day: &str,

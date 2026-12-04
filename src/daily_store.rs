@@ -1594,7 +1594,14 @@ fn turn_controlled(
     let clock = clock(&tx)?;
     if matches!(lane, Lane::Day) {
         if clock.current_day.as_ref() == Some(&key) {
-            return Ok(false);
+            if !crate::queue_store::tactic_holds_need_release(&tx, &key)? {
+                return Ok(false);
+            }
+            tx.commit()?;
+            preparation.write(deadline, |db| {
+                crate::queue_store::release_tactic_holds(db, &day_at(Utc::now().timestamp())?)
+            })?;
+            return Ok(true);
         }
         tx.commit()?;
         preparation.write(deadline, |db| {

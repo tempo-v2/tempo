@@ -428,6 +428,7 @@ fn apply_one(
     let previous = tx.total_changes();
     let corrected = catalog::apply_authored_tactic(&tx, &plan, None)?;
     tactic_capture::bind_solution(&tx, &corrected)?;
+    tactic_capture::record_capture_source(&tx, &corrected.id)?;
     tactic_capture::prioritize(&tx, &corrected.id)?;
     catalog::retire_authored_tactic(&tx, incident.card)?;
     queue_store::cancel(&tx, incident.card)?;

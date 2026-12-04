@@ -7,10 +7,12 @@ use crate::{daily_store, full_line, opening_line, optional_read, review, writer:
 use serde_json::Value;
 use std::path::PathBuf;
 
-pub(crate) fn next(writer: Writer) -> Command<Next, Option<Review>> {
+pub(crate) fn next(
+    writer: Writer,
+) -> Command<(Next, Option<crate::queue_store::TacticSource>), Option<Review>> {
     Command {
         writer,
-        apply: review::next,
+        apply: review::next_requested,
     }
 }
 

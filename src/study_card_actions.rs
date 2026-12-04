@@ -853,6 +853,7 @@ pub(crate) fn apply_tactic_edit(
             ensure!(puzzle.id != previous.target.card, Rejected::Invalid);
             // An existing identical personal puzzle keeps its own Learning and publication.
             tactic_capture::bind_solution(&tx, &puzzle)?;
+            tactic_capture::retain_source(&tx, &previous.target.card, &puzzle.id)?;
             if let Some(issued) = issued {
                 close(&tx, &issued, now)?;
             }

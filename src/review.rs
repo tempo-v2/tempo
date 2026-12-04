@@ -290,11 +290,30 @@ pub fn opening_command_at(
     Ok(applied.reply)
 }
 
+pub fn next_requested(
+    db: &mut Connection,
+    (input, source): (Next, Option<queue_store::TacticSource>),
+) -> Result<Option<Review>> {
+    match source {
+        Some(source) => next_with_source(db, input, Utc::now().timestamp(), Some(source)),
+        None => next(db, input),
+    }
+}
+
 pub fn next(db: &mut Connection, input: Next) -> Result<Option<Review>> {
     next_at(db, input, Utc::now().timestamp())
 }
 
 pub fn next_at(db: &mut Connection, input: Next, now: i64) -> Result<Option<Review>> {
+    next_with_source(db, input, now, None)
+}
+
+fn next_with_source(
+    db: &mut Connection,
+    input: Next,
+    now: i64,
+    source: Option<queue_store::TacticSource>,
+) -> Result<Option<Review>> {
     let tx = db.transaction_with_behavior(Immediate)?;
     if opening_line::has_current(&tx)? {
         if input.after.is_some() || input.dataset.is_some() {
@@ -305,7 +324,10 @@ pub fn next_at(db: &mut Connection, input: Next, now: i64) -> Result<Option<Revi
     let NextState::Select = study_store::begin_next(&tx, &input)? else {
         return study_store::current(&tx);
     };
-    let selected = queue_store::select(&tx, now)?;
+    let selected = match source {
+        Some(source) => queue_store::select_tactic(&tx, now, source)?,
+        None => queue_store::select(&tx, now)?,
+    };
     let view = match selected {
         Some(target) if target.kind == "opening" => {
             study_store::issue_at(&tx, None, now)?;
