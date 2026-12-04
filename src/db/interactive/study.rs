@@ -69,6 +69,37 @@ pub(crate) fn opening_label(database: PathBuf) -> Query<opening_line::RunQuery, 
     }
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct TacticTitleQuery {
+    dataset: String,
+    attempt: i64,
+}
+
+pub(crate) fn tactic_title(database: PathBuf) -> Query<TacticTitleQuery, Option<String>> {
+    Query {
+        database,
+        slot: optional_read::Reader::TacticTitle,
+        read: |db, query| {
+            let tx = db.transaction().map_err(|_| optional_read::Unavailable)?;
+            let dataset = crate::db::dataset(&tx).map_err(|_| optional_read::Unavailable)?;
+            crate::study::check_dataset(Some(&query.dataset), &dataset)?;
+            let project = || -> anyhow::Result<Option<String>> {
+                if study_store::state(&tx)? != Some(query.attempt)
+                    || opening_line::has_current(&tx)?
+                    || crate::full_line_store::for_review(&tx, query.attempt)?.is_some()
+                {
+                    return Ok(None);
+                }
+                let Some(card) = study_store::answered_tactic(&tx, query.attempt)? else {
+                    return Ok(None);
+                };
+                crate::catalog::tactic_title(&tx, &card)
+            };
+            project().map_err(|_| optional_read::Unavailable.into())
+        },
+    }
+}
+
 pub(crate) fn opening_handoff(database: PathBuf) -> Query<opening_line::StepQuery, bool> {
     Query {
         database,

@@ -275,7 +275,6 @@ pub enum NextState {
 }
 
 pub struct IssuedAnswer {
-    pub feedback_title: Option<String>,
     pub card: String,
     pub fen: String,
     pub answers: Vec<String>,

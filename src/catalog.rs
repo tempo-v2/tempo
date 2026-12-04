@@ -289,6 +289,40 @@ pub(crate) fn repertoire_label(db: &Connection, id: &str, color: &str) -> Result
         .filter(|label| !label.trim().is_empty()))
 }
 
+/// Address only current visibility. The general Catalog view also projects
+/// titles and route payloads, which cannot gate availability or acceptance.
+pub(crate) fn study_available(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM cards c
+           LEFT JOIN opening_catalog_head h ON (h.repertoire,h.color)=(coalesce(c.repertoire_id,''),c.color)
+           LEFT JOIN opening_catalog_reply m ON (m.repertoire,m.color,m.generation,m.card)=(h.repertoire,h.color,h.generation,c.id)
+           WHERE c.id=?1 AND c.retired=0 AND coalesce(m.quarantined,c.quarantined)=0
+             AND (c.kind='tactic' OR m.card IS NOT NULL)
+         )",
+    )?.query_row([card], |row| row.get(0))?)
+}
+
+pub(crate) fn tactic_title(db: &Connection, card: &str) -> Result<Option<String>> {
+    const MAX_TITLE_BYTES: usize = 4096;
+    Ok(db
+        .query_row(
+            "SELECT title FROM cards WHERE id=?1 AND kind='tactic'
+             AND octet_length(title) BETWEEN 1 AND ?2",
+            (card, MAX_TITLE_BYTES),
+            |row| {
+                Ok(row
+                    .get_ref(0)?
+                    .as_str()
+                    .ok()
+                    .filter(|title| !title.trim().is_empty())
+                    .map(str::to_owned))
+            },
+        )
+        .optional()?
+        .flatten())
+}
+
 pub const REPERTOIRE_PAGE: usize = 50;
 
 /// One bounded, color-filtered page, with a lookahead for availability.

@@ -702,7 +702,10 @@ mod tests {
         db.flush_prepared_statement_cache();
         db.authorizer(Some(guard));
         let result = next_at(&mut db, input(), now)?;
-        assert_eq!(result.expect("published target").title, targets[1]);
+        assert_eq!(
+            study_store::test_attempt_card(&db, result.expect("published target").attempt)?,
+            targets[1]
+        );
         Ok(())
     }
 
@@ -1019,9 +1022,11 @@ mod tests {
             )?;
             if predecessor.is_some() {
                 db::Database::add_card_action_fixture(&db)?;
-                // This test uses the current issuer to seed an older on-disk fixture.
+                // The predecessor's insert trigger populated its only prepared tactic.
+                // The current issuer needs a complete seed and its issued-label column.
                 db.execute_batch(
-                    "ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
+                    "UPDATE prepared_queue_state SET ready=1;
+                     ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
                 )?;
             }
             test_day(&mut db)?;
@@ -1190,7 +1195,12 @@ mod tests {
                     action: crate::study::AnswerAction::Reveal,
                 },
             )?;
-            Ok((review.title, next_steps, steps.load(Relaxed)))
+            let answer_steps = steps.load(Relaxed);
+            Ok((
+                study_store::test_attempt_card(&db, review.attempt)?,
+                next_steps,
+                answer_steps,
+            ))
         }
 
         let small = measure(0, "a")?;
@@ -1252,7 +1262,7 @@ mod tests {
             },
         )?
         .unwrap();
-        assert_eq!(review.title, "Title");
+        assert_eq!(study_store::test_attempt_card(&db, review.attempt)?, "a");
         let accepted = answer(
             &mut db,
             AnswerIntentV1 {
@@ -1354,7 +1364,7 @@ mod tests {
             dataset: None,
         };
         let first = next(&mut db, open())?.expect("pending target");
-        assert_eq!(first.title, "First");
+        assert_eq!(study_store::test_attempt_card(&db, first.attempt)?, "a");
         assert_eq!(next(&mut db, open())?.unwrap().attempt, first.attempt);
         assert_eq!(
             db.query_row("SELECT count(*) FROM queue_issued", [], |r| r
@@ -1384,7 +1394,7 @@ mod tests {
             },
         )?
         .expect("second pending target");
-        assert_eq!(second.title, "Second");
+        assert_eq!(study_store::test_attempt_card(&db, second.attempt)?, "b");
         assert_eq!(
             db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
                 .get::<_, i64>(0))?,
@@ -1897,7 +1907,7 @@ mod tests {
             now,
         )?
         .unwrap();
-        assert_eq!(first.title, "First tactic");
+        assert_eq!(study_store::test_attempt_card(&db, first.attempt)?, "first");
         let answer_intent = || AnswerIntentV1 {
             attempt: first.attempt,
             dataset: first.dataset.clone(),
@@ -1943,7 +1953,7 @@ mod tests {
             now,
         )?
         .unwrap();
-        assert_eq!(last.title, "Last tactic");
+        assert_eq!(study_store::test_attempt_card(&db, last.attempt)?, "last");
         assert_ne!(last.attempt, first.attempt);
         let writes = db.total_changes();
         assert_eq!(

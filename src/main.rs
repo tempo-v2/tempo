@@ -953,6 +953,16 @@ async fn opening_label(
         api.read(query).await.into_response(),
     )
 }
+async fn tactic_title(
+    State(api): State<application::TacticTitle>,
+    Query(query): Query<db::interactive::study::TacticTitleQuery>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(query).await.into_response(),
+    )
+}
+
 async fn opening_handoff(
     State(api): State<application::OpeningHandoff>,
     Query(step): Query<opening_line::StepQuery>,
@@ -1711,6 +1721,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/edit", get(tactic_for_edit))
         .route("/api/study/opening-handoff", get(opening_handoff))
         .route("/api/study/opening-label", get(opening_label))
+        .route("/api/study/tactic-title", get(tactic_title))
         .route("/api/study/game-departure", get(game_departure))
         .route("/api/study/counts", get(study_counts))
         .route(
@@ -2366,6 +2377,193 @@ mod preview_tests {
         .await;
         server.abort();
         result
+    }
+
+    #[tokio::test]
+    async fn tactical_study_acceptance_and_resume_do_not_read_catalog_titles() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+        for (played, grade) in [
+            (Some("e2e4"), "Good"),
+            (Some("d2d4"), "Again"),
+            (None, "Again"),
+        ] {
+            let root = tempfile::tempdir()?;
+            let path = root.path().join("study.sqlite3");
+            let mut db = Database::init(&path)?;
+            let dataset = db::dataset(&db)?;
+            let fen = chess::fen(&chess::position("")?);
+            db.execute(
+                r#"INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES('t','tactic',CAST(x'ff' AS TEXT),'white',?1,'t','["e2e4"]')"#,
+                [&fen],
+            )?;
+            while !queue_store::seed_batch(&mut db)? {}
+            daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "cards",
+                    column_name: "title" | "title_after_answer",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            let writer = writer::Writer::start(db, None)?;
+            let app = Arc::new(Runtime::new(path.clone(), writer.clone(), None));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let server = tokio::spawn(
+                axum::serve(listener, router(root.path(), addr.port(), app)).into_future(),
+            );
+            let result: Result<()> = async {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .build()?;
+                let origin = format!("http://{addr}/api/study");
+                let next = || {
+                    client
+                        .post(format!("{origin}/next"))
+                        .json(&json!({"dataset":dataset}))
+                        .send()
+                };
+                let current = || client.get(&origin).send();
+                let issued = next().await?.error_for_status()?.json::<Value>().await?;
+                assert_eq!(issued["title"], "");
+                assert_eq!(issued["kind"], "tactic");
+                assert_eq!(
+                    current().await?.error_for_status()?.json::<Value>().await?,
+                    issued
+                );
+                assert_eq!(
+                    next().await?.error_for_status()?.json::<Value>().await?,
+                    issued
+                );
+                let attempt = issued["attempt"].as_i64().expect("issued attempt");
+                let title = |key: &str, address: i64| {
+                    client
+                        .get(format!("{origin}/tactic-title"))
+                        .query(&[
+                            ("dataset", key.to_owned()),
+                            ("attempt", address.to_string()),
+                        ])
+                        .send()
+                };
+                assert_eq!(
+                    title(&dataset, attempt)
+                        .await?
+                        .error_for_status()?
+                        .json::<Value>()
+                        .await?,
+                    Value::Null
+                );
+                let stale = title("wrong-dataset", attempt).await?;
+                assert_eq!(stale.status(), StatusCode::CONFLICT);
+                assert_eq!(stale.json::<Value>().await?["code"], "stale_dataset");
+
+                writer
+                    .foreground(|db| {
+                        db.execute("UPDATE cards SET title_after_answer=1 WHERE id='t'", [])?;
+                        Ok(())
+                    })
+                    .await?;
+                let intent = json!({"attempt":attempt,"dataset":dataset,"played":played});
+                let send_answer = || client.post(format!("{origin}/answer")).json(&intent).send();
+                let title_slot = optional_read::Reader::TacticTitle.slot().acquire().await?;
+                let unavailable = title(&dataset, attempt).await?;
+                assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    unavailable.json::<Value>().await?["code"],
+                    "view_unavailable"
+                );
+                let accepted = send_answer()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?;
+                assert_eq!(accepted["rating"], grade);
+                assert!(accepted.get("feedback_title").is_none());
+                let writes = || writer.foreground(|db| Ok(db.total_changes()));
+                let snapshot = writes().await?;
+                assert_eq!(
+                    send_answer()
+                        .await?
+                        .error_for_status()?
+                        .json::<Value>()
+                        .await?,
+                    accepted
+                );
+                assert_eq!(
+                    current().await?.error_for_status()?.json::<Value>().await?["result"],
+                    accepted
+                );
+                assert_eq!(writes().await?, snapshot);
+                drop(title_slot);
+
+                let db = Database::read(&path)?;
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM learning WHERE card_id='t'", [], |r| r
+                        .get::<_, i64>(0))?,
+                    1
+                );
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM queue_pending WHERE card_id='t'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    i64::from(grade == "Again")
+                );
+                let malformed = title(&dataset, attempt).await?.error_for_status()?;
+                assert_eq!(
+                    malformed.headers()[reqwest::header::CACHE_CONTROL],
+                    "no-store"
+                );
+                assert_eq!(malformed.json::<Value>().await?, Value::Null);
+                for candidate in ["Elsewhere".to_owned(), "é".repeat(2049)] {
+                    let expected = if candidate.len() <= 4096 {
+                        json!(&candidate)
+                    } else {
+                        Value::Null
+                    };
+                    writer
+                        .foreground(move |db| {
+                            db.execute("UPDATE cards SET title=?1 WHERE id='t'", [candidate])?;
+                            Ok(())
+                        })
+                        .await?;
+                    assert_eq!(
+                        title(&dataset, attempt)
+                            .await?
+                            .error_for_status()?
+                            .json::<Value>()
+                            .await?,
+                        expected
+                    );
+                    assert_eq!(
+                        title(&dataset, attempt + 1)
+                            .await?
+                            .error_for_status()?
+                            .json::<Value>()
+                            .await?,
+                        Value::Null
+                    );
+                    assert_eq!(
+                        send_answer()
+                            .await?
+                            .error_for_status()?
+                            .json::<Value>()
+                            .await?,
+                        accepted
+                    );
+                }
+                Ok(())
+            }
+            .await;
+            server.abort();
+            result?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

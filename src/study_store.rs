@@ -9,8 +9,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
     }
     let row = db
         .query_row(
-            "SELECT a.id,c.kind,CASE WHEN c.title_after_answer=0 THEN c.title ELSE '' END,
-                 c.color,c.fen,a.result,a.submission,c.personal_editable
+            "SELECT a.id,c.kind,c.color,c.fen,a.result,a.submission,c.personal_editable
          FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id",
             [],
             |r| {
@@ -18,17 +17,16 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                     r.get(0)?,
                     r.get::<_, String>(1)?,
                     r.get(2)?,
-                    r.get(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, bool>(7)?,
+                    r.get::<_, bool>(6)?,
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(attempt, kind, title, color, fen, result, submission, editable)| {
+        |(attempt, kind, color, fen, result, submission, editable)| {
             // Openings have exactly one consumer: the contextual opening exercise.
             ensure!(kind == "tactic", Conflict::Attempt);
             let activity = if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
@@ -56,7 +54,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                 attempt,
                 dataset: crate::db::dataset(db)?,
                 kind,
-                title,
+                title: String::new(),
                 color,
                 legal: chess::legal(&chess::position(&fen)?),
                 fen,
@@ -79,6 +77,15 @@ pub(crate) fn answered_tactic(db: &Connection, attempt: i64) -> Result<Option<St
             |row| row.get(0),
         )
         .optional()?)
+}
+
+#[cfg(test)]
+pub(crate) fn test_attempt_card(db: &Connection, attempt: i64) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT card_id FROM attempts WHERE id=?1",
+        [attempt],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn state(db: &Connection) -> Result<Option<i64>> {
@@ -367,20 +374,19 @@ pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerSta
     }
     ensure!(state(db)? == Some(input.attempt), Conflict::Attempt);
     let action = input.action.canonical(&fen)?;
-    let (card, answers, feedback_title): (String, String, Option<String>) = db
+    let (card, answers): (String, String) = db
         .query_row(
-            "SELECT a.card_id,a.issued_answers,CASE WHEN c.title_after_answer=1 THEN c.title END
+            "SELECT a.card_id,a.issued_answers
              FROM attempts a
              JOIN cards c ON c.id=a.card_id
              WHERE a.id=?1 AND c.kind='tactic' AND a.issued_answers IS NOT NULL",
             [input.attempt],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?
         .ok_or(Conflict::Attempt)?;
     let answers: Vec<String> = serde_json::from_str(&answers)?;
     Ok(AnswerState::Pending(IssuedAnswer {
-        feedback_title,
         card,
         fen,
         answers,
@@ -401,7 +407,7 @@ pub fn accept_answer(
             rating,
             repeat,
             answers: issued.answers,
-            feedback_title: issued.feedback_title,
+            feedback_title: None,
         },
     };
     db.execute(
@@ -499,7 +505,7 @@ mod tests {
         db.execute("UPDATE cards SET kind='tactic' WHERE id='selected'", [])?;
         let issued = review::next_at(&mut db, next(), now)?.expect("new Study attempt");
         assert_ne!(issued.attempt, previous);
-        assert_eq!(issued.title, "selected");
+        assert_eq!(test_attempt_card(&db, issued.attempt)?, "selected");
         assert_eq!(state(&db)?, Some(issued.attempt));
         assert_eq!(work(&db, issued.attempt)?, Some(previous));
         assert_eq!(work(&db, previous)?, None);

@@ -55,6 +55,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
     check_boundary opening_line::tests::prepared_opening_and_receipt_do_not_depend_on_card_titles
     check_boundary opening_line::tests::singleton_context_caps_authoritative_payload_on_issue_and_resume
+    check_boundary preview_tests::tactical_study_acceptance_and_resume_do_not_read_catalog_titles
     check_boundary preview_tests::study_preparation_start_failure_leaves_health_and_context_available
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary preview_tests::external_opening_miss_routes_are_absent_from_private_web

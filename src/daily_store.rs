@@ -2066,7 +2066,10 @@ mod tests {
                 tomorrow,
             )?
             .unwrap();
-            assert_eq!(issued.title, "carried");
+            assert_eq!(
+                crate::study_store::test_attempt_card(&db, issued.attempt)?,
+                "carried"
+            );
             assert_eq!(
                 db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
                     .get::<_, i64>(0))?,
@@ -3490,7 +3493,10 @@ mod tests {
         db.execute("INSERT INTO learning VALUES('b',1,1,?1,?1)", [now + 600])?;
         assert_eq!(remaining(&db)?, ["c"]);
         let next = open_study(&mut db)?.unwrap();
-        assert_eq!(next.title, "c");
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, next.attempt)?,
+            "c"
+        );
         assert!(answer_and_next(&mut db, next, "e2e4")?.is_none());
         assert_eq!(charged(&db, &current_day, "tactic")?, 1);
         Ok(())
@@ -3533,7 +3539,10 @@ mod tests {
             );
             let issued = open_study(&mut db);
             db.progress_handler(0, None::<fn() -> bool>);
-            assert_eq!(issued?.unwrap().title, "Due");
+            assert!(
+                crate::study_store::test_attempt_card(&db, issued?.unwrap().attempt)?
+                    .starts_with("card")
+            );
             steps.push(count.load(Relaxed));
         }
         assert!(steps[1] <= steps[0] + 64, "{steps:?}");
