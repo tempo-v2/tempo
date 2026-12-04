@@ -8,7 +8,6 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::OsStr,
     fmt,
     fs::File,
     io::{Read, Write},
@@ -33,17 +32,16 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
 
 struct Credential<'a> {
     directory: File,
-    name: &'a OsStr,
+    name: &'a str,
 }
 
-struct DatabaseAddress<'a> {
+struct DatabaseAddress {
     parent: OwnedFd,
-    name: &'a OsStr,
     metadata: at::Stat,
 }
 
-impl<'a> DatabaseAddress<'a> {
-    fn open(database: &'a Path) -> Result<Self> {
+impl DatabaseAddress {
+    fn open(database: &Path) -> Result<Self> {
         let name = database.file_name().context("Missing database filename")?;
         let parent_path = database.parent().context("Missing database directory")?;
         ensure!(parent_path.is_absolute(), crate::optional_read::Unavailable);
@@ -67,11 +65,11 @@ impl<'a> DatabaseAddress<'a> {
                 && metadata.st_nlink == 1,
             crate::optional_read::Unavailable
         );
-        Ok(Self {
-            parent,
-            name,
-            metadata,
-        })
+        Ok(Self { parent, metadata })
+    }
+
+    fn file_identity(&self) -> (u64, u64) {
+        (self.metadata.st_dev as u64, self.metadata.st_ino as u64)
     }
 
     fn profile(&self, generation: u128) -> String {
@@ -84,7 +82,7 @@ impl<'a> DatabaseAddress<'a> {
             .to_string()
     }
 
-    fn credential(&self, create: bool) -> Result<Option<Credential<'a>>> {
+    fn credential<'a>(&self, name: &'a str, create: bool) -> Result<Option<Credential<'a>>> {
         if create {
             match at::mkdirat(&self.parent, CREDENTIAL_DIRECTORY, Mode::RWXU) {
                 Ok(()) | Err(Errno::EXIST) => {}
@@ -109,14 +107,11 @@ impl<'a> DatabaseAddress<'a> {
             metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o077 == 0,
             crate::optional_read::Unavailable
         );
-        Ok(Some(Credential {
-            directory,
-            name: self.name,
-        }))
+        Ok(Some(Credential { directory, name }))
     }
 
-    fn token(&self) -> Result<Option<String>> {
-        match self.credential(false)? {
+    fn token(&self, name: &str) -> Result<Option<String>> {
+        match self.credential(name, false)? {
             Some(credential) => credential.token(),
             None => Ok(None),
         }
@@ -188,10 +183,6 @@ impl Credential<'_> {
     }
 }
 
-fn token(database: &Path) -> Result<Option<String>> {
-    DatabaseAddress::open(database)?.token()
-}
-
 fn valid(token: &str) -> bool {
     (1..=MAX_TOKEN).contains(&token.len())
         && token
@@ -199,20 +190,20 @@ fn valid(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn write_token(database: &DatabaseAddress<'_>, change: Change) -> Result<bool> {
+fn write_token(database: &DatabaseAddress, name: &str, change: Change) -> Result<bool> {
     match change {
         Change::Save { token } => {
             let token = token.trim();
             ensure!(valid(token), "Enter a valid Lichess API token");
             let credential = database
-                .credential(true)?
+                .credential(name, true)?
                 .context(crate::optional_read::Unavailable)?;
             let configured = credential.token()?.is_some();
             credential.save(token, configured)?;
             Ok(true)
         }
         Change::Remove => {
-            if let Some(credential) = database.credential(false)?
+            if let Some(credential) = database.credential(name, false)?
                 && credential.token()?.is_some()
             {
                 at::unlinkat(credential.directory, credential.name, AtFlags::empty())?;
@@ -258,25 +249,49 @@ impl std::error::Error for ProfileChanged {}
 #[derive(Clone)]
 pub(crate) struct Endpoint {
     database: PathBuf,
+    file: (u64, u64),
+    credential_name: String,
     generation: u128,
 }
 
 impl Endpoint {
-    pub(crate) fn new(database: PathBuf) -> Self {
-        Self {
+    pub(crate) fn new(database: PathBuf, dataset: &str) -> Result<Self> {
+        ensure!(!dataset.is_empty(), crate::optional_read::Unavailable);
+        let file = DatabaseAddress::open(&database)?.file_identity();
+        let credential_name =
+            blake3::Hasher::new_derive_key("Tempo Lean Lichess Explorer credential")
+                .update(&(dataset.len() as u64).to_le_bytes())
+                .update(dataset.as_bytes())
+                .update(database.as_os_str().as_encoded_bytes())
+                .finalize()
+                .to_hex()
+                .to_string();
+        Ok(Self {
             database,
+            file,
+            credential_name,
             generation: rand::random(),
-        }
+        })
+    }
+
+    fn active_address(&self) -> Result<DatabaseAddress> {
+        let database = DatabaseAddress::open(&self.database)?;
+        ensure!(database.file_identity() == self.file, ProfileChanged);
+        Ok(database)
+    }
+
+    fn token(&self) -> Result<Option<String>> {
+        self.active_address()?.token(&self.credential_name)
     }
 
     fn connection_status(&self, command: Option<ConnectionCommand>) -> Result<ConnectionStatus> {
-        let database = DatabaseAddress::open(&self.database)?;
+        let database = self.active_address()?;
         let profile = database.profile(self.generation);
         let configured = if let Some(command) = command {
             ensure!(command.profile == profile, ProfileChanged);
-            write_token(&database, command.change)?
+            write_token(&database, &self.credential_name, command.change)?
         } else {
-            database.token()?.is_some()
+            database.token(&self.credential_name)?.is_some()
         };
         Ok(ConnectionStatus {
             profile,
@@ -306,7 +321,7 @@ impl Endpoint {
     }
 
     pub(crate) async fn moves(self, input: Query) -> Result<View> {
-        read(self.database, input).await
+        read(self, input).await
     }
 }
 
@@ -352,7 +367,7 @@ fn client() -> Result<&'static Client> {
     Ok(CLIENT.get_or_init(|| client))
 }
 
-async fn read(database: PathBuf, input: Query) -> Result<View> {
+async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
     let board = crate::chess::strict_position(&input.fen)?;
     let Ok(_slot) = SLOT.try_acquire() else {
         return Ok(View::Busy);
@@ -370,7 +385,7 @@ async fn read(database: PathBuf, input: Query) -> Result<View> {
     };
     let read = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        token(&database)
+        endpoint.token()
     });
     let Ok(Ok(Ok(credential))) = tokio::time::timeout_at(deadline, read).await else {
         return Ok(View::Unavailable);
@@ -468,7 +483,7 @@ mod tests {
         let root = dir.path().canonicalize()?;
         let database = root.join("profile.db");
         fs::write(&database, "database bytes")?;
-        let endpoint = Endpoint::new(database.clone());
+        let endpoint = Endpoint::new(database.clone(), "dataset")?;
         let status = endpoint.connection_status(None)?;
         assert!(!status.configured);
         let profile = status.profile;
@@ -477,23 +492,25 @@ mod tests {
             serde_json::to_value(saved)?,
             serde_json::json!({"configured": true, "profile": profile})
         );
-        assert_eq!(token(&database)?.as_deref(), Some("test_token_123"));
-        let path = root.join(CREDENTIAL_DIRECTORY).join("profile.db");
+        assert_eq!(endpoint.token()?.as_deref(), Some("test_token_123"));
+        let path = root
+            .join(CREDENTIAL_DIRECTORY)
+            .join(&endpoint.credential_name);
         assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
         assert!(
             endpoint
                 .connection_status(command(&profile, save("bad token")))
                 .is_err()
         );
-        assert_eq!(token(&database)?.as_deref(), Some("test_token_123"));
+        assert_eq!(endpoint.token()?.as_deref(), Some("test_token_123"));
         endpoint.connection_status(command(&profile, save("new_token")))?;
-        assert_eq!(token(&database)?.as_deref(), Some("new_token"));
+        assert_eq!(endpoint.token()?.as_deref(), Some("new_token"));
         assert!(
             !endpoint
                 .connection_status(command(&profile, Change::Remove))?
                 .configured
         );
-        assert_eq!(token(&database)?, None);
+        assert_eq!(endpoint.token()?, None);
         assert_eq!(fs::read(&database)?, b"database bytes");
         Ok(())
     }
@@ -511,8 +528,8 @@ mod tests {
         }
         let first_data = fs::read(&first)?;
         let second_data = fs::read(&second)?;
-        let first_endpoint = Endpoint::new(first.clone());
-        let second_endpoint = Endpoint::new(second.clone());
+        let first_endpoint = Endpoint::new(first.clone(), "same-dataset")?;
+        let second_endpoint = Endpoint::new(second.clone(), "same-dataset")?;
         let a = first_endpoint.connection_status(None)?.profile;
         let b = second_endpoint.connection_status(None)?.profile;
         let save_first = || first_endpoint.connection_status(command(&a, save("first")));
@@ -525,14 +542,14 @@ mod tests {
                 .connection_status(command(&b, save("second")))?
                 .configured
         );
-        assert_eq!(token(&first)?.as_deref(), Some("first"));
-        assert_eq!(token(&second)?.as_deref(), Some("second"));
+        assert_eq!(first_endpoint.token()?.as_deref(), Some("first"));
+        assert_eq!(second_endpoint.token()?.as_deref(), Some("second"));
         assert!(!remove_first()?.configured);
-        assert_eq!(token(&second)?.as_deref(), Some("second"));
+        assert_eq!(second_endpoint.token()?.as_deref(), Some("second"));
         assert_eq!(fs::read(&first)?, first_data);
         assert_eq!(fs::read(&second)?, second_data);
 
-        let occupied = reserved.join("profile.db");
+        let occupied = reserved.join(&first_endpoint.credential_name);
         let db = rusqlite::Connection::open(&occupied)?;
         db.execute_batch("CREATE TABLE keep(value)")?;
         drop(db);
@@ -540,11 +557,7 @@ mod tests {
         let occupied_data = fs::read(&occupied)?;
         assert!(save_first().is_err());
         assert!(remove_first().is_err());
-        assert!(
-            Endpoint::new(occupied.clone())
-                .connection_status(command(&a, save("replace")))
-                .is_err()
-        );
+        assert!(Endpoint::new(occupied.clone(), "same-dataset").is_err());
         assert_eq!(fs::read(&occupied)?, occupied_data);
 
         fs::remove_file(&occupied)?;
@@ -569,25 +582,21 @@ mod tests {
                 .connection_status(command(&b, Change::Remove))
                 .is_err()
         );
-        assert!(relocated.join("profile.lichess-explorer-token").is_file());
-        assert!(!relocated.join("profile.db").exists());
+        assert!(relocated.join(&second_endpoint.credential_name).is_file());
+        assert!(!relocated.join(&first_endpoint.credential_name).exists());
 
         let alternate = root.join("alternate");
         fs::create_dir(&alternate)?;
         fs::copy(&first, alternate.join("profile.db"))?;
         let redirect = root.join("redirect");
         symlink(&alternate, &redirect)?;
-        assert!(
-            Endpoint::new(redirect.join("profile.db"))
-                .connection_status(command(&a, save("replace")))
-                .is_err()
-        );
+        assert!(Endpoint::new(redirect.join("profile.db"), "same-dataset").is_err());
         assert!(!alternate.join(CREDENTIAL_DIRECTORY).exists());
         Ok(())
     }
 
     #[tokio::test]
-    async fn credential_change_requires_the_observed_profile() -> Result<()> {
+    async fn credentials_require_observed_profile_and_active_dataset() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let first = root.join("first.sqlite3");
@@ -600,8 +609,8 @@ mod tests {
             [crate::db::dataset(&first_db)?],
         )?;
         drop(second_db);
-        let a = Endpoint::new(first);
-        let b = Endpoint::new(second.clone());
+        let a = Endpoint::new(first, &crate::db::dataset(&first_db)?)?;
+        let b = Endpoint::new(second.clone(), &crate::db::dataset(&first_db)?)?;
         let seen_a = a.connection(None).await?.profile;
         let seen_b = b.clone().connection(None).await?.profile;
         assert_ne!(seen_a, seen_b);
@@ -609,7 +618,7 @@ mod tests {
             .connection(command(&seen_b, save("profile_b_token")))
             .await?;
         let reserved = root.join(CREDENTIAL_DIRECTORY);
-        let token_b = reserved.join("second.sqlite3");
+        let token_b = reserved.join(&b.credential_name);
         let original_b = fs::read(&token_b)?;
         for change in [Change::Remove, save("profile_a_token")] {
             let error = b
@@ -636,30 +645,70 @@ mod tests {
         fs::remove_file(&reserved)?;
         fs::rename(&relocated, &reserved)?;
 
-        // Restart and replacement at the same canonical pathname each invalidate old status.
-        let restarted = Endpoint::new(second.clone());
-        let seen_restart = restarted.clone().connection(None).await?.profile;
-        assert_ne!(seen_b, seen_restart);
+        // The same dataset retains its token across restart and atomic replacement.
+        let restarted = Endpoint::new(second.clone(), &crate::db::dataset(&first_db)?)?;
+        let seen_restart = restarted.clone().connection(None).await?;
+        assert_ne!(seen_b, seen_restart.profile);
+        assert!(seen_restart.configured);
         let replacement = root.join("replacement.sqlite3");
         fs::copy(&second, &replacement)?;
         fs::rename(&replacement, &second)?;
         let error = restarted
-            .clone()
-            .connection(command(&seen_restart, Change::Remove))
+            .connection(command(&seen_restart.profile, Change::Remove))
             .await
             .err()
             .expect("stale write");
         assert!(error.is::<ProfileChanged>());
         assert_eq!(fs::read(&token_b)?, original_b);
-        let seen_replacement = restarted.clone().connection(None).await?.profile;
-        assert_ne!(seen_restart, seen_replacement);
+        let restored = crate::db::Database::open(&second)?;
+        let restored_endpoint = Endpoint::new(second.clone(), &crate::db::dataset(&restored)?)?;
+        assert!(restored_endpoint.clone().connection(None).await?.configured);
+        assert_eq!(
+            restored_endpoint.token()?.as_deref(),
+            Some("profile_b_token")
+        );
+        drop(restored);
+
+        // Replacing that pathname with another real dataset leaves the prior token private.
+        let next_db = crate::db::Database::init(&replacement)?;
+        let next_dataset = crate::db::dataset(&next_db)?;
+        assert_ne!(next_dataset, crate::db::dataset(&first_db)?);
+        drop(next_db);
+        fs::rename(&replacement, &second)?;
+        let query = || Query {
+            fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".into(),
+        };
+        assert!(matches!(
+            restored_endpoint.moves(query()).await?,
+            View::Unavailable
+        ));
+        let next_db = crate::db::Database::open(&second)?;
+        let next = Endpoint::new(second, &crate::db::dataset(&next_db)?)?;
+        let next_status = next.clone().connection(None).await?;
         assert!(
-            !restarted
-                .connection(command(&seen_replacement, Change::Remove))
+            !next_status.configured,
+            "the replacement dataset cannot see the prior token"
+        );
+        assert!(matches!(
+            next.clone().moves(query()).await?,
+            View::NeedsToken
+        ));
+        assert!(
+            !next
+                .clone()
+                .connection(command(&next_status.profile, Change::Remove))
                 .await?
                 .configured
         );
-        assert!(!token_b.exists());
+        assert_eq!(fs::read(&token_b)?, original_b);
+        assert!(
+            next.clone()
+                .connection(command(&next_status.profile, save("new_dataset_token")))
+                .await?
+                .configured
+        );
+        assert_eq!(next.token()?.as_deref(), Some("new_dataset_token"));
+        assert_eq!(fs::read(&token_b)?, original_b);
         Ok(())
     }
 }

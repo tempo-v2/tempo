@@ -1476,6 +1476,15 @@ async fn serve_on(
     // Fence the previous worker before any schema or data writes.
     let database_lock = lock_database(&db)?;
     let connection = Database::init(&db)?;
+    let explorer = match db::dataset(&connection)
+        .and_then(|dataset| explorer_provider::Endpoint::new(db.clone(), &dataset))
+    {
+        Ok(endpoint) => Some(endpoint),
+        Err(error) => {
+            eprintln!("Lichess Explorer unavailable: {error:#}");
+            None
+        }
+    };
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let (writer, writer_thread) =
         writer::Writer::start_joinable(connection, Some(database_lock), shutdown.subscribe())?;
@@ -1533,6 +1542,7 @@ async fn serve_on(
             }
         };
     let (runtime, tactic_handoff) = Runtime::new(db, writer.clone(), staging)
+        .with_explorer(explorer)
         .with_opening_reply_worker(edit_wake.clone())
         .with_workers(shutdown.clone());
     let (runtime, games_thread) = match games {

@@ -54,17 +54,23 @@ existing shared physical model lock, an eight-second deadline, and a 16 KiB
 response cap. The preview process reads model files and publishes no cache or
 Tempo content. It retains its local slot through termination and reap.
 
-Lichess rated games use one optional credential per Tempo database, saved
-through Settings. A fresh, uncached status returns whether a token is saved
-and an opaque identity for the active profile. The adapter derives that identity
+Lichess rated games use one optional credential per dataset and canonical
+database address, saved through Settings. A fresh, uncached status reports
+whether a token is saved and carries an opaque identity for the active profile.
+The adapter derives that identity
 from the service instance serving the registered database and the addressed
 database file identity. A service restart or database replacement invalidates it.
 Save and Remove carry the observed identity. The adapter rejects stale commands
 before touching credential storage. Settings retains the draft and requires a
-status reload before a new write. The host stores the credential in a mode-0600
-file named for the complete database
-filename inside a private reserved `.tempo-lichess-explorer` directory beside
-the database. A database inside that directory or a redirected, linked, or
+status reload before a new write. The host reads the dataset identity from
+the already-open registered database during service setup. A mode-0600
+credential file in the private reserved `.tempo-lichess-explorer` directory
+beside the database is named from that dataset identity and the full
+canonical database address. A restarted service retains the credential for
+the same dataset at the same address after an atomic migration or restore.
+A different dataset at that address starts without a credential. A running
+adapter becomes unavailable if its registered database file is replaced.
+A database inside that directory or a redirected, linked, or
 foreign credential entry makes the adapter unavailable. Saving and removal
 touch only an entry the adapter owns. The adapter sends up to 256 credential
 bytes only to the fixed HTTPS Lichess endpoint. The rated adapter admits one
