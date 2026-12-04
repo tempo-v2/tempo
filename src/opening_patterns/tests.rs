@@ -759,7 +759,7 @@ fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
             game: setup_game,
             repertoire: transposed.repertoire.clone(),
         },
-        Default::default(),
+        serde_json::from_value(json!({"dataset": &transposed.dataset}))?,
         &|| false,
     )?;
     let replay = serde_json::to_value(replay)?;
@@ -836,7 +836,7 @@ fn game_preparation_requires_an_authored_continuation_for_gaps() -> Result<()> {
             game: setup_departure,
             repertoire: scope.repertoire.clone(),
         },
-        Default::default(),
+        serde_json::from_value(json!({"dataset": &scope.dataset}))?,
         &|| false,
     )?;
     let replay = serde_json::to_value(replay)?;
