@@ -75,7 +75,7 @@ fn start(db: &mut Connection, pair: &Pair) -> Result<i64> {
 }
 
 fn seal(db: &mut Connection, pair: &Pair, job: i64, file: &str) -> Result<Vec<u8>> {
-    assert_eq!(job_store::next(db, None)?.unwrap().id, job);
+    assert_eq!(job_store::next(db, None, true)?.unwrap().id, job);
     let bytes = prepare(db, pair.clone(), deadline())?;
     seal_detector(db, job, &pair.game, file)?;
     Ok(bytes)
@@ -88,7 +88,7 @@ fn make_batch(
     before: usize,
     bytes: Vec<u8>,
 ) -> Result<Batch> {
-    assert_eq!(job_store::next(db, None)?.unwrap().id, job);
+    assert_eq!(job_store::next(db, None, true)?.unwrap().id, job);
     Batch::decode(db, job, claim(db, job)?, file.into(), before, bytes)
 }
 
@@ -337,7 +337,8 @@ fn snapshot_survives_edit_failed_replacement_and_recovery() -> Result<()> {
             Some(&job_store::FailedTurn {
                 job_id: job,
                 message: "failed replacement".into(),
-            })
+            }),
+            true,
         )?
         .is_none()
     );
@@ -351,7 +352,7 @@ fn snapshot_survives_edit_failed_replacement_and_recovery() -> Result<()> {
     db.execute_batch("DROP TRIGGER fixture_write_failure")?;
 
     assert_eq!(start(&mut db, &pair)?, job);
-    assert_eq!(job_store::next(&mut db, None)?.unwrap().id, job);
+    assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, job);
     drop(db);
     let mut db = Database::init(&path)?;
     assert_eq!(job_store::recover_running(&mut db)?, 1);

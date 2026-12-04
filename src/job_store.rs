@@ -466,7 +466,11 @@ pub struct FailedTurn {
 }
 
 /// Record a failed turn with the next claim. A refused admission leaves both untouched.
-pub fn next(db: &mut Connection, failed: Option<&FailedTurn>) -> Result<Option<Job>> {
+pub fn next(
+    db: &mut Connection,
+    failed: Option<&FailedTurn>,
+    allow_mate_maintenance: bool,
+) -> Result<Option<Job>> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(failed) = failed {
         tx.execute(
@@ -475,8 +479,27 @@ pub fn next(db: &mut Connection, failed: Option<&FailedTurn>) -> Result<Option<J
         )?;
         refresh_scan_parent(&tx, failed.job_id)?;
     }
-    let job = tx.query_row("SELECT id,provider,username,operation,window_offset,window_rejected,replay_upload FROM jobs INDEXED BY jobs_ready_order WHERE status='queued' ORDER BY ready_order,id LIMIT 1",[],
-        |r| Ok(Job { id:r.get(0)?,provider:r.get(1)?,username:r.get(2)?,operation:r.get(3)?,window_offset:r.get(4)?,window_rejected:r.get(5)?,replay_upload:r.get(6)? })).optional()?;
+    // Only the two fixed migration jobs can be skipped by this admission.
+    let job = tx
+        .query_row(
+            "SELECT id,provider,username,operation,window_offset,window_rejected,replay_upload
+         FROM jobs INDEXED BY jobs_ready_order WHERE status='queued'
+           AND (?1 OR operation NOT IN ('mate_audit','mate_backfill'))
+         ORDER BY ready_order,id LIMIT 1",
+            [allow_mate_maintenance],
+            |r| {
+                Ok(Job {
+                    id: r.get(0)?,
+                    provider: r.get(1)?,
+                    username: r.get(2)?,
+                    operation: r.get(3)?,
+                    window_offset: r.get(4)?,
+                    window_rejected: r.get(5)?,
+                    replay_upload: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
     if let Some(job) = &job {
         tx.execute("UPDATE jobs SET status='running' WHERE id=?1", [job.id])?;
     }
@@ -745,20 +768,20 @@ mod tests {
         db.execute_batch(include_str!("game_mates.sql"))?;
         assert_eq!(recover_running(&mut db)?, 1);
 
-        assert_eq!(next(&mut db, None)?.unwrap().id, 1);
+        assert_eq!(next(&mut db, None, true)?.unwrap().id, 1);
         let tx = db.transaction()?;
         yield_turn(&tx, 1, Some("checkpoint"), 1)?;
         tx.commit()?;
-        assert_eq!(next(&mut db, None)?.unwrap().id, 2);
+        assert_eq!(next(&mut db, None, true)?.unwrap().id, 2);
         let failed = FailedTurn {
             job_id: 2,
             message: "fixture".into(),
         };
-        assert_eq!(next(&mut db, Some(&failed))?.unwrap().id, 3);
+        assert_eq!(next(&mut db, Some(&failed), true)?.unwrap().id, 3);
         retry(&mut db, 2)?;
         complete(&mut db, 3, "archive", "", None)?;
 
-        let resumed = next(&mut db, None)?.unwrap();
+        let resumed = next(&mut db, None, true)?.unwrap();
         assert_eq!(resumed.id, 1);
         assert_eq!(
             db.query_row("SELECT cursor FROM jobs WHERE id=?1", [resumed.id], |row| {
@@ -770,7 +793,7 @@ mod tests {
             views(&db)?.iter().find(|job| job.id == 1).unwrap().rejected,
             1
         );
-        assert_eq!(next(&mut db, None)?.unwrap().id, 2);
+        assert_eq!(next(&mut db, None, true)?.unwrap().id, 2);
         Ok(())
     }
 

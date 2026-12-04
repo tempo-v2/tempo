@@ -386,10 +386,41 @@ pub(crate) fn opening_catalog_changed(db: &Connection) -> Result<()> {
 fn all_lanes_ready(db: &Connection, day: &Day, clock: &Clock) -> Result<bool> {
     let openings_needed =
         day.opening_limit != 0 && taking_new(db)? || has_unseen_opening_commitment(db)?;
-    Ok(day.due_head.is_some()
+    Ok(due_and_tactics_ready(day, clock)
         && (!openings_needed
-            || day.openings_ready(clock) && pending_unlock(db, day.opening_head)?.is_none())
-        && (day.tactic_limit == 0 || day.tactics == Some(clock.tactics)))
+            || day.openings_ready(clock) && pending_unlock(db, day.opening_head)?.is_none()))
+}
+
+fn due_and_tactics_ready(day: &Day, clock: &Clock) -> bool {
+    day.due_head.is_some() && (day.tactic_limit == 0 || day.tactics == Some(clock.tactics))
+}
+
+pub(crate) enum MaintenanceOrder {
+    Preparing,
+    Offer(order::ReadyGeneration),
+    NoTacticOffer,
+}
+
+pub(crate) fn maintenance_order(db: &Connection, now: i64) -> Result<MaintenanceOrder> {
+    let key = day_at(now)?;
+    let Some(order) = order::published_order(db, &key)? else {
+        return Ok(MaintenanceOrder::Preparing);
+    };
+    let Some(day) = day(db, &key)? else {
+        return Ok(MaintenanceOrder::Preparing);
+    };
+    let clock = clock(db)?;
+    if !due_and_tactics_ready(&day, &clock) {
+        return Ok(MaintenanceOrder::Preparing);
+    }
+    if order.remaining {
+        return Ok(MaintenanceOrder::Offer(order.generation));
+    }
+    if order.empty || order.complete {
+        return Ok(MaintenanceOrder::NoTacticOffer);
+    }
+    // A consumed partial window still has to publish a replacement.
+    Ok(MaintenanceOrder::Preparing)
 }
 
 pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
@@ -442,14 +473,8 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     } else {
         json!(reviews)
     };
-    let order_ready: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM study_order_state
-         WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1
-           AND authored_prefix_ready=1 AND opening_unavailable=0
-           AND (cursor<size OR complete=1))",
-        [&day.key],
-        |row| row.get(0),
-    )?;
+    let order_ready = order::published_order(db, &day.key)?
+        .is_some_and(|order| (order.remaining || order.complete) && !order.unavailable_openings);
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
         "opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
