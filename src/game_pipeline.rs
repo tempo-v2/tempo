@@ -972,6 +972,7 @@ mod tests {
     fn retry_publication_uses_saved_capture_and_leaves_archive_and_scan_complete() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         initialize_fixture(&db)?;
+        db.execute_batch(include_str!("game_tactic_feedback.sql"))?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
         let text = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
         let game = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;

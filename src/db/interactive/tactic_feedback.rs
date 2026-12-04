@@ -61,7 +61,8 @@ mod tests {
         let played = "e1e2";
         let best = "a1a5";
         let tried = "d1d5";
-        let pgn = format!("[White \"Learner\"]\n[Black \"Other\"]\n[FEN \"{fen}\"]\n\n1. Ke2 *");
+        let pgn =
+            format!("[White \"Learner\"]\n[Black \"Other\"]\n[FEN \"{fen}\"]\n\n1. Ke2 1/2-1/2");
         let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
         games::accept_game(&db, &game)?;
         db.execute(

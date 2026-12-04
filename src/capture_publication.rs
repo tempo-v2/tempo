@@ -1283,6 +1283,8 @@ mod tests {
             }
             let card = chess::id(&["game-puzzle-v1", &work.game, "0"]);
             let legacy_moves = vec![played.to_owned()];
+            let roots = chess::forks::roots(&board, test_deadline())?;
+            let (strict, _, _) = fork_lesson(&card, &board, &roots, best, test_deadline())?;
             let legacy = PublishedExercise::from_source(
                 "exercise",
                 &card,
@@ -1297,10 +1299,7 @@ mod tests {
                     moves: legacy_moves,
                     endings: vec![],
                 },
-                Branch {
-                    moves: vec![best.into(), "e1e2".into(), "h4d4".into()],
-                    endings: vec![],
-                },
+                strict.branches()[0].clone(),
             ])?;
             let tx = db.transaction()?;
             catalog::discover_game_tactic(
