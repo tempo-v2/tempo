@@ -30,6 +30,8 @@ In **Repertoire gaps**, choose a base and create a named linked variant. In
 Preview shows both moves and offers an optional Stockfish comparison. Save,
 select a starting line, and scan. When you fill a gap, Preview shows whether the
 continuation will be shared through the base or saved only to the variant.
+A saved replacement keeps its cut and variant continuations until you remove
+it, even if the base later chooses the same move.
 
 The previous runtime is available in repository history. The current
 runtime and browser application are GPL-3.0-or-later. The original license
