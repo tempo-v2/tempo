@@ -360,39 +360,86 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
 }
 
 export function VariantReplacements({ address, disabled, dataset, save, saveBlocked }) {
-  const [rows, setRows] = useState([]);
-  const [preview, setPreview] = useState(null);
+  const [listing, setListing] = useState(null);
+  const [confirmation, setConfirmation] = useState(null);
   const [error, setError] = useState("");
   const [listError, setListError] = useState("");
   const [generation, refresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const request = useRef(null);
-  useEffect(() => () => request.current?.abort(), []);
-  useEffect(() => visibleRead(async signal => {
-    setListError("");
-    try {
-      const result = await readView("coverage/variants/" + encodeURIComponent(address.variant), signal);
-      if (!signal.aborted) setRows(result.replacements);
-    } catch (error) {
-      if (!signal.aborted) setListError(error.message);
-    }
-  }), [address.variant, generation]);
+  const scope = JSON.stringify([dataset, address.base, address.color, address.variant]);
+  const rows = listing?.scope === scope ? listing.rows : [];
+  const preview = confirmation?.scope === scope ? confirmation : null;
 
-  async function previewRemoval(position) {
+  function clearView() {
+    request.current?.abort();
+    request.current = null;
+    setListing(null);
+    setConfirmation(null);
+    setBusy(false);
+    setError("");
+    setListError("");
+  }
+
+  useLayoutEffect(() => {
+    const hide = () => { if (document.hidden) clearView(); };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      request.current?.abort();
+      document.removeEventListener("visibilitychange", hide);
+    };
+  }, [scope]);
+
+  useEffect(() => {
+    if (!dataset) {
+      clearView();
+      return;
+    }
+    return visibleRead(async signal => {
+      clearView();
+      try {
+        const result = await readView("coverage/variants/" + encodeURIComponent(address.variant), signal);
+        if (result?.dataset !== dataset || !Array.isArray(result.replacements)
+            || result.replacements.some(row => typeof row?.position !== "string" || !row.position || typeof row.movement !== "string"
+              || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(row.alternate ?? ""))) {
+          throw new Error("Saved replacement moves no longer match this dataset.");
+        }
+        if (!signal.aborted) setListing({ scope, rows: result.replacements });
+      } catch (error) {
+        if (!signal.aborted) setListError(error.message);
+      }
+    }, undefined, { refreshOnReturn: true });
+  }, [scope, generation]);
+
+  async function previewRemoval(row) {
+    if (!dataset || listing?.scope !== scope || !rows.includes(row)) return;
     const controller = new AbortController();
     request.current?.abort();
     request.current = controller;
     setBusy(true);
     setError("");
-    setPreview(null);
+    setConfirmation(null);
     try {
-      const draft = { address: { kind: "remove", ...address, position }, pgn: "" };
+      const draft = {
+        address: { kind: "remove", ...address, dataset, position: row.position, alternate: row.alternate },
+        pgn: "",
+      };
       const result = await api("coverage/variants/preview", draft, controller.signal, { requireJson: true });
       const expected = addressedOutcome(result, draft);
-      if (!expected) throw new Error("Preview was incomplete. Try again.");
-      setPreview({ draft, command: result.command, removes: result.removes, expected });
+      if (!expected || expected.dataset !== dataset || !Number.isSafeInteger(result.removes) || result.removes < 0) {
+        throw new Error("Removal preview no longer matches this replacement. Try again.");
+      }
+      if (request.current === controller) {
+        setConfirmation({ scope, draft, command: result.command, removes: result.removes, expected, movement: row.movement });
+      }
     } catch (error) {
-      if (!controller.signal.aborted) setError(error.message);
+      if (controller.signal.aborted) return;
+      if (error.code === "stale_gap" || error.code === "variant_dataset_changed") {
+        setListing(null);
+        setListError(error.message);
+      } else {
+        setError(error.message);
+      }
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
@@ -412,11 +459,11 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
     <legend>Saved replacement moves</legend>
     {rows.length > 0 && <ul>{rows.map(row => <li key={row.position}>
       {notation(row.route, row.ply) || row.movement} <button type="button"
-        onClick={() => previewRemoval(row.position)}>Review removal</button>
+        onClick={() => previewRemoval(row)}>Review removal</button>
     </li>)}</ul>}
     {preview && <>
-      <p>Remove the replacement and {preview.removes} saved variant {preview.removes === 1 ? "line" : "lines"}?</p>
-      <button type="button" onClick={() => setPreview(null)}>Cancel</button>
+      <p>Remove {preview.movement} and {preview.removes} saved variant {preview.removes === 1 ? "line" : "lines"}?</p>
+      <button type="button" onClick={() => setConfirmation(null)}>Cancel</button>
       <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => save({ draft: preview.draft, command: preview.command, expected: preview.expected })}>Confirm removal</button>
     </>}
     {error && <p role="alert">{error}</p>}

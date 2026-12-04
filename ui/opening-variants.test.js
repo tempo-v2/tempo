@@ -355,7 +355,7 @@ test("saved replacement listing offers explicit retry after temporary unavailabi
     assert.equal(path, "/api/coverage/variants/ruy");
     assert.equal(request.method, undefined);
     if (++reads === 1) return Response.json({ error: "Temporarily unavailable" }, { status: 503 });
-    return Response.json({ replacements: [{ position: "pos", movement: "Bb5", route: { moves: [] }, ply: 0 }] });
+    return Response.json({ dataset: "A", replacements: [{ position: "pos", movement: "Bb5", alternate: "f1b5", route: { moves: [] }, ply: 0 }] });
   });
   try {
     await act(async () => {
@@ -494,7 +494,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
       case "/api/coverage/variants/french/white":
         return Response.json({ variants: [{ id: "french-variant", name: "French variant" }] });
       case "/api/coverage/variants/french-variant":
-        return Response.json({ replacements: [{ position: "pos", movement: "e4", route: { moves: [] }, ply: 0 }] });
+        return Response.json({ dataset: "A", replacements: [{ position: "pos", movement: "e4", alternate: "e2e4", route: { moves: [] }, ply: 0 }] });
       case "/api/coverage/variant-report/gaps": return Response.json(report("variant-report", "italian", "ruy"));
       case "/api/coverage/base-report/gaps": return Response.json(report("base-report", "french", null));
       case "/api/coverage/base-report/studied": return Response.json({ id: "base-report", studied: 0 });
@@ -567,5 +567,78 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
       if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
       else delete globalThis[key];
     }
+  }
+});
+
+test("variant removal confirmation stays pinned to the displayed move across dataset changes", async t => {
+  const { VariantReplacements } = await componentModule();
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const address = { base: "same-book", color: "white", variant: "same-id" };
+  const row = (movement, alternate) => ({ position: "same-position", movement, alternate, route: { moves: [] }, ply: 0 });
+  const a = row("Bb5", "f1b5");
+  const b = row("d4", "d2d4");
+  let reads = 0;
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const posts = [];
+  const saves = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (request.method !== "POST") {
+      assert.equal(path, "/api/coverage/variants/same-id");
+      reads++;
+      if (reads === 1) return Response.json({ dataset: "A", replacements: [a] });
+      if (reads === 2) return held;
+      return Response.json({ dataset: "B", replacements: [b] });
+    }
+    assert.equal(path, "/api/coverage/variants/preview");
+    const draft = JSON.parse(request.body);
+    posts.push(draft.address);
+    const echoed = posts.length === 2 ? { ...draft.address, alternate: a.alternate } : draft.address;
+    return Response.json({
+      command: "removal-" + posts.length, dataset: draft.address.dataset, address: echoed,
+      draft: "draft-digest", destination: "variant", removes: 1,
+    });
+  });
+  const render = dataset => root.render(createElement(VariantReplacements, {
+    address, dataset, save: payload => saves.push(payload),
+  }));
+  const button = label => [...document.querySelectorAll("button")].find(element => element.textContent.trim() === label);
+  const click = async label => act(async () => button(label).click());
+
+  try {
+    await act(async () => render("A"));
+    await click("Review removal");
+    assert.deepEqual(posts[0], { kind: "remove", ...address, dataset: "A", position: a.position, alternate: a.alternate });
+    assert.match(document.body.textContent, /Remove Bb5 and 1 saved variant line/);
+
+    await act(async () => render("B"));
+    assert.equal(reads, 2);
+    assert.equal(Boolean(button("Review removal")), false);
+    assert.equal(Boolean(button("Confirm removal")), false);
+    assert.doesNotMatch(document.body.textContent, /Bb5/);
+    await act(async () => release(Response.json({ dataset: "A", replacements: [a] })));
+    assert.equal(Boolean(button("Review removal")), false);
+    await click("Retry saved replacement moves");
+    assert.match(document.body.textContent, /d4/);
+
+    await click("Review removal");
+    const authorized = { kind: "remove", ...address, dataset: "B", position: b.position, alternate: b.alternate };
+    assert.deepEqual(posts[1], authorized);
+    assert.equal(Boolean(button("Confirm removal")), false, "an echoed different move cannot authorize removal");
+    assert.match(document.body.textContent, /Removal preview no longer matches this replacement/);
+    assert.deepEqual(saves, []);
+    await click("Review removal");
+    assert.match(document.body.textContent, /Remove d4 and 1 saved variant line/);
+    await click("Confirm removal");
+    assert.deepEqual(saves.map(save => ({ command: save.command, address: save.draft.address })), [
+      { command: "removal-3", address: authorized },
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
   }
 });
