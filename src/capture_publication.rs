@@ -318,8 +318,9 @@ fn publish(
         _ => None,
     };
     let answer = verified_move.filter(|&best| best != candidate.played);
-    let mate_claim = game_mates::has_claim(tx, &work.game, work.ply)?;
-    let mate_precedence = !mate_claim
+    let claim = game_mates::material_claim(tx, &work.game, work.ply)?;
+    let held = claim != game_mates::MaterialClaim::Open;
+    let mate_precedence = !held
         && (matches!(prepared, Some(PreparedMaterial::MateTakesPrecedence))
             || saved_qualification(
                 tx,
@@ -339,10 +340,10 @@ fn publish(
         catalog::finish_deferred_game_capture(
             tx,
             &card,
-            !mate_claim && !mate_precedence && answer.is_some(),
+            !held && !mate_precedence && answer.is_some(),
         )?;
     }
-    let (outcome, removed) = if mate_claim {
+    let (outcome, removed) = if held {
         ("kept", false)
     } else if mate_precedence {
         let removed = catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
@@ -425,6 +426,9 @@ fn publish(
              WHERE game_id=?1 AND ply=?2",
             params![work.game, work.ply, outcome, encoded, removed],
         )?;
+        if claim == game_mates::MaterialClaim::AwaitingCapture {
+            finish_material_audit(tx, &work.game, work.ply)?;
+        }
     } else {
         tx.execute(
             "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL,verified_move=?5
@@ -649,6 +653,17 @@ pub(crate) fn finish_material_audit(tx: &Transaction<'_>, game: &str, ply: usize
         .any(|(evidence, _)| scores_report_mate(&board, evidence))
     {
         return game_mates::settle_material_audit(tx, &card.card, "withdrawn");
+    }
+    if card.fork
+        && capture.is_none()
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capture_qualification
+                           WHERE game_id=?1 AND ply=?2 AND outcome IS NULL)",
+            params![game, ply],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return game_mates::await_capture(tx, &card.card);
     }
     let played = chess::parse_move(&board, &card.played)?;
     let captures = chess::missed_captures(&board, played);
@@ -1801,6 +1816,182 @@ mod tests {
         assert_eq!(new_feedback["best_score"]["white"], -450);
         assert_eq!(new_feedback["game"]["first_move"], played);
         assert_eq!(new_feedback["targets"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn retained_capture_qualification_and_mate_audit_settle_in_either_order() -> Result<()> {
+        let fen = "r3k3/2b5/8/1N6/3n4/8/7P/7K w - - 0 1";
+        let played = "h1g1";
+        let best = "b5c7";
+        let other = "b5d4";
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kg1 1/2-1/2"
+        );
+        let game =
+            crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let game_id = &game.game.id;
+        let board = chess::position(fen)?;
+        let position = chess::position_id(&board);
+        let hanging = chess::missed_captures(&board, chess::parse_move(&board, played)?);
+        assert!(hanging.iter().any(|movement| movement == best));
+        assert!(hanging.iter().any(|movement| movement == other));
+        let card = chess::id(&["game-puzzle-v1", game_id, "0"]);
+        let roots = chess::forks::roots(&board, test_deadline())?;
+        let (fork, label, targets) = fork_lesson(&card, &board, &roots, best, test_deadline())?;
+
+        let qualified = Score::Centipawns { white: 75 };
+        let tied = Score::Centipawns { white: 0 };
+        let long_mate = Score::Mate {
+            winner: crate::tactic_worker_protocol::Side::White,
+            moves: 3,
+        };
+        let cases = [
+            (best, qualified, Some((best, 75))),
+            (other, qualified, Some((other, 75))),
+            (best, tied, Some((best, 31))),
+            (best, long_mate, None),
+        ];
+        for (audit_first, (capture_best, capture_score, expected)) in [true, false]
+            .into_iter()
+            .flat_map(|order| cases.map(|case| (order, case)))
+        {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("db");
+            let mut db = Database::predecessor(&path, 62)?;
+            let tx = db.transaction()?;
+            crate::games::accept_game(&tx, &game)?;
+            tx.execute(
+                "INSERT INTO missed_captures VALUES (?1,0,?2,?3,json_array(?4,?5),?6,1)",
+                params![game_id, position, played, best, other, fen],
+            )?;
+            let work = next(&tx, 0)?.unwrap();
+            let fork_evidence = fixture_evidence(&work, best)?;
+            let mut capture_evidence = fixture_evidence(&work, capture_best)?;
+            if let Evidence::Evaluated { lines, .. } = &mut capture_evidence {
+                lines[0].score = capture_score;
+            }
+            tx.execute(
+                "INSERT INTO fork_findings
+                   (game_id,ply,detector_version,position_id,played_move,fen,roots,outcome,evidence,verified_move)
+                 VALUES (?1,0,1,?2,?3,?4,?5,'published',?6,?7)",
+                params![game_id, position, played, fen, serde_json::to_string(&roots)?,
+                    serde_json::to_string(&fork_evidence)?, best],
+            )?;
+            catalog::discover_game_tactic(&tx, game_id, 0, played, &fork, label)?;
+            game_tactic_feedback::publish(
+                &tx,
+                &card,
+                fen,
+                best,
+                fork.version(),
+                played,
+                &fork_evidence,
+                &targets,
+            )?;
+            tx.commit()?;
+            drop(db);
+
+            Database::migrate_games(&path)?;
+            let mut db = Database::init(&path)?;
+            let audit = db.query_row(
+                "SELECT id FROM jobs WHERE operation='mate_audit'",
+                [],
+                |row| row.get(0),
+            )?;
+            let run_audit = |db: &mut Connection| {
+                crate::game_pipeline::tests::run_mate_scan(db, game_id, audit)
+            };
+            let comparison = |db: &Connection, answer, version| {
+                Ok::<_, anyhow::Error>(serde_json::to_value(game_tactic_feedback::read(
+                    db, &card, fen, answer, version, played,
+                )?)?)
+            };
+            let audit_state = |db: &Connection| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT outcome FROM game_mate_audit WHERE card=?1",
+                    [&card],
+                    |row| row.get::<_, Option<String>>(0),
+                )?)
+            };
+            if audit_first {
+                run_audit(&mut db)?;
+                let scanned = db.query_row(
+                    "SELECT scanned FROM job_games WHERE job_id=?1 AND game_id=?2",
+                    params![audit, game_id],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                assert!(scanned);
+                assert_eq!(audit_state(&db)?.as_deref(), Some("awaiting_capture"));
+                assert!(catalog::tactics(&db, "")?.is_empty());
+                assert!(comparison(&db, best, "")?.is_null());
+                assert!(game_mates::audit_plies(&db, game_id)?.is_empty());
+
+                // A separate scan can have sealed the same negative before
+                // the first committed. Deliver that older frame after reopening.
+                db.execute(
+                    "INSERT INTO jobs(provider,username,operation,status)
+                     VALUES ('archive','','mate_audit','running')",
+                    [],
+                )?;
+                let overlapping = db.last_insert_rowid();
+                crate::game_pipeline::seal_detector(&mut db, overlapping, game_id, "overlap")?;
+                drop(db);
+                db = Database::init(&path)?;
+                db.execute(
+                    "UPDATE jobs SET status='running' WHERE id=?1",
+                    [overlapping],
+                )?;
+                let observation = crate::scanner::Observation::NoShortMate { ply: 0 };
+                crate::game_pipeline::apply_detector(
+                    &mut db,
+                    &crate::game_pipeline::DetectorBatch {
+                        job: overlapping,
+                        detector: crate::scanner::Detector::Mate,
+                        version: 1,
+                        game: game_id.clone(),
+                        file: Some("overlap".into()),
+                        before: 0,
+                        after: serde_json::to_vec(&observation)?.len() as u64 + 1,
+                        findings: vec![observation],
+                        prefixes: Default::default(),
+                        finished: true,
+                        cursor: None,
+                    },
+                )?;
+                assert_eq!(audit_state(&db)?.as_deref(), Some("awaiting_capture"));
+            }
+            assert_eq!(
+                submit(&mut db, &work, &capture_evidence, test_deadline())?,
+                "kept"
+            );
+            if !audit_first {
+                assert_eq!(audit_state(&db)?, None);
+                assert!(catalog::tactics(&db, "")?.is_empty());
+                run_audit(&mut db)?;
+            }
+            assert!(next(&db, 0)?.is_none(), "capture verdict is still pending");
+            let before = db.total_changes();
+            assert_eq!(
+                submit(&mut db, &work, &capture_evidence, test_deadline())?,
+                "kept"
+            );
+            assert_eq!(db.total_changes(), before);
+            assert_eq!(
+                comparison(&db, best, fork.version())?["best_score"]["white"],
+                31
+            );
+            let visible = catalog::tactics(&db, "")?;
+            if let Some((answer, score)) = expected {
+                assert_eq!(audit_state(&db)?.as_deref(), Some("replaced"));
+                assert_eq!(visible[0].route.moves, [answer]);
+                assert_eq!(comparison(&db, answer, "")?["best_score"]["white"], score);
+            } else {
+                assert_eq!(audit_state(&db)?.as_deref(), Some("withdrawn"));
+                assert!(visible.is_empty());
+                assert!(comparison(&db, best, "")?.is_null());
+            }
+        }
         Ok(())
     }
 

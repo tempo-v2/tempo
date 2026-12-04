@@ -19,7 +19,7 @@ CREATE TABLE game_mate_findings (
 
 CREATE TABLE game_mate_audit (
     card TEXT PRIMARY KEY REFERENCES tactics(id),
-    outcome TEXT CHECK(outcome IN ('kept','replaced','withdrawn'))
+    outcome TEXT CHECK(outcome IN ('awaiting_capture','kept','replaced','withdrawn'))
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX game_mate_audit_pending ON game_mate_audit(card) WHERE outcome IS NULL;
 

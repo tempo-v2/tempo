@@ -45,14 +45,31 @@ fn catalog_card(db: &Connection, game: &str, ply: usize) -> Result<Option<String
         .optional()?)
 }
 
-pub(crate) fn has_claim(db: &Connection, game: &str, ply: usize) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)
-         OR EXISTS(SELECT 1 FROM tactics t JOIN game_mate_audit a ON a.card=t.id
-                   WHERE t.game_id=?1 AND t.game_ply=?2 AND a.outcome IS NULL)",
+#[derive(PartialEq, Eq)]
+pub(crate) enum MaterialClaim {
+    Open,
+    Held,
+    AwaitingCapture,
+}
+
+pub(crate) fn material_claim(db: &Connection, game: &str, ply: usize) -> Result<MaterialClaim> {
+    let hold: Option<String> = db.query_row(
+        "SELECT CASE WHEN EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)
+           THEN 'held'
+           ELSE (SELECT coalesce(a.outcome,'held')
+                 FROM tactics t JOIN game_mate_audit a ON a.card=t.id
+                 WHERE t.game_id=?1 AND t.game_ply=?2
+                   AND (a.outcome IS NULL OR a.outcome='awaiting_capture'))
+         END",
         params![game, ply],
         |row| row.get(0),
-    )?)
+    )?;
+    Ok(match hold.as_deref() {
+        Some("held") => MaterialClaim::Held,
+        Some("awaiting_capture") => MaterialClaim::AwaitingCapture,
+        None => MaterialClaim::Open,
+        Some(_) => unreachable!(),
+    })
 }
 
 pub(crate) fn scored_mate(board: &Chess, roots: &[Root]) -> bool {
@@ -78,7 +95,8 @@ pub(crate) fn audit_card(db: &Connection, game: &str, ply: usize) -> Result<Opti
         .query_row(
             "SELECT t.id,c.fen,c.position_id,c.played_move,t.game_discovery
          FROM tactics t JOIN game_mate_audit a ON a.card=t.id JOIN cards c ON c.id=t.id
-         WHERE t.game_id=?1 AND t.game_ply=?2 AND a.outcome IS NULL",
+         WHERE t.game_id=?1 AND t.game_ply=?2
+           AND (a.outcome IS NULL OR a.outcome='awaiting_capture')",
             params![game, ply],
             |row| {
                 Ok(AuditCard {
@@ -93,14 +111,23 @@ pub(crate) fn audit_card(db: &Connection, game: &str, ply: usize) -> Result<Opti
         .optional()?)
 }
 
-pub(crate) fn settle_material_audit(tx: &Transaction<'_>, card: &str, outcome: &str) -> Result<()> {
-    if outcome != "withdrawn" {
-        tx.execute("UPDATE tactics SET retired=0 WHERE id=?1", [card])?;
-    }
+pub(crate) fn await_capture(tx: &Transaction<'_>, card: &str) -> Result<()> {
     tx.execute(
-        "UPDATE game_mate_audit SET outcome=?2 WHERE card=?1 AND outcome IS NULL",
+        "UPDATE game_mate_audit SET outcome='awaiting_capture' WHERE card=?1 AND outcome IS NULL",
+        [card],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn settle_material_audit(tx: &Transaction<'_>, card: &str, outcome: &str) -> Result<()> {
+    let settled = tx.execute(
+        "UPDATE game_mate_audit SET outcome=?2
+         WHERE card=?1 AND (outcome IS NULL OR outcome='awaiting_capture')",
         params![card, outcome],
     )?;
+    if settled == 1 && outcome != "withdrawn" {
+        tx.execute("UPDATE tactics SET retired=0 WHERE id=?1", [card])?;
+    }
     Ok(())
 }
 
@@ -185,7 +212,8 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
     };
     if let Some(existing) = existing {
         tx.execute(
-            "UPDATE game_mate_audit SET outcome=?2 WHERE card=?1 AND outcome IS NULL",
+            "UPDATE game_mate_audit SET outcome=?2
+             WHERE card=?1 AND (outcome IS NULL OR outcome='awaiting_capture')",
             params![
                 existing,
                 if outcome == "published" {
