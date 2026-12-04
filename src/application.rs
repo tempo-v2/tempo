@@ -1143,7 +1143,7 @@ impl FeedbackView {
 pub(super) struct ExplorerProvider(PathBuf);
 impl FromRef<App> for ExplorerProvider {
     fn from_ref(app: &App) -> Self {
-        Self(crate::explorer_provider::credential_path(&app.database))
+        Self(app.database.clone())
     }
 }
 impl ExplorerProvider {

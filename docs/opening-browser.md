@@ -56,10 +56,14 @@ Tempo content. It retains its local slot through termination and reap.
 
 Lichess rated games use one optional credential per Tempo database, saved
 through Settings. Only configured status returns to the browser. The host
-stores the credential in a mode-0600 file beside the database and sends it only
-to the fixed HTTPS Lichess endpoint. The rated adapter admits one request,
-uses a five-second deadline and a 64 KiB response cap, validates legal moves
-and counts, and observes rate-limit backoff. Masters uses the existing
+stores the credential in a mode-0600 file named for the complete database
+filename inside a private reserved `.tempo-lichess-explorer` directory beside
+the database. A database inside that directory or a redirected, linked, or
+foreign credential entry makes the adapter unavailable. Saving and removal
+touch only an entry the adapter owns. The adapter sends up to 256 credential
+bytes only to the fixed HTTPS Lichess endpoint. The rated adapter admits one
+request, uses a five-second deadline and a 64 KiB response cap, validates
+legal moves and counts, and observes rate-limit backoff. Masters uses the existing
 independent anonymous browser adapter. Each shows sample size and
 win/draw/loss for the selected practice side. Browser requests cancel on
 position change, hide or unmount. An unavailable source leaves the other

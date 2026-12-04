@@ -19,6 +19,7 @@ pgn-reader = "=0.29.2"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["hickory-dns", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup", "hooks"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "process", "signal", "time"] }
