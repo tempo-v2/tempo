@@ -69,10 +69,11 @@ impl Fixture {
                 PRIMARY KEY(repertoire_id,color)) WITHOUT ROWID, STRICT;
             INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES('italian','white','Italian repertoire');
             CREATE TABLE attempts(id INTEGER PRIMARY KEY,card_id TEXT NOT NULL REFERENCES cards(id),
-                issued_answers TEXT,submission TEXT,result TEXT) STRICT;
+                issued_answers TEXT,submission TEXT,result TEXT,assessment_kind TEXT NOT NULL DEFAULT 'review') STRICT;
             CREATE TABLE opening_line_run(id INTEGER PRIMARY KEY) STRICT;
             CREATE TABLE opening_line_receipt(run INTEGER,revision INTEGER,action TEXT,reply TEXT) STRICT;")?;
         db.execute_batch(include_str!("../opening_session.sql"))?;
+        db.execute_batch(include_str!("../opening_study_play.sql"))?;
         db.execute_batch(
             "ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
         )?;
@@ -1096,5 +1097,37 @@ fn departure_disclosure_distinguishes_answered_prefix_from_show_and_replay() -> 
         );
         f.send(&restored, json!({"kind":"leave"}))?;
     }
+    Ok(())
+}
+
+#[test]
+fn opening_pattern_feed_counts_only_accepted_graded_plays() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let cards = f.route(&TK)?;
+    let first = f.start(&cards[0])?;
+    let wrong = f.input(&first, json!({"kind":"play","movement":"d2d4"}));
+    let accepted = f.command(wrong.clone())?;
+    assert_eq!(
+        accepted.reply["view"]["opening"]["feedback"]["rating"],
+        "Again"
+    );
+    assert_eq!(f.command(wrong)?.reply, accepted.reply);
+    let corrected = f.play(&accepted.reply["view"], "e2e4")?;
+    f.send(&corrected, json!({"kind":"leave"}))?;
+    let second = f.start(&cards[0])?;
+    let revealed = f.send(&second, json!({"kind":"reveal"}))?;
+    f.play(&revealed, "e2e4")?;
+    let bound = pattern_high_water(&f.db, "italian", "white")?;
+    let (cursor, plays) = pattern_page(&f.db, 0, bound, "2000-01-01", "italian", "white")?;
+    assert_eq!(cursor, bound);
+    assert_eq!(plays.len(), 1);
+    assert_eq!(plays[0].1.played, "d2d4");
+    assert_eq!(plays[0].1.answers, ["e2e4"]);
+    assert!(plays[0].1.wrong);
+    assert!(
+        pattern_page(&f.db, 0, bound, "2000-01-01", "italian", "black")?
+            .1
+            .is_empty()
+    );
     Ok(())
 }

@@ -37,6 +37,7 @@ mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
 mod opening_line;
+mod opening_patterns;
 mod study_marks;
 use opening_study as opening_session;
 mod game_tactic_feedback;
@@ -395,6 +396,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<db::DatasetMismatch>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"stale_dataset","error":"The Study dataset changed."})),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<study::Conflict>() {
             return (
                 StatusCode::CONFLICT,
@@ -464,6 +472,7 @@ struct SaveOpening {
 
 #[derive(Default, Deserialize)]
 struct RepertoirePage {
+    dataset: Option<String>,
     learner_color: Option<String>,
     #[serde(default)]
     after: String,
@@ -493,7 +502,7 @@ async fn repertoires(
             after_color: page.color,
         },
     };
-    api.repertoires(selection).await
+    api.repertoires(selection, page.dataset).await
 }
 
 async fn repertoire(
@@ -890,6 +899,20 @@ async fn game_opening_review(
 ) -> ViewResult {
     api.read(game, repertoire, query).await
 }
+async fn opening_patterns_read(
+    State(api): State<application::OpeningPatterns>,
+    Query(query): Query<opening_patterns::Query>,
+) -> ViewResult {
+    api.read(query).await
+}
+
+async fn opening_patterns_prepare(
+    State(api): State<application::OpeningPatterns>,
+    Json(scope): Json<opening_patterns::Scope>,
+) -> ApiResult {
+    api.prepare(scope).await
+}
+
 async fn feedback_view(
     State(api): State<application::FeedbackView>,
     UrlPath((game, repertoire)): UrlPath<(String, String)>,
@@ -1502,7 +1525,16 @@ async fn serve_on(
                 (None, None)
             }
         };
+    let (patterns_wake, patterns_worker) =
+        match opening_patterns::start(db.clone(), writer.clone(), shutdown.subscribe()) {
+            Ok((wake, worker)) => (Some(wake), Some(worker)),
+            Err(error) => {
+                eprintln!("Opening patterns unavailable: {error}");
+                (None, None)
+            }
+        };
     let (runtime, tactic_handoff) = Runtime::new(db, writer.clone(), staging)
+        .with_opening_patterns(patterns_wake)
         .with_opening_reply_worker(edit_wake.clone())
         .with_workers(shutdown.clone());
     let (runtime, games_thread) = match games {
@@ -1559,9 +1591,15 @@ async fn serve_on(
     };
     tokio::task::spawn_blocking(move || {
         let mut failed = Vec::new();
-        for thread in [recovery, departure_refresh, edit_worker, forecast]
-            .into_iter()
-            .flatten()
+        for thread in [
+            recovery,
+            departure_refresh,
+            edit_worker,
+            forecast,
+            patterns_worker,
+        ]
+        .into_iter()
+        .flatten()
         {
             let name = thread.thread().name().unwrap_or("worker").to_owned();
             if thread.join().is_err() {
@@ -1708,6 +1746,10 @@ fn browser_routes(app: &App) -> Router<App> {
     Router::new()
         .merge(drill::routes())
         .route("/api/openings/repertoires", get(repertoires))
+        .route(
+            "/api/openings/patterns",
+            get(opening_patterns_read).post(opening_patterns_prepare),
+        )
         .route(
             "/api/health",
             get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),
@@ -2203,6 +2245,89 @@ mod preview_tests {
                 .await?;
             assert_eq!(next.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(next.json::<Value>().await?["code"], "study_preparing");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let _ = stop.send(());
+        let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
+        result?;
+        stopped
+    }
+
+    #[tokio::test]
+    async fn repertoire_page_rejects_another_dataset_without_returning_choices() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("repertoire-page.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Saved repertoire".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        drop(db);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (stop, stopping) = oneshot::channel();
+        let server = tokio::spawn(serve_on(
+            database,
+            listener,
+            None,
+            true,
+            async {
+                let _ = stopping.await;
+            },
+            start_study_preparation,
+        ));
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()?;
+            let endpoint = format!("{origin}/api/openings/repertoires?learner_color=white");
+            let unscoped = client
+                .get(&endpoint)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(unscoped[0]["id"], repertoire);
+            let addressed = client
+                .get(&endpoint)
+                .query(&[("dataset", &dataset)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert_eq!(addressed, unscoped);
+            let stale = client
+                .get(&endpoint)
+                .query(&[("dataset", "previous-dataset")])
+                .send()
+                .await?;
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            let payload = stale.json::<Value>().await?;
+            assert_eq!(payload["code"], "stale_dataset");
+            assert!(!payload.to_string().contains(&repertoire));
+            let other_dataset = if dataset == "a".repeat(32) { "b" } else { "a" }.repeat(32);
+            let stale_report = client
+                .get(format!("{origin}/api/openings/patterns"))
+                .query(&[
+                    ("dataset", other_dataset.as_str()),
+                    ("repertoire", repertoire.as_str()),
+                    ("color", "white"),
+                    ("days", "30"),
+                ])
+                .send()
+                .await?;
+            assert_eq!(stale_report.status(), StatusCode::CONFLICT);
+            assert_eq!(stale_report.json::<Value>().await?, payload);
             Ok::<_, anyhow::Error>(())
         }
         .await;

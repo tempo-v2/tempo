@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Color, Position, san::SanPlus};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 
 #[derive(Serialize)]
 pub struct Review {
@@ -67,70 +67,24 @@ pub fn read(
             result: Outcome::Unchanged,
         });
     }
-    let (game, _) = games::book_game(&snapshot, &pair.game)?;
-    let start = chess::position(game.start())?;
-    let root = chess::position_id(&start);
-    let moves: Vec<_> = game.moves().collect();
-    let mut matched = None;
-    let mut next = BTreeSet::new();
-    let complete =
-        catalog::visit_authored_routes(&snapshot, &pair.repertoire, &color, stopped, |route| {
-            if chess::position_id(&chess::position(&route.fen)?) != root {
-                return Ok(());
-            }
-            let prefix = moves
-                .iter()
-                .zip(&route.moves)
-                .take_while(|(a, b)| a == b)
-                .count();
-            if matched.is_none_or(|prior| prefix > prior) {
-                matched = Some(prefix);
-                next.clear();
-            }
-            if matched == Some(prefix)
-                && let Some(continuation) = route.moves.get(prefix)
-            {
-                next.insert(continuation.clone());
-            }
-            Ok(())
-        })?;
-    ensure!(complete, Unavailable);
-    let result = match matched {
-        None => Outcome::NoMatchingLine,
-        Some(ply) if next.is_empty() || ply == moves.len() => Outcome::Followed,
-        Some(ply) => departure(start, &moves, ply, next, stopped)?,
+    let (game, learner) = games::book_game(&snapshot, &pair.game)?;
+    let book = PatternBook::capture(&snapshot, &pair.repertoire, &color, stopped)?;
+    let result = match book.observe(&game, learner, stopped)? {
+        BookOutcome::Unmatched => Outcome::NoMatchingLine,
+        BookOutcome::Followed => Outcome::Followed,
+        BookOutcome::Observed(found) if found.kind == "extension" => Outcome::Followed,
+        BookOutcome::Observed(found) => Outcome::Departure {
+            ply: found.observed_ply,
+            move_number: found.move_number,
+            color: found.played_color,
+            played: found.played_san,
+            prepared: found.expected_san,
+        },
     };
     Ok(Review {
         pair,
         basis,
         result,
-    })
-}
-
-fn departure(
-    mut board: pgn_reader::shakmaty::Chess,
-    moves: &[String],
-    ply: usize,
-    next: BTreeSet<String>,
-    stopped: &dyn Fn() -> bool,
-) -> Result<Outcome> {
-    for played in &moves[..ply] {
-        ensure!(!stopped(), Unavailable);
-        let movement = chess::parse_move(&board, played)?;
-        board.play_unchecked(movement);
-    }
-    let san = |uci: &str| -> Result<String> {
-        ensure!(!stopped(), Unavailable);
-        let movement = chess::parse_move(&board, uci)?;
-        Ok(SanPlus::from_move(board.clone(), movement).to_string())
-    };
-    let color: Color = board.turn();
-    Ok(Outcome::Departure {
-        ply,
-        move_number: board.fullmoves().get(),
-        color: chess::color_name(color),
-        played: san(&moves[ply])?,
-        prepared: next.iter().map(|uci| san(uci)).collect::<Result<_>>()?,
     })
 }
 
@@ -251,5 +205,175 @@ mod tests {
         assert_eq!(check(&repertoire, None)?, expected);
         assert_eq!(check(&repertoire, Some(basis))?["outcome"], "unchanged");
         Ok(())
+    }
+}
+
+/// A captured repertoire for background archive comparison. The interactive review
+/// keeps its separate addressed budget and response contract.
+#[derive(Default)]
+pub(crate) struct PatternBook {
+    roots: HashMap<String, usize>,
+    nodes: Vec<PatternNode>,
+}
+
+#[derive(Default)]
+struct PatternNode {
+    edges: HashMap<String, usize>,
+    authored_continuation: bool,
+}
+
+pub(crate) enum BookOutcome {
+    Unmatched,
+    Followed,
+    Observed(OpeningObservation),
+}
+
+pub(crate) struct OpeningObservation {
+    pub(crate) kind: &'static str,
+    pub(crate) position: String,
+    pub(crate) fen: String,
+    pub(crate) anchor: String,
+    pub(crate) actionable: bool,
+    pub(crate) expected: Vec<String>,
+    pub(crate) expected_san: Vec<String>,
+    observed_ply: usize,
+    move_number: u32,
+    played_color: &'static str,
+    pub(crate) played_san: String,
+    pub(crate) ply: usize,
+}
+
+impl PatternBook {
+    fn capture(
+        db: &Connection,
+        repertoire: &str,
+        color: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let mut book = Self::default();
+        let complete = catalog::visit_authored_routes(db, repertoire, color, stopped, |route| {
+            book.add_route(route, 0, stopped)
+        })?;
+        ensure!(complete, Unavailable);
+        Ok(book)
+    }
+
+    pub(crate) fn capture_for_patterns(
+        db: &Connection,
+        repertoire: &str,
+        color: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let mut book = Self::default();
+        let complete = catalog::visit_game_pattern_routes(
+            db,
+            repertoire,
+            color,
+            stopped,
+            |route, start_at| book.add_route(route, start_at, stopped),
+        )?;
+        ensure!(complete, Unavailable);
+        Ok(book)
+    }
+
+    fn add_route(
+        &mut self,
+        route: chess::Route,
+        start_at: usize,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let root = chess::position_id(&chess::position(&route.fen)?);
+        let mut node = *self.roots.entry(root).or_insert_with(|| {
+            self.nodes.push(PatternNode::default());
+            self.nodes.len() - 1
+        });
+        for (ply, movement) in route.moves.into_iter().enumerate() {
+            ensure!(!stopped(), Unavailable);
+            self.nodes[node].authored_continuation |= ply >= start_at;
+            if let Some(&existing) = self.nodes[node].edges.get(&movement) {
+                node = existing;
+            } else {
+                let next = self.nodes.len();
+                self.nodes.push(PatternNode::default());
+                self.nodes[node].edges.insert(movement, next);
+                node = next;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe(
+        &self,
+        game: &crate::game_ir::Mainline,
+        learner: Color,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<BookOutcome> {
+        let mut board = chess::position(game.start())?;
+        let Some(&root) = self.roots.get(&chess::position_id(&board)) else {
+            return Ok(BookOutcome::Unmatched);
+        };
+        let mut node = root;
+        let mut moves = game.moves().enumerate();
+        while let Some((ply, played)) = moves.next() {
+            ensure!(!stopped(), Unavailable);
+            let matched = &self.nodes[node];
+            let edges = &matched.edges;
+            if let Some(&next) = edges.get(&played) {
+                node = next;
+                board.play_unchecked(chess::parse_move(&board, &played)?);
+                continue;
+            }
+            let movement = chess::parse_move(&board, &played)?;
+            let observing_opponent = board.turn() != learner;
+            let position = chess::position_id(&board);
+            let played_san = SanPlus::from_move(board.clone(), movement).to_string();
+            let played_color = chess::color_name(board.turn());
+            let move_number = board.fullmoves().get();
+            let kind = if edges.is_empty() {
+                "extension"
+            } else if observing_opponent {
+                "gap"
+            } else {
+                "miss"
+            };
+            let mut expected: Vec<_> = edges.keys().cloned().collect();
+            expected.sort();
+            let expected_san = expected
+                .iter()
+                .map(|uci| {
+                    let movement = chess::parse_move(&board, uci)?;
+                    Ok(SanPlus::from_move(board.clone(), movement).to_string())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if observing_opponent {
+                board.play_unchecked(movement);
+                if kind == "extension" && moves.next().is_none() {
+                    return Ok(BookOutcome::Followed);
+                }
+            }
+            let anchor = chess::position_id(&board);
+            let position = if kind == "extension" {
+                anchor.clone()
+            } else {
+                position
+            };
+            return Ok(BookOutcome::Observed(OpeningObservation {
+                kind,
+                position,
+                fen: chess::fen(&board),
+                anchor,
+                expected,
+                expected_san,
+                played_san,
+                observed_ply: ply,
+                move_number,
+                played_color,
+                ply: ply + usize::from(observing_opponent),
+                actionable: (kind == "extension" || matched.authored_continuation)
+                    && (kind != "miss" || edges.len() == 1)
+                    && !board.legal_moves().is_empty(),
+            }));
+        }
+        Ok(BookOutcome::Followed)
     }
 }

@@ -86,15 +86,26 @@ case "${1:-develop}" in
     check_boundary preview_tests::tactical_study_acceptance_and_resume_do_not_read_catalog_titles
     check_boundary db::interactive::study::name_deadline_witness::tactical_current_reads_no_catalog_title_columns
     check_boundary preview_tests::study_preparation_start_failure_leaves_health_and_context_available
+    check_boundary preview_tests::repertoire_page_rejects_another_dataset_without_returning_choices
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary drill::tests::color_drill_rotates_and_replays_filters_at_the_introduction_boundary
     check_boundary preview_tests::drill_commands_share_ingress_deadline_and_fence_session_replacement
     check_boundary drill::tests::replay_preserves_branch_and_consumes_zero_learning_or_queue_work
     check_boundary preview_tests::external_opening_miss_routes_are_absent_from_private_web
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
+    check_boundary opening_patterns::tests::prepared_patterns_group_repeated_moves_and_keep_sources_independent
+    check_boundary opening_patterns::tests::game_preparation_only_reads_needed_archive_facts
+    check_boundary opening_patterns::tests::game_patterns_freshness_tracks_only_the_evidence_facts
+    check_boundary opening_patterns::tests::study_patterns_freshness_tracks_graded_plays_in_the_selected_scope
+    check_boundary opening_patterns::tests::game_preparation_requires_an_authored_continuation_for_gaps
+    check_boundary game_opening_review::tests::review_reads_only_the_addressed_game_and_live_authored_routes
+    check_boundary opening_patterns::tests::patterns_schema_migrates_without_rewriting_saved_repertoires
+    check_boundary opening_patterns::tests::route_setup_moves_are_not_prepared_answers
+    check_boundary opening_patterns::tests::opening_patterns_writer_respects_deadline_and_keeps_shared_lock_budget
+    check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js opening-variants.test.js study-card-actions.test.js opening-line.test.js drill.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js study-card-actions.test.js opening-line.test.js drill.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;
