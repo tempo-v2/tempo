@@ -45,6 +45,7 @@ pub enum Reader {
     Coverage,
     CoverageGaps,
     CoverageStudied,
+    VariantSave,
     CurrentStudy,
     OpeningLabel,
     OpeningHandoff,

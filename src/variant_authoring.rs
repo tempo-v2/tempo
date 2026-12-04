@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Address {
     Override {
@@ -44,6 +44,7 @@ pub struct Save {
 }
 
 struct Edit {
+    dataset: String,
     base: String,
     color: String,
     variant: String,
@@ -59,6 +60,13 @@ enum Mutation {
     WriteVariant(Line),
     WriteBase(catalog::OpeningPlan),
     ArchiveVariant(Vec<String>),
+}
+
+fn draft_identity(draft: &Draft) -> Result<String> {
+    Ok(chess::id(&[
+        "variant-edit-draft-v1",
+        &serde_json::to_string(draft)?,
+    ]))
 }
 
 fn command(dataset: &str, draft: &Draft, basis: &Basis) -> Result<String> {
@@ -80,11 +88,13 @@ fn prepare_edit(db: &Connection, draft: &Draft, stopped: &dyn Fn() -> bool) -> R
     {
         let basis = basis(db, base, color, variant)?;
         let selected = opening_variants::removal(db, variant, position)?;
+        let dataset = crate::db::dataset(db)?;
         return Ok(Edit {
+            command: command(&dataset, draft, &basis)?,
+            dataset,
             base: base.clone(),
             color: color.clone(),
             variant: variant.clone(),
-            command: command(&crate::db::dataset(db)?, draft, &basis)?,
             basis,
             mutation: Mutation::ArchiveVariant(selected),
             destination: "variant".into(),
@@ -217,8 +227,10 @@ fn prepare_edit(db: &Connection, draft: &Draft, stopped: &dyn Fn() -> bool) -> R
         Mutation::WriteVariant(line)
     };
     let variant_name = opening_variants::name(db, &variant)?;
-    let command = command(&crate::db::dataset(db)?, draft, &basis)?;
+    let dataset = crate::db::dataset(db)?;
+    let command = command(&dataset, draft, &basis)?;
     Ok(Edit {
+        dataset,
         base,
         color,
         variant,
@@ -244,6 +256,8 @@ async fn prepare(database: std::path::PathBuf, draft: Draft) -> Result<Edit> {
 }
 
 pub async fn preview(database: std::path::PathBuf, draft: Draft) -> crate::ApiResult {
+    let draft_id = draft_identity(&draft).map_err(ApiError)?;
+    let address = draft.address.clone();
     let edit = prepare(database, draft).await.map_err(ApiError)?;
     let moves = edit
         .comparison
@@ -268,6 +282,7 @@ pub async fn preview(database: std::path::PathBuf, draft: Draft) -> crate::ApiRe
     Ok(axum::Json(serde_json::json!({
         "removes":removes, "command":edit.command, "destination":edit.destination, "comparison":edit.comparison.is_some(),
         "variant_name":edit.variant_name, "moves":moves,
+        "dataset":edit.dataset, "address":address, "draft":draft_id,
     })))
 }
 
@@ -305,46 +320,86 @@ pub async fn compare(
     ))
 }
 
+enum PreparedSave {
+    Accepted(serde_json::Value),
+    Pending(Edit),
+}
+
+fn prepare_save(
+    db: &mut Connection,
+    input: &Save,
+    draft_id: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<PreparedSave> {
+    // A missing receipt and the state used to prepare must describe the same
+    // snapshot. Any acceptance after this snapshot is recovered by the writer.
+    let tx = db.transaction()?;
+    if let Some(prior) = crate::opening_replacement::receipt(&tx, &input.command)? {
+        return Ok(PreparedSave::Accepted(recover(prior, draft_id)?));
+    }
+    let edit = prepare_edit(&tx, &input.draft, stopped)?;
+    ensure!(edit.command == input.command, catalog::Stale);
+    Ok(PreparedSave::Pending(edit))
+}
+
 pub async fn save(
     database: std::path::PathBuf,
     writer: crate::writer::Writer,
     input: Save,
 ) -> crate::ApiResult {
-    let key = input.command.clone();
-    let draft_json = serde_json::to_string(&input.draft).map_err(|error| ApiError(error.into()))?;
-    let draft_id = chess::id(&["variant-edit-draft-v1", &draft_json]);
-    let prior = crate::optional_read::read_value(
-        crate::optional_read::Reader::Coverage,
-        database.clone(),
-        move |db, _| crate::opening_replacement::receipt(db, &key),
+    let draft_id = draft_identity(&input.draft).map_err(ApiError)?;
+    let preparing_draft = draft_id.clone();
+    let address = input.draft.address.clone();
+    let prepared = crate::optional_read::read_value(
+        crate::optional_read::Reader::VariantSave,
+        database,
+        move |db, stopped| prepare_save(db, &input, &preparing_draft, stopped),
     )
     .await
     .map_err(ApiError)?;
-    if let Some(prior) = prior {
-        return recover(prior, &draft_id).map(axum::Json).map_err(ApiError);
+    let edit = match prepared {
+        PreparedSave::Accepted(reply) => return Ok(axum::Json(reply)),
+        PreparedSave::Pending(edit) => edit,
+    };
+    writer
+        .foreground(move |db| commit_save(db, edit, &draft_id, address))
+        .await
+        .map(axum::Json)
+        .map_err(ApiError)
+}
+
+fn commit_save(
+    db: &mut Connection,
+    edit: Edit,
+    draft_id: &str,
+    address: Address,
+) -> Result<serde_json::Value> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(prior) = crate::opening_replacement::receipt(&tx, &edit.command)? {
+        return recover(prior, draft_id);
     }
-    let edit = prepare(database, input.draft).await.map_err(ApiError)?;
-    if edit.command != input.command {
-        return Err(ApiError(catalog::Stale.into()));
+    ensure!(
+        basis(&tx, &edit.base, &edit.color, &edit.variant)? == edit.basis,
+        catalog::Stale
+    );
+    let before = tx.total_changes();
+    match edit.mutation {
+        Mutation::WriteBase(plan) => {
+            opening_authoring::apply_opening(&tx, &plan, Some(&edit.base), true)?;
+        }
+        Mutation::WriteVariant(line) => insert_line(&tx, &edit.variant, &line)?,
+        Mutation::ArchiveVariant(lines) => {
+            opening_variants::archive_lines(&tx, &edit.variant, &lines)?
+        }
     }
-    writer.foreground(move |db| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Some(prior) = crate::opening_replacement::receipt(&tx, &edit.command)? {
-            return recover(prior, &draft_id);
-        }
-        ensure!(basis(&tx, &edit.base, &edit.color, &edit.variant)? == edit.basis, catalog::Stale);
-        let before = tx.total_changes();
-        match edit.mutation {
-            Mutation::WriteBase(plan) => { opening_authoring::apply_opening(&tx, &plan, Some(&edit.base), true)?; }
-            Mutation::WriteVariant(line) => insert_line(&tx, &edit.variant, &line)?,
-            Mutation::ArchiveVariant(lines) => opening_variants::archive_lines(&tx, &edit.variant, &lines)?,
-        }
-        let reply = serde_json::json!({"command":edit.command,"destination":edit.destination,"draft":draft_id});
-        crate::opening_replacement::record_receipt(&tx, &edit.command, &reply)?;
-        catalog::check_opening_write_budget(&tx, before)?;
-        tx.commit()?;
-        Ok(reply)
-    }).await.map(axum::Json).map_err(crate::ApiError)
+    let reply = serde_json::json!({
+        "command":edit.command, "destination":edit.destination, "draft":draft_id,
+        "dataset":edit.dataset, "address":address,
+    });
+    crate::opening_replacement::record_receipt(&tx, &edit.command, &reply)?;
+    catalog::check_opening_write_budget(&tx, before)?;
+    tx.commit()?;
+    Ok(reply)
 }
 
 fn recover(reply: serde_json::Value, draft: &str) -> Result<serde_json::Value> {
@@ -418,7 +473,7 @@ mod tests {
         };
         let original_cards = count(&db)?;
         let writer = crate::writer::Writer::start(db, None)?;
-        let app = Arc::new(Runtime::new(database.clone(), writer, None));
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let server =
@@ -550,11 +605,53 @@ mod tests {
                 .error_for_status()?
                 .json::<Value>()
                 .await?;
-            let fill = post("/save", json!({"draft":fill,"command":preview["command"]}))
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await?;
+            let envelope = json!({"draft":fill,"command":preview["command"]});
+            let duplicate = serde_json::from_value::<Save>(envelope.clone())?;
+            let draft_id = draft_identity(&duplicate.draft)?;
+            let preparing_draft = draft_id.clone();
+            let address = duplicate.draft.address.clone();
+            let duplicate_database = database.clone();
+            let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let racing = tokio::task::spawn_blocking(move || -> Result<PreparedSave> {
+                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                let mut reader = Database::read(&duplicate_database)?;
+                let mut paused_tx = Some(paused_tx);
+                reader.authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(context.action, AuthAction::Read { table_name: "coverage_report", .. }) {
+                        if let Some(paused_tx) = paused_tx.take() {
+                            if paused_tx.send(()).is_err()
+                                || resume_rx.recv_timeout(std::time::Duration::from_secs(5)).is_err()
+                            {
+                                return Authorization::Deny;
+                            }
+                        }
+                    }
+                    Authorization::Allow
+                }));
+                prepare_save(&mut reader, &duplicate, &preparing_draft, &|| false)
+            });
+            // The duplicate has missed the receipt and is about to read its
+            // report. Commit the same command through the mounted HTTP router.
+            tokio::time::timeout(std::time::Duration::from_secs(5), paused_rx).await??;
+            let optional_slot = crate::optional_read::Reader::Coverage.slot().try_acquire()?;
+            let first = post("/save", envelope.clone()).await;
+            resume_tx.send(())?;
+            let fill = first?.error_for_status()?.json::<Value>().await?;
+            let PreparedSave::Pending(edit) = racing.await?? else {
+                anyhow::bail!("Expected the duplicate's pinned preparation snapshot");
+            };
+            let recovered = writer.foreground(move |db| commit_save(db, edit, &draft_id, address)).await?;
+            assert_eq!(recovered, fill);
+            assert_eq!(
+                post("/save", envelope).await?.error_for_status()?.json::<Value>().await?,
+                fill
+            );
+            drop(optional_slot);
+            for field in ["dataset", "address", "draft", "command", "destination"] {
+                assert_eq!(fill[field], preview[field], "accepted {field} must match preview");
+                assert!(!fill[field].is_null());
+            }
             assert_eq!(fill["destination"], "variant");
             assert_eq!(basis(&db, &base, "white", id)?.variant, 2);
             assert_eq!(count(&db)?, cards_after_shared);
