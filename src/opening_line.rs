@@ -97,7 +97,6 @@ struct Content {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Exercise {
-    title: String,
     color: String,
     repertoire: String,
     context_version: String,
@@ -232,7 +231,7 @@ fn hydrate(
 ) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
     let row = db
         .query_row(
-            "SELECT c.title,c.color,
+            "SELECT c.color,
              CASE WHEN octet_length(c.fen)<=?3 THEN c.fen END,
              c.position_id,c.repertoire_id,c.answer_version,
              CASE WHEN octet_length(c.answers)<=?2 THEN c.answers END,
@@ -244,21 +243,20 @@ fn hydrate(
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, bool>(8)?,
-                    decode_label(r.get_ref(9)?),
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, bool>(7)?,
+                    decode_label(r.get_ref(8)?),
                 ))
             },
         )
         .optional()?
         .ok_or(ContextUnavailable)?;
-    let (title, color, fen, position, repertoire, version, answers, epoch, introduced, label) = row;
+    let (color, fen, position, repertoire, version, answers, epoch, introduced, label) = row;
     let (route, terminal_movement, context_version) = if let Some(pass) = pass {
         let mut route = pass.route.clone();
         let terminal = route.moves.pop().ok_or(ContextUnavailable)?;
@@ -363,7 +361,6 @@ fn hydrate(
     ensure!(steps.len() <= chess::MAX_PLIES / 2 + 1, ContextUnavailable);
     Ok((
         Exercise {
-            title,
             color,
             repertoire,
             context_version,
@@ -584,7 +581,8 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
         kind: "opening".into(),
         editable: true,
         study_day: run.day,
-        title: run.exercise.title,
+        // The opening board uses the separately bounded repertoire label.
+        title: String::new(),
         color: run.exercise.color,
         fen: chess::fen(&board),
         legal: if interactive {
