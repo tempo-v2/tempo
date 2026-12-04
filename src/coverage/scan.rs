@@ -82,6 +82,7 @@ impl Lifetime {
 struct Snapshot {
     id: String,
     revision: i64,
+    variant_basis: Option<crate::opening_variants::Basis>,
     input: Option<Vec<u8>>,
 }
 
@@ -94,12 +95,20 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
     let tx = db.transaction()?;
     catalog::existing_repertoire(&tx, &scan.repertoire, &scan.color)?;
     let revision = revision(&tx, &scan.repertoire)?;
-    let id = chess::id(&[
+    let variant_basis = scan
+        .variant
+        .as_ref()
+        .map(|id| crate::opening_variants::basis(&tx, &scan.repertoire, &scan.color, id))
+        .transpose()?;
+    let mut id = chess::id(&[
         CURRENT_MODEL,
         &db::dataset(&tx)?,
         &revision.to_string(),
         &serde_json::to_string(scan)?,
     ]);
+    if let Some(basis) = &variant_basis {
+        id = chess::id(&["variant-coverage-v1", &id, &serde_json::to_string(basis)?]);
+    }
     let cached: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM coverage_report WHERE id=?1)",
         [&id],
@@ -109,35 +118,81 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
         return Ok(Snapshot {
             id,
             revision,
+            variant_basis,
             input: None,
         });
     }
     let mut input = serde_json::to_vec(scan)?;
-    input.pop(); // Extend the serialized scan object with its card array.
-    input.extend_from_slice(br#","cards":["#);
-    let mut query=tx.prepare("SELECT id,fen,answers,quarantined FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2")?;
-    let mut rows = query.query((&scan.repertoire, &scan.color))?;
-    while let Some(row) = rows.next()? {
-        life.check()?;
-        let card = json!({"id":row.get::<_,String>(0)?,"fen":row.get::<_,String>(1)?,
-            "answers":serde_json::from_str::<Vec<String>>(row.get_ref(2)?.as_str()?)?,"quarantined":row.get::<_,bool>(3)?});
-        let bytes = serde_json::to_vec(&card)?;
-        ensure!(
-            input.len() + bytes.len() + 2 <= BYTES,
-            ScanFailure::TooLarge
-        );
-        input.extend_from_slice(&bytes);
-        input.push(b',');
+    input.pop(); // Extend the serialized scan with the addressed worker input.
+    if let Some(variant) = &scan.variant {
+        let book =
+            crate::opening_variants::resolve(&tx, &scan.repertoire, &scan.color, variant, &|| {
+                life.check().is_err()
+            })?;
+        let starts_in_variant = book.base_witness(&scan.route, &scan.color)?.is_none();
+        let flags = if starts_in_variant {
+            br#","variant_owned":true,"cards":["#.as_slice()
+        } else {
+            br#","variant_owned":false,"cards":["#.as_slice()
+        };
+        input.extend_from_slice(flags);
+        for (position, reply) in &book.replies {
+            life.check()?;
+            append_card(
+                &mut input,
+                json!({"id":position,"fen":reply.fen,"answers":[reply.movement],
+                "quarantined":false,"variant_owned":reply.variant}),
+            )?;
+        }
+        for position in &book.quarantined {
+            life.check()?;
+            if let Some(fen) = book.shared_fen(position) {
+                append_card(
+                    &mut input,
+                    json!({"id":position,"fen":fen,"answers":[],"quarantined":true}),
+                )?;
+            }
+        }
+        if input.last() == Some(&b',') {
+            input.pop();
+        }
+        input.extend_from_slice(br#"],"shared":"#);
+        let shared = serde_json::to_vec(&book.shared_fens().collect::<Vec<_>>())?;
+        ensure!(input.len() + shared.len() < BYTES, ScanFailure::TooLarge);
+        input.extend(shared);
+        input.push(b'}');
+    } else {
+        input.extend_from_slice(br#","cards":["#);
+        let mut query=tx.prepare("SELECT id,fen,answers,quarantined FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2")?;
+        let mut rows = query.query((&scan.repertoire, &scan.color))?;
+        while let Some(row) = rows.next()? {
+            life.check()?;
+            let card = json!({"id":row.get::<_,String>(0)?,"fen":row.get::<_,String>(1)?,
+                "answers":serde_json::from_str::<Vec<String>>(row.get_ref(2)?.as_str()?)?,"quarantined":row.get::<_,bool>(3)?});
+            append_card(&mut input, card)?;
+        }
+        if input.last() == Some(&b',') {
+            input.pop();
+        }
+        input.extend_from_slice(b"]}");
     }
-    if input.last() == Some(&b',') {
-        input.pop();
-    }
-    input.extend_from_slice(b"]}");
     Ok(Snapshot {
         id,
         revision,
+        variant_basis,
         input: Some(input),
     })
+}
+
+fn append_card(input: &mut Vec<u8>, card: serde_json::Value) -> Result<()> {
+    let bytes = serde_json::to_vec(&card)?;
+    ensure!(
+        input.len() + bytes.len() + 2 <= BYTES,
+        ScanFailure::TooLarge
+    );
+    input.extend_from_slice(&bytes);
+    input.push(b',');
+    Ok(())
 }
 
 async fn evaluate(mut command: Command, input: Vec<u8>, life: &Lifetime) -> Result<Vec<u8>> {
@@ -202,6 +257,7 @@ fn run(
     let Snapshot {
         id,
         revision: expected,
+        variant_basis,
         input,
     } = snapshot?;
     let Some(input) = input else { return Ok(id) };
@@ -235,6 +291,13 @@ fn run(
             revision(&tx, &scan.repertoire)? == expected,
             crate::catalog::Stale
         );
+        if let (Some(variant), Some(expected)) = (&scan.variant, &variant_basis) {
+            ensure!(
+                crate::opening_variants::basis(&tx, &scan.repertoire, &scan.color, variant)?
+                    == *expected,
+                crate::catalog::Stale
+            );
+        }
         let before = tx.total_changes();
         if tx.execute(
             "INSERT OR IGNORE INTO coverage_report VALUES(?1,?2,?3,?4,?5)",
@@ -248,10 +311,17 @@ fn run(
         )? != 0
         {
             projection.insert(&tx, &id)?;
-            tx.execute(
-                "INSERT INTO coverage_rank_input VALUES(?1,?2,?3)",
-                (&id, reach, card_count),
-            )?;
+            if let (Some(variant), Some(basis)) = (&scan.variant, &variant_basis) {
+                tx.execute(
+                    "INSERT INTO coverage_variant_report VALUES(?1,?2,?3,?4)",
+                    (&id, variant, basis.lines, basis.variant),
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO coverage_rank_input VALUES(?1,?2,?3)",
+                    (&id, reach, card_count),
+                )?;
+            }
         }
         ensure!(
             tx.total_changes() - before <= 128,

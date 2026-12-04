@@ -111,6 +111,7 @@ async fn inspect(
         move |db, _| {
             let tx = db.transaction()?;
             let (scan, revision, gap) = super::selected(&tx, &report, index)?;
+            ensure!(scan.variant.is_none(), "Use the variant review for this report.");
             let board = chess::position(&gap.fen)?;
             ensure!(
                 chess::color_name(board.turn()) == scan.color,

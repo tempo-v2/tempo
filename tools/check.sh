@@ -28,6 +28,10 @@ case "${1:-develop}" in
     check_boundary job_store::tests::mate_maintenance_retry_does_not_compete_for_foreground_admission
     check_boundary jobs::tests::mate_maintenance_leaves_a_ready_window_at_saturated_tactic_allowance
     check_boundary jobs::tests::mate_maintenance_can_advance_while_opening_projection_stays_unavailable
+    check_boundary opening_variants::tests::linked_variant_keeps_shared_replies_and_cuts_only_the_replaced_branch
+    check_boundary opening_variants::tests::reaches_shared_coverage_by_transposition
+    check_boundary opening_variants::tests::queens_gambit_variant_inherits_the_london_englund_reply
+    check_boundary variant_authoring::tests::http_variant_saves_are_fenced_and_replay_without_publishing_cards
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives
     check_boundary chess::forks::tests::a_legal_defense_that_draws_the_exchange_blocks_the_payoff
     check_boundary chess::forks::tests::taking_the_last_piece_into_stalemate_is_not_a_payoff
@@ -84,7 +88,7 @@ case "${1:-develop}" in
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js study-card-actions.test.js opening-line.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js opening-variants.test.js study-card-actions.test.js opening-line.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

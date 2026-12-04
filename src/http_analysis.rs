@@ -136,3 +136,45 @@ pub(super) async fn repertoire_review_save(
 ) -> ApiResult {
     app.call(input).await
 }
+
+pub(super) async fn create_variant(
+    State(app): State<application::CreateOpeningVariant>,
+    Json(input): Json<crate::opening_variants::Create>,
+) -> ApiResult {
+    app.call(input).await
+}
+
+pub(super) async fn preview_variant(
+    State(app): State<application::PreviewVariantEdit>,
+    Json(input): Json<crate::variant_authoring::Draft>,
+) -> ApiResult {
+    app.call(input).await
+}
+
+pub(super) async fn compare_variant(
+    State(app): State<application::CompareVariantEdit>,
+    Json(input): Json<crate::variant_authoring::Draft>,
+) -> ApiResult {
+    app.call(input).await
+}
+
+pub(super) async fn save_variant(
+    State(app): State<application::SaveVariantEdit>,
+    Json(input): Json<crate::variant_authoring::Save>,
+) -> ApiResult {
+    app.call(input).await
+}
+
+pub(super) async fn list_variants(
+    State(app): State<application::ListOpeningVariants>,
+    Path((base, color)): Path<(String, String)>,
+) -> ViewResult {
+    app.call(base, color).await
+}
+
+pub(super) async fn list_variant_replacements(
+    State(app): State<application::ListVariantReplacements>,
+    Path(variant): Path<String>,
+) -> ViewResult {
+    app.call(variant).await
+}

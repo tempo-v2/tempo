@@ -74,7 +74,7 @@ pub fn read(
     let mut matched = None;
     let mut next = BTreeSet::new();
     let complete =
-        catalog::visit_game_review_routes(&snapshot, &pair.repertoire, &color, stopped, |route| {
+        catalog::visit_authored_routes(&snapshot, &pair.repertoire, &color, stopped, |route| {
             if chess::position_id(&chess::position(&route.fen)?) != root {
                 return Ok(());
             }

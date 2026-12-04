@@ -1,0 +1,632 @@
+//! Openings owns variant deltas. Coverage receives the resolved authored replies.
+use crate::{ApiError, catalog, chess};
+use anyhow::{Context, Result, ensure};
+use pgn_reader::shakmaty::{Chess, Position};
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+const LINE_LIMIT: usize = 100;
+pub(crate) const PLY_LIMIT: usize = 200;
+
+#[derive(Serialize)]
+pub struct Variant {
+    pub id: String,
+    pub name: String,
+    pub revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Basis {
+    pub replies: i64,
+    pub lines: i64,
+    pub variant: i64,
+}
+
+pub fn basis(db: &Connection, base: &str, color: &str, id: &str) -> Result<Basis> {
+    let variant = db
+        .query_row(
+            "SELECT revision FROM opening_variant WHERE id=?1 AND base=?2 AND color=?3",
+            (id, base, color),
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("This variant is unavailable for the selected repertoire.")?;
+    Ok(Basis {
+        replies: catalog::authored_reply_revision(db, base)?,
+        lines: catalog::game_review_revision(db, base, color)?,
+        variant,
+    })
+}
+
+pub fn name(db: &Connection, variant: &str) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT name FROM opening_variant WHERE id=?1",
+        [variant],
+        |row| row.get(0),
+    )?)
+}
+
+pub fn list(db: &Connection, base: &str, color: &str) -> Result<Vec<Variant>> {
+    let mut query = db.prepare(
+        "SELECT id,name,revision FROM opening_variant WHERE base=?1 AND color=?2 ORDER BY name LIMIT 128",
+    )?;
+    Ok(query
+        .query_map((base, color), |row| {
+            Ok(Variant {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                revision: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(Clone)]
+pub struct Reply {
+    pub fen: String,
+    pub movement: String,
+    pub variant: bool,
+}
+
+pub struct Book {
+    pub replies: BTreeMap<String, Reply>,
+    shared: BTreeMap<String, (std::sync::Arc<chess::Route>, usize, String)>,
+    pub quarantined: BTreeSet<String>,
+}
+
+pub fn walk(
+    route: &chess::Route,
+    mut visit: impl FnMut(&Chess, &str, usize) -> Result<bool>,
+) -> Result<()> {
+    let mut board = chess::position(&route.fen)?;
+    for (ply, raw) in route.moves.iter().enumerate() {
+        let movement = chess::parse_move(&board, raw)?;
+        if !visit(&board, &chess::uci(movement), ply)? {
+            return Ok(());
+        }
+        board.play_unchecked(movement);
+    }
+    visit(&board, "", route.moves.len())?;
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Line {
+    pub route: chess::Route,
+    pub start_at: usize,
+    pub replaces: bool,
+}
+
+fn lines(db: &Connection, id: &str) -> Result<Vec<Line>> {
+    let mut query = db.prepare(
+        "SELECT route,start_at,replaces FROM opening_variant_line WHERE variant=?1 AND archived=0 ORDER BY id LIMIT ?2",
+    )?;
+    let mut rows = query.query((id, LINE_LIMIT + 1))?;
+    let mut lines = Vec::new();
+    while let Some(row) = rows.next()? {
+        ensure!(lines.len() < LINE_LIMIT, "Variant exceeds its line limit.");
+        lines.push(Line {
+            route: serde_json::from_str(row.get_ref(0)?.as_str()?)?,
+            start_at: row.get(1)?,
+            replaces: row.get(2)?,
+        });
+    }
+    Ok(lines)
+}
+
+fn local_replies(
+    color: &str,
+    lines: &[Line],
+) -> Result<(BTreeMap<String, Reply>, BTreeSet<String>)> {
+    let mut replies: BTreeMap<String, Reply> = BTreeMap::new();
+    let mut replacements = BTreeSet::new();
+    for line in lines {
+        ensure!(
+            line.start_at < line.route.moves.len() && line.route.moves.len() <= PLY_LIMIT,
+            "Supply an alternate move or continuation of at most 200 plies."
+        );
+        walk(&line.route, |board, movement, ply| {
+            if ply == line.start_at {
+                ensure!(
+                    chess::color_name(board.turn()) == color,
+                    "Choose a move for your repertoire side."
+                );
+                if line.replaces {
+                    replacements.insert(chess::position_id(board));
+                }
+            }
+            if !movement.is_empty()
+                && ply >= line.start_at
+                && chess::color_name(board.turn()) == color
+            {
+                let position = chess::position_id(board);
+                if let Some(previous) = replies.get(&position) {
+                    ensure!(
+                        previous.movement == movement,
+                        "The variant already has a different reply here."
+                    );
+                } else {
+                    replies.insert(
+                        position,
+                        Reply {
+                            fen: chess::fen(board),
+                            movement: movement.into(),
+                            variant: true,
+                        },
+                    );
+                }
+            }
+            Ok(true)
+        })?;
+    }
+    Ok((replies, replacements))
+}
+
+pub fn resolve(
+    db: &Connection,
+    base: &str,
+    color: &str,
+    variant: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Book> {
+    resolve_lines(db, base, color, &lines(db, variant)?, stopped)
+}
+
+fn resolve_lines(
+    db: &Connection,
+    base: &str,
+    color: &str,
+    lines: &[Line],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Book> {
+    let (local, replacements) = local_replies(color, lines)?;
+    let mut candidates = BTreeMap::new();
+    let mut quarantined = BTreeSet::new();
+    let mut query = db.prepare(
+        "SELECT position_id,fen,answers,quarantined FROM current_opening_cards
+         WHERE repertoire_id=?1 AND color=?2 LIMIT 100001",
+    )?;
+    let mut rows = query.query((base, color))?;
+    for count in 0..=100_000 {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        ensure!(
+            !stopped() && count < 100_000,
+            "Base repertoire exceeds the variant scan budget."
+        );
+        let id: String = row.get(0)?;
+        let answers: Vec<String> = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+        if row.get::<_, bool>(3)? || answers.len() != 1 {
+            quarantined.insert(id);
+        } else {
+            candidates.insert(
+                id,
+                Reply {
+                    fen: row.get(1)?,
+                    movement: answers.into_iter().next().unwrap(),
+                    variant: false,
+                },
+            );
+        }
+    }
+    let mut shared = BTreeMap::new();
+    let mut replies = BTreeMap::new();
+    let mut seen_replacements = BTreeSet::new();
+    let mut retained_conflicts = BTreeSet::new();
+    let complete = catalog::visit_authored_routes(db, base, color, stopped, |route| {
+        let route = std::sync::Arc::new(route);
+        walk(&route, |board, movement, ply| {
+            let position = chess::position_id(board);
+            if replacements.contains(&position) {
+                if candidates.contains_key(&position) {
+                    seen_replacements.insert(position);
+                }
+                return Ok(false);
+            }
+            shared
+                .entry(position.clone())
+                .or_insert_with(|| (route.clone(), ply, chess::fen(board)));
+            if let Some(reply) = candidates
+                .get(&position)
+                .filter(|reply| reply.movement == movement)
+            {
+                replies.insert(position.clone(), reply.clone());
+            } else if quarantined.contains(&position) && !candidates.contains_key(&position) {
+                retained_conflicts.insert(position);
+            }
+            Ok(true)
+        })
+    })?;
+    ensure!(
+        complete,
+        "Base repertoire exceeds the variant route budget."
+    );
+    if seen_replacements != replacements {
+        let position = replacements.difference(&seen_replacements).next().unwrap();
+        let reply = &local[position];
+        anyhow::bail!(
+            "The variant replacement {} at {} has no reachable base reply. Remove it from the variant or restore the base line.",
+            reply.movement,
+            reply.fen
+        );
+    }
+    for (position, reply) in local {
+        ensure!(
+            !retained_conflicts.contains(&position),
+            "Resolve the shared conflict before adding a variant reply here."
+        );
+        if let Some(inherited) = replies.get(&position) {
+            ensure!(
+                inherited.movement == reply.movement,
+                "Keep the shared reply or explicitly override it."
+            );
+        } else {
+            replies.insert(position, reply);
+        }
+    }
+    Ok(Book {
+        replies,
+        shared,
+        quarantined: retained_conflicts,
+    })
+}
+
+#[derive(Serialize)]
+struct Replacement {
+    position: String,
+    route: chess::Route,
+    ply: usize,
+    movement: String,
+}
+
+fn replacements(db: &Connection, variant: &str) -> Result<Vec<Replacement>> {
+    let mut replacements = BTreeMap::new();
+    for line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
+        let board = chess::board_at(&line.route, line.start_at)?;
+        let position = chess::position_id(&board);
+        let movement = pgn_reader::SanPlus::from_move(
+            board.clone(),
+            chess::parse_move(&board, &line.route.moves[line.start_at])?,
+        )
+        .to_string();
+        replacements.entry(position.clone()).or_insert(Replacement {
+            position,
+            movement,
+            ply: line.start_at,
+            route: line.route,
+        });
+    }
+    Ok(replacements.into_values().collect())
+}
+
+pub async fn list_replacements(database: std::path::PathBuf, variant: String) -> crate::ViewResult {
+    crate::optional_read::read(
+        crate::optional_read::Reader::Coverage,
+        database,
+        move |db| Ok(serde_json::json!({"replacements":replacements(db,&variant)?})),
+    )
+    .await
+    .map(crate::application::json_view)
+    .map_err(ApiError)
+}
+
+pub fn removal(db: &Connection, variant: &str, target: &str) -> Result<Vec<String>> {
+    let mut moves = BTreeMap::new();
+    for replacement in replacements(db, variant)? {
+        let board = chess::board_at(&replacement.route, replacement.ply)?;
+        let movement = chess::parse_move(&board, &replacement.route.moves[replacement.ply])?;
+        moves.insert(replacement.position, chess::uci(movement));
+    }
+    ensure!(
+        moves.contains_key(target),
+        "This replacement is no longer saved."
+    );
+    let mut query = db.prepare(
+        "SELECT id,route,start_at FROM opening_variant_line WHERE variant=?1 AND archived=0 LIMIT ?2"
+    )?;
+    let mut rows = query.query((variant, LINE_LIMIT + 1))?;
+    let mut removed = Vec::new();
+    for count in 0..=LINE_LIMIT {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        ensure!(count < LINE_LIMIT, "Variant exceeds its line limit.");
+        let route: chess::Route = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        let start_at: usize = row.get(2)?;
+        let mut owner = None;
+        walk(&route, |board, movement, ply| {
+            if ply > start_at {
+                return Ok(false);
+            }
+            let position = chess::position_id(board);
+            if moves.get(&position).is_some_and(|saved| saved == movement) {
+                owner = Some(position);
+            }
+            Ok(true)
+        })?;
+        if owner.as_deref() == Some(target) {
+            removed.push(row.get(0)?);
+        }
+    }
+    Ok(removed)
+}
+
+pub fn archive_lines(db: &Connection, variant: &str, selected: &[String]) -> Result<()> {
+    let changed = db.execute(
+        "UPDATE opening_variant_line SET archived=1 WHERE variant=?1 AND archived=0
+         AND id IN (SELECT value FROM json_each(?2))",
+        (variant, serde_json::to_string(selected)?),
+    )?;
+    ensure!(changed == selected.len(), catalog::Stale);
+    db.execute(
+        "UPDATE opening_variant SET revision=revision+1 WHERE id=?1",
+        [variant],
+    )?;
+    Ok(())
+}
+pub fn validate_line(
+    db: &Connection,
+    base: &str,
+    color: &str,
+    variant: &str,
+    line: &Line,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
+    let mut current = lines(db, variant)?;
+    ensure!(
+        current.len() < LINE_LIMIT,
+        "Variant reaches its line limit."
+    );
+    current.push(line.clone());
+    resolve_lines(db, base, color, &current, stopped)?;
+    Ok(())
+}
+
+pub fn insert_line(db: &Connection, variant: &str, line: &Line) -> Result<()> {
+    let encoded = serde_json::to_string(&line.route)?;
+    let id = chess::id(&[
+        "variant-line-v1",
+        &encoded,
+        &line.start_at.to_string(),
+        &line.replaces.to_string(),
+    ]);
+    if db.execute(
+        "INSERT INTO opening_variant_line(variant,id,route,start_at,replaces) VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(variant,id) DO UPDATE SET archived=0 WHERE archived=1",
+        (variant, id, encoded, line.start_at, line.replaces),
+    )? != 0
+    {
+        db.execute(
+            "UPDATE opening_variant SET revision=revision+1 WHERE id=?1",
+            [variant],
+        )?;
+    }
+    Ok(())
+}
+
+impl Book {
+    pub fn shared_fens(&self) -> impl Iterator<Item = &str> {
+        self.shared.values().map(|(_, _, fen)| fen.as_str())
+    }
+
+    pub fn shared_fen(&self, position: &str) -> Option<&str> {
+        self.shared.get(position).map(|(_, _, fen)| fen.as_str())
+    }
+    /// Follow the effective replies and maintain a base-authored witness through
+    /// any transposition back into the shared repertoire.
+    pub fn base_witness(&self, route: &chess::Route, color: &str) -> Result<Option<chess::Route>> {
+        let mut witness = None;
+        walk(route, |board, movement, _| {
+            let position = chess::position_id(board);
+            if let Some((shared, ply, _)) = self.shared.get(&position) {
+                witness = Some(chess::Route {
+                    fen: shared.fen.clone(),
+                    moves: shared.moves[..*ply].to_vec(),
+                });
+            }
+            if !movement.is_empty() {
+                if chess::color_name(board.turn()) == color {
+                    if let Some(reply) = self.replies.get(&position) {
+                        ensure!(
+                            reply.movement == movement,
+                            "The starting line uses a different repertoire reply here."
+                        );
+                        if reply.variant {
+                            witness = None;
+                        }
+                    }
+                }
+                if let Some(witness) = &mut witness {
+                    witness.moves.push(movement.into());
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(witness)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Create {
+    base: String,
+    color: String,
+    name: String,
+}
+
+pub async fn create(writer: crate::writer::Writer, input: Create) -> crate::ApiResult {
+    let name = catalog::name(&input.name).map_err(ApiError)?.to_owned();
+    let id = chess::id(&["opening-variant-v1", &input.base, &input.color, &name]);
+    writer.foreground(move |db| {
+        catalog::existing_repertoire(db, &input.base, &input.color)?;
+        db.execute(
+            "INSERT OR IGNORE INTO opening_variant(id,base,color,name)
+             SELECT ?1,?2,?3,?4 WHERE (SELECT count(*) FROM opening_variant WHERE base=?2 AND color=?3)<128",
+            (&id, &input.base, &input.color, &name),
+        )?;
+        let revision = basis(db, &input.base, &input.color, &id)?.variant;
+        Ok(serde_json::json!({"id":id,"name":name,"revision":revision}))
+    }).await.map(axum::Json).map_err(crate::ApiError)
+}
+
+pub async fn load(database: std::path::PathBuf, base: String, color: String) -> crate::ViewResult {
+    crate::optional_read::read(
+        crate::optional_read::Reader::Coverage,
+        database,
+        move |db| Ok(serde_json::json!({"variants":list(db,&base,&color)?})),
+    )
+    .await
+    .map(crate::application::json_view)
+    .map_err(crate::ApiError)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+
+    fn route(pgn: &str) -> Result<chess::Route> {
+        Ok(chess::parse_gap_pgn(pgn)?.main)
+    }
+
+    fn save_base(db: &Connection, base: Option<&str>, pgn: &str) -> Result<String> {
+        catalog::save_opening(
+            db,
+            &catalog::OpeningInput {
+                name: "Italian".into(),
+                color: "white".into(),
+                route: route(pgn)?,
+                start_at: 0,
+            },
+            base,
+        )
+    }
+
+    fn canonical(pgn: &str) -> Result<String> {
+        let route = route(pgn)?;
+        Ok(chess::position_id(&chess::board_at(
+            &route,
+            route.moves.len(),
+        )?))
+    }
+
+    #[test]
+    fn linked_variant_keeps_shared_replies_and_cuts_only_the_replaced_branch() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("variants.sqlite");
+        let db = Database::predecessor(&path, 64)?;
+        let base = save_base(&db, None, "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3")?;
+        save_base(&db, Some(&base), "1. e4 e5 2. Nf3 d6 3. d4")?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let db = Database::open(&path)?;
+        db.execute(
+            "INSERT INTO opening_variant(id,base,color,name) VALUES('ruy',?1,'white','Ruy Lopez')",
+            [&base],
+        )?;
+        let line = Line {
+            route: route("1. e4 e5 2. Nf3 Nc6 3. Bb5")?,
+            start_at: 4,
+            replaces: true,
+        };
+        let before = db.total_changes();
+        validate_line(&db, &base, "white", "ruy", &line, &|| false)?;
+        insert_line(&db, "ruy", &line)?;
+        assert_eq!(db.total_changes() - before, 2);
+        let book = resolve(&db, &base, "white", "ruy", &|| false)?;
+        let fork = canonical("1. e4 e5 2. Nf3 Nc6")?;
+        assert_eq!(book.replies[&fork].movement, "f1b5");
+        assert!(book.replies[&fork].variant);
+        let italian = catalog::current_opening_reply(&db, &base, &fork)?.unwrap();
+        assert_eq!(italian.answers, r#"["f1c4"]"#);
+        assert!(
+            !book
+                .replies
+                .contains_key(&canonical("1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6")?)
+        );
+        let philidor = canonical("1. e4 e5 2. Nf3 d6")?;
+        assert_eq!(book.replies[&philidor].movement, "d2d4");
+        assert!(!book.replies[&philidor].variant);
+        assert!(
+            book.base_witness(&route("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6")?, "white")?
+                .is_none()
+        );
+        assert!(
+            book.base_witness(&route("1. e4 e5 2. Nf3 d6 3. d4 exd4")?, "white")?
+                .is_some()
+        );
+        let prior = basis(&db, &base, "white", "ruy")?;
+        save_base(&db, Some(&base), "1. e4 e5 2. Nf3 d6 3. d4 exd4 4. Nxd4")?;
+        assert_ne!(basis(&db, &base, "white", "ruy")?, prior);
+        let refreshed = resolve(&db, &base, "white", "ruy", &|| false)?;
+        assert_eq!(
+            refreshed.replies[&canonical("1. e4 e5 2. Nf3 d6 3. d4 exd4")?].movement,
+            "f3d4"
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "quick_check", |row| row.get::<_, String>(0))?,
+            "ok"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queens_gambit_variant_inherits_the_london_englund_reply() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Database::init(&root.path().join("englund.sqlite"))?;
+        let base = save_base(&db, None, "1. d4 d5 2. Bf4")?;
+        save_base(&db, Some(&base), "1. d4 e5 2. dxe5")?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('qg',?1,'white','Queen''s Gambit')", [&base])?;
+        let line = Line {
+            route: route("1. d4 d5 2. c4")?,
+            start_at: 2,
+            replaces: true,
+        };
+        validate_line(&db, &base, "white", "qg", &line, &|| false)?;
+        insert_line(&db, "qg", &line)?;
+        let book = resolve(&db, &base, "white", "qg", &|| false)?;
+        assert_eq!(book.replies[&canonical("1. d4 d5")?].movement, "c2c4");
+        let englund = &book.replies[&canonical("1. d4 e5")?];
+        assert_eq!(englund.movement, "d4e5");
+        assert!(!englund.variant);
+        Ok(())
+    }
+
+    #[test]
+    fn reaches_shared_coverage_by_transposition() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Database::init(&root.path().join("transpositions.sqlite"))?;
+        let base = save_base(&db, None, "1. Nf3 d5 2. g3 c5 3. Bg2")?;
+        save_base(&db, Some(&base), "1. Nf3 c5 2. c4 Nc6 3. Nc3")?;
+        db.execute(
+            "INSERT INTO opening_variant(id,base,color,name) VALUES('v',?1,'white','Variant')",
+            [&base],
+        )?;
+        let line = Line {
+            route: route("1. Nf3 c5 2. g3 d5")?,
+            start_at: 2,
+            replaces: true,
+        };
+        validate_line(&db, &base, "white", "v", &line, &|| false)?;
+        insert_line(&db, "v", &line)?;
+        let book = resolve(&db, &base, "white", "v", &|| false)?;
+        let position = canonical("1. Nf3 c5 2. g3 d5")?;
+        assert_eq!(book.replies[&position].movement, "f1g2");
+        let witness = book.base_witness(&line.route, "white")?.unwrap();
+        assert_eq!(witness, route("1. Nf3 d5 2. g3 c5")?);
+        let independent = Line {
+            route: route("1. Nf3 c5 2. g3 d5 3. d3")?,
+            start_at: 4,
+            replaces: true,
+        };
+        validate_line(&db, &base, "white", "v", &independent, &|| false)?;
+        insert_line(&db, "v", &independent)?;
+        let removed = removal(&db, "v", &canonical("1. Nf3 c5")?)?;
+        assert_eq!(removed.len(), 1);
+        archive_lines(&db, "v", &removed)?;
+        let book = resolve(&db, &base, "white", "v", &|| false)?;
+        assert_eq!(book.replies[&position].movement, "d2d3");
+        Ok(())
+    }
+}
