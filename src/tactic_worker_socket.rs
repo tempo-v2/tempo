@@ -206,6 +206,12 @@ fn uncommitted_submit(error: anyhow::Error, deadline: Instant) -> Result<Value> 
     })?)
 }
 
+fn committed_submit(outcome: String) -> Result<Value> {
+    Ok(serde_json::to_value(wire::SubmitReply::Ok {
+        outcome: serde_json::from_value(Value::String(outcome))?,
+    })?)
+}
+
 fn dispatch(
     request: Request,
     database: &Path,
@@ -234,22 +240,26 @@ fn dispatch(
             let Ok(evidence) = serde_json::from_value(evidence) else {
                 return Ok(serde_json::to_value(wire::SubmitReply::InvalidEvidence)?);
             };
-            let prepared = {
+            let preparation = (|| {
                 let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
                 db.progress_handler(100, Some(move || Instant::now() >= deadline));
                 let snapshot = db.unchecked_transaction()?;
-                match capture_publication::prepare_submission(
+                capture_publication::prepare_submission(
                     &snapshot, &work, &evidence, &followups, deadline,
-                ) {
-                    Ok(prepared) => prepared,
-                    Err(error) => return uncommitted_submit(error, deadline),
+                )
+            })();
+            let prepared = match preparation {
+                Ok(Some(capture_publication::PreparedMaterial::Committed(outcome))) => {
+                    return committed_submit(outcome);
                 }
+                Ok(Some(capture_publication::PreparedMaterial::NeedPosition(fen))) => {
+                    return Ok(serde_json::to_value(wire::SubmitReply::NeedPosition {
+                        fen,
+                    })?);
+                }
+                Ok(prepared) => prepared,
+                Err(error) => return uncommitted_submit(error, deadline),
             };
-            if let Some(capture_publication::PreparedMaterial::NeedPosition(fen)) = prepared {
-                return Ok(serde_json::to_value(wire::SubmitReply::NeedPosition {
-                    fen,
-                })?);
-            }
             let admission = writer.submit_before(true, deadline, None, move |db| {
                 capture_publication::submit_prepared(db, &work, &evidence, prepared, deadline)
             })?;
@@ -259,9 +269,7 @@ fn dispatch(
                 }
                 result => result?,
             };
-            Ok(serde_json::to_value(wire::SubmitReply::Ok {
-                outcome: serde_json::from_value(json!(outcome))?,
-            })?)
+            committed_submit(outcome)
         }
         Request::Retry { work, error } => {
             let admission = writer.submit_before(true, deadline, None, move |db| {
@@ -270,5 +278,46 @@ fn dispatch(
             tokio::runtime::Handle::current().block_on(admission.wait())?;
             Ok(json!({"status":"ok"}))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tactic_socket_unopenable_preparation_is_a_definite_rejection() -> Result<()> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let (mut client, server) = UnixStream::pair()?;
+        let writer = Writer::start(rusqlite::Connection::open_in_memory()?, None)?;
+        let (_shutdown, mut stop) = watch::channel(false);
+        let submit = Request::Submit {
+            work: wire::Work {
+                kind: wire::FindingKind::Fork,
+                game: "finding".into(),
+                ply: 0,
+                token: "version".into(),
+                fen: "position".into(),
+                depth: 10,
+            },
+            evidence: json!({"status":"terminal"}),
+            followups: vec![],
+        };
+        let (handled, reply) = tokio::join!(
+            handle(
+                server,
+                dir.path().join("missing-db"),
+                writer,
+                false,
+                &mut stop
+            ),
+            async {
+                wire::send(&mut client, &submit).await?;
+                wire::read::<Value>(&mut client).await
+            }
+        );
+        handled?;
+        assert_eq!(reply?, json!({"status":"retry","error":"protocol"}));
+        Ok(())
     }
 }

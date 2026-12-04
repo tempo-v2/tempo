@@ -280,6 +280,7 @@ fn record_retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> 
 }
 
 pub(crate) enum PreparedMaterial {
+    Committed(String),
     MateTakesPrecedence,
     HangingPieceTakesPrecedence,
     NeedPosition(String),
@@ -300,8 +301,8 @@ pub(crate) fn prepare_submission(
 ) -> Result<Option<PreparedMaterial>> {
     ensure!(Instant::now() < deadline, Unavailable);
     let candidate = addressed(db, work)?;
-    if candidate.result.is_some() {
-        return Ok(None);
+    if let Some(outcome) = candidate.result {
+        return Ok(Some(PreparedMaterial::Committed(outcome)));
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
@@ -554,7 +555,10 @@ fn publish(
                                 PreparedMaterial::Unproved
                                 | PreparedMaterial::HangingPieceTakesPrecedence => "kept",
                                 PreparedMaterial::MateTakesPrecedence => unreachable!(),
-                                PreparedMaterial::NeedPosition(_) => return Err(StaleWork.into()),
+                                PreparedMaterial::Committed(_)
+                                | PreparedMaterial::NeedPosition(_) => {
+                                    return Err(StaleWork.into());
+                                }
                                 PreparedMaterial::Lesson {
                                     solution,
                                     label,
@@ -686,7 +690,9 @@ fn finish_fork_recheck(
             )?;
             "published"
         }
-        Some(PreparedMaterial::NeedPosition(_)) => return Err(StaleWork.into()),
+        Some(PreparedMaterial::Committed(_) | PreparedMaterial::NeedPosition(_)) => {
+            return Err(StaleWork.into());
+        }
         Some(
             PreparedMaterial::Unproved
             | PreparedMaterial::MateTakesPrecedence
@@ -1310,10 +1316,12 @@ mod tests {
         })
         .await??;
         let before = locker.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
+        let lock = locker.transaction_with_behavior(Immediate)?;
         assert_eq!(
-            request(submit()).await?,
+            timeout(Duration::from_secs(1), request(submit())).await??,
             json!({"status":"ok","outcome":"narrowed"})
         );
+        lock.rollback()?;
         assert_eq!(
             locker.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?,
             before
