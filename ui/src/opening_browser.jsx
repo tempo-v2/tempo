@@ -159,6 +159,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const shown = useMemo(() => moveHistory.slice(0, ply), [moveHistory, ply]);
   const route = useMemo(() => ({ fen: rootFen, moves: shown }), [shown]);
   const game = useMemo(() => position(route), [route]);
+  const legalMoves = useMemo(() => game.moves({ verbose: true }).map(move => move.lan), [game]);
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
   // Keep the first departure of the original entry visible while rewinding it.
   const queryMoves = analysis ? shown : entered;
@@ -173,6 +174,9 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const choices = [...catalogChoices.current.values()];
   const orientation = (selected?.color ?? "white") === (flipped ? "black" : "white") ? "white" : "black";
   const departureMove = !analysis && departed ? history[matched] : null;
+  const gameMove = analysis?.lastGameMove;
+  const canTryGameMove = gameMove && ply === gameMove.ply &&
+    shown.every((move, index) => move === entered[index]) && legalMoves.includes(gameMove.uci);
   const learnerDeparture = departureMove?.color === selected?.color[0] && Boolean(departureMove);
   const possibleReplacement = Boolean(departed && chosen?.next.length &&
     history[matched]?.color === selected?.color[0]);
@@ -196,7 +200,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
 
   function enter(move) {
-    if (ply >= MAX_PLIES) return;
+    if (ply >= MAX_PLIES || !legalMoves.includes(move)) return;
     const board = position(route);
     const played = play(board, move);
     sounds.play(moveCue(played, board));
@@ -256,7 +260,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     <div className="split">
       <div>
         <ChessBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
-          legal={ply < MAX_PLIES ? game.moves({ verbose: true }).map(move => move.lan) : []}
+          legal={ply < MAX_PLIES ? legalMoves : []}
           lastMove={ply ? [history[ply - 1].from, history[ply - 1].to] : undefined}
           onMove={enter} onRejectedMove={() => sounds.play("illegal")} promotionTarget={promotionTarget} />
         <div ref={setPromotionTarget} />
@@ -328,8 +332,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </>}
         {analysis && <>
           <div className="controls">
-            {analysis.lastGameMove?.ply === ply && <button type="button" onClick={() => enter(analysis.lastGameMove.uci)}>
-              Try your game move · {analysis.lastGameMove.san}
+            {canTryGameMove && <button type="button" onClick={() => enter(gameMove.uci)}>
+              Try your game move · {gameMove.san}
             </button>}
             <button className="primary" type="button" disabled={noNewMove || Boolean(onResumeDraft || continuation)}
               onClick={draft}>{possibleReplacement ? "Save line and review reply replacement" : "Add to repertoire"}</button>
