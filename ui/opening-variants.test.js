@@ -7,14 +7,14 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
-async function componentModule() {
+async function componentModule(source = 'export * from "./src/opening_variants.jsx";') {
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
-    entryPoints: ["src/opening_variants.jsx"],
+    stdin: { contents: source, resolveDir: fileURLToPath(new URL(".", import.meta.url)) },
     bundle: true,
     platform: "node",
     format: "cjs",
-    external: ["react"],
+    external: ["react", "react-dom"],
     write: false,
   });
   const module = { exports: {} };
@@ -434,5 +434,138 @@ test("variant Create binds the active dataset and ignores late acceptance after 
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     delete globalThis.document;
     delete globalThis.window;
+  }
+});
+
+test("an unresolved variant Save leaves mounted base Coverage navigation and review available", async t => {
+  const { Gaps, Notifications } = await componentModule(`
+    export { Gaps } from "./src/gaps.jsx";
+    export { Notifications } from "./src/notifications.jsx";
+  `);
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const globals = {
+    window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  Object.assign(globalThis, globals);
+  const storage = "tempo-lean-gap-draft-v1";
+  const pendingKey = "tempo-lean-variant-save-v1:A";
+  const draft = { address: { kind: "gap", report: "variant-report", gap: 0 }, pgn: "1. e4" };
+  const pending = {
+    command: "unresolved",
+    draft,
+    expected: { command: "unresolved", dataset: "A", address: draft.address, draft: "digest", destination: "variant" },
+  };
+  const values = new Map([
+    [storage, JSON.stringify({ book: "italian/white", variant: "ruy", report: "variant-report", index: 0 })],
+    [pendingKey, JSON.stringify(pending)],
+  ]);
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  } });
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+    locks: { request: async (_, callback) => callback() },
+  } });
+  const requests = [];
+  const startingFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+  const gapFen = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
+  const report = (id, repertoire, variant) => ({
+    id, scan: { repertoire, color: "white", variant, through: 10, route: { fen: startingFen, moves: [] } },
+    model: "Test", authored: 0, ended: 0, unresolved: 1, conflict: 0, stale: false,
+    total: 1, gaps: [{ fen: gapFen, moves: ["e2e4", "e7e5"], probability: 1 }],
+  });
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const body = request?.body ? JSON.parse(request.body) : null;
+    requests.push({ path, body });
+    switch (path) {
+      case "/api/context": return Response.json({ dataset: "A" });
+      case "/api/openings/repertoires":
+        return Response.json([
+          { id: "italian", color: "white", example_line: "Italian", name_revision: 1 },
+          { id: "french", color: "white", example_line: "French", name_revision: 1 },
+        ]);
+      case "/api/coverage/variants/italian/white": return Response.json({ variants: [{ id: "ruy", name: "Ruy" }] });
+      case "/api/coverage/variants/french/white":
+        return Response.json({ variants: [{ id: "french-variant", name: "French variant" }] });
+      case "/api/coverage/variants/french-variant":
+        return Response.json({ replacements: [{ position: "pos", movement: "e4", route: { moves: [] }, ply: 0 }] });
+      case "/api/coverage/variant-report/gaps": return Response.json(report("variant-report", "italian", "ruy"));
+      case "/api/coverage/base-report/gaps": return Response.json(report("base-report", "french", null));
+      case "/api/coverage/base-report/studied": return Response.json({ id: "base-report", studied: 0 });
+      case "/api/coverage/variants/save": return Response.json({ error: "Writer unavailable" }, { status: 503 });
+      case "/api/coverage/variants/preview":
+        return Response.json({ ...pending.expected, command: "second-save", address: body.address, variant_name: "Ruy", removes: 1 });
+      case "/api/coverage": return Response.json({ id: "base-report" });
+      case "/api/coverage/gaps/review": return Response.json({ report: body.report, gap: body.gap, status: "unavailable" });
+      default: assert.fail("unexpected request " + path);
+    }
+  });
+  const root = createRoot(document.querySelector("main"));
+  const button = title => [...document.querySelectorAll("button")].find(element => element.textContent.trim() === title);
+  const click = async title => act(async () => {
+    const element = button(title);
+    assert.ok(element && !element.disabled && !element.closest("fieldset[disabled]"), title);
+    element.click();
+  });
+
+  try {
+    await act(async () => root.render(createElement(Notifications, null, createElement(Gaps))));
+    await click("Retry same variant save");
+    assert.match(document.body.textContent, /Writer unavailable/);
+    assert.deepEqual(JSON.parse(values.get(pendingKey)), pending);
+    assert.deepEqual(requests.filter(request => request.path === "/api/coverage/variants/save"), [
+      { path: "/api/coverage/variants/save", body: { draft, command: "unresolved", dataset: "A" } },
+    ]);
+    await click("Preview");
+    assert.equal(button("Save to Ruy").disabled, true, "only conflicting variant Save is blocked");
+
+    const repertoire = document.querySelector('option[value="french/white"]').closest("select");
+    assert.equal(repertoire.disabled, false);
+    await act(async () => {
+      repertoire.querySelector('option[value="french/white"]').selected = true;
+      repertoire.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await click("Scan repertoire");
+    assert.ok(requests.some(({ path, body }) => path === "/api/coverage" && body.repertoire === "french" && !body.variant));
+    assert.match(document.querySelector("h3").textContent, /French/);
+    await click("Work on next gap");
+    assert.ok(requests.some(({ path, body }) => path === "/api/coverage/gaps/review" && body.report === "base-report"));
+    assert.equal(button("Retry review").disabled, false);
+    assert.deepEqual(JSON.parse(values.get(pendingKey)), pending);
+
+    const baseCommand = { command: "base-apply", report: "base-report" };
+    await act(async () => {
+      const key = storage + ".apply";
+      values.set(key, JSON.stringify(baseCommand));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: key });
+      window.dispatchEvent(event);
+    });
+    assert.equal(button("Scan repertoire").disabled, true, "base journal keeps its original controls fenced");
+    const variant = document.querySelector('option[value="french-variant"]').closest("select");
+    assert.equal(variant.disabled, false);
+    assert.equal(variant.closest("fieldset").hasAttribute("disabled"), false);
+    await act(async () => {
+      variant.querySelector('option[value="french-variant"]').selected = true;
+      variant.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await click("Edit variant");
+    await click("Review removal");
+    assert.ok(requests.some(({ path, body }) => path === "/api/coverage/variants/preview" && body.address.kind === "remove"));
+    assert.equal(button("Confirm removal").disabled, true, "another variant mutation remains fenced");
+    assert.deepEqual(JSON.parse(values.get(storage + ".apply")), baseCommand);
+    assert.deepEqual(JSON.parse(values.get(pendingKey)), pending);
+  } finally {
+    await act(async () => root.unmount());
+    for (const key of [...Object.keys(globals), "localStorage", "navigator"]) {
+      if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
+      else delete globalThis[key];
+    }
   }
 });

@@ -250,7 +250,7 @@ function evaluation(score) {
   return (score.white > 0 ? "+" : "") + (score.white / 100).toFixed(2);
 }
 
-export function VariantEditor({ override, gap, initial = "", disabled, dataset, save, baseName, variantName }) {
+export function VariantEditor({ override, gap, initial = "", disabled, dataset, save, saveBlocked, baseName, variantName }) {
   const [pgn, setPgn] = useState(initial);
   const [ply, setPly] = useState("");
   const [preview, setPreview] = useState(null);
@@ -347,7 +347,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
     {preview?.comparison && <button type="button" disabled={comparisonBlocked || comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
     {comparison?.pending && <p role="status">Comparing with Stockfish…</p>}
     {comparison?.error && <p role="status">{comparison.error}</p>}
-    {preview && <button type="button" disabled={dataset !== preview.expected.dataset} onClick={() => { clearComparison(); save({ draft, command: preview.command, expected: preview.expected }); }}>
+    {preview && <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => { clearComparison(); save({ draft, command: preview.command, expected: preview.expected }); }}>
       Save to {destination}{preview.destination === "base" ? " · shared by its variants" : ""}
     </button>}
     {engine && (engine.status === "evaluated"
@@ -359,7 +359,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
   </fieldset>;
 }
 
-export function VariantReplacements({ address, disabled, dataset, save }) {
+export function VariantReplacements({ address, disabled, dataset, save, saveBlocked }) {
   const [rows, setRows] = useState([]);
   const [preview, setPreview] = useState(null);
   const [error, setError] = useState("");
@@ -417,7 +417,7 @@ export function VariantReplacements({ address, disabled, dataset, save }) {
     {preview && <>
       <p>Remove the replacement and {preview.removes} saved variant {preview.removes === 1 ? "line" : "lines"}?</p>
       <button type="button" onClick={() => setPreview(null)}>Cancel</button>
-      <button type="button" disabled={dataset !== preview.expected.dataset} onClick={() => save({ draft: preview.draft, command: preview.command, expected: preview.expected })}>Confirm removal</button>
+      <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => save({ draft: preview.draft, command: preview.command, expected: preview.expected })}>Confirm removal</button>
     </>}
     {error && <p role="alert">{error}</p>}
     {listError && <><p role="alert">{listError}</p>

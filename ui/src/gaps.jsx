@@ -568,7 +568,8 @@ export function Gaps() {
   }
   const isPending = command => command === draft.pending?.command || command === draft.applyCommand?.command;
   const busy = !!work && (work.command ? isPending(work.command) : work.view === viewIdentity(draft));
-  const locked = busy || !!draft.pending || !!draft.applyCommand || !!variantSave.pending;
+  const locked = busy || !!draft.pending || !!draft.applyCommand;
+  const variantSaveBlocked = variantSave.saving || !!variantSave.pending;
   const staged = gap && report ? stagedLead(report, gap, gapIndex, draft) : null;
   const edit={report:report?.id,gap:draft.index,pgn:draft.pgn??"",
     ...(stagedFor(report, gapIndex, draft) ? { anchor: "recorded_lead_in" } : {})};
@@ -664,30 +665,30 @@ export function Gaps() {
     gapHeading.current.scrollIntoView({ block: "start" });
   }, [reviewStart, hasGap]);
   return <section><h2>Repertoire gaps</h2>
-    <fieldset disabled={locked}><label>Repertoire <select value={book ? repertoireKey(book) : ""} onChange={e=>{setShowOverride(false);update({book:e.target.value,variant:""});}}>
+    <fieldset><label>Repertoire <select disabled={locked} value={book ? repertoireKey(book) : ""} onChange={e=>{setShowOverride(false);update({book:e.target.value,variant:""});}}>
       {!book && <option value="" disabled>Select a repertoire</option>}
       {books.map(b=><option key={repertoireKey(b)} value={repertoireKey(b)}>{b.example_line} ({b.color})</option>)}</select></label>
       {picker.error && <p role="alert">{picker.error.message}</p>}
-      {(picker.error || picker.more) && <button type="button" disabled={picker.busy}
+      {(picker.error || picker.more) && <button type="button" disabled={locked || picker.busy}
         onClick={() => picker.load(picker.error?.append ?? true)}>
         {picker.error ? "Retry loading repertoires" : "Load more repertoires"}
       </button>}
-      {pickerLookupFailed && <button type="button" onClick={() => setPickerLookupRetry(count => count + 1)}>
+      {pickerLookupFailed && <button type="button" disabled={locked} onClick={() => setPickerLookupRetry(count => count + 1)}>
         Retry saved repertoire lookup
       </button>}
-      {book && <VariantPicker dataset={variantSave.dataset} retryContext={variantSave.retryContext} key={repertoireKey(book)} book={book} variant={draft.variant} disabled={locked}
+      {book && <VariantPicker dataset={variantSave.dataset} retryContext={variantSave.retryContext} key={repertoireKey(book)} book={book} variant={draft.variant}
         onSelect={variant => {setShowOverride(false);update({variant});}} />}
       {book && draft.variant && <button type="button" onClick={() => setShowOverride(value => !value)}>
         {showOverride ? "Close variant editor" : "Edit variant"}
       </button>}
-      <label>Starting line (PGN) <input placeholder="1. e4 e5 2. Nf3 Nc6 3. Bc4" value={draft.line??""} onChange={e=>update({line:e.target.value})}/></label>
-      <label>Through my move <input type="number" min="1" max="100" value={draft.through??10} onChange={e=>update({through:e.target.value})}/></label>
-      <button disabled={!book} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>
+      <label>Starting line (PGN) <input disabled={locked} placeholder="1. e4 e5 2. Nf3 Nc6 3. Bc4" value={draft.line??""} onChange={e=>update({line:e.target.value})}/></label>
+      <label>Through my move <input disabled={locked} type="number" min="1" max="100" value={draft.through??10} onChange={e=>update({through:e.target.value})}/></label>
+      <button disabled={locked || !book} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>
     {showOverride && book && draft.variant && <React.Fragment key={draft.variant + ":" + variantEditRevision}>
       <VariantReplacements address={{ base:book.id,color:book.color,variant:draft.variant }}
-        disabled={locked} dataset={variantSave.dataset} save={variantSave.save} />
+        saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={variantSave.save} />
       <VariantEditor override={{ base:book.id,color:book.color,variant:draft.variant }} baseName={book.example_line}
-        variantName="variant" disabled={locked} dataset={variantSave.dataset} save={variantSave.save} />
+        variantName="variant" saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={variantSave.save} />
     </React.Fragment>}
     {variantSave.pending && <button type="button" disabled={variantSave.saving}
       onClick={() => variantSave.save(variantSave.pending)}>Retry same variant save</button>}
@@ -714,7 +715,7 @@ export function Gaps() {
         <p>{lead(report,gap).text}</p>
         <a href={lead(report,gap).url} target="_blank" rel="noreferrer">Open line in Lichess</a>
         <VariantEditor key={report.id + ":" + gapIndex} gap={{report:report.id,gap:gapIndex}}
-          initial={lead(report,gap).pgn.replace(/\*\s*$/, "").trimEnd()} disabled={blocked}
+          initial={lead(report,gap).pgn.replace(/\*\s*$/, "").trimEnd()} disabled={report.stale} saveBlocked={variantSaveBlocked}
           baseName={reportBook?.example_line ?? "base repertoire"} variantName={report.variant_name ?? "variant"}
           dataset={variantSave.dataset} save={variantSave.save} />
       </section>}
