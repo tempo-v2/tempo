@@ -2213,8 +2213,9 @@ mod tests {
                 let first = evans_next(&mut db, now)?;
                 assert_eq!(first["opening"]["prompts"], 4);
                 let action = json!({"kind":"play","movement":"e7e5"});
-                let receipt =
-                    opening_command_at(&mut db, evans_command(&first, action.clone())?, now)?;
+                let receipt = db::Database::with_opening_receipt_fixture(&mut db, |db| {
+                    opening_command_at(db, evans_command(&first, action.clone())?, now)
+                })?;
                 Some((first, action, receipt, evans_next(&mut db, now)?))
             } else {
                 None
@@ -2481,7 +2482,9 @@ mod tests {
         tx.commit()?;
         let answer = json!({"dataset":issued["dataset"], "run":issued["opening"]["run"],
             "revision":issued["opening"]["revision"], "action":{"kind":"play","movement":"e2e4"}});
-        let seen = opening_command_at(&mut db, serde_json::from_value(answer.clone())?, now)?;
+        let seen = db::Database::with_opening_receipt_fixture(&mut db, |db| {
+            opening_command_at(db, serde_json::from_value(answer.clone())?, now)
+        })?;
         assert_eq!(seen["view"]["opening"]["feedback"]["rating"], "Good");
         let day = daily_store::day_at(now)?;
         db.execute(

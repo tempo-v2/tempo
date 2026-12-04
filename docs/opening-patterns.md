@@ -33,6 +33,10 @@ The prepared evidence and cursors are rebuildable metadata in schema 66.
 Games freshness tracks archive membership, canonical play, learner side,
 the displayed opponent label, applicable chronology and provider. A source
 URL, game round or other unused import metadata leaves prepared evidence current.
+Study freshness tracks accepted graded plays in the selected repertoire and
+color. The existing Study receipt records that scope on acceptance. Migration
+captures a fixed legacy receipt boundary and preparation verifies those older
+receipts in bounded pages. New pages use the accepted play scope index.
 Preparation is an explicit, coalesced command for one dataset, repertoire, and
 color. It has one physical worker, four admitted scopes, and a 60-second
 deadline including queue waits. Each scoped turn reads at most 16 archived games

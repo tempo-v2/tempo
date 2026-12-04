@@ -73,6 +73,7 @@ impl Fixture {
             CREATE TABLE opening_line_run(id INTEGER PRIMARY KEY) STRICT;
             CREATE TABLE opening_line_receipt(run INTEGER,revision INTEGER,action TEXT,reply TEXT) STRICT;")?;
         db.execute_batch(include_str!("../opening_session.sql"))?;
+        db.execute_batch(include_str!("../opening_study_play.sql"))?;
         db.execute_batch(
             "ALTER TABLE opening_session_run ADD COLUMN issued_repertoire_label TEXT;",
         )?;
@@ -1116,7 +1117,7 @@ fn opening_pattern_feed_counts_only_accepted_graded_plays() -> Result<()> {
     let second = f.start(&cards[0])?;
     let revealed = f.send(&second, json!({"kind":"reveal"}))?;
     f.play(&revealed, "e2e4")?;
-    let bound = pattern_high_water(&f.db)?;
+    let bound = pattern_high_water(&f.db, "italian", "white")?;
     let (cursor, plays) = pattern_page(&f.db, 0, bound, "2000-01-01", "italian", "white")?;
     assert_eq!(cursor, bound);
     assert_eq!(plays.len(), 1);

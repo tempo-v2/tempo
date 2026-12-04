@@ -215,6 +215,152 @@ fn game_patterns_freshness_tracks_only_the_evidence_facts() -> Result<()> {
     Ok(())
 }
 
+fn start_study(db: &mut Connection, scope: &Scope, now: i64) -> Result<Value> {
+    let position = chess::position_id(&chess::position("")?);
+    let tx = db.transaction()?;
+    let card = tx.query_row(
+        "SELECT id FROM active_opening_position WHERE (repertoire_id,color,position_id)=(?1,?2,?3)",
+        params![scope.repertoire, scope.color, position],
+        |row| row.get::<_, String>(0),
+    )?;
+    let view = serde_json::to_value(opening_line::start(&tx, &card, 1, now)?)?;
+    tx.commit()?;
+    Ok(view)
+}
+
+fn study_action(db: &mut Connection, view: &Value, action: Value, now: i64) -> Result<Value> {
+    let receipt = crate::review::opening_command_at(
+        db,
+        serde_json::from_value(
+            json!({"dataset":view["dataset"], "run":view["opening"]["run"],
+            "revision":view["opening"]["revision"], "action":action}),
+        )?,
+        now,
+    )?;
+    Ok(receipt["view"].clone())
+}
+
+fn prepare_study_page(db: &Connection, scope: &Scope, cursor: i64) -> Result<i64> {
+    let revision = basis(db, scope, Source::Study)?;
+    let (next, evidence) = study_page(db, scope, cursor, revision.through, "0001-01-01")?;
+    let state = if next == revision.through {
+        "ready"
+    } else {
+        "preparing"
+    };
+    assert!(publish(
+        db,
+        scope,
+        Source::Study,
+        &revision,
+        next,
+        state,
+        &evidence
+    )?);
+    Ok(next)
+}
+
+#[test]
+fn study_patterns_freshness_tracks_graded_plays_in_the_selected_scope() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("study-freshness.sqlite");
+    let mut db = db::Database::init(&path)?;
+    let scope = Scope {
+        dataset: db::dataset(&db)?,
+        repertoire: save_main_line(&db)?,
+        color: "white".into(),
+    };
+    let other = Scope {
+        repertoire: catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Queen's pawn".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. d4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?,
+        ..scope.clone()
+    };
+    assert_ne!(scope.repertoire, other.repertoire);
+    let now = chrono::Utc::now().timestamp();
+    let mut reader = db::Database::read(&path)?;
+    let play = |movement: &str| json!({"kind":"play", "movement":movement});
+    let leave = json!({"kind":"leave"});
+    let prompt = start_study(&mut db, &scope, now)?;
+    let missed = study_action(&mut db, &prompt, play("d2d4"), now)?;
+    assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
+    prepare_study_page(&db, &scope, 0)?;
+    let baseline = read(&mut reader, query(&scope, None, None))?;
+    assert_eq!(baseline["study"], json!({"state":"ready", "evaluated":1}));
+    let pattern = baseline["rows"][0]["id"].as_str().unwrap();
+    let snapshot = |reader: &mut Connection| -> Result<_> {
+        Ok((
+            read(reader, query(&scope, None, None))?,
+            read(reader, query(&scope, None, Some(pattern)))?,
+        ))
+    };
+    let baseline = snapshot(&mut reader)?;
+    assert_eq!(baseline.1["examples"][0]["played"], "d4");
+
+    let corrected = study_action(&mut db, &missed, play("e2e4"), now)?;
+    let correction_unchanged = snapshot(&mut reader)? == baseline;
+    prepare_study_page(&db, &scope, 0)?;
+    study_action(&mut db, &corrected, leave.clone(), now)?;
+    let leave_unchanged = snapshot(&mut reader)? == baseline;
+    prepare_study_page(&db, &scope, 0)?;
+    let prompt = start_study(&mut db, &scope, now)?;
+    let revealed = study_action(&mut db, &prompt, json!({"kind":"reveal"}), now)?;
+    assert_eq!(revealed["opening"]["feedback"]["rating"], "Again");
+    let reveal_unchanged = snapshot(&mut reader)? == baseline;
+    let corrected = study_action(&mut db, &revealed, play("e2e4"), now)?;
+    study_action(&mut db, &corrected, leave.clone(), now)?;
+    prepare_study_page(&db, &scope, 0)?;
+    let prompt = start_study(&mut db, &other, now)?;
+    let correct = study_action(&mut db, &prompt, play("d2d4"), now)?;
+    assert_eq!(correct["opening"]["feedback"]["rating"], "Good");
+    let other_unchanged = snapshot(&mut reader)? == baseline;
+    assert_eq!(
+        (
+            correction_unchanged,
+            leave_unchanged,
+            reveal_unchanged,
+            other_unchanged
+        ),
+        (true, true, true, true),
+        "a correction, Leave, Reveal and graded play in another repertoire should preserve the report and its examples"
+    );
+    study_action(&mut db, &correct, leave, now)?;
+
+    let previously_ready = basis(&db, &scope, Source::Study)?.through;
+    let other_run = correct["opening"]["run"].as_i64().unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1000) UNION ALL SELECT i+1 FROM n WHERE i<1064)
+         INSERT INTO opening_session_receipt(run,revision,action,reply,play_repertoire,play_color)
+         SELECT ?1,i,'{}','invalid JSON',?2,?3 FROM n",
+        params![other_run, other.repertoire, other.color],
+    )?;
+    assert_eq!(snapshot(&mut reader)?, baseline);
+    let prompt = start_study(&mut db, &scope, now)?;
+    let missed = study_action(&mut db, &prompt, play("d2d4"), now)?;
+    assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
+    let stale = snapshot(&mut reader)?;
+    assert_eq!(stale.0["study"]["state"], "preparing");
+    assert_eq!(stale.1["study_state"], "preparing");
+    let current = basis(&db, &scope, Source::Study)?.through;
+    assert!(current > previously_ready + 64);
+    assert_eq!(prepare_study_page(&db, &scope, previously_ready)?, current);
+    let refreshed = snapshot(&mut reader)?;
+    assert_eq!(
+        refreshed.0["study"],
+        json!({"state":"ready", "evaluated":2})
+    );
+    assert_eq!(refreshed.0["rows"][0]["study"], 2);
+    assert_eq!(refreshed.1["examples"].as_array().unwrap().len(), 2);
+    Ok(())
+}
+
 #[test]
 fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -451,21 +597,44 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
 fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("predecessor.sqlite");
-    let db = db::Database::predecessor(&path, 65)?;
-    let repertoire = save_main_line(&db)?;
-    let dataset = db::dataset(&db)?;
+    let mut db = db::Database::predecessor(&path, 65)?;
+    let scope = Scope {
+        dataset: db::dataset(&db)?,
+        repertoire: save_main_line(&db)?,
+        color: "white".into(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let issued = start_study(&mut db, &scope, now)?;
+    db::Database::with_opening_receipt_fixture(&mut db, |db| {
+        let missed = study_action(db, &issued, json!({"kind":"play","movement":"d2d4"}), now)?;
+        assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
+        study_action(db, &missed, json!({"kind":"leave"}), now)?;
+        Ok(())
+    })?;
+    let receipts = |db: &Connection| -> Result<Vec<(i64, String, String)>> {
+        Ok(db
+            .prepare("SELECT rowid,action,reply FROM opening_session_receipt ORDER BY rowid")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let original = receipts(&db)?;
+    assert_eq!(original.len(), 2);
     drop(db);
     db::Database::migrate_games(&path)?;
-    let db = db::Database::init(&path)?;
-    assert_eq!(db::dataset(&db)?, dataset);
-    assert!(catalog::repertoire(&db, &repertoire, "white")?.is_some());
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM opening_pattern_evidence", [], |r| r
-            .get::<_, i64>(
-            0
-        ))?,
-        0
-    );
+    let mut db = db::Database::init(&path)?;
+    assert_eq!(db::dataset(&db)?, scope.dataset);
+    assert!(catalog::repertoire(&db, &scope.repertoire, &scope.color)?.is_some());
+    assert_eq!(receipts(&db)?, original);
+    let legacy = original[1].0;
+    assert_eq!(basis(&db, &scope, Source::Study)?.through, legacy);
+    assert_eq!(prepare_study_page(&db, &scope, 0)?, legacy);
+    let report = read(&mut db, query(&scope, None, None))?;
+    assert_eq!(report["study"], json!({"state":"ready", "evaluated":1}));
+    let examples = read(
+        &mut db,
+        query(&scope, None, report["rows"][0]["id"].as_str()),
+    )?;
+    assert_eq!(examples["examples"][0]["played"], "d4");
     Ok(())
 }
 

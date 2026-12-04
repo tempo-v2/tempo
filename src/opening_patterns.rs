@@ -98,7 +98,7 @@ fn basis(db: &Connection, scope: &Scope, source: Source) -> Result<Basis> {
     if source == Source::Study {
         return Ok(Basis {
             revision: "issued-opening-play-v1".into(),
-            through: opening_line::pattern_high_water(db)?,
+            through: opening_line::pattern_high_water(db, &scope.repertoire, &scope.color)?,
         });
     }
     Ok(Basis {
