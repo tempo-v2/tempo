@@ -22,6 +22,7 @@ use tokio::{
 };
 
 const IO_DEADLINE: Duration = Duration::from_secs(2);
+const SUBMIT_REPLY_MARGIN: Duration = Duration::from_millis(100);
 
 pub struct Handoff {
     pub owner: u32,
@@ -132,8 +133,13 @@ async fn handle(
         .await??;
         return Ok(());
     }
+    let work_deadline = if matches!(request, Request::Submit { .. }) {
+        deadline - SUBMIT_REPLY_MARGIN
+    } else {
+        deadline
+    };
     let mut task =
-        tokio::task::spawn_blocking(move || dispatch(request, &database, &writer, deadline));
+        tokio::task::spawn_blocking(move || dispatch(request, &database, &writer, work_deadline));
     let reply = match timeout_at(deadline.into(), &mut task).await {
         Ok(reply) => join_dispatch(reply)?,
         Err(_) => {
@@ -153,14 +159,7 @@ async fn handle(
         Err(error) if error.is::<capture_publication::StaleWork>() => {
             serde_json::to_value(wire::SubmitReply::StaleWork)?
         }
-        Err(error)
-            if error.is::<crate::writer::Unavailable>()
-                || error.chain().any(|cause| {
-                    matches!(cause.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(failure.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
-                }) =>
-        {
+        Err(error) if error.is::<crate::writer::Unavailable>() || sqlite_busy(&error) => {
             json!({"status":"unavailable"})
         }
         Err(error) => {
@@ -178,6 +177,33 @@ fn join_dispatch<T>(outcome: Result<T, tokio::task::JoinError>) -> Result<T> {
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         outcome => Ok(outcome?),
     }
+}
+
+fn sqlite_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(failure.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    })
+}
+
+// Only callers that know the submission did not reach commit may use this reply.
+fn uncommitted_submit(error: anyhow::Error, deadline: Instant) -> Result<Value> {
+    if error.is::<capture_publication::InvalidEvidence>()
+        || error.is::<capture_publication::StaleWork>()
+        || sqlite_busy(&error)
+    {
+        return Err(error);
+    }
+    let reason = if Instant::now() >= deadline || error.is::<crate::writer::Unavailable>() {
+        wire::Failure::Timeout
+    } else {
+        wire::Failure::Protocol
+    };
+    eprintln!("Tactic submission rejected before commit: {error:#}");
+    Ok(serde_json::to_value(wire::SubmitReply::Retry {
+        error: reason,
+    })?)
 }
 
 fn dispatch(
@@ -212,9 +238,12 @@ fn dispatch(
                 let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
                 db.progress_handler(100, Some(move || Instant::now() >= deadline));
                 let snapshot = db.unchecked_transaction()?;
-                capture_publication::prepare_submission(
+                match capture_publication::prepare_submission(
                     &snapshot, &work, &evidence, &followups, deadline,
-                )?
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(error) => return uncommitted_submit(error, deadline),
+                }
             };
             if let Some(capture_publication::PreparedMaterial::NeedPosition(fen)) = prepared {
                 return Ok(serde_json::to_value(wire::SubmitReply::NeedPosition {
@@ -224,7 +253,12 @@ fn dispatch(
             let admission = writer.submit_before(true, deadline, None, move |db| {
                 capture_publication::submit_prepared(db, &work, &evidence, prepared, deadline)
             })?;
-            let outcome = tokio::runtime::Handle::current().block_on(admission.wait())?;
+            let outcome = match tokio::runtime::Handle::current().block_on(admission.wait()) {
+                Err(error) if error.is::<capture_publication::BeforeCommitRollback>() => {
+                    return uncommitted_submit(error, deadline);
+                }
+                result => result?,
+            };
             Ok(serde_json::to_value(wire::SubmitReply::Ok {
                 outcome: serde_json::from_value(json!(outcome))?,
             })?)

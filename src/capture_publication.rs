@@ -197,6 +197,17 @@ fn addressed(db: &Connection, work: &Work) -> Result<Candidate> {
     Ok(candidate)
 }
 
+#[derive(Debug)]
+pub(crate) struct BeforeCommitRollback;
+
+impl std::fmt::Display for BeforeCommitRollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tactic transaction rolled back before commit")
+    }
+}
+
+impl std::error::Error for BeforeCommitRollback {}
+
 // Qualification applies use the service writer without its ordinary SQLite lock wait.
 fn apply_before<T>(
     db: &mut Connection,
@@ -213,10 +224,21 @@ fn apply_before<T>(
         let outcome = apply(&tx);
         // Leave rollback and a started commit free to complete.
         tx.progress_handler(0, None::<fn() -> bool>);
-        ensure!(Instant::now() < deadline, Unavailable);
-        let outcome = outcome?;
-        tx.commit()?;
-        Ok(outcome)
+        let outcome = if Instant::now() >= deadline {
+            Err(Unavailable.into())
+        } else {
+            outcome
+        };
+        match outcome {
+            Ok(outcome) => {
+                tx.commit()?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                tx.rollback()?;
+                Err(error.context(BeforeCommitRollback))
+            }
+        }
     })();
     db.busy_timeout(Duration::from_millis(wait))?;
     result
@@ -1312,6 +1334,105 @@ mod tests {
             })
             .await?;
         assert_eq!(serde_json::to_value(accepted)?["rating"], "Good");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tactic_socket_definite_rejection_backs_off_and_next_can_publish() -> Result<()> {
+        use crate::{tactic_worker_protocol as wire, tactic_worker_socket, writer::Writer};
+        use tokio::{net::UnixStream, time::timeout};
+
+        for reject_before_writer in [true, false] {
+            let dir = tempfile::tempdir_in("/tmp")?;
+            let path = dir.path().join("db");
+            let database = Database::init(&path)?;
+            existing(&database, Some(FEN))?;
+            database.execute_batch(
+                "INSERT INTO missed_captures
+                 SELECT game_id,1,position_id,played_move,captures,fen,detector_version
+                 FROM missed_captures WHERE ply=0;",
+            )?;
+            let rejected_root = if reject_before_writer {
+                let game = insert_unproved_fork(&database)?;
+                database.execute(
+                    "UPDATE fork_findings SET roots=?1 WHERE game_id=?2",
+                    params![
+                        r#"[{"movement":"e1e8","piece":"queen","targets":["a1","b1"]}]"#,
+                        game
+                    ],
+                )?;
+                database.execute(
+                    "UPDATE capture_qualification SET outcome='equivalent' WHERE ply=0",
+                    [],
+                )?;
+                UNPROVED_FIRST_MOVE
+            } else {
+                database.execute_batch(
+                    "CREATE TRIGGER reject_first_qualification
+                     BEFORE UPDATE OF outcome ON capture_qualification WHEN OLD.ply=0
+                     BEGIN SELECT raise(abort,'fixture rejection at verdict write'); END;",
+                )?;
+                B
+            };
+
+            let writer = Writer::start(database, None)?;
+            let (_shutdown, stop) = tokio::sync::watch::channel(false);
+            let _handoff = tactic_worker_socket::start(&path, writer, stop)?;
+            let reader = Database::open(&path)?;
+            let request = |message| {
+                let path = wire::socket_path(&path);
+                async move {
+                    let mut stream = UnixStream::connect(path).await?;
+                    wire::send(&mut stream, &message).await?;
+                    Ok::<Value, anyhow::Error>(wire::read(&mut stream).await?)
+                }
+            };
+            let work: Work =
+                serde_json::from_value(request(wire::Request::Next).await?["work"].clone())?;
+            assert_eq!(work.ply, 0);
+            let submit = |work: Work, best: &str| -> Result<wire::Request> {
+                Ok(wire::Request::Submit {
+                    evidence: serde_json::to_value(fixture_evidence(&work, best)?)?,
+                    work,
+                    followups: vec![],
+                })
+            };
+            let before =
+                reader.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
+            let rejected = timeout(
+                Duration::from_secs(2),
+                request(submit(work.clone(), rejected_root)?),
+            )
+            .await??;
+            assert_eq!(rejected, json!({"status":"retry","error":"protocol"}));
+            assert_eq!(
+                reader.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?,
+                before
+            );
+            assert_eq!(
+                status(&reader)?["unresolved"].as_u64().unwrap()
+                    + status(&reader)?["forks"]["unresolved"].as_u64().unwrap(),
+                2
+            );
+
+            assert_eq!(
+                request(wire::Request::Retry {
+                    work,
+                    error: Failure::Protocol
+                })
+                .await?,
+                json!({"status":"ok"})
+            );
+            let successor: Work =
+                serde_json::from_value(request(wire::Request::Next).await?["work"].clone())?;
+            assert_eq!(successor.ply, 1);
+            let publish = || submit(successor.clone(), B);
+            let committed = request(publish()?).await?;
+            assert_eq!(committed, json!({"status":"ok","outcome":"published"}));
+            assert_eq!(request(publish()?).await?, committed);
+            assert!(request(wire::Request::Next).await?["work"].is_null());
+            assert_eq!(status(&reader)?["published"], 1);
+        }
         Ok(())
     }
 

@@ -29,12 +29,13 @@ async fn request(path: &Path, message: &Message) -> Result<Value> {
     } else {
         Duration::from_secs(5)
     };
-    timeout(deadline, async {
-        let mut stream = UnixStream::connect(path).await?;
-        wire::send(&mut stream, message).await?;
-        Ok(wire::read(&mut stream).await?)
-    })
-    .await?
+    timeout(deadline, request_frame(path, &wire::encode_frame(message)?)).await?
+}
+
+async fn request_frame(path: &Path, frame: &[u8]) -> Result<Value> {
+    let mut stream = UnixStream::connect(path).await?;
+    wire::send_frame(&mut stream, frame).await?;
+    Ok(wire::read(&mut stream).await?)
 }
 
 fn accepted(reply: &Value) -> Result<()> {
@@ -122,7 +123,11 @@ async fn turn(
             evidence: root.as_ref().context("Missing initial evidence")?.clone(),
             followups: followups.clone(),
         });
-        let reply = timeout_at(search_deadline, request(path, submission)).await;
+        let Ok(frame) = wire::encode_frame(submission) else {
+            *pending = None;
+            break Failure::InvalidRequest;
+        };
+        let reply = timeout_at(search_deadline, request_frame(path, &frame)).await;
         let Ok(Ok(value)) = reply else {
             return Ok(true);
         };
@@ -132,6 +137,7 @@ async fn turn(
         *pending = None;
         match reply {
             wire::SubmitReply::Ok { .. } | wire::SubmitReply::StaleWork => return Ok(true),
+            wire::SubmitReply::Retry { error } => break error,
             wire::SubmitReply::NeedPosition { fen } if followups.len() < 2 => next_fen = Some(fen),
             _ => break Failure::InvalidEvidence,
         }
@@ -600,6 +606,83 @@ mod tests {
             delivered?;
             assert!(handled?);
             assert_eq!(pending.is_none(), complete);
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn definite_submit_failures_advance_through_addressed_retry() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("tempo-definite-retry-{}", std::process::id()));
+        let socket = UnixListener::bind(&path)?;
+        let engine = Stockfish::new("/nonexistent/stockfish".into());
+        let admission = Semaphore::new(0);
+        for error in [Failure::Protocol, Failure::InvalidRequest] {
+            let oversized = matches!(error, Failure::InvalidRequest);
+            let work = Work {
+                kind: wire::FindingKind::Fork,
+                game: "first".into(),
+                ply: 0,
+                token: "first-version".into(),
+                fen: "first-root".into(),
+                depth: 10,
+            };
+            let mut pending = Some(Message::Submit {
+                work: work.clone(),
+                evidence: if oversized {
+                    Value::String("x".repeat(64 * 1024))
+                } else {
+                    serde_json::json!({"first": 1})
+                },
+                followups: vec![],
+            });
+            let deliver = async {
+                if !oversized {
+                    let (mut stream, _) = socket.accept().await?;
+                    let request = wire::read::<Message>(&mut stream).await?;
+                    assert!(
+                        matches!(request, Message::Submit { work: first, .. } if first.token == work.token)
+                    );
+                    wire::send(&mut stream, &wire::SubmitReply::Retry { error }).await?;
+                }
+                let (mut stream, _) = socket.accept().await?;
+                let request = wire::read::<Message>(&mut stream).await?;
+                assert!(matches!(
+                    request, Message::Retry { work: first, error: cause }
+                    if first.token == work.token && std::mem::discriminant(&cause) == std::mem::discriminant(&error)
+                ));
+                wire::send(&mut stream, &serde_json::json!({"status":"ok"})).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (handled, delivered) =
+                tokio::join!(turn(&path, &engine, &admission, &mut pending), deliver);
+            delivered?;
+            assert!(handled?);
+            assert!(pending.is_none());
+
+            let next = async {
+                let (mut stream, _) = socket.accept().await?;
+                assert!(matches!(
+                    wire::read::<Message>(&mut stream).await?,
+                    Message::Next
+                ));
+                let second = Work {
+                    ply: 1,
+                    token: "second-version".into(),
+                    ..work
+                };
+                wire::send(
+                    &mut stream,
+                    &serde_json::json!({"status":"ok","work":second}),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (handled, delivered) =
+                tokio::join!(turn(&path, &engine, &admission, &mut pending), next);
+            delivered?;
+            assert!(!handled?);
         }
         fs::remove_file(path)?;
         Ok(())
