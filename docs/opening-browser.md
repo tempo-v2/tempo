@@ -87,6 +87,9 @@ be found from Openings after the original tab closes. Browse offers only
 drafts for the dataset verified by application context. A session draft can
 open Browse on reload. The Library editor opens after the user resumes a
 matching draft. Session draft saves and cleanup affect only that dataset.
+Pending commands resume with their original payload. Once the journal settles
+the command, Browse resumes edits saved in that tab for the same dataset and
+continuation, keeping the journal's replacement outcome.
 
 The browser retains the exact add command, including its resolved anchor,
 before delivery. Browser commands carry a dataset and UUID through the ordinary

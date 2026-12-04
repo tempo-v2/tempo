@@ -19,6 +19,13 @@ export function decodeContinuation(raw, dataset) {
   return draft;
 }
 
+export function resumeContinuation(retained, parked) {
+  if (!retained) return parked;
+  if (retained.saveRequest || retained.replacementEntry || !parked ||
+    parked.dataset !== retained.dataset || parked.continuationId !== retained.continuationId) return retained;
+  return { ...parked, saveRequest: null, replacementEntry: null, replacementSaved: retained.replacementSaved };
+}
+
 export function subscribeContinuation(refresh) {
   window.addEventListener("storage", refresh);
   window.addEventListener(topic, refresh);

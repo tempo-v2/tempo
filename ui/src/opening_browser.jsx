@@ -5,7 +5,7 @@ import { ChessBoard, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { OpeningAnalysis, analysisSources } from "./opening_analysis.jsx";
 import { repertoireKey } from "./repertoire_pages.js";
-import { decodeContinuation, readContinuation, subscribeContinuation } from "./opening_continuation.js";
+import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
 
 const rootFen = new Chess().fen();
 const MAX_PLIES = 1024;
@@ -154,7 +154,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   try { continuation = decodeContinuation(retained, dataset); }
   catch { continuationError = true; }
   const parkedDraft = useMemo(() => dataset ? readParkedDraft?.(dataset) : null, [dataset, readParkedDraft]);
-  const resumableDraft = continuation ?? parkedDraft;
+  const resumableDraft = resumeContinuation(continuation, parkedDraft);
   const { game: entered, gamePly, analysis, selected, flipped } = session;
   const moveHistory = analysis?.moves ?? entered;
   const ply = analysis?.ply ?? gamePly;

@@ -122,7 +122,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   }
 });
 
-test("mounted App offers and opens only drafts for the verified profile", { timeout: 4000 }, async t => {
+test("mounted App fences draft recovery and resumes post-settlement edits across navigation and reload", { timeout: 6000 }, async t => {
   const dir = fileURLToPath(new URL("./src", import.meta.url));
   const source = await readFile(new URL("./src/main.jsx", import.meta.url), "utf8");
   const { outputFiles: [bundle] } = await build({
@@ -134,10 +134,12 @@ test("mounted App offers and opens only drafts for the verified profile", { time
   const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
   window.matchMedia = () => ({ matches: true });
   const legacyKey = "tempo-opening-browser-draft";
+  const parkedA = legacyKey + ":dataset:A";
   const journalKey = "tempo-opening-continuation:A";
   const aDraft = { dataset: "A", source: "browser", continuationId: "a-draft", start_at: 0,
     moves: ["e2e4"], destination: "new", color: "white", name: "A draft" };
-  const pending = { ...aDraft, saveRequest: { dataset: "A", request: "a-save" } };
+  const pending = { ...aDraft, saveRequest: { dataset: "A", request: "a-save", name: aDraft.name,
+    route: { moves: aDraft.moves }, color: "white", destination: { kind: "new" }, start_at: 0 } };
   const session = new Map([[legacyKey, JSON.stringify(aDraft)]]);
   const local = new Map([[journalKey, JSON.stringify(pending)], ["tempo-v2-board-sounds", "false"]]);
   const storage = values => ({
@@ -173,6 +175,9 @@ test("mounted App offers and opens only drafts for the verified profile", { time
       case "/api/openings/maia": return Response.json({ kind: "unavailable" });
       case "/api/openings":
         deliveries.push(JSON.parse(request.body));
+        if (deliveries.at(-1).request === "a-save") {
+          return Response.json({ error: "Edit this line and try again." }, { status: 422 });
+        }
         return Response.json({});
       default: unexpected.push(path); return Response.json({}, { status: 404 });
     }
@@ -183,6 +188,22 @@ test("mounted App offers and opens only drafts for the verified profile", { time
     assert.ok(target && !target.disabled, label);
     target.click();
   });
+  const submit = label => act(async () => {
+    const target = button(label);
+    assert.ok(target && !target.disabled, label);
+    target.closest("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  });
+  async function playA3() {
+    const board = document.querySelector('[aria-label="Interactive chessboard"]');
+    for (const key of ["ArrowUp", "Enter", "ArrowUp", "Enter"]) {
+      await act(async () => {
+        const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "key", { value: key });
+        board.dispatchEvent(event);
+      });
+    }
+    await act(() => new Promise(resolve => setTimeout(resolve, 5)));
+  }
   const module = { exports: {} };
   let root;
   try {
@@ -201,15 +222,7 @@ test("mounted App offers and opens only drafts for the verified profile", { time
     holdContext = false;
     await act(async () => confirmContext());
     assert.equal(Boolean(button("Resume line draft")), false, "B cannot resume A's draft");
-    const board = document.querySelector('[aria-label="Interactive chessboard"]');
-    for (const key of ["ArrowUp", "Enter", "ArrowUp", "Enter"]) {
-      await act(async () => {
-        const event = new window.Event("keydown", { bubbles: true, cancelable: true });
-        Object.defineProperty(event, "key", { value: key });
-        board.dispatchEvent(event);
-      });
-    }
-    await act(() => new Promise(resolve => setTimeout(resolve, 5)));
+    await playA3();
     await click("Analyze position");
     await click("Add to repertoire");
     assert.equal(document.querySelector("h1").textContent, "Save analysis line");
@@ -223,8 +236,7 @@ test("mounted App offers and opens only drafts for the verified profile", { time
       select.querySelector('option[value="new"]').selected = true;
       select.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
-    assert.equal(button("Save opening").disabled, false);
-    await act(async () => bForm.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+    await submit("Save opening");
     assert.equal(document.querySelector("h1").textContent, "Browse openings");
     assert.equal(deliveries.length, 1);
     assert.equal(deliveries[0].dataset, "B");
@@ -241,6 +253,48 @@ test("mounted App offers and opens only drafts for the verified profile", { time
     assert.ok(button("Retry save") && !button("Retry save").disabled, "only A can retry the exact original save");
     assert.equal(session.get(legacyKey), JSON.stringify(aDraft));
     assert.equal(local.get(journalKey), JSON.stringify(pending));
+
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), pending.saveRequest);
+    assert.match(document.body.textContent, /Edit this line and try again\./);
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null);
+    await click("Undo");
+    await playA3();
+    assert.deepEqual(JSON.parse(session.get(parkedA)).moves, ["a2a3"]);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).moves, ["e2e4"]);
+    await click("Browse");
+    await click("Resume line draft");
+    assert.deepEqual(JSON.parse(session.get(parkedA)).moves, ["a2a3"], "Browse resumes the edited line after definite rejection");
+
+    await act(async () => root.unmount());
+    await mount();
+    await click("Resume line draft");
+    await submit("Save opening");
+    assert.equal(deliveries.at(-1).dataset, "A");
+    assert.notEqual(deliveries.at(-1).request, pending.saveRequest.request);
+    assert.deepEqual(deliveries.at(-1).route.moves, ["a2a3"], "reload keeps the edited line for the next delivery");
+
+    // The receipt may settle the journal before a tab writes new session state.
+    const replaced = { ...aDraft, replacementSaved: true, replacementEntry: null };
+    const replacementEntry = { command: { dataset: "A", request: "accepted-replacement" } };
+    const edited = { ...aDraft, name: "Edited suffix", moves: ["e2e4", "e7e5"], replacementSaved: false, replacementEntry };
+    local.set(journalKey, JSON.stringify(replaced));
+    session.set(legacyKey + ":last", "A");
+    session.set(parkedA, JSON.stringify({ ...edited, continuationId: "another-continuation" }));
+    await act(async () => root.unmount());
+    await mount();
+    await click("Resume line draft");
+    assert.deepEqual(JSON.parse(session.get(parkedA)).moves, aDraft.moves, "a different continuation cannot supply edits");
+
+    session.set(parkedA, JSON.stringify(edited));
+    await act(async () => root.unmount());
+    await mount();
+    await click("Resume line draft");
+    assert.match(document.body.textContent, /Reply replaced\. Your continuation is ready to save\./);
+    assert.equal(Boolean(button("Resume reply replacement")), false);
+    await submit("Save continuation");
+    assert.equal(deliveries.at(-1).name, "Edited suffix");
+    assert.deepEqual(deliveries.at(-1).route.moves, ["e2e4", "e7e5"]);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());
