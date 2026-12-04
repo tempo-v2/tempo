@@ -259,6 +259,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
   const [error, setError] = useState("");
   const previewRequest = useRef(null);
   const comparisonRequest = useRef(null);
+  const lastDataset = useRef(dataset);
   useEffect(() => () => {
     previewRequest.current?.abort();
     comparisonRequest.current?.abort();
@@ -274,6 +275,13 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
     comparisonRequest.current = null;
     setComparison(null);
   }
+
+  const previewDataset = preview?.expected.dataset;
+  const comparisonBlocked = Boolean(dataset && dataset !== previewDataset);
+  useLayoutEffect(() => {
+    if (lastDataset.current !== dataset && (lastDataset.current || comparisonBlocked)) clearComparison();
+    lastDataset.current = dataset;
+  }, [dataset, comparisonBlocked]);
 
   async function readPreview() {
     clearComparison();
@@ -296,12 +304,18 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
   }
 
   async function compare() {
-    if (comparisonRequest.current) return;
+    if (!preview?.comparison || comparisonBlocked || comparisonRequest.current) return;
+    const { command, dataset } = preview.expected;
     const controller = new AbortController();
     comparisonRequest.current = controller;
     setComparison({ pending: true });
     try {
-      setComparison(await api("coverage/variants/compare", draft, controller.signal, { requireJson: true }));
+      const result = await api("coverage/variants/compare", { draft, command, dataset }, controller.signal, { requireJson: true });
+      if (comparisonRequest.current !== controller) return;
+      if (result?.command !== command || result.dataset !== dataset) {
+        throw new Error("Comparison no longer matches this preview. Try Preview again.");
+      }
+      setComparison(result);
     } catch (error) {
       if (!controller.signal.aborted) setComparison({ error: error.message });
     } finally {
@@ -330,7 +344,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
     <button type="button" disabled={!valid} onClick={readPreview}>Preview</button>
     {preview?.moves && <p>{baseName} plays {preview.moves[0]}. {selectedName} plays {preview.moves[1]}.</p>}
     {preview?.shared_reentry === true && <p>Tempo saves this line up to where it rejoins the base repertoire, then uses the shared continuation.</p>}
-    {preview?.comparison && <button type="button" disabled={comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
+    {preview?.comparison && <button type="button" disabled={comparisonBlocked || comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
     {comparison?.pending && <p role="status">Comparing with Stockfish…</p>}
     {comparison?.error && <p role="status">{comparison.error}</p>}
     {preview && <button type="button" disabled={dataset !== preview.expected.dataset} onClick={() => { clearComparison(); save({ draft, command: preview.command, expected: preview.expected }); }}>

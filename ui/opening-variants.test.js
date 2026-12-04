@@ -151,7 +151,7 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
   }
 });
 
-test("a pending Stockfish comparison leaves Save available and its late reply cannot change the editor", async t => {
+test("Stockfish comparison is bound to its preview and leaves Save available", async t => {
   const { VariantEditor } = await componentModule();
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
@@ -163,14 +163,17 @@ test("a pending Stockfish comparison leaves Save available and its late reply ca
   };
   const requests = [];
   let submitted;
-  let comparisonSignal;
-  let resolveComparison;
-  const comparison = new Promise(resolve => { resolveComparison = resolve; });
+  const pendingComparisons = [];
+  let compared = 0;
+  const comparisonReply = { command: "confirmed", dataset: "dataset-1", evaluation: { status: "unavailable" } };
   t.mock.method(globalThis, "fetch", async (path, request) => {
     requests.push({ path, body: JSON.parse(request.body) });
     if (path.endsWith("/compare")) {
-      comparisonSignal = request.signal;
-      return comparison;
+      compared++;
+      if (compared === 1) return Response.json({ ...comparisonReply, command: "different-preview" });
+      if (compared === 2) return Response.json({ ...comparisonReply, dataset: "different-dataset" });
+      if (compared === 3) return Response.json({ code: "stale_gap", error: "Run Preview again." }, { status: 409 });
+      return new Promise(resolve => pendingComparisons.push({ resolve, signal: request.signal }));
     }
     return Response.json({
       command: "confirmed", address: draft.address, dataset: "dataset-1", draft: "draft-digest",
@@ -193,9 +196,30 @@ test("a pending Stockfish comparison leaves Save available and its late reply ca
     await act(async () => button("Preview").click());
     assert.match(document.body.textContent, /then uses the shared continuation/);
     await act(async () => button("Compare with Stockfish").click());
-    assert.equal(comparisonSignal.aborted, false);
+    const authorizedComparison = { draft, command: "confirmed", dataset: "dataset-1" };
+    assert.deepEqual(requests.at(-1).body, authorizedComparison);
+    assert.match(document.body.textContent, /Comparison no longer matches this preview/);
+    assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
     assert.equal(button("Save to Ruy Lopez").hasAttribute("disabled"), true, "Save waits for the dataset");
     await act(async () => render("dataset-1"));
+    await act(async () => button("Compare with Stockfish").click());
+    assert.match(document.body.textContent, /Comparison no longer matches this preview/);
+    assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
+    await act(async () => button("Compare with Stockfish").click());
+    assert.match(document.body.textContent, /Run Preview again/);
+    assert.equal(button("Save to Ruy Lopez").hasAttribute("disabled"), false);
+
+    await act(async () => button("Compare with Stockfish").click());
+    assert.equal(pendingComparisons[0].signal.aborted, false);
+    await act(async () => render("other-dataset"));
+    assert.equal(button("Compare with Stockfish").hasAttribute("disabled"), true);
+    assert.equal(pendingComparisons[0].signal.aborted, true);
+    await act(async () => pendingComparisons[0].resolve(Response.json(comparisonReply)));
+    assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
+
+    await act(async () => render("dataset-1"));
+    await act(async () => button("Compare with Stockfish").click());
+    assert.equal(pendingComparisons[1].signal.aborted, false);
     const save = button("Save to Ruy Lopez");
     assert.equal(save.closest("fieldset").hasAttribute("disabled"), false);
     assert.equal(save.hasAttribute("disabled"), false);
@@ -206,12 +230,12 @@ test("a pending Stockfish comparison leaves Save available and its late reply ca
         destination: "variant",
       },
     });
-    assert.equal(comparisonSignal.aborted, true);
-    await act(async () => resolveComparison(Response.json({ evaluation: { status: "unavailable" } })));
+    assert.equal(pendingComparisons[1].signal.aborted, true);
+    await act(async () => pendingComparisons[1].resolve(Response.json(comparisonReply)));
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
     assert.deepEqual(requests, [
       { path: "/api/coverage/variants/preview", body: draft },
-      { path: "/api/coverage/variants/compare", body: draft },
+      ...Array.from({ length: 5 }, () => ({ path: "/api/coverage/variants/compare", body: authorizedComparison })),
     ]);
   } finally {
     await act(async () => root.unmount());
