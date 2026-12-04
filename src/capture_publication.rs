@@ -655,11 +655,29 @@ pub(crate) fn finish_material_audit(tx: &Transaction<'_>, game: &str, ply: usize
     let hanging_piece = [&capture, &fork]
         .into_iter()
         .flatten()
-        .filter_map(|(_, best)| best.as_ref())
-        .find(|best| captures.contains(best));
+        .find_map(|(evidence, best)| {
+            let best = best.as_ref()?;
+            captures.contains(best).then_some((evidence, best))
+        });
     let outcome = if card.fork {
-        if let Some(best) = hanging_piece {
-            catalog::replace_game_fork_with_capture(tx, &card.card, ply, card.fen, best.clone())?;
+        if let Some((evidence, best)) = hanging_piece {
+            catalog::replace_game_fork_with_capture(
+                tx,
+                &card.card,
+                ply,
+                card.fen.clone(),
+                best.clone(),
+            )?;
+            game_tactic_feedback::publish(
+                tx,
+                &card.card,
+                &card.fen,
+                best,
+                "",
+                &card.played,
+                evidence,
+                &[],
+            )?;
             "replaced"
         } else if fork.as_ref().and_then(|(_, best)| best.as_ref()).is_some() {
             "kept"
@@ -1649,6 +1667,140 @@ mod tests {
             assert_eq!(visible[0].route.moves[0], best);
             assert!(crate::queue_store::can_repeat(&db, &card)?);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_fork_converted_to_capture_discloses_its_accepted_scores() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let fen = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+        let played = "a7a6";
+        let fork_move = "d8h4";
+        let capture_move = "d8d4";
+        let pgn = format!(
+            "[White \"Opponent\"]\n[Black \"Learner\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... a6 1/2-1/2"
+        );
+        let game =
+            crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let game_id = &game.game.id;
+        let board = chess::position(fen)?;
+        let position = chess::position_id(&board);
+        let card = chess::id(&["game-puzzle-v1", game_id, "0"]);
+        let roots = chess::forks::roots(&board, test_deadline())?;
+        let (fork, label, targets) =
+            fork_lesson(&card, &board, &roots, fork_move, test_deadline())?;
+        let evidence = |best: &str, score| {
+            use crate::tactic_qualification::Root;
+            let mut moves = chess::legal(&board);
+            moves.sort_by_key(|movement| movement != best);
+            Evidence::Evaluated {
+                engine: "fixture".into(),
+                depth: tactic_qualification::DEPTH,
+                lines: moves
+                    .into_iter()
+                    .map(|first_move| Root {
+                        score: Score::Centipawns {
+                            white: if first_move == best { score } else { 0 },
+                        },
+                        first_move,
+                    })
+                    .collect(),
+            }
+        };
+        let fork_evidence = evidence(fork_move, -300);
+        let capture_evidence = evidence(capture_move, -450);
+
+        let mut db = Database::predecessor(&path, 62)?;
+        let tx = db.transaction()?;
+        crate::games::accept_game(&tx, &game)?;
+        tx.execute(
+            "INSERT INTO fork_findings
+               (game_id,ply,detector_version,position_id,played_move,fen,roots,outcome,evidence,verified_move)
+             VALUES (?1,0,1,?2,?3,?4,?5,'published',?6,?7)",
+            params![game_id, position, played, fen, serde_json::to_string(&roots)?,
+                serde_json::to_string(&fork_evidence)?, fork_move],
+        )?;
+        catalog::discover_game_tactic(&tx, game_id, 0, played, &fork, label)?;
+        game_tactic_feedback::publish(
+            &tx,
+            &card,
+            fen,
+            fork_move,
+            fork.version(),
+            played,
+            &fork_evidence,
+            &targets,
+        )?;
+        tx.execute(
+            "INSERT INTO missed_captures VALUES (?1,0,?2,?3,json_array(?4),?5,1)",
+            params![game_id, position, played, capture_move, fen],
+        )?;
+        tx.execute(
+            "UPDATE capture_qualification SET outcome='kept',evidence=?2 WHERE game_id=?1 AND ply=0",
+            params![game_id, serde_json::to_string(&capture_evidence)?],
+        )?;
+        tx.commit()?;
+
+        let dataset = db::dataset(&db)?;
+        let comparison = crate::db::interactive::tactic_feedback::query(path.clone());
+        let issue = |db: &Connection| {
+            study_store::issue(db, Some((&card, "tactic")))?;
+            Ok::<_, anyhow::Error>(study_store::state(db)?.unwrap())
+        };
+        let old_attempt = issue(&db)?;
+        let play = crate::full_line_store::for_review(&db, old_attempt)?.unwrap();
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        let job = db.query_row(
+            "SELECT id FROM jobs WHERE operation='mate_audit'",
+            [],
+            |row| row.get(0),
+        )?;
+        crate::game_pipeline::tests::run_mate_scan(&mut db, game_id, job)?;
+        let outcome: String = db.query_row(
+            "SELECT outcome FROM game_mate_audit WHERE card=?1",
+            [&card],
+            |row| row.get(0),
+        )?;
+        assert_eq!(outcome, "replaced");
+        let old_answer = review::move_full_line(
+            &mut db,
+            crate::full_line::Move {
+                dataset: dataset.clone(),
+                play,
+                step: 0,
+                played: Some(played.into()),
+            },
+            review::FullLineSurface::Study,
+        )?;
+        assert_eq!(old_answer.view.result.unwrap().rating.label(), "Again");
+        let old_feedback: Value =
+            serde_json::from_slice(&comparison.execute((dataset.clone(), old_attempt)).await?)?;
+        assert_eq!(old_feedback["best"], fork_move);
+        assert_eq!(old_feedback["best_score"]["white"], -300);
+
+        let new_attempt = issue(&db)?;
+        assert!(crate::full_line_store::for_review(&db, new_attempt)?.is_none());
+        let new_answer = review::answer(
+            &mut db,
+            AnswerIntentV1 {
+                dataset: dataset.clone(),
+                attempt: new_attempt,
+                action: AnswerAction::Play(played.into()),
+            },
+        )?;
+        assert_eq!(serde_json::to_value(new_answer)?["rating"], "Again");
+        let new_feedback: Value =
+            serde_json::from_slice(&comparison.execute((dataset, new_attempt)).await?)?;
+        assert_eq!(
+            new_feedback["best"], capture_move,
+            "missing converted capture score"
+        );
+        assert_eq!(new_feedback["best_score"]["white"], -450);
+        assert_eq!(new_feedback["game"]["first_move"], played);
+        assert_eq!(new_feedback["targets"], json!([]));
         Ok(())
     }
 

@@ -30,6 +30,7 @@ case "${1:-develop}" in
     check_boundary chess::forks::tests::taking_the_last_piece_into_stalemate_is_not_a_payoff
     check_boundary chess::forks::tests::a_mating_capture_keeps_its_actual_material_gain
     check_boundary capture_publication::tests::schema_62_preserves_the_issued_fork_and_updates_future_issuance
+    check_boundary capture_publication::tests::retained_fork_converted_to_capture_discloses_its_accepted_scores
     check_boundary db::interactive::tactic_feedback::tests::accepted_misses_disclose_only_saved_scores
     check_boundary capture_publication::tests::pictured_forks_publish_only_the_best_root_with_its_payoff
     check_boundary capture_publication::tests::retained_unproved_fork_withdraws_only_future_study_work
