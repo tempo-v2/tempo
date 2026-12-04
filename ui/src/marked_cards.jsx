@@ -5,17 +5,18 @@ import { pendingCardAction } from "./answer-journal.js";
 import { usePendingLineEdit } from "./edit_opening.jsx";
 import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 
-const squares = Array.from({ length: 64 }, (_, index) =>
-  "abcdefgh"[index % 8] + (8 - Math.floor(index / 8)));
+const maxCardMarkings = 32;
 
-export function AnnotationBoard({ route, color, ply, onPly, shapes }) {
+export function AnnotationBoard({ route, color, ply, onPly, shapes, editing = false, onDrawingChange }) {
   const game = position(route, ply);
+  const displayedShapes = shapes.filter(shape => shape.ply === ply).map(shape => ({
+    orig: shape.orig, ...(shape.dest ? { dest: shape.dest } : {}), brush: "blue",
+  }));
   return <div className="card-annotation-board">
     <ChessBoard game={game} identity={JSON.stringify([route.fen, route.moves, ply])}
       orientation={color ?? (position(route, 0).turn() === "w" ? "white" : "black")} legal={[]} locked
-      shapes={shapes.filter(shape => shape.ply === ply).map(shape => ({
-        orig: shape.orig, ...(shape.dest ? { dest: shape.dest } : {}), brush: "blue",
-      }))} />
+      shapes={editing ? undefined : displayedShapes} drawnShapes={editing ? displayedShapes : undefined}
+      onDrawingChange={onDrawingChange} />
     <div className="controls">
       <button disabled={ply === 0} onClick={() => onPly(ply - 1)}>Previous position</button>
       <span aria-live="polite">{ply ? `Move ${ply} of ${route.moves.length}` : "Starting position"}</span>
@@ -73,43 +74,30 @@ function NoteEditor({ detail, submit, disabled }) {
   const [notes, setNotes] = useState(detail.saved_notes.notes);
   const [revision, setRevision] = useState(detail.saved_notes.revision);
   const [ply, setPly] = useState(0);
-  const [orig, setOrig] = useState("e2");
-  const [dest, setDest] = useState("");
   const [saved, setSaved] = useState(false);
   function update(change) {
     setSaved(false);
     setNotes(current => ({ ...current, ...change }));
   }
-  function addShape() {
-    if (notes.shapes.length >= 32 || orig === dest ||
-        notes.shapes.some(shape => shape.ply === ply && shape.orig === orig && shape.dest === (dest || null))) return;
-    update({ shapes: [...notes.shapes, { ply, orig, dest: dest || null }] });
+  function draw(shapes) {
+    const otherPositions = notes.shapes.filter(shape => shape.ply !== ply);
+    if (otherPositions.length + shapes.length > maxCardMarkings) return false;
+    update({ shapes: [...otherPositions, ...shapes.map(({ orig, dest }) => ({ ply, orig, dest: dest ?? null }))] });
   }
   return <div className="card-annotation-editor">
-    <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={notes.shapes} />
+    <div>
+      <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={notes.shapes} editing
+        onDrawingChange={disabled ? undefined : draw} />
+      <p>Right-click a square to highlight it. Right-drag to draw an arrow. Repeat to remove a marking.</p>
+      {notes.shapes.length === maxCardMarkings && <p role="status">This card has 32 markings. Remove one to add another.</p>}
+    </div>
     <div>
       <label>Explanation<textarea rows={4} maxLength={4096} disabled={disabled}
         value={notes.explanation} onChange={event => update({ explanation: event.target.value })} /></label>
-      <label>Annotations<textarea rows={3} maxLength={4096} disabled={disabled}
-        value={notes.annotation} onChange={event => update({ annotation: event.target.value })} /></label>
-      <fieldset disabled={disabled}>
-        <legend>Board markings for this position</legend>
-        <div className="controls">
-          <label>Square or arrow start <select value={orig} onChange={event => setOrig(event.target.value)}>
-            {squares.map(square => <option key={square}>{square}</option>)}
-          </select></label>
-          <label>Arrow end <select value={dest} onChange={event => setDest(event.target.value)}>
-            <option value="">Highlight square</option>
-            {squares.map(square => <option key={square}>{square}</option>)}
-          </select></label>
-          <button disabled={notes.shapes.length >= 32 || orig === dest} onClick={addShape}>Add marking</button>
-        </div>
-        {notes.shapes.map((shape, index) => shape.ply === ply && <button
-          key={`${shape.orig}/${shape.dest}`}
-          onClick={() => update({ shapes: notes.shapes.filter((_, at) => at !== index) })}>
-          Remove {shape.dest ? `${shape.orig} to ${shape.dest} arrow` : `${shape.orig} highlight`}
-        </button>)}
-      </fieldset>
+      {notes.annotation && <section className="card-annotation" aria-label="Previous annotation">
+        <h3>Previous annotation</h3>
+        <p>{notes.annotation}</p>
+      </section>}
       <button className="primary" disabled={disabled} onClick={() => submit(
         { kind: "annotate", target: detail.target, revision, notes },
         receipt => { setRevision(receipt.revision); setSaved(true); },
