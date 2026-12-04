@@ -153,7 +153,7 @@ pub(super) async fn preview_variant(
 
 pub(super) async fn compare_variant(
     State(app): State<application::CompareVariantEdit>,
-    Json(input): Json<crate::variant_authoring::Draft>,
+    Json(input): Json<crate::variant_authoring::Compare>,
 ) -> ApiResult {
     app.call(input).await
 }

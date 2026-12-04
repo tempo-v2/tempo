@@ -42,6 +42,13 @@ pub struct Draft {
 }
 
 #[derive(Deserialize)]
+pub struct Compare {
+    draft: Draft,
+    command: String,
+    dataset: String,
+}
+
+#[derive(Deserialize)]
 pub struct Save {
     draft: Draft,
     command: String,
@@ -253,8 +260,8 @@ fn prepare_edit(
     })
 }
 
-async fn prepare(reader: Reader, database: std::path::PathBuf, draft: Draft) -> Result<Edit> {
-    crate::optional_read::read_value(reader, database, move |db, stopped| {
+async fn prepare_preview(database: std::path::PathBuf, draft: Draft) -> Result<Edit> {
+    crate::optional_read::read_value(Reader::VariantPreview, database, move |db, stopped| {
         let tx = db.transaction()?;
         prepare_edit(&tx, &draft, crate::db::dataset(&tx)?, stopped)
     })
@@ -264,9 +271,7 @@ async fn prepare(reader: Reader, database: std::path::PathBuf, draft: Draft) -> 
 pub async fn preview(database: std::path::PathBuf, draft: Draft) -> crate::ApiResult {
     let draft_id = draft_identity(&draft).map_err(ApiError)?;
     let address = draft.address.clone();
-    let edit = prepare(Reader::VariantPreview, database, draft)
-        .await
-        .map_err(ApiError)?;
+    let edit = prepare_preview(database, draft).await.map_err(ApiError)?;
     let moves = edit
         .comparison
         .as_ref()
@@ -298,9 +303,29 @@ pub async fn preview(database: std::path::PathBuf, draft: Draft) -> crate::ApiRe
 pub async fn compare(
     database: std::path::PathBuf,
     opening_engine: Option<crate::opening_engine::Endpoint>,
-    draft: Draft,
+    input: Compare,
 ) -> crate::ApiResult {
-    let edit = prepare(Reader::VariantCompare, database, draft)
+    let edit =
+        crate::optional_read::read_value(Reader::VariantCompare, database, move |db, stopped| {
+            let tx = db.transaction()?;
+            let dataset = crate::db::dataset(&tx)?;
+            ensure!(dataset == input.dataset, DatasetChanged);
+            let Address::Override {
+                base,
+                color,
+                variant,
+                ..
+            } = &input.draft.address
+            else {
+                anyhow::bail!("Select an override to compare.");
+            };
+            let current = basis(&tx, base, color, variant)?;
+            ensure!(
+                command(&dataset, &input.draft, &current)? == input.command,
+                catalog::Stale
+            );
+            prepare_edit(&tx, &input.draft, dataset, stopped)
+        })
         .await
         .map_err(ApiError)?;
     let (fen, moves) = edit
@@ -326,9 +351,9 @@ pub async fn compare(
         tokio::time::Instant::now() + std::time::Duration::from_secs(5),
     )
     .await;
-    Ok(axum::Json(
-        serde_json::json!({"evaluation":result,"notation":notation}),
-    ))
+    Ok(axum::Json(serde_json::json!({
+        "evaluation":result,"notation":notation,"command":edit.command,"dataset":edit.dataset
+    })))
 }
 
 enum PreparedSave {
@@ -429,7 +454,50 @@ mod tests {
     use crate::{Database, Runtime, router};
     use axum::http::StatusCode;
     use serde_json::{Value, json};
-    use std::{future::IntoFuture, sync::Arc};
+    use std::{
+        future::IntoFuture,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    async fn comparison_engine(
+        database: &std::path::Path,
+    ) -> Result<(u32, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)> {
+        use crate::tactic_worker_protocol as wire;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let socket = wire::engine_path(database);
+        let parent = socket.parent().context("Missing engine socket directory")?;
+        std::fs::create_dir(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        let owner = std::fs::metadata(database)?.uid();
+        let listener = tokio::net::UnixListener::bind(socket)?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut input = String::new();
+                if BufReader::new(&mut stream)
+                    .read_line(&mut input)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let request: wire::EngineRequest = serde_json::from_str(&input).unwrap();
+                assert!(matches!(
+                    request.mode,
+                    wire::EngineMode::CompareReplies { .. }
+                ));
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = wire::send(&mut stream, &wire::ReplyComparison::Busy).await;
+            }
+        });
+        Ok((owner, calls, server))
+    }
 
     fn seed_gap(
         db: &Connection,
@@ -467,7 +535,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_variant_saves_are_fenced_and_replay_without_publishing_cards() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = tempfile::Builder::new().prefix("tv").tempdir_in("/tmp")?;
         let database = root.path().join("variant-http.sqlite");
         let db = Database::init(&database)?;
         let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4")?.main;
@@ -486,7 +554,9 @@ mod tests {
         };
         let original_cards = count(&db)?;
         let writer = crate::writer::Writer::start(db, None)?;
-        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
+        let (owner, engine_calls, engine) = comparison_engine(&database).await?;
+        let app =
+            Arc::new(Runtime::new(database.clone(), writer.clone(), None).with_test_engine(owner));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let server =
@@ -509,10 +579,12 @@ mod tests {
             assert_eq!(post("", create.clone()).await?.error_for_status()?.json::<Value>().await?, variant);
             let draft = json!({"address":{"kind":"override","base":base,"color":"white",
                 "variant":variant["id"],"ply":4},"pgn":"1. e4 e5 2. Nf3 Nc6 3. Bb5"});
+            let compare_draft = draft.clone();
             let variant_id = variant["id"].as_str().unwrap();
             let comparison = Reader::VariantCompare.slot().try_acquire()?;
             assert_eq!(
-                post("/compare", draft.clone()).await?.status(),
+                post("/compare", json!({"draft":draft,"command":"not-admitted","dataset":dataset}))
+                    .await?.status(),
                 StatusCode::SERVICE_UNAVAILABLE
             );
             let browse = |address: String| {
@@ -531,15 +603,13 @@ mod tests {
             assert_eq!(replacements["replacements"], json!([]));
             drop(comparison);
             assert_eq!(preview["moves"], json!(["Bc4", "Bb5"]));
-            assert_eq!(
-                post("/compare", draft.clone())
-                    .await?
-                    .error_for_status()?
-                    .json::<Value>()
-                    .await?["evaluation"]["status"],
-                "unavailable"
-            );
             let command = json!({"command":preview["command"],"draft":draft,"dataset":preview["dataset"]});
+            let compared = post("/compare", command.clone())
+                .await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(compared["evaluation"]["status"], "busy");
+            assert_eq!(compared["command"], command["command"]);
+            assert_eq!(compared["dataset"], command["dataset"]);
+            assert_eq!(engine_calls.load(Ordering::SeqCst), 1);
             let intent = serde_json::from_value::<Save>(command.clone())?;
             let draft_id = draft_identity(&intent.draft)?;
             let PreparedSave::Pending(edit) = prepare_save(
@@ -569,7 +639,9 @@ mod tests {
             let accepted_id = accepted["command"].as_str().unwrap();
             crate::opening_replacement::record_receipt(&other_db, accepted_id, &accepted)?;
             let other_writer = crate::writer::Writer::start(other_db, None)?;
-            let other_app = Arc::new(Runtime::new(other_path.clone(), other_writer.clone(), None));
+            let (other_owner, other_engine_calls, other_engine) = comparison_engine(&other_path).await?;
+            let other_app = Arc::new(Runtime::new(other_path.clone(), other_writer.clone(), None)
+                .with_test_engine(other_owner));
             let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let other_port = other_listener.local_addr()?.port();
             let other_server = tokio::spawn(
@@ -585,7 +657,14 @@ mod tests {
                     .json(&create).send().await?;
                 Ok::<_, reqwest::Error>((reply.status(), reply.json::<Value>().await?))
             }.await;
+            let wrong_compare = http.post(format!("http://127.0.0.1:{other_port}/api/coverage/variants/compare"))
+                .json(&command).send().await;
             other_server.abort();
+            other_engine.abort();
+            let wrong_compare = wrong_compare?;
+            assert_eq!(wrong_compare.status(), StatusCode::CONFLICT);
+            assert_eq!(wrong_compare.json::<Value>().await?["code"], "variant_dataset_changed");
+            assert_eq!(other_engine_calls.load(Ordering::SeqCst), 0);
             let (create_status, create_mismatch) = wrong_create?;
             assert_eq!(create_status, StatusCode::CONFLICT, "variant creation crossed datasets");
             assert_eq!(create_mismatch["code"], "variant_dataset_changed");
@@ -809,10 +888,39 @@ mod tests {
                 "dataset":dataset,"draft":trimmed,"command":preview["command"]
             })).await?.error_for_status()?.json::<Value>().await?;
             assert_eq!(saved["destination"], "base");
+
+            let preview = post("/preview", compare_draft.clone()).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(preview["moves"], json!(["Bc4", "Bb5"]));
+            let expected = json!({"draft":compare_draft,"command":preview["command"],"dataset":preview["dataset"]});
+            let changed = catalog::prepare_opening(&opening("1. e4 e5 2. Nf3 Nc6 3. Be2")?)?;
+            let reply_position = changed.cards.last().context("Missing replacement reply")?.position.clone();
+            let edit_base = base.clone();
+            writer.foreground(move |db| {
+                let tx = db.transaction()?;
+                let choices = [(reply_position, "f1e2".into())].into();
+                let plan = crate::opening_replacement::plan(&tx, &edit_base, "white", &choices, &[changed])?;
+                crate::db::interactive::opening_authoring::apply_replacement(&tx, &edit_base, &plan)?;
+                tx.commit()?;
+                Ok(())
+            }).await?;
+
+            let stale = post("/compare", expected).await?;
+            assert_eq!(stale.status(), StatusCode::CONFLICT, "comparison dispatched after the base reply changed");
+            assert_eq!(stale.json::<Value>().await?["code"], "stale_gap");
+            assert_eq!(engine_calls.load(Ordering::SeqCst), 1);
+            let current = post("/preview", compare_draft.clone()).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(current["moves"], json!(["Be2", "Bb5"]));
+            let fresh = post("/compare", json!({
+                "draft":compare_draft,"command":current["command"],"dataset":current["dataset"]
+            })).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(fresh["evaluation"]["status"], "busy");
+            assert_eq!(fresh["command"], current["command"]);
+            assert_eq!(engine_calls.load(Ordering::SeqCst), 2);
             Ok(())
         }
         .await;
         server.abort();
+        engine.abort();
         result
     }
 }
