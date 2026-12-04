@@ -144,7 +144,8 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
   };
 }
 
-export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes, promotionTarget, locked = false, retainMoveOnLock = false, animationDurationMs }) {
+export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes,
+  drawnShapes, onDrawingChange, promotionTarget, locked = false, retainMoveOnLock = false, animationDurationMs }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const ref = useRef(null);
@@ -201,6 +202,13 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   return <div className="board-shell">
     <Board ref={ref} animationDurationMs={animationDurationMs ?? pieceGlideMs} positionIdentity={key} positionRevision={0} fen={fen}
       orientation={orientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
+      drawnShapes={drawnShapes} lockedDrawingBrush={onDrawingChange ? "blue" : undefined}
+      drawingEnabled={drawnShapes ? Boolean(onDrawingChange) : undefined}
+      drawingWhileLocked={Boolean(onDrawingChange)}
+      onDrawingChange={onDrawingChange ? event => {
+        if (event.positionIdentity === key && onDrawingChange(event.shapes) === false)
+          ref.current?.clearInput();
+      } : undefined}
       mode="legal" keyboardMoves={Boolean(onMove)} readOnly={!onMove} locked={locked || Boolean(choices)}
       retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={570}
       destinations={destinations}

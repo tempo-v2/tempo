@@ -530,13 +530,15 @@ test("Marked cards resumes a recovered tactic replacement through its editor wit
   }
 });
 
-test("marked notes reload the saved revision and can be edited again after a conflict", async t => {
+test("marked notes draw and save by position with exact recovery and revision conflict handling", async t => {
   const { parseHTML } = await import("linkedom");
   const { act, createElement } = await import("react");
   const { createRoot } = await import("react-dom/client");
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
+  window.HTMLElement.prototype.getBoundingClientRect = () =>
+    ({ left: 0, top: 0, width: 512, height: 512, right: 512, bottom: 512 });
   const fakeGlobals = {
     window, document,
     HTMLElement: window.HTMLElement,
@@ -572,10 +574,12 @@ test("marked notes reload the saved revision and can be edited again after a con
   const target = { card: "marked-card", version: "card-version" };
   const route = { fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", moves: ["e2e4"] };
   const mark = { id: 1, title: "Marked puzzle", current: true };
-  const original = { explanation: "Original explanation", annotation: "", shapes: [] };
+  const original = { explanation: "Original explanation", annotation: "Previously saved text", shapes: [] };
   const remote = { ...original, explanation: "Other tab saved an explanation" };
   let persisted = { revision: 0, notes: original };
   let blind = false;
+  let loseNextReceipt = false;
+  const accepted = new Map();
   const submissions = [];
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
@@ -586,7 +590,7 @@ test("marked notes reload the saved revision and can be edited again after a con
       return Response.json({ target, route, title: mark.title, kind: "tactic", saved_notes: persisted });
     }
     assert.equal(url.pathname, "/api/study/card-action");
-    const { action } = JSON.parse(options.body);
+    const { action, request } = JSON.parse(options.body);
     if (action.kind === "review") {
       assert.deepEqual(action, { kind: "review", mark: mark.id,
         activity: { kind: "tactic", attempt: 8 }, authorization: "marked-view-token" });
@@ -595,39 +599,96 @@ test("marked notes reload the saved revision and can be edited again after a con
     }
     assert.equal(action.kind, "annotate");
     assert.deepEqual(action.target, target);
-    submissions.push(action);
+    submissions.push({ action, request });
+    if (accepted.has(request)) return Response.json(accepted.get(request));
     if (action.revision !== persisted.revision) return Response.json({ code: "stale_card_version",
       error: "The card changed. Reopen it before making changes." }, { status: 409 });
     persisted = { revision: persisted.revision + 1, notes: action.notes };
-    return Response.json({ kind: "annotated", revision: persisted.revision });
+    const receipt = { kind: "annotated", revision: persisted.revision };
+    accepted.set(request, receipt);
+    if (loseNextReceipt) {
+      loseNextReceipt = false;
+      throw new TypeError("Connection lost after save");
+    }
+    return Response.json(receipt);
   });
   const root = createRoot(document.querySelector("main"));
   const button = name => [...document.querySelectorAll("button")].find(element => element.textContent === name);
   const click = name => act(async () => { button(name).dispatchEvent(new window.Event("click", { bubbles: true })); });
+  function mouse(type, square, button = 2, modifiers = {}) {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, {
+      clientX: ("abcdefgh".indexOf(square[0]) + 0.5) * 64,
+      clientY: (8.5 - Number(square[1])) * 64,
+      button, buttons: type === "mouseup" ? 0 : button === 2 ? 2 : 1, isTrusted: true, ...modifiers,
+    });
+    document.querySelector("cg-board").dispatchEvent(event);
+  }
+  const draw = (from, to = from, button = 2, modifiers) => act(async () => {
+    mouse("mousedown", from, button, modifiers);
+    mouse("mouseup", to, button, modifiers);
+  });
+  const boardShapes = async () => {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return [...document.querySelectorAll(".cg-shapes > g circle, .cg-shapes > g line")].map(shape => shape.localName);
+  };
   try {
     await act(async () => { root.render(createElement(module.exports.MarkedCards, { dataset: "test-dataset" })); });
     await click("Marked puzzle");
     assert.equal(document.querySelector("textarea").defaultValue, original.explanation);
-    await click("Add marking");
+    assert.equal(document.querySelectorAll("textarea").length, 1);
+    assert.equal(document.querySelector('[aria-label="Previous annotation"] p').textContent, original.annotation);
+    await draw("e2");
+    await draw("a3", "a3", 0);
+    await draw("e4", "e4", 0);
     persisted = { revision: 1, notes: remote };
     await click("Save notes");
-    assert.equal(submissions[0].revision, 0);
-    assert.ok(button("Remove e2 highlight"), "a conflict keeps the local draft until explicit reload");
+    assert.equal(submissions[0].action.revision, 0);
+    assert.deepEqual(submissions[0].action.notes.shapes, [{ ply: 0, orig: "e2", dest: null }]);
+    assert.deepEqual(submissions[0].action.notes.shapes, [{ ply: 0, orig: "e2", dest: null }]);
+    assert.deepEqual(await boardShapes(), ["circle"], "a conflict keeps the local draft until explicit reload");
     await click(button("Reload saved notes") ? "Reload saved notes" : "Reload");
-    const cleared = !button("Remove e2 highlight");
-    await click("Add marking");
+    assert.deepEqual(await boardShapes(), []);
+    await draw("e2");
+    await act(async () => { mouse("mousedown", "h8"); });
+    await click("Next position");
+    await act(async () => { mouse("mouseup", "h8"); });
+    await draw("e4", "a3", 2, { altKey: true });
+    await act(async () => { mouse("mousedown", "b6"); });
+    loseNextReceipt = true;
     await click("Save notes");
-    assert.equal(submissions[1].revision, 1, "reload uses the revision just read from the server");
-    assert.ok(cleared, "reload shows the other tab's saved notes before reapplying changes");
-    assert.deepEqual(persisted, { revision: 2, notes: { ...remote, shapes: [{ ply: 0, orig: "e2", dest: null }] } });
+    mouse("mouseup", "b6");
+    await click("Retry saved action");
+    assert.deepEqual(submissions[2], submissions[1], "retry delivers the original request and draft");
+    assert.equal(submissions[1].action.revision, 1, "reload uses the revision just read from the server");
+    const highlight = { ply: 0, orig: "e2", dest: null };
+    const arrow = { ply: 1, orig: "e4", dest: "a3" };
+    assert.deepEqual(persisted, { revision: 2, notes: { ...remote, shapes: [highlight, arrow] } });
     assert.equal(document.querySelector("textarea").defaultValue, remote.explanation);
     assert.match(document.querySelector("main").textContent, /Notes saved/);
-    await click("Remove e2 highlight");
+    await click("Back to marked cards");
+    await click("Marked puzzle");
+    assert.deepEqual(await boardShapes(), ["circle"]);
+    await click("Next position");
+    assert.deepEqual(await boardShapes(), ["line"]);
+    await draw("e4", "a3");
     await click("Save notes");
-    assert.equal(submissions[2].revision, 2, "an accepted save supplies the next revision without reloading");
-    assert.deepEqual(persisted, { revision: 3, notes: remote });
+    assert.equal(submissions[3].action.revision, 2);
+    assert.deepEqual(persisted, { revision: 3, notes: { ...remote, shapes: [highlight] } });
 
-    persisted = { revision: 4, notes: remote };
+    const manyMarks = ["8", "7", "6", "5"].flatMap(rank =>
+      [..."abcdefgh"].map(file => ({ ply: 0, orig: file + rank, dest: null })));
+    persisted = { revision: 4, notes: { ...remote, shapes: manyMarks } };
+    await click("Back to marked cards");
+    await click("Marked puzzle");
+    assert.match(document.querySelector("main").textContent, /This card has 32 markings/);
+    await draw("e2");
+    assert.equal((await boardShapes()).length, 32);
+    await draw("a8");
+    await click("Save notes");
+    assert.deepEqual(persisted.notes.shapes, manyMarks.slice(1));
+
+    persisted = { revision: 6, notes: remote };
     blind = true;
     await click("Save notes");
     await click("Reload saved notes");
