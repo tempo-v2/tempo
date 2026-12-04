@@ -675,7 +675,7 @@ export function Gaps() {
       {pickerLookupFailed && <button type="button" onClick={() => setPickerLookupRetry(count => count + 1)}>
         Retry saved repertoire lookup
       </button>}
-      {book && <VariantPicker key={repertoireKey(book)} book={book} variant={draft.variant} disabled={locked}
+      {book && <VariantPicker canCreate={Boolean(variantSave.dataset)} key={repertoireKey(book)} book={book} variant={draft.variant} disabled={locked}
         onSelect={variant => {setShowOverride(false);update({variant});}} />}
       {book && draft.variant && <button type="button" onClick={() => setShowOverride(value => !value)}>
         {showOverride ? "Close variant editor" : "Edit variant"}
@@ -685,13 +685,16 @@ export function Gaps() {
       <button disabled={!book} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>
     {showOverride && book && draft.variant && <React.Fragment key={draft.variant + ":" + variantEditRevision}>
       <VariantReplacements address={{ base:book.id,color:book.color,variant:draft.variant }}
-        disabled={locked} save={variantSave.save} />
+        disabled={locked} dataset={variantSave.dataset} save={variantSave.save} />
       <VariantEditor override={{ base:book.id,color:book.color,variant:draft.variant }} baseName={book.example_line}
-        variantName="variant" disabled={locked} save={variantSave.save} />
+        variantName="variant" disabled={locked} dataset={variantSave.dataset} save={variantSave.save} />
     </React.Fragment>}
     {variantSave.pending && <button type="button" disabled={variantSave.saving}
       onClick={() => variantSave.save(variantSave.pending)}>Retry same variant save</button>}
     {variantSave.notice && <p role="status">{variantSave.notice}</p>}
+    {variantSave.contextError && <><p role="status">Variant saves are unavailable. {variantSave.contextError}</p>
+      <button type="button" onClick={variantSave.retryContext}>Retry connecting variant saves</button>
+    </>}
     {busy && <p role="status">Working…</p>}{alert && <p role="alert">{alert}</p>}
     {error && (!report || !books.length) && <button disabled={busy} onClick={() => setReload(n => n + 1)}>Reload gaps</button>}{status && <p role="status">{status}</p>}
     {draft.applyCommand && <button disabled={busy} onClick={() => applyOrder(draft.applyCommand)}>Retry applying order</button>}
@@ -713,7 +716,7 @@ export function Gaps() {
         <VariantEditor key={report.id + ":" + gapIndex} gap={{report:report.id,gap:gapIndex}}
           initial={lead(report,gap).pgn.replace(/\*\s*$/, "").trimEnd()} disabled={blocked}
           baseName={reportBook?.example_line ?? "base repertoire"} variantName={report.variant_name ?? "variant"}
-          save={variantSave.save} />
+          dataset={variantSave.dataset} save={variantSave.save} />
       </section>}
       {gap && !report.scan.variant && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>
         {!saved && <GapReview

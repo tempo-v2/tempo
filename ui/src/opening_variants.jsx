@@ -3,7 +3,6 @@ import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
 
 const pendingKey = "tempo-lean-variant-save-v1";
-const acknowledgementKey = pendingKey + ".accepted";
 const journalChanged = pendingKey + ".changed";
 const savedNotice = "Saved. Run a new scan to see the updated coverage.";
 
@@ -34,91 +33,144 @@ function matchesOutcome(reply, payload) {
     && outcome.destination === expected.destination && sameAddress(expected.address, outcome.address);
 }
 
-function pendingSave() {
-  const pending = stored(pendingKey);
-  return matchesOutcome(stored(acknowledgementKey), pending) ? null : pending;
+function journalFor(dataset) {
+  const key = pendingKey + ":" + encodeURIComponent(dataset);
+  const acceptedKey = key + ".accepted";
+  const accepted = stored(acceptedKey);
+  const saved = accepted?.dataset === dataset ? accepted : null;
+  const candidate = stored(key);
+  const pending = candidate?.expected?.dataset === dataset && !matchesOutcome(saved, candidate) ? candidate : null;
+  return { dataset, key, acceptedKey, saved, pending };
 }
 
 export function useVariantSave(onSaved) {
-  const [pending, setPending] = useState(pendingSave);
+  const [journal, setJournal] = useState(null);
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState(() => !pendingSave() && stored(acknowledgementKey) ? savedNotice : null);
+  const [failure, setFailure] = useState(null);
+  const [contextError, setContextError] = useState("");
+  const [generation, refresh] = useState(0);
+  const active = useRef(null);
   const sending = useRef(false);
   const callback = useRef(onSaved);
-  const observed = useRef(stored(acknowledgementKey)?.command);
+  const observed = useRef(null);
   useEffect(() => { callback.current = onSaved; }, [onSaved]);
 
   useEffect(() => {
+    function invalidate() {
+      active.current = null;
+      setJournal(null);
+    }
+    function hide() {
+      if (document.hidden) invalidate();
+    }
+    document.addEventListener("visibilitychange", hide);
+    const stop = visibleRead(async signal => {
+      invalidate();
+      setContextError("");
+      try {
+        const { dataset } = await readView("context", signal);
+        if (typeof dataset !== "string" || !dataset) throw new Error("Tempo dataset was unavailable.");
+        const next = journalFor(dataset);
+        observed.current = next.saved?.command;
+        active.current = dataset;
+        setJournal(next);
+      } catch (error) {
+        if (!signal.aborted) setContextError(error.message);
+      }
+    }, undefined, { refreshOnReturn: true });
+    return () => {
+      stop();
+      active.current = null;
+      document.removeEventListener("visibilitychange", hide);
+    };
+  }, [generation]);
+
+  useEffect(() => {
     function sync() {
-      setPending(pendingSave());
-      const command = stored(acknowledgementKey)?.command;
+      if (!active.current) return;
+      const next = journalFor(active.current);
+      setJournal(next);
+      const command = next.saved?.command;
       if (command && command !== observed.current) {
         observed.current = command;
-        setNotice(savedNotice);
+        setFailure(null);
         callback.current(true);
       }
     }
     const syncStorage = event => {
-      if (event.key === pendingKey || event.key === acknowledgementKey || event.key === null) sync();
+      if (!active.current) return;
+      const { key, acceptedKey } = journalFor(active.current);
+      if (event.key === key || event.key === acceptedKey || event.key === null) sync();
     };
     window.addEventListener("storage", syncStorage);
     window.addEventListener(journalChanged, sync);
-    sync();
     return () => {
       window.removeEventListener("storage", syncStorage);
       window.removeEventListener(journalChanged, sync);
     };
   }, []);
 
+  function retryContext() {
+    active.current = null;
+    setJournal(null);
+    refresh(value => value + 1);
+  }
+
   async function save(payload) {
-    if (sending.current) return;
+    const dataset = payload.expected?.dataset;
+    if (!dataset || dataset !== active.current || sending.current) return;
+    const { key, acceptedKey } = journalFor(dataset);
     sending.current = true;
     setSaving(true);
-    setNotice(null);
+    setFailure(null);
     try {
-      await navigator.locks.request(pendingKey, async () => {
-        if (matchesOutcome(stored(acknowledgementKey), payload)) {
-          setPending(pendingSave());
-          setNotice(savedNotice);
-          return;
-        }
-        const existing = pendingSave();
-        if (existing && existing.command !== payload.command) throw new Error("Retry the pending save first.");
-        const command = existing ?? payload;
-        localStorage.setItem(pendingKey, JSON.stringify(command));
+      await navigator.locks.request(key, async () => {
+        if (dataset !== active.current) return;
+        const { pending, saved } = journalFor(dataset);
+        if (matchesOutcome(saved, payload)) return;
+        if (pending && pending.command !== payload.command) throw new Error("Retry the pending save first.");
+        const command = pending ?? payload;
+        localStorage.setItem(key, JSON.stringify(command));
         window.dispatchEvent(new window.Event(journalChanged));
         try {
           const { draft, command: id } = command;
-          const reply = await api("coverage/variants/save", { draft, command: id }, undefined, { requireJson: true });
+          const reply = await api("coverage/variants/save", { draft, command: id, dataset }, undefined, { requireJson: true });
           if (!matchesOutcome(reply, command)) throw new Error("Retry this save to confirm the result.");
-          localStorage.setItem(acknowledgementKey, JSON.stringify(addressedOutcome(reply, draft)));
+          localStorage.setItem(acceptedKey, JSON.stringify(addressedOutcome(reply, draft)));
         } catch (error) {
-          if (error.code === "stale_gap" || [400, 413, 422].includes(error.status)) {
-            localStorage.removeItem(pendingKey);
+          if (error.code === "variant_dataset_changed") {
+            if (dataset === active.current) retryContext();
+          } else if (error.code === "stale_gap" || [400, 413, 422].includes(error.status)) {
+            localStorage.removeItem(key);
             window.dispatchEvent(new window.Event(journalChanged));
-            onSaved(false);
+            if (dataset === active.current) onSaved(false);
           }
           throw error;
         }
         try {
-          localStorage.removeItem(pendingKey);
+          localStorage.removeItem(key);
         } finally {
           // The accepted outcome still owns the command if local cleanup fails.
           window.dispatchEvent(new window.Event(journalChanged));
         }
       });
     } catch (error) {
-      if (!matchesOutcome(stored(acknowledgementKey), payload)) setNotice(error.message);
+      if (dataset === active.current && !matchesOutcome(journalFor(dataset).saved, payload)) {
+        setFailure({ dataset, message: error.message });
+      }
     } finally {
       sending.current = false;
       setSaving(false);
     }
   }
 
-  return { pending, saving, notice, save };
+  const dataset = journal?.dataset;
+  const pending = journal?.pending ?? null;
+  const notice = failure?.dataset === dataset ? failure?.message : (!pending && journal?.saved ? savedNotice : null);
+  return { dataset, pending, saving, notice, save, contextError, retryContext };
 }
 
-export function VariantPicker({ book, variant, onSelect, disabled }) {
+export function VariantPicker({ book, variant, onSelect, disabled, canCreate }) {
   const [rows, setRows] = useState([]);
   const [name, setName] = useState("");
   const [error, setError] = useState("");
@@ -165,7 +217,7 @@ export function VariantPicker({ book, variant, onSelect, disabled }) {
       {rows.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
     </select></label>
     <label>New variant name <input maxLength={160} value={name} onChange={event => setName(event.target.value)} /></label>
-    <button type="button" disabled={!name.trim()} onClick={create}>Create linked variant</button>
+    <button type="button" disabled={!canCreate || !name.trim()} onClick={create}>Create linked variant</button>
     {error && <><p role="alert">{error}</p><button type="button" onClick={() => { setError(""); refresh(value => value + 1); }}>Reload variants</button></>}
   </fieldset>;
 }
@@ -187,7 +239,7 @@ function evaluation(score) {
   return (score.white > 0 ? "+" : "") + (score.white / 100).toFixed(2);
 }
 
-export function VariantEditor({ override, gap, initial = "", disabled, save, baseName, variantName }) {
+export function VariantEditor({ override, gap, initial = "", disabled, dataset, save, baseName, variantName }) {
   const [pgn, setPgn] = useState(initial);
   const [ply, setPly] = useState("");
   const [preview, setPreview] = useState(null);
@@ -269,7 +321,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, save, bas
     {preview?.comparison && <button type="button" disabled={comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
     {comparison?.pending && <p role="status">Comparing with Stockfish…</p>}
     {comparison?.error && <p role="status">{comparison.error}</p>}
-    {preview && <button type="button" onClick={() => { clearComparison(); save({ draft, command: preview.command, expected: preview.expected }); }}>
+    {preview && <button type="button" disabled={dataset !== preview.expected.dataset} onClick={() => { clearComparison(); save({ draft, command: preview.command, expected: preview.expected }); }}>
       Save to {destination}{preview.destination === "base" ? " · shared by its variants" : ""}
     </button>}
     {engine && (engine.status === "evaluated"
@@ -281,21 +333,24 @@ export function VariantEditor({ override, gap, initial = "", disabled, save, bas
   </fieldset>;
 }
 
-export function VariantReplacements({ address, disabled, save }) {
+export function VariantReplacements({ address, disabled, dataset, save }) {
   const [rows, setRows] = useState([]);
   const [preview, setPreview] = useState(null);
   const [error, setError] = useState("");
+  const [listError, setListError] = useState("");
+  const [generation, refresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const request = useRef(null);
   useEffect(() => () => request.current?.abort(), []);
   useEffect(() => visibleRead(async signal => {
+    setListError("");
     try {
       const result = await readView("coverage/variants/" + encodeURIComponent(address.variant), signal);
       if (!signal.aborted) setRows(result.replacements);
     } catch (error) {
-      if (!signal.aborted) setError(error.message);
+      if (!signal.aborted) setListError(error.message);
     }
-  }), [address.variant]);
+  }), [address.variant, generation]);
 
   async function previewRemoval(position) {
     const controller = new AbortController();
@@ -336,8 +391,11 @@ export function VariantReplacements({ address, disabled, save }) {
     {preview && <>
       <p>Remove the replacement and {preview.removes} saved variant {preview.removes === 1 ? "line" : "lines"}?</p>
       <button type="button" onClick={() => setPreview(null)}>Cancel</button>
-      <button type="button" onClick={() => save({ draft: preview.draft, command: preview.command, expected: preview.expected })}>Confirm removal</button>
+      <button type="button" disabled={dataset !== preview.expected.dataset} onClick={() => save({ draft: preview.draft, command: preview.command, expected: preview.expected })}>Confirm removal</button>
     </>}
     {error && <p role="alert">{error}</p>}
+    {listError && <><p role="alert">{listError}</p>
+      <button type="button" onClick={() => refresh(value => value + 1)}>Retry saved replacement moves</button>
+    </>}
   </fieldset>;
 }

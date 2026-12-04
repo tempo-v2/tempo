@@ -47,7 +47,7 @@ test("variant gap preview names the destination and preserves the exact draft fo
     await act(async () => {
       root.render(createElement(VariantEditor, {
         gap: { report: "ruy-report", gap: 0 }, initial: intended.pgn, baseName: "Italian",
-        variantName: "Ruy Lopez", save: input => { submitted = input; },
+        variantName: "Ruy Lopez", dataset: "dataset-1", save: input => { submitted = input; },
       }));
     });
     assert.deepEqual(requests, []);
@@ -71,7 +71,7 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
     getItem: key => values.get(key), setItem: (key, value) => values.set(key, value),
     removeItem: key => {
-      if (key.endsWith("-v1")) assert.ok(values.get(key + ".accepted"));
+      if (key.includes("-v1:") && !key.endsWith(".accepted")) assert.ok(values.get(key + ".accepted"));
       values.delete(key);
     },
   } });
@@ -100,7 +100,8 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     draft: "draft-digest", destination: "base",
   };
   const payload = { ...request, expected };
-  t.mock.method(globalThis, "fetch", async (_, request) => {
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/context") return Response.json({ dataset: expected.dataset });
     sent.push(JSON.parse(request.body));
     if (sent.length === 1) throw new TypeError("Lost response");
     if (sent.length === 2) return Response.json({ error: "Access denied" }, { status: 403 });
@@ -127,7 +128,7 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     assert.equal(observing.pending, null);
     assert.match(observing.notice, /Saved/);
     assert.deepEqual(accepted, [[false, true], [true, true]]);
-    assert.ok(sent.every(item => JSON.stringify(item) === JSON.stringify({ draft: request.draft, command: request.command })));
+    assert.ok(sent.every(item => JSON.stringify(item) === JSON.stringify({ draft: request.draft, command: request.command, dataset: expected.dataset })));
     assert.equal(sent.length, 6);
 
     await act(async () => { root.unmount(); });
@@ -177,13 +178,12 @@ test("a pending Stockfish comparison leaves Save available and its late reply ca
   });
   const button = label => [...document.querySelectorAll("button")]
     .find(element => element.textContent.trim() === label);
+  const render = dataset => root.render(createElement(VariantEditor, {
+    override, initial: draft.pgn, baseName: "Italian", variantName: "Ruy Lopez", dataset,
+    save: input => { submitted = input; },
+  }));
   try {
-    await act(async () => {
-      root.render(createElement(VariantEditor, {
-        override, initial: draft.pgn, baseName: "Italian", variantName: "Ruy Lopez",
-        save: input => { submitted = input; },
-      }));
-    });
+    await act(async () => render(undefined));
     await act(async () => {
       const select = document.querySelector("select");
       select.querySelector('option[value="4"]').selected = true;
@@ -192,6 +192,8 @@ test("a pending Stockfish comparison leaves Save available and its late reply ca
     await act(async () => button("Preview").click());
     await act(async () => button("Compare with Stockfish").click());
     assert.equal(comparisonSignal.aborted, false);
+    assert.equal(button("Save to Ruy Lopez").hasAttribute("disabled"), true, "Save waits for the dataset");
+    await act(async () => render("dataset-1"));
     const save = button("Save to Ruy Lopez");
     assert.equal(save.closest("fieldset").hasAttribute("disabled"), false);
     assert.equal(save.hasAttribute("disabled"), false);
@@ -209,6 +211,140 @@ test("a pending Stockfish comparison leaves Save available and its late reply ca
       { path: "/api/coverage/variants/preview", body: draft },
       { path: "/api/coverage/variants/compare", body: draft },
     ]);
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+test("variant recovery waits for active dataset and preserves a different dataset's pending Save", async t => {
+  const { useVariantSave } = await componentModule();
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const { localStorage, navigator } = Object.getOwnPropertyDescriptors(globalThis);
+  const values = new Map();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: key => values.get(key), setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  } });
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+    locks: { request: async (_, callback) => callback() },
+  } });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
+  let result;
+  const observed = [];
+  function Journal() {
+    result = useVariantSave(value => observed.push(value));
+    return null;
+  }
+  const root = createRoot(document.querySelector("main"));
+  const sent = [];
+  const draft = { address: { kind: "gap", report: "report-1", gap: 0 }, pgn: "1. e4" };
+  const expected = { command: "accepted-a", address: draft.address, dataset: "A", draft: "digest", destination: "base" };
+  const payload = { draft, command: expected.command, expected };
+  let dataset = "A";
+  let releaseInitialContext;
+  const initialContext = new Promise(resolve => { releaseInitialContext = resolve; });
+  let firstContext = true;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/context") {
+      if (firstContext) {
+        firstContext = false;
+        return initialContext;
+      }
+      return Response.json({ dataset });
+    }
+    sent.push(JSON.parse(request.body));
+    if (sent.length === 1) throw new TypeError("Lost response");
+    if (dataset !== "A") return Response.json({ code: "variant_dataset_changed" }, { status: 409 });
+    return Response.json(expected);
+  });
+  const changeVisibility = async value => {
+    await act(async () => {
+      hidden = value;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+  };
+
+  try {
+    await act(async () => { root.render(createElement(Journal)); });
+    await act(async () => { await result.save(payload); });
+    assert.deepEqual(sent, [], "a save waits for confirmed context");
+    await act(async () => { releaseInitialContext(Response.json({ dataset })); });
+    assert.equal(result.dataset, "A");
+    await act(async () => { await result.save(payload); });
+    assert.deepEqual(result.pending, payload);
+    const [pendingKey] = values.keys();
+
+    // The server can change datasets before this tab sees a fresh context.
+    dataset = "B";
+    await act(async () => { await result.save(result.pending); });
+    assert.equal(result.dataset, "B");
+    assert.equal(result.pending, null);
+    assert.equal(result.notice, null);
+    assert.deepEqual(JSON.parse(values.get(pendingKey)), payload);
+    assert.deepEqual(observed, []);
+    await act(async () => { await result.save(payload); });
+    assert.equal(sent.length, 2, "dataset B must not send A's pending command");
+
+    await changeVisibility(true);
+    dataset = "A";
+    await changeVisibility(false);
+    assert.equal(result.dataset, "A");
+    assert.deepEqual(result.pending, payload);
+    await act(async () => { await result.save(result.pending); });
+    assert.equal(result.pending, null);
+    assert.match(result.notice, /Saved/);
+    assert.deepEqual(observed, [true]);
+    assert.deepEqual(sent, Array.from({ length: 3 }, () => ({ draft, command: expected.command, dataset: "A" })));
+
+    await changeVisibility(true);
+    dataset = "B";
+    await changeVisibility(false);
+    assert.equal(result.dataset, "B");
+    assert.equal(result.notice, null, "dataset B must not display A's accepted Save");
+    assert.equal(sent.length, 3);
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries({ localStorage, navigator })) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+test("saved replacement listing offers explicit retry after temporary unavailability", async t => {
+  const { VariantReplacements } = await componentModule();
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    assert.equal(path, "/api/coverage/variants/ruy");
+    assert.equal(request.method, undefined);
+    if (++reads === 1) return Response.json({ error: "Temporarily unavailable" }, { status: 503 });
+    return Response.json({ replacements: [{ position: "pos", movement: "Bb5", route: { moves: [] }, ply: 0 }] });
+  });
+  try {
+    await act(async () => {
+      root.render(createElement(VariantReplacements, {
+        address: { base: "italian", color: "white", variant: "ruy" }, dataset: "A",
+        save: () => assert.fail("listing must not save"),
+      }));
+    });
+    assert.equal(reads, 1);
+    const retry = [...document.querySelectorAll("button")]
+      .find(button => button.textContent === "Retry saved replacement moves");
+    await act(async () => retry.click());
+    assert.equal(reads, 2);
+    assert.match(document.body.textContent, /Bb5/);
+    assert.doesNotMatch(document.body.textContent, /Retry saved replacement moves/);
   } finally {
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;

@@ -32,6 +32,7 @@ case "${1:-develop}" in
     check_boundary opening_variants::tests::reaches_shared_coverage_by_transposition
     check_boundary opening_variants::tests::queens_gambit_variant_inherits_the_london_englund_reply
     check_boundary variant_authoring::tests::http_variant_saves_are_fenced_and_replay_without_publishing_cards
+    time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives
     check_boundary chess::forks::tests::a_legal_defense_that_draws_the_exchange_blocks_the_payoff
     check_boundary chess::forks::tests::taking_the_last_piece_into_stalemate_is_not_a_payoff
