@@ -542,7 +542,12 @@ pub(crate) fn submit_with_admission(
     admit: impl FnOnce(&Transaction<'_>) -> Result<()>,
 ) -> Result<String> {
     apply_before(db, deadline, |tx| {
-        publish(tx, work, evidence, prepared, admit)
+        let mut admission = Some(admit);
+        let mut admit_once = |tx: &Transaction<'_>| match admission.take() {
+            Some(admit) => admit(tx),
+            None => Ok(()),
+        };
+        publish(tx, work, evidence, prepared, &mut admit_once)
     })
 }
 
@@ -551,7 +556,7 @@ fn publish(
     work: &Work,
     evidence: &Evidence,
     prepared: Option<PreparedMaterial>,
-    admit: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    admit: &mut impl FnMut(&Transaction<'_>) -> Result<()>,
 ) -> Result<String> {
     let candidate = addressed(tx, work)?;
     if let Some(result) = candidate.result {
@@ -585,20 +590,21 @@ fn publish(
                 &board,
             )?
             .is_some_and(|(evidence, _)| scores_report_mate(&board, &evidence)));
-    let can_publish_fork =
-        !held && !mate_precedence && matches!(&prepared, Some(PreparedMaterial::Lesson { .. }));
-    if can_publish_fork
-        || (!candidate.recheck && (work.kind == FindingKind::Capture || mate_precedence))
-    {
-        admit(tx)?;
-    }
     if candidate.recheck {
         let prepared = if held || mate_precedence {
             None
         } else {
             prepared
         };
-        let outcome = finish_fork_recheck(tx, work, &candidate, evidence, prepared, learner_mate)?;
+        let outcome = finish_fork_recheck(
+            tx,
+            work,
+            &candidate,
+            evidence,
+            prepared,
+            learner_mate,
+            admit,
+        )?;
         ensure!(
             tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
             "Fork recheck exceeds its transaction row budget"
@@ -607,6 +613,19 @@ fn publish(
     }
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     if work.kind == FindingKind::Capture {
+        if !held && !mate_precedence {
+            let changes_queue =
+                match catalog::capture_queue_impact(tx, &work.game, work.ply, answer)? {
+                    catalog::CaptureQueueImpact::None => false,
+                    catalog::CaptureQueueImpact::CancelRetired { card } => {
+                        queue_store::cancel_changes_order(tx, &card)?
+                    }
+                    catalog::CaptureQueueImpact::ChangesCatalog => true,
+                };
+            if changes_queue {
+                admit(tx)?;
+            }
+        }
         catalog::finish_deferred_game_capture(
             tx,
             &card,
@@ -616,6 +635,9 @@ fn publish(
     let (outcome, removed) = if held {
         ("kept", false)
     } else if mate_precedence {
+        if catalog::active_game_material(tx, &work.game, work.ply)? {
+            admit(tx)?;
+        }
         let removed = catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
         ("best_outside_candidates", removed)
     } else {
@@ -639,6 +661,7 @@ fn publish(
                                     label,
                                     targets,
                                 } => {
+                                    admit(tx)?;
                                     if catalog::discover_game_tactic(
                                         tx,
                                         &work.game,
@@ -701,7 +724,7 @@ fn publish(
             params![work.game, work.ply, outcome, encoded, removed],
         )?;
         if claim == game_mates::MaterialClaim::AwaitingCapture {
-            finish_material_audit(tx, &work.game, work.ply, None)?;
+            settle_capture_material_audit(tx, &work.game, work.ply, None, admit)?;
         }
     } else {
         tx.execute(
@@ -738,6 +761,7 @@ fn finish_fork_recheck(
     evidence: &Evidence,
     prepared: Option<PreparedMaterial>,
     learner_mate: bool,
+    admit: &mut impl FnMut(&Transaction<'_>) -> Result<()>,
 ) -> Result<&'static str> {
     let outcome = match prepared {
         Some(PreparedMaterial::Lesson {
@@ -750,6 +774,9 @@ fn finish_fork_recheck(
                 params![work.game, work.ply],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            if catalog::held_fork_matches(tx, &card, &previous)? {
+                admit(tx)?;
+            }
             if catalog::release_rechecked_fork(tx, &card, &previous, &solution, label)? {
                 game_tactic_feedback::publish(
                     tx,
@@ -1030,6 +1057,16 @@ pub(crate) fn finish_material_audit(
     ply: usize,
     observed_capture: Option<&CaptureFinding>,
 ) -> Result<()> {
+    settle_capture_material_audit(tx, game, ply, observed_capture, &mut |_| Ok(()))
+}
+
+fn settle_capture_material_audit(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    observed_capture: Option<&CaptureFinding>,
+    admit: &mut impl FnMut(&Transaction<'_>) -> Result<()>,
+) -> Result<()> {
     let Some(card) = game_mates::audit_card(tx, game, ply)? else {
         return Ok(());
     };
@@ -1088,6 +1125,7 @@ pub(crate) fn finish_material_audit(
         });
     let outcome = if card.fork {
         if let Some((evidence, best)) = hanging_piece {
+            admit(tx)?;
             catalog::replace_game_fork_with_capture(
                 tx,
                 &card.card,
@@ -1123,7 +1161,12 @@ pub(crate) fn finish_material_audit(
     let keep_fork = card.fork && outcome == "kept";
     let fork_pending = settle_fork_mate_prerequisite(tx, game, ply, keep_fork)?;
     let settled = game_mates::settle_material_audit(tx, &card.card, outcome)?;
-    if settled && outcome != "withdrawn" && !(keep_fork && fork_pending) {
+    if settled
+        && outcome != "withdrawn"
+        && !(keep_fork && fork_pending)
+        && catalog::retired_game_tactic(tx, &card.card)?
+    {
+        admit(tx)?;
         catalog::release_retained_game_tactic(tx, &card.card)?;
     }
     Ok(())
@@ -1381,7 +1424,7 @@ mod tests {
             let now = chrono::Utc::now().timestamp();
             let fen = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
             let pgn = format!(
-                "[White \"Opponent\"]\n[Black \"Learner\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... Qd4 1/2-1/2"
+                "[White \"Opponent\"]\n[Black \"Learner\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... Qxd4 1/2-1/2"
             );
             let game = crate::games::archive_game(
                 chess::parse_pgn(&pgn, false, 1)?.remove(0)?,
@@ -1428,21 +1471,25 @@ mod tests {
                 [],
             )?;
             if has_review {
-                db.execute(
-                    "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
-                     VALUES ('unrelated','tactic','Review','white',?1,'unrelated','[\"e2e4\"]')",
-                    [chess::fen(&chess::position("")?)],
-                )?;
-                db.execute(
-                    "INSERT INTO learning VALUES('unrelated',1,1,?1,?1)",
-                    [now - 60],
-                )?;
+                for (id, due) in [("unrelated-a", now - 120), ("unrelated-b", now - 60)] {
+                    db.execute(
+                        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                         VALUES (?1,'tactic','Review','white',?2,?1,'[\"e2e4\"]')",
+                        params![id, chess::fen(&chess::position("")?)],
+                    )?;
+                    db.execute(
+                        "INSERT INTO learning VALUES(?1,1,1,?2,?2)",
+                        params![id, due],
+                    )?;
+                }
             }
             while !queue_store::seed_batch(&mut db)? {}
             daily_store::prepare_test_day(&mut db, now)?;
+            let order = queue_store::maintenance_order(&db, now)?;
             assert!(matches!(
-                queue_store::maintenance_order(&db, now)?,
-                queue_store::MaintenanceOrder::Offer(_)
+                (has_review, order),
+                (true, queue_store::MaintenanceOrder::Offer(_))
+                    | (false, queue_store::MaintenanceOrder::NoTacticOffer)
             ));
             let writer = crate::writer::Writer::start(db, None)?;
             let (_shutdown, stop) = tokio::sync::watch::channel(false);
@@ -1465,14 +1512,16 @@ mod tests {
             let version = |db: &Connection| -> rusqlite::Result<i64> {
                 db.pragma_query_value(None, "data_version", |row| row.get(0))
             };
-            let before = version(&reader)?;
-            assert_eq!(submit().await?, deferred);
-            assert_eq!(version(&reader)?, before);
-            assert_eq!(status(&reader)?["forks"]["unresolved"], 1);
-            assert_eq!(
-                daily_store::counts(&reader, now)?.unwrap()["preparing"],
-                false
-            );
+            if has_review {
+                let before = version(&reader)?;
+                assert_eq!(submit().await?, deferred);
+                assert_eq!(version(&reader)?, before);
+                assert_eq!(status(&reader)?["forks"]["unresolved"], 1);
+                assert_eq!(
+                    daily_store::counts(&reader, now)?.unwrap()["preparing"],
+                    false
+                );
+            }
             let dataset = db::dataset(&reader)?;
             let offered = writer
                 .foreground(move |db| {
@@ -1486,10 +1535,10 @@ mod tests {
                     )
                 })
                 .await?;
-            if has_review {
-                assert_eq!(
-                    study_store::test_attempt_card(&reader, offered.unwrap().attempt)?,
-                    "unrelated"
+            let accepted = if has_review {
+                assert!(
+                    study_store::test_attempt_card(&reader, offered.unwrap().attempt)?
+                        .starts_with("unrelated-")
                 );
                 writer
                     .foreground(|db| {
@@ -1512,11 +1561,16 @@ mod tests {
                 writer
                     .foreground(move |db| daily_store::prepare_test_day(db, now))
                     .await?;
+                assert!(matches!(
+                    queue_store::maintenance_order(&reader, now)?,
+                    queue_store::MaintenanceOrder::Offer(_)
+                ));
                 assert_eq!(submit().await?, deferred);
+                after_queue_offer(submit).await?
             } else {
                 assert!(offered.is_none());
-            }
-            let accepted = after_queue_offer(submit).await?;
+                submit().await?
+            };
             assert_eq!(accepted, json!({"status":"ok","outcome":"published"}));
             assert_eq!(status(&reader)?["forks"]["published"], 1);
             assert!(matches!(
@@ -1528,6 +1582,82 @@ mod tests {
             assert_eq!(submit().await?, accepted);
             lock.rollback()?;
             assert_eq!(version(&reader)?, before);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tactic_socket_settles_mate_evidence_while_study_is_preparing() -> Result<()> {
+        use crate::tactic_worker_protocol as wire;
+        use tokio::net::UnixStream;
+
+        for held in [true, false] {
+            let dir = tempfile::tempdir_in("/tmp")?;
+            let path = dir.path().join("db");
+            let db = Database::init(&path)?;
+            let position = chess::position_id(&chess::position(FEN)?);
+            if held {
+                existing(&db, Some(FEN))?;
+                db.execute(
+                    "INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome)
+                     VALUES ('game',0,?1,1,'covered')",
+                    [&position],
+                )?;
+            } else {
+                db.execute(
+                    "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+                     VALUES ('game','w','b','white',zeroblob(8),'fixture','*')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO missed_captures VALUES ('game',0,?1,'e1e2',?2,?3,1)",
+                    params![position, serde_json::to_string(&[A, B])?, FEN],
+                )?;
+            }
+            let now = chrono::Utc::now().timestamp();
+            let work = next(&db, now)?.unwrap();
+            let mut evidence = fixture_evidence(&work, B)?;
+            if !held {
+                let Evidence::Evaluated { lines, .. } = &mut evidence else {
+                    unreachable!();
+                };
+                lines[0].score = Score::Mate {
+                    winner: wire::Side::White,
+                    moves: 3,
+                };
+            }
+            assert!(matches!(
+                queue_store::maintenance_order(&db, now)?,
+                queue_store::MaintenanceOrder::Preparing
+            ));
+            let writer = crate::writer::Writer::start(db, None)?;
+            let (_shutdown, stop) = tokio::sync::watch::channel(false);
+            let _handoff = crate::tactic_worker_socket::start(&path, writer, stop)?;
+            let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
+            wire::send(
+                &mut stream,
+                &wire::Request::Submit {
+                    work,
+                    evidence: serde_json::to_value(&evidence)?,
+                    followups: vec![],
+                },
+            )
+            .await?;
+            let expected = if held {
+                "kept"
+            } else {
+                "best_outside_candidates"
+            };
+            assert_eq!(
+                wire::read::<Value>(&mut stream).await?,
+                json!({"status":"ok","outcome":expected})
+            );
+            let reader = Database::open(&path)?;
+            assert!(matches!(
+                queue_store::maintenance_order(&reader, now)?,
+                queue_store::MaintenanceOrder::Preparing
+            ));
+            assert_eq!(status(&reader)?["unresolved"], 0);
         }
         Ok(())
     }
@@ -1585,8 +1715,13 @@ mod tests {
 
         // The socket reply can be lost after publication. Read the durable transition
         // and then send the original work and evidence again.
-        assert_eq!(request(submit()).await?, json!({"status":"queue_deferred"}));
-        tokio::time::sleep(crate::maintenance_pacing::STUDY_OFFER).await;
+        if matches!(
+            queue_store::maintenance_order(&locker, chrono::Utc::now().timestamp())?,
+            queue_store::MaintenanceOrder::Offer(_)
+        ) {
+            assert_eq!(request(submit()).await?, json!({"status":"queue_deferred"}));
+            tokio::time::sleep(crate::maintenance_pacing::STUDY_OFFER).await;
+        }
         let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
         wire::send(&mut stream, &submit()).await?;
         drop(stream);
@@ -1896,7 +2031,10 @@ mod tests {
         let evidence = fixture_evidence(&work, B)?;
         let deadline = Instant::now() + Duration::from_millis(250);
         let result = apply_before(&mut database, deadline, |tx| {
-            assert_eq!(publish(tx, &work, &evidence, None, |_| Ok(()))?, "narrowed");
+            assert_eq!(
+                publish(tx, &work, &evidence, None, &mut |_| Ok(()))?,
+                "narrowed"
+            );
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             Ok(())
         });

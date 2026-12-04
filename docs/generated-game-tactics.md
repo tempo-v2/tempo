@@ -45,7 +45,9 @@ concealed.
 
 Capture and fork submissions that can change Study availability use the
 same Queue offer interval as automatic mate publication. The writer checks
-the current Queue order inside the transaction that would publish the verdict.
+the current Queue order inside the transaction that would change the catalog
+or its prepared work. A verdict that only saves evidence can still commit
+while the order is preparing.
 A deferred submission records no verdict, failure or retry delay. The worker
 retries the same evidence after 250 ms. Busy or lost deliveries keep the
 ordinary exact retry interval. An existing committed verdict can replay

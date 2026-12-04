@@ -1638,6 +1638,76 @@ pub enum GameTacticQualification {
     Removed { card: String },
 }
 
+pub(crate) enum CaptureQueueImpact {
+    None,
+    CancelRetired { card: String },
+    ChangesCatalog,
+}
+
+/// Check the single occurrence that ordinary capture qualification may change.
+pub(crate) fn capture_queue_impact(
+    db: &Connection,
+    game: &str,
+    ply: usize,
+    answer: Option<&str>,
+) -> Result<CaptureQueueImpact> {
+    let current = db
+        .query_row(
+            "SELECT t.id,t.retired,t.game_discovery,json_array_length(c.answers),
+                EXISTS(SELECT 1 FROM game_tactic_feedback_pending p WHERE p.card=t.id)
+         FROM tactics t JOIN cards c ON c.id=t.id
+         WHERE t.game_id=?1 AND t.game_ply=?2",
+            params![game, ply],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, usize>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(match (current, answer) {
+        (None, Some(_)) => CaptureQueueImpact::ChangesCatalog,
+        (Some((_, _, true, _, _)), Some(_)) => CaptureQueueImpact::ChangesCatalog,
+        (Some((_, false, false, _, _)), None) => CaptureQueueImpact::ChangesCatalog,
+        (Some((card, true, false, _, _)), None) => CaptureQueueImpact::CancelRetired { card },
+        (Some((_, retired, false, answers, deferred)), Some(_))
+            if answers != 1 || retired && deferred =>
+        {
+            CaptureQueueImpact::ChangesCatalog
+        }
+        _ => CaptureQueueImpact::None,
+    })
+}
+
+pub(crate) fn active_game_material(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2 AND retired=0)",
+        params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn retired_game_tactic(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE id=?1 AND retired=1)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn held_fork_matches(db: &Connection, card: &str, previous: &str) -> Result<bool> {
+    let held = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE id=?1 AND game_discovery=1 AND retired=1)",
+        [card],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(held && crate::full_line_store::published_version(db, card)?.as_deref() == Some(previous))
+}
+
 /// Withdraw future Study availability. The existing availability projection
 /// invalidates Queue work without changing issued Study or game history.
 pub(crate) fn retire_unverified_game_tactic(db: &Connection, card: &str) -> Result<()> {
@@ -1836,14 +1906,10 @@ pub(crate) fn release_rechecked_fork(
     exercise: &crate::full_line::PublishedExercise,
     label: &str,
 ) -> Result<bool> {
-    if crate::full_line_store::published_version(tx, card)?.as_deref() != Some(previous)
-        || tx.execute(
-            "UPDATE tactics SET retired=0 WHERE id=?1 AND game_discovery=1 AND retired=1",
-            [card],
-        )? != 1
-    {
+    if !held_fork_matches(tx, card, previous)? {
         return Ok(false);
     }
+    tx.execute("UPDATE tactics SET retired=0 WHERE id=?1", [card])?;
     revise_game_fork(tx, card, exercise, label)?;
     Ok(true)
 }
