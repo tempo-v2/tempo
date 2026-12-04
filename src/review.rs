@@ -2190,7 +2190,11 @@ mod tests {
         for issue_before_migration in [false, true] {
             let fixture = tempfile::tempdir()?;
             let path = fixture.path().join("evans-predecessor.sqlite3");
-            let mut db = db::Database::init(&path)?;
+            let mut db = db::Database::predecessor(&path, 59)?;
+            // The predecessor's card triggers populate this fresh fixture.
+            // Borrow the addressed-order flag only while constructing its plan.
+            db.execute("UPDATE prepared_queue_state SET ready=1", [])?;
+            db.execute_batch(include_str!("authored_prefix_order.sql"))?;
             let now = Utc::now().timestamp();
             let day = daily_store::day_at(now)?;
             prepare_evans(&mut db, now, EvansPrefix::Exact)?;
@@ -2213,10 +2217,7 @@ mod tests {
             } else {
                 None
             };
-            db.execute_batch(
-                "ALTER TABLE study_order_state DROP COLUMN authored_prefix_ready;
-                 PRAGMA user_version=59;",
-            )?;
+            db.execute_batch("ALTER TABLE study_order_state DROP COLUMN authored_prefix_ready;")?;
             let read_order = |db: &Connection| {
                 db.query_row(
                     "SELECT head,generation,basis,revision,cursor,size,grouped_ready FROM study_order_state",
@@ -2463,7 +2464,8 @@ mod tests {
             },
             None,
         )?;
-        while !queue_store::seed_batch(&mut db)? {}
+        // The schema 58 Catalog insert trigger already staged its only card.
+        db.execute("UPDATE prepared_queue_state SET ready=1", [])?;
         let tx = db.transaction()?;
         let card = tx.query_row("SELECT id FROM active_cards", [], |r| r.get::<_, String>(0))?;
         let work = tx.query_row(

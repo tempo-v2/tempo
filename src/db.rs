@@ -849,6 +849,16 @@ mod tests {
         )?;
         assert_eq!(due()?, (600, Some(600)));
         db.execute(
+            "UPDATE opening_next_study_day SET version='obsolete' WHERE card='opening'",
+            [],
+        )?;
+        assert_eq!(due()?, (1200, None));
+        db.execute(
+            "UPDATE opening_next_study_day SET version='v1' WHERE card='opening'",
+            [],
+        )?;
+        assert_eq!(due()?, (600, Some(600)));
+        db.execute(
             "UPDATE cards SET answer_version='v2' WHERE id='opening'",
             [],
         )?;
