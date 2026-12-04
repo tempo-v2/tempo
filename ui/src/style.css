@@ -28,9 +28,10 @@ main { width: min(1100px, calc(100% - 2rem)); margin: 1.4rem auto 3rem; }
 h1 { margin: 0 0 1rem; font-size: 2rem; }
 h2 { font-size: 1.1rem; margin: .4rem 0 .55rem; }
 button, input, select, textarea { font: inherit; }
-button { border: 1px solid #b8c0b2; border-radius: .35rem; padding: .35rem .65rem; background: #fff; color: #20392c; cursor: pointer; }
+button, .lichess-analysis-link { border: 1px solid #b8c0b2; border-radius: .35rem; padding: .35rem .65rem; background: #fff; color: #20392c; cursor: pointer; }
 button:disabled { opacity: .55; cursor: default; }
-button:not(:disabled):hover { border-color: #457051; }
+button:not(:disabled):hover, .lichess-analysis-link:hover { border-color: #457051; }
+.lichess-analysis-link { text-decoration: none; }
 button.primary { background: #305c40; border-color: #305c40; color: white; }
 button.selected { background: #dbebdc; }
 a { color: #305c40; }

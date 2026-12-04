@@ -90,6 +90,7 @@ function App({ privateAccess }) {
       {page === "Study" && !openingEdit && !marked && <Study key={openingEdited ? "edited-return" : "study"}
         onOpenGame={openGame} onEditCard={editCard} onMarkedCards={setMarked} openingEdited={openingEdited}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
+        showLichessAnalysis={!privateAccess}
         onAddOpening={() => addOpening(null)}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}
       {page === "Openings" && <nav aria-label="Openings">{["Library","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}

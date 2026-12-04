@@ -8,6 +8,7 @@ import {
 import { StudyAddNew } from "./study_add_new.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
+import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } from "./puzzle_play.jsx";
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
@@ -280,7 +281,7 @@ async function readCurrent(signal) {
   }
 }
 
-export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited }) {
+export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true }) {
   const { notify, dismiss } = useNotifications();
   const [card, setCard] = useState(null);
   const [lastTactic, setLastTactic] = useState(null);
@@ -1094,6 +1095,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {error && <div role="alert">{error.message} {retryControl}</div>}
     {annotations}
   </OpeningLineBoard>);
+  const canAnalyze = showLichessAnalysis && !studyCovered && !staleDataset;
   if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds} tacticFeedback={tacticFeedback}
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
     onRefresh={() => run(refreshOpening)}
@@ -1106,7 +1108,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       return next(card.attempt);
     }}
     blocked={pending || Boolean(noteAddress || error || staleDataset)} holdContinuation={studyCovered}
-    continuation={<>{showingTacticResult && noteButton}{card.puzzle.result?.rating === "Again" &&
+    continuation={<>{showingTacticResult && noteButton}
+      {canAnalyze && card.puzzle.result && <LichessAnalysis route={card.puzzle.solution} color={card.puzzle.color} />}
+      {card.puzzle.result?.rating === "Again" &&
       <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
         disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}</>}>
     {error && <div role={preparingNext ? "status" : "alert"}>{error.message} {retryControl}</div>}
@@ -1148,6 +1152,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       <div ref={setPromotionTarget} />
       {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {showingTacticResult && noteButton}
+        {canAnalyze && <LichessAnalysis route={{ fen: card.fen, moves: [card.result.display_move] }} color={card.color} />}
         {!correctSingle && <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
           disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}
       </ExerciseFeedback> : <div className="controls">

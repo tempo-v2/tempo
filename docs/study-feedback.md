@@ -51,6 +51,25 @@ insufficient.
   Leave when the accepted result is still available. Study exit or dataset
   invalidation dismisses it. Display adds zero reads, commands or durable state.
 
+## Lichess analysis
+
+Local desktop Study shows **Analyze on Lichess** for a visible, accepted tactic
+result. A full-line result exports the issued starting position and the entire
+disclosed solution, including moves before or after the displayed decision.
+A single-answer result exports its issued position and demonstrated move.
+The link opens a new tab in the puzzle's orientation. When the encoded PGN
+exceeds Lichess's inline limit, Study offers the starting position and a
+download of the complete PGN for manual import.
+
+Study builds the link from the already validated result of the current attempt.
+It replays at most the published route limit of 1,024 plies using the board's
+chess helpers. The export includes only the position, moves and standard PGN
+headers. Blind Study, opening exercises, covered or stale results, and the
+private web profile do not expose the link. There are no new API calls, storage
+effects or pending commands. The browser only contacts Lichess when the link
+is followed. Analysis failure leaves the Study result and its continuation
+available.
+
 ## Tactical feedback titles
 
 Current, Next and Answer carry no live Catalog title. First tactical
