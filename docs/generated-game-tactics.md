@@ -82,7 +82,10 @@ transaction that would apply the batch, application composition asks Queue
 for the current day's ready order. Queue checks its published order and
 required lanes without reading Study attempts. The runner gives the same
 ready order 500 ms before one batch may apply. A stale or changed order
-restarts the wait, and a stale order is checked again after 250 ms. Waiting
+restarts the wait, and a stale order is checked again after 250 ms. If the
+opening projection is unavailable, a current tactic offer gets the same
+window. A new current plan with no tactic offer can advance one batch once
+the due and tactic lanes are current. Waiting
 preserves the sealed file, byte offset and archive cursor. Unrelated Games
 jobs can still run, and empty scan turns advance without this check.
 

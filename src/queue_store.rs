@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use daily_store::order::ReadyGeneration;
+pub(crate) use daily_store::{MaintenanceOrder, order::ReadyGeneration};
 
 pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
     let (paused, ordering, opening_limit, tactic_limit): (bool, String, u8, u8) = db.query_row(
@@ -678,14 +678,11 @@ pub fn prepared(db: &Connection) -> Result<bool> {
     )?)
 }
 
-pub(crate) fn ready_order_for_maintenance(
-    db: &Connection,
-    now: i64,
-) -> Result<Option<ReadyGeneration>> {
+pub(crate) fn maintenance_order(db: &Connection, now: i64) -> Result<MaintenanceOrder> {
     if !prepared(db)? {
-        return Ok(None);
+        return Ok(MaintenanceOrder::Preparing);
     }
-    daily_store::ready_required_order(db, now)
+    daily_store::maintenance_order(db, now)
 }
 
 #[cfg(test)]

@@ -386,27 +386,44 @@ pub(crate) fn opening_catalog_changed(db: &Connection) -> Result<()> {
 fn all_lanes_ready(db: &Connection, day: &Day, clock: &Clock) -> Result<bool> {
     let openings_needed =
         day.opening_limit != 0 && taking_new(db)? || has_unseen_opening_commitment(db)?;
-    Ok(day.due_head.is_some()
+    Ok(due_and_tactics_ready(day, clock)
         && (!openings_needed
-            || day.openings_ready(clock) && pending_unlock(db, day.opening_head)?.is_none())
-        && (day.tactic_limit == 0 || day.tactics == Some(clock.tactics)))
+            || day.openings_ready(clock) && pending_unlock(db, day.opening_head)?.is_none()))
 }
 
-pub(crate) fn ready_required_order(
-    db: &Connection,
-    now: i64,
-) -> Result<Option<order::ReadyGeneration>> {
+fn due_and_tactics_ready(day: &Day, clock: &Clock) -> bool {
+    day.due_head.is_some() && (day.tactic_limit == 0 || day.tactics == Some(clock.tactics))
+}
+
+pub(crate) enum MaintenanceOrder {
+    Preparing,
+    Offer(order::ReadyGeneration),
+    NoTacticOffer,
+}
+
+pub(crate) fn maintenance_order(db: &Connection, now: i64) -> Result<MaintenanceOrder> {
     let key = day_at(now)?;
-    let Some(generation) = order::ready_generation(db, &key)? else {
-        return Ok(None);
+    let Some(order) = order::published_order(db, &key)? else {
+        return Ok(MaintenanceOrder::Preparing);
     };
     let Some(day) = day(db, &key)? else {
-        return Ok(None);
+        return Ok(MaintenanceOrder::Preparing);
     };
-    if !all_lanes_ready(db, &day, &clock(db)?)? {
-        return Ok(None);
+    let clock = clock(db)?;
+    if order.unavailable_openings && due_and_tactics_ready(&day, &clock) {
+        if order.selectable {
+            return Ok(MaintenanceOrder::Offer(order.generation));
+        }
+        if order.empty {
+            // This basis produced no tactic offer. An exhausted previous
+            // window still has to publish a replacement before using this.
+            return Ok(MaintenanceOrder::NoTacticOffer);
+        }
     }
-    Ok(Some(generation))
+    if order.selectable && !order.unavailable_openings && all_lanes_ready(db, &day, &clock)? {
+        return Ok(MaintenanceOrder::Offer(order.generation));
+    }
+    Ok(MaintenanceOrder::Preparing)
 }
 
 pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
@@ -459,7 +476,8 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     } else {
         json!(reviews)
     };
-    let order_ready = order::ready_generation(db, &day.key)?.is_some();
+    let order_ready = order::published_order(db, &day.key)?
+        .is_some_and(|order| order.selectable && !order.unavailable_openings);
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
         "opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),

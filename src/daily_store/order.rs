@@ -15,15 +15,29 @@ const WINDOW: usize = 64;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReadyGeneration(i64);
 
-pub(super) fn ready_generation(db: &Connection, key: &str) -> Result<Option<ReadyGeneration>> {
+pub(super) struct PublishedOrder {
+    pub(super) generation: ReadyGeneration,
+    pub(super) selectable: bool,
+    pub(super) unavailable_openings: bool,
+    pub(super) empty: bool,
+}
+
+pub(super) fn published_order(db: &Connection, key: &str) -> Result<Option<PublishedOrder>> {
     Ok(db
         .query_row(
-            "SELECT head FROM study_order_state
+            "SELECT head,cursor<size OR complete=1,opening_unavailable,size=0
+             FROM study_order_state
              WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1
-               AND authored_prefix_ready=1 AND opening_unavailable=0 AND head IS NOT NULL
-               AND (cursor<size OR complete=1)",
+               AND authored_prefix_ready=1 AND head IS NOT NULL",
             [key],
-            |row| Ok(ReadyGeneration(row.get(0)?)),
+            |row| {
+                Ok(PublishedOrder {
+                    generation: ReadyGeneration(row.get(0)?),
+                    selectable: row.get(1)?,
+                    unavailable_openings: row.get(2)?,
+                    empty: row.get(3)?,
+                })
+            },
         )
         .optional()?)
 }
