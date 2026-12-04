@@ -311,7 +311,9 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           </>}
           <div className="controls">
             <button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : "Analyze position"}</button>
-            {canAddPlayedLine && <button type="button" onClick={() => draft(entered)}>Add played line</button>}
+            {canAddPlayedLine && <button type="button" onClick={() => draft(entered)}>
+              Add played line through {label(history.at(-1))}
+            </button>}
           </div>
           {chosen ? <>
             {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}

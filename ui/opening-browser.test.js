@@ -133,10 +133,12 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           ? ["/api/context", "/api/context", "/api/openings/browse"]
           : ["/api/context", "/api/openings/browse"]);
         if (addPlayedLine !== undefined) {
-          assert.equal(Boolean(button("Add played line")), addPlayedLine);
+          const playedLineActions = [...document.querySelectorAll("button")]
+            .filter(element => element.textContent.startsWith("Add played line"));
+          assert.equal(playedLineActions.length, Number(addPlayedLine));
           if (addPlayedLine) {
             await act(async () => click("1. e4"));
-            await act(async () => click("Add played line"));
+            await act(async () => click("Add played line through 6. Nc3"));
             assert.deepEqual(drafts[0].moves, caroMoves);
             assert.equal(drafts[0].start_at, 10, "the anchor includes the opponent's departure");
             assert.equal(drafts[0].possibleReplacement, false);
@@ -1067,7 +1069,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       await act(() => new Promise(resolve => setTimeout(resolve, 10)));
     }
     const beforePlayedLine = replacementRequests.length;
-    await click("Add played line");
+    await click("Add played line through 6. Nc3");
     const parkedLine = session.get(parkedA);
     assert.ok(parkedLine, "Add played line opens a draft even from the rewound cursor");
     const playedLine = JSON.parse(parkedLine);
