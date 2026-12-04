@@ -79,6 +79,44 @@ pub(crate) fn answered_tactic(db: &Connection, attempt: i64) -> Result<Option<St
         .optional()?)
 }
 
+pub(crate) fn missed_tactic_root(db: &Connection, attempt: i64) -> Result<Option<TacticMiss>> {
+    let row = db
+        .query_row(
+            "SELECT a.card_id,c.fen,a.result FROM attempts a JOIN cards c ON c.id=a.card_id
+         WHERE a.id=?1 AND a.assessment_kind='review' AND c.kind='tactic' AND a.result IS NOT NULL",
+            [attempt],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((card, fen, result)) = row else {
+        return Ok(None);
+    };
+    if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
+        return crate::full_line_store::missed_first_move(db, play, card);
+    }
+    let AnswerReceipt::Versioned { v1 } = serde_json::from_str(&result)? else {
+        return Ok(None);
+    };
+    match (v1.rating, v1.action, v1.answers.as_slice()) {
+        (Rating::Again, AnswerAction::Play(tried), [best]) if tried != *best => {
+            Ok(Some(TacticMiss {
+                card,
+                fen,
+                best: best.clone(),
+                version: String::new(),
+                tried,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_attempt_card(db: &Connection, attempt: i64) -> Result<String> {
     Ok(db.query_row(

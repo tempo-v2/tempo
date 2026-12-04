@@ -21,13 +21,13 @@ case "${1:-develop}" in
     }
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives
     check_boundary chess::forks::tests::a_legal_defense_that_draws_the_exchange_blocks_the_payoff
-    check_boundary chess::forks::tests::direct_capture_compares_net_material_against_the_fork
+    check_boundary chess::forks::tests::taking_the_last_piece_into_stalemate_is_not_a_payoff
     check_boundary chess::forks::tests::a_mating_capture_keeps_its_actual_material_gain
-    check_boundary capture_publication::tests::fork_alternatives_require_comparable_scores_or_the_same_solver_mate
-    check_boundary capture_publication::tests::pictured_forks_account_for_counterplay_and_prefer_a_clean_direct_capture
+    check_boundary capture_publication::tests::schema_62_preserves_the_issued_fork_and_updates_future_issuance
+    check_boundary db::interactive::tactic_feedback::tests::accepted_misses_disclose_only_saved_scores
+    check_boundary capture_publication::tests::pictured_forks_publish_only_the_best_root_with_its_payoff
     check_boundary capture_publication::tests::retained_unproved_fork_withdraws_only_future_study_work
     check_boundary capture_publication::tests::unproved_fork_commits_a_verified_game_finding_without_publication
-    check_boundary capture_publication::tests::supported_played_answer_preserves_existing_practice_card_only
     check_boundary review::tests::issued_branch_finishes_only_at_its_payoff_and_replays
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary review::tests::evans_gambit_introductions_share_the_saved_prefix_and_continuation
@@ -68,7 +68,7 @@ case "${1:-develop}" in
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- games.test.js study-card-actions.test.js opening-line.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js study-card-actions.test.js opening-line.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

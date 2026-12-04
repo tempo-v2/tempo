@@ -79,6 +79,7 @@ pub enum Reader {
     MarkedCardDetail,
     StudyCardNotes,
     OpeningRemovalPreview,
+    TacticFeedback,
     TacticForEdit,
     TacticTitle,
 }

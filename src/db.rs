@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 61;
+pub(crate) const SCHEMA: i32 = 62;
 const OPENING_DUE_PROJECTION: &str = include_str!("opening_due_projection.sql");
 const AUTHORED_PREFIX_ORDER: &str = include_str!("authored_prefix_order.sql");
 const STUDY_CARD_ACTIONS: &str = include_str!("study_card_actions.sql");
@@ -264,6 +264,9 @@ impl Database {
         if version >= 61 {
             db.execute_batch(OPENING_DUE_PROJECTION)?;
         }
+        if version >= 62 {
+            db.execute_batch(include_str!("game_tactic_feedback.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -449,9 +452,6 @@ impl Database {
             if version < 56 {
                 tx.execute_batch(include_str!("position_notes.sql"))?;
             }
-            if version < 57 {
-                crate::capture_publication::upgrade_fork_solutions(&tx)?;
-            }
             if version < 58 {
                 tx.execute_batch(STUDY_CARD_ACTIONS)?;
             }
@@ -461,7 +461,11 @@ impl Database {
             if version < 60 {
                 tx.execute_batch(AUTHORED_PREFIX_ORDER)?;
             }
-            tx.execute_batch(OPENING_DUE_PROJECTION)?;
+            if version < 61 {
+                tx.execute_batch(OPENING_DUE_PROJECTION)?;
+            }
+            tx.execute_batch(include_str!("game_tactic_feedback.sql"))?;
+            crate::capture_publication::upgrade_game_tactic_feedback(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -551,11 +555,12 @@ impl Database {
         upgrade_issued_repertoire_labels(&tx)?;
         tx.execute_batch(GAME_ARCHIVE_BASIS)?;
         tx.execute_batch(include_str!("position_notes.sql"))?;
-        crate::capture_publication::upgrade_fork_solutions(&tx)?;
         tx.execute_batch(STUDY_CARD_ACTIONS)?;
         tx.execute_batch(include_str!("grouped_opening_pass.sql"))?;
         tx.execute_batch(AUTHORED_PREFIX_ORDER)?;
         tx.execute_batch(OPENING_DUE_PROJECTION)?;
+        tx.execute_batch(include_str!("game_tactic_feedback.sql"))?;
+        crate::capture_publication::upgrade_game_tactic_feedback(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -827,7 +832,7 @@ mod tests {
         Database::migrate_games(&path)?;
         Database::migrate_games(&path)?;
         let db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 61);
+        assert_eq!(Database::version(&db)?, SCHEMA);
         assert_eq!(dataset(&db)?, previous_dataset);
         assert_eq!(work(&db)?, before);
         let due = || -> Result<(i64, Option<i64>)> {

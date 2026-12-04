@@ -22,6 +22,7 @@ import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { successPauseMs, useSuccessContinuation } from "./success_continuation.js";
 import { useNotifications } from "./notifications.jsx";
+import { GameTacticComparison, useGameTacticFeedback } from "./game_tactic_feedback.jsx";
 import { PositionNote, checkStudyNoteAddress } from "./position_note.jsx";
 
 const preparationRetryDelays = [300, 900, 1800];
@@ -1019,6 +1020,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     });
   }
 
+  const tacticFeedback = useGameTacticFeedback(card, !studyCovered && !staleDataset);
   const cardFeedback = useCardFeedback(card, !overlayOpen);
   const annotations = cardFeedback && <CardAnnotations
     key={cardFeedback.target.version} annotation={cardFeedback} />;
@@ -1092,7 +1094,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {error && <div role="alert">{error.message} {retryControl}</div>}
     {annotations}
   </OpeningLineBoard>);
-  if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds}
+  if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds} tacticFeedback={tacticFeedback}
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
     onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}
@@ -1121,7 +1123,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   if (boardMove && !feedback) play(game, boardMove);
   const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color}
     identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
-    lastMove={lastMove} shapes={feedback?.shapes ?? []} promotionTarget={promotionTarget}
+    lastMove={lastMove} shapes={[...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]} promotionTarget={promotionTarget}
     retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
@@ -1151,6 +1153,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </ExerciseFeedback> : <div className="controls">
         <button disabled={pending || Boolean(error || staleDataset)} onClick={() => answer(null)}>Reveal answer</button>
       </div>}
+      <GameTacticComparison feedback={tacticFeedback} />
       {cardActions(Boolean(awaitingResult))}
       {annotations}
     </>}

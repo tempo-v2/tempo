@@ -300,3 +300,11 @@ pub(crate) fn should_select(active: Option<i64>, accepted: bool, after: Option<i
         None => after.is_none(),
     }
 }
+
+pub(crate) struct TacticMiss {
+    pub card: String,
+    pub fen: String,
+    pub best: String,
+    pub version: String,
+    pub tried: String,
+}

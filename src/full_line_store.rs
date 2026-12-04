@@ -508,6 +508,51 @@ pub fn replay_move(
     Ok(None)
 }
 
+pub(crate) fn missed_first_move(
+    db: &Connection,
+    play: i64,
+    card: String,
+) -> Result<Option<crate::study::TacticMiss>> {
+    let row = db
+        .query_row(
+            "SELECT p.version,m.action,m.reply FROM lichess_plays p
+         JOIN lichess_moves m ON m.play=p.id AND m.step=0
+         WHERE p.id=?1 AND p.mode='study' AND p.ply=0 AND p.result IS NOT NULL",
+            [play],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((version, action, reply)) = row else {
+        return Ok(None);
+    };
+    let crate::study::AnswerAction::Play(tried) = serde_json::from_str(&action)? else {
+        return Ok(None);
+    };
+    let view: View = serde_json::from_str(&reply)?;
+    if !matches!(
+        view.result.map(|result| result.rating),
+        Some(crate::learning::Rating::Again)
+    ) {
+        return Ok(None);
+    }
+    Ok(view.solution.and_then(|route| {
+        let best = route.moves.into_iter().next()?;
+        (best != tried).then_some(crate::study::TacticMiss {
+            card,
+            fen: route.fen,
+            best,
+            version,
+            tried,
+        })
+    }))
+}
+
 pub fn reviewed_card(db: &Connection, attempt: i64) -> Result<String> {
     Ok(
         db.query_row("SELECT card_id FROM attempts WHERE id=?1", [attempt], |r| {

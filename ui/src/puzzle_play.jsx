@@ -1,3 +1,4 @@
+import { GameTacticComparison } from "./game_tactic_feedback.jsx";
 import { useSuccessContinuation } from "./success_continuation.js";
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -196,7 +197,7 @@ export async function recoverPuzzleActions(scope, {
   return false;
 }
 
-export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, cardActions }) {
+export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, cardActions }) {
   const [delivery, setDelivery] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const inFlight = useRef(null);
@@ -292,7 +293,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
   // identifying the learner's accepted answer in the shared feedback.
   const board = <ChessBoard game={failed ? presentation.game : new Chess(view.fen)} orientation={view.color}
     legal={view.legal} identity={`${scope}/${view.dataset}/${view.play}/${view.step}`}
-    lastMove={failed ? presentation.lastMove : lastMove} shapes={presentation?.shapes} promotionTarget={promotionTarget}
+    lastMove={failed ? presentation.lastMove : lastMove} shapes={[...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]} promotionTarget={promotionTarget}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={finished ? undefined : move} locked={blocked || pending || Boolean(issue)} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
@@ -311,6 +312,7 @@ export function PuzzleBoard({ view, scope, sounds, onView, onRefresh, continuati
         <button disabled={blocked || pending || Boolean(issue)} onClick={() => move(null)}>Reveal answer</button>
         {retryControl}
       </div>}
+    <GameTacticComparison feedback={tacticFeedback} />
     {cardActions?.(pending || Boolean(issue))}
     {payoff && <div className="feedback">
       {failed && <p>Solution · {payoff.notation}</p>}

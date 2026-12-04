@@ -1,0 +1,97 @@
+import React, { useEffect, useState } from "react";
+import { Chess } from "chess.js";
+import { api, visibleRead } from "./api.js";
+import { isMove } from "./answer-journal.js";
+import { play } from "./board.jsx";
+
+function validScore(score) {
+  return score?.kind === "centipawns" ? Number.isSafeInteger(score.white) :
+    score?.kind === "mate" && ["white", "black"].includes(score.winner) &&
+    Number.isSafeInteger(score.moves) && score.moves > 0;
+}
+
+export function decodeTacticFeedback(value, fen, answer) {
+  if (!value || !isMove(answer) || value.best !== answer || value.depth !== 10 ||
+      !validScore(value.best_score) || !Array.isArray(value.targets) ||
+      ![0, 2].includes(value.targets.length)) return null;
+  try {
+    const board = new Chess(fen);
+    const color = board.turn();
+    const best = play(board, answer);
+    const square = /^[a-h][1-8]$/;
+    if (new Set(value.targets).size !== value.targets.length ||
+        value.targets.some(target => !square.test(target) || board.get(target)?.color !== board.turn() ||
+          !board.isAttacked(target, color))) return null;
+    const move = (root) => {
+      if (!isMove(root?.first_move) || root.first_move === answer || !validScore(root.score)) {
+        throw new Error("Invalid tactic comparison");
+      }
+      return { san: play(new Chess(fen), root.first_move).san, score: root.score };
+    };
+    const game = move(value.game);
+    const tried = value.tried ? move(value.tried) : null;
+    if (value.tried?.first_move === value.game.first_move) return null;
+    return { color, depth: value.depth, best: { san: best.san, score: value.best_score }, game, tried,
+      shapes: value.targets.map(dest => ({ orig: best.to, dest, brush: "blue" })) };
+  } catch {
+    return null;
+  }
+}
+
+export function useGameTacticFeedback(card, visible) {
+  const [saved, setSaved] = useState(null);
+  const puzzle = card?.puzzle;
+  const rootMiss = puzzle
+    ? puzzle.step === 0 && puzzle.result?.rating === "Again"
+    : card?.activity_mode === "single_answer" && card.result?.rating === "Again";
+  const attempt = rootMiss && visible ? card.attempt : null;
+  const dataset = attempt ? card.dataset : null;
+  const fen = attempt ? (puzzle?.solution.fen ?? card.fen) : null;
+  const answer = attempt ? (puzzle?.solution.moves[0] ?? card.result?.display_move) : null;
+  useEffect(() => {
+    if (!attempt) return;
+    return visibleRead(async signal => {
+      try {
+        const result = await api(`study/tactic-feedback/${attempt}?dataset=${encodeURIComponent(dataset)}`,
+          undefined, signal);
+        const feedback = decodeTacticFeedback(result, fen, answer);
+        if (!signal.aborted) setSaved({ dataset, attempt, fen, answer, feedback });
+      } catch {
+        // The accepted result and its correction are already available.
+      }
+    });
+  }, [dataset, attempt, fen, answer]);
+  return saved?.dataset === dataset && saved.attempt === attempt && saved.fen === fen &&
+    saved.answer === answer ? saved.feedback : null;
+}
+
+function learnerScore(score, color) {
+  return color === "w" ? score.white : -score.white;
+}
+
+function scoreText(score, color) {
+  if (score.kind === "mate") {
+    const wins = score.winner[0] === color;
+    return `${wins ? "You give" : "Opponent gives"} mate in ${score.moves}`;
+  }
+  const cp = learnerScore(score, color);
+  return `${cp > 0 ? "+" : ""}${(cp / 100).toFixed(2)}`;
+}
+
+function comparisonText(score, best, color) {
+  const value = scoreText(score, color);
+  if (score.kind !== "centipawns" || best.kind !== "centipawns") return value;
+  const loss = learnerScore(best, color) - learnerScore(score, color);
+  return `${value} (${(loss / 100).toFixed(2)} pawns worse)`;
+}
+
+export function GameTacticComparison({ feedback }) {
+  if (!feedback) return null;
+  const { best, game, tried, color, depth } = feedback;
+  return <div className="feedback">
+    <p>Stockfish · depth {depth}</p>
+    <p>Best move · {best.san} · {scoreText(best.score, color)}</p>
+    <p>Played in your game · {game.san} · {comparisonText(game.score, best.score, color)}</p>
+    {tried && <p>Tried in Study · {tried.san} · {comparisonText(tried.score, best.score, color)}</p>}
+  </div>;
+}
