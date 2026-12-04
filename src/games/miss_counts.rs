@@ -144,3 +144,32 @@ pub(crate) fn count(
     Ok(db.prepare_cached("SELECT games FROM drill_game_misses WHERE repertoire=?1 AND prefix=?2 AND answer_version=?3")?
         .query_row(params![repertoire,key.as_bytes(),answer_version],|row|row.get(0)).optional()?.unwrap_or(0))
 }
+
+pub struct Mismatch<'a> {
+    pub game: &'a str,
+    pub ply: usize,
+    pub position: &'a str,
+    pub repertoire: &'a str,
+    pub answer_version: &'a str,
+    pub played: &'a str,
+    pub detector_version: i64,
+}
+
+pub fn write_mismatch(db: &Connection, miss: Mismatch<'_>, prefixes: &Prefixes) -> Result<()> {
+    let inserted = db.execute(
+        "INSERT OR IGNORE INTO mismatches VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            miss.game,
+            miss.ply,
+            miss.position,
+            miss.repertoire,
+            miss.answer_version,
+            miss.played,
+            miss.detector_version
+        ],
+    )?;
+    if inserted == 1 && miss.detector_version == REPERTOIRE_VERSION {
+        apply(db, miss.ply, miss.repertoire, miss.answer_version, prefixes)?;
+    }
+    Ok(())
+}

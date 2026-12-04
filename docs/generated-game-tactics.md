@@ -16,7 +16,7 @@ deadline and 32 MiB output limit. It applies at most 40 findings and 128
 trigger-inclusive rows per turn. A new explicit archive scan uses its frozen
 ordinal cutoff. Imports enqueue scans through the existing Games intake.
 Existing capture jobs keep their exact versions and checkpoints. A new
-archive scan starts both tactic lanes. A failed fork turn cannot prevent
+archive scan starts capture, fork and mate lanes. A failed fork turn cannot prevent
 capture findings from being applied or qualified.
 
 Qualification pulls one indexed ready head per finding type, selects by

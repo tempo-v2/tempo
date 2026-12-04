@@ -1,6 +1,6 @@
 use crate::{
     game_feedback, game_pipeline,
-    job_store::{self, ARCHIVE_RESUME_PAGE, ArchiveGame, FailedTurn, JobReads},
+    job_store::{self, ARCHIVE_RESUME_PAGE, ArchiveGame, FailedTurn, Job},
     providers::{self, Feed, Provider},
     scanner::{self, Detector, Observation, REPERTOIRE_VERSION},
     uploads::Staging,
@@ -15,7 +15,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MAX_PGN: usize = 64 * 1024 * 1024;
+mod reads;
+pub(crate) use crate::job_store::{
+    Admission, JobView, NewJob, StartJob, WorkerUnavailable, valid_user,
+};
+use reads::JobReads;
 const GAME_TURN: Duration = Duration::from_secs(60);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 const DAILY_SYNC_POLL: Duration = Duration::from_secs(60);
@@ -28,83 +32,6 @@ fn daily_sync_day(now: NaiveDateTime) -> NaiveDate {
         now.date()
     }
 }
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StartJob {
-    pub provider: String,
-    pub operation: String,
-}
-
-pub enum NewJob {
-    Command(StartJob),
-    Upload { username: String, file: String },
-}
-
-#[derive(Serialize)]
-pub struct JobView {
-    pub id: i64,
-    pub provider: String,
-    pub operation: String,
-    pub status: String,
-    pub added: i64,
-    pub existing: i64,
-    pub rejected: i64,
-    pub found: i64,
-    pub error: Option<String>,
-}
-
-pub struct Job {
-    pub id: i64,
-    pub provider: String,
-    pub username: String,
-    pub operation: String,
-    pub window_offset: u64,
-    pub window_rejected: usize,
-    pub replay_upload: bool,
-}
-
-pub fn valid_user(user: &str) -> Result<&str> {
-    let user = user.trim();
-    ensure!(
-        !user.is_empty()
-            && user.len() <= 80
-            && user
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
-        "enter a valid player name"
-    );
-    Ok(user)
-}
-
-#[derive(Clone)]
-pub(super) enum Admission {
-    Unavailable,
-    Enabled,
-    Worker(tokio::sync::watch::Receiver<bool>),
-}
-
-impl Admission {
-    pub(super) fn check(&self) -> std::result::Result<(), WorkerUnavailable> {
-        let available = match self {
-            Self::Unavailable => false,
-            Self::Enabled => true,
-            Self::Worker(ready) => ready.has_changed().is_ok() && *ready.borrow(),
-        };
-        available.then_some(()).ok_or(WorkerUnavailable)
-    }
-}
-
-#[derive(Debug)]
-pub struct WorkerUnavailable;
-
-impl std::fmt::Display for WorkerUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Games processing is unavailable. Retry when the service is ready.")
-    }
-}
-
-impl std::error::Error for WorkerUnavailable {}
 
 pub fn worker(
     path: &Path,

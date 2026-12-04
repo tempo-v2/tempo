@@ -4,13 +4,18 @@ use crate::{
     catalog, chess,
     game_feedback::{self, Admission, Pair},
     game_mates,
-    games::{self, Acceptance, Candidate, ImportSource},
-    job_store,
+    games::{
+        self, Acceptance, Candidate, ImportSource,
+        miss_counts::{Mismatch, write_mismatch},
+    },
+    job_store::{
+        self, FeedbackCursor, FeedbackWait, MAX_APPLY_ROWS, MAX_FINDINGS_PER_APPLY,
+        feedback_cursor, save_feedback_cursor,
+    },
     scanner::{self, Detector, Observation, TacticProgram},
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
-use serde::{Deserialize, Serialize};
 
 fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
     if let Some((detector, _)) = Detector::from_job(operation) {
@@ -106,16 +111,6 @@ fn archive_game(
     Ok(())
 }
 
-pub fn pending_game(db: &Connection, job: i64) -> Result<Option<String>> {
-    Ok(db
-        .query_row(
-            "SELECT game_id FROM job_games WHERE job_id=?1 AND scanned=0 ORDER BY game_id LIMIT 1",
-            [job],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
 pub fn start_scan(db: &mut Connection, job: i64, cursor: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     for detector in [
@@ -160,9 +155,12 @@ pub fn prepare_capture(
 pub(crate) fn prepare_mates(db: &Connection, game: &str, deadline: Instant) -> Result<Vec<u8>> {
     let (mainline, learner) = games::book_game(db, game)?;
     let audit = game_mates::audit_plies(db, game)?;
-    let findings = scanner::scan_mates(scanner::decisions(&mainline, learner)?, &audit, deadline)?;
+    let findings = scanner::scan_mates(scanner::decisions(&mainline, learner)?, deadline)?;
     let mut bytes = Vec::new();
     for finding in findings {
+        if matches!(finding, Observation::NoShortMate { ply } if !audit.contains(&ply)) {
+            continue;
+        }
         ensure!(Instant::now() < deadline, "Games turn timed out.");
         serde_json::to_writer(&mut bytes, &finding)?;
         bytes.push(b'\n');
@@ -189,56 +187,12 @@ pub fn seal_detector(db: &mut Connection, job: i64, game: &str, file: &str) -> R
     Ok(())
 }
 
-// A new capture can write a finding, a qualification row and a counter update.
-// Keep the remaining eight writes available for the scan checkpoint.
-pub const MAX_FINDINGS_PER_APPLY: usize = 40;
-pub const MAX_APPLY_ROWS: u64 = 128;
-
 pub(crate) fn max_findings_per_apply(detector: Detector) -> usize {
     if detector == Detector::Mate {
         4
     } else {
         MAX_FINDINGS_PER_APPLY
     }
-}
-
-pub struct Mismatch<'a> {
-    pub game: &'a str,
-    pub ply: usize,
-    pub position: &'a str,
-    pub repertoire: &'a str,
-    pub answer_version: &'a str,
-    pub played: &'a str,
-    pub detector_version: i64,
-}
-
-pub fn write_mismatch(
-    db: &Connection,
-    miss: Mismatch<'_>,
-    prefixes: &crate::games::miss_counts::Prefixes,
-) -> Result<()> {
-    let inserted = db.execute(
-        "INSERT OR IGNORE INTO mismatches VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            miss.game,
-            miss.ply,
-            miss.position,
-            miss.repertoire,
-            miss.answer_version,
-            miss.played,
-            miss.detector_version
-        ],
-    )?;
-    if inserted == 1 && miss.detector_version == crate::scanner::REPERTOIRE_VERSION {
-        crate::games::miss_counts::apply(
-            db,
-            miss.ply,
-            miss.repertoire,
-            miss.answer_version,
-            prefixes,
-        )?;
-    }
-    Ok(())
 }
 
 pub struct DetectorBatch {
@@ -303,7 +257,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 );
                 found += game_mates::publish(&tx, &batch.game, finding)?;
             }
-            Observation::MateAuditClear { ply } => {
+            Observation::NoShortMate { ply } => {
                 ensure!(
                     batch.version == Detector::Mate.current_version(),
                     "unsupported mate audit"
@@ -428,44 +382,6 @@ fn complete_scan_game(db: &Connection, job: i64, game: &str, archive: bool) -> R
              )",
             params![job, game],
         )?;
-    }
-    Ok(())
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct FeedbackCursor {
-    pub game: String,
-    after: String,
-    waiting: Option<FeedbackWait>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct FeedbackWait {
-    repertoire: String,
-    generation: i64,
-}
-
-pub fn feedback_cursor(db: &Connection, job: i64) -> Result<Option<FeedbackCursor>> {
-    let cursor: Option<String> = db.query_row(
-        "SELECT feedback_cursor FROM jobs WHERE id=?1",
-        [job],
-        |row| row.get(0),
-    )?;
-    Ok(cursor.as_deref().map(serde_json::from_str).transpose()?)
-}
-
-fn save_feedback_cursor(db: &Connection, job: i64, cursor: Option<&FeedbackCursor>) -> Result<()> {
-    db.execute(
-        "UPDATE jobs SET feedback_cursor=?2 WHERE id=?1",
-        params![job, cursor.map(serde_json::to_string).transpose()?],
-    )?;
-    Ok(())
-}
-
-pub fn retry_feedback_feeder(db: &Connection, job: i64) -> Result<()> {
-    if let Some(mut cursor) = feedback_cursor(db, job)? {
-        cursor.waiting = None;
-        save_feedback_cursor(db, job, Some(&cursor))?;
     }
     Ok(())
 }
@@ -1254,7 +1170,7 @@ pub(crate) mod tests {
         archive_upload(&mut db, &game, 1, 20)?;
         let scan = stage(&db, 1, Detector::Capture.job(false))?;
         assert_eq!(
-            pending_game(&db, scan)?.as_deref(),
+            job_store::pending_game(&db, scan)?.as_deref(),
             Some(game.game.id.as_str())
         );
         let bytes = prepare_capture(
@@ -1284,7 +1200,7 @@ pub(crate) mod tests {
         };
         apply_detector(&mut db, &batch)?;
         assert!(apply_detector(&mut db, &batch).is_err());
-        assert!(pending_game(&db, scan)?.is_none());
+        assert!(job_store::pending_game(&db, scan)?.is_none());
         assert_eq!(
             db.query_row("SELECT count(*) FROM missed_captures", [], |r| r
                 .get::<_, usize>(0))?,

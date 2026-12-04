@@ -2,12 +2,12 @@ use crate::{chess, game_ir::Mainline};
 use anyhow::Result;
 use pgn_reader::shakmaty::{Chess, Color, Move, Position, san::SanPlus};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, time::Instant};
+use std::time::Instant;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Observation {
     Mate(MateFinding),
-    MateAuditClear {
+    NoShortMate {
         ply: usize,
     },
     Repertoire {
@@ -154,7 +154,7 @@ impl Detector {
                 | (Self::Fork, Observation::Fork { .. })
                 | (
                     Self::Mate,
-                    Observation::Mate(_) | Observation::MateAuditClear { .. }
+                    Observation::Mate(_) | Observation::NoShortMate { .. }
                 )
         )
     }
@@ -259,11 +259,7 @@ fn forks(decision: &Decision, deadline: Instant) -> Result<Vec<Observation>> {
     Ok(findings)
 }
 
-pub(crate) fn scan_mates(
-    decisions: Vec<Decision>,
-    audit: &BTreeSet<usize>,
-    deadline: Instant,
-) -> Result<Vec<Observation>> {
+pub(crate) fn scan_mates(decisions: Vec<Decision>, deadline: Instant) -> Result<Vec<Observation>> {
     let mut covered = false;
     let mut findings = Vec::new();
     for decision in decisions {
@@ -282,9 +278,7 @@ pub(crate) fn scan_mates(
             }
             None => {
                 covered = false;
-                if audit.contains(&decision.ply) {
-                    findings.push(Observation::MateAuditClear { ply: decision.ply });
-                }
+                findings.push(Observation::NoShortMate { ply: decision.ply });
             }
         }
     }

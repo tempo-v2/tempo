@@ -526,7 +526,7 @@ struct PgnInput {
 static OPENING_PREVIEW: Semaphore = Semaphore::const_new(1);
 static TACTIC_IMPORT_PREVIEW: Semaphore = Semaphore::const_new(1);
 const PGN_DEADLINE: Duration = Duration::from_secs(10);
-const PGN_BODY_LIMIT: usize = jobs::MAX_PGN * 2 + 4096;
+const PGN_BODY_LIMIT: usize = uploads::MAX_PGN * 2 + 4096;
 const TACTIC_PGN_BODY_LIMIT: usize = tactic_import::MAX_PGN + 4096;
 
 async fn preview_opening(request: Request) -> Response {
@@ -545,7 +545,7 @@ async fn preview_opening(request: Request) -> Response {
             Ok(input) => input,
             Err(error) => return Ok(error.into_response()),
         };
-        ensure!(input.pgn.len() <= jobs::MAX_PGN, "PGN exceeds 64 MiB");
+        ensure!(input.pgn.len() <= uploads::MAX_PGN, "PGN exceeds 64 MiB");
         ensure!(!input.pgn.trim().is_empty(), "enter a PGN");
         let route = chess::preview_pgn(PreviewInput {
             bytes: input.pgn.as_bytes(),

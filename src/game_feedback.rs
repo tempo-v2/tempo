@@ -2,8 +2,11 @@
 use crate::{
     catalog::{self, REPERTOIRE_PAGE, Repertoire},
     chess,
-    game_pipeline::{MAX_APPLY_ROWS, MAX_FINDINGS_PER_APPLY, Mismatch, write_mismatch},
-    games, job_store,
+    games::{
+        self,
+        miss_counts::{Mismatch, write_mismatch},
+    },
+    job_store::{self, Admission as RunnerAdmission, MAX_APPLY_ROWS, MAX_FINDINGS_PER_APPLY},
     scanner::{self, REPERTOIRE_VERSION, RepertoireDecision, RepertoireOutcome},
 };
 use anyhow::{Context, Result, ensure};
@@ -227,7 +230,7 @@ pub fn request(
     db: &mut Connection,
     pair: Pair,
     request: Request,
-    admission: &crate::jobs::Admission,
+    admission: &RunnerAdmission,
 ) -> Result<Status> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let (color, revision) = scope(&tx, &pair)?;
