@@ -382,6 +382,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       result = await api("openings", request, undefined, { requireJson: Boolean(browserDataset) });
     } catch (error) {
       setDraftError(error.message);
+      if (browserDataset && error.code === "other_opening_dataset") {
+        setDraftError("Return to the original Tempo profile to confirm this save.");
+        return;
+      }
       if (browserDataset && [400, 409, 413, 422].includes(error.status)) {
         try {
           await settleLineSave(browserDataset, continuationId, request.request, false);
