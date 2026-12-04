@@ -74,6 +74,7 @@ function SourceStatus({ source, state, onSettings }) {
     case "loading": return <li role="status">Checking {label}…</li>;
     case "ready": return value.label ? <li>{label} · {value.label}</li> : null;
     case "terminal": return null;
+    case "dataset_changed": return <li role="status">The Tempo profile changed for {label}. Reopen Tempo to use this source.</li>;
     case "opponent_to_move": return <li>Similar moves are available on your turn.</li>;
     case "needs_token":
     case "credential_rejected":
@@ -85,7 +86,7 @@ function SourceStatus({ source, state, onSettings }) {
   }
 }
 
-export function OpeningAnalysis({ game, route, book, next, dataset, scopedDatasetChanged, onScopedDatasetChanged,
+export function OpeningAnalysis({ game, route, book, next, dataset, staleSources, onScopedDatasetChanged,
   onMove, onSettings, enabled, setEnabled }) {
   const [showAll, setShowAll] = useState(false);
   const fen = game.fen();
@@ -94,27 +95,31 @@ export function OpeningAnalysis({ game, route, book, next, dataset, scopedDatase
   const routeKey = JSON.stringify(route.moves);
   const legal = useMemo(() => new Map(game.moves({ verbose: true }).map(move =>
     [move.lan, { san: move.san, castle: move.isKingsideCastle() || move.isQueensideCastle() }])), [game]);
-  const scopedReads = Boolean(dataset) && !scopedDatasetChanged && legal.size > 0;
-  async function checkDataset(read, signal) {
+  const scopedReads = Boolean(dataset) && legal.size > 0;
+  const similarChanged = Boolean(dataset && staleSources?.similar === dataset);
+  const ratedChanged = Boolean(dataset && staleSources?.lichess === dataset);
+  async function checkDataset(source, read, signal) {
     const result = await read;
-    if (result.kind === "dataset_changed" && !signal.aborted) onScopedDatasetChanged(dataset);
+    if (result.kind === "dataset_changed" && !signal.aborted) onScopedDatasetChanged(source, dataset);
     return result;
   }
   const stock = useSource(fen, enabled.stockfish && legal.size > 0, async signal =>
     stockfish(await post("openings/engine-moves", { fen, scored: true }, 5500, signal)));
-  const matches = useSource(JSON.stringify([dataset, fen, bookKey]), enabled.similar && scopedReads && Boolean(book), signal =>
-    checkDataset(post("openings/similar-moves", {
+  const matches = useSource(JSON.stringify([dataset, fen, bookKey]), enabled.similar && scopedReads && !similarChanged && Boolean(book), signal =>
+    checkDataset("similar", post("openings/similar-moves", {
       dataset, fen, repertoire_id: book.id, color: book.color, other_positions: true,
     }, 1500, signal).then(similar), signal));
   const human = useSource(routeKey, enabled.maia && legal.size > 0, signal => post("openings/maia", route, 9000, signal));
-  const community = useSource(JSON.stringify([dataset, fen]), enabled.lichess && scopedReads,
-    signal => checkDataset(post("openings/explorer", { dataset, fen }, 5500, signal), signal));
+  const community = useSource(JSON.stringify([dataset, fen]), enabled.lichess && scopedReads && !ratedChanged,
+    signal => checkDataset("lichess", post("openings/explorer", { dataset, fen }, 5500, signal), signal));
   const masters = useSource(fen, enabled.masters && legal.size > 0, async signal => ({
     kind: "ready",
     moves: [...await mastersResults(fen, legal, AbortSignal.any([signal, AbortSignal.timeout(5000)]))]
       .map(([uci, counts]) => ({ uci, ...counts })),
   }));
-  const sources = { stockfish: stock, similar: matches, maia: human, lichess: community, masters };
+  const unavailable = { value: { kind: "dataset_changed" } };
+  const sources = { stockfish: stock, similar: similarChanged && enabled.similar && book ? unavailable : matches,
+    maia: human, lichess: ratedChanged && enabled.lichess ? unavailable : community, masters };
   const evaluations = new Map(stock.value.moves?.map(move => [move.first_move, move.score]));
   const distances = new Map(matches.value.moves?.map(move => [move.first_move, move.distance]));
   const rated = new Map(community.value.moves?.map(move => [move.uci, move]));
@@ -134,8 +139,6 @@ export function OpeningAnalysis({ game, route, book, next, dataset, scopedDatase
       </label>)}
     </div>
     {enabled.similar && !book && <p>Choose a repertoire to see similar moves.</p>}
-    {scopedDatasetChanged && (enabled.lichess || enabled.similar && book) &&
-      <p role="status">The Tempo profile changed. Reopen Tempo to use repertoire matches and Lichess rated.</p>}
     {!dataset && enabled.lichess && <p role="status">Lichess rated is available after Tempo verifies the profile.</p>}
     <ul className="analysis-status">{Object.entries(sources).map(([source, state]) =>
       <SourceStatus key={source} source={source} state={state} onSettings={onSettings} />)}</ul>

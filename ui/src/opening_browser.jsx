@@ -134,7 +134,7 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft })
 function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft }) {
   const [session, setSession] = useState(fresh);
   const [activeDataset, setActiveDataset] = useState(null);
-  const [staleScopedDataset, setStaleScopedDataset] = useState(null);
+  const [staleSources, setStaleSources] = useState({});
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
@@ -182,6 +182,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const canTryGameMove = gameMove && ply === gameMove.ply &&
     shown.every((move, index) => move === entered[index]) && legalMoves.includes(gameMove.uci);
   const learnerDeparture = departureMove?.color === selected?.color[0] && Boolean(departureMove);
+  const missedMove = learnerDeparture && chosen.next.length > 0;
   const possibleReplacement = Boolean(departed && chosen?.next.length &&
     history[matched]?.color === selected?.color[0]);
   useLayoutEffect(() => sounds.cancel, [sounds, selected?.id, flipped, Boolean(analysis)]);
@@ -314,7 +315,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {chosen.next.length > 0 && <p>Book moves{" · "}{chosen.next.map(move =>
               play(position({ fen: rootFen, moves: entered.slice(0, matched) }), move).san).join(", ")}</p>}
           </>}
-          <div className="controls"><button className="primary" type="button" onClick={() => analyze()}>{learnerDeparture ? "Review your missed move" : departureMove ? "Analyze departure" : "Analyze position"}</button></div>
+          <div className="controls"><button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : "Analyze position"}</button></div>
           {chosen ? <>
             {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
             <ul>{chosen.lines.map(line => <li key={line.id}><button type="button" onClick={() => analyze(line)}>{line.name}</button></li>)}</ul>
@@ -345,7 +346,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           {selected && matched === shown.length && <p>These moves are already in {selected.example_line}.</p>}
           {selected && departed && noNewMove && <p>Play your reply to add this continuation.</p>}
           <OpeningAnalysis game={game} route={route} book={selected} dataset={dataset}
-            scopedDatasetChanged={dataset === staleScopedDataset} onScopedDatasetChanged={setStaleScopedDataset}
+            staleSources={staleSources} onScopedDatasetChanged={(source, scopedDataset) =>
+              setStaleSources(prior => ({ ...prior, [source]: scopedDataset }))}
             next={matched === shown.length ? chosen.next : []} onMove={enter} onSettings={onSettings}
             enabled={session.sources} setEnabled={sources => setSession(prior => ({ ...prior, sources }))} />
         </>}

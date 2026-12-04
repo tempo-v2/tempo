@@ -22,7 +22,8 @@ indexed page of up to 50 repertoire choices. Matching rows use an indexed
 prefix range. A selected repertoire supplies up to 20 line previews and one
 cursor tied to the addressed revision. The indexed lower bound follows the
 cursor even when multiple lines share one path. A newer revision restarts the
-page. Display names label the results.
+page. A learner departure is described as a missed move only when the
+repertoire has a prepared continuation at that position.
 
 Changing the draft destination uses a separate addressed anchor read that
 needs only prefix membership and legal move order. A rejected save can request

@@ -63,7 +63,7 @@ test("mounted Masters results remain available before profile confirmation and w
   assert.equal(rated.aborted, true);
 });
 
-test("mounted Opening Browser and line review fence scoped reads after the service changes profiles", async t => {
+test("mounted opening analysis retires only the scoped source that rejects the board dataset", async t => {
   const { OpeningBrowser } = await analysisModule("opening_browser");
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
@@ -85,24 +85,29 @@ test("mounted Opening Browser and line review fence scoped reads after the servi
     Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   }
   let root = createRoot(document.querySelector("main"));
-  let service = "A";
+  let ratedDataset = "A";
+  let similarDataset = "A";
   const rated = [];
   const similar = [];
   const engine = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
     const body = request.body && JSON.parse(request.body);
     switch (path) {
-      case "/api/context": return Response.json({ dataset: service });
+      case "/api/context": return Response.json({ dataset: "A" });
       case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
       case "/api/openings/engine-moves":
         engine.push(body.fen);
         return Response.json({ status: "evaluated", engine: "Stockfish", depth: 12, lines: [] });
       case "/api/openings/explorer":
         rated.push(body);
-        return Response.json(body.dataset === service ? { kind: "ready", moves: [] } : { kind: "dataset_changed" });
+        return Response.json(body.dataset === ratedDataset ? { kind: "ready", moves: [
+          { uci: body.fen.includes(" b ") ? "e7e5" : "g1f3", white: 22, draws: 4, black: 6 },
+        ] } : { kind: "dataset_changed" });
       case "/api/openings/similar-moves":
         similar.push(body);
-        return Response.json(body.dataset === service ? { status: "ranked", moves: [] } : { status: "dataset_changed" });
+        return Response.json(body.dataset === similarDataset ? { status: "ranked", moves: [
+          { first_move: body.fen.includes(" b ") ? "e7e5" : "g1f3", distance: 43 },
+        ] } : { status: "dataset_changed" });
       default: throw new Error("Unexpected request " + path);
     }
   });
@@ -122,23 +127,43 @@ test("mounted Opening Browser and line review fence scoped reads after the servi
     const game = new Chess();
     assertScoped(game);
     await click("Show all legal moves");
-    service = "B";
+    ratedDataset = "B";
     await click("e4");
     game.move("e4");
     assertScoped(game);
-    assert.match(document.body.textContent, /profile changed/);
+    assert.match(document.querySelector(".opening-analysis table").textContent, /e5—43—/, "rated mismatch leaves the verified Similar result visible");
+    assert.match(document.body.textContent, /profile changed for Lichess rated/);
+    assert.doesNotMatch(document.body.textContent, /profile changed for Similar moves/);
     assert.equal(Boolean(button("Retry Lichess rated")), false);
-    assert.equal(Boolean(button("Retry Similar moves")), false);
 
     await click("e5");
     game.move("e5");
-    assert.deepEqual(rated.length, 2);
-    assert.deepEqual(similar.length, 2);
+    assert.equal(rated.length, 2, "only the rated source stops after its mismatch");
+    assert.equal(similar.length, 3);
+    assert.equal(similar.at(-1).fen, game.fen());
     assert.equal(engine.at(-1), game.fen(), "independent analysis follows local moves after the mismatch");
     await click("Back to game");
     await click("Analyze position");
-    assert.equal(rated.length, 2, "opening the analysis panel cannot retry a stale board");
-    assert.equal(similar.length, 2);
+    assert.equal(rated.length, 2, "opening the analysis panel cannot retry the rejected rated source");
+    assert.equal(similar.length, 4);
+
+    await act(async () => root.unmount());
+    ratedDataset = "A";
+    rated.length = 0;
+    similar.length = 0;
+    root = createRoot(document.querySelector("main"));
+    await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} } })));
+    await click("Show all legal moves");
+    similarDataset = "B";
+    await click("e4");
+    assert.match(document.body.textContent, /profile changed for Similar moves/);
+    assert.doesNotMatch(document.body.textContent, /profile changed for Lichess rated/);
+    assert.match(document.querySelector(".opening-analysis table").textContent, /32 · 68\.8%/);
+    assert.equal(Boolean(button("Retry Similar moves")), false);
+    await click("e5");
+    assert.equal(similar.length, 2, "only the Similar source stops after its mismatch");
+    assert.equal(rated.length, 3);
+    assert.equal(rated.at(-1).fen, game.fen());
 
     await act(async () => root.unmount());
     const { EditOpening } = await analysisModule("edit_opening");
