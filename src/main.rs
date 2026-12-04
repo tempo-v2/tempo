@@ -266,6 +266,13 @@ impl IntoResponse for ApiError {
             };
             return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
         }
+        if self.0.is::<opening_variants::UnownedScope>() {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"code":"unowned_variant_scope","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<variant_authoring::DatasetChanged>() {
             return (
                 StatusCode::CONFLICT,

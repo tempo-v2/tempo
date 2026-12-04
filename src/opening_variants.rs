@@ -74,7 +74,25 @@ type SharedRoutes = BTreeMap<String, (std::sync::Arc<chess::Route>, usize, Strin
 pub struct Book {
     pub replies: BTreeMap<String, Reply>,
     shared: SharedRoutes,
+    local: BTreeMap<String, (std::sync::Arc<chess::Route>, usize)>,
     pub quarantined: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+pub struct UnownedScope;
+
+impl std::fmt::Display for UnownedScope {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("The line is outside this repertoire and its variant.")
+    }
+}
+
+impl std::error::Error for UnownedScope {}
+
+pub enum Scope {
+    Shared(chess::Route),
+    Variant(chess::Route),
+    Unowned,
 }
 
 pub fn walk(
@@ -166,13 +184,40 @@ fn explicit_replies(color: &str, lines: &[Line]) -> Result<BTreeMap<String, Repl
     Ok(anchors)
 }
 
+fn follows_replacement(
+    line: &Line,
+    anchors: &BTreeMap<String, Reply>,
+    shared: &SharedRoutes,
+) -> Result<bool> {
+    if line.replaces {
+        return Ok(true);
+    }
+    let mut found = false;
+    walk(&line.route, |board, movement, ply| {
+        if ply >= line.start_at {
+            return Ok(false);
+        }
+        let position = chess::position_id(board);
+        if shared.contains_key(&position) {
+            found = false;
+        } else if anchors
+            .get(&position)
+            .is_some_and(|anchor| anchor.movement == movement)
+        {
+            found = true;
+        }
+        Ok(true)
+    })?;
+    Ok(found)
+}
+
 /// A local continuation ends at its first return to a retained shared route.
 /// Its pasted tail is not an authored variant reply.
 fn walk_local(
     color: &str,
     line: &Line,
     shared: &SharedRoutes,
-    mut visit: impl FnMut(String, &Chess, &str) -> Result<()>,
+    mut visit: impl FnMut(String, &Chess, &str, usize) -> Result<()>,
 ) -> Result<usize> {
     let mut end = line.route.moves.len();
     walk(&line.route, |board, movement, ply| {
@@ -182,18 +227,13 @@ fn walk_local(
         let learner = chess::color_name(board.turn()) == color;
         if ply == line.start_at {
             ensure!(learner, "Choose a move for your repertoire side.");
-            if line.replaces {
-                return Ok(true);
-            }
         }
         let position = chess::position_id(board);
         if shared.contains_key(&position) {
             end = ply;
             return Ok(false);
         }
-        if learner && !movement.is_empty() {
-            visit(position, board, movement)?;
-        }
+        visit(position, board, movement, ply)?;
         Ok(true)
     })?;
     Ok(end)
@@ -206,7 +246,9 @@ pub fn resolve(
     variant: &str,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Book> {
-    resolve_lines(db, base, color, &lines(db, variant)?, stopped)
+    let local_lines = lines(db, variant)?;
+    let anchors = explicit_replies(color, &local_lines)?;
+    resolve_lines(db, base, color, &local_lines, &anchors, stopped)
 }
 
 fn resolve_lines(
@@ -214,9 +256,9 @@ fn resolve_lines(
     base: &str,
     color: &str,
     lines: &[Line],
+    anchors: &BTreeMap<String, Reply>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Book> {
-    let mut local = explicit_replies(color, lines)?;
     let mut candidates = BTreeMap::new();
     let mut quarantined = BTreeSet::new();
     let mut query = db.prepare(
@@ -255,7 +297,7 @@ fn resolve_lines(
         let route = std::sync::Arc::new(route);
         walk(&route, |board, movement, ply| {
             let position = chess::position_id(board);
-            if local.contains_key(&position) {
+            if anchors.contains_key(&position) {
                 if candidates.contains_key(&position) {
                     seen_replacements.insert(position);
                 }
@@ -279,7 +321,7 @@ fn resolve_lines(
         complete,
         "Base repertoire exceeds the variant route budget."
     );
-    if let Some((_, reply)) = local
+    if let Some((_, reply)) = anchors
         .iter()
         .find(|(position, _)| !seen_replacements.contains(*position))
     {
@@ -289,16 +331,27 @@ fn resolve_lines(
             reply.fen
         );
     }
+    let mut local = BTreeMap::new();
     for line in lines {
         ensure!(!stopped(), "Variant scan exceeded its deadline.");
-        walk_local(color, line, &shared, |position, board, movement| {
-            record_local_reply(&mut local, position, board, movement)
+        if !follows_replacement(line, anchors, &shared)? {
+            continue;
+        }
+        let route = std::sync::Arc::new(line.route.clone());
+        walk_local(color, line, &shared, |position, board, movement, ply| {
+            if chess::color_name(board.turn()) == color && !movement.is_empty() {
+                record_local_reply(&mut replies, position.clone(), board, movement)?;
+            }
+            local
+                .entry(position)
+                .or_insert_with(|| (route.clone(), ply));
+            Ok(())
         })?;
     }
-    replies.extend(local);
     Ok(Book {
         replies,
         shared,
+        local,
         quarantined: retained_conflicts,
     })
 }
@@ -410,9 +463,14 @@ pub fn prepare_line(
         "Variant reaches its line limit."
     );
     current.push(line);
-    let book = resolve_lines(db, base, color, &current, stopped)?;
+    let anchors = explicit_replies(color, &current)?;
+    let book = resolve_lines(db, base, color, &current, &anchors, stopped)?;
     let mut line = current.pop().unwrap();
-    let end = walk_local(color, &line, &book.shared, |_, _, _| Ok(()))?;
+    ensure!(
+        follows_replacement(&line, &anchors, &book.shared)?,
+        UnownedScope
+    );
+    let end = walk_local(color, &line, &book.shared, |_, _, _, _| Ok(()))?;
     ensure!(
         line.start_at < end,
         "This continuation begins in the shared repertoire."
@@ -452,17 +510,20 @@ impl Book {
     pub fn shared_fen(&self, position: &str) -> Option<&str> {
         self.shared.get(position).map(|(_, _, fen)| fen.as_str())
     }
-    /// Follow the effective replies and maintain a base-authored witness through
-    /// any transposition back into the shared repertoire.
-    pub fn base_witness(&self, route: &chess::Route, color: &str) -> Result<Option<chess::Route>> {
-        let mut witness = None;
+    /// Follow the effective replies, carrying ownership only after reaching a
+    /// shared or local position supported by an authored route.
+    pub fn scope(&self, route: &chess::Route, color: &str) -> Result<Scope> {
+        let prefix = |route: &chess::Route, ply: usize| chess::Route {
+            fen: route.fen.clone(),
+            moves: route.moves[..ply].to_vec(),
+        };
+        let mut scope = Scope::Unowned;
         walk(route, |board, movement, _| {
             let position = chess::position_id(board);
             if let Some((shared, ply, _)) = self.shared.get(&position) {
-                witness = Some(chess::Route {
-                    fen: shared.fen.clone(),
-                    moves: shared.moves[..*ply].to_vec(),
-                });
+                scope = Scope::Shared(prefix(shared, *ply));
+            } else if let Some((local, ply)) = self.local.get(&position) {
+                scope = Scope::Variant(prefix(local, *ply));
             }
             if !movement.is_empty() {
                 if chess::color_name(board.turn()) == color {
@@ -471,18 +532,15 @@ impl Book {
                             reply.movement == movement,
                             "The starting line uses a different repertoire reply here."
                         );
-                        if reply.variant {
-                            witness = None;
-                        }
                     }
                 }
-                if let Some(witness) = &mut witness {
+                if let Scope::Shared(witness) | Scope::Variant(witness) = &mut scope {
                     witness.moves.push(movement.into());
                 }
             }
             Ok(true)
         })?;
-        Ok(witness)
+        Ok(scope)
     }
 }
 
@@ -586,14 +644,14 @@ mod tests {
         let philidor = canonical("1. e4 e5 2. Nf3 d6")?;
         assert_eq!(book.replies[&philidor].movement, "d2d4");
         assert!(!book.replies[&philidor].variant);
-        assert!(
-            book.base_witness(&route("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6")?, "white")?
-                .is_none()
-        );
-        assert!(
-            book.base_witness(&route("1. e4 e5 2. Nf3 d6 3. d4 exd4")?, "white")?
-                .is_some()
-        );
+        assert!(matches!(
+            book.scope(&route("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6")?, "white")?,
+            Scope::Variant(_)
+        ));
+        assert!(matches!(
+            book.scope(&route("1. e4 e5 2. Nf3 d6 3. d4 exd4")?, "white")?,
+            Scope::Shared(_)
+        ));
         let prior = basis(&db, &base, "white", "ruy")?;
         save_base(&db, Some(&base), "1. e4 e5 2. Nf3 d6 3. d4 exd4 4. Nxd4")?;
         assert_ne!(basis(&db, &base, "white", "ruy")?, prior);
@@ -651,7 +709,9 @@ mod tests {
         let book = resolve(&db, &base, "white", "v", &|| false)?;
         let position = canonical("1. Nf3 c5 2. g3 d5")?;
         assert_eq!(book.replies[&position].movement, "f1g2");
-        let witness = book.base_witness(&line.route, "white")?.unwrap();
+        let Scope::Shared(witness) = book.scope(&line.route, "white")? else {
+            anyhow::bail!("Expected a shared transposition");
+        };
         assert_eq!(witness, route("1. Nf3 d5 2. g3 c5")?);
         let independent = Line {
             route: route("1. Nf3 c5 2. g3 d5 3. d3")?,

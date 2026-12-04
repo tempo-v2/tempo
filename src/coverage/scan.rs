@@ -129,7 +129,13 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
             crate::opening_variants::resolve(&tx, &scan.repertoire, &scan.color, variant, &|| {
                 life.check().is_err()
             })?;
-        let starts_in_variant = book.base_witness(&scan.route, &scan.color)?.is_none();
+        let starts_in_variant = match book.scope(&scan.route, &scan.color)? {
+            crate::opening_variants::Scope::Shared(_) => false,
+            crate::opening_variants::Scope::Variant(_) => true,
+            crate::opening_variants::Scope::Unowned => {
+                return Err(crate::opening_variants::UnownedScope.into());
+            }
+        };
         let flags = if starts_in_variant {
             br#","variant_owned":true,"cards":["#.as_slice()
         } else {
@@ -367,6 +373,147 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn variant_scan_and_gap_save_require_an_authored_route_witness() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("variant-ownership.sqlite");
+        let db = Database::init(&path)?;
+        let route = |pgn| Ok::<_, anyhow::Error>(chess::parse_gap_pgn(pgn)?.main);
+        let base = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Italian".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: route("1. e4 e5 2. Nf3 Nc6 3. Bc4")?,
+            },
+            None,
+        )?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('variant',?1,'white','Variant')", [&base])?;
+
+        let (_owner, caller) = watch::channel(());
+        let (_service, shutdown) = watch::channel(false);
+        let life = Lifetime {
+            deadline: Instant::now() + Duration::from_secs(5),
+            caller,
+            shutdown,
+        };
+        let start = |pgn| -> Result<String> {
+            let route = route(pgn)?;
+            Ok(chess::fen(&chess::board_at(&route, route.moves.len())?))
+        };
+        let scan_from = |fen: String, move_: &str| Scan {
+            repertoire: base.clone(),
+            color: "white".into(),
+            variant: Some("variant".into()),
+            through: 6,
+            route: chess::Route {
+                fen,
+                moves: vec![move_.into()],
+            },
+        };
+        let seed_report = |db: &Connection, id: &str, scan: &Scan| -> Result<()> {
+            let variant = scan.variant.as_deref().unwrap();
+            let basis = crate::opening_variants::basis(db, &scan.repertoire, &scan.color, variant)?;
+            let fen = chess::fen(&chess::board_at(&scan.route, scan.route.moves.len())?);
+            let forecast = serde_json::from_value::<Forecast>(json!({
+                "model":CURRENT_MODEL, "gaps":[{"fen":fen,"moves":[],"probability":1.0,"variant_owned":true}],
+                "reach":{},"paths":[],"ended":0.,"conflict":0.,"unresolved":0.
+            }))?;
+            db.execute(
+                "INSERT INTO coverage_report VALUES(?1,?2,?3,?4,?5)",
+                (
+                    id,
+                    &scan.repertoire,
+                    basis.replies,
+                    serde_json::to_string(scan)?,
+                    serde_json::to_string(&forecast)?,
+                ),
+            )?;
+            db.execute(
+                "INSERT INTO coverage_variant_report VALUES(?1,?2,?3,?4)",
+                (id, variant, basis.lines, basis.variant),
+            )?;
+            Projection::prepare(&forecast)?.insert(db, id)
+        };
+        let draft = |report: &str, fen: &str, pgn: &str| {
+            json!({
+                "address":{"kind":"gap","report":report,"gap":0},
+                "pgn":format!(r#"[SetUp "1"]
+[FEN "{fen}"]
+
+{pgn}"#)
+            })
+        };
+
+        let flank = start("1. c4")?;
+        let unrelated = scan_from(flank.clone(), "e7e5");
+        let forecast = snapshot(&path, &unrelated, &life);
+        assert!(
+            matches!(forecast, Err(error) if error.is::<crate::opening_variants::UnownedScope>())
+        );
+        // An old report's owner flag cannot authorize an edit on its own.
+        seed_report(&db, "unrelated", &unrelated)?;
+        let rejected = crate::variant_authoring::preview(
+            path.clone(),
+            serde_json::from_value(draft("unrelated", &flank, "1... e5 2. Nc3"))?,
+        )
+        .await;
+        assert!(
+            matches!(rejected, Err(error) if error.0.is::<crate::opening_variants::UnownedScope>())
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM opening_variant_line", [], |row| row
+                .get::<_, usize>(
+                0
+            ))?,
+            0
+        );
+
+        crate::opening_variants::insert_line(
+            &db,
+            "variant",
+            &crate::opening_variants::Line {
+                route: route("1. e4 e5 2. Nf3 Nc6 3. Bb5")?,
+                start_at: 4,
+                replaces: true,
+            },
+        )?;
+        let ruy = start("1. e4 e5 2. Nf3 Nc6 3. Bb5")?;
+        let local = scan_from(ruy.clone(), "a7a6");
+        let forecast: serde_json::Value =
+            serde_json::from_slice(&snapshot(&path, &local, &life)?.input.unwrap())?;
+        assert_eq!(forecast["variant_owned"], true);
+        seed_report(&db, "local", &local)?;
+        let draft = draft("local", &ruy, "3... a6 4. Ba4");
+        let writer = crate::writer::Writer::start(db, None)?;
+        let Json(preview) =
+            crate::variant_authoring::preview(path.clone(), serde_json::from_value(draft.clone())?)
+                .await
+                .map_err(|error| error.0)?;
+        assert_eq!(preview["destination"], "variant");
+        let Json(accepted) = crate::variant_authoring::save(
+            path.clone(),
+            writer,
+            serde_json::from_value(
+                json!({"draft":draft,"command":preview["command"],"dataset":preview["dataset"]}),
+            )?,
+        )
+        .await
+        .map_err(|error| error.0)?;
+        assert_eq!(accepted["destination"], "variant");
+        let db = Database::read(&path)?;
+        let position = start("1. e4 e5 2. Nf3 Nc6")?;
+        let replacement = chess::position_id(&chess::position(&position)?);
+        // A save from the exact local FEN recovered an authored lead-in so
+        // removing the explicit replacement also finds its continuation.
+        assert_eq!(
+            crate::opening_variants::removal(&db, "variant", &replacement)?.len(),
+            2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn variant_reentry_follows_changed_shared_coverage_without_restoring_discarded_moves()
     -> Result<()> {
         let folder = tempfile::tempdir()?;
@@ -459,6 +606,32 @@ mod tests {
         };
         assert_eq!(stored("new")?, lead);
         assert_eq!(stored("retained")?, old_route);
+        let retained_child = route("1. Nf3 c5 2. g3 d5 3. Bg2 Nc6 4. O-O")?;
+        let mut child_lead = retained_child.clone();
+        child_lead.moves.pop();
+        writer
+            .foreground(move |db| {
+                crate::opening_variants::insert_line(
+                    db,
+                    "retained",
+                    &crate::opening_variants::Line {
+                        route: retained_child,
+                        start_at: 6,
+                        replaces: false,
+                    },
+                )
+            })
+            .await?;
+        let scan = Scan {
+            repertoire: base.clone(),
+            color: "white".into(),
+            variant: Some("retained".into()),
+            route: child_lead,
+            through: 6,
+        };
+        let child_snapshot: serde_json::Value =
+            serde_json::from_slice(&snapshot(&path, &scan, &life)?.input.unwrap())?;
+        assert_eq!(child_snapshot["variant_owned"], false);
         let mut before = Vec::new();
         for variant in ["new", "retained"] {
             let (report, card) = forecast_input(variant)?;

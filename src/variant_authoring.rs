@@ -2,7 +2,10 @@
 use crate::{
     ApiError, catalog, chess,
     db::interactive::opening_authoring,
-    opening_variants::{self, Basis, Line, PLY_LIMIT, basis, insert_line, prepare_line, resolve},
+    opening_variants::{
+        self, Basis, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line, prepare_line,
+        resolve,
+    },
     optional_read::Reader,
 };
 use anyhow::{Context, Result, ensure};
@@ -199,12 +202,16 @@ fn prepare_edit(
     let destination;
     if let Some((lead, variant_owned)) = base_lead {
         let book = resolve(db, &base, &color, &variant, stopped)?;
-        let witness = book.base_witness(&lead, &color)?;
-        ensure!(variant_owned == witness.is_none(), catalog::Stale);
-        if let Some(mut witness) = witness {
-            witness.moves.extend_from_slice(&route.moves[start_at..]);
-            start_at = witness.moves.len() - (route.moves.len() - start_at);
-            route = witness;
+        let mut witness = match (book.scope(&lead, &color)?, variant_owned) {
+            (Scope::Shared(witness), false) | (Scope::Variant(witness), true) => witness,
+            (Scope::Unowned, _) => return Err(UnownedScope.into()),
+            _ => return Err(catalog::Stale.into()),
+        };
+        let continuation = &route.moves[start_at..];
+        start_at = witness.moves.len();
+        witness.moves.extend_from_slice(continuation);
+        route = witness;
+        if !variant_owned {
             let plan = catalog::prepare_opening(&catalog::OpeningInput {
                 name: "Gap continuation".into(),
                 color: color.clone(),

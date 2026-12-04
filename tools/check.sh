@@ -31,6 +31,7 @@ case "${1:-develop}" in
     check_boundary opening_variants::tests::linked_variant_keeps_shared_replies_and_cuts_only_the_replaced_branch
     check_boundary opening_variants::tests::reaches_shared_coverage_by_transposition
     check_boundary coverage::scan::tests::variant_reentry_follows_changed_shared_coverage_without_restoring_discarded_moves
+    check_boundary coverage::scan::tests::variant_scan_and_gap_save_require_an_authored_route_witness
     check_boundary opening_variants::tests::queens_gambit_variant_inherits_the_london_englund_reply
     check_boundary variant_authoring::tests::http_variant_saves_are_fenced_and_replay_without_publishing_cards
     time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py
