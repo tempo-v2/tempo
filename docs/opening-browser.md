@@ -55,8 +55,14 @@ response cap. The preview process reads model files and publishes no cache or
 Tempo content. It retains its local slot through termination and reap.
 
 Lichess rated games use one optional credential per Tempo database, saved
-through Settings. Only configured status returns to the browser. The host
-stores the credential in a mode-0600 file named for the complete database
+through Settings. A fresh, uncached status returns whether a token is saved
+and an opaque identity for the active profile. The adapter derives that identity
+from the service instance serving the registered database and the addressed
+database file identity. A service restart or database replacement invalidates it.
+Save and Remove carry the observed identity. The adapter rejects stale commands
+before touching credential storage. Settings retains the draft and requires a
+status reload before a new write. The host stores the credential in a mode-0600
+file named for the complete database
 filename inside a private reserved `.tempo-lichess-explorer` directory beside
 the database. A database inside that directory or a redirected, linked, or
 foreign credential entry makes the adapter unavailable. Saving and removal

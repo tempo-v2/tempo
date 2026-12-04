@@ -362,6 +362,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<explorer_provider::ProfileChanged>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"explorer_profile_changed", "error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<optional_read::Unavailable>() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,

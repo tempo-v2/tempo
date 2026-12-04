@@ -31,21 +31,30 @@ function ExplorerSettings({ focus }) {
   useEffect(() => visibleRead(async signal => {
     try {
       const value = await readView("settings/lichess-explorer", signal);
-      if (!signal.aborted) setStatus(value);
+      if (signal.aborted) return;
+      if (typeof value?.profile !== "string" || !value.profile) {
+        throw new Error("Lichess connection status is unavailable.");
+      }
+      setStatus(value);
     } catch (problem) {
       if (!signal.aborted) setError(problem.message);
     }
   }), [attempt]);
   async function save(change) {
+    if (!status || busy) return;
     setBusy(true);
     setError("");
     setMessage("");
     try {
-      const value = await api("settings/lichess-explorer", change, undefined, { requireJson: true });
+      const value = await api("settings/lichess-explorer", { profile: status.profile, change },
+        undefined, { requireJson: true });
       setStatus(value);
-      setToken("");
+      if (change.kind === "save") setToken(draft => draft === change.token ? "" : draft);
       setMessage(value.configured ? "Lichess token saved." : "Lichess token removed.");
-    } catch (failure) { setError(failure.message); }
+    } catch (failure) {
+      if (failure.code === "explorer_profile_changed") setStatus(null);
+      setError(failure.message);
+    }
     finally { setBusy(false); }
   }
   return <section aria-labelledby="lichess-explorer-settings">
@@ -57,9 +66,9 @@ function ExplorerSettings({ focus }) {
     </ol>
     <form onSubmit={event => { event.preventDefault(); void save({ kind: "save", token }); }}>
       <label>Lichess API token<input type="password" autoComplete="off" spellCheck={false}
-        autoFocus={focus} maxLength={256} value={token} onChange={event => setToken(event.target.value)} /></label>
+        autoFocus={focus} maxLength={256} value={token} onInput={event => setToken(event.target.value)} /></label>
       <div className="controls">
-        <button type="submit" disabled={busy || !token.trim()}>{status?.configured ? "Replace token" : "Save token"}</button>
+        <button type="submit" disabled={!status || busy || !token.trim()}>{status?.configured ? "Replace token" : "Save token"}</button>
         {status?.configured && <button type="button" disabled={busy}
           onClick={() => save({ kind: "remove" })}>Remove token</button>}
       </div>

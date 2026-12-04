@@ -4,6 +4,8 @@ use anyhow::Result;
 use axum::{
     Json,
     extract::{Path, State},
+    http::header::CACHE_CONTROL,
+    response::{IntoResponse, Response},
 };
 
 pub(super) async fn coverage_report(
@@ -211,15 +213,15 @@ pub(super) async fn explorer_moves(
 
 pub(super) async fn explorer_connection(
     State(app): State<application::ExplorerProvider>,
-) -> Result<Json<crate::explorer_provider::ConnectionStatus>, ApiError> {
-    app.connection(None).await
+) -> Result<Response, ApiError> {
+    Ok(([(CACHE_CONTROL, "no-store")], app.connection(None).await?).into_response())
 }
 
 pub(super) async fn save_explorer_connection(
     State(app): State<application::ExplorerProvider>,
-    Json(change): Json<crate::explorer_provider::Change>,
+    Json(command): Json<crate::explorer_provider::ConnectionCommand>,
 ) -> Result<Json<crate::explorer_provider::ConnectionStatus>, ApiError> {
-    app.connection(Some(change)).await
+    app.connection(Some(command)).await
 }
 
 pub(super) async fn opening_anchor(

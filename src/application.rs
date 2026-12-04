@@ -28,6 +28,7 @@ static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
 pub(super) type App = Arc<Runtime>;
 pub(super) struct Runtime {
     database: PathBuf,
+    explorer: crate::explorer_provider::Endpoint,
     pub(super) drill: crate::drill::Service,
     opening_engine: Option<opening_engine::Endpoint>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -49,6 +50,7 @@ impl Runtime {
     ) -> Self {
         Self {
             drill: crate::drill::Service::new(database.clone()),
+            explorer: crate::explorer_provider::Endpoint::new(database.clone()),
             database,
             opening_engine: None,
             shutdown: tokio::sync::watch::channel(false).0,
@@ -1140,30 +1142,24 @@ impl FeedbackView {
     }
 }
 
-pub(super) struct ExplorerProvider(PathBuf);
+pub(super) struct ExplorerProvider(crate::explorer_provider::Endpoint);
 impl FromRef<App> for ExplorerProvider {
     fn from_ref(app: &App) -> Self {
-        Self(app.database.clone())
+        Self(app.explorer.clone())
     }
 }
 impl ExplorerProvider {
     pub(super) async fn moves(
-        &self,
+        self,
         input: crate::explorer_provider::Query,
     ) -> Result<Json<crate::explorer_provider::View>, ApiError> {
-        crate::explorer_provider::read(self.0.clone(), input)
-            .await
-            .map(Json)
-            .map_err(ApiError)
+        self.0.moves(input).await.map(Json).map_err(ApiError)
     }
     pub(super) async fn connection(
-        &self,
-        change: Option<crate::explorer_provider::Change>,
+        self,
+        command: Option<crate::explorer_provider::ConnectionCommand>,
     ) -> Result<Json<crate::explorer_provider::ConnectionStatus>, ApiError> {
-        crate::explorer_provider::connection(self.0.clone(), change)
-            .await
-            .map(Json)
-            .map_err(ApiError)
+        self.0.connection(command).await.map(Json).map_err(ApiError)
     }
 }
 
