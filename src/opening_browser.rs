@@ -215,7 +215,13 @@ pub(crate) fn read(db: &mut Connection, input: Input, stopped: &dyn Fn() -> bool
             .after
             .as_ref()
             .map_or(("", ""), |a| (a.id.as_str(), a.color.as_str()));
-        catalog::repertoires(&tx, id, color)?
+        catalog::repertoire_page(
+            &tx,
+            catalog::RepertoireSelection::All {
+                after: id.to_owned(),
+                after_color: color.to_owned(),
+            },
+        )?
     };
     let more_books = !selected && repertoires.len() == 50;
     let mut books = Vec::new();
