@@ -3,25 +3,57 @@ import { api } from "./api.js";
 import { ChessBoard, useBoardPlayback } from "./board.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
-import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
+import { useRepertoirePages } from "./repertoire_pages.js";
 import { openingPause } from "./opening_playback.js";
 
 export function Drill({ overlayOpen, playbackDelayMs }) {
-  const [choice, choose] = useState(null);
-  return choice ? <Session repertoire={choice} stop={() => choose(null)} overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
-    : <Picker start={choose} />;
+  const [color, choose] = useState(null);
+  return color ? <Session color={color} stop={() => choose(null)} overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
+    : <section><h1>Drill</h1><div className="controls">
+      <button onClick={() => choose("white")}>White</button>
+      <button onClick={() => choose("black")}>Black</button>
+    </div></section>;
 }
 
-function Picker({ start }) {
-  const { rows, loaded, more, busy, error, load } = useRepertoirePages();
-  return <section><h1>Drill</h1><p>Choose a repertoire to practise its introduced lines.</p>
-    {rows.map(row => <button key={repertoireKey(row)} onClick={() => start(row)}>
-      {row.example_line} ({row.color})</button>)}
-    {loaded && !rows.length && <p>No saved repertoires.</p>}
+const filterBodyLimit = 64 * 1024;
+const filterTooLarge = "Select fewer repertoires or choose All repertoires.";
+
+function RepertoireFilter({ color, selected, view, pending, failed, rejected, apply, close }) {
+  const [draft, setDraft] = useState(() => new Set(selected));
+  const { rows, loaded, more, busy, error, load } = useRepertoirePages(undefined, true, color);
+  const changed = selected.length !== draft.size || selected.some(id => !draft.has(id));
+  const body = view && { ...cursor(view), repertoire_ids: [...draft] };
+  const tooLarge = body && new TextEncoder().encode(JSON.stringify(body)).byteLength > filterBodyLimit;
+  const sameRejection = rejected?.length === draft.size && rejected.every(id => draft.has(id));
+
+  function toggle(id) {
+    setDraft(previous => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  return <fieldset disabled={pending}>
+    <legend>Repertoires</legend>
+    <p>{draft.size ? `${draft.size} selected` : "All repertoires"}</p>
+    {rows.map(row => <div key={row.id}>
+      <label><input type="checkbox" checked={draft.has(row.id)} onChange={() => toggle(row.id)} />
+        {row.example_line}</label>
+    </div>)}
+    {loaded && !rows.length && <p>No saved repertoires for this color.</p>}
     {error && <p role="alert">{error.message}</p>}
-    {(more || error) && <button disabled={busy} onClick={() => load(error?.append ?? true)}>
-      {error ? "Retry" : "Load more repertoires"}</button>}
-  </section>;
+    {(tooLarge || sameRejection) && <p role="alert">{filterTooLarge}</p>}
+    <div className="controls">
+      {(more || error) && <button disabled={busy} onClick={() => load(error?.append ?? true)}>
+        {error ? "Retry list" : "Load more repertoires"}</button>}
+      {draft.size > 0 && <button onClick={() => setDraft(new Set())}>All repertoires</button>}
+      <button disabled={pending || failed || !body || !changed || tooLarge || sameRejection}
+        onClick={() => apply(body)}>Apply</button>
+      <button onClick={close}>Close</button>
+    </div>
+  </fieldset>;
 }
 
 function cursor(view) {
@@ -36,18 +68,22 @@ function drillPlayback(view, operation, body, issued) {
       view.revision !== body.revision + 1)) return null;
   if (playback.reset === true) {
     return playback.moves.length <= 1 &&
-      (["start", "continue", "restart"].includes(operation) || view.status === "reset") ? playback : null;
+      (["start", "continue", "restart", "filter"].includes(operation) || view.status === "reset") ? playback : null;
   }
   return playback.reset === false && operation === "move" && playback.before === issued?.fen &&
     playback.moves[0] === body.uci && playback.moves.length <= 2 ? playback : null;
 }
 
-function Session({ repertoire, stop, overlayOpen, playbackDelayMs }) {
+function Session({ color, stop, overlayOpen, playbackDelayMs }) {
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [selected, setSelected] = useState([]);
+  const startSelection = useRef([]);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [response, show] = useState(null);
   const view = response?.view;
   const [busy, setBusy] = useState(true);
   const [failure, fail] = useState(null);
+  const [filterRejected, rejectFilter] = useState(null);
   const active = useRef(null);
   const latest = useRef(null);
   const mounted = useRef(true);
@@ -59,17 +95,28 @@ function Session({ repertoire, stop, overlayOpen, playbackDelayMs }) {
     active.current = delivery;
     setBusy(true);
     fail(null);
+    if (operation === "filter") rejectFilter(null);
     try {
       const result = await delivery;
       latest.current = result;
-      if (mounted.current) show({ view: result, playback: drillPlayback(result, operation, body, issued) });
+      if (mounted.current) {
+        if (operation === "filter" || operation === "start") setSelected(body.repertoire_ids ?? []);
+        if (operation === "filter") setFilterOpen(false);
+        show({ view: result, playback: drillPlayback(result, operation, body, issued) });
+      }
     } catch (e) {
-      if (mounted.current) fail({ message: e.message, operation, body, code: e.code });
+      if (mounted.current) {
+        if (operation === "filter" && e.status === 413) rejectFilter(body.repertoire_ids);
+        else fail({ message: e.message, operation, body, code: e.code });
+      }
     } finally {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
   }, []);
-  const start = useCallback(() => send("start", { session_id: sessionId, repertoire_id: repertoire.id, color: repertoire.color }), [send, repertoire, sessionId]);
+  const start = useCallback(() => {
+    const ids = startSelection.current;
+    return send("start", { session_id: sessionId, color, ...(ids.length ? { repertoire_ids: ids } : {}) });
+  }, [send, color, sessionId]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
@@ -100,10 +147,17 @@ function Session({ repertoire, stop, overlayOpen, playbackDelayMs }) {
   useEffect(() => {
     if (!["complete", "preparing"].includes(view?.status) || busy || failure || motion.held || motion.moving) return;
     const preparing = view.status === "preparing";
-    const timer = setTimeout(() => {
-      if (!document.hidden) command(preparing ? "continue" : "restart");
-    }, preparing ? 0 : 1100);
-    return () => clearTimeout(timer);
+    let timer;
+    function schedule() {
+      clearTimeout(timer);
+      if (!document.hidden) timer = setTimeout(() => command(preparing ? "continue" : "restart"), preparing ? 0 : 1100);
+    }
+    schedule();
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", schedule);
+    };
   }, [view, command, busy, failure, motion.held, motion.moving]);
   let board;
   if (motion.boardProps) {
@@ -116,7 +170,9 @@ function Session({ repertoire, stop, overlayOpen, playbackDelayMs }) {
       }} />;
   }
   function retry() {
-    if (failure.code === "drill_session_expired") {
+    if (["drill_session_expired", "drill_revision_conflict"].includes(failure.code)) {
+      startSelection.current = selected;
+      setFilterOpen(false);
       latest.current = null;
       setSessionId(crypto.randomUUID().replaceAll("-", ""));
     } else {
@@ -125,15 +181,25 @@ function Session({ repertoire, stop, overlayOpen, playbackDelayMs }) {
   }
   return <ExerciseLayout label="Repertoire drill" board={board}>
     <div ref={setPromotionTarget} />
-    <h1>Drill</h1><p>{repertoire.example_line} ({repertoire.color})</p>
+    <h1>Drill</h1><p>{color === "white" ? "White" : "Black"}</p>
+    <button aria-expanded={filterOpen} disabled={busy} onClick={() => setFilterOpen(open => !open)}>
+      {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
+    </button>
+    {filterOpen && <RepertoireFilter color={color} selected={selected} view={view}
+      pending={busy} failed={!!failure} rejected={filterRejected}
+      apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
+    {!filterOpen && filterRejected && <p role="alert">{filterTooLarge}</p>}
     {failure && <div role="alert">{failure.message} <button onClick={retry}>Retry</button></div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Shown move" />
-      : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "Introduce an opening move in Study to start drilling this repertoire.",
+      : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No introduced lines match this drill.",
         wrong: "Try again.", reset: "Repertoire changed. Starting again.", playing: "Your move." }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
       {playing && <button disabled={locked || !!view.revealed_uci} onClick={() => command("reveal")}>Show move</button>}
-      {view && <button disabled={busy || !!failure || motion.held || motion.moving} onClick={() => command("restart")}>Restart line</button>}
+      {view && view.status !== "preparing" && <button disabled={busy || !!failure || motion.held || motion.moving}
+        onClick={() => command("restart")}>
+        {view.status === "complete" ? "Next line" : view.status === "empty" ? "Try again" : "Restart line"}
+      </button>}
       <button onClick={stop}>Stop</button>
     </div>
   </ExerciseLayout>;

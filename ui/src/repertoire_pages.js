@@ -3,7 +3,7 @@ import { readView } from "./api.js";
 
 export const repertoireKey = ({ id, color }) => id + "/" + color;
 
-export function useRepertoirePages(reload, enabled = true) {
+export function useRepertoirePages(reload, enabled = true, learnerColor) {
   const [rows, setRows] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [more, setMore] = useState(false);
@@ -31,8 +31,14 @@ export function useRepertoirePages(reload, enabled = true) {
       refresh = false;
       setBusy(true);
       try {
-        const query = appendPage ? "?" + new URLSearchParams({ after: tail.id, color: tail.color }) : "";
-        const page = await readView("openings/repertoires" + query, current.signal);
+        const params = new URLSearchParams();
+        if (appendPage) {
+          params.set("after", tail.id);
+          if (!learnerColor) params.set("color", tail.color);
+        }
+        if (learnerColor) params.set("learner_color", learnerColor);
+        const suffix = params.size ? "?" + params : "";
+        const page = await readView("openings/repertoires" + suffix, current.signal);
         if (!active || current.signal.aborted || refresh) return;
         tail = page.at(-1);
         setRows(prior => {
@@ -81,7 +87,7 @@ export function useRepertoirePages(reload, enabled = true) {
       request?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [reload, enabled]);
+  }, [reload, enabled, learnerColor]);
 
   function updateName(entry, name, revision) {
     const key = repertoireKey(entry);

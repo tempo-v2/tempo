@@ -1,6 +1,6 @@
 //! Disposable, ungraded repertoire repetitions. Sessions live only in this runtime.
 use crate::{
-    ApiError, application::App, chess, drill_routes as route, drill_signals, optional_read,
+    ApiError, application::App, catalog, chess, drill_routes as route, drill_signals, optional_read,
 };
 use anyhow::{Result, ensure};
 use axum::{
@@ -22,6 +22,9 @@ use std::{
 
 const SESSION_LIMIT: usize = 32;
 const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+#[cfg(test)]
+pub(crate) static HTTP_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug)]
 pub enum Conflict {
@@ -102,11 +105,49 @@ impl Service {
         }
     }
 }
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
+struct StartRequest {
+    session_id: String,
+    color: String,
+    repertoire_id: Option<String>,
+    repertoire_ids: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Scope(Arc<[String]>);
+
+impl Scope {
+    fn new(mut ids: Vec<String>) -> Result<Self> {
+        ensure!(
+            ids.iter().all(|id| !id.is_empty()),
+            "Invalid repertoire filter"
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Self(ids.into()))
+    }
+
+    fn next(&self, db: &Connection, color: &str, after: &str) -> Result<Option<String>> {
+        if self.0.is_empty() {
+            return catalog::next_repertoire(db, color, after);
+        }
+        let index = self.0.partition_point(|id| id.as_str() <= after);
+        Ok(self.0.get(index).cloned())
+    }
+}
+
+#[derive(Clone)]
 struct Start {
     session_id: String,
-    repertoire_id: String,
+    scope: Scope,
     color: String,
+}
+
+#[derive(Deserialize)]
+struct Filter {
+    #[serde(flatten)]
+    cursor: Cursor,
+    repertoire_ids: Vec<String>,
 }
 #[derive(Deserialize)]
 struct Cursor {
@@ -126,6 +167,7 @@ enum Action {
     Reveal,
     Restart,
     Continue,
+    Filter(Scope),
 }
 #[derive(Clone, Serialize)]
 struct Playback {
@@ -153,8 +195,9 @@ struct View {
 #[derive(Clone)]
 struct Session {
     source: Start,
+    initial_scope: Scope,
     root: Option<route::Root>,
-    preparing: Option<route::RootCursor>,
+    preparing: Option<Search>,
     prefix: Vec<String>,
     board: Chess,
     view: View,
@@ -162,32 +205,86 @@ struct Session {
     last_revision: Option<u64>,
 }
 
+// Filter requests carry a list of IDs. Other commands retain their 1 KiB bound.
+const FILTER_BODY_LIMIT: usize = 64 * 1024;
+
 pub(super) fn routes() -> Router<App> {
     Router::new()
-        .route("/api/drill/start", post(start))
-        .route("/api/drill/move", post(play))
-        .route("/api/drill/reveal", post(reveal))
-        .route("/api/drill/restart", post(restart))
-        .route("/api/drill/continue", post(continue_page))
-        .route("/api/drill/stop", post(stop))
-        .layer(DefaultBodyLimit::max(1024))
+        .route(
+            "/api/drill/start",
+            post(start).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
+        )
+        .route(
+            "/api/drill/filter",
+            post(filter).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
+        )
+        .route(
+            "/api/drill/move",
+            post(play).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/reveal",
+            post(reveal).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/restart",
+            post(restart).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/continue",
+            post(continue_page).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/stop",
+            post(stop).layer(DefaultBodyLimit::max(1024)),
+        )
+}
+
+#[derive(Clone)]
+struct Search {
+    repertoire: String,
+    // Starting after an issued repertoire wraps once, ending at that repertoire.
+    wrap_at: Option<String>,
+    wrapped: bool,
+    include_wrap_end: bool,
+    roots: Option<route::RootCursor>,
+}
+
+impl Search {
+    fn advance(&mut self, read: &Read<'_>, source: &Start) -> Result<bool> {
+        let mut next = source
+            .scope
+            .next(read.db, &source.color, &self.repertoire)?;
+        if next.is_none() && !self.wrapped && self.wrap_at.is_some() {
+            self.wrapped = true;
+            next = source.scope.next(read.db, &source.color, "")?;
+        }
+        let next = next.filter(|id| {
+            !self.wrapped
+                || self
+                    .wrap_at
+                    .as_ref()
+                    .is_some_and(|last| id < last || (self.include_wrap_end && id == last))
+        });
+        if let Some(id) = next {
+            self.repertoire = id;
+            self.roots = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 struct Read<'a> {
     draw: fn() -> f64,
     db: &'a Connection,
-    repertoire: &'a str,
-    color: &'a str,
 }
 impl Read<'_> {
-    fn root_page(&self, cursor: Option<route::RootCursor>) -> Result<route::RootPage> {
-        route::root_page(self.db, self.repertoire, self.color, cursor)
-    }
     fn current(&self, root: &route::Root) -> Result<bool> {
-        route::current(self.db, self.repertoire, root)
+        route::current(self.db, &root.repertoire, root)
     }
     fn moves(&self, root: &route::Root, prefix: &[String]) -> Result<Vec<route::Move>> {
-        route::moves(self.db, self.repertoire, root, prefix)
+        route::moves(self.db, &root.repertoire, root, prefix)
     }
     fn choose(
         &self,
@@ -198,7 +295,8 @@ impl Read<'_> {
         if moves.len() == 1 {
             return Ok(0);
         }
-        let branches = drill_signals::branches(self.db, self.repertoire, &root.fen, prefix, moves)?;
+        let branches =
+            drill_signals::branches(self.db, &root.repertoire, &root.fen, prefix, moves)?;
         ensure!(
             branches.len() == moves.len(),
             "Incomplete drill branch evidence"
@@ -256,33 +354,78 @@ impl Session {
                 revealed_uci: None,
                 playback: None,
             },
+            initial_scope: source.scope.clone(),
             source,
             last_action: None,
             last_revision: None,
         };
-        s.reset(read)?;
+        s.reset(read, None, false)?;
         Ok(s)
     }
-    fn reset(&mut self, read: &Read<'_>) -> Result<()> {
-        self.preparing = None;
+
+    fn reset(&mut self, read: &Read<'_>, prior: Option<String>, rotate: bool) -> Result<()> {
+        let after = if rotate {
+            prior.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        self.preparing = match prior.as_ref().filter(|_| !rotate) {
+            Some(repertoire) => Some(Search {
+                repertoire: repertoire.clone(),
+                wrap_at: Some(repertoire.clone()),
+                wrapped: false,
+                include_wrap_end: false,
+                roots: None,
+            }),
+            None => {
+                let mut repertoire = self.source.scope.next(read.db, &self.source.color, after)?;
+                let wrapped = repertoire.is_none() && prior.is_some();
+                if wrapped {
+                    repertoire = self.source.scope.next(read.db, &self.source.color, "")?;
+                }
+                repertoire.map(|repertoire| Search {
+                    repertoire,
+                    wrap_at: prior,
+                    wrapped,
+                    include_wrap_end: true,
+                    roots: None,
+                })
+            }
+        };
         self.prepare_page(read)
     }
+
     fn prepare_page(&mut self, read: &Read<'_>) -> Result<()> {
         self.view.playback = None;
-        self.root = match read.root_page(self.preparing.take())? {
-            route::RootPage::More(cursor) => {
-                self.root = None;
-                self.preparing = Some(cursor);
-                self.view.status = "preparing";
-                self.view.fen.clear();
-                self.view.legal_moves.clear();
-                self.view.last_move = None;
-                self.view.revealed_uci = None;
-                self.prefix.clear();
-                return Ok(());
+        self.root = None;
+        if let Some(mut search) = self.preparing.take() {
+            match route::root_page(
+                read.db,
+                &search.repertoire,
+                &self.source.color,
+                search.roots.take(),
+            )? {
+                route::RootPage::More(cursor) => {
+                    search.roots = Some(cursor);
+                    self.preparing = Some(search);
+                }
+                route::RootPage::Done(Some(root)) => self.root = Some(root),
+                route::RootPage::Done(None) => {
+                    if search.advance(read, &self.source)? {
+                        self.preparing = Some(search);
+                    }
+                }
             }
-            route::RootPage::Done(root) => root,
-        };
+        }
+        if self.preparing.is_some() {
+            self.view.status = "preparing";
+            self.view.fen.clear();
+            self.view.legal_moves.clear();
+            self.view.last_move = None;
+            self.view.revealed_uci = None;
+            self.prefix.clear();
+            return Ok(());
+        }
         self.prefix.clear();
         self.view.revealed_uci = None;
         self.view.last_move = None;
@@ -341,22 +484,26 @@ impl Session {
         Ok(())
     }
     fn execute(&mut self, read: &Read<'_>, rev: u64, action: Action) -> Result<()> {
-        let current = match &self.root {
-            Some(root) => read.current(root)?,
-            None => false,
-        };
         let replay = self.last_action.as_ref() == Some(&action) && self.last_revision == Some(rev);
+        ensure!(replay || rev == self.view.revision, Conflict::Revision);
+        let current = match &self.root {
+            Some(root) if replay || !matches!(action, Action::Filter(_)) => read.current(root)?,
+            _ => false,
+        };
         if (current || self.root.is_none()) && replay {
             return Ok(());
         }
-        ensure!(replay || rev == self.view.revision, Conflict::Revision);
         self.view.playback = None;
-        if action == Action::Continue && self.preparing.is_some() {
+        if let Action::Filter(scope) = &action {
+            self.source.scope = scope.clone();
+            self.reset(read, None, false)?;
+        } else if action == Action::Continue && self.preparing.is_some() {
             self.prepare_page(read)?;
         } else if action == Action::Continue && !replay {
             return Err(Conflict::Revision.into());
         } else if !current || action == Action::Restart {
-            self.reset(read)?;
+            let prior = self.root.as_ref().map(|root| root.repertoire.clone());
+            self.reset(read, prior, self.view.status == "complete")?;
             if !current && self.view.status == "playing" && action != Action::Restart {
                 self.view.status = "reset";
             }
@@ -381,7 +528,7 @@ impl Session {
                     self.offer(read)?;
                 }
                 Action::Move(_) => self.view.status = "wrong",
-                Action::Restart | Action::Continue => unreachable!(),
+                Action::Restart | Action::Continue | Action::Filter(_) => unreachable!(),
             }
         }
         self.view.revision += 1;
@@ -428,14 +575,23 @@ fn publish(state: &mut Option<Session>, next: Session, stopped: &dyn Fn() -> boo
 async fn start(
     State(service): State<Service>,
     Command {
-        input: source,
-        admission,
-        ..
-    }: Command<Start>,
+        input, admission, ..
+    }: Command<StartRequest>,
 ) -> Result<Response, ApiError> {
-    if !matches!(source.color.as_str(), "white" | "black") || source.repertoire_id.is_empty() {
-        return Err(ApiError(anyhow::anyhow!("Invalid repertoire")));
+    if !matches!(input.color.as_str(), "white" | "black") {
+        return Err(ApiError(anyhow::anyhow!("Invalid drill color")));
     }
+    if input.repertoire_id.is_some() && input.repertoire_ids.is_some() {
+        return Err(ApiError(anyhow::anyhow!("Send one repertoire filter")));
+    }
+    let ids = input
+        .repertoire_ids
+        .unwrap_or_else(|| input.repertoire_id.into_iter().collect());
+    let source = Start {
+        session_id: input.session_id,
+        color: input.color,
+        scope: Scope::new(ids).map_err(ApiError)?,
+    };
     let slot = service.slot(&source.session_id, true).map_err(ApiError)?;
     admission
         .project(
@@ -444,24 +600,20 @@ async fn start(
             move |db, stopped| {
                 let mut saved = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
                 let tx = db.transaction()?;
-                let rep = source.repertoire_id.clone();
-                let color = source.color.clone();
                 let read = Read {
                     draw: rand::random,
                     db: &tx,
-                    repertoire: &rep,
-                    color: &color,
                 };
                 if let Some(existing) = saved.as_mut() {
                     ensure!(
-                        existing.source.repertoire_id == rep
+                        existing.initial_scope == source.scope
                             && existing.source.color == source.color,
                         Conflict::Revision
                     );
                     if let Some(root) = &existing.root {
                         if !read.current(root)? {
                             let mut next = existing.clone();
-                            next.reset(&read)?;
+                            next.reset(&read, Some(root.repertoire.clone()), false)?;
                             next.view.revision += 1;
                             next.last_action = None;
                             return publish(&mut saved, next, stopped);
@@ -501,8 +653,6 @@ async fn run(
                 let read = Read {
                     draw: rand::random,
                     db: &tx,
-                    repertoire: &saved.source.repertoire_id,
-                    color: &saved.source.color,
                 };
                 next.execute(&read, cursor.revision, action)?;
 
@@ -513,6 +663,10 @@ async fn run(
         .await
         .map(crate::application::json_view)
         .map_err(ApiError)
+}
+async fn filter(State(s): State<Service>, cmd: Command<Filter>) -> Result<Response, ApiError> {
+    let scope = Scope::new(cmd.input.repertoire_ids).map_err(ApiError)?;
+    run(s, cmd.admission, cmd.input.cursor, Action::Filter(scope)).await
 }
 async fn play(State(s): State<Service>, cmd: Command<Move>) -> Result<Response, ApiError> {
     run(
@@ -570,6 +724,154 @@ async fn stop(
 mod tests {
     use super::*;
     use drill_signals::Signal;
+    #[tokio::test]
+    async fn color_drill_rotates_and_replays_filters_at_the_introduction_boundary() -> Result<()> {
+        use serde_json::{Value, json};
+        let _drill = HTTP_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("filtered.sqlite3");
+        let db = crate::db::Database::init(&path)?;
+        let save = |name: &str, color, moves: &[&str]| {
+            let input = serde_json::from_value(json!({
+                "name":name, "color":color, "route":{"fen":"","moves":moves}
+            }))?;
+            catalog::save_opening(&db, &input, None)
+        };
+        let italian = save("Italian", "white", &["e2e4", "e7e5", "g1f3"])?;
+        let gambit = save("King's Gambit", "white", &["e2e4", "e7e5", "f2f4"])?;
+        let london = save("London", "white", &["d2d4", "d7d5", "c1f4"])?;
+        let black = save("Black", "black", &["e2e4", "c7c5"])?;
+        let locked = save("Locked", "white", &["c2c4"])?;
+        // Italian's Nf3 exists in the authored catalog but has never been introduced.
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards
+             WHERE kind='opening' AND repertoire_id<>?1 AND answers<>'[\"g1f3\"]'",
+            [&locked],
+        )?;
+        let before = db.changes();
+        let writer = crate::writer::Writer::start(db, None)?;
+        let app = Arc::new(crate::Runtime::new(path.clone(), writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let root = directory.path().to_owned();
+        let server =
+            tokio::spawn(
+                async move { axum::serve(listener, crate::router(&root, port, app)).await },
+            );
+        let result = async {
+            let url = format!("http://127.0.0.1:{port}/api");
+            let client = reqwest::Client::new();
+            let post = |action, body: Value| {
+                let request_url = format!("{url}/drill/{action}");
+                let client = &client;
+                async move {
+                    for attempt in 0..10 {
+                        let reply = client.post(&request_url).json(&body).send().await?;
+                        if reply.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE || attempt == 9 {
+                            return Ok::<_, reqwest::Error>(reply);
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                    unreachable!()
+                }
+            };
+            let cursor = |view: &Value| json!({
+                "session_id":view["session_id"], "incarnation":view["incarnation"], "revision":view["revision"]
+            });
+            let body_with = |view: &Value, key: &str, value| {
+                let mut body = cursor(view);
+                body[key] = value;
+                body
+            };
+            let wait = |mut view: Value| {
+                let post = &post;
+                let cursor = &cursor;
+                async move {
+                    for _ in 0..8 {
+                        if view["status"] != "preparing" {
+                            return Ok::<_, anyhow::Error>(view);
+                        }
+                        view = post("continue", cursor(&view)).await?.error_for_status()?.json().await?;
+                    }
+                    anyhow::bail!("Drill preparation did not finish")
+                }
+            };
+            let choices: Value = client.get(format!("{url}/openings/repertoires?learner_color=black"))
+                .send().await?.error_for_status()?.json().await?;
+            assert_eq!(choices.as_array().unwrap().len(), 1);
+            assert_eq!(choices[0]["id"], black);
+
+            let black_view: Value = post("start", json!({
+                "session_id":"10000000000000000000000000000000","color":"black"
+            })).await?.error_for_status()?.json().await?;
+            assert_eq!(black_view["last_move"], "e2e4");
+
+            let start: Value = post("start", json!({
+                "session_id":"20000000000000000000000000000000","color":"white"
+            })).await?.error_for_status()?.json().await?;
+            let mut view = wait(start).await?;
+            let mut sampled = Vec::new();
+            for _ in 0..4 {
+                let hint: Value = post("reveal", cursor(&view)).await?.error_for_status()?.json().await?;
+                let first = hint["revealed_uci"].clone();
+                let played: Value = post("move", body_with(&hint, "uci", first.clone()))
+                    .await?.error_for_status()?.json().await?;
+                let (last, complete) = if played["status"] == "complete" {
+                    assert_eq!(played["playback"]["moves"], json!(["e2e4"]));
+                    (first, played)
+                } else {
+                    let hint: Value = post("reveal", cursor(&played)).await?.error_for_status()?.json().await?;
+                    let answer = hint["revealed_uci"].clone();
+                    let complete = post("move", body_with(&hint, "uci", answer.clone()))
+                        .await?.error_for_status()?.json().await?;
+                    (answer, complete)
+                };
+                assert_eq!(complete["status"], "complete");
+                sampled.push(last);
+                view = wait(post("restart", cursor(&complete)).await?.error_for_status()?.json().await?).await?;
+            }
+            assert_eq!(sampled[0], sampled[3]);
+            assert_eq!(sampled[..3].iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>(),
+                ["e2e4", "f2f4", "c1f4"].into_iter().collect());
+
+            let filter = body_with(&view, "repertoire_ids", json!([gambit, italian, gambit]));
+            let changed: Value = post("filter", filter.clone()).await?.error_for_status()?.json().await?;
+            assert_eq!(changed["incarnation"], view["incarnation"]);
+            assert_eq!(changed["revision"].as_u64(), view["revision"].as_u64().map(|r| r + 1));
+            let replay: Value = post("filter", filter).await?.error_for_status()?.json().await?;
+            assert_eq!(replay, changed);
+            for (op, stale) in [("stop", cursor(&view)), ("move", body_with(&view, "uci", json!("e2e4")))] {
+                assert_eq!(post(op, stale).await?.status(), reqwest::StatusCode::CONFLICT);
+            }
+            let mut view = wait(changed).await?;
+            for _ in 0..2 {
+                let played: Value = post("move", body_with(&view, "uci", json!("e2e4")))
+                    .await?.error_for_status()?.json().await?;
+                let complete = if played["status"] == "complete" {
+                    played
+                } else {
+                    post("move", body_with(&played, "uci", json!("f2f4")))
+                        .await?.error_for_status()?.json().await?
+                };
+                assert_eq!(complete["status"], "complete");
+                view = wait(post("restart", cursor(&complete)).await?.error_for_status()?.json().await?).await?;
+            }
+            let empty = wait(post("filter", body_with(&view, "repertoire_ids", json!([locked])))
+                .await?.error_for_status()?.json().await?).await?;
+            assert_eq!(empty["status"], "empty");
+            let view = wait(post("filter", body_with(&empty, "repertoire_ids", json!([london])))
+                .await?.error_for_status()?.json().await?).await?;
+            let hint: Value = post("reveal", cursor(&view)).await?.error_for_status()?.json().await?;
+            assert_eq!(hint["revealed_uci"], "d2d4");
+            let current = crate::db::Database::read(&path)?
+                .query_row("SELECT count(*) FROM learning", [], |row| row.get::<_, u64>(0))?;
+            assert_eq!(current, before);
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        server.abort();
+        result
+    }
+
     #[test]
     fn replay_preserves_branch_and_consumes_zero_learning_or_queue_work() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -588,6 +890,10 @@ mod tests {
             AuthAction::Read {
                 table_name: "opening_catalog_head",
                 column_name: "repertoire" | "color" | "generation",
+            }
+            | AuthAction::Read {
+                table_name: "repertoire_choices",
+                column_name: "repertoire_id" | "color",
             }
             | AuthAction::Read {
                 table_name: "opening_catalog_line",
@@ -622,12 +928,10 @@ mod tests {
         let read = Read {
             draw: rand::random,
             db: &db,
-            repertoire: &repertoire,
-            color: "white",
         };
         let src = Start {
             session_id: "test".into(),
-            repertoire_id: repertoire.clone(),
+            scope: Scope::new(vec![])?,
             color: "white".into(),
         };
         let mut s = Session::new(&read, src, "test".into())?;
@@ -701,15 +1005,10 @@ mod tests {
             draws
                 .into_iter()
                 .map(|draw| {
-                    let read = Read {
-                        db: &db,
-                        repertoire: &rep,
-                        color: "white",
-                        draw,
-                    };
+                    let read = Read { db: &db, draw };
                     let start = Start {
                         color: "white".into(),
-                        repertoire_id: rep.clone(),
+                        scope: Scope::new(vec![rep.clone()])?,
                         session_id: "test".into(),
                     };
                     let mut session = Session::new(&read, start, "test".into())?;
@@ -777,12 +1076,10 @@ mod tests {
         db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards", [])?;
         let read = Read {
             db: &db,
-            repertoire: &repertoire,
-            color: "white",
             draw: || 0.5,
         };
         let start = Start {
-            repertoire_id: repertoire.clone(),
+            scope: Scope::new(vec![repertoire.clone()])?,
             color: "white".into(),
             session_id: "test".into(),
         };

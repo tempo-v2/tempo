@@ -1,9 +1,6 @@
 //! Named application operations for the HTTP routes. Connection and writer
 //! handles stay in application composition and the persistence owners.
-use super::{
-    ApiError, ApiResult, GamesUpload, PackCursor, Page, RepertoirePage, SaveOpening, ViewResult,
-    prepare,
-};
+use super::{ApiError, ApiResult, GamesUpload, PackCursor, Page, SaveOpening, ViewResult, prepare};
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
     job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
@@ -240,12 +237,12 @@ impl OpeningEditStatus {
     }
 }
 
-store_capability!(Repertoires, Query<(String, String), Vec<catalog::Repertoire>>, queries::repertoires, database);
+store_capability!(Repertoires, Query<catalog::RepertoireSelection, Vec<catalog::Repertoire>>, queries::repertoires, database);
 
 impl Repertoires {
-    pub(super) async fn repertoires(&self, page: RepertoirePage) -> ViewResult {
+    pub(super) async fn repertoires(&self, selection: catalog::RepertoireSelection) -> ViewResult {
         self.0
-            .execute((page.after, page.color))
+            .execute(selection)
             .await
             .map(json_view)
             .map_err(ApiError)

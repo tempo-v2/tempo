@@ -3,7 +3,7 @@ use crate::{
     scanner::AuthoredReply,
 };
 use anyhow::{Context, Result, ensure};
-use pgn_reader::shakmaty::{Chess, Position};
+use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -141,7 +141,26 @@ pub struct Repertoire {
     pub name_revision: i64,
 }
 
-pub fn repertoires(db: &Connection, after: &str, color: &str) -> Result<Vec<Repertoire>> {
+pub(crate) enum RepertoireSelection {
+    All { after: String, after_color: String },
+    LearnerColor { after: String, color: Color },
+}
+
+pub(crate) fn repertoire_page(
+    db: &Connection,
+    selection: RepertoireSelection,
+) -> Result<Vec<Repertoire>> {
+    match selection {
+        RepertoireSelection::All { after, after_color } => repertoires(db, &after, &after_color),
+        RepertoireSelection::LearnerColor { after, color } => {
+            let mut choices = repertoires_for_color(db, chess::color_name(color), &after)?;
+            choices.truncate(REPERTOIRE_PAGE);
+            Ok(choices)
+        }
+    }
+}
+
+fn repertoires(db: &Connection, after: &str, color: &str) -> Result<Vec<Repertoire>> {
     let mut q = db.prepare(
         "SELECT repertoire_id,example_line,color,name_revision FROM repertoire_choices
         WHERE (repertoire_id,color) > (?1,?2) ORDER BY repertoire_id,color LIMIT 50",

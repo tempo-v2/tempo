@@ -43,10 +43,10 @@ query!(
 );
 query!(
     repertoires,
-    (String, String),
+    catalog::RepertoireSelection,
     Vec<catalog::Repertoire>,
     Repertoires,
-    |db, (after, color)| catalog::repertoires(db, &after, &color)
+    |db, selection| catalog::repertoire_page(db, selection)
 );
 query!(
     repertoire,

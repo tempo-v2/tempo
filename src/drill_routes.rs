@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Root {
+    pub repertoire: String,
     pub fen: String,
     pub color: String,
     pub introduced_through: i64,
@@ -88,6 +89,7 @@ pub(crate) fn root_page(
         };
         cursor.last_fen = fen.clone();
         let root = Root {
+            repertoire: repertoire.to_owned(),
             fen,
             color: color.to_owned(),
             basis: cursor.basis.clone(),
