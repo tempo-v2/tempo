@@ -170,51 +170,77 @@ export function useVariantSave(onSaved) {
   return { dataset, pending, saving, notice, save, contextError, retryContext };
 }
 
-export function VariantPicker({ book, variant, onSelect, disabled, dataset, retryContext }) {
-  const [rows, setRows] = useState([]);
+export function useVariantChoices(book, dataset) {
+  const scope = book && dataset ? JSON.stringify([dataset, book.id, book.color]) : null;
+  const [listing, setListing] = useState(null);
+  const [generation, reload] = useState(0);
+  const epoch = useRef(0);
+  const current = listing?.scope === scope ? listing : null;
+
+  useEffect(() => {
+    if (!scope) return;
+    return visibleRead(async signal => {
+      const revision = epoch.current;
+      try {
+        const path = "coverage/variants/" + encodeURIComponent(book.id) + "/" + book.color;
+        const reply = await readView(path, signal);
+        if (reply?.dataset !== dataset || !Array.isArray(reply.variants)
+            || reply.variants.some(row => typeof row?.id !== "string" || !row.id || typeof row.name !== "string")) {
+          throw new Error("Coverage variants no longer match this dataset.");
+        }
+        if (!signal.aborted && revision === epoch.current) setListing({ scope, rows: reply.variants });
+      } catch (error) {
+        if (!signal.aborted && revision === epoch.current) setListing({ scope, rows: [], error: error.message });
+      }
+    }, undefined, { refreshOnReturn: true });
+  }, [scope, generation]);
+
+  function refresh() {
+    reload(value => value + 1);
+  }
+
+  function include(row) {
+    epoch.current++;
+    setListing(prior => ({
+      scope,
+      rows: [...(prior?.scope === scope ? prior.rows.filter(item => item.id !== row.id) : []), row],
+    }));
+    refresh();
+  }
+
+  return { scope, rows: current?.rows ?? [], error: current?.error, refresh, include };
+}
+
+export function VariantPicker({ book, variant, onSelect, disabled, dataset, retryContext, choices }) {
   const [name, setName] = useState("");
   const [error, setError] = useState("");
-  const [generation, refresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const mounted = useRef(false);
-  const activeDataset = useRef(null);
+  const activeScope = useRef(null);
   useLayoutEffect(() => {
-    activeDataset.current = dataset;
-    return () => { activeDataset.current = null; };
-  }, [dataset]);
-  const listEpoch = useRef(0);
+    activeScope.current = choices.scope;
+    setError("");
+    return () => { activeScope.current = null; };
+  }, [choices.scope]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
-  useEffect(() => visibleRead(async signal => {
-    const epoch = listEpoch.current;
-    try {
-      const path = "coverage/variants/" + encodeURIComponent(book.id) + "/" + book.color;
-      const reply = await readView(path, signal);
-      if (!signal.aborted && listEpoch.current === epoch) setRows(reply.variants);
-    } catch (error) {
-      if (!signal.aborted) setError(error.message);
-    }
-  }), [book.id, book.color, dataset, generation]);
-
   async function create() {
-    if (!dataset || dataset !== activeDataset.current || !name.trim() || busy) return;
+    if (!choices.scope || choices.scope !== activeScope.current || !name.trim() || busy) return;
     setBusy(true);
     setError("");
     try {
       const created = await api("coverage/variants", {
         base: book.id, color: book.color, name, dataset,
       }, undefined, { requireJson: true });
-      if (dataset !== activeDataset.current) return;
-      if (created?.dataset !== dataset || typeof created.id !== "string" || !created.id) {
+      if (choices.scope !== activeScope.current) return;
+      if (created?.dataset !== dataset || typeof created.id !== "string" || !created.id || typeof created.name !== "string") {
         throw new Error("Create acknowledgement was incomplete. Reload variants.");
       }
-      listEpoch.current++;
-      setRows(current => [...current.filter(row => row.id !== created.id), created]);
-      refresh(value => value + 1);
+      choices.include(created);
       setName("");
       onSelect(created.id);
     } catch (error) {
-      if (dataset !== activeDataset.current) return;
+      if (choices.scope !== activeScope.current) return;
       if (error.code === "variant_dataset_changed") retryContext();
       else setError(error.message);
     } finally {
@@ -222,14 +248,15 @@ export function VariantPicker({ book, variant, onSelect, disabled, dataset, retr
     }
   }
 
+  const failure = error || choices.error;
   return <fieldset disabled={disabled || busy}>
     <label>Coverage version <select value={variant || ""} onChange={event => onSelect(event.target.value)}>
       <option value="">Base repertoire</option>
-      {rows.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+      {choices.rows.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
     </select></label>
     <label>New variant name <input maxLength={160} value={name} onInput={event => setName(event.target.value)} /></label>
     <button type="button" disabled={!dataset || !name.trim()} onClick={create}>Create linked variant</button>
-    {error && <><p role="alert">{error}</p><button type="button" onClick={() => { setError(""); refresh(value => value + 1); }}>Reload variants</button></>}
+    {failure && <><p role="alert">{failure}</p><button type="button" onClick={() => { setError(""); choices.refresh(); }}>Reload variants</button></>}
   </fieldset>;
 }
 

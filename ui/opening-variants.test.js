@@ -380,7 +380,7 @@ test("saved replacement listing offers explicit retry after temporary unavailabi
 });
 
 test("variant Create binds the active dataset and ignores late acceptance after a switch", async t => {
-  const { VariantPicker } = await componentModule();
+  const { VariantPicker, useVariantChoices } = await componentModule();
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   const root = createRoot(document.querySelector("main"));
@@ -388,10 +388,11 @@ test("variant Create binds the active dataset and ignores late acceptance after 
   const sent = [];
   const selected = [];
   let contextReloads = 0;
+  let activeDataset = "A";
   let release;
   const held = new Promise(resolve => { release = resolve; });
   t.mock.method(globalThis, "fetch", async (path, request) => {
-    if (request.method !== "POST") return Response.json({ variants: [] });
+    if (request.method !== "POST") return Response.json({ dataset: activeDataset, variants: [] });
     assert.equal(path, "/api/coverage/variants");
     sent.push(JSON.parse(request.body));
     if (sent.length === 1) return Response.json({ code: "variant_dataset_changed" }, { status: 409 });
@@ -399,10 +400,17 @@ test("variant Create binds the active dataset and ignores late acceptance after 
     if (sent.length === 3) return Response.json({ id: "wrong", dataset: "A", name: "Ruy Lopez" });
     return Response.json({ id: "right", dataset: "B", name: "Ruy Lopez" });
   });
-  const render = dataset => root.render(createElement(VariantPicker, {
-    dataset, book, variant: "", onSelect: id => selected.push(id),
-    retryContext: () => { contextReloads++; },
-  }));
+  function Picker({ dataset }) {
+    const choices = useVariantChoices(book, dataset);
+    return createElement(VariantPicker, {
+      dataset, book, choices, variant: "", onSelect: id => selected.push(id),
+      retryContext: () => { contextReloads++; },
+    });
+  }
+  const render = dataset => {
+    activeDataset = dataset;
+    root.render(createElement(Picker, { dataset }));
+  };
   const createButton = () => [...document.querySelectorAll("button")]
     .find(button => button.textContent === "Create linked variant");
   try {
@@ -462,7 +470,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
     expected: { command: "unresolved", dataset: "A", address: draft.address, draft: "digest", destination: "variant" },
   };
   const values = new Map([
-    [storage, JSON.stringify({ book: "italian/white", variant: "ruy", report: "variant-report", index: 0 })],
+    [storage, JSON.stringify({ book: "italian/white", variant: "ruy", variantDataset: "A", report: "variant-report", index: 0 })],
     [pendingKey, JSON.stringify(pending)],
   ]);
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
@@ -490,9 +498,9 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
           { id: "italian", color: "white", example_line: "Italian", name_revision: 1 },
           { id: "french", color: "white", example_line: "French", name_revision: 1 },
         ]);
-      case "/api/coverage/variants/italian/white": return Response.json({ variants: [{ id: "ruy", name: "Ruy" }] });
+      case "/api/coverage/variants/italian/white": return Response.json({ dataset: "A", variants: [{ id: "ruy", name: "Ruy" }] });
       case "/api/coverage/variants/french/white":
-        return Response.json({ variants: [{ id: "french-variant", name: "French variant" }] });
+        return Response.json({ dataset: "A", variants: [{ id: "french-variant", name: "French variant" }] });
       case "/api/coverage/variants/french-variant":
         return Response.json({ dataset: "A", replacements: [{ position: "pos", movement: "e4", alternate: "e2e4", route: { moves: [] }, ply: 0 }] });
       case "/api/coverage/variant-report/gaps": return Response.json(report("variant-report", "italian", "ruy"));
@@ -640,5 +648,125 @@ test("variant removal confirmation stays pinned to the displayed move across dat
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     delete globalThis.document;
     delete globalThis.window;
+  }
+});
+
+test("mounted Coverage uses a base scan until a variant selection is confirmed for the active dataset", async t => {
+  const { Gaps, Notifications } = await componentModule(`
+    export { Gaps } from "./src/gaps.jsx";
+    export { Notifications } from "./src/notifications.jsx";
+  `);
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
+  const root = createRoot(document.querySelector("main"));
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const key = "tempo-lean-gap-draft-v1";
+  const originalSelection = { book: "same-book/white", variant: "same-id", variantDataset: "A" };
+  const values = new Map([[key, JSON.stringify(originalSelection)]]);
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: name => values.get(name) ?? null, setItem: (name, value) => values.set(name, value),
+    removeItem: name => values.delete(name),
+  } });
+  let dataset = "A";
+  let reads = 0;
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const submitted = [];
+  const reports = new Map();
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    switch (path) {
+      case "/api/context": return Response.json({ dataset });
+      case "/api/openings/repertoires": return Response.json([
+        { id: "same-book", color: "white", example_line: "Italian", name_revision: 1 },
+      ]);
+      case "/api/coverage/variants/same-book/white": {
+        reads++;
+        if (dataset === "A" || reads === 3) {
+          return Response.json({ dataset: "A", variants: [{ id: "same-id", name: "Only A name" }] });
+        }
+        if (reads === 2) return delayed;
+        return Response.json({ dataset: "B", variants: [{ id: "same-id", name: "Only B name" }] });
+      }
+      case "/api/coverage": {
+        const scan = JSON.parse(request.body);
+        submitted.push(scan);
+        const id = "report-" + submitted.length;
+        const { dataset: inboundDataset, ...reportScan } = scan;
+        reports.set(id, { id, dataset, scan: reportScan, stale: Boolean(scan.variant),
+          variant_name: scan.variant ? "Variant report for " + dataset : null,
+          model: "Test", authored: 0, ended: 0, unresolved: 0, conflict: 0, total: 0, gaps: [] });
+        return Response.json({ id });
+      }
+      default: {
+        const [, id, category] = path.match(/^\/api\/coverage\/([^/]+)\/(gaps|studied)$/) ?? [];
+        const report = reports.get(id);
+        if (report) return report.dataset === dataset
+          ? Response.json(category === "studied" ? { id, studied: 0 } : report)
+          : Response.json({ error: "Report unavailable" }, { status: 404 });
+        assert.fail("unexpected request " + path);
+      }
+    }
+  });
+  const button = title => [...document.querySelectorAll("button")].find(element => element.textContent.trim() === title);
+  const click = async title => act(async () => {
+    const element = button(title);
+    assert.ok(element && !element.disabled && !element.closest("fieldset[disabled]"), title);
+    element.click();
+  });
+  const visibility = async next => act(async () => {
+    hidden = next;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+
+  try {
+    await act(async () => root.render(createElement(Notifications, null, createElement(Gaps))));
+    assert.match(document.body.textContent, /Only A name/);
+    await click("Scan repertoire");
+    assert.deepEqual([submitted[0].variant, submitted[0].dataset], ["same-id", "A"]);
+
+    await visibility(true);
+    dataset = "B";
+    await visibility(false);
+    assert.equal(reads, 2);
+    assert.doesNotMatch(document.body.textContent, /Only A name|Edit variant|Variant report for A/);
+    assert.match(document.body.textContent, /The saved variant is unavailable/);
+    await click("Scan repertoire");
+    assert.equal("variant" in submitted[1], false);
+    assert.equal("dataset" in submitted[1], false);
+    await act(async () => release(Response.json({ error: "List unavailable" }, { status: 503 })));
+    assert.match(document.body.textContent, /List unavailable/);
+    await click("Scan repertoire");
+    assert.equal("variant" in submitted[2] || "dataset" in submitted[2], false);
+
+    await click("Reload variants");
+    assert.doesNotMatch(document.body.textContent, /Only A name/);
+    assert.match(document.body.textContent, /no longer match this dataset/);
+    await click("Reload variants");
+    assert.match(document.body.textContent, /Only B name/);
+    assert.equal(Boolean(button("Edit variant")), false, "same deterministic ID cannot select itself in dataset B");
+    await click("Scan repertoire");
+    assert.equal("variant" in submitted[3] || "dataset" in submitted[3], false);
+    assert.deepEqual(JSON.parse(values.get(key)).variantDataset, originalSelection.variantDataset);
+
+    await act(async () => {
+      const option = document.querySelector('option[value="same-id"]');
+      option.selected = true;
+      option.closest("select").dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    assert.ok(button("Edit variant"));
+    await click("Scan repertoire");
+    assert.deepEqual([submitted[4].variant, submitted[4].dataset], ["same-id", "B"]);
+    await click("Retry scan");
+    assert.deepEqual([submitted[5].variant, submitted[5].dataset], ["same-id", "B"],
+      "retry attaches live dataset authority even when the stored scan omits it");
+  } finally {
+    await act(async () => root.unmount());
+    for (const name of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "localStorage"]) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else delete globalThis[name];
+    }
   }
 });
