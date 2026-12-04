@@ -99,7 +99,7 @@ class LocalTempo:
             raise TransportError(f"Unable to read Tempo's response: {error}") from error
 
     def dataset(self):
-        value = self.request("/api/tactics/capture-context").get("dataset")
+        value = self.request("/api/context").get("dataset")
         if not isinstance(value, str) or not value:
             raise ClientError("Tempo returned no current dataset identity.")
         return value
