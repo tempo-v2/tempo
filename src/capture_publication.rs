@@ -318,23 +318,33 @@ fn publish(
         _ => None,
     };
     let answer = verified_move.filter(|&best| best != candidate.played);
-    let (outcome, removed) = if game_mates::has_claim(tx, &work.game, work.ply)? {
-        ("kept", false)
-    } else if matches!(prepared, Some(PreparedMaterial::MateTakesPrecedence))
-        || saved_qualification(
+    let mate_claim = game_mates::has_claim(tx, &work.game, work.ply)?;
+    let mate_precedence = !mate_claim
+        && (matches!(prepared, Some(PreparedMaterial::MateTakesPrecedence))
+            || saved_qualification(
+                tx,
+                match work.kind {
+                    FindingKind::Capture => FindingKind::Fork,
+                    FindingKind::Fork => FindingKind::Capture,
+                },
+                &work.game,
+                work.ply,
+                &work.fen,
+                &candidate.played,
+                &board,
+            )?
+            .is_some_and(|(evidence, _)| scores_report_mate(&board, &evidence)));
+    let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    if work.kind == FindingKind::Capture {
+        catalog::finish_deferred_game_capture(
             tx,
-            match work.kind {
-                FindingKind::Capture => FindingKind::Fork,
-                FindingKind::Fork => FindingKind::Capture,
-            },
-            &work.game,
-            work.ply,
-            &work.fen,
-            &candidate.played,
-            &board,
-        )?
-        .is_some_and(|(evidence, _)| scores_report_mate(&board, &evidence))
-    {
+            &card,
+            !mate_claim && !mate_precedence && answer.is_some(),
+        )?;
+    }
+    let (outcome, removed) = if mate_claim {
+        ("kept", false)
+    } else if mate_precedence {
         let removed = catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
         ("best_outside_candidates", removed)
     } else {
@@ -389,8 +399,6 @@ fn publish(
                 false,
             ),
             FindingKind::Capture => {
-                let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
-                catalog::finish_deferred_game_capture(tx, &card, answer.is_some())?;
                 let result = apply_capture(tx, work, &candidate, decision, answer)?;
                 if let Some(best) = answer {
                     if catalog::qualified_capture_is_current(tx, &card, best)? {
@@ -1090,39 +1098,65 @@ mod tests {
 
     #[test]
     fn immediate_mate_blocks_material_without_waiting_for_the_mate_job() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let mut db = Database::init(&directory.path().join("db"))?;
-        let fen = "6k1/5ppp/8/8/n7/8/8/R3R1K1 w - - 0 1";
-        let pgn = format!(
-            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kf2 1/2-1/2"
-        );
-        let game =
-            crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
-        crate::games::accept_game(&db, &game)?;
-        let position = chess::position_id(&chess::position(fen)?);
-        db.execute(
-            "INSERT INTO missed_captures VALUES (?1,0,?2,'g1f2','[\"a1a4\"]',?3,1)",
-            params![game.game.id, position, fen],
-        )?;
-        let work = next(&db, 0)?.unwrap();
-        let scores = fixture_evidence(&work, "a1a4")?;
-        assert_eq!(
-            submit(&mut db, &work, &scores, test_deadline())?,
-            "best_outside_candidates"
-        );
-        assert!(catalog::tactics(&db, "")?.is_empty());
-        db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','mate_audit','queued')", [])?;
-        let scan = db.last_insert_rowid();
-        crate::game_pipeline::tests::run_mate_scan(&mut db, &game.game.id, scan)?;
-        let published = catalog::tactics(&db, "")?;
-        assert_eq!(published.len(), 1);
-        assert_eq!(published[0].route.moves, ["e1e8"]);
-        let before = db.total_changes();
-        assert_eq!(
-            submit(&mut db, &work, &scores, test_deadline())?,
-            "best_outside_candidates"
-        );
-        assert_eq!(db.total_changes(), before);
+        for mate_first in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let mut db = Database::init(&directory.path().join("db"))?;
+            let fen = "6k1/5ppp/8/8/n7/8/8/R3R1K1 w - - 0 1";
+            let pgn = format!(
+                "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kf2 1/2-1/2"
+            );
+            let game = crate::games::archive_game(
+                chess::parse_pgn(&pgn, false, 1)?.remove(0)?,
+                "Learner",
+            )?;
+            crate::games::accept_game(&db, &game)?;
+            let position = chess::position_id(&chess::position(fen)?);
+            db.execute(
+                "INSERT INTO missed_captures VALUES (?1,0,?2,'g1f2','[\"a1a4\"]',?3,1)",
+                params![game.game.id, position, fen],
+            )?;
+            let work = next(&db, 0)?.unwrap();
+            let scores = fixture_evidence(&work, "a1a4")?;
+            let plan = catalog::prepare_tactic(catalog::TacticInput {
+                name: "Deferred predecessor capture",
+                route: &chess::Route {
+                    fen: fen.into(),
+                    moves: vec!["a1a4".into()],
+                },
+                answers: &["a1a4".into()],
+                source: Some((&work.game, work.ply, "g1f2")),
+            })?;
+            let card = catalog::apply_tactic(&db, &plan)?;
+            catalog::retire_unverified_game_tactic(&db, &card)?;
+            catalog::defer_game_capture(&db, &card)?;
+            db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','mate_audit','queued')", [])?;
+            let scan = db.last_insert_rowid();
+            if mate_first {
+                crate::game_pipeline::tests::run_mate_scan(&mut db, &game.game.id, scan)?;
+            }
+            let outcome = if mate_first {
+                "kept"
+            } else {
+                "best_outside_candidates"
+            };
+            assert_eq!(submit(&mut db, &work, &scores, test_deadline())?, outcome);
+            let deferred = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM game_tactic_feedback_pending WHERE card=?1)",
+                [&card],
+                |row| row.get::<_, bool>(0),
+            )?;
+            assert!(!deferred);
+            if !mate_first {
+                assert!(catalog::tactics(&db, "")?.is_empty());
+                crate::game_pipeline::tests::run_mate_scan(&mut db, &game.game.id, scan)?;
+            }
+            let published = catalog::tactics(&db, "")?;
+            assert_eq!(published.len(), 1);
+            assert_eq!(published[0].route.moves, ["e1e8"]);
+            let before = db.total_changes();
+            assert_eq!(submit(&mut db, &work, &scores, test_deadline())?, outcome);
+            assert_eq!(db.total_changes(), before);
+        }
         Ok(())
     }
 
