@@ -292,6 +292,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const { parseHTML } = await import("linkedom");
   const { act, createElement } = await import("react");
   const { createRoot } = await import("react-dom/client");
+  const { Chess } = await import("chess.js");
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
@@ -343,7 +344,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
                export const saveAnswer = async intent => intent;
                export const resolveAnswer = async () => {};`
             : `export * from "./src/puzzle-journal.js";
-               export const nextPuzzleCommand = async () => null;`,
+               export const nextPuzzleCommand = async () => null;
+               export const importPuzzleCommand = async () => {};`,
         }));
       },
     }],
@@ -362,10 +364,11 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
     legal: ["e2e4"], activity_mode: "single_answer", result: null, editable: true, study_day: day,
   };
+  let current = () => buries.length ? null : card;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
     switch (url.pathname) {
-      case "/api/study": return Response.json(buries.length ? null : card);
+      case "/api/study": return Response.json(current());
       case "/api/context": return Response.json({ dataset });
       case "/api/study/next":
         nextRequests.push(JSON.parse(options.body));
@@ -387,6 +390,10 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
         return new Promise(resolve => titles.push({ address: Object.fromEntries(url.searchParams), signal: options.signal, resolve }));
       case "/api/study/card-notes":
         return Response.json({ error: "Optional notes unavailable" }, { status: 503 });
+      case "/api/study/tactic-feedback/23":
+      case "/api/study/tactic-feedback/21":
+        return Response.json(null);
+      case "/api/study/notes/23/address":
       case "/api/study/notes/21/address":
         return Response.json({ code: "note_missing" }, { status: 404 });
       default: assert.fail("Unexpected Study request " + path);
@@ -397,8 +404,23 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const click = name => button(name).dispatchEvent(new window.Event("click", { bubbles: true }));
   try {
     const sounds = { play() {}, cancel() {} };
-    const showStudy = () => act(async () => { root.render(createElement(Notifications, null, createElement(Study, { sounds }))); });
+    const showStudy = props => act(async () => { root.render(createElement(Notifications, null, createElement(Study, { sounds, ...props }))); });
+    const analysis = () => [...document.querySelectorAll("a")].find(link => link.textContent === "Analyze on Lichess");
+    function exportedGame(color) {
+      const link = analysis();
+      assert.ok(link, "accepted tactic shows Analyze on Lichess");
+      assert.equal(link.getAttribute("target"), "_blank");
+      assert.equal(link.getAttribute("rel"), "noopener noreferrer");
+      const url = new URL(link.getAttribute("href"));
+      assert.equal(url.origin, "https://lichess.org");
+      assert.equal(url.searchParams.get("color"), color);
+      assert.match(url.pathname, /^\/analysis\/pgn\//);
+      const game = new Chess();
+      game.loadPgn(decodeURIComponent(url.pathname.slice("/analysis/pgn/".length)));
+      return game;
+    }
     await showStudy();
+    assert.equal(analysis(), undefined, "blind Study has no outbound analysis link");
     assert.ok(button("Edit"), "editor availability comes from the issued card");
     assert.equal(titles.length, 0, "blind Study does not request a tactic title");
     await act(async () => { click("Mark"); });
@@ -407,6 +429,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     assert.ok(button("Retry Mark"));
     await act(async () => { click("Reveal answer"); });
     assert.equal(commands[1].attempt, 21);
+    assert.deepEqual(exportedGame("white").history(), ["e4"]);
     assert.match(document.querySelector("main").textContent, /Again/);
     assert.ok(button("Edit"), "optional notes failure leaves Edit available");
     assert.deepEqual(titles.map(({ address }) => address), [{ dataset, attempt: "21" }]);
@@ -439,6 +462,75 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     await act(async () => { titles[1].resolve(Response.json("Late title for attempt 21")); });
     assert.doesNotMatch(document.querySelector("main").textContent, /Late title/);
     assert.equal(titles.length, 2, "the next blind tactic makes no title request");
+
+    const confirmations = commands.filter(command => command.attempt === 21 && !command.action);
+    const fen = "5k2/p4ppp/8/1Pp1q3/2Pp2n1/1B5P/1P2QP2/4R1K1 b - - 0 1";
+    const board = new Chess(fen);
+    const legal = board.moves({ verbose: true }).map(move => move.lan);
+    board.move("Qh2+");
+    board.move("Kf1");
+    const result = { rating: "Again" };
+    const puzzle = {
+      dataset, play: 7, puzzle: "fixture-puzzle", step: 2, mode: "study",
+      color: "black", fen: board.fen(), legal: [], last_move: "g1f1",
+      result, solution: { fen, moves: ["e5h2", "g1f1", "h2h3"] },
+    };
+    const fullLine = { ...card, attempt: 23, activity_mode: "full_line", fen, legal, color: "black", puzzle };
+    const remount = async props => {
+      await act(async () => { root.render(null); });
+      await showStudy(props);
+    };
+    current = () => ({ ...fullLine, puzzle: { ...puzzle, result: null, solution: null,
+      legal: board.moves({ verbose: true }).map(move => move.lan) } });
+    await remount();
+    assert.ok(button("Reveal answer"));
+    assert.equal(analysis(), undefined, "blind full-line Study has no outbound analysis link");
+
+    current = () => fullLine;
+    await remount();
+    const exported = exportedGame("black");
+    assert.equal(exported.getHeaders().FEN, fen);
+    assert.deepEqual(exported.history(), ["Qh2+", "Kf1", "Qxh3+"], "the link starts at the issued root and includes the full solution");
+    assert.equal(exported.getHeaders().Event, "?", "the export carries no private title");
+
+    const fullLineLink = analysis().getAttribute("href");
+    current = () => ({ ...fullLine, title: "Private title" });
+    await remount();
+    assert.equal(analysis().getAttribute("href"), fullLineLink);
+
+    current = () => ({ ...fullLine, puzzle: {
+      ...puzzle, solution: { fen, moves: ["e5h2", "g1f1", "h2h1"] },
+    } });
+    await remount();
+    const mate = exportedGame("black");
+    assert.deepEqual(mate.history(), ["Qh2+", "Kf1", "Qh1#"]);
+    assert.equal(mate.isCheckmate(), true);
+
+    await showStudy({ overlayOpen: true });
+    assert.equal(analysis(), undefined, "covered feedback hides the external link");
+    await remount({ showLichessAnalysis: false });
+    assert.equal(analysis(), undefined, "the private profile keeps its result without the external link");
+    assert.ok(button("Next card"));
+    assert.deepEqual(commands.filter(command => !command.action), confirmations,
+      "rendering analysis links sends no extra Answer");
+    assert.deepEqual(nextRequests, [{ dataset, after: null }], "analysis never advances Study");
+
+    const longMoves = Array.from({ length: 256 }, () => ["g1f3", "g8f6", "f3g1", "f6g8"]).flat();
+    const initial = new Chess();
+    current = () => ({ ...fullLine, fen: initial.fen(), legal: ["g1f3"], color: "white", puzzle: {
+      ...puzzle, fen: initial.fen(), step: 0, color: "white", last_move: null,
+      solution: { fen: initial.fen(), moves: longMoves },
+    } });
+    await remount();
+    assert.equal(analysis(), undefined, "oversized PGN is not truncated into an inline link");
+    const links = [...document.querySelectorAll("a")];
+    const startingPosition = links.find(link => link.textContent === "Analyze starting position on Lichess");
+    const positionUrl = new URL(startingPosition.getAttribute("href"));
+    assert.equal(decodeURIComponent(positionUrl.pathname), `/analysis/standard/${initial.fen()}`);
+    const download = links.find(link => link.textContent === "Download full puzzle PGN");
+    const downloaded = new Chess();
+    downloaded.loadPgn(decodeURIComponent(download.getAttribute("href").split(",")[1]));
+    assert.deepEqual(downloaded.history({ verbose: true }).map(move => move.lan), longMoves);
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {
