@@ -67,8 +67,22 @@ pub struct Work {
 pub enum Request {
     Next,
     Status,
-    Submit { work: Work, evidence: Value },
-    Retry { work: Work, error: Failure },
+    Submit {
+        work: Work,
+        evidence: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        followups: Vec<ScoredPosition>,
+    },
+    Retry {
+        work: Work,
+        error: Failure,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScoredPosition {
+    pub fen: String,
+    pub evidence: Value,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -77,6 +91,9 @@ pub enum SubmitReply {
     Ok { outcome: Verdict },
     InvalidEvidence,
     StaleWork,
+    QueueDeferred,
+    NeedPosition { fen: String },
+    Retry { error: Failure },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -125,10 +142,7 @@ pub async fn read_frame(
     Ok(())
 }
 
-pub async fn send<T: Serialize>(
-    stream: &mut (impl AsyncWrite + Unpin),
-    message: &T,
-) -> io::Result<()> {
+pub fn encode_frame<T: Serialize>(message: &T) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(message)?;
     if bytes.len() > LIMIT {
         return Err(io::Error::new(
@@ -136,8 +150,19 @@ pub async fn send<T: Serialize>(
             "Tactic message exceeds byte limit",
         ));
     }
-    stream.write_all(&bytes).await?;
+    Ok(bytes)
+}
+
+pub async fn send_frame(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+    stream.write_all(bytes).await?;
     stream.shutdown().await
+}
+
+pub async fn send<T: Serialize>(
+    stream: &mut (impl AsyncWrite + Unpin),
+    message: &T,
+) -> io::Result<()> {
+    send_frame(stream, &encode_frame(message)?).await
 }
 
 pub fn engine_path(database: &Path) -> PathBuf {

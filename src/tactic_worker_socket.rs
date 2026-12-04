@@ -2,6 +2,8 @@
 use crate::{
     capture_publication,
     db::Database,
+    maintenance_pacing::PublicationPacing,
+    queue_store,
     tactic_worker_protocol::{self as wire, Request},
     writer::Writer,
 };
@@ -12,6 +14,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, FileTypeExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -22,6 +25,18 @@ use tokio::{
 };
 
 const IO_DEADLINE: Duration = Duration::from_secs(2);
+const SUBMIT_REPLY_MARGIN: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+struct QueueDeferred;
+
+impl std::fmt::Display for QueueDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Prepared Study order is being offered or rebuilt")
+    }
+}
+
+impl std::error::Error for QueueDeferred {}
 
 pub struct Handoff {
     pub owner: u32,
@@ -91,14 +106,22 @@ fn listen(
     mut stop: watch::Receiver<bool>,
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
+        let pacing = Arc::new(Mutex::new(PublicationPacing::default()));
         loop {
             let (stream, _) = tokio::select! {
                 biased;
                 _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
                 result = listener.accept() => result?,
             };
-            if let Err(error) =
-                handle(stream, database.clone(), writer.clone(), status, &mut stop).await
+            if let Err(error) = handle(
+                stream,
+                database.clone(),
+                writer.clone(),
+                status,
+                pacing.clone(),
+                &mut stop,
+            )
+            .await
             {
                 eprintln!("Tactic worker connection: {error:#}");
             }
@@ -111,6 +134,7 @@ async fn handle(
     database: PathBuf,
     writer: Writer,
     status: bool,
+    pacing: Arc<Mutex<PublicationPacing>>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let budget = if status {
@@ -132,8 +156,14 @@ async fn handle(
         .await??;
         return Ok(());
     }
-    let mut task =
-        tokio::task::spawn_blocking(move || dispatch(request, &database, &writer, deadline));
+    let work_deadline = if matches!(request, Request::Submit { .. }) {
+        deadline - SUBMIT_REPLY_MARGIN
+    } else {
+        deadline
+    };
+    let mut task = tokio::task::spawn_blocking(move || {
+        dispatch(request, &database, &writer, pacing, work_deadline)
+    });
     let reply = match timeout_at(deadline.into(), &mut task).await {
         Ok(reply) => join_dispatch(reply)?,
         Err(_) => {
@@ -153,14 +183,7 @@ async fn handle(
         Err(error) if error.is::<capture_publication::StaleWork>() => {
             serde_json::to_value(wire::SubmitReply::StaleWork)?
         }
-        Err(error)
-            if error.is::<crate::writer::Unavailable>()
-                || error.chain().any(|cause| {
-                    matches!(cause.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(failure.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
-                }) =>
-        {
+        Err(error) if error.is::<crate::writer::Unavailable>() || sqlite_busy(&error) => {
             json!({"status":"unavailable"})
         }
         Err(error) => {
@@ -180,10 +203,44 @@ fn join_dispatch<T>(outcome: Result<T, tokio::task::JoinError>) -> Result<T> {
     }
 }
 
+fn sqlite_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(failure.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    })
+}
+
+// Only callers that know the submission did not reach commit may use this reply.
+fn uncommitted_submit(error: anyhow::Error, deadline: Instant) -> Result<Value> {
+    if error.is::<capture_publication::InvalidEvidence>()
+        || error.is::<capture_publication::StaleWork>()
+        || sqlite_busy(&error)
+    {
+        return Err(error);
+    }
+    let reason = if Instant::now() >= deadline || error.is::<crate::writer::Unavailable>() {
+        wire::Failure::Timeout
+    } else {
+        wire::Failure::Protocol
+    };
+    eprintln!("Tactic submission rejected before commit: {error:#}");
+    Ok(serde_json::to_value(wire::SubmitReply::Retry {
+        error: reason,
+    })?)
+}
+
+fn committed_submit(outcome: String) -> Result<Value> {
+    Ok(serde_json::to_value(wire::SubmitReply::Ok {
+        outcome: serde_json::from_value(Value::String(outcome))?,
+    })?)
+}
+
 fn dispatch(
     request: Request,
     database: &Path,
     writer: &Writer,
+    pacing: Arc<Mutex<PublicationPacing>>,
     deadline: Instant,
 ) -> Result<Value> {
     ensure!(Instant::now() < deadline, crate::writer::Unavailable);
@@ -200,23 +257,62 @@ fn dispatch(
             db.progress_handler(100, Some(move || Instant::now() >= deadline));
             Ok(json!({"status":"ok","counts":capture_publication::status(&db)?}))
         }
-        Request::Submit { work, evidence } => {
+        Request::Submit {
+            work,
+            evidence,
+            followups,
+        } => {
             let Ok(evidence) = serde_json::from_value(evidence) else {
                 return Ok(serde_json::to_value(wire::SubmitReply::InvalidEvidence)?);
             };
-            let prepared = {
+            let preparation = (|| {
                 let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
                 db.progress_handler(100, Some(move || Instant::now() >= deadline));
                 let snapshot = db.unchecked_transaction()?;
-                capture_publication::prepare_submission(&snapshot, &work, &evidence, deadline)?
+                capture_publication::prepare_submission(
+                    &snapshot, &work, &evidence, &followups, deadline,
+                )
+            })();
+            let prepared = match preparation {
+                Ok(Some(capture_publication::PreparedMaterial::Committed(outcome))) => {
+                    return committed_submit(outcome);
+                }
+                Ok(Some(capture_publication::PreparedMaterial::NeedPosition(fen))) => {
+                    return Ok(serde_json::to_value(wire::SubmitReply::NeedPosition {
+                        fen,
+                    })?);
+                }
+                Ok(prepared) => prepared,
+                Err(error) => return uncommitted_submit(error, deadline),
             };
             let admission = writer.submit_before(true, deadline, None, move |db| {
-                capture_publication::submit_prepared(db, &work, &evidence, prepared, deadline)
+                capture_publication::submit_with_admission(
+                    db,
+                    &work,
+                    &evidence,
+                    prepared,
+                    deadline,
+                    |tx| {
+                        let ready =
+                            queue_store::maintenance_order(tx, chrono::Utc::now().timestamp())?;
+                        ensure!(
+                            pacing.lock().unwrap().admit(Instant::now(), ready),
+                            QueueDeferred
+                        );
+                        Ok(())
+                    },
+                )
             })?;
-            let outcome = tokio::runtime::Handle::current().block_on(admission.wait())?;
-            Ok(serde_json::to_value(wire::SubmitReply::Ok {
-                outcome: serde_json::from_value(json!(outcome))?,
-            })?)
+            let outcome = match tokio::runtime::Handle::current().block_on(admission.wait()) {
+                Err(error) if error.is::<QueueDeferred>() => {
+                    return Ok(serde_json::to_value(wire::SubmitReply::QueueDeferred)?);
+                }
+                Err(error) if error.is::<capture_publication::BeforeCommitRollback>() => {
+                    return uncommitted_submit(error, deadline);
+                }
+                result => result?,
+            };
+            committed_submit(outcome)
         }
         Request::Retry { work, error } => {
             let admission = writer.submit_before(true, deadline, None, move |db| {
@@ -225,5 +321,47 @@ fn dispatch(
             tokio::runtime::Handle::current().block_on(admission.wait())?;
             Ok(json!({"status":"ok"}))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tactic_socket_unopenable_preparation_is_a_definite_rejection() -> Result<()> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let (mut client, server) = UnixStream::pair()?;
+        let writer = Writer::start(rusqlite::Connection::open_in_memory()?, None)?;
+        let (_shutdown, mut stop) = watch::channel(false);
+        let submit = Request::Submit {
+            work: wire::Work {
+                kind: wire::FindingKind::Fork,
+                game: "finding".into(),
+                ply: 0,
+                token: "version".into(),
+                fen: "position".into(),
+                depth: 10,
+            },
+            evidence: json!({"status":"terminal"}),
+            followups: vec![],
+        };
+        let (handled, reply) = tokio::join!(
+            handle(
+                server,
+                dir.path().join("missing-db"),
+                writer,
+                false,
+                Arc::default(),
+                &mut stop
+            ),
+            async {
+                wire::send(&mut client, &submit).await?;
+                wire::read::<Value>(&mut client).await
+            }
+        );
+        handled?;
+        assert_eq!(reply?, json!({"status":"retry","error":"protocol"}));
+        Ok(())
     }
 }

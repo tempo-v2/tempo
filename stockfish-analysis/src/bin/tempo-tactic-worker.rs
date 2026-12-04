@@ -29,12 +29,13 @@ async fn request(path: &Path, message: &Message) -> Result<Value> {
     } else {
         Duration::from_secs(5)
     };
-    timeout(deadline, async {
-        let mut stream = UnixStream::connect(path).await?;
-        wire::send(&mut stream, message).await?;
-        Ok(wire::read(&mut stream).await?)
-    })
-    .await?
+    timeout(deadline, request_frame(path, &wire::encode_frame(message)?)).await?
+}
+
+async fn request_frame(path: &Path, frame: &[u8]) -> Result<Value> {
+    let mut stream = UnixStream::connect(path).await?;
+    wire::send_frame(&mut stream, frame).await?;
+    Ok(wire::read(&mut stream).await?)
 }
 
 fn accepted(reply: &Value) -> Result<()> {
@@ -64,76 +65,133 @@ async fn report(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn turn(path: &Path, engine: &Stockfish, admission: &Semaphore) -> Result<bool> {
-    let mut reply = request(path, &Message::Next).await?;
-    accepted(&reply)?;
-    let Some(work) = serde_json::from_value::<Option<Work>>(reply["work"].take())? else {
-        return Ok(false);
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    Idle,
+    Finished,
+    Replay,
+    QueueDeferred,
+}
+
+async fn turn(
+    path: &Path,
+    engine: &Stockfish,
+    admission: &Semaphore,
+    pending: &mut Option<Message>,
+) -> Result<Turn> {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let (work, mut root, mut followups, mut next_fen) = match pending.as_ref() {
+        Some(Message::Submit {
+            work,
+            evidence,
+            followups,
+        }) => (
+            work.clone(),
+            Some(evidence.clone()),
+            followups.clone(),
+            None,
+        ),
+        Some(_) => unreachable!("Only an unresolved submission can outlive a turn"),
+        None => {
+            let mut reply = request(path, &Message::Next).await?;
+            accepted(&reply)?;
+            let Some(work) = serde_json::from_value::<Option<Work>>(reply["work"].take())? else {
+                return Ok(Turn::Idle);
+            };
+            if admission.available_permits() == 0 {
+                return Ok(Turn::Idle);
+            }
+            let fen = work.fen.clone();
+            (work, None, Vec::new(), Some(fen))
+        }
     };
-    // Next is a read-only discovery operation. Only actual analysis can
-    // occupy the shared physical slot, and work remains visible on a later turn.
-    let Ok(permit) = admission.try_acquire() else {
-        return Ok(false);
+    let search_deadline = deadline - Duration::from_secs(5);
+    let failure = loop {
+        if let Some(fen) = next_fen.take() {
+            if Instant::now() + Duration::from_secs(5) > search_deadline {
+                break Failure::Timeout;
+            }
+            let Ok(permit) = admission.try_acquire() else {
+                break Failure::Busy;
+            };
+            let search = evaluate_roots(engine, &fen, work.depth).await;
+            drop(permit);
+            let evidence = match search? {
+                Ok(evidence) => evidence,
+                Err(failure) => break failure,
+            };
+            if root.is_some() {
+                followups.push(wire::ScoredPosition { fen, evidence });
+            } else {
+                root = Some(evidence);
+            }
+        }
+        let submission = pending.insert(Message::Submit {
+            work: work.clone(),
+            evidence: root.as_ref().context("Missing initial evidence")?.clone(),
+            followups: followups.clone(),
+        });
+        let Ok(frame) = wire::encode_frame(submission) else {
+            *pending = None;
+            break Failure::InvalidRequest;
+        };
+        let reply = timeout_at(search_deadline, request_frame(path, &frame)).await;
+        let Ok(Ok(value)) = reply else {
+            return Ok(Turn::Replay);
+        };
+        let Ok(reply) = serde_json::from_value::<wire::SubmitReply>(value) else {
+            return Ok(Turn::Replay);
+        };
+        if matches!(reply, wire::SubmitReply::QueueDeferred) {
+            return Ok(Turn::QueueDeferred);
+        }
+        *pending = None;
+        match reply {
+            wire::SubmitReply::Ok { .. } | wire::SubmitReply::StaleWork => {
+                return Ok(Turn::Finished);
+            }
+            wire::SubmitReply::Retry { error } => break error,
+            wire::SubmitReply::NeedPosition { fen } if followups.len() < 2 => next_fen = Some(fen),
+            _ => break Failure::InvalidEvidence,
+        }
     };
-    let evidence = engine
+    let retry = Message::Retry {
+        work,
+        error: failure,
+    };
+    accepted(&timeout_at(deadline, request(path, &retry)).await??)?;
+    Ok(Turn::Finished)
+}
+
+async fn evaluate_roots(
+    engine: &Stockfish,
+    fen: &str,
+    depth: u8,
+) -> Result<Result<Value, Failure>> {
+    let analysis = engine
         .analyze(Request {
-            fen: work.fen.clone(),
+            fen: fen.to_owned(),
             options: Options {
-                depth: work.depth,
+                depth,
                 coverage: Coverage::All {},
             },
         })
         .await;
-    drop(permit);
-    let message = match evidence {
-        Ok(analysis @ Analysis::Evaluated { .. }) => {
-            let mut evidence = serde_json::to_value(analysis)?;
-            // Only root moves and scores cross this boundary.
-            for line in evidence["lines"]
-                .as_array_mut()
-                .context("Missing scored roots")?
-            {
-                line.as_object_mut()
-                    .context("Invalid scored root")?
-                    .remove("variation");
-            }
-            // Both worker modes keep the original token and analysis until a definitive reply.
-            let submission = Message::Submit {
-                work: work.clone(),
-                evidence,
-            };
-            loop {
-                let reply = request(path, &submission).await;
-                match reply
-                    .and_then(|value| Ok(serde_json::from_value::<wire::SubmitReply>(value)?))
-                {
-                    Ok(wire::SubmitReply::Ok { outcome }) => {
-                        let _ = outcome;
-                        return Ok(true);
-                    }
-                    Ok(wire::SubmitReply::StaleWork) => return Ok(true),
-                    Ok(wire::SubmitReply::InvalidEvidence) => {
-                        break Message::Retry {
-                            work,
-                            error: Failure::InvalidEvidence,
-                        };
-                    }
-                    Err(_) => sleep(Duration::from_secs(2)).await,
-                }
-            }
-        }
-        Ok(Analysis::Terminal { .. }) => Message::Retry {
-            work,
-            error: Failure::InvalidEvidence,
-        },
-        Err(Error::EngineUnavailable) => anyhow::bail!("Stockfish is unavailable"),
-        Err(error) => Message::Retry {
-            work,
-            error: failure(error),
-        },
+    let analysis = match analysis {
+        Ok(analysis @ Analysis::Evaluated { .. }) => analysis,
+        Ok(Analysis::Terminal { .. }) => return Ok(Err(Failure::InvalidEvidence)),
+        Err(error) => return Ok(Err(failure(error))),
     };
-    accepted(&request(path, &message).await?)?;
-    Ok(true)
+    let mut evidence = serde_json::to_value(analysis)?;
+    for line in evidence["lines"]
+        .as_array_mut()
+        .context("Missing scored roots")?
+    {
+        line.as_object_mut()
+            .context("Invalid scored root")?
+            .remove("variation");
+    }
+    Ok(Ok(evidence))
 }
 
 fn bind_engine(database: &Path) -> Result<UnixListener> {
@@ -498,12 +556,15 @@ async fn main() -> Result<()> {
             Err(error) => eprintln!("Opening analysis unavailable: {error:#}"),
         }
     }
+    let mut pending = None;
     loop {
-        match turn(&path, &engine, &admission).await {
-            Ok(true) => {}
-            Ok(false) if operation == "drain" => return report(&status).await,
+        match turn(&path, &engine, &admission, &mut pending).await {
+            Ok(Turn::QueueDeferred) => sleep(Duration::from_millis(250)).await,
+            Ok(Turn::Replay) => sleep(Duration::from_secs(2)).await,
+            Ok(Turn::Finished) => {}
+            Ok(Turn::Idle) if operation == "drain" => return report(&status).await,
             Err(err) if operation == "drain" => return Err(err),
-            Ok(false) => sleep(Duration::from_secs(5)).await,
+            Ok(Turn::Idle) => sleep(Duration::from_secs(5)).await,
             Err(err) => {
                 eprintln!("{err:#}");
                 sleep(Duration::from_secs(30)).await;
@@ -515,6 +576,141 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn busy_or_lost_submit_replays_the_exact_frame_without_searching() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("tempo-replay-{}", std::process::id()));
+        let socket = UnixListener::bind(&path)?;
+        let engine = Stockfish::new("/nonexistent/stockfish".into());
+        let admission = Semaphore::new(0);
+        let mut pending = Some(Message::Submit {
+            work: Work {
+                kind: wire::FindingKind::Fork,
+                game: "game".into(),
+                ply: 0,
+                token: "versioned".into(),
+                fen: "root".into(),
+                depth: 10,
+            },
+            evidence: serde_json::json!({"first": 1}),
+            followups: vec![wire::ScoredPosition {
+                fen: "follow-up".into(),
+                evidence: serde_json::json!({"second":2}),
+            }],
+        });
+        let original = serde_json::to_vec(pending.as_ref().unwrap())?;
+        for (value, outcome) in [
+            (
+                Some(serde_json::json!({"status":"unavailable"})),
+                Turn::Replay,
+            ),
+            (None, Turn::Replay),
+            (
+                Some(serde_json::json!({"status":"queue_deferred"})),
+                Turn::QueueDeferred,
+            ),
+            (
+                Some(serde_json::json!({"status":"ok", "outcome":"published"})),
+                Turn::Finished,
+            ),
+        ] {
+            let complete = outcome == Turn::Finished;
+            let deliver = async {
+                let (mut stream, _) = socket.accept().await?;
+                let mut frame = Vec::new();
+                wire::read_frame(&mut stream, &mut frame).await?;
+                assert_eq!(frame, original);
+                if let Some(value) = value {
+                    wire::send(&mut stream, &value).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (handled, delivered) =
+                tokio::join!(turn(&path, &engine, &admission, &mut pending), deliver);
+            delivered?;
+            assert_eq!(handled?, outcome);
+            assert_eq!(pending.is_none(), complete);
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn definite_submit_failures_advance_through_addressed_retry() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("tempo-definite-retry-{}", std::process::id()));
+        let socket = UnixListener::bind(&path)?;
+        let engine = Stockfish::new("/nonexistent/stockfish".into());
+        let admission = Semaphore::new(0);
+        for error in [Failure::Protocol, Failure::InvalidRequest] {
+            let oversized = matches!(error, Failure::InvalidRequest);
+            let work = Work {
+                kind: wire::FindingKind::Fork,
+                game: "first".into(),
+                ply: 0,
+                token: "first-version".into(),
+                fen: "first-root".into(),
+                depth: 10,
+            };
+            let mut pending = Some(Message::Submit {
+                work: work.clone(),
+                evidence: if oversized {
+                    Value::String("x".repeat(64 * 1024))
+                } else {
+                    serde_json::json!({"first": 1})
+                },
+                followups: vec![],
+            });
+            let deliver = async {
+                if !oversized {
+                    let (mut stream, _) = socket.accept().await?;
+                    let request = wire::read::<Message>(&mut stream).await?;
+                    assert!(
+                        matches!(request, Message::Submit { work: first, .. } if first.token == work.token)
+                    );
+                    wire::send(&mut stream, &wire::SubmitReply::Retry { error }).await?;
+                }
+                let (mut stream, _) = socket.accept().await?;
+                let request = wire::read::<Message>(&mut stream).await?;
+                assert!(matches!(
+                    request, Message::Retry { work: first, error: cause }
+                    if first.token == work.token && std::mem::discriminant(&cause) == std::mem::discriminant(&error)
+                ));
+                wire::send(&mut stream, &serde_json::json!({"status":"ok"})).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (handled, delivered) =
+                tokio::join!(turn(&path, &engine, &admission, &mut pending), deliver);
+            delivered?;
+            assert_eq!(handled?, Turn::Finished);
+            assert!(pending.is_none());
+
+            let next = async {
+                let (mut stream, _) = socket.accept().await?;
+                assert!(matches!(
+                    wire::read::<Message>(&mut stream).await?,
+                    Message::Next
+                ));
+                let second = Work {
+                    ply: 1,
+                    token: "second-version".into(),
+                    ..work
+                };
+                wire::send(
+                    &mut stream,
+                    &serde_json::json!({"status":"ok","work":second}),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (handled, delivered) =
+                tokio::join!(turn(&path, &engine, &admission, &mut pending), next);
+            delivered?;
+            assert_eq!(handled?, Turn::Idle);
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
 
     async fn request_quick(
         engine: &Stockfish,
@@ -644,19 +840,21 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let admission = Semaphore::new(1);
         let engine = Stockfish::new("/nonexistent/stockfish".into());
-        let (work, observed) = tokio::join!(turn(&socket, &engine, &admission), async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            assert!(matches!(
-                wire::read(&mut stream).await.unwrap(),
-                Message::Next
-            ));
-            let permits = admission.available_permits();
-            wire::send(&mut stream, &serde_json::json!({"status":"ok","work":null}))
-                .await
-                .unwrap();
-            permits
-        });
-        assert!(!work.unwrap());
+        let mut pending = None;
+        let (work, observed) =
+            tokio::join!(turn(&socket, &engine, &admission, &mut pending), async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert!(matches!(
+                    wire::read(&mut stream).await.unwrap(),
+                    Message::Next
+                ));
+                let permits = admission.available_permits();
+                wire::send(&mut stream, &serde_json::json!({"status":"ok","work":null}))
+                    .await
+                    .unwrap();
+                permits
+            });
+        assert_eq!(work.unwrap(), Turn::Idle);
         assert_eq!(observed, 1);
         fs::remove_file(socket).unwrap();
     }

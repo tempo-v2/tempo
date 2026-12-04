@@ -119,16 +119,17 @@ pub(crate) fn await_capture(tx: &Transaction<'_>, card: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn settle_material_audit(tx: &Transaction<'_>, card: &str, outcome: &str) -> Result<()> {
+pub(crate) fn settle_material_audit(
+    tx: &Transaction<'_>,
+    card: &str,
+    outcome: &str,
+) -> Result<bool> {
     let settled = tx.execute(
         "UPDATE game_mate_audit SET outcome=?2
          WHERE card=?1 AND (outcome IS NULL OR outcome='awaiting_capture')",
         params![card, outcome],
     )?;
-    if settled == 1 && outcome != "withdrawn" {
-        tx.execute("UPDATE tactics SET retired=0 WHERE id=?1", [card])?;
-    }
-    Ok(())
+    Ok(settled == 1)
 }
 
 pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<usize> {

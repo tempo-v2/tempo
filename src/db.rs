@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 63;
+pub(crate) const SCHEMA: i32 = 64;
 const OPENING_DUE_PROJECTION: &str = include_str!("opening_due_projection.sql");
 const AUTHORED_PREFIX_ORDER: &str = include_str!("authored_prefix_order.sql");
 const STUDY_CARD_ACTIONS: &str = include_str!("study_card_actions.sql");
@@ -270,6 +270,9 @@ impl Database {
         if version >= 63 {
             db.execute_batch(include_str!("game_mates.sql"))?;
         }
+        if version >= 64 {
+            db.execute_batch(include_str!("fork_payoff_recheck.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -471,7 +474,10 @@ impl Database {
                 tx.execute_batch(include_str!("game_tactic_feedback.sql"))?;
                 crate::capture_publication::upgrade_game_tactic_feedback(&tx)?;
             }
-            upgrade_game_mates(&tx)?;
+            if version < 63 {
+                upgrade_game_mates(&tx)?;
+            }
+            crate::capture_publication::hold_retained_forks(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -568,6 +574,7 @@ impl Database {
         tx.execute_batch(include_str!("game_tactic_feedback.sql"))?;
         crate::capture_publication::upgrade_game_tactic_feedback(&tx)?;
         upgrade_game_mates(&tx)?;
+        crate::capture_publication::hold_retained_forks(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -1061,7 +1068,14 @@ mod tests {
                 rusqlite::params![ply, position, fen, roots],
             )?;
         }
-        let work = capture_publication::next(&db, 0)?.unwrap();
+        let work = crate::tactic_worker_protocol::Work {
+            kind: crate::tactic_worker_protocol::FindingKind::Fork,
+            game: "game".into(),
+            ply: 0,
+            token: String::new(),
+            fen: fen.into(),
+            depth: crate::tactic_qualification::DEPTH,
+        };
         let evidence = serde_json::to_string(&fixture_evidence(&work, "g4f5")?)?;
         db.execute(
             "UPDATE fork_findings SET evidence=?1,outcome='best_outside_candidates' WHERE ply<6",

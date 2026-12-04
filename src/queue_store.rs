@@ -473,6 +473,14 @@ pub fn cancellation_write_cost(db: &Connection, card: &str, budget: usize) -> Re
     Ok(3 * repeats.query_row(params![card, budget / 3 + 1], |row| row.get::<_, usize>(0))?)
 }
 
+pub(crate) fn cancel_changes_order(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
 /// Withdraw a target's Queue-owned work when its authoritative content is
 /// removed or reset. Attempt/controller invalidation belongs to its own owner.
 pub fn cancel(db: &Connection, card: &str) -> Result<()> {

@@ -158,6 +158,36 @@ pub fn payoff(board: &Chess, fork: &ForkRoot, deadline: Instant) -> Result<Optio
     payoff_through(&after, root, threatened(&after, square), false, deadline)
 }
 
+/// Test a scored continuation on the post-defense board. A checking move
+/// can uncover a capture that was blocked when the fork was first detected.
+pub fn scored_capture(
+    board: &Chess,
+    prefix: &[String],
+    capture: &str,
+    deadline: Instant,
+) -> Result<Option<Payoff>> {
+    let root = super::parse_move(board, &prefix[0])?;
+    let after = board.clone().play(root)?;
+    let reply = super::parse_move(&after, &prefix[1])?;
+    let defended = after.play(reply)?;
+    let movement = super::parse_move(&defended, capture)?;
+    let taken = defended.play(movement)?;
+    if taken.is_checkmate() {
+        return Ok(Some(Payoff {
+            movements: vec![prefix[0].clone(), prefix[1].clone(), capture.to_owned()],
+            endings: vec![],
+            gain: 0,
+            clean: true,
+        }));
+    }
+    if movement.from() != Some(root.to()) || !movement.is_capture() {
+        return Ok(None);
+    }
+    let route = vec![prefix[0].clone(), prefix[1].clone(), capture.to_owned()];
+    let gain = material_gain(root) - material_gain(reply) + material_gain(movement);
+    verify_conversion(&taken, route, gain, material_gain(reply), true, deadline)
+}
+
 fn payoff_through(
     board: &Chess,
     root: Move,
@@ -183,7 +213,7 @@ fn payoff_through(
             let route = vec![uci(root), uci(reply), uci(movement)];
             let gain = material_gain(root) - material_gain(reply) + material_gain(movement);
             if let Some(proof) =
-                verify_conversion(&taken, route, gain, material_gain(reply), deadline)?
+                verify_conversion(&taken, route, gain, material_gain(reply), false, deadline)?
             {
                 wins.push(proof);
             }
@@ -230,6 +260,7 @@ fn verify_conversion(
     mut route: Vec<String>,
     gain: i16,
     prior_loss: i16,
+    engine_ranks_retakes: bool,
     deadline: Instant,
 ) -> Result<Option<Payoff>> {
     if board.is_checkmate() {
@@ -296,7 +327,7 @@ fn verify_conversion(
         {
             let retakes = retakes
                 .iter()
-                .take_while(|(other, _)| other == net)
+                .take_while(|(other, _)| engine_ranks_retakes || other == net)
                 .map(|(_, movement)| movement.clone())
                 .collect();
             continuation = Some((*net, next, retakes));
@@ -376,6 +407,7 @@ mod tests {
             prefix,
             1,
             0,
+            false,
             Instant::now() + Duration::from_secs(1),
         )?
         .expect("The knight can retake the queen after it captures the rook");
@@ -400,6 +432,7 @@ mod tests {
                 vec!["f5f7".into()],
                 material,
                 0,
+                false,
                 Instant::now() + Duration::from_secs(1),
             )?
             .is_none()
@@ -418,6 +451,7 @@ mod tests {
             vec!["g6g7".into()],
             material,
             0,
+            false,
             Instant::now() + Duration::from_secs(1),
         )?
         .expect("A material-winning mate has no counterplay");

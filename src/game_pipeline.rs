@@ -295,6 +295,12 @@ pub(crate) fn apply_detector_in(
                     "unsupported mate finding"
                 );
                 found += game_mates::publish(tx, &batch.game, finding)?;
+                crate::capture_publication::settle_fork_mate_prerequisite(
+                    tx,
+                    &batch.game,
+                    finding.ply,
+                    false,
+                )?;
             }
             Observation::NoShortMate { ply, capture } => {
                 ensure!(
@@ -545,6 +551,7 @@ pub(crate) mod tests {
         db.execute_batch(include_str!("archived_capture_positions.sql"))?;
         db.execute_batch(include_str!("fork_review.sql"))?;
         db.execute_batch(include_str!("game_mates.sql"))?;
+        db.execute_batch(include_str!("fork_payoff_recheck.sql"))?;
         db.execute("INSERT INTO metadata VALUES ('fixture')", [])?;
         Ok(())
     }

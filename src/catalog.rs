@@ -1634,7 +1634,78 @@ pub enum GameTacticQualification {
     Published,
     Kept,
     Narrowed,
+    ReplacedFork,
     Removed { card: String },
+}
+
+pub(crate) enum CaptureQueueImpact {
+    None,
+    CancelRetired { card: String },
+    ChangesCatalog,
+}
+
+/// Check the single occurrence that ordinary capture qualification may change.
+pub(crate) fn capture_queue_impact(
+    db: &Connection,
+    game: &str,
+    ply: usize,
+    answer: Option<&str>,
+) -> Result<CaptureQueueImpact> {
+    let current = db
+        .query_row(
+            "SELECT t.id,t.retired,t.game_discovery,json_array_length(c.answers),
+                EXISTS(SELECT 1 FROM game_tactic_feedback_pending p WHERE p.card=t.id)
+         FROM tactics t JOIN cards c ON c.id=t.id
+         WHERE t.game_id=?1 AND t.game_ply=?2",
+            params![game, ply],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, usize>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(match (current, answer) {
+        (None, Some(_)) => CaptureQueueImpact::ChangesCatalog,
+        (Some((_, _, true, _, _)), Some(_)) => CaptureQueueImpact::ChangesCatalog,
+        (Some((_, false, false, _, _)), None) => CaptureQueueImpact::ChangesCatalog,
+        (Some((card, true, false, _, _)), None) => CaptureQueueImpact::CancelRetired { card },
+        (Some((_, retired, false, answers, deferred)), Some(_))
+            if answers != 1 || retired && deferred =>
+        {
+            CaptureQueueImpact::ChangesCatalog
+        }
+        _ => CaptureQueueImpact::None,
+    })
+}
+
+pub(crate) fn active_game_material(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2 AND retired=0)",
+        params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn retired_game_tactic(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE id=?1 AND retired=1)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn held_fork_matches(db: &Connection, card: &str, previous: &str) -> Result<bool> {
+    let held = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE id=?1 AND game_discovery=1 AND retired=1)",
+        [card],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(held && crate::full_line_store::published_version(db, card)?.as_deref() == Some(previous))
 }
 
 /// Withdraw future Study availability. The existing availability projection
@@ -1818,6 +1889,31 @@ pub(crate) fn replace_game_fork_with_capture(
     Ok(())
 }
 
+/// Release an audited game tactic after its replacement or clearance.
+pub(crate) fn release_retained_game_tactic(db: &Connection, card: &str) -> Result<()> {
+    db.execute(
+        "UPDATE tactics SET retired=0 WHERE id=?1 AND retired=1",
+        [card],
+    )?;
+    Ok(())
+}
+
+/// Restore only the held fork version this recheck addressed.
+pub(crate) fn release_rechecked_fork(
+    tx: &rusqlite::Transaction<'_>,
+    card: &str,
+    previous: &str,
+    exercise: &crate::full_line::PublishedExercise,
+    label: &str,
+) -> Result<bool> {
+    if !held_fork_matches(tx, card, previous)? {
+        return Ok(false);
+    }
+    tx.execute("UPDATE tactics SET retired=0 WHERE id=?1", [card])?;
+    revise_game_fork(tx, card, exercise, label)?;
+    Ok(true)
+}
+
 /// Discovery always preserves an occupied occurrence, including a retired card.
 pub fn occupied_game_tactic(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
@@ -1905,7 +2001,7 @@ pub fn qualify_game_tactic(
         };
         replace_game_fork_with_capture(db, &id, ply, saved_fen, best.to_owned())?;
         db.execute("UPDATE tactics SET retired=0 WHERE id=?1", [&id])?;
-        return Ok(GameTacticQualification::Narrowed);
+        return Ok(GameTacticQualification::ReplacedFork);
     }
     let Some(answer) = answer else {
         db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&id])?;

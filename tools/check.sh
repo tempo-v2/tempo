@@ -24,6 +24,7 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::saved_longer_mate_outweighs_material_in_both_submission_orders
+    check_boundary capture_publication::tests::late_capture_mate_supersedes_a_retained_fork_in_either_order
     check_boundary job_store::tests::mate_maintenance_retry_does_not_compete_for_foreground_admission
     check_boundary jobs::tests::mate_maintenance_leaves_a_ready_window_at_saturated_tactic_allowance
     check_boundary jobs::tests::mate_maintenance_can_advance_while_opening_projection_stays_unavailable
@@ -31,6 +32,11 @@ case "${1:-develop}" in
     check_boundary chess::forks::tests::a_legal_defense_that_draws_the_exchange_blocks_the_payoff
     check_boundary chess::forks::tests::taking_the_last_piece_into_stalemate_is_not_a_payoff
     check_boundary chess::forks::tests::a_mating_capture_keeps_its_actual_material_gain
+    check_boundary capture_publication::tests::scored_fork_payoffs_accept_both_reported_captures_and_replay_old_results
+    check_boundary capture_publication::tests::tactic_socket_offers_required_study_before_fork_publication_and_replays
+    check_boundary capture_publication::tests::tactic_socket_settles_mate_evidence_while_study_is_preparing
+    check_boundary capture_publication::tests::tactic_socket_definite_rejection_backs_off_and_next_can_publish
+    check_boundary capture_publication::tests::tactic_socket_replays_only_committed_schema_63_fork_tokens_after_cutover
     check_boundary capture_publication::tests::schema_62_preserves_the_issued_fork_and_updates_future_issuance
     check_boundary capture_publication::tests::retained_fork_converted_to_capture_discloses_its_accepted_scores
     check_boundary capture_publication::tests::retained_capture_qualification_and_mate_audit_settle_in_either_order
