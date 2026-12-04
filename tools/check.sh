@@ -51,6 +51,7 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::removing_a_game_tactic_requires_consent_for_the_new_blind_attempt
     check_boundary study_card_actions::tests::study_summary_caps_inspection_of_held_pending_cards
     check_boundary opening_reply_job::tests::removal_publishes_one_shared_prefix_and_preserves_accepted_history
+    check_boundary opening_reply_job::tests::schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs
     check_boundary preview_tests::direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
