@@ -15,10 +15,16 @@ export function Drill({ overlayOpen, playbackDelayMs }) {
     </div></section>;
 }
 
-function RepertoireFilter({ color, selected, disabled, apply, close }) {
+const filterBodyLimit = 64 * 1024;
+const filterTooLarge = "Select fewer repertoires or choose All repertoires.";
+
+function RepertoireFilter({ color, selected, view, pending, failed, rejected, apply, close }) {
   const [draft, setDraft] = useState(() => new Set(selected));
   const { rows, loaded, more, busy, error, load } = useRepertoirePages(undefined, true, color);
   const changed = selected.length !== draft.size || selected.some(id => !draft.has(id));
+  const body = view && { ...cursor(view), repertoire_ids: [...draft] };
+  const tooLarge = body && new TextEncoder().encode(JSON.stringify(body)).byteLength > filterBodyLimit;
+  const sameRejection = rejected?.length === draft.size && rejected.every(id => draft.has(id));
 
   function toggle(id) {
     setDraft(previous => {
@@ -29,7 +35,7 @@ function RepertoireFilter({ color, selected, disabled, apply, close }) {
     });
   }
 
-  return <fieldset>
+  return <fieldset disabled={pending}>
     <legend>Repertoires</legend>
     <p>{draft.size ? `${draft.size} selected` : "All repertoires"}</p>
     {rows.map(row => <div key={row.id}>
@@ -38,11 +44,13 @@ function RepertoireFilter({ color, selected, disabled, apply, close }) {
     </div>)}
     {loaded && !rows.length && <p>No saved repertoires for this color.</p>}
     {error && <p role="alert">{error.message}</p>}
+    {(tooLarge || sameRejection) && <p role="alert">{filterTooLarge}</p>}
     <div className="controls">
       {(more || error) && <button disabled={busy} onClick={() => load(error?.append ?? true)}>
         {error ? "Retry list" : "Load more repertoires"}</button>}
       {draft.size > 0 && <button onClick={() => setDraft(new Set())}>All repertoires</button>}
-      <button disabled={disabled || !changed} onClick={() => apply([...draft])}>Apply</button>
+      <button disabled={pending || failed || !body || !changed || tooLarge || sameRejection}
+        onClick={() => apply(body)}>Apply</button>
       <button onClick={close}>Close</button>
     </div>
   </fieldset>;
@@ -75,6 +83,7 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   const view = response?.view;
   const [busy, setBusy] = useState(true);
   const [failure, fail] = useState(null);
+  const [filterRejected, rejectFilter] = useState(null);
   const active = useRef(null);
   const latest = useRef(null);
   const mounted = useRef(true);
@@ -86,15 +95,20 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
     active.current = delivery;
     setBusy(true);
     fail(null);
+    if (operation === "filter") rejectFilter(null);
     try {
       const result = await delivery;
       latest.current = result;
       if (mounted.current) {
         if (operation === "filter" || operation === "start") setSelected(body.repertoire_ids ?? []);
+        if (operation === "filter") setFilterOpen(false);
         show({ view: result, playback: drillPlayback(result, operation, body, issued) });
       }
     } catch (e) {
-      if (mounted.current) fail({ message: e.message, operation, body, code: e.code });
+      if (mounted.current) {
+        if (operation === "filter" && e.status === 413) rejectFilter(body.repertoire_ids);
+        else fail({ message: e.message, operation, body, code: e.code });
+      }
     } finally {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
@@ -167,14 +181,13 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   return <ExerciseLayout label="Repertoire drill" board={board}>
     <div ref={setPromotionTarget} />
     <h1>Drill</h1><p>{color === "white" ? "White" : "Black"}</p>
-    <button aria-expanded={filterOpen} onClick={() => setFilterOpen(open => !open)}>
+    <button aria-expanded={filterOpen} disabled={busy} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
     </button>
-    {filterOpen && <RepertoireFilter color={color} selected={selected} disabled={!view || busy || !!failure}
-      apply={ids => {
-        setFilterOpen(false);
-        command("filter", { repertoire_ids: ids });
-      }} close={() => setFilterOpen(false)} />}
+    {filterOpen && <RepertoireFilter color={color} selected={selected} view={view}
+      pending={busy} failed={!!failure} rejected={filterRejected}
+      apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
+    {!filterOpen && filterRejected && <p role="alert">{filterTooLarge}</p>}
     {failure && <div role="alert">{failure.message} <button onClick={retry}>Retry</button></div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Shown move" />
