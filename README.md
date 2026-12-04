@@ -12,6 +12,8 @@ reviews published opening and tactic cards using Good, Again, and FSRS.
 | Repertoire feedback | Games compares each learner occurrence against one eligible repertoire snapshot and saves a complete report. A game import or explicit archive scan can feed the same work as an individual comparison. A reply edit makes an earlier report outdated and preserves its original expected moves. |
 | Capture analysis | Missed-capture findings wait for the [standalone tactic worker](stockfish-analysis/README.md#generated-tactic-publication-worker). Tactics publishes a finding only when a proposed capture is the unique best move at depth 10, with every alternative outside the 30-centipawn window. |
 | Save opening | Openings validates legal routes and publishes one response card at each learner decision. The destination selects a repertoire. A matching reply reuses the card, and a different reply at the same position returns a conflict. Existing conflicts are quarantined. |
+| Author a repertoire variant | Openings stores a base repertoire reference and bounded, legal replacement routes. A preview pins the base reply revision, authored line revision and variant revision. The writer saves a variant change and its receipt together. If an entered line rejoins a retained shared route, Preview shows that the variant saves the line up to that position and uses the base continuation afterward. A shared gap uses the ordinary base authoring command. |
+| Scan variant coverage | Coverage forecasts from a starting line and learner-move horizon using the effective replies supplied by Openings. A base transposition can rejoin a retained authored route. Coverage stores report pages on the original basis and identifies the owner of each gap. Variant forecasts produce authored coverage. |
 | Publish tactic | Tactics validates every move of the supplied PGN and publishes the solver position and accepted moves. Stable content identity makes imports and worker replay idempotent. |
 | Review | Study issues one durable attempt with a fixed answer set for the published card. The first legal answer or reveal accepts one Good/Again, writes FSRS and the repeat placement atomically, and saves a replayable receipt. Next is a separate operation. Source details are read separately after acceptance. |
 | Import old openings | One-time offline command takes a consistent read-only snapshot. It verifies and copies current repertoire content and starts schedules fresh. The new runtime cannot open a legacy database. |
@@ -22,6 +24,14 @@ representation with Openings. A saved feedback report is addressed by game
 and repertoire, with one decision per learner ply and the exact revision
 that supplied its answers. Capture findings retain their own game and ply
 identity.
+
+In **Repertoire gaps**, choose a base and create a named linked variant. In
+**Edit variant**, paste the alternate PGN and choose the first move to replace.
+Preview shows both moves and offers an optional Stockfish comparison. Save,
+select a starting line, and scan. When you fill a gap, Preview shows whether the
+continuation will be shared through the base or saved only to the variant.
+A saved replacement keeps its cut and variant continuations until you remove
+it, even if the base later chooses the same move.
 
 The previous runtime is available in repository history. The current
 runtime and browser application are GPL-3.0-or-later. The original license

@@ -14,13 +14,21 @@ use tokio::sync::Semaphore;
 pub struct Scan {
     pub repertoire: String,
     pub color: String,
-    route: chess::Route,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    // An admission fence for variant scans. The report ID already binds the
+    // authoritative dataset, and the forecast worker does not consume it.
+    #[serde(default, skip_serializing)]
+    dataset: Option<String>,
+    pub(crate) route: chess::Route,
     through: u32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Gap {
     pub fen: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) variant_owned: bool,
     moves: Vec<String>,
     probability: f64,
 }
@@ -200,6 +208,24 @@ fn scan_metadata(db: &Connection, id: &str) -> Result<(Scan, i64)> {
     Ok((serde_json::from_str(&request)?, rev))
 }
 
+pub(crate) fn fresh(db: &Connection, id: &str, scan: &Scan, rev: i64) -> Result<bool> {
+    let Some(variant) = &scan.variant else {
+        return Ok(revision(db, &scan.repertoire)? == rev);
+    };
+    let expected: (i64, i64) = db.query_row(
+        "SELECT base_lines,variant_revision FROM coverage_variant_report WHERE report=?1 AND variant=?2",
+        (id, variant), |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let current = crate::opening_variants::basis(db, &scan.repertoire, &scan.color, variant);
+    match current {
+        Ok(current) => {
+            Ok((current.replies, current.lines, current.variant) == (rev, expected.0, expected.1))
+        }
+        Err(error) if error.is::<crate::catalog::MissingRepertoire>() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn gap_chunk(db: &Connection, id: &str, page: usize) -> Result<Vec<Gap>> {
     let encoded: Option<String> = db
         .query_row(
@@ -243,7 +269,10 @@ fn page_view(db: &Connection, id: &str, offset: usize) -> Result<Value> {
             );
         }
     }
-    header["stale"] = json!(revision(db, &scan.repertoire)? != rev);
+    header["stale"] = json!(!fresh(db, id, &scan, rev)?);
+    if let Some(variant) = &scan.variant {
+        header["variant_name"] = json!(crate::opening_variants::name(db, variant)?);
+    }
     header["id"] = json!(id);
     header["scan"] = serde_json::to_value(scan)?;
     header["gaps"] = serde_json::to_value(gaps)?;
@@ -276,7 +305,9 @@ pub async fn read(database: std::path::PathBuf, id: String, page: Page) -> ViewR
     crate::optional_read::read(optional_read::Reader::Coverage, database, move |c| {
         let tx = c.transaction()?;
         let mut view = page_view(&tx, &id, page.offset)?;
-        view["studied"] = json!(studied_coverage(&tx, &id)?);
+        if view["scan"]["variant"].is_null() {
+            view["studied"] = json!(studied_coverage(&tx, &id)?);
+        }
         Ok(view)
     })
     .await
@@ -297,6 +328,12 @@ pub async fn gaps(database: std::path::PathBuf, id: String, page: Page) -> ViewR
 pub async fn studied(database: std::path::PathBuf, id: String) -> ViewResult {
     crate::optional_read::read(optional_read::Reader::CoverageStudied, database, move |c| {
         let tx = c.transaction()?;
+        let variant = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coverage_variant_report WHERE report=?1)",
+            [&id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        ensure!(!variant, "Variants report authored coverage only.");
         Ok(json!({"id":id,"studied":studied_coverage(&tx, &id)?}))
     })
     .await
@@ -351,6 +388,7 @@ pub async fn apply(
             return Ok(json!({"id":id,"command":input.command,"cards":count}));
         }
         let (scan,rev)=scan_metadata(&tx,&id)?;
+        ensure!(scan.variant.is_none(), "Variant coverage does not publish a Study order.");
         let (model,reach):(String,String)=tx.query_row(
             "SELECT v.model_id,i.reach FROM coverage_view v JOIN coverage_rank_input i USING(report_id) WHERE report_id=?1",
             [&id],|row| Ok((row.get(0)?,row.get(1)?)))?;
@@ -400,6 +438,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let db = Database::init(&directory.path().join("views.sqlite"))?;
         let scan = Scan {
+            variant: None,
+            dataset: None,
             repertoire: "fixture".into(),
             color: "white".into(),
             through: 10,
@@ -412,6 +452,7 @@ mod tests {
             model: ForecastModel::Maia3,
             gaps: (0..65)
                 .map(|index| Gap {
+                    variant_owned: false,
                     fen: index.to_string(),
                     moves: vec![],
                     probability: 0.01,
@@ -482,6 +523,8 @@ mod tests {
         let mut c = Database::init(&database)?;
         let start = chess::position("")?;
         let scan = Scan {
+            variant: None,
+            dataset: None,
             repertoire: catalog::save_opening(
                 &c,
                 &catalog::OpeningInput {

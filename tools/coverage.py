@@ -96,25 +96,34 @@ def forecast(data, predict, limit=3000):
     if start.fullmove_number > horizon or (start.fullmove_number == horizon and learner and not start.turn):
         raise ValueError("Choose a horizon that includes another move of yours")
     cards = {key(chess.Board(card["fen"])): card for card in data["cards"]}
+    shared = {key(chess.Board(fen)) for fen in data.get("shared", [])}
+    local = {key(chess.Board(fen)) for fen in data.get("local", [])}
     sequence = itertools.count()
-    pending = [(-1., next(sequence), (), ())]
+    pending = [(-1., next(sequence), (), (), data.get("variant_owned", False))]
     gaps, reach, completed = {}, {}, {}
     ended = conflict = 0.
     for _ in range(limit):
         if not pending:
             break
-        negative, _, line, path = heapq.heappop(pending)
+        negative, _, line, path, variant_owned = heapq.heappop(pending)
         board = start.copy()
         for move in line:
             board.push_uci(move)
+        position = key(board)
+        if position in shared:
+            variant_owned = False
+        elif position in local:
+            variant_owned = True
         mass = -negative
         if board.is_game_over():
             ended += mass
             continue
         if board.turn == learner:
-            card = cards.get(key(board))
+            card = cards.get(position)
             if card is None:
-                gap = gaps.setdefault(key(board), dict(fen=board.fen(), moves=line, probability=0.))
+                gap = gaps.setdefault((position, variant_owned), dict(fen=board.fen(), moves=line, probability=0.))
+                if variant_owned:
+                    gap["variant_owned"] = True
                 gap["probability"] += mass
                 continue
             if card["quarantined"] or len(card["answers"]) != 1:
@@ -136,7 +145,7 @@ def forecast(data, predict, limit=3000):
                 raise ValueError("Incomplete legal move distribution")
         for move, probability in choices.items():
             if probability > 0:
-                heapq.heappush(pending, (-mass * probability, next(sequence), (*line, move), path))
+                heapq.heappush(pending, (-mass * probability, next(sequence), (*line, move), path, variant_owned))
     return dict(gaps=sorted(gaps.values(), key=lambda gap: -gap["probability"]),
                 reach=reach, paths=list(completed.items()), ended=ended, conflict=conflict,
                 unresolved=conflict + sum(-entry[0] for entry in pending))

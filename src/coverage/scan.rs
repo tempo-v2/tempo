@@ -82,7 +82,18 @@ impl Lifetime {
 struct Snapshot {
     id: String,
     revision: i64,
+    variant_basis: Option<crate::opening_variants::Basis>,
     input: Option<Vec<u8>>,
+}
+
+fn check_dataset(scan: &Scan, actual: &str) -> Result<()> {
+    if scan.variant.is_some() {
+        ensure!(
+            scan.dataset.as_deref() == Some(actual),
+            crate::opening_variants::DatasetChanged
+        );
+    }
+    Ok(())
 }
 
 // Read one coherent identity. Only a cache miss needs the addressed cards.
@@ -92,14 +103,24 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
     let guard = life.clone();
     db.progress_handler(1000, Some(move || guard.check().is_err()));
     let tx = db.transaction()?;
+    let dataset = db::dataset(&tx)?;
+    check_dataset(scan, &dataset)?;
     catalog::existing_repertoire(&tx, &scan.repertoire, &scan.color)?;
     let revision = revision(&tx, &scan.repertoire)?;
-    let id = chess::id(&[
+    let variant_basis = scan
+        .variant
+        .as_ref()
+        .map(|id| crate::opening_variants::basis(&tx, &scan.repertoire, &scan.color, id))
+        .transpose()?;
+    let mut id = chess::id(&[
         CURRENT_MODEL,
-        &db::dataset(&tx)?,
+        &dataset,
         &revision.to_string(),
         &serde_json::to_string(scan)?,
     ]);
+    if let Some(basis) = &variant_basis {
+        id = chess::id(&["variant-coverage-v2", &id, &serde_json::to_string(basis)?]);
+    }
     let cached: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM coverage_report WHERE id=?1)",
         [&id],
@@ -109,35 +130,94 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
         return Ok(Snapshot {
             id,
             revision,
+            variant_basis,
             input: None,
         });
     }
     let mut input = serde_json::to_vec(scan)?;
-    input.pop(); // Extend the serialized scan object with its card array.
-    input.extend_from_slice(br#","cards":["#);
-    let mut query=tx.prepare("SELECT id,fen,answers,quarantined FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2")?;
-    let mut rows = query.query((&scan.repertoire, &scan.color))?;
-    while let Some(row) = rows.next()? {
-        life.check()?;
-        let card = json!({"id":row.get::<_,String>(0)?,"fen":row.get::<_,String>(1)?,
-            "answers":serde_json::from_str::<Vec<String>>(row.get_ref(2)?.as_str()?)?,"quarantined":row.get::<_,bool>(3)?});
-        let bytes = serde_json::to_vec(&card)?;
+    input.pop(); // Extend the serialized scan with the addressed worker input.
+    if let Some(variant) = &scan.variant {
+        let book =
+            crate::opening_variants::resolve(&tx, &scan.repertoire, &scan.color, variant, &|| {
+                life.check().is_err()
+            })?;
+        let starts_in_variant = match book.scope(&scan.route, &scan.color)? {
+            crate::opening_variants::Scope::Shared(_) => false,
+            crate::opening_variants::Scope::Variant(_) => true,
+            crate::opening_variants::Scope::Unowned => {
+                return Err(crate::opening_variants::UnownedScope.into());
+            }
+        };
+        let flags = if starts_in_variant {
+            br#","variant_owned":true,"cards":["#.as_slice()
+        } else {
+            br#","variant_owned":false,"cards":["#.as_slice()
+        };
+        input.extend_from_slice(flags);
+        for (position, reply) in &book.replies {
+            life.check()?;
+            append_card(
+                &mut input,
+                json!({"id":position,"fen":reply.fen,"answers":[reply.movement],
+                "quarantined":false}),
+            )?;
+        }
+        for position in &book.quarantined {
+            life.check()?;
+            if let Some(fen) = book.shared_fen(position) {
+                append_card(
+                    &mut input,
+                    json!({"id":position,"fen":fen,"answers":[],"quarantined":true}),
+                )?;
+            }
+        }
+        if input.last() == Some(&b',') {
+            input.pop();
+        }
+        input.extend_from_slice(br#"],"shared":"#);
+        let shared = serde_json::to_vec(&book.shared_fens().collect::<Vec<_>>())?;
+        let local = serde_json::to_vec(&book.local_fens().collect::<Vec<_>>())?;
+        let local_field = br#","local":"#;
         ensure!(
-            input.len() + bytes.len() + 2 <= BYTES,
+            input.len() + shared.len() + local_field.len() + local.len() < BYTES,
             ScanFailure::TooLarge
         );
-        input.extend_from_slice(&bytes);
-        input.push(b',');
+        input.extend(shared);
+        input.extend_from_slice(local_field);
+        input.extend(local);
+        input.push(b'}');
+    } else {
+        input.extend_from_slice(br#","cards":["#);
+        let mut query=tx.prepare("SELECT id,fen,answers,quarantined FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2")?;
+        let mut rows = query.query((&scan.repertoire, &scan.color))?;
+        while let Some(row) = rows.next()? {
+            life.check()?;
+            let card = json!({"id":row.get::<_,String>(0)?,"fen":row.get::<_,String>(1)?,
+                "answers":serde_json::from_str::<Vec<String>>(row.get_ref(2)?.as_str()?)?,"quarantined":row.get::<_,bool>(3)?});
+            append_card(&mut input, card)?;
+        }
+        if input.last() == Some(&b',') {
+            input.pop();
+        }
+        input.extend_from_slice(b"]}");
     }
-    if input.last() == Some(&b',') {
-        input.pop();
-    }
-    input.extend_from_slice(b"]}");
     Ok(Snapshot {
         id,
         revision,
+        variant_basis,
         input: Some(input),
     })
+}
+
+fn append_card(input: &mut Vec<u8>, card: serde_json::Value) -> Result<()> {
+    let bytes = serde_json::to_vec(&card)?;
+    ensure!(
+        input.len() + bytes.len() + 2 <= BYTES,
+        ScanFailure::TooLarge
+    );
+    input.extend_from_slice(&bytes);
+    input.push(b',');
+    Ok(())
 }
 
 async fn evaluate(mut command: Command, input: Vec<u8>, life: &Lifetime) -> Result<Vec<u8>> {
@@ -202,6 +282,7 @@ fn run(
     let Snapshot {
         id,
         revision: expected,
+        variant_basis,
         input,
     } = snapshot?;
     let Some(input) = input else { return Ok(id) };
@@ -231,10 +312,20 @@ fn run(
     let reply = writer.submit(false, move |c: &mut Connection| {
         life.check()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if scan.variant.is_some() {
+            check_dataset(&scan, &db::dataset(&tx)?)?;
+        }
         ensure!(
             revision(&tx, &scan.repertoire)? == expected,
             crate::catalog::Stale
         );
+        if let (Some(variant), Some(expected)) = (&scan.variant, &variant_basis) {
+            ensure!(
+                crate::opening_variants::basis(&tx, &scan.repertoire, &scan.color, variant)?
+                    == *expected,
+                crate::catalog::Stale
+            );
+        }
         let before = tx.total_changes();
         if tx.execute(
             "INSERT OR IGNORE INTO coverage_report VALUES(?1,?2,?3,?4,?5)",
@@ -248,10 +339,17 @@ fn run(
         )? != 0
         {
             projection.insert(&tx, &id)?;
-            tx.execute(
-                "INSERT INTO coverage_rank_input VALUES(?1,?2,?3)",
-                (&id, reach, card_count),
-            )?;
+            if let (Some(variant), Some(basis)) = (&scan.variant, &variant_basis) {
+                tx.execute(
+                    "INSERT INTO coverage_variant_report VALUES(?1,?2,?3,?4)",
+                    (&id, variant, basis.lines, basis.variant),
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO coverage_rank_input VALUES(?1,?2,?3)",
+                    (&id, reach, card_count),
+                )?;
+            }
         }
         ensure!(
             tx.total_changes() - before <= 128,
@@ -295,6 +393,435 @@ pub async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seed_local_gap(db: &Connection, id: &str, scan: &Scan, moves: &[String]) -> Result<()> {
+        let variant = scan.variant.as_deref().unwrap();
+        let basis = crate::opening_variants::basis(db, &scan.repertoire, &scan.color, variant)?;
+        let lead = chess::Route {
+            fen: scan.route.fen.clone(),
+            moves: scan.route.moves.iter().chain(moves).cloned().collect(),
+        };
+        let fen = chess::fen(&chess::board_at(&lead, lead.moves.len())?);
+        let forecast = serde_json::from_value::<Forecast>(json!({
+            "model":CURRENT_MODEL, "gaps":[{"fen":fen,"moves":moves,"probability":1.0,"variant_owned":true}],
+            "reach":{},"paths":[],"ended":0.,"conflict":0.,"unresolved":0.
+        }))?;
+        db.execute(
+            "INSERT INTO coverage_report VALUES(?1,?2,?3,?4,?5)",
+            (
+                id,
+                &scan.repertoire,
+                basis.replies,
+                serde_json::to_string(scan)?,
+                serde_json::to_string(&forecast)?,
+            ),
+        )?;
+        db.execute(
+            "INSERT INTO coverage_variant_report VALUES(?1,?2,?3,?4)",
+            (id, variant, basis.lines, basis.variant),
+        )?;
+        Projection::prepare(&forecast)?.insert(db, id)
+    }
+
+    #[tokio::test]
+    async fn variant_scan_and_gap_save_require_an_authored_route_witness() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("variant-ownership.sqlite");
+        let db = Database::init(&path)?;
+        let route = |pgn| Ok::<_, anyhow::Error>(chess::parse_gap_pgn(pgn)?.main);
+        let opening = catalog::OpeningInput {
+            name: "Italian".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: route("1. e4 e5 2. Nf3 Nc6 3. Bc4")?,
+        };
+        let base = catalog::save_opening(&db, &opening, None)?;
+        let dataset = db::dataset(&db)?;
+        let other_path = folder.path().join("another-dataset.sqlite");
+        let other = Database::init(&other_path)?;
+        let other_dataset = db::dataset(&other)?;
+        assert_ne!(dataset, other_dataset);
+        assert_eq!(catalog::save_opening(&other, &opening, None)?, base);
+        for db in [&db, &other] {
+            db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('variant',?1,'white','Variant')", [&base])?;
+        }
+
+        let (_owner, caller) = watch::channel(());
+        let (_service, shutdown) = watch::channel(false);
+        let life = Lifetime {
+            deadline: Instant::now() + Duration::from_secs(5),
+            caller,
+            shutdown,
+        };
+        let start = |pgn| -> Result<String> {
+            let route = route(pgn)?;
+            Ok(chess::fen(&chess::board_at(&route, route.moves.len())?))
+        };
+        let scan_from = |fen: String, move_: &str| Scan {
+            repertoire: base.clone(),
+            color: "white".into(),
+            variant: Some("variant".into()),
+            dataset: Some(dataset.clone()),
+            through: 6,
+            route: chess::Route {
+                fen,
+                moves: vec![move_.into()],
+            },
+        };
+        let draft = |report: &str, fen: &str, pgn: &str| {
+            json!({
+                "address":{"kind":"gap","report":report,"gap":0},
+                "pgn":format!(r#"[SetUp "1"]
+[FEN "{fen}"]
+
+{pgn}"#)
+            })
+        };
+
+        let mut pinned = scan_from(start("1. e4")?, "e7e5");
+        let original = snapshot(&path, &pinned, &life)?;
+        let worker_input: serde_json::Value = serde_json::from_slice(&original.input.unwrap())?;
+        assert!(worker_input.get("dataset").is_none());
+        assert!(
+            matches!(snapshot(&other_path, &pinned, &life), Err(error)
+                if error.is::<crate::opening_variants::DatasetChanged>()),
+            "A variant scan reached another dataset with the same repertoire and variant IDs"
+        );
+        pinned.dataset = Some(other_dataset);
+        let addressed = snapshot(&other_path, &pinned, &life)?;
+        assert_ne!(original.id, addressed.id);
+        pinned.dataset = None;
+        assert!(
+            matches!(snapshot(&other_path, &pinned, &life), Err(error)
+                if error.is::<crate::opening_variants::DatasetChanged>()),
+            "A variant scan accepted a missing dataset"
+        );
+
+        let flank = start("1. c4")?;
+        let unrelated = scan_from(flank.clone(), "e7e5");
+        let forecast = snapshot(&path, &unrelated, &life);
+        assert!(
+            matches!(forecast, Err(error) if error.is::<crate::opening_variants::UnownedScope>())
+        );
+        // An old report's owner flag cannot authorize an edit on its own.
+        seed_local_gap(&db, "unrelated", &unrelated, &[])?;
+        let rejected = crate::variant_authoring::preview(
+            path.clone(),
+            serde_json::from_value(draft("unrelated", &flank, "1... e5 2. Nc3"))?,
+        )
+        .await;
+        assert!(
+            matches!(rejected, Err(error) if error.0.is::<crate::opening_variants::UnownedScope>())
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM opening_variant_line", [], |row| row
+                .get::<_, usize>(
+                0
+            ))?,
+            0
+        );
+
+        crate::opening_variants::insert_line(
+            &db,
+            "variant",
+            &crate::opening_variants::Line {
+                route: route("1. e4 e5 2. Nf3 Nc6 3. Bb5")?,
+                start_at: 4,
+                replaces: true,
+            },
+        )?;
+        let ruy = start("1. e4 e5 2. Nf3 Nc6 3. Bb5")?;
+        let local = scan_from(ruy.clone(), "a7a6");
+        let forecast: serde_json::Value =
+            serde_json::from_slice(&snapshot(&path, &local, &life)?.input.unwrap())?;
+        assert_eq!(forecast["variant_owned"], true);
+        seed_local_gap(&db, "local", &local, &[])?;
+        let draft = draft("local", &ruy, "3... a6 4. Ba4");
+        let writer = crate::writer::Writer::start(db, None)?;
+        let Json(preview) =
+            crate::variant_authoring::preview(path.clone(), serde_json::from_value(draft.clone())?)
+                .await
+                .map_err(|error| error.0)?;
+        assert_eq!(preview["destination"], "variant");
+        let Json(accepted) = crate::variant_authoring::save(
+            path.clone(),
+            writer,
+            serde_json::from_value(
+                json!({"draft":draft,"command":preview["command"],"dataset":preview["dataset"]}),
+            )?,
+        )
+        .await
+        .map_err(|error| error.0)?;
+        assert_eq!(accepted["destination"], "variant");
+        let db = Database::read(&path)?;
+        let position = start("1. e4 e5 2. Nf3 Nc6")?;
+        let replacement = chess::position_id(&chess::position(&position)?);
+        // A save from the exact local FEN recovered an authored lead-in so
+        // removing the explicit replacement also finds its continuation.
+        assert_eq!(
+            crate::opening_variants::removal(&db, "variant", &replacement, "f1b5")?.len(),
+            2
+        );
+        shared_transposition_can_save_to_local_endpoint().await
+    }
+
+    async fn shared_transposition_can_save_to_local_endpoint() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("forecast-ownership.sqlite");
+        let db = Database::init(&path)?;
+        let route = |pgn| Ok::<_, anyhow::Error>(chess::parse_gap_pgn(pgn)?.main);
+        let opening = |pgn| {
+            Ok::<_, anyhow::Error>(catalog::OpeningInput {
+                name: "Base".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: route(pgn)?,
+            })
+        };
+        let base = catalog::save_opening(&db, &opening("1. Nf3 d5 2. g3")?, None)?;
+        catalog::save_opening(&db, &opening("1. Nf3 c5 2. c4")?, Some(&base))?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('variant',?1,'white','Variant')", [&base])?;
+        let local = route("1. Nf3 c5 2. g3 d5")?;
+        crate::opening_variants::insert_line(
+            &db,
+            "variant",
+            &crate::opening_variants::Line {
+                route: local.clone(),
+                start_at: 2,
+                replaces: true,
+            },
+        )?;
+        let scan = Scan {
+            repertoire: base,
+            color: "white".into(),
+            variant: Some("variant".into()),
+            dataset: Some(db::dataset(&db)?),
+            through: 3,
+            route: route("1. Nf3 d5 2. g3")?,
+        };
+        let (_owner, caller) = watch::channel(());
+        let (_service, shutdown) = watch::channel(false);
+        let life = Lifetime {
+            deadline: Instant::now() + Duration::from_secs(5),
+            caller,
+            shutdown,
+        };
+        let payload: serde_json::Value =
+            serde_json::from_slice(&snapshot(&path, &scan, &life)?.input.unwrap())?;
+        assert_eq!(payload["variant_owned"], false);
+        let positions = payload["local"].as_array().unwrap();
+        for ply in 2..=4 {
+            let fen = chess::fen(&chess::board_at(&local, ply)?);
+            // Includes the deliberate replacement, the following opponent
+            // position, and the endpoint without a saved learner response.
+            assert!(positions.contains(&json!(fen)));
+        }
+        let endpoint = chess::position_id(&chess::board_at(&local, 4)?);
+        assert!(
+            !payload["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|card| card["id"] == endpoint)
+        );
+
+        let moves = ["c7c5".into()];
+        seed_local_gap(&db, "transposed", &scan, &moves)?;
+        let writer = crate::writer::Writer::start(db, None)?;
+        let draft = json!({
+            "address":{"kind":"gap","report":"transposed","gap":0},
+            "pgn":"1. Nf3 d5 2. g3 c5 3. Bg2"
+        });
+        let Json(preview) =
+            crate::variant_authoring::preview(path.clone(), serde_json::from_value(draft.clone())?)
+                .await
+                .map_err(|error| error.0)?;
+        assert_eq!(preview["destination"], "variant");
+        let Json(receipt) = crate::variant_authoring::save(
+            path,
+            writer,
+            serde_json::from_value(json!({
+                "draft":draft,"command":preview["command"],"dataset":preview["dataset"]
+            }))?,
+        )
+        .await
+        .map_err(|error| error.0)?;
+        assert_eq!(receipt["destination"], "variant");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn variant_reentry_follows_changed_shared_coverage_without_restoring_discarded_moves()
+    -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("shared-reentry.sqlite");
+        let db = Database::init(&path)?;
+        let route = |pgn| Ok::<_, anyhow::Error>(chess::parse_gap_pgn(pgn)?.main);
+        let input = |pgn| {
+            Ok::<_, anyhow::Error>(catalog::OpeningInput {
+                name: "Base line".into(),
+                color: "white".into(),
+                route: route(pgn)?,
+                start_at: 0,
+            })
+        };
+        let base = catalog::save_opening(&db, &input("1. Nf3 d5 2. g3 c5 3. Bg2")?, None)?;
+        catalog::save_opening(&db, &input("1. Nf3 c5 2. c4 Nc6 3. Nc3")?, Some(&base))?;
+        for variant in ["new", "retained"] {
+            db.execute(
+                "INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white',?1)",
+                (variant, &base),
+            )?;
+        }
+        let pgn = "1. Nf3 c5 2. g3 d5 3. Bg2";
+        let old_route = route(pgn)?;
+        crate::opening_variants::insert_line(
+            &db,
+            "retained",
+            &crate::opening_variants::Line {
+                route: old_route.clone(),
+                start_at: 2,
+                replaces: true,
+            },
+        )?;
+        let dataset = db::dataset(&db)?;
+        let writer = crate::writer::Writer::start(db, None)?;
+        let draft = json!({
+            "address":{"kind":"override","base":base,"color":"white","variant":"new","ply":2},
+            "pgn":pgn
+        });
+        let Json(preview) =
+            crate::variant_authoring::preview(path.clone(), serde_json::from_value(draft.clone())?)
+                .await
+                .map_err(|error| error.0)?;
+        assert_eq!(preview["shared_reentry"], true);
+        let Json(accepted) = crate::variant_authoring::save(
+            path.clone(),
+            writer.clone(),
+            serde_json::from_value(
+                json!({"draft":draft,"command":preview["command"],"dataset":preview["dataset"]}),
+            )?,
+        )
+        .await
+        .map_err(|error| error.0)?;
+        assert_eq!(accepted["destination"], "variant");
+        let lead = route("1. Nf3 c5 2. g3 d5")?;
+        let position = chess::position_id(&chess::board_at(&lead, lead.moves.len())?);
+        let (_owner, caller) = watch::channel(());
+        let (_service, shutdown) = watch::channel(false);
+        let life = Lifetime {
+            deadline: Instant::now() + Duration::from_secs(5),
+            caller,
+            shutdown,
+        };
+        let forecast_input = |variant: &str| -> Result<(String, serde_json::Value)> {
+            let scan = Scan {
+                repertoire: base.clone(),
+                color: "white".into(),
+                variant: Some(variant.into()),
+                dataset: Some(dataset.clone()),
+                route: lead.clone(),
+                through: 6,
+            };
+            let snapshot = snapshot(&path, &scan, &life)?;
+            let request: serde_json::Value = serde_json::from_slice(&snapshot.input.unwrap())?;
+            let card = request["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["id"] == position)
+                .cloned()
+                .unwrap_or_default();
+            if !card.is_null() {
+                assert!(request["shared"].as_array().unwrap().contains(&card["fen"]));
+                assert!(!request["local"].as_array().unwrap().contains(&card["fen"]));
+            }
+            Ok((snapshot.id, card))
+        };
+        let stored = |variant: &str| -> Result<chess::Route> {
+            let db = Database::read(&path)?;
+            let encoded: String = db.query_row(
+                "SELECT route FROM opening_variant_line WHERE variant=?1",
+                [variant],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&encoded)?)
+        };
+        assert_eq!(stored("new")?, lead);
+        assert_eq!(stored("retained")?, old_route);
+        let retained_child = route("1. Nf3 c5 2. g3 d5 3. Bg2 Nc6 4. O-O")?;
+        let mut child_lead = retained_child.clone();
+        child_lead.moves.pop();
+        writer
+            .foreground(move |db| {
+                crate::opening_variants::insert_line(
+                    db,
+                    "retained",
+                    &crate::opening_variants::Line {
+                        route: retained_child,
+                        start_at: 6,
+                        replaces: false,
+                    },
+                )
+            })
+            .await?;
+        let scan = Scan {
+            repertoire: base.clone(),
+            color: "white".into(),
+            variant: Some("retained".into()),
+            dataset: Some(dataset.clone()),
+            route: child_lead,
+            through: 6,
+        };
+        let child_snapshot: serde_json::Value =
+            serde_json::from_slice(&snapshot(&path, &scan, &life)?.input.unwrap())?;
+        assert_eq!(child_snapshot["variant_owned"], false);
+        let mut before = Vec::new();
+        for variant in ["new", "retained"] {
+            let (report, card) = forecast_input(variant)?;
+            assert_eq!(card["answers"], json!(["f1g2"]));
+            before.push(report);
+        }
+
+        let changed = catalog::prepare_opening(&input("1. Nf3 d5 2. g3 c5 3. Bh3")?)?;
+        let edit_base = base.clone();
+        let edit_position = position.clone();
+        let shared = writer
+            .foreground(move |db| {
+                let tx = db.transaction()?;
+                let choices = [(edit_position, "f1h3".into())].into();
+                let plan = crate::opening_replacement::plan(
+                    &tx,
+                    &edit_base,
+                    "white",
+                    &choices,
+                    &[changed],
+                )?;
+                let lines = crate::db::interactive::opening_authoring::apply_replacement(
+                    &tx, &edit_base, &plan,
+                )?;
+                tx.commit()?;
+                Ok(lines)
+            })
+            .await?;
+        for (variant, previous_report) in ["new", "retained"].into_iter().zip(before) {
+            let (report, card) = forecast_input(variant)?;
+            assert_ne!(report, previous_report);
+            assert_eq!(card["answers"], json!(["f1h3"]));
+        }
+
+        writer
+            .foreground(move |db| {
+                for line in shared {
+                    crate::opening_catalog::archive_line(db, &line)?;
+                }
+                Ok(())
+            })
+            .await?;
+        assert!(forecast_input("new")?.1.is_null());
+        assert_eq!(stored("new")?, lead);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn the_parent_deadline_reaps_a_child_blocked_on_model_input() -> Result<()> {

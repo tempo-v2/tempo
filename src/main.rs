@@ -47,6 +47,8 @@ mod opening_rank;
 mod opening_replacement;
 mod opening_reply_edit;
 mod opening_reply_job;
+mod opening_variants;
+mod variant_authoring;
 mod optional_read;
 mod position_notes;
 mod private_web;
@@ -263,6 +265,20 @@ impl IntoResponse for ApiError {
                 }
             };
             return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
+        }
+        if self.0.is::<opening_variants::UnownedScope>() {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"code":"unowned_variant_scope","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
+        if self.0.is::<opening_variants::DatasetChanged>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"variant_dataset_changed","error":self.0.to_string()})),
+            )
+                .into_response();
         }
         if self.0.is::<catalog::Stale>() {
             return (
@@ -1748,6 +1764,12 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/study/answer", post(answer))
         .route("/api/study/opening-line", post(opening_line_command))
         .route("/api/coverage", post(http_analysis::start_coverage))
+        .route("/api/coverage/variants", post(http_analysis::create_variant))
+        .route("/api/coverage/variants/{base}/{color}", get(http_analysis::list_variants))
+        .route("/api/coverage/variants/{variant}", get(http_analysis::list_variant_replacements))
+        .route("/api/coverage/variants/preview", post(http_analysis::preview_variant).layer(DefaultBodyLimit::max(128 * 1024)))
+        .route("/api/coverage/variants/compare", post(http_analysis::compare_variant).layer(DefaultBodyLimit::max(128 * 1024)))
+        .route("/api/coverage/variants/save", post(http_analysis::save_variant).layer(DefaultBodyLimit::max(128 * 1024)))
         .route("/api/coverage/{id}", get(http_analysis::coverage_report))
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
         .route(

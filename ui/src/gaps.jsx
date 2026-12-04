@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { play, position } from "./board.jsx";
+import { VariantEditor, VariantPicker, VariantReplacements, useVariantChoices, useVariantSave } from "./opening_variants.jsx";
 import { GapReview } from "./gap_review.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
@@ -212,7 +213,14 @@ export function Gaps() {
       window.removeEventListener("storage", storageChanged);
     };
   }, []);
+  const [showOverride, setShowOverride] = useState(false);
+  const [variantEditRevision, setVariantEditRevision] = useState(0);
+  const variantSave = useVariantSave(accepted => {
+    setReload(value => value + 1);
+    if (accepted) setVariantEditRevision(value => value + 1);
+  });
   const [loadedReport,setReport] = useState(null);
+  const [reportDataset, setReportDataset] = useState(null);
   const [selectedGap, setSelectedGap] = useState(null);
   const [summary, setSummary] = useState(null);
   const [summaryRetry, setSummaryRetry] = useState(0);
@@ -276,7 +284,8 @@ export function Gaps() {
   }
   const requestedReport = reportOf(draft);
   const reportView = viewIdentity(draft);
-  const report = loadedReport?.id === requestedReport ? loadedReport : null;
+  const report = loadedReport && loadedReport.id === requestedReport
+    && (!loadedReport.scan.variant || (variantSave.dataset && reportDataset === variantSave.dataset)) ? loadedReport : null;
   const pendingSave = draft.pending?.draft.report === report?.id ? draft.pending : null;
   const gapIndex = pendingSave?.draft.gap ?? draft.index;
   const gap = report?.gaps[gapIndex] ??
@@ -316,16 +325,30 @@ export function Gaps() {
   const book = draft.book ? pagedSelection ?? addressed[draft.book] : picker.rows[0];
   const books = book && !pagedSelection && draft.book ? [book, ...picker.rows] : picker.rows;
   const reportBook = pagedHeading ?? addressed[headingKey];
+  const variantChoices = useVariantChoices(book, variantSave.dataset);
+  const selectedVariant = draft.variantDataset === variantSave.dataset
+    ? variantChoices.rows.find(row => row.id === draft.variant) : null;
+  const selectedId = selectedVariant?.id;
+  const canRetryReport = !report?.scan.variant || Boolean(
+    reportDataset === variantSave.dataset && book?.id === report.scan.repertoire && book?.color === report.scan.color
+    && variantChoices.rows.some(row => row.id === report.scan.variant),
+  );
+  useEffect(() => { setShowOverride(false); }, [variantChoices.scope, selectedId]);
+  useLayoutEffect(() => {
+    const active = scanOwner.current;
+    if (active?.dataset && active.dataset !== variantSave.dataset) active.controller.abort();
+  }, [variantSave.dataset]);
   useEffect(() => {
     if (!requestedReport || (requestedReport === report?.id && !reload)) return;
     const ctrl = new AbortController();
     api("coverage/" + requestedReport + "/gaps", undefined, ctrl.signal).then(result => {
       if (!ctrl.signal.aborted && reportOf(restore()) === requestedReport) {
         setReport(current => keepReportFreshness(result, current));
+        setReportDataset(variantSave.dataset);
       }
     }).catch(error => { if (!ctrl.signal.aborted) setError(error.message); });
     return () => ctrl.abort();
-  }, [reload, requestedReport]);
+  }, [reload, requestedReport, variantSave.dataset]);
   const needsGapPage = Boolean(report && gapIndex >= report.gaps.length && gapIndex < report.total);
   useEffect(() => {
     if (!needsGapPage) return;
@@ -352,13 +375,13 @@ export function Gaps() {
   }, [reload, requestedReport, reportView, gapIndex, needsGapPage]);
   const reportId = report?.id;
   useEffect(() => {
-    if (!reportId) return;
+    if (!reportId || report.scan.variant) return;
     const controller = new AbortController();
     api("coverage/" + reportId + "/studied", undefined, controller.signal)
       .then(value => { if (!controller.signal.aborted && value.id === reportId) setSummary(value); })
       .catch(() => { if (!controller.signal.aborted) setSummary({ id: reportId, unavailable: true }); });
     return () => controller.abort();
-  }, [reportId, reload, summaryRetry]);
+  }, [reportId, report?.scan.variant, reload, summaryRetry]);
   const currentSummary = summary?.id === reportId ? summary : null;
   async function run(fn, { command } = {}) {
     const task = command ? { command } : { view: viewIdentity(restore()) };
@@ -383,12 +406,24 @@ export function Gaps() {
     if (!mounted.current) return;
     scanOwner.current?.controller.abort();
     const controller = new AbortController();
-    scanOwner.current = { controller, view: viewIdentity(restore()) };
+    const { variant, ...baseRequest } = request;
+    delete baseRequest.dataset;
+    const confirmedVariant = variant && request.repertoire === book?.id && request.color === book?.color
+      && (variant === selectedId || (request === report?.scan && canRetryReport));
+    const dataset = confirmedVariant ? variantSave.dataset : undefined;
+    scanOwner.current = { controller, view: viewIdentity(restore()), dataset };
     const signal = controller.signal;
     const scanDraft = localStorage.getItem(storage);
     const acceptedSave = localStorage.getItem(acknowledgementKey("save"));
     const acceptedApply = localStorage.getItem(acknowledgementKey("apply"));
-    const {id}=await api("coverage",request,signal,{requireJson:true});
+    let id;
+    try {
+      ({ id } = await api("coverage", dataset ? { ...baseRequest, variant, dataset } : baseRequest,
+        signal, { requireJson: true }));
+    } catch (failure) {
+      if (failure.code === "variant_dataset_changed") variantSave.retryContext();
+      throw failure;
+    }
     const next=await api("coverage/"+id+"/gaps",undefined,signal);
     signal.throwIfAborted();
     if (localStorage.getItem(storage) !== scanDraft ||
@@ -400,6 +435,7 @@ export function Gaps() {
     setAppendState(null);
     setSelectedGap(null);
     setReport(current => keepReportFreshness(next, current));
+    setReportDataset(variantSave.dataset);
     clearPreview();
     if (reportId === id) setSummaryRetry(n => n + 1);
     setRequestedReview(null);
@@ -410,7 +446,7 @@ export function Gaps() {
     const game=new Chess();
     if(draft.line?.trim())game.loadPgn(draft.line);
     const history=game.history({verbose:true});
-    return {repertoire:book.id,color:book.color,through:Number(draft.through??10),
+    return {repertoire:book.id,color:book.color, ...(selectedId ? {variant:selectedId} : {}), through:Number(draft.through??10),
       route:{fen:history[0]?.before??game.fen(),moves:history.map(m=>m.lan)}};
   }
   function open(index) {
@@ -562,6 +598,7 @@ export function Gaps() {
   const isPending = command => command === draft.pending?.command || command === draft.applyCommand?.command;
   const busy = !!work && (work.command ? isPending(work.command) : work.view === viewIdentity(draft));
   const locked = busy || !!draft.pending || !!draft.applyCommand;
+  const variantSaveBlocked = variantSave.saving || !!variantSave.pending;
   const staged = gap && report ? stagedLead(report, gap, gapIndex, draft) : null;
   const edit={report:report?.id,gap:draft.index,pgn:draft.pgn??"",
     ...(stagedFor(report, gapIndex, draft) ? { anchor: "recorded_lead_in" } : {})};
@@ -657,35 +694,64 @@ export function Gaps() {
     gapHeading.current.scrollIntoView({ block: "start" });
   }, [reviewStart, hasGap]);
   return <section><h2>Repertoire gaps</h2>
-    <fieldset disabled={locked}><label>Repertoire <select value={book ? repertoireKey(book) : ""} onChange={e=>update({book:e.target.value})}>
+    <fieldset><label>Repertoire <select disabled={locked} value={book ? repertoireKey(book) : ""} onChange={e=>{setShowOverride(false);update({book:e.target.value,variant:"",variantDataset:null});}}>
       {!book && <option value="" disabled>Select a repertoire</option>}
       {books.map(b=><option key={repertoireKey(b)} value={repertoireKey(b)}>{b.example_line} ({b.color})</option>)}</select></label>
       {picker.error && <p role="alert">{picker.error.message}</p>}
-      {(picker.error || picker.more) && <button type="button" disabled={picker.busy}
+      {(picker.error || picker.more) && <button type="button" disabled={locked || picker.busy}
         onClick={() => picker.load(picker.error?.append ?? true)}>
         {picker.error ? "Retry loading repertoires" : "Load more repertoires"}
       </button>}
-      {pickerLookupFailed && <button type="button" onClick={() => setPickerLookupRetry(count => count + 1)}>
+      {pickerLookupFailed && <button type="button" disabled={locked} onClick={() => setPickerLookupRetry(count => count + 1)}>
         Retry saved repertoire lookup
       </button>}
-      <label>Starting line (PGN) <input placeholder="1. e4 e5 2. Nf3 Nc6 3. Bc4" value={draft.line??""} onChange={e=>update({line:e.target.value})}/></label>
-      <label>Through my move <input type="number" min="1" max="100" value={draft.through??10} onChange={e=>update({through:e.target.value})}/></label>
-      <button disabled={!book} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>
+      {book && <VariantPicker dataset={variantSave.dataset} retryContext={variantSave.retryContext} key={repertoireKey(book)} book={book} choices={variantChoices} variant={selectedId}
+        onSelect={variant => {setShowOverride(false);update({variant,variantDataset:variantSave.dataset});}} />}
+      {book && draft.variant && !selectedId && <p role="status">The saved variant is unavailable. Scans use the base repertoire.</p>}
+      {book && selectedId && <button type="button" onClick={() => setShowOverride(value => !value)}>
+        {showOverride ? "Close variant editor" : "Edit variant"}
+      </button>}
+      <label>Starting line (PGN) <input disabled={locked} placeholder="1. e4 e5 2. Nf3 Nc6 3. Bc4" value={draft.line??""} onChange={e=>update({line:e.target.value})}/></label>
+      <label>Through my move <input disabled={locked} type="number" min="1" max="100" value={draft.through??10} onChange={e=>update({through:e.target.value})}/></label>
+      <button disabled={locked || !book} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>
+    {showOverride && book && selectedId && <React.Fragment key={variantChoices.scope + ":" + selectedId + ":" + variantEditRevision}>
+      <VariantReplacements address={{ base:book.id,color:book.color,variant:selectedId }}
+        saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={variantSave.save} />
+      <VariantEditor override={{ base:book.id,color:book.color,variant:selectedId }} baseName={book.example_line}
+        variantName="variant" saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={variantSave.save} />
+    </React.Fragment>}
+    {variantSave.pending && <button type="button" disabled={variantSave.saving}
+      onClick={() => variantSave.save(variantSave.pending)}>Retry same variant save</button>}
+    {variantSave.notice && <p role="status">{variantSave.notice}</p>}
+    {variantSave.contextError && <><p role="status">Variant saves are unavailable. {variantSave.contextError}</p>
+      <button type="button" onClick={variantSave.retryContext}>Retry connecting variant saves</button>
+    </>}
     {busy && <p role="status">Working…</p>}{alert && <p role="alert">{alert}</p>}
     {error && (!report || !books.length) && <button disabled={busy} onClick={() => setReload(n => n + 1)}>Reload gaps</button>}{status && <p role="status">{status}</p>}
     {draft.applyCommand && <button disabled={busy} onClick={() => applyOrder(draft.applyCommand)}>Retry applying order</button>}
     {pendingSave && !gap && <button disabled={busy} onClick={() => save(pendingSave)}>Retry same save</button>}
     {draft.pending && !pendingSave && <button disabled={busy} onClick={() => setReload(n => n + 1)}>Load pending save</button>}
-    {report && <><h3>{reportBook?.example_line ?? "Repertoire"} · {report.scan.color}</h3>
+    {report && <><h3>{report.variant_name ?? reportBook?.example_line ?? "Repertoire"} · {report.scan.color}</h3>
       <p>From {notation(position(report.scan.route))||"the starting position"} through your move {report.scan.through} · {report.model}</p>
       <p>Authored {range(report.authored,report.unresolved)}
-        {coverageChange?.report === report.id && ` (from ${percent(coverageChange.previous)} before save)`} · Personally studied {currentSummary?.unavailable ? <button onClick={() => setSummaryRetry(n => n + 1)}>Retry summary</button> : currentSummary ? range(currentSummary.studied,report.unresolved) : "Loading…"}</p>
+        {coverageChange?.report === report.id && ` (from ${percent(coverageChange.previous)} before save)`} {!report.scan.variant && <>· Personally studied {currentSummary?.unavailable ? <button onClick={() => setSummaryRetry(n => n + 1)}>Retry summary</button> : currentSummary ? range(currentSummary.studied,report.unresolved) : "Loading…"}</>}</p>
       <p>Ended early {percent(report.ended)} · Unresolved {percent(report.unresolved)} (conflicting replies {percent(report.conflict)})</p>
-      {report.model_superseded && <p>Rescan with the current model before applying this order to due opening reviews.</p>}
-      {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
-      <button disabled={blocked||report.model_superseded} onClick={()=>applyOrder({ report: report.id, command: crypto.randomUUID() })}>Apply to opening order for due reviews</button>
+      {report.model_superseded && !report.scan.variant && <p>Rescan with the current model before applying this order to due opening reviews.</p>}
+      {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked || !canRetryReport} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
+      {!report.scan.variant && <button disabled={blocked||report.model_superseded} onClick={()=>applyOrder({ report: report.id, command: crypto.randomUUID() })}>Apply to opening order for due reviews</button>}
       {report.gaps.length>0 && <button disabled={blockedSelection} onClick={()=>open(0)}>Work on next gap</button>}
-      {gap && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>
+      {gap && report.scan.variant && <section>
+        <h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3>
+        <p>{lead(report,gap).text}</p>
+        <a href={lead(report,gap).url} target="_blank" rel="noreferrer">Open line in Lichess</a>
+        {selectedId === report.scan.variant && book?.id === report.scan.repertoire && book?.color === report.scan.color
+          ? <VariantEditor key={report.id + ":" + gapIndex} gap={{report:report.id,gap:gapIndex}}
+            initial={lead(report,gap).pgn.replace(/\*\s*$/, "").trimEnd()} disabled={report.stale} saveBlocked={variantSaveBlocked}
+            baseName={reportBook?.example_line ?? "base repertoire"} variantName={report.variant_name ?? "variant"}
+            dataset={variantSave.dataset} save={variantSave.save} />
+          : <p role="status">Select this variant to edit the gap.</p>}
+      </section>}
+      {gap && !report.scan.variant && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>
         {!saved && <GapReview
           key={JSON.stringify([viewIdentity(draft), gapIndex])}
           report={report.id} index={gapIndex} fen={gap.fen} color={report.scan.color}

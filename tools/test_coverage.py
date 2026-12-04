@@ -36,6 +36,88 @@ class CoverageTest(unittest.TestCase):
         bounded = forecast(data, predict, limit=4)
         self.assertAlmostEqual(sum(m for _, m in bounded["paths"]) + bounded["unresolved"], 1.)
 
+    def test_variant_forecast_keeps_shared_philidor_and_finds_ruy_gap(self):
+        root = chess.Board()
+
+        def reply(san, answer):
+            board = root.copy()
+            for move in san.split():
+                board.push_san(move)
+            return dict(fen=board.fen(), id=answer, answers=[answer], quarantined=False)
+
+        cards = [
+            reply("", "e2e4"), reply("e4 e5", "g1f3"),
+            reply("e4 e5 Nf3 d6", "d2d4"),
+            reply("e4 e5 Nf3 Nc6", "f1b5")
+        ]
+        data = dict(route=dict(fen=root.fen(), moves=[]), color="white",
+                    through=3, cards=cards, local=[cards[-1]["fen"]])
+        def predict(board):
+            moves = dict.fromkeys((move.uci() for move in board.legal_moves), 0.)
+            if len(board.move_stack) == 1:
+                moves["e7e5"] = 1.
+            else:
+                moves.update(d7d6=.4, b8c6=.6)
+            return moves
+
+        result = forecast(data, predict)
+        self.assertEqual(result["gaps"], [])
+        self.assertEqual(result["reach"]["d2d4"], .4)
+        self.assertEqual(result["reach"]["f1b5"], .6)
+        data["through"] = 4
+        def through_four(board):
+            if len(board.move_stack) < 5:
+                return predict(board)
+            moves = dict.fromkeys((move.uci() for move in board.legal_moves), 0.)
+            moves["a7a6" if board.piece_at(chess.B5) else "e5d4"] = 1.
+            return moves
+        result = forecast(data, through_four)
+        self.assertEqual(
+            {tuple(gap["moves"]): gap.get("variant_owned", False) for gap in result["gaps"]},
+            {
+                ("e2e4","e7e5","g1f3","b8c6","f1b5","a7a6"): True,
+                ("e2e4","e7e5","g1f3","d7d6","d2d4","e5d4"): False,
+            },
+        )
+
+    def test_transposition_from_shared_to_local_endpoint(self):
+        root = chess.Board()
+
+        def position(sans):
+            board = root.copy()
+            for move in sans.split():
+                board.push_san(move)
+            return board
+
+        shared = position("Nf3 d5 g3")
+        endpoint = position("Nf3 c5 g3 d5")
+        data = dict(
+            route=dict(fen=root.fen(), moves=["g1f3", "d7d5", "g2g3"]),
+            color="white", through=3, cards=[],
+            shared=[shared.fen()], local=[endpoint.fen()],
+        )
+
+        def reply_from(start, reply):
+            def predict(board):
+                self.assertEqual(key(board), key(start))
+                return {move.uci(): float(move.uci() == reply) for move in board.legal_moves}
+            return predict
+
+        gap, = forecast(data, reply_from(shared, "c7c5"))["gaps"]
+        self.assertEqual(tuple(gap["moves"]), ("c7c5",))
+        self.assertEqual(key(chess.Board(gap["fen"])), key(endpoint))
+        self.assertTrue(gap.get("variant_owned", False))
+
+        # The reverse traversal enters shared coverage even if both indexes
+        # contain its endpoint.
+        local = position("Nf3 c5 g3")
+        data["route"]["moves"] = ["g1f3", "c7c5", "g2g3"]
+        data["shared"] = [endpoint.fen()]
+        data["local"].append(local.fen())
+        gap, = forecast(data, reply_from(local, "d7d5"))["gaps"]
+        self.assertEqual(tuple(gap["moves"]), ("d7d5",))
+        self.assertFalse(gap.get("variant_owned", False))
+
     def test_prediction_history_distinguishes_transpositions(self):
         def play(moves):
             board = chess.Board()

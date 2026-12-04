@@ -31,6 +31,11 @@ execute and pass:
   real Games page in a local DOM fixture to check archive requests and rendering
   during Runner progress and malformed or unavailable status. It uses the locked
   UI dev dependencies and runs without launching a browser.
+- Coverage forecast fixtures run with the locked chess-only Python tools project.
+  Use `uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py`
+  to run them directly. They check ownership of shared and variant gaps with
+  deterministic opponent replies. They require neither Maia weights nor a
+  running worker.
 - Shutdown reports a claimed commit failure after its caller disconnects.
 
 Use `cargo test --locked --bin tempo NAME -- --exact` for another addressed

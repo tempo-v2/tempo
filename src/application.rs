@@ -1507,6 +1507,12 @@ impl StudyPuzzleMove {
     }
 }
 
+owned_operation!(ListVariantReplacements { database: PathBuf }, crate::opening_variants::list_replacements, (variant: String) -> ViewResult);
+owned_operation!(ListOpeningVariants { database: PathBuf }, crate::opening_variants::load, (base: String, color: String) -> ViewResult);
+owned_operation!(CreateOpeningVariant { writer: writer::Writer }, crate::opening_variants::create, (input: crate::opening_variants::Create) -> ApiResult);
+owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_authoring::preview, (input: crate::variant_authoring::Draft) -> ApiResult);
+owned_operation!(CompareVariantEdit { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::variant_authoring::compare, (input: crate::variant_authoring::Compare) -> ApiResult);
+owned_operation!(SaveVariantEdit { database: PathBuf, writer: writer::Writer }, crate::variant_authoring::save, (input: crate::variant_authoring::Save) -> ApiResult);
 owned_operation!(CoverageReport { database: PathBuf }, crate::coverage::read, (id: String, page: crate::coverage::Page) -> ViewResult);
 owned_operation!(CoverageGaps { database: PathBuf }, crate::coverage::gaps, (id: String, page: crate::coverage::Page) -> ViewResult);
 owned_operation!(CoverageStudied { database: PathBuf }, crate::coverage::studied, (id: String) -> ViewResult);

@@ -4,7 +4,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 64;
+pub(crate) const SCHEMA: i32 = 65;
+const OPENING_VARIANTS: &str = include_str!("opening_variants.sql");
 const OPENING_DUE_PROJECTION: &str = include_str!("opening_due_projection.sql");
 const AUTHORED_PREFIX_ORDER: &str = include_str!("authored_prefix_order.sql");
 const STUDY_CARD_ACTIONS: &str = include_str!("study_card_actions.sql");
@@ -273,6 +274,9 @@ impl Database {
         if version >= 64 {
             db.execute_batch(include_str!("fork_payoff_recheck.sql"))?;
         }
+        if version >= 65 {
+            db.execute_batch(OPENING_VARIANTS)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -477,7 +481,10 @@ impl Database {
             if version < 63 {
                 upgrade_game_mates(&tx)?;
             }
-            crate::capture_publication::hold_retained_forks(&tx)?;
+            if version < 64 {
+                crate::capture_publication::hold_retained_forks(&tx)?;
+            }
+            tx.execute_batch(OPENING_VARIANTS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -575,6 +582,7 @@ impl Database {
         crate::capture_publication::upgrade_game_tactic_feedback(&tx)?;
         upgrade_game_mates(&tx)?;
         crate::capture_publication::hold_retained_forks(&tx)?;
+        tx.execute_batch(OPENING_VARIANTS)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

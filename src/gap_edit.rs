@@ -50,6 +50,7 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
     );
     let command = chess::id(&["gap-save-v1", &serde_json::to_string(&draft)?]);
     let (scan, revision, gap) = coverage::selected(c, &draft.report, draft.gap)?;
+    ensure!(scan.variant.is_none(), "Use the destination shown by the variant editor.");
     let target = chess::position_id(&chess::position(&gap.fen)?);
     let prefix = draft
         .anchor

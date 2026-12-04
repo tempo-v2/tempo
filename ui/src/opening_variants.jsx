@@ -1,0 +1,501 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Chess } from "chess.js";
+import { api, readView, visibleRead } from "./api.js";
+
+const pendingKey = "tempo-lean-variant-save-v1";
+const journalChanged = pendingKey + ".changed";
+const savedNotice = "Saved. Run a new scan to see the updated coverage.";
+
+function stored(key) {
+  try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
+}
+
+function sameAddress(expected, actual) {
+  return expected && actual && typeof actual === "object"
+    && Object.keys(expected).length === Object.keys(actual).length
+    && Object.entries(expected).every(([key, value]) => actual[key] === value);
+}
+
+function addressedOutcome(reply, draft) {
+  if (!reply || !sameAddress(draft.address, reply.address)
+      || ![reply.command, reply.dataset, reply.draft].every(value => typeof value === "string" && value.length)
+      || !["base", "variant"].includes(reply.destination)) return null;
+  const { command, dataset, address, draft: draftId, destination } = reply;
+  return { command, dataset, address, draft: draftId, destination };
+}
+
+function matchesOutcome(reply, payload) {
+  if (!payload?.draft?.address) return false;
+  const outcome = addressedOutcome(reply, payload.draft);
+  const expected = payload.expected;
+  return outcome && expected && outcome.command === payload.command
+    && outcome.dataset === expected.dataset && outcome.draft === expected.draft
+    && outcome.destination === expected.destination && sameAddress(expected.address, outcome.address);
+}
+
+function journalFor(dataset) {
+  const key = pendingKey + ":" + encodeURIComponent(dataset);
+  const acceptedKey = key + ".accepted";
+  const accepted = stored(acceptedKey);
+  const saved = accepted?.dataset === dataset ? accepted : null;
+  const candidate = stored(key);
+  const pending = candidate?.expected?.dataset === dataset && !matchesOutcome(saved, candidate) ? candidate : null;
+  return { dataset, key, acceptedKey, saved, pending };
+}
+
+export function useVariantSave(onSaved) {
+  const [journal, setJournal] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState(null);
+  const [contextError, setContextError] = useState("");
+  const [generation, refresh] = useState(0);
+  const active = useRef(null);
+  const sending = useRef(false);
+  const callback = useRef(onSaved);
+  const observed = useRef(null);
+  useEffect(() => { callback.current = onSaved; }, [onSaved]);
+
+  useEffect(() => {
+    function invalidate() {
+      active.current = null;
+      setJournal(null);
+    }
+    function hide() {
+      if (document.hidden) invalidate();
+    }
+    document.addEventListener("visibilitychange", hide);
+    const stop = visibleRead(async signal => {
+      invalidate();
+      setContextError("");
+      try {
+        const { dataset } = await readView("context", signal);
+        if (typeof dataset !== "string" || !dataset) throw new Error("Tempo dataset was unavailable.");
+        const next = journalFor(dataset);
+        observed.current = next.saved?.command;
+        active.current = dataset;
+        setJournal(next);
+      } catch (error) {
+        if (!signal.aborted) setContextError(error.message);
+      }
+    }, undefined, { refreshOnReturn: true });
+    return () => {
+      stop();
+      active.current = null;
+      document.removeEventListener("visibilitychange", hide);
+    };
+  }, [generation]);
+
+  useEffect(() => {
+    function sync() {
+      if (!active.current) return;
+      const next = journalFor(active.current);
+      setJournal(next);
+      const command = next.saved?.command;
+      if (command && command !== observed.current) {
+        observed.current = command;
+        setFailure(null);
+        callback.current(true);
+      }
+    }
+    const syncStorage = event => {
+      if (!active.current) return;
+      const { key, acceptedKey } = journalFor(active.current);
+      if (event.key === key || event.key === acceptedKey || event.key === null) sync();
+    };
+    window.addEventListener("storage", syncStorage);
+    window.addEventListener(journalChanged, sync);
+    return () => {
+      window.removeEventListener("storage", syncStorage);
+      window.removeEventListener(journalChanged, sync);
+    };
+  }, []);
+
+  function retryContext() {
+    active.current = null;
+    setJournal(null);
+    refresh(value => value + 1);
+  }
+
+  async function save(payload) {
+    const dataset = payload.expected?.dataset;
+    if (!dataset || dataset !== active.current || sending.current) return;
+    const { key, acceptedKey } = journalFor(dataset);
+    sending.current = true;
+    setSaving(true);
+    setFailure(null);
+    try {
+      await navigator.locks.request(key, async () => {
+        if (dataset !== active.current) return;
+        const { pending, saved } = journalFor(dataset);
+        if (matchesOutcome(saved, payload)) return;
+        if (pending && pending.command !== payload.command) throw new Error("Retry the pending save first.");
+        const command = pending ?? payload;
+        localStorage.setItem(key, JSON.stringify(command));
+        window.dispatchEvent(new window.Event(journalChanged));
+        try {
+          const { draft, command: id } = command;
+          const reply = await api("coverage/variants/save", { draft, command: id, dataset }, undefined, { requireJson: true });
+          if (!matchesOutcome(reply, command)) throw new Error("Retry this save to confirm the result.");
+          localStorage.setItem(acceptedKey, JSON.stringify(addressedOutcome(reply, draft)));
+        } catch (error) {
+          if (error.code === "variant_dataset_changed") {
+            if (dataset === active.current) retryContext();
+          } else if (error.code === "stale_gap" || [400, 413, 422].includes(error.status)) {
+            localStorage.removeItem(key);
+            window.dispatchEvent(new window.Event(journalChanged));
+            if (dataset === active.current) onSaved(false);
+          }
+          throw error;
+        }
+        try {
+          localStorage.removeItem(key);
+        } finally {
+          // The accepted outcome still owns the command if local cleanup fails.
+          window.dispatchEvent(new window.Event(journalChanged));
+        }
+      });
+    } catch (error) {
+      if (dataset === active.current && !matchesOutcome(journalFor(dataset).saved, payload)) {
+        setFailure({ dataset, message: error.message });
+      }
+    } finally {
+      sending.current = false;
+      setSaving(false);
+    }
+  }
+
+  const dataset = journal?.dataset;
+  const pending = journal?.pending ?? null;
+  const notice = failure?.dataset === dataset ? failure?.message : (!pending && journal?.saved ? savedNotice : null);
+  return { dataset, pending, saving, notice, save, contextError, retryContext };
+}
+
+export function useVariantChoices(book, dataset) {
+  const scope = book && dataset ? JSON.stringify([dataset, book.id, book.color]) : null;
+  const [listing, setListing] = useState(null);
+  const [generation, reload] = useState(0);
+  const epoch = useRef(0);
+  const current = listing?.scope === scope ? listing : null;
+
+  useEffect(() => {
+    if (!scope) return;
+    return visibleRead(async signal => {
+      const revision = epoch.current;
+      try {
+        const path = "coverage/variants/" + encodeURIComponent(book.id) + "/" + book.color;
+        const reply = await readView(path, signal);
+        if (reply?.dataset !== dataset || !Array.isArray(reply.variants)
+            || reply.variants.some(row => typeof row?.id !== "string" || !row.id || typeof row.name !== "string")) {
+          throw new Error("Coverage variants no longer match this dataset.");
+        }
+        if (!signal.aborted && revision === epoch.current) setListing({ scope, rows: reply.variants });
+      } catch (error) {
+        if (!signal.aborted && revision === epoch.current) setListing({ scope, rows: [], error: error.message });
+      }
+    }, undefined, { refreshOnReturn: true });
+  }, [scope, generation]);
+
+  function refresh() {
+    reload(value => value + 1);
+  }
+
+  function include(row) {
+    epoch.current++;
+    setListing(prior => ({
+      scope,
+      rows: [...(prior?.scope === scope ? prior.rows.filter(item => item.id !== row.id) : []), row],
+    }));
+    refresh();
+  }
+
+  return { scope, rows: current?.rows ?? [], error: current?.error, refresh, include };
+}
+
+export function VariantPicker({ book, variant, onSelect, disabled, dataset, retryContext, choices }) {
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(false);
+  const activeScope = useRef(null);
+  useLayoutEffect(() => {
+    activeScope.current = choices.scope;
+    setError("");
+    return () => { activeScope.current = null; };
+  }, [choices.scope]);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+
+  async function create() {
+    if (!choices.scope || choices.scope !== activeScope.current || !name.trim() || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const created = await api("coverage/variants", {
+        base: book.id, color: book.color, name, dataset,
+      }, undefined, { requireJson: true });
+      if (choices.scope !== activeScope.current) return;
+      if (created?.dataset !== dataset || typeof created.id !== "string" || !created.id || typeof created.name !== "string") {
+        throw new Error("Create acknowledgement was incomplete. Reload variants.");
+      }
+      choices.include(created);
+      setName("");
+      onSelect(created.id);
+    } catch (error) {
+      if (choices.scope !== activeScope.current) return;
+      if (error.code === "variant_dataset_changed") retryContext();
+      else setError(error.message);
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  const failure = error || choices.error;
+  return <fieldset disabled={disabled || busy}>
+    <label>Coverage version <select value={variant || ""} onChange={event => onSelect(event.target.value)}>
+      <option value="">Base repertoire</option>
+      {choices.rows.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+    </select></label>
+    <label>New variant name <input maxLength={160} value={name} onInput={event => setName(event.target.value)} /></label>
+    <button type="button" disabled={!dataset || !name.trim()} onClick={create}>Create linked variant</button>
+    {failure && <><p role="alert">{failure}</p><button type="button" onClick={() => { setError(""); choices.refresh(); }}>Reload variants</button></>}
+  </fieldset>;
+}
+
+function plyOptions(pgn, color) {
+  try {
+    const chess = new Chess();
+    chess.loadPgn(pgn);
+    return chess.history({ verbose: true }).flatMap((move, ply) => move.color === color[0]
+      ? [{ ply, label: move.before.split(" ")[5] + (move.color === "w" ? ". " : "... ") + move.san }]
+      : []);
+  } catch {
+    return [];
+  }
+}
+
+function evaluation(score) {
+  if (score.kind === "mate") return `${score.winner === "white" ? "White" : "Black"} mates in ${score.moves}`;
+  return (score.white > 0 ? "+" : "") + (score.white / 100).toFixed(2);
+}
+
+export function VariantEditor({ override, gap, initial = "", disabled, dataset, save, saveBlocked, baseName, variantName }) {
+  const [pgn, setPgn] = useState(initial);
+  const [ply, setPly] = useState("");
+  const [preview, setPreview] = useState(null);
+  const [comparison, setComparison] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const previewRequest = useRef(null);
+  const comparisonRequest = useRef(null);
+  const lastDataset = useRef(dataset);
+  useEffect(() => () => {
+    previewRequest.current?.abort();
+    comparisonRequest.current?.abort();
+  }, []);
+
+  const choices = override ? plyOptions(pgn, override.color) : [];
+  const address = override ? { kind: "override", ...override, ply: Number(ply) } : { kind: "gap", ...gap };
+  const draft = { address, pgn };
+  const valid = pgn.trim() && (!override || choices.some(choice => String(choice.ply) === ply));
+
+  function clearComparison() {
+    comparisonRequest.current?.abort();
+    comparisonRequest.current = null;
+    setComparison(null);
+  }
+
+  const previewDataset = preview?.expected.dataset;
+  const comparisonBlocked = Boolean(dataset && dataset !== previewDataset);
+  useLayoutEffect(() => {
+    if (lastDataset.current !== dataset && (lastDataset.current || comparisonBlocked)) clearComparison();
+    lastDataset.current = dataset;
+  }, [dataset, comparisonBlocked]);
+
+  async function readPreview() {
+    clearComparison();
+    previewRequest.current?.abort();
+    const controller = new AbortController();
+    previewRequest.current = controller;
+    setBusy(true);
+    setPreview(null);
+    setError("");
+    try {
+      const preview = await api("coverage/variants/preview", draft, controller.signal, { requireJson: true });
+      const expected = addressedOutcome(preview, draft);
+      if (!expected) throw new Error("Preview was incomplete. Try again.");
+      setPreview({ ...preview, expected });
+    } catch (error) {
+      if (!controller.signal.aborted) setError(error.message);
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  async function compare() {
+    if (!preview?.comparison || comparisonBlocked || comparisonRequest.current) return;
+    const { command, dataset } = preview.expected;
+    const controller = new AbortController();
+    comparisonRequest.current = controller;
+    setComparison({ pending: true });
+    try {
+      const result = await api("coverage/variants/compare", { draft, command, dataset }, controller.signal, { requireJson: true });
+      if (comparisonRequest.current !== controller) return;
+      if (result?.command !== command || result.dataset !== dataset) {
+        throw new Error("Comparison no longer matches this preview. Try Preview again.");
+      }
+      setComparison(result);
+    } catch (error) {
+      if (!controller.signal.aborted) setComparison({ error: error.message });
+    } finally {
+      if (comparisonRequest.current === controller) comparisonRequest.current = null;
+    }
+  }
+
+  function change(action) {
+    setPreview(null);
+    clearComparison();
+    setError("");
+    action();
+  }
+
+  const selectedName = preview?.variant_name ?? variantName;
+  const destination = preview?.destination === "base" ? baseName : selectedName;
+  const engine = comparison?.evaluation;
+  return <fieldset disabled={disabled || busy}>
+    <legend>{override ? "Add a replacement move" : "Fill this gap"}</legend>
+    <label>{override ? "PGN with the alternate move" : "Continue this PGN"} <textarea maxLength={16384} value={pgn}
+      onChange={event => change(() => setPgn(event.target.value))} /></label>
+    {override && <label>First move to replace <select value={ply} onChange={event => change(() => setPly(event.target.value))}>
+      <option value="">Select your alternate move</option>
+      {choices.map(choice => <option key={choice.ply} value={choice.ply}>{choice.label}</option>)}
+    </select></label>}
+    <button type="button" disabled={!valid} onClick={readPreview}>Preview</button>
+    {preview?.moves && <p>{baseName} plays {preview.moves[0]}. {selectedName} plays {preview.moves[1]}.</p>}
+    {preview?.shared_reentry === true && <p>Tempo saves this line up to where it rejoins the base repertoire, then uses the shared continuation.</p>}
+    {preview?.comparison && <button type="button" disabled={comparisonBlocked || comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
+    {comparison?.pending && <p role="status">Comparing with Stockfish…</p>}
+    {comparison?.error && <p role="status">{comparison.error}</p>}
+    {preview && <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => { clearComparison(); save({ draft, command: preview.command, expected: preview.expected }); }}>
+      Save to {destination}{preview.destination === "base" ? " · shared by its variants" : ""}
+    </button>}
+    {engine && (engine.status === "evaluated"
+      ? <ul>{engine.lines.map(line => <li key={line.first_move}>
+          {comparison.notation[line.first_move] ?? line.first_move} · {evaluation(line.score)} · {line.variation.join(" ")}
+        </li>)}</ul>
+      : <p role="status">{engine.status === "busy" ? "Stockfish is busy." : "Stockfish is unavailable."}</p>)}
+    {error && <p role="alert">{error}</p>}
+  </fieldset>;
+}
+
+export function VariantReplacements({ address, disabled, dataset, save, saveBlocked }) {
+  const [listing, setListing] = useState(null);
+  const [confirmation, setConfirmation] = useState(null);
+  const [error, setError] = useState("");
+  const [listError, setListError] = useState("");
+  const [generation, refresh] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const request = useRef(null);
+  const scope = JSON.stringify([dataset, address.base, address.color, address.variant]);
+  const rows = listing?.scope === scope ? listing.rows : [];
+  const preview = confirmation?.scope === scope ? confirmation : null;
+
+  function clearView() {
+    request.current?.abort();
+    request.current = null;
+    setListing(null);
+    setConfirmation(null);
+    setBusy(false);
+    setError("");
+    setListError("");
+  }
+
+  useLayoutEffect(() => {
+    const hide = () => { if (document.hidden) clearView(); };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      request.current?.abort();
+      document.removeEventListener("visibilitychange", hide);
+    };
+  }, [scope]);
+
+  useEffect(() => {
+    if (!dataset) {
+      clearView();
+      return;
+    }
+    return visibleRead(async signal => {
+      clearView();
+      try {
+        const result = await readView("coverage/variants/" + encodeURIComponent(address.variant), signal);
+        if (result?.dataset !== dataset || !Array.isArray(result.replacements)
+            || result.replacements.some(row => typeof row?.position !== "string" || !row.position || typeof row.movement !== "string"
+              || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(row.alternate ?? ""))) {
+          throw new Error("Saved replacement moves no longer match this dataset.");
+        }
+        if (!signal.aborted) setListing({ scope, rows: result.replacements });
+      } catch (error) {
+        if (!signal.aborted) setListError(error.message);
+      }
+    }, undefined, { refreshOnReturn: true });
+  }, [scope, generation]);
+
+  async function previewRemoval(row) {
+    if (!dataset || listing?.scope !== scope || !rows.includes(row)) return;
+    const controller = new AbortController();
+    request.current?.abort();
+    request.current = controller;
+    setBusy(true);
+    setError("");
+    setConfirmation(null);
+    try {
+      const draft = {
+        address: { kind: "remove", ...address, dataset, position: row.position, alternate: row.alternate },
+        pgn: "",
+      };
+      const result = await api("coverage/variants/preview", draft, controller.signal, { requireJson: true });
+      const expected = addressedOutcome(result, draft);
+      if (!expected || expected.dataset !== dataset || !Number.isSafeInteger(result.removes) || result.removes < 0) {
+        throw new Error("Removal preview no longer matches this replacement. Try again.");
+      }
+      if (request.current === controller) {
+        setConfirmation({ scope, draft, command: result.command, removes: result.removes, expected, movement: row.movement });
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error.code === "stale_gap" || error.code === "variant_dataset_changed") {
+        setListing(null);
+        setListError(error.message);
+      } else {
+        setError(error.message);
+      }
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  function notation(route, ply) {
+    try {
+      const game = new Chess(route.fen);
+      for (const move of route.moves.slice(0, ply + 1)) game.move(move);
+      return game.history().join(" ");
+    } catch {
+      return "";
+    }
+  }
+
+  return <fieldset disabled={disabled || busy}>
+    <legend>Saved replacement moves</legend>
+    {rows.length > 0 && <ul>{rows.map(row => <li key={row.position}>
+      {notation(row.route, row.ply) || row.movement} <button type="button"
+        onClick={() => previewRemoval(row)}>Review removal</button>
+    </li>)}</ul>}
+    {preview && <>
+      <p>Remove {preview.movement} and {preview.removes} saved variant {preview.removes === 1 ? "line" : "lines"}?</p>
+      <button type="button" onClick={() => setConfirmation(null)}>Cancel</button>
+      <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => save({ draft: preview.draft, command: preview.command, expected: preview.expected })}>Confirm removal</button>
+    </>}
+    {error && <p role="alert">{error}</p>}
+    {listError && <><p role="alert">{listError}</p>
+      <button type="button" onClick={() => refresh(value => value + 1)}>Retry saved replacement moves</button>
+    </>}
+  </fieldset>;
+}

@@ -582,9 +582,9 @@ pub fn game_review_revision(db: &Connection, repertoire: &str, color: &str) -> R
     )?)
 }
 
-/// Visit the current canonical lines of one selected repertoire for Games.
+/// Visit the current canonical lines of one selected repertoire.
 /// False means the scan could not cover the whole repertoire within its bounds.
-pub fn visit_game_review_routes(
+pub fn visit_authored_routes(
     db: &Connection,
     repertoire: &str,
     color: &str,
