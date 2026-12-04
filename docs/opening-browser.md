@@ -1,8 +1,13 @@
 # Opening browser and manual analysis
 
-Openings starts on a standard-position board with optional algebraic move entry. The browser keeps the game and
-the working analysis line separately. The repertoire filter uses the exact
-canonical move order from the standard root. A pinned repertoire identifies
+Openings starts on a playable standard-position board with optional algebraic
+move entry, even while the profile check is pending or unavailable. The browser
+keeps the game and the working analysis line separately. After application
+context verifies the dataset, an untouched board may restore the matching
+session. Moves, resets, board options and in-progress notation entered during
+the wait take precedence. Before verification, the browser reads and writes no
+saved board state and makes no repertoire lookups. The repertoire filter uses
+the exact canonical move order from the standard root. A pinned repertoire identifies
 the earliest uncovered move and the saved continuations at that point. An
 exhausted saved line has its own message. Linked variants and other starting
 positions remain available through their existing workflows.

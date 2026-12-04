@@ -116,10 +116,6 @@ function useBook(dataset, moves, selected) {
 
 export function OpeningBrowser({ sounds, onDraft, onSettings, onResumeDraft }) {
   const [context, setContext] = useState(null);
-  const [returning] = useState(() => {
-    try { return sessionStorage.getItem(storageKey) !== null; }
-    catch { return false; }
-  });
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
     try {
@@ -129,22 +125,26 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, onResumeDraft }) {
       if (!signal.aborted) setContext({ error: error.message });
     }
   }), [retry]);
-  if (returning && !context) return <p role="status">Restoring your opening board…</p>;
   return <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} onResumeDraft={onResumeDraft} />;
 }
 
 function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, onResumeDraft }) {
-  const [session, setSession] = useState(() => restore(dataset));
-  const [activeDataset, setActiveDataset] = useState(dataset);
-  if (dataset && activeDataset !== dataset) {
-    setActiveDataset(dataset);
-    setSession(prior => activeDataset || !prior.game.length ? restore(dataset) : prior);
-  }
+  const [session, setSession] = useState(fresh);
+  const [activeDataset, setActiveDataset] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
+  if (dataset && activeDataset !== dataset) {
+    setActiveDataset(dataset);
+    // Every local session edit replaces fresh, including a reset back to the starting position.
+    if (activeDataset || (session === fresh && !notation)) {
+      setSession(restore(dataset));
+      setNotation("");
+      setNotationError("");
+    }
+  }
   const retained = useSyncExternalStore(subscribeContinuation, () => {
     try { return readContinuation(dataset); }
     catch { return false; }
