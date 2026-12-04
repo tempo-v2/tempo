@@ -37,6 +37,7 @@ mod opening_engine;
 mod opening_line;
 mod study_marks;
 use opening_study as opening_session;
+mod game_tactic_feedback;
 mod opening_miss;
 mod opening_playback;
 mod opening_priority;
@@ -797,6 +798,14 @@ async fn read_game_note(
 ) -> ViewResult {
     api.read(query.dataset, position_notes::Key { game, ply })
         .await
+}
+
+async fn read_tactic_feedback(
+    State(api): State<application::ReadTacticFeedback>,
+    UrlPath(attempt): UrlPath<i64>,
+    Query(query): Query<db::interactive::tactic_feedback::Request>,
+) -> ViewResult {
+    api.read(query.dataset, attempt).await
 }
 
 async fn read_study_note(
@@ -1697,6 +1706,10 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
+        .route(
+            "/api/study/tactic-feedback/{attempt}",
+            get(read_tactic_feedback),
+        )
         .route(
             "/api/study/card-action",
             post(study_card_action).layer(DefaultBodyLimit::max(16 * 1024)),

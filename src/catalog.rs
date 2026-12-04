@@ -1594,14 +1594,84 @@ pub enum GameTacticQualification {
 
 /// Withdraw future Study availability. The existing availability projection
 /// invalidates Queue work without changing issued Study or game history.
-pub(crate) fn retire_game_fork(db: &Connection, card: &str) -> Result<()> {
+pub(crate) fn retire_unverified_game_tactic(db: &Connection, card: &str) -> Result<()> {
     ensure!(
         db.execute(
-            "UPDATE tactics SET retired=1 WHERE id=?1 AND game_discovery=1 AND retired=0",
+            "UPDATE tactics SET retired=1 WHERE id=?1 AND game_id IS NOT NULL AND retired=0",
             [card],
         )? == 1,
-        "Expected an active game fork to retire"
+        "Expected an active game tactic to retire"
     );
+    Ok(())
+}
+
+pub(crate) fn defer_game_capture(db: &Connection, card: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO game_tactic_feedback_pending VALUES (?1)",
+        [card],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn finish_deferred_game_capture(
+    db: &Connection,
+    card: &str,
+    qualified: bool,
+) -> Result<()> {
+    let was_deferred = db.execute(
+        "DELETE FROM game_tactic_feedback_pending WHERE card=?1",
+        [card],
+    )? == 1;
+    if was_deferred && qualified {
+        db.execute(
+            "UPDATE tactics SET retired=0 WHERE id=?1 AND game_discovery=0",
+            [card],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn qualified_capture_is_current(
+    db: &Connection,
+    card: &str,
+    best: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tactics t JOIN cards c ON c.id=t.id
+         WHERE t.id=?1 AND t.game_discovery=0 AND t.retired=0 AND c.answers=json_array(?2))",
+        params![card, best],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn revise_game_fork(
+    db: &rusqlite::Transaction<'_>,
+    card: &str,
+    exercise: &crate::full_line::PublishedExercise,
+    label: &str,
+) -> Result<()> {
+    let route = exercise.route();
+    let previous = crate::full_line_store::published_version(db, card)?;
+    if let Some(previous) = previous {
+        crate::full_line_store::publish(db, exercise)?;
+        ensure!(
+            db.execute(
+                "UPDATE lichess_cards SET version=?1 WHERE card=?2 AND puzzle=?3 AND version=?4",
+                params![exercise.version(), card, exercise.key(), previous],
+            )? == 1,
+            "Conflicting retained fork version"
+        );
+    } else {
+        crate::full_line_store::bind_existing_card(db, exercise, card)?;
+    }
+    db.execute(
+        "UPDATE tactics SET route=?2,name=?3 WHERE id=?1",
+        params![card, serde_json::to_string(route)?, label],
+    )?;
+    db.execute(
+        "UPDATE cards SET answers=json_array(?2),title=?3,title_after_answer=1 WHERE id=?1",
+        params![card, route.moves[0], label],
+    )?;
     Ok(())
 }
 

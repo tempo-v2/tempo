@@ -37,24 +37,38 @@ material-winning capture may also deliver mate. A fresh finding publishes no
 Study exercise if the learner already played a supported solution or the proof
 completed without a payoff. Games retains the verified finding in either
 case. Publication and the verdict commit together through the application
-writer. Study presents full-line progression with the preferred answer and
-any other certified branches. The original evaluation must first qualify a
-fork root. Study alternatives then require verified payoff and a root score
-within 150 centipawns inclusive of that qualified root, or a forced mate for
-the same solver when both scores are mates. A safe direct capture can take
-preference if its net guaranteed material gain matches or exceeds the best
-verified fork. Both gains account for immediate counterplay. The shown fork
-defense is the one that permits the smallest certified gain. The SAN solution and payoff feedback appear after the terminal result. Blind
-exercises keep the payoff and its category concealed.
+writer. Study presents the uniquely best first move and one connected payoff route.
+Chess proves the payoff against every legal defense and preserves certified
+finishes for the shown defense. The SAN solution and payoff feedback appear
+after the terminal result. Blind exercises keep the payoff and its category
+concealed.
 
-Schema 57 publishes verified full solutions for retained fork cards under the
-stopped migration lock. When the verifier completes with no proved payoff,
-Catalog retires that card and its availability projection cancels its due and
-repeat work. A retained card with a proved route remains available for
-practice even if the learner already played a supported solution. The same
-card identity, source, Learning, historical results, and already-issued
-attempt remain readable. The stopped transaction rolls back on invalid
-evidence, expiry, or a storage failure.
+## Review a missed tactic in Study
+
+The publisher saves one addressed immutable feedback record with the catalog
+publication. It contains the legal root scores from the original depth-10
+evaluation, the move played in the game, and the verified target pair for a
+fork. The published position and answer identify an ordinary capture. An
+issued full-line version additionally identifies the fork solution and targets.
+
+The browser requests `GET /api/study/tactic-feedback/{attempt}?dataset=…`
+only for a visible first-move miss. It keys the result by dataset, attempt and
+the revealed board and move, cancels obsolete requests, and does not poll.
+Study authorizes disclosure with the accepted miss and its issued answer.
+A reveal without a move, a successful answer and a miss at a later ply return
+no automatic feedback. The response contains only the best score, the original
+game move and score, a distinct Study move and score, and at most two targets.
+The optional read takes one physical slot under the 250 ms and 2 million
+SQLite-step limits. It performs no writes and reads no game archive, detector,
+job, Queue or Learning state. Loss of the read leaves the saved result and
+ordinary correction usable.
+
+Schema 61 uses saved evaluations to qualify retained game tactics and
+publishes a new full-line version for each qualifying fork. An active card
+without qualifying evidence or a verified fork payoff leaves future Study
+availability. A capture with existing pending work can return through its
+ordinary qualification. The migration keeps prior full-line versions, issued
+attempts, Learning and accepted receipts. It opens no Stockfish process.
 
 Schema 47 reconstructs missing capture positions from the archived mainline
 under the stopped migration lock. It verifies the canonical position and

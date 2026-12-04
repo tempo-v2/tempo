@@ -2207,6 +2207,8 @@ mod tests {
             };
             db.execute_batch(
                 "ALTER TABLE study_order_state DROP COLUMN authored_prefix_ready;
+                 DROP TABLE game_tactic_feedback;
+                 DROP TABLE game_tactic_feedback_pending;
                  PRAGMA user_version=59;",
             )?;
             let read_order = |db: &Connection| {

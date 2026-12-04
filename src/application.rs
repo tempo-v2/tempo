@@ -1018,6 +1018,17 @@ impl ReadGameNote {
     }
 }
 
+store_capability!(ReadTacticFeedback,
+    Query<(String, i64), Option<crate::game_tactic_feedback::View>>,
+    db::interactive::tactic_feedback::query, database);
+
+impl ReadTacticFeedback {
+    pub(super) async fn read(&self, dataset: String, attempt: i64) -> ViewResult {
+        let bytes = self.0.execute((dataset, attempt)).await.map_err(ApiError)?;
+        Ok(private_note_response(json_view(bytes)))
+    }
+}
+
 store_capability!(ReadStudyNote,
     Query<(String, i64), crate::position_notes::View>,
     db::interactive::position_notes::study, database);

@@ -112,3 +112,55 @@ test("fork feedback names the actual payoff and keeps it out of blind moves", as
     delete globalThis.window;
   }
 });
+
+test("automatic tactic feedback requests only a visible first-move miss and shows learner scores", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  try {
+    const { decodeTacticFeedback, useGameTacticFeedback, GameTacticComparison } =
+      await loadExport("src/game_tactic_feedback.jsx");
+    const fen = "r4rk1/pp3ppp/4pn2/2Pp2P1/N2n4/1P3P2/1P1K3P/R4B1R b - - 0 17";
+    const solution = { fen, moves: ["d4f3", "d2c3", "f3g5"] };
+    const cp = white => ({ kind: "centipawns", white });
+    const payload = { depth: 10, best: "d4f3", targets: ["d2", "g5"], best_score: cp(-300),
+      game: { first_move: "d4b3", score: cp(-196) },
+      tried: { first_move: "d4c2", score: { kind: "mate", winner: "white", moves: 3 } } };
+    const expectedShapes = [{ orig: "f3", dest: "d2", brush: "blue" }, { orig: "f3", dest: "g5", brush: "blue" }];
+    assert.deepEqual(decodeTacticFeedback(payload, fen, "d4f3")?.shapes, expectedShapes);
+    assert.equal(decodeTacticFeedback({ ...payload, targets: ["d2", "h5"] }, fen, "d4f3"), null);
+
+    const calls = [];
+    t.mock.method(globalThis, "fetch", async url => {
+      calls.push(url);
+      if (url.includes("/8?")) return new Response(null, { status: 503 });
+      return Response.json(payload);
+    });
+    function Feedback({ card, visible }) {
+      const feedback = useGameTacticFeedback(card, visible);
+      return createElement(GameTacticComparison, { feedback });
+    }
+    const render = (puzzle, attempt = 7, visible = true) => act(async () => {
+      root.render(createElement(Feedback, { card: { dataset: "test", attempt, puzzle }, visible }));
+    });
+    const content = () => document.querySelector("main").textContent;
+
+    await render({ step: 0, result: null });
+    await render({ step: 3, result: { rating: "Good" }, solution });
+    await render({ step: 2, result: { rating: "Again" }, solution });
+    await render({ step: 0, result: { rating: "Again" }, solution }, 7, false);
+    assert.deepEqual(calls, []);
+    const miss = { step: 0, result: { rating: "Again" }, solution };
+    await render(miss);
+    assert.deepEqual(calls, ["/api/study/tactic-feedback/7?dataset=test"]);
+    assert.match(content(), /Best move · Nxf3\+ · \+3.00/);
+    assert.match(content(), /\+1.96 \(1.04 pawns worse\)/);
+    assert.match(content(), /Tried in Study.*Opponent gives mate in 3/);
+    await render(miss, 8);
+    assert.equal(content(), "");
+    assert.equal(calls.length, 2);
+  } finally {
+    await act(async () => root.unmount());
+    for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+  }
+});

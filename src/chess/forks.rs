@@ -131,6 +131,18 @@ pub struct Payoff {
     pub clean: bool,
 }
 
+pub fn verified_targets(board: &Chess, fork: &ForkRoot) -> Result<[String; 2]> {
+    let root = super::parse_move(board, &fork.movement)?;
+    let after = board.clone().play(root)?;
+    let attacked = threatened(&after, root.to());
+    let [first, second] = &fork.targets;
+    ensure!(
+        first != second && attacked.contains(first.parse()?) && attacked.contains(second.parse()?),
+        "Fork targets do not match the qualified move"
+    );
+    Ok(fork.targets.clone())
+}
+
 /// Prove a connected payoff for every legal defense of the scored root.
 /// Present one verified teaching line, not a weaker cooperative defense.
 pub fn payoff(board: &Chess, fork: &ForkRoot, deadline: Instant) -> Result<Option<Payoff>> {
@@ -329,29 +341,6 @@ fn counterplay(board: &Chess, target: Square) -> (i16, i16) {
     (recapture, counter)
 }
 
-pub fn clean_capture(board: &Chess, movement: &str) -> Result<Option<Payoff>> {
-    let capture = super::parse_move(board, movement)?;
-    if !capture.is_capture() {
-        return Ok(None);
-    }
-    let after = board.clone().play(capture)?;
-    if drawn(&after) {
-        return Ok(None);
-    }
-    let (recapture, counter) = counterplay(&after, capture.to());
-    let gain = material_gain(capture);
-    Ok(
-        (recapture == 0 && counter < i16::from(value(Role::Knight)) && counter < gain).then(|| {
-            Payoff {
-                movements: vec![movement.to_owned()],
-                endings: vec![],
-                gain: gain - counter,
-                clean: true,
-            }
-        }),
-    )
-}
-
 pub fn roots(board: &Chess, deadline: Instant) -> Result<Vec<ForkRoot>> {
     let legal = board.legal_moves();
     let mut roots = Vec::new();
@@ -403,38 +392,18 @@ mod tests {
         let stalemate = position("7k/5b2/6K1/5Q2/8/8/8/8 w - - 0 1")?;
         let movement = super::super::parse_move(&stalemate, "f5f7")?;
         assert!(stalemate.clone().play(movement)?.is_stalemate());
-        assert!(clean_capture(&stalemate, "f5f7")?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn direct_capture_compares_net_material_against_the_fork() -> Result<()> {
-        for (fen, direct, fork, direct_gain, fork_gain) in [
-            (
-                "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15",
-                "d8d4",
-                "d8h4",
-                2,
-                2,
-            ),
-            (
-                "b7/7p/4rQ2/3P3k/1p1b4/6PP/3K3N/1NB2B1R w - - 1 49",
-                "f6e6",
-                "f6f5",
-                4,
-                5,
-            ),
-        ] {
-            let board = position(fen)?;
-            let deadline = Instant::now() + Duration::from_secs(1);
-            let capture =
-                clean_capture(&board, direct)?.expect("The immediate capture wins material");
-            let roots = roots(&board, deadline)?;
-            let root = roots.iter().find(|root| root.movement == fork).unwrap();
-            let payoff = payoff(&board, root, deadline)?.expect("The fork wins material");
-            assert_eq!(capture.gain, direct_gain);
-            assert_eq!(payoff.gain, fork_gain);
-        }
+        let material = material_gain(movement);
+        let taken = stalemate.play(movement)?;
+        assert!(
+            verify_conversion(
+                &taken,
+                vec!["f5f7".into()],
+                material,
+                0,
+                Instant::now() + Duration::from_secs(1),
+            )?
+            .is_none()
+        );
         Ok(())
     }
 
