@@ -475,7 +475,25 @@ async fn repertoires(
     State(api): State<application::Repertoires>,
     Query(page): Query<RepertoirePage>,
 ) -> ViewResult {
-    api.repertoires(page).await
+    let selection = match page.learner_color.as_deref() {
+        Some(color) => {
+            use pgn_reader::shakmaty::Color;
+            let color = match color {
+                "white" => Color::White,
+                "black" => Color::Black,
+                _ => return Err(ApiError(anyhow::anyhow!("Invalid practice color"))),
+            };
+            catalog::RepertoireSelection::LearnerColor {
+                after: page.after,
+                color,
+            }
+        }
+        None => catalog::RepertoireSelection::All {
+            after: page.after,
+            after_color: page.color,
+        },
+    };
+    api.repertoires(selection).await
 }
 
 async fn repertoire(
@@ -3784,18 +3802,34 @@ mod preview_tests {
 
     #[tokio::test]
     async fn drill_commands_share_ingress_deadline_and_fence_session_replacement() -> Result<()> {
+        let _drill = drill::HTTP_TEST.lock().await;
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("fixture.sqlite3");
         let db = Database::init(&database)?;
-        let app = Arc::new(Runtime::new(
-            database,
-            writer::Writer::start(db, None)?,
-            None,
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let server =
-            tokio::spawn(axum::serve(listener, router(Path::new("."), port, app)).into_future());
+        let save = |name: &str, color: &str, moves: &[&str]| {
+            let input = serde_json::from_value(json!({
+                "name": name, "color": color, "route": {"fen": "", "moves": moves},
+            }))?;
+            catalog::save_opening(&db, &input, None)
+        };
+        let mut white = [
+            (save("Italian", "white", &["e2e4"])?, "e2e4"),
+            (save("London", "white", &["d2d4"])?, "d2d4"),
+        ];
+        white.sort_unstable();
+        let black = save("Sicilian", "black", &["e2e4", "c7c5"])?;
+        db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards", [])?;
+        let writer = writer::Writer::start(db, None)?;
+        let serve = || async {
+            let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let server = tokio::spawn(
+                axum::serve(listener, router(Path::new("."), port, app)).into_future(),
+            );
+            anyhow::Ok((port, server))
+        };
+        let (port, server) = serve().await?;
         let origin = format!("http://127.0.0.1:{port}/api");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
@@ -3806,7 +3840,57 @@ mod preview_tests {
                 .json(body)
                 .send()
         };
-        let start = json!({"session_id":"11223344556677881122334455667788","color":"white","repertoire_id":"example"});
+        let list = |query: &[(&str, &str)]| {
+            client
+                .get(format!("{origin}/openings/repertoires"))
+                .query(query)
+                .send()
+        };
+        let all: Vec<Value> = list(&[]).await?.error_for_status()?.json().await?;
+        assert_eq!(all.len(), 3);
+        assert!(
+            all.iter()
+                .any(|row| row["id"] == black && row["color"] == "black")
+        );
+        let first_id = all[0]["id"].as_str().unwrap();
+        let first_color = all[0]["color"].as_str().unwrap();
+        let old_page: Vec<Value> = list(&[("after", first_id), ("color", first_color)])
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(old_page, all[1..]);
+        let white_page: Vec<Value> = list(&[
+            ("after", &white[0].0),
+            ("color", ""),
+            ("learner_color", "white"),
+        ])
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+        assert_eq!(white_page.len(), 1);
+        assert_eq!(white_page[0]["id"], white[1].0);
+        assert_eq!(white_page[0]["color"], "white");
+        let black_page: Vec<Value> = list(&[("learner_color", "black")])
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(black_page.len(), 1);
+        assert_eq!(black_page[0]["id"], black);
+        assert_eq!(
+            list(&[("learner_color", "invalid")]).await?.status(),
+            StatusCode::BAD_REQUEST,
+        );
+
+        // This is the body from the predecessor's one-repertoire launcher.
+        // Choose the later ID so accidental widening would issue the other move.
+        let start = json!({
+            "session_id": "11223344556677881122334455667788",
+            "repertoire_id": white[1].0,
+            "color": "white",
+        });
 
         // Hold one incomplete request. The slot spans body reception for all
         // commands, including stop, while the health route remains available.
@@ -3838,7 +3922,34 @@ mod preview_tests {
             .error_for_status()?
             .json()
             .await?;
-        let mut old = json!({"session_id":first["session_id"],"incarnation":first["incarnation"],"revision":first["revision"]});
+        assert_eq!(
+            post("start", &start)
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?,
+            first
+        );
+        let pending = json!({
+            "session_id": first["session_id"], "incarnation": first["incarnation"],
+            "revision": first["revision"], "uci": white[1].1,
+        });
+        let accepted: Value = post("move", &pending)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(accepted["status"], "complete");
+        assert_eq!(accepted["last_move"], white[1].1);
+        assert_eq!(
+            post("move", &pending)
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?,
+            accepted,
+        );
+        let mut old = json!({"session_id":accepted["session_id"],"incarnation":accepted["incarnation"],"revision":accepted["revision"]});
         let advanced: Value = post("restart", &old)
             .await?
             .error_for_status()?
@@ -3866,6 +3977,37 @@ mod preview_tests {
         assert_eq!(
             post("start", &start).await?.json::<Value>().await?,
             replacement
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+
+        // A fresh runtime uses the same dataset and has no predecessor cursor.
+        let (port, server) = serve().await?;
+        let post = |path, body: &Value| {
+            client
+                .post(format!("http://127.0.0.1:{port}/api/drill/{path}"))
+                .json(body)
+                .send()
+        };
+        let expired = post("move", &pending).await?;
+        assert_eq!(expired.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            expired.json::<Value>().await?["code"],
+            "drill_session_expired"
+        );
+        let fresh: Value = post("start", &start)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_ne!(fresh["incarnation"], first["incarnation"]);
+        assert_eq!(fresh["fen"], first["fen"]);
+        assert_eq!(fresh["revision"], first["revision"]);
+        let expired = post("move", &pending).await?;
+        assert_eq!(expired.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            expired.json::<Value>().await?["code"],
+            "drill_session_expired"
         );
         server.abort();
         Ok(())

@@ -23,6 +23,9 @@ use std::{
 const SESSION_LIMIT: usize = 32;
 const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 
+#[cfg(test)]
+pub(crate) static HTTP_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug)]
 pub enum Conflict {
     Expired,
@@ -724,6 +727,7 @@ mod tests {
     #[tokio::test]
     async fn color_drill_rotates_and_replays_filters_at_the_introduction_boundary() -> Result<()> {
         use serde_json::{Value, json};
+        let _drill = HTTP_TEST.lock().await;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("filtered.sqlite3");
         let db = crate::db::Database::init(&path)?;

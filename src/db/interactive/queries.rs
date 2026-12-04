@@ -43,18 +43,10 @@ query!(
 );
 query!(
     repertoires,
-    crate::RepertoirePage,
+    catalog::RepertoireSelection,
     Vec<catalog::Repertoire>,
     Repertoires,
-    |db, page: crate::RepertoirePage| match page.learner_color.as_deref() {
-        Some(color) => {
-            anyhow::ensure!(matches!(color, "white" | "black"), "Invalid practice color");
-            let mut choices = catalog::repertoires_for_color(db, color, &page.after)?;
-            choices.truncate(catalog::REPERTOIRE_PAGE);
-            Ok(choices)
-        }
-        None => catalog::repertoires(db, &page.after, &page.color),
-    }
+    |db, selection| catalog::repertoire_page(db, selection)
 );
 query!(
     repertoire,
