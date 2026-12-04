@@ -682,7 +682,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       <button onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>}
     {lineEditRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved line edit recovery entry.{" "}
       <button onClick={() => retryLineEditCleanup(dataset)}>Retry line edit cleanup</button></p>}
-    {pendingEdit && <p role="status">{checkingEdit
+    {pendingEdit && !replacementEntry && <p role="status">{checkingEdit
       ? (editStatusError ? "Could not check this save yet. Tempo will retry." : `Saving ${pendingEdit.name}…`)
       : <>Save confirmation pending for {pendingEdit.name}.{" "}
         <button disabled={retryingEdit} onClick={retryLineEdit}>Retry save</button></>}</p>}
@@ -805,6 +805,11 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
               {replacementPreview ? "Review reply replacement" : "Check saved reply"}
             </button>
           </div>}
+        {replacementEntry && <p role="status">Reply replacement confirmation is pending.{" "}
+          {checkingEdit ? "Checking the original save…" : <button type="button"
+            disabled={busy || dataset !== browserDataset} onClick={retryBrowserReplacement}>Resume reply replacement</button>}
+          {editStatusError && <span>{editStatusError}</span>}
+        </p>}
         {showGameDraft && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>New line after {uncoveredReply}</h2>}
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
@@ -859,8 +864,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
           </form>}
           {drafting && <>
             {!browserDataset && replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
-            {replacementEntry && !pendingEdit && <p role="status">Reply replacement confirmation is pending.{" "}
-              <button type="button" disabled={busy} onClick={retryBrowserReplacement}>Recover replacement</button></p>}
+
             {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
             {!browserDataset && <details><summary>Start from PGN or FEN</summary>
               <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
