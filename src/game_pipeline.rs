@@ -3,6 +3,7 @@ use std::time::Instant;
 use crate::{
     catalog, chess,
     game_feedback::{self, Admission, Pair},
+    game_mates,
     games::{self, Acceptance, Candidate, ImportSource},
     job_store,
     scanner::{self, Detector, Observation, TacticProgram},
@@ -97,6 +98,7 @@ fn archive_game(
             enqueue(&tx, job, Detector::Repertoire.job(false), &game_id)?;
             enqueue(&tx, job, Detector::Capture.job(false), &game_id)?;
             enqueue(&tx, job, Detector::Fork.job(false), &game_id)?;
+            enqueue(&tx, job, Detector::Mate.job(false), &game_id)?;
         }
     }
     checkpoint(&tx, false)?;
@@ -116,7 +118,12 @@ pub fn pending_game(db: &Connection, job: i64) -> Result<Option<String>> {
 
 pub fn start_scan(db: &mut Connection, job: i64, cursor: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    for detector in [Detector::Repertoire, Detector::Capture, Detector::Fork] {
+    for detector in [
+        Detector::Repertoire,
+        Detector::Capture,
+        Detector::Fork,
+        Detector::Mate,
+    ] {
         let child = stage(&tx, job, detector.job(true))?;
         tx.execute(
             "UPDATE jobs SET cursor=?2 WHERE id=?1",
@@ -150,6 +157,23 @@ pub fn prepare_capture(
     Ok(bytes)
 }
 
+pub(crate) fn prepare_mates(db: &Connection, game: &str, deadline: Instant) -> Result<Vec<u8>> {
+    let (mainline, learner) = games::book_game(db, game)?;
+    let audit = game_mates::audit_plies(db, game)?;
+    let findings = scanner::scan_mates(scanner::decisions(&mainline, learner)?, &audit, deadline)?;
+    let mut bytes = Vec::new();
+    for finding in findings {
+        ensure!(Instant::now() < deadline, "Games turn timed out.");
+        serde_json::to_writer(&mut bytes, &finding)?;
+        bytes.push(b'\n');
+        ensure!(
+            bytes.len() <= 32 * 1024 * 1024,
+            "detector output exceeds 32 MiB"
+        );
+    }
+    Ok(bytes)
+}
+
 pub fn seal_detector(db: &mut Connection, job: i64, game: &str, file: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     ensure!(
@@ -169,6 +193,14 @@ pub fn seal_detector(db: &mut Connection, job: i64, game: &str, file: &str) -> R
 // Keep the remaining eight writes available for the scan checkpoint.
 pub const MAX_FINDINGS_PER_APPLY: usize = 40;
 pub const MAX_APPLY_ROWS: u64 = 128;
+
+pub(crate) fn max_findings_per_apply(detector: Detector) -> usize {
+    if detector == Detector::Mate {
+        8
+    } else {
+        MAX_FINDINGS_PER_APPLY
+    }
+}
 
 pub struct Mismatch<'a> {
     pub game: &'a str,
@@ -225,7 +257,7 @@ pub struct DetectorBatch {
 
 pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> {
     ensure!(
-        batch.findings.len() <= MAX_FINDINGS_PER_APPLY,
+        batch.findings.len() <= max_findings_per_apply(batch.detector),
         "scan batch exceeds row budget"
     );
     ensure!(
@@ -241,7 +273,9 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 upload_file=CASE WHEN ?7 THEN NULL ELSE upload_file END,
                 detector_game=CASE WHEN ?7 THEN NULL ELSE detector_game END
              WHERE id=?1 AND detector_game IS ?2 AND upload_file IS ?3
-               AND window_offset=?4 AND detector_version=?5 AND status='running' AND operation=?8",
+               AND window_offset=?4 AND detector_version=?5 AND status='running'
+               AND (operation=?8 OR (?8='mate_all' AND operation='mate_backfill')
+                                 OR (?8='mate_new' AND operation='mate_audit'))",
             params![
                 batch.job,
                 sealed_game,
@@ -262,6 +296,20 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
             "unexpected detector observation"
         );
         match observation {
+            Observation::Mate(finding) => {
+                ensure!(
+                    batch.version == Detector::Mate.current_version(),
+                    "unsupported mate finding"
+                );
+                found += game_mates::publish(&tx, &batch.game, finding)?;
+            }
+            Observation::MateAuditClear { ply } => {
+                ensure!(
+                    batch.version == Detector::Mate.current_version(),
+                    "unsupported mate audit"
+                );
+                game_mates::finish_material_audit(&tx, &batch.game, *ply)?;
+            }
             Observation::Repertoire {
                 ply,
                 position,
@@ -338,6 +386,12 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
     }
     if batch.finished {
         complete_scan_game(&tx, batch.job, &batch.game, batch.cursor.is_some())?;
+        if batch.detector == Detector::Mate {
+            tx.execute(
+                "UPDATE jobs SET added=added+1 WHERE id=?1 AND parent_id IS NULL",
+                [batch.job],
+            )?;
+        }
     }
     let cursor = batch.cursor.as_deref().filter(|_| batch.finished);
     job_store::yield_turn(&tx, batch.job, cursor, 0)?;
@@ -366,7 +420,7 @@ fn complete_scan_game(db: &Connection, job: i64, game: &str, archive: bool) -> R
              AND NOT EXISTS (
                 SELECT 1 FROM jobs sibling
                 WHERE sibling.parent_id=jobs.id AND sibling.id<>?1
-                  AND sibling.operation IN ('compare_all','capture_all','fork_all')
+                  AND sibling.operation IN ('compare_all','capture_all','fork_all','mate_all')
                   AND NOT EXISTS (
                     SELECT 1 FROM job_games done WHERE done.job_id=sibling.id
                       AND done.game_id=?2 AND done.scanned=1
@@ -519,7 +573,7 @@ pub fn recover_legacy(db: &Connection) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn initialize_fixture(db: &Connection) -> Result<()> {
@@ -571,6 +625,129 @@ mod tests {
         let work = crate::capture_publication::next(&db, 0)?.unwrap();
         assert_eq!(work.fen, fen);
         assert_eq!(work.game, game_id);
+        Ok(())
+    }
+
+    pub(crate) fn run_mate_scan(db: &mut Connection, game: &str, scan: i64) -> Result<()> {
+        let deadline = crate::capture_publication::test_support::test_deadline();
+        let bytes = prepare_mates(db, game, deadline)?;
+        let findings = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Observation>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
+        let file = (!findings.is_empty()).then(|| "mate-fixture".to_owned());
+        if let Some(file) = &file {
+            seal_detector(db, scan, game, file)?;
+            db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
+        }
+        apply_detector(
+            db,
+            &DetectorBatch {
+                job: scan,
+                game: game.to_owned(),
+                version: 1,
+                detector: Detector::Mate,
+                file,
+                before: 0,
+                after: bytes.len() as u64,
+                findings,
+                finished: true,
+                cursor: None,
+                prefixes: Default::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn mates_from_real_import_deduplicate_and_issue_every_shortest_branch() -> Result<()> {
+        use crate::{db::Database, full_line::Move, full_line_store, review, study_store};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut db = Database::init(&path)?;
+        let start = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+        let finish = "3k4/8/3K4/5Q2/8/8/8/8 w - - 2 2";
+        let mut import = |fen, moves| -> Result<(String, i64)> {
+            db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','running')", [])?;
+            let parent = db.last_insert_rowid();
+            let pgn = format!(
+                "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n{moves} 1/2-1/2"
+            );
+            let game =
+                games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+            archive_upload(&mut db, &game, parent, 50)?;
+            let scan = stage(&db, parent, "mate_new")?;
+            run_mate_scan(&mut db, &game.game.id, scan)?;
+            Ok((game.game.id, scan))
+        };
+        let (miss, scan) = import(start, "1. Kc6 Kd8 2. Qf5")?;
+        let (played, _) = import(start, "1. Qf5 Kd8 2. Qe6")?;
+        let (repeat, _) = import(finish, "2. Qf6+")?;
+        let outcome = |db: &Connection, game: &str, ply| -> Result<(String, i64)> {
+            Ok(db.query_row(
+                "SELECT outcome,distance FROM game_mate_findings WHERE game_id=?1 AND ply=?2",
+                params![game, ply],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        assert_eq!(outcome(&db, &miss, 0)?, ("published".into(), 2));
+        assert_eq!(outcome(&db, &miss, 2)?, ("covered".into(), 1));
+        assert_eq!(outcome(&db, &played, 0)?, ("played".into(), 2));
+        assert_eq!(outcome(&db, &played, 2)?, ("published".into(), 1));
+        assert_eq!(outcome(&db, &repeat, 0)?, ("duplicate".into(), 1));
+        run_mate_scan(&mut db, &miss, scan)?;
+        let count: i64 =
+            db.query_row("SELECT count(*) FROM game_mate_cards", [], |row| row.get(0))?;
+        assert_eq!(count, 2);
+        let card: String = db.query_row(
+            "SELECT card FROM game_mate_cards WHERE distance=2",
+            [],
+            |row| row.get(0),
+        )?;
+        study_store::issue(&db, Some((&card, "tactic")))?;
+        let attempt = study_store::state(&db)?.unwrap();
+        let play = full_line_store::for_review(&db, attempt)?.unwrap();
+        let dataset = crate::db::dataset(&db)?;
+        let command = |step, played: &str| Move {
+            dataset: dataset.clone(),
+            play,
+            step,
+            played: Some(played.to_owned()),
+        };
+        let answer = |db: &mut Connection, step, played| {
+            review::move_full_line(db, command(step, played), review::FullLineSurface::Study)
+        };
+        // Keep the issuing and grading consumer independent of the game jobs and history.
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let deny_game_work = |context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name:
+                    "jobs" | "games" | "game_mate_findings" | "game_mate_audit" | "game_mate_cards",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        };
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(deny_game_work));
+        let setup = answer(&mut db, 0, "c5f5")?.view;
+        assert_eq!(setup.step, 2);
+        assert!(setup.result.is_none() && setup.solution.is_none() && setup.payoff.is_none());
+        assert_eq!(setup.last_move.as_deref(), Some("e8d8"));
+        let learned: i64 = db.query_row(
+            "SELECT count(*) FROM learning WHERE card_id=?1",
+            [&card],
+            |r| r.get(0),
+        )?;
+        assert_eq!(learned, 0);
+        drop(db);
+        let mut db = Database::init(&path)?;
+        db.authorizer(Some(deny_game_work));
+        // Noncanonical but equally fast final mate for the chosen setup.
+        let solved = answer(&mut db, 2, "f5f8")?.view;
+        assert_eq!(solved.result.unwrap().rating.label(), "Good");
+        assert_eq!(solved.solution.unwrap().moves, ["c5f5", "e8d8", "f5f8"]);
+        let before = db.total_changes();
+        assert_eq!(answer(&mut db, 2, "f5f8")?.view.step, 3);
+        assert_eq!(db.total_changes(), before);
         Ok(())
     }
 

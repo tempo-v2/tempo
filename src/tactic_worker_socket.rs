@@ -204,13 +204,11 @@ fn dispatch(
             let Ok(evidence) = serde_json::from_value(evidence) else {
                 return Ok(serde_json::to_value(wire::SubmitReply::InvalidEvidence)?);
             };
-            let prepared = if work.kind == wire::FindingKind::Fork {
+            let prepared = {
                 let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
                 db.progress_handler(100, Some(move || Instant::now() >= deadline));
                 let snapshot = db.unchecked_transaction()?;
-                capture_publication::prepare_fork_submission(&snapshot, &work, &evidence, deadline)?
-            } else {
-                None
+                capture_publication::prepare_submission(&snapshot, &work, &evidence, deadline)?
             };
             let admission = writer.submit_before(true, deadline, None, move |db| {
                 capture_publication::submit_prepared(db, &work, &evidence, prepared, deadline)

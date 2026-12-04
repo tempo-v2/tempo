@@ -3,7 +3,7 @@ use crate::{
     catalog::{self, GameTacticQualification},
     chess, db,
     full_line::{Branch, PublishedExercise},
-    game_tactic_feedback, queue_store,
+    game_mates, game_tactic_feedback, queue_store,
     tactic_qualification::{self, Decision, Evidence},
     tactic_worker_protocol::{Failure, FindingKind, Work},
     writer::Unavailable,
@@ -214,7 +214,9 @@ fn record_retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> 
     Ok(())
 }
 
-pub(crate) enum PreparedFork {
+pub(crate) enum PreparedMaterial {
+    MateTakesPrecedence,
+    HangingPieceTakesPrecedence,
     Unproved,
     Lesson {
         solution: PublishedExercise,
@@ -223,38 +225,55 @@ pub(crate) enum PreparedFork {
     },
 }
 
-pub(crate) fn prepare_fork_submission(
+pub(crate) fn prepare_submission(
     db: &Connection,
     work: &Work,
     evidence: &Evidence,
     deadline: Instant,
-) -> Result<Option<PreparedFork>> {
-    if work.kind != FindingKind::Fork {
-        return Ok(None);
-    }
+) -> Result<Option<PreparedMaterial>> {
     let candidate = addressed(db, work)?;
-    if candidate.result.is_some() || catalog::occupied_game_tactic(db, &work.game, work.ply)? {
+    if candidate.result.is_some() {
         return Ok(None);
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
-    let Decision::Unique(best) = tactic_qualification::qualify(&board, &candidate.roots, evidence)
-        .map_err(InvalidEvidence)?
-    else {
+    let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
+        .map_err(InvalidEvidence)?;
+    let Evidence::Evaluated { lines, .. } = evidence else {
+        unreachable!()
+    };
+    if game_mates::scored_mate(&board, lines)
+        || chess::mates::prove(&board, deadline)
+            .map_err(|_| Unavailable)?
+            .is_some()
+    {
+        return Ok(Some(PreparedMaterial::MateTakesPrecedence));
+    }
+    let Decision::Unique(best) = decision else {
         return Ok(None);
     };
-    if best == candidate.played {
+    if work.kind != FindingKind::Fork || best == candidate.played {
+        return Ok(None);
+    }
+    let played = chess::parse_move(&board, &candidate.played)?;
+    if chess::missed_captures(&board, played)
+        .iter()
+        .any(|capture| capture == best)
+    {
+        return Ok(Some(PreparedMaterial::HangingPieceTakesPrecedence));
+    }
+    if catalog::occupied_game_tactic(db, &work.game, work.ply)? {
         return Ok(None);
     }
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     let proof = fork_lesson(&card, &board, &candidate.forks, best, deadline);
     ensure!(Instant::now() < deadline, Unavailable);
     match proof {
-        Ok((solution, label, targets)) => Ok(Some(PreparedFork::Lesson {
+        Ok((solution, label, targets)) => Ok(Some(PreparedMaterial::Lesson {
             solution,
             label,
             targets,
         })),
-        Err(error) if error.is::<UnprovedForkPayoff>() => Ok(Some(PreparedFork::Unproved)),
+        Err(error) if error.is::<UnprovedForkPayoff>() => Ok(Some(PreparedMaterial::Unproved)),
         Err(error) => Err(InvalidEvidence(error).into()),
     }
 }
@@ -266,7 +285,7 @@ pub fn submit(
     evidence: &Evidence,
     deadline: Instant,
 ) -> Result<String> {
-    let prepared = prepare_fork_submission(db, work, evidence, deadline)?;
+    let prepared = prepare_submission(db, work, evidence, deadline)?;
     submit_prepared(db, work, evidence, prepared, deadline)
 }
 
@@ -274,7 +293,7 @@ pub(crate) fn submit_prepared(
     db: &mut Connection,
     work: &Work,
     evidence: &Evidence,
-    prepared: Option<PreparedFork>,
+    prepared: Option<PreparedMaterial>,
     deadline: Instant,
 ) -> Result<String> {
     apply_before(db, deadline, |tx| publish(tx, work, evidence, prepared))
@@ -284,7 +303,7 @@ fn publish(
     tx: &Transaction<'_>,
     work: &Work,
     evidence: &Evidence,
-    prepared: Option<PreparedFork>,
+    prepared: Option<PreparedMaterial>,
 ) -> Result<String> {
     let candidate = addressed(tx, work)?;
     if let Some(result) = candidate.result {
@@ -299,73 +318,82 @@ fn publish(
         _ => None,
     };
     let answer = verified_move.filter(|&best| best != candidate.played);
-    let (outcome, removed) = match work.kind {
-        FindingKind::Fork => (
-            match answer {
-                Some(_) => {
-                    if catalog::occupied_game_tactic(tx, &work.game, work.ply)? {
-                        "kept"
-                    } else {
-                        match prepared.ok_or(StaleWork)? {
-                            PreparedFork::Unproved => "kept",
-                            PreparedFork::Lesson {
-                                solution,
-                                label,
-                                targets,
-                            } => {
-                                if catalog::discover_game_tactic(
-                                    tx,
-                                    &work.game,
-                                    work.ply,
-                                    &candidate.played,
-                                    &solution,
+    let (outcome, removed) = if game_mates::has_claim(tx, &work.game, work.ply)? {
+        ("kept", false)
+    } else if matches!(prepared, Some(PreparedMaterial::MateTakesPrecedence)) {
+        let removed = catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
+        ("kept", removed)
+    } else {
+        match work.kind {
+            FindingKind::Fork => (
+                match answer {
+                    Some(_) => {
+                        if catalog::occupied_game_tactic(tx, &work.game, work.ply)? {
+                            "kept"
+                        } else {
+                            match prepared.ok_or(StaleWork)? {
+                                PreparedMaterial::Unproved
+                                | PreparedMaterial::HangingPieceTakesPrecedence => "kept",
+                                PreparedMaterial::MateTakesPrecedence => unreachable!(),
+                                PreparedMaterial::Lesson {
+                                    solution,
                                     label,
-                                )? {
-                                    game_tactic_feedback::publish(
+                                    targets,
+                                } => {
+                                    if catalog::discover_game_tactic(
                                         tx,
-                                        &chess::id(&[
-                                            "game-puzzle-v1",
-                                            &work.game,
-                                            &work.ply.to_string(),
-                                        ]),
-                                        &work.fen,
-                                        &solution.route().moves[0],
-                                        solution.version(),
+                                        &work.game,
+                                        work.ply,
                                         &candidate.played,
-                                        evidence,
-                                        &targets,
-                                    )?;
-                                    "published"
-                                } else {
-                                    "kept"
+                                        &solution,
+                                        label,
+                                    )? {
+                                        game_tactic_feedback::publish(
+                                            tx,
+                                            &chess::id(&[
+                                                "game-puzzle-v1",
+                                                &work.game,
+                                                &work.ply.to_string(),
+                                            ]),
+                                            &work.fen,
+                                            &solution.route().moves[0],
+                                            solution.version(),
+                                            &candidate.played,
+                                            evidence,
+                                            &targets,
+                                        )?;
+                                        "published"
+                                    } else {
+                                        "kept"
+                                    }
                                 }
                             }
                         }
                     }
+                    None => rejection(decision),
+                },
+                false,
+            ),
+            FindingKind::Capture => {
+                let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+                catalog::finish_deferred_game_capture(tx, &card, answer.is_some())?;
+                let result = apply_capture(tx, work, &candidate, decision, answer)?;
+                if let Some(best) = answer {
+                    if catalog::qualified_capture_is_current(tx, &card, best)? {
+                        game_tactic_feedback::publish(
+                            tx,
+                            &card,
+                            &work.fen,
+                            best,
+                            "",
+                            &candidate.played,
+                            evidence,
+                            &[],
+                        )?;
+                    }
                 }
-                None => rejection(decision),
-            },
-            false,
-        ),
-        FindingKind::Capture => {
-            let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
-            catalog::finish_deferred_game_capture(tx, &card, answer.is_some())?;
-            let result = apply_capture(tx, work, &candidate, decision, answer)?;
-            if let Some(best) = answer {
-                if catalog::qualified_capture_is_current(tx, &card, best)? {
-                    game_tactic_feedback::publish(
-                        tx,
-                        &card,
-                        &work.fen,
-                        best,
-                        "",
-                        &candidate.played,
-                        evidence,
-                        &[],
-                    )?;
-                }
+                result
             }
-            result
         }
     };
     let encoded = serde_json::to_string(evidence)?;
@@ -423,6 +451,7 @@ fn fork_lesson(
         .with_branches(vec![Branch {
             moves: payoff.movements,
             endings: payoff.endings,
+            checkmate_finish: false,
         }])?;
     Ok((exercise, root.piece.label(), targets))
 }
@@ -952,6 +981,38 @@ mod tests {
     }
 
     #[test]
+    fn immediate_mate_blocks_material_without_waiting_for_the_mate_job() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("db"))?;
+        let fen = "6k1/5ppp/8/8/n7/8/8/R3R1K1 w - - 0 1";
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kf2 1/2-1/2"
+        );
+        let game =
+            crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        crate::games::accept_game(&db, &game)?;
+        let position = chess::position_id(&chess::position(fen)?);
+        db.execute(
+            "INSERT INTO missed_captures VALUES (?1,0,?2,'g1f2','[\"a1a4\"]',?3,1)",
+            params![game.game.id, position, fen],
+        )?;
+        let work = next(&db, 0)?.unwrap();
+        let scores = fixture_evidence(&work, "a1a4")?;
+        assert_eq!(submit(&mut db, &work, &scores, test_deadline())?, "kept");
+        assert!(catalog::tactics(&db, "")?.is_empty());
+        db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','mate_audit','queued')", [])?;
+        let scan = db.last_insert_rowid();
+        crate::game_pipeline::tests::run_mate_scan(&mut db, &game.game.id, scan)?;
+        let published = catalog::tactics(&db, "")?;
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].route.moves, ["e1e8"]);
+        let before = db.total_changes();
+        assert_eq!(submit(&mut db, &work, &scores, test_deadline())?, "kept");
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
     fn next_work_reads_the_finding_without_catalog_access() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let directory = tempfile::tempdir()?;
@@ -1079,8 +1140,8 @@ mod tests {
         let mut db = Database::init(&directory.path().join("db"))?;
         let (work, evidence) = unproved_fork_fixture(&db)?;
         assert!(matches!(
-            prepare_fork_submission(&db, &work, &evidence, test_deadline())?,
-            Some(PreparedFork::Unproved)
+            prepare_submission(&db, &work, &evidence, test_deadline())?,
+            Some(PreparedMaterial::Unproved)
         ));
         assert!(
             submit(&mut db, &work, &evidence, Instant::now())
@@ -1298,6 +1359,7 @@ mod tests {
                 Branch {
                     moves: legacy_moves,
                     endings: vec![],
+                    checkmate_finish: false,
                 },
                 strict.branches()[0].clone(),
             ])?;
@@ -1341,7 +1403,13 @@ mod tests {
             drop(db);
             Database::migrate_games(&path)?;
             let mut db = Database::init(&path)?;
-            assert_eq!(Database::version(&db)?, 62);
+            assert_eq!(Database::version(&db)?, crate::db::SCHEMA);
+            let audit: i64 = db.query_row(
+                "SELECT id FROM jobs WHERE operation='mate_audit'",
+                [],
+                |r| r.get(0),
+            )?;
+            crate::game_pipeline::tests::run_mate_scan(&mut db, &work.game, audit)?;
             let old_result = answer(&mut db, old_play, played)?;
             assert_eq!(
                 old_result.view.result.as_ref().unwrap().rating.label(),

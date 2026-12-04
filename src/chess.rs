@@ -1,4 +1,5 @@
 pub mod forks;
+pub(crate) mod mates;
 
 use anyhow::{Context, Result, bail, ensure};
 use pgn_reader::shakmaty::{
@@ -179,6 +180,7 @@ pub enum PuzzleMove {
 pub enum PuzzleEndings<'a> {
     LegacyMate,
     Certified(&'a [String]),
+    Checkmate,
 }
 
 pub fn score_puzzle_move_with_endings(
@@ -216,6 +218,7 @@ pub fn score_puzzle_move_with_endings(
     if ply + 1 == route.moves.len() {
         let accepted = match endings {
             PuzzleEndings::Certified(moves) => moves.iter().any(|ending| ending == submitted),
+            PuzzleEndings::Checkmate => board.play(played)?.is_checkmate(),
             PuzzleEndings::LegacyMate => {
                 board.clone().play(expected)?.is_checkmate() && board.play(played)?.is_checkmate()
             }

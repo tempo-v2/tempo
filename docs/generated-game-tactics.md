@@ -43,6 +43,31 @@ finishes for the shown defense. The SAN solution and payoff feedback appear
 after the terminal result. Blind exercises keep the payoff and its category
 concealed.
 
+## Exact mates from games
+
+The mate scan independently examines the archived learner turns in order.
+Chess proves all immediate mates before considering M2. An M2 root must
+leave an immediate mate against every legal defense. The scanner marks the
+first miss in a continuous run; a played shortest move leaves the next
+position eligible. Catalog uses one standalone mate start per canonical
+position and preserves all source occurrences. An independent miss in
+another game can supply the M1 inside an M2 from a different game.
+
+Study receives one versioned line per shortest root and a general checkmate
+finish rule. The displayed defense is deterministic. Every legal mate at
+the final step succeeds. A shorter proved mate or any learner mate in the
+complete Stockfish material evidence takes precedence over hanging pieces
+and forks. When a qualified material root fits both motifs, hanging piece
+takes precedence. Publication changes the current Catalog content within
+the addressed occurrence and leaves issued versions and scheduling intact.
+
+Schema 63 temporarily holds retained game-derived cards and schedules a
+focused audit plus a frozen archive scan. All three game-tactic detector
+lanes use the existing runner. Mate preparation uses one game, 60 seconds,
+1,024 plies and 32 MiB. Apply takes at most eight findings and 128
+trigger-inclusive writes. Stockfish and other tactic jobs can be unavailable
+while short mate discovery and Study proceed.
+
 ## Review a missed tactic in Study
 
 The publisher saves one addressed immutable feedback record with the catalog

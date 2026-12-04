@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 62;
+pub(crate) const SCHEMA: i32 = 63;
 const OPENING_DUE_PROJECTION: &str = include_str!("opening_due_projection.sql");
 const AUTHORED_PREFIX_ORDER: &str = include_str!("authored_prefix_order.sql");
 const STUDY_CARD_ACTIONS: &str = include_str!("study_card_actions.sql");
@@ -267,6 +267,9 @@ impl Database {
         if version >= 62 {
             db.execute_batch(include_str!("game_tactic_feedback.sql"))?;
         }
+        if version >= 63 {
+            db.execute_batch(include_str!("game_mates.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -464,8 +467,11 @@ impl Database {
             if version < 61 {
                 tx.execute_batch(OPENING_DUE_PROJECTION)?;
             }
-            tx.execute_batch(include_str!("game_tactic_feedback.sql"))?;
-            crate::capture_publication::upgrade_game_tactic_feedback(&tx)?;
+            if version < 62 {
+                tx.execute_batch(include_str!("game_tactic_feedback.sql"))?;
+                crate::capture_publication::upgrade_game_tactic_feedback(&tx)?;
+            }
+            upgrade_game_mates(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -561,6 +567,7 @@ impl Database {
         tx.execute_batch(OPENING_DUE_PROJECTION)?;
         tx.execute_batch(include_str!("game_tactic_feedback.sql"))?;
         crate::capture_publication::upgrade_game_tactic_feedback(&tx)?;
+        upgrade_game_mates(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -580,6 +587,36 @@ impl Database {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
+}
+
+fn upgrade_game_mates(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    crate::game_mates::upgrade(tx)?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM game_mate_audit)", [], |row| {
+        row.get(0)
+    })? {
+        tx.execute(
+            "INSERT INTO jobs(provider,username,operation,status,detector_version)
+             VALUES ('archive','','mate_audit','queued',1)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO job_games(job_id,game_id)
+             SELECT ?1,t.game_id FROM game_mate_audit a JOIN tactics t ON t.id=a.card GROUP BY t.game_id",
+            [tx.last_insert_rowid()],
+        )?;
+    }
+    let through = crate::job_store::archive_end(tx)?;
+    if through != 0 {
+        let cursor = serde_json::json!({"v2":{
+            "through":through,"after_ordinal":0,"legacy_after_id":null
+        }});
+        tx.execute(
+            "INSERT INTO jobs(provider,username,operation,status,detector_version,cursor)
+             VALUES ('archive','','mate_backfill','queued',1,?1)",
+            [cursor.to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 fn upgrade_study_order_grade(db: &Connection) -> Result<()> {

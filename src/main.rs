@@ -18,6 +18,7 @@ mod full_line_store;
 mod game_departure;
 mod game_feedback;
 mod game_ir;
+mod game_mates;
 mod game_opening_review;
 mod game_pipeline;
 mod games;

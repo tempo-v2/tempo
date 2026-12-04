@@ -276,8 +276,13 @@ fn detector_turn(
         None
     };
     if let Some((game, file)) = sealed {
-        let (findings, after, finished) =
-            read_detector_batch(staging, &file, job.window_offset, deadline)?;
+        let (findings, after, finished) = read_detector_batch(
+            staging,
+            &file,
+            job.window_offset,
+            game_pipeline::max_findings_per_apply(detector),
+            deadline,
+        )?;
         let release = finished
             .then(|| staging.reserve_release(&file))
             .transpose()?;
@@ -356,7 +361,15 @@ fn detector_turn(
         })?;
         return Ok(true);
     }
-    let bytes = db.capture_plan(&game, scanner::tactic_program(detector, version)?, deadline)?;
+    let bytes = if detector == Detector::Mate {
+        ensure!(
+            version == Detector::Mate.current_version(),
+            "unsupported mate detector version"
+        );
+        db.mate_plan(&game, deadline)?
+    } else {
+        db.capture_plan(&game, scanner::tactic_program(detector, version)?, deadline)?
+    };
     if bytes.is_empty() {
         let batch = game_pipeline::DetectorBatch {
             job: id,
@@ -459,14 +472,15 @@ fn read_detector_batch(
     staging: &Staging,
     file: &str,
     offset: u64,
+    limit: usize,
     deadline: Instant,
 ) -> Result<(Vec<Observation>, u64, bool)> {
     let mut input = BufReader::new(staging.open(file, deadline)?);
     input.seek(SeekFrom::Start(offset))?;
-    let mut findings = Vec::with_capacity(game_pipeline::MAX_FINDINGS_PER_APPLY);
+    let mut findings = Vec::with_capacity(limit);
     let mut after = offset;
     let mut line = Vec::new();
-    for _ in 0..game_pipeline::MAX_FINDINGS_PER_APPLY {
+    for _ in 0..limit {
         line.clear();
         let read = (&mut input).take(64 * 1024).read_until(b'\n', &mut line)?;
         if read == 0 {

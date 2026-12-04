@@ -1,0 +1,104 @@
+//! Exact short forced mates under the catalog's standard puzzle position rules.
+use super::uci;
+use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::{Chess, Move, Position};
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Proof {
+    pub distance: u8,
+    // One display route per shortest root. Every legal defense is checked before
+    // the lexicographically first defense is selected for the published route.
+    pub routes: Vec<Vec<String>>,
+}
+
+impl Proof {
+    pub fn accepts(&self, played: &str) -> bool {
+        self.routes
+            .iter()
+            .any(|route| route.first().is_some_and(|root| root == played))
+    }
+}
+
+fn mates_in_one(board: &Chess) -> impl Iterator<Item = Move> + '_ {
+    board.legal_moves().into_iter().filter(|&movement| {
+        let mut after = board.clone();
+        after.play_unchecked(movement);
+        after.is_checkmate()
+    })
+}
+
+fn exact_two_after(board: &Chess) -> Option<(String, String)> {
+    let mut display = None;
+    for defense in board.legal_moves() {
+        let mut after = board.clone();
+        after.play_unchecked(defense);
+        let defense = uci(defense);
+        // A refuting defense needs only one negative search. Only the displayed
+        // defense needs a deterministically ordered finish.
+        if display.as_ref().is_none_or(|(first, _)| &defense < first) {
+            let mate = mates_in_one(&after).map(uci).min()?;
+            display = Some((defense, mate));
+        } else {
+            mates_in_one(&after).next()?;
+        }
+    }
+    display
+}
+
+pub(crate) fn prove(board: &Chess, deadline: Instant) -> Result<Option<Proof>> {
+    ensure!(Instant::now() < deadline, "Mate proof timed out");
+    let mut routes: Vec<_> = mates_in_one(board)
+        .map(|movement| vec![uci(movement)])
+        .collect();
+    let distance = if routes.is_empty() {
+        for root in board.legal_moves() {
+            ensure!(Instant::now() < deadline, "Mate proof timed out");
+            let mut after = board.clone();
+            after.play_unchecked(root);
+            if let Some((defense, mate)) = exact_two_after(&after) {
+                routes.push(vec![uci(root), defense, mate]);
+            }
+        }
+        2
+    } else {
+        1
+    };
+    ensure!(Instant::now() < deadline, "Mate proof timed out");
+    routes.sort_unstable();
+    Ok((!routes.is_empty()).then_some(Proof { distance, routes }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chess::position;
+    use std::time::Duration;
+
+    #[test]
+    fn shortest_distance_and_all_roots_are_proved() -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (fen, roots) in [
+            ("6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1", ["a1a8", "e1e8"]),
+            ("r3r1k1/8/8/8/8/8/5PPP/6K1 b - - 0 1", ["a8a1", "e8e1"]),
+        ] {
+            let proof = prove(&position(fen)?, deadline)?.unwrap();
+            assert_eq!(proof.distance, 1);
+            assert_eq!(proof.routes.len(), 2);
+            assert!(roots.iter().all(|root| proof.accepts(root)));
+        }
+        let proof = prove(&position("4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1")?, deadline)?.unwrap();
+        assert_eq!(proof.distance, 2);
+        assert_eq!(
+            proof.routes,
+            [["c5f2", "e8d8", "f2f8"], ["c5f5", "e8d8", "f5d7"]]
+        );
+        // Kc6 allows a mating continuation after ...Kd8 but fails against
+        // another legal defense, so it must never qualify as a shortest root.
+        assert!(!proof.accepts("d6c6"));
+        assert!(prove(&position("7k/5K2/6Q1/8/8/8/8/8 b - - 0 1")?, deadline)?.is_none());
+        assert!(prove(&Chess::default(), Instant::now()).is_err());
+        Ok(())
+    }
+}

@@ -1695,6 +1695,16 @@ pub(crate) fn revise_game_fork(
     exercise: &crate::full_line::PublishedExercise,
     label: &str,
 ) -> Result<()> {
+    revise_game_line(db, card, exercise, &exercise.route().moves[..1], label)
+}
+
+fn revise_game_line(
+    db: &rusqlite::Transaction<'_>,
+    card: &str,
+    exercise: &crate::full_line::PublishedExercise,
+    answers: &[String],
+    label: &str,
+) -> Result<()> {
     let route = exercise.route();
     let previous = crate::full_line_store::published_version(db, card)?;
     if let Some(previous) = previous {
@@ -1714,8 +1724,86 @@ pub(crate) fn revise_game_fork(
         params![card, serde_json::to_string(route)?, label],
     )?;
     db.execute(
-        "UPDATE cards SET answers=json_array(?2),title=?3,title_after_answer=1 WHERE id=?1",
-        params![card, route.moves[0], label],
+        "UPDATE cards SET answers=?2,title=?3,title_after_answer=1 WHERE id=?1",
+        params![card, serde_json::to_string(answers)?, label],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn withdraw_game_material_at(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE tactics SET retired=1 WHERE game_id=?1 AND game_ply=?2 AND retired=0",
+        params![game, ply],
+    )? == 1)
+}
+
+pub(crate) fn publish_game_mate(
+    db: &rusqlite::Transaction<'_>,
+    game: &str,
+    ply: usize,
+    played: &str,
+    exercise: &crate::full_line::PublishedExercise,
+    answers: &[String],
+    label: &str,
+) -> Result<()> {
+    let plan = prepare_tactic(TacticInput {
+        name: label,
+        route: exercise.route(),
+        answers,
+        source: Some((game, ply, played)),
+    })?;
+    let existing: Option<String> = db
+        .query_row(
+            "SELECT id FROM tactics WHERE game_id=?1 AND game_ply=?2",
+            params![game, ply],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        ensure!(id == plan.id, "Conflicting game tactic identity");
+        revise_game_line(db, &id, exercise, answers, label)?;
+        db.execute(
+            "UPDATE tactics SET retired=0,game_discovery=1 WHERE id=?1",
+            [&id],
+        )?;
+    } else {
+        let id = apply_tactic(db, &plan)?;
+        db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
+        db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
+        crate::full_line_store::bind_existing_card(db, exercise, &id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_game_fork_with_capture(
+    db: &rusqlite::Transaction<'_>,
+    card: &str,
+    ply: usize,
+    fen: String,
+    best: String,
+) -> Result<()> {
+    let label = format!("Missed capture · move {}", ply / 2 + 1);
+    let route = Route {
+        fen,
+        moves: vec![best.clone()],
+    };
+    db.execute("DELETE FROM lichess_cards WHERE card=?1", [card])?;
+    db.execute(
+        "UPDATE tactics SET name=?2,route=?3,game_discovery=0 WHERE id=?1",
+        params![card, label, serde_json::to_string(&route)?],
+    )?;
+    db.execute(
+        "UPDATE cards SET answers=json_array(?2),title=?3 WHERE id=?1",
+        params![card, best, label],
+    )?;
+    // The old full-line feedback remains addressable to previously issued
+    // versions. Publish the same evaluated root under the capture version.
+    db.execute(
+        "INSERT INTO game_tactic_feedback
+         SELECT f.card,f.fen,f.best,'',f.played,f.depth,f.scores,'[]'
+         FROM game_tactic_feedback f WHERE f.card=?1 AND f.fen=?2 AND f.best=?3 AND f.version='2'
+         ON CONFLICT DO NOTHING",
+        params![card, route.fen, best],
     )?;
     Ok(())
 }

@@ -17,6 +17,9 @@ function jobLabel(job) {
   switch (job.operation) {
     case "compare_new": return "Compare repertoires";
     case "fork_new": return "Scan for forks";
+    case "mate_new": return "Scan for mates";
+    case "mate_audit": return "Review existing game puzzles";
+    case "mate_backfill": return "Scan archive for mates";
     case "publish": return "Publish tactics";
     default:
       if (job.provider === "archive") return "Scan games";
@@ -28,6 +31,8 @@ function jobResult(job) {
   switch (job.operation) {
     case "compare_new": return "—";
     case "publish": return `${job.found} puzzles published`;
+    case "mate_audit":
+    case "mate_backfill":
     case "scan": return `${job.added} games scanned · ${job.found} new findings`;
     default: return job.provider === "archive" ? `${job.found} new findings` :
       `${job.added} added · ${job.existing} already present · ${job.rejected} rejected`;

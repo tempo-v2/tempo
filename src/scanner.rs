@@ -2,10 +2,14 @@ use crate::{chess, game_ir::Mainline};
 use anyhow::Result;
 use pgn_reader::shakmaty::{Chess, Color, Move, Position, san::SanPlus};
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::{collections::BTreeSet, time::Instant};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Observation {
+    Mate(MateFinding),
+    MateAuditClear {
+        ply: usize,
+    },
     Repertoire {
         ply: usize,
         position: String,
@@ -27,6 +31,16 @@ pub enum Observation {
         played: String,
         captures: Vec<String>,
     },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct MateFinding {
+    pub ply: usize,
+    pub position: String,
+    pub fen: String,
+    pub played: String,
+    pub proof: chess::mates::Proof,
+    pub covered: bool,
 }
 
 /// The authored reply supplied by Openings for one learner position.
@@ -84,6 +98,7 @@ pub enum Detector {
     Repertoire,
     Capture,
     Fork,
+    Mate,
 }
 
 pub type TacticProgram = fn(&Decision, Instant) -> Result<Vec<Observation>>;
@@ -100,7 +115,7 @@ impl Detector {
     pub fn current_version(self) -> i64 {
         match self {
             Self::Repertoire => REPERTOIRE_VERSION,
-            Self::Capture | Self::Fork => 1,
+            Self::Capture | Self::Fork | Self::Mate => 1,
         }
     }
 
@@ -112,6 +127,8 @@ impl Detector {
             (Self::Capture, false) => "capture_new",
             (Self::Fork, true) => "fork_all",
             (Self::Fork, false) => "fork_new",
+            (Self::Mate, true) => "mate_all",
+            (Self::Mate, false) => "mate_new",
         }
     }
 
@@ -123,6 +140,8 @@ impl Detector {
             "capture_new" => Some((Self::Capture, false)),
             "fork_all" => Some((Self::Fork, true)),
             "fork_new" => Some((Self::Fork, false)),
+            "mate_all" | "mate_backfill" => Some((Self::Mate, true)),
+            "mate_new" | "mate_audit" => Some((Self::Mate, false)),
             _ => None,
         }
     }
@@ -133,6 +152,10 @@ impl Detector {
             (Self::Repertoire, Observation::Repertoire { .. })
                 | (Self::Capture, Observation::Capture { .. })
                 | (Self::Fork, Observation::Fork { .. })
+                | (
+                    Self::Mate,
+                    Observation::Mate(_) | Observation::MateAuditClear { .. }
+                )
         )
     }
 }
@@ -232,6 +255,38 @@ fn forks(decision: &Decision, deadline: Instant) -> Result<Vec<Observation>> {
             played: decision.uci.clone(),
             roots,
         });
+    }
+    Ok(findings)
+}
+
+pub(crate) fn scan_mates(
+    decisions: Vec<Decision>,
+    audit: &BTreeSet<usize>,
+    deadline: Instant,
+) -> Result<Vec<Observation>> {
+    let mut covered = false;
+    let mut findings = Vec::new();
+    for decision in decisions {
+        match chess::mates::prove(&decision.board, deadline)? {
+            Some(proof) => {
+                let missed = !proof.accepts(&decision.uci);
+                findings.push(Observation::Mate(MateFinding {
+                    ply: decision.ply,
+                    position: decision.position,
+                    fen: chess::fen(&decision.board),
+                    played: decision.uci,
+                    proof,
+                    covered,
+                }));
+                covered |= missed;
+            }
+            None => {
+                covered = false;
+                if audit.contains(&decision.ply) {
+                    findings.push(Observation::MateAuditClear { ply: decision.ply });
+                }
+            }
+        }
     }
     Ok(findings)
 }

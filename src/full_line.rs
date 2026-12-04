@@ -26,6 +26,12 @@ pub struct PublishedExercise {
 pub struct Branch {
     pub moves: Vec<String>,
     pub endings: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub checkmate_finish: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +126,14 @@ impl PublishedExercise {
             };
             chess::validate_solver_route(route.clone())?;
             let board = chess::board_at(&route, route.moves.len() - 1)?;
+            if branch.checkmate_finish {
+                ensure!(branch.endings.is_empty(), "Conflicting finish rules");
+                let last = chess::parse_move(&board, branch.moves.last().unwrap())?;
+                ensure!(
+                    board.clone().play(last)?.is_checkmate(),
+                    "Invalid mate finish"
+                );
+            }
             for ending in &branch.endings {
                 let movement = chess::parse_move(&board, ending)?;
                 ensure!(
@@ -227,7 +241,12 @@ pub fn advance(
             fen: route.fen.clone(),
             moves: line.moves.clone(),
         };
-        (&alternate_route, PuzzleEndings::Certified(&line.endings))
+        let endings = if line.checkmate_finish {
+            PuzzleEndings::Checkmate
+        } else {
+            PuzzleEndings::Certified(&line.endings)
+        };
+        (&alternate_route, endings)
     } else if branches.is_empty() {
         (route, PuzzleEndings::LegacyMate)
     } else {

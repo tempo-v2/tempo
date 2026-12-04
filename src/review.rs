@@ -353,10 +353,12 @@ mod tests {
             Branch {
                 moves: vec!["d8d4".into()],
                 endings: vec![],
+                checkmate_finish: false,
             },
             Branch {
                 moves: vec!["d8h4".into(), "g2g3".into(), "h4d4".into()],
                 endings: vec![],
+                checkmate_finish: false,
             },
         ];
         let exercise = PublishedExercise::from_source(
