@@ -45,8 +45,10 @@ interpretation, Learning, Queue, Stockfish, Maia or Lichess.
 ## Optional analysis
 
 The visible analysis view reuses the Stockfish and similarity endpoints and
-their existing independent limits. Similar moves are addressed by repertoire
-and practice color. Scores use White's perspective. Maia probabilities use
+their existing independent limits. Similar moves are addressed by verified
+dataset, repertoire and practice color. The read transaction checks the
+dataset before reading any repertoire or authored replies. Scores use White's
+perspective. Maia probabilities use
 the existing verified 1500 profile and the configured recent history. Maia
 owns its published distribution format and model admission. An absent saved
 distribution may use one isolated process with immediate admission, the
@@ -75,7 +77,10 @@ adapter becomes unavailable if its registered database file is replaced.
 A database inside that directory or a redirected, linked, or
 foreign credential entry makes the adapter unavailable. Saving and removal
 touch only an entry the adapter owns. The adapter sends up to 256 credential
-bytes only to the fixed HTTPS Lichess endpoint. The rated adapter admits one
+bytes only to the fixed HTTPS Lichess endpoint. Rated requests require the
+board's verified dataset and position. The adapter returns a dataset change
+before admission, credential access or external dispatch when the verified
+dataset differs from its registration. The rated adapter admits one
 request, uses a five-second deadline and a 64 KiB response cap, validates
 legal moves and counts, and observes rate-limit backoff. Masters uses the existing
 independent anonymous browser adapter. Each shows sample size and
