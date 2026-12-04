@@ -1,6 +1,7 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
 import {
-  EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, useLineEditStatus, usePendingLineEdit,
+  EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
+  useLineEditStatus, usePendingLineEdit,
 } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -21,12 +22,12 @@ const repertoireLinesPath = (book, dataset) => repertoirePath(book) + "/lines?" 
 
 const emptyList = { rows: [], error: null, busy: false, more: false };
 
-function useList(endpoint) {
-  const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint } }));
+function useList(endpoint, dataset) {
+  const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, dataset } }));
   const { session } = list;
-  if (session.endpoint !== endpoint) {
+  if (session.endpoint !== endpoint || session.dataset !== dataset) {
     // A newly opened list must render without rows from its previous session.
-    setList({ ...emptyList, session: { endpoint } });
+    setList({ ...emptyList, session: { endpoint, dataset } });
   }
   const controller = useRef(null);
   const activeSession = useRef(session);
@@ -41,7 +42,7 @@ function useList(endpoint) {
 
   useEffect(() => {
     if (!session.endpoint) return;
-    const { endpoint } = session;
+    const { endpoint, dataset } = session;
     let active = true;
     let request;
     let refresh = true;
@@ -63,6 +64,9 @@ function useList(endpoint) {
         const query = appendPage ? (endpoint.includes("?") ? "&" : "?") + new URLSearchParams({ after: tail }) : "";
         const page = await readView(endpoint + query, current.signal);
         if (!active || current.signal.aborted || refresh) return;
+        if (dataset && Array.isArray(page) && page.some(line => line?.dataset !== dataset)) {
+          throw Object.assign(new Error("This repertoire belongs to another Tempo profile."), { code: "stale_dataset" });
+        }
         tail = page.at(-1)?.id;
         update(({ rows }) => ({
           rows: appendPage ? [...rows, ...page] : page,
@@ -169,7 +173,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   const [renameError, setRenameError] = useState("");
   const [nameRefreshFailure, setNameRefreshFailure] = useState(null);
   const [nameRefresh, setNameRefresh] = useState(null);
-  const list = useList(selectedRepertoire ? repertoireLinesPath(selectedRepertoire, selectedRepertoire.dataset) : null);
+  const list = useList(selectedRepertoire ? repertoireLinesPath(selectedRepertoire, selectedRepertoire.dataset) : null,
+    selectedRepertoire?.dataset);
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
   } : initial);
@@ -511,16 +516,23 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     refreshSavedRepertoire(scope, entry.command.dataset);
     if (!browserDataset) onSaved();
   }
-  function rejectBrowserReplacement(entry) {
-    setReplacementEntry(null);
-    void settleReplacement(browserDataset, continuationId, entry.command.request, false).catch(() => {});
+  async function rejectBrowserReplacement(entry) {
+    const command = entry?.command;
+    if (!browserDataset || !continuationId || command?.dataset !== browserDataset || command.kind !== "replace_reply" || !command.request) return;
+    try { await settleReplacement(browserDataset, continuationId, command.request, false); }
+    catch { throw new Error("This browser could not clear the rejected reply replacement from the retained continuation."); }
+    if (mounted.current) setReplacementEntry(current => current?.command.request === command.request ? null : current);
+  }
+  async function showReplacementRejection(problem, entry) {
+    let message = problem.message;
+    try { await rejectBrowserReplacement(entry); }
+    catch (failure) { message += " " + failure.message; }
+    if (mounted.current) setDraftError(message);
   }
   const checkingEdit = useLineEditStatus(editing ? null : pendingEdit, {
-    onSaved: finishRecoveredEdit, onRejected: problem => {
-      if (replacementEntry?.command.request === pendingEdit?.command.request && replacementEntry) {
-        rejectBrowserReplacement(replacementEntry);
-        setDraftError(problem.message);
-      } else setLineEditError(problem.message);
+    onSaved: finishRecoveredEdit, onRejected: (problem, entry) => {
+      if (replacementEntry?.command.request === entry.command.request) return showReplacementRejection(problem, entry);
+      if (mounted.current) setLineEditError(problem.message);
     }, onRead: setEditStatusError,
     onMissing: () => setLineEditError("The save could not be found. Retry the original save."),
   });
@@ -542,10 +554,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       const result = await deliverLineEdit(replacementEntry);
       if (result.kind !== "pending") finishBrowserReplacement(result, replacementEntry);
     } catch (problem) {
-      setDraftError(problem.message);
-      if (["stale_opening_edit", "superseded_opening_edit", "opening_edit_failed",
-        "opening_edit_expired", "invalid_opening_edit", "opening_edit_over_budget",
-        "opening_reply_conflict"].includes(problem.code)) rejectBrowserReplacement(replacementEntry);
+      if (terminalLineEditRejection(problem)) await showReplacementRejection(problem, replacementEntry);
+      else if (mounted.current) setDraftError(problem.message);
     } finally { setBusy(false); }
   }
 
@@ -579,6 +589,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     initialPly={editing.initialMovement ? editing.ply : null} initialMovement={editing.initialMovement}
     saveLabel={editing.initialMovement ? "Confirm reply replacement" : undefined}
+    onTerminalRejection={editing.initialMovement ? rejectBrowserReplacement : undefined}
     onAttempt={editing.initialMovement ? async entry => {
       const parked = browserDraft({ replacementEntry: entry });
       await retainContinuation(parked);

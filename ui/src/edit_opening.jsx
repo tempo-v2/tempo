@@ -51,6 +51,7 @@ const rejectedEdits = new Set([
   "invalid_opening_edit", "stale_opening_edit", "opening_edit_over_budget", "opening_reply_conflict",
   "superseded_opening_edit", "opening_edit_expired", "opening_edit_failed",
 ]);
+export const terminalLineEditRejection = problem => rejectedEdits.has(problem?.code);
 const journalEvent = "tempo-line-edit";
 const journalKey = dataset => journalEvent + ":" + dataset;
 const statusKey = dataset => "tempo-line-edit-status:" + dataset;
@@ -198,7 +199,7 @@ export async function deliverLineEdit(entry) {
     settleLineEdit(entry);
     return result;
   } catch (problem) {
-    if (rejectedEdits.has(problem.code)) settleLineEdit(entry);
+    if (terminalLineEditRejection(problem)) settleLineEdit(entry);
     throw problem;
   }
 }
@@ -229,9 +230,10 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
           settled = true;
           if (mounted.current && (matched || received)) saved(status.receipt, entry);
         } else if (status?.kind === "failed" && typeof status.code === "string" && typeof status.error === "string") {
+          if (!terminalLineEditRejection(status)) return read(status.error);
           const matched = settleLineEdit(entry);
           settled = true;
-          if (mounted.current && (matched || received)) rejected(Object.assign(new Error(status.error), { code: status.code }));
+          if (matched || received) await rejected(Object.assign(new Error(status.error), { code: status.code }), entry);
         } else if (status?.kind === "missing") {
           const matched = await clearLineEditStatus(entry, command);
           settled = true;
@@ -248,7 +250,7 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
 }
 
 export function EditOpening({ line, initialPly = null, initialMovement, saveLabel = "Save changes",
-  sounds, onCancel, onReload, onSaved, onAttempt }) {
+  sounds, onCancel, onReload, onSaved, onAttempt, onTerminalRejection }) {
   const desktop = useDesktopBoard();
   const [promotionTarget, setPromotionTarget] = useState(null);
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
@@ -301,15 +303,21 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     const route = entry.command.kind === "edit_route" ? { ...line.route, moves: entry.command.moves } : undefined;
     onSaved({ ...line, ...result, route }, entry);
   }
-  function reject(problem) {
+  function reject(problem, message = problem.message) {
     setAttempt(null);
     setPendingCommand(null);
     setStatusError("");
-    setFailure(problem.message);
+    setFailure(message);
     if (["stale_opening_edit", "superseded_opening_edit"].includes(problem.code)) setStale(true);
   }
+  async function rejectTerminal(problem, entry) {
+    let message = problem.message;
+    try { await onTerminalRejection?.(entry); }
+    catch (failure) { message += " " + failure.message; }
+    if (mounted.current) reject(problem, message);
+  }
   const awaitingStatus = useLineEditStatus(attempt, {
-    command: pendingCommand, onSaved: finish, onRejected: reject, onRead: setStatusError,
+    command: pendingCommand, onSaved: finish, onRejected: rejectTerminal, onRead: setStatusError,
     onMissing: () => { setPendingCommand(null); setFailure("The save could not be found. Retry the original save."); },
   });
   async function save() {
@@ -330,6 +338,10 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
         finish(result, entry);
       }
     } catch (problem) {
+      if (terminalLineEditRejection(problem)) {
+        await rejectTerminal(problem, entry);
+        return;
+      }
       if (!mounted.current) return;
       if (entryPending(entry)) {
         setAttempt(entry);

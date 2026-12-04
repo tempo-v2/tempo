@@ -142,9 +142,15 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     route: { moves: aDraft.moves }, color: "white", destination: { kind: "new" }, start_at: 0 } };
   const session = new Map([[legacyKey, JSON.stringify(aDraft)]]);
   const local = new Map([[journalKey, JSON.stringify(pending)], ["tempo-v2-board-sounds", "false"]]);
+  let replacementCleanupFails = false;
   const storage = values => ({
     getItem: key => values.get(key) ?? null,
-    setItem: (key, value) => values.set(key, value),
+    setItem: (key, value) => {
+      if (replacementCleanupFails && values === local && key === journalKey && !JSON.parse(value).replacementEntry) {
+        throw new Error("Fixture continuation storage failure");
+      }
+      values.set(key, value);
+    },
     removeItem: key => values.delete(key),
   });
   const globals = {
@@ -174,6 +180,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const savedLineReads = [];
   const renameReads = [];
   let switchAfterRename = false;
+  let foreignSavedLinePage = false;
+  let replacementCase;
+  let resolveReplacement;
+  const replacementRequests = [];
+  const replacementStatus = "a".repeat(64);
   const unexpected = [];
   const staleFeedback = () => Response.json({ code: "stale_dataset", error: "Dataset changed." }, { status: 409 });
   t.mock.method(globalThis, "fetch", async (path, request) => {
@@ -183,6 +194,24 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
         : Response.json({ dataset });
       case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
+      case "/api/openings/browse/conflict": return Response.json({ kind: "conflict", proposed: "e2e4",
+        witness: { line_id: "saved-line", revision: 3, name: "Saved line", ply: 0, start_at: 0,
+          route: { fen: gameRoute.fen, moves: ["d2d4"] } } });
+      case "/api/openings/edit": {
+        const command = JSON.parse(request.body);
+        replacementRequests.push(command);
+        if (replacementCase === "lost") throw new TypeError("Reply lost");
+        if (replacementCase === "detached") return new Promise(resolve => { resolveReplacement = resolve; });
+        if (replacementCase === "direct") return Response.json({ code: "stale_opening_edit", error: "Reply changed." }, { status: 409 });
+        return Response.json({ kind: "pending", command: replacementStatus });
+      }
+      case "/api/openings/edit/status":
+        assert.equal(url.searchParams.get("dataset"), "A");
+        assert.equal(url.searchParams.get("command"), replacementStatus);
+        if (replacementCase === "profile") {
+          return Response.json({ kind: "failed", code: "other_opening_dataset", error: "Original profile unavailable." });
+        }
+        return Response.json({ kind: "failed", code: "opening_edit_failed", error: "Replacement failed." });
       case "/api/openings/repertoires": {
         const expected = url.searchParams.get("dataset");
         repertoireReads.push({ expected, active: dataset });
@@ -194,6 +223,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         const after = url.searchParams.get("after");
         savedLineReads.push({ expected, after });
         if (expected !== dataset) return staleFeedback();
+        if (foreignSavedLinePage) return Response.json([{ dataset: "B", id: "foreign", name: "Foreign saved line" }]);
         return Response.json(Array.from({ length: 100 }, (_, index) => ({ dataset, id: `line-${index}`,
           name: `${dataset} saved line ${index}`, repertoire_id: "saved", color: "white", start_at: 0, route: gameRoute })));
       }
@@ -482,6 +512,14 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.doesNotMatch(document.body.textContent, /[AB] saved line 0/);
     assert.equal(Boolean(button("Retry list")), false);
 
+    dataset = "A";
+    foreignSavedLinePage = true;
+    await openLibrary();
+    await click("Browse moves");
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.doesNotMatch(document.body.textContent, /Foreign saved line/);
+    foreignSavedLinePage = false;
+
     const renameKey = "tempo-repertoire-rename:A";
     const rename = { id: "saved", color: "white", command: {
       dataset: "A", request: "a".repeat(32), revision: 1, name: "Accepted rename",
@@ -503,6 +541,60 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Retry rename");
     assert.deepEqual(renameReads, ["A", "A"]);
     assert.match(document.body.textContent, /Verified current name/);
+
+    const replacementDraft = { ...aDraft, destination: { id: "saved", color: "white", example_line: "A repertoire" },
+      possibleReplacement: true };
+    async function openReplacement() {
+      local.set(journalKey, JSON.stringify(replacementDraft));
+      await click("Openings");
+      await click("Resume line draft");
+      await click("Review reply replacement");
+      assert.equal(document.querySelector("h1").textContent, "Edit line");
+      await click("Confirm reply replacement");
+    }
+    for (const outcome of ["direct", "polled", "detached", "lost"]) {
+      replacementCase = outcome;
+      const before = replacementRequests.length;
+      await openReplacement();
+      assert.equal(replacementRequests.length, before + 1);
+      const command = replacementRequests.at(-1);
+      assert.equal(command.kind, "replace_reply");
+      assert.equal(command.dataset, "A");
+      if (outcome === "detached") {
+        await click("Openings");
+        await act(async () => resolveReplacement(Response.json({ code: "stale_opening_edit", error: "Reply changed." }, { status: 409 })));
+      } else if (outcome === "lost") {
+        assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry.command, command);
+        assert.match(document.body.textContent, /Reply lost/);
+        await click("Return to saved lines");
+        replacementCase = "polled";
+        await click("Resume reply replacement");
+        assert.deepEqual(replacementRequests.at(-1), command, "an uncertain delivery reuses the exact command");
+      }
+      assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null, `${outcome} definitive rejection clears the exact continuation command`);
+      if (outcome === "direct") {
+        await click("Return to saved lines");
+        assert.equal(Boolean(button("Resume reply replacement")), false);
+      }
+    }
+
+    replacementCase = "direct";
+    replacementCleanupFails = true;
+    await openReplacement();
+    assert.match(document.body.textContent, /could not clear the rejected reply replacement/);
+    const rejectedCommand = replacementRequests.at(-1);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry.command, rejectedCommand);
+    replacementCleanupFails = false;
+    await click("Return to saved lines");
+    await click("Resume reply replacement");
+    assert.deepEqual(replacementRequests.at(-1), rejectedCommand);
+    assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null);
+
+    replacementCase = "profile";
+    await openReplacement();
+    const mismatchedCommand = replacementRequests.at(-1);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry.command, mismatchedCommand);
+    assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A")).command, mismatchedCommand);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());
