@@ -8,6 +8,9 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
+const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
+const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
+
 test("mounted Openings plays while profile confirmation is pending and restores only an idle matching board", async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
@@ -20,7 +23,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -28,13 +31,19 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "profile failure and retry preserve local moves", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], failedCheck: true },
     { label: "a learner move after the saved line ends is a neutral departure", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: [] },
     { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
+    { label: "an uncovered repertoire does not offer a played continuation", dataset: "A", moves: caroMoves, san: caroSan,
+      selected: true, next: [], matched: null, addPlayedLine: false },
+    { label: "an opponent's departure without a played learner reply cannot be added", dataset: "A",
+      moves: caroMoves.slice(0, -1), san: caroSan.slice(0, -1), selected: true, next: ["e7e6"], matched: 9, addPlayedLine: false },
+    { label: "a played line after a saved opponent reply keeps the later learner move", dataset: "A",
+      moves: caroMoves, san: caroSan, selected: true, next: ["e7e6"], matched: 9, addPlayedLine: true },
   ]) {
     await t.test(label, async t => {
       const { window, document } = parseHTML("<html><body><main></main></body></html>");
       window.matchMedia = () => ({ matches: true });
       const storageKey = "tempo-opening-browser";
       const savedBook = { id: "old-repertoire", color: "white", example_line: "Saved opening" };
-      const savedMoves = next ? departedMoves : ["e2e4"];
+      const savedMoves = next ? moves : ["e2e4"];
       const values = new Map([[storageKey, JSON.stringify({ dataset: "A", game: savedMoves, gamePly: savedMoves.length,
         selected: savedBook, sources: { stockfish: false, similar: false, maia: false } })]]);
       const reads = [];
@@ -62,7 +71,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
         if (path === "/api/openings/browse") {
           bookReads.push(JSON.parse(request.body));
-          return Promise.resolve(Response.json({ kind: "page", books: next ? [{ repertoire: savedBook, matched: 2, next, lines: [] }] : [] }));
+          return Promise.resolve(Response.json({ kind: "page", books: next ? [{ repertoire: savedBook, matched, next, lines: [] }] : [] }));
         }
         assert.fail("Unexpected request " + path);
       });
@@ -123,7 +132,18 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.deepEqual(requests, failedCheck
           ? ["/api/context", "/api/context", "/api/openings/browse"]
           : ["/api/context", "/api/openings/browse"]);
-        if (next) {
+        if (addPlayedLine !== undefined) {
+          const playedLineActions = [...document.querySelectorAll("button")]
+            .filter(element => element.textContent.startsWith("Add played line"));
+          assert.equal(playedLineActions.length, Number(addPlayedLine));
+          if (addPlayedLine) {
+            await act(async () => click("1. e4"));
+            await act(async () => click("Add played line through 6. Nc3"));
+            assert.deepEqual(drafts[0].moves, caroMoves);
+            assert.equal(drafts[0].start_at, 10, "the anchor includes the opponent's departure");
+            assert.equal(drafts[0].possibleReplacement, false);
+          }
+        } else if (next) {
           const hasSavedReply = next.length > 0;
           assert.equal(Boolean(button("Review your missed move")), hasSavedReply, "only a saved reply can be missed");
           assert.match(document.body.textContent, hasSavedReply ? /First move out of book.*Book moves.*Bc4/ : /Book ends here/);
@@ -223,6 +243,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let foreignSavedLinePage = false;
   let replacementCase;
   let resolveReplacement;
+  let manualGame;
   let holdConflictRead = false;
   let releaseConflictRead;
   let conflictSignal;
@@ -240,11 +261,15 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
         : Response.json({ dataset });
-      case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
+      case "/api/openings/browse": return Response.json({ kind: "page", books: manualGame
+        ? [{ repertoire: { id: "saved", color: "white", example_line: "A repertoire" }, matched: 8, next: ["f1d3"], lines: [] }]
+        : [] });
       case "/api/openings/browse/anchor":
         return holdAnchor ? new Promise(resolve => { resolveAnchor = resolve; }) : Response.json({ kind: "branch", start_at: 0 });
       case "/api/openings/browse/conflict": {
-        const preview = { kind: "conflict", proposed: "e2e4", witness: { line_id: "saved-line", revision: 3,
+        const preview = manualGame ? { kind: "conflict", proposed: "c2c4", witness: { line_id: "caro-kann", revision: 3,
+          name: "Caro-Kann", ply: 8, start_at: 0, route: { fen: gameRoute.fen, moves: [...caroMoves.slice(0, 8), "f1d3"] } } }
+          : { kind: "conflict", proposed: "e2e4", witness: { line_id: "saved-line", revision: 3,
           name: "Saved line", ply: 0, start_at: 0, route: { fen: gameRoute.fen, moves: ["d2d4"] } } };
         if (holdConflictRead) {
           conflictSignal = request.signal;
@@ -1026,6 +1051,37 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.deepEqual(deliveries.at(-1).destination, { kind: "existing", repertoire_id: "saved" });
     assert.deepEqual(deliveries.at(-1).route, deletedDestination.route);
     assert.equal(local.has(journalKey), false);
+
+    await click("Library");
+    manualGame = true;
+    session.set("tempo-opening-browser", JSON.stringify({ dataset: "A", game: caroMoves, gamePly: caroMoves.length,
+      selected: { id: "saved", color: "white", example_line: "A repertoire" },
+      sources: { stockfish: false, similar: false, maia: false } }));
+    await click("Browse");
+    for (let tick = 0; tick < 50 && !button("Review your missed move"); tick += 1) {
+      await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+    }
+    await click("Review your missed move");
+    assert.match(document.body.textContent, /return to the game to check the full played line against this repertoire/);
+    await click("Back to game");
+    await click("1. e4");
+    for (let tick = 0; tick < 50 && !button("Review your missed move"); tick += 1) {
+      await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+    }
+    const beforePlayedLine = replacementRequests.length;
+    await click("Add played line through 6. Nc3");
+    const parkedLine = session.get(parkedA);
+    assert.ok(parkedLine, "Add played line opens a draft even from the rewound cursor");
+    const playedLine = JSON.parse(parkedLine);
+    assert.deepEqual(playedLine.moves, caroMoves, "Add played line retains every move despite the rewound cursor");
+    assert.equal(playedLine.start_at, 8);
+    assert.equal(playedLine.destination.id, "saved");
+    assert.equal(playedLine.dataset, "A");
+    assert.equal(playedLine.possibleReplacement, true);
+    await click("Review reply replacement");
+    assert.equal(document.querySelector("h1").textContent, "Edit line");
+    assert.equal(button("Confirm reply replacement").disabled, false);
+    assert.equal(replacementRequests.length, beforePlayedLine, "opening the replacement preview doesn't confirm it");
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

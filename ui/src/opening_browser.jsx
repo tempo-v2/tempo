@@ -183,8 +183,10 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     shown.every((move, index) => move === entered[index]) && legalMoves.includes(gameMove.uci);
   const learnerDeparture = departureMove?.color === selected?.color[0] && Boolean(departureMove);
   const missedMove = learnerDeparture && chosen.next.length > 0;
+  const continuationStart = departed ? matched + Number(history[matched].color !== selected.color[0]) : 0;
   const possibleReplacement = Boolean(departed && chosen?.next.length &&
     history[matched]?.color === selected?.color[0]);
+  const canAddPlayedLine = dataset && departureMove && !current.error && !resumableDraft && continuationStart < entered.length;
   useLayoutEffect(() => sounds.cancel, [sounds, selected?.id, flipped, Boolean(analysis)]);
   useEffect(() => {
     if (!dataset) return;
@@ -232,7 +234,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     let moves = shown;
     if (line) moves = line.moves;
     else if (departureMove) {
-      moves = entered.slice(0, matched + Number(departureMove.color !== selected.color[0]));
+      moves = entered.slice(0, continuationStart);
     }
     const lastGameMove = !line && learnerDeparture
       ? { ply: matched, uci: entered[matched], san: departureMove.san } : null;
@@ -241,22 +243,14 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     } }));
   }
 
-  function draft() {
-    if (!dataset || !shown.length || resumableDraft) return;
-    let start = 0;
-    if (selected && typeof matched === "number") {
-      if (matched === shown.length) return;
-      const first = history[matched];
-      start = matched + Number(first.color !== selected.color[0]);
-    }
-    if (start >= shown.length) return;
-    onDraft({ ...route, start_at: start, color: selected?.color, possibleReplacement,
+  function draft(moves) {
+    if (!dataset || resumableDraft || matched === moves.length || continuationStart >= moves.length) return;
+    onDraft({ fen: rootFen, moves, start_at: continuationStart, color: selected?.color, possibleReplacement,
       destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
   }
 
   const noNewMove = !dataset || !shown.length || (selected && (!current || current.error ||
-    matched === shown.length || (departed && matched + 1 === shown.length &&
-      history[matched]?.color !== selected.color[0])));
+    matched === shown.length || continuationStart >= shown.length));
   const matchingGroups = groups.filter(item => item.matched === entered.length);
   const priorGroups = groups.filter(item => item.matched !== null)
     .sort((a, b) => b.matched - a.matched);
@@ -315,7 +309,12 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {chosen.next.length > 0 && <p>Book moves{" · "}{chosen.next.map(move =>
               play(position({ fen: rootFen, moves: entered.slice(0, matched) }), move).san).join(", ")}</p>}
           </>}
-          <div className="controls"><button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : "Analyze position"}</button></div>
+          <div className="controls">
+            <button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : "Analyze position"}</button>
+            {canAddPlayedLine && <button type="button" onClick={() => draft(entered)}>
+              Add played line through {label(history.at(-1))}
+            </button>}
+          </div>
           {chosen ? <>
             {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
             <ul>{chosen.lines.map(line => <li key={line.id}><button type="button" onClick={() => analyze(line)}>{line.name}</button></li>)}</ul>
@@ -341,10 +340,12 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               Try your game move · {gameMove.san}
             </button>}
             <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
-              onClick={draft}>{possibleReplacement ? "Save line and review reply replacement" : "Add to repertoire"}</button>
+              onClick={() => draft(shown)}>{possibleReplacement ? "Save line and review reply replacement" : "Add to repertoire"}</button>
           </div>
           {selected && matched === shown.length && <p>These moves are already in {selected.example_line}.</p>}
-          {selected && departed && noNewMove && <p>Play your reply to add this continuation.</p>}
+          {selected && noNewMove && !resumableDraft && analysis.lastGameMove &&
+            <p>Play your reply here, or return to the game to check the full played line against this repertoire.</p>}
+          {selected && departed && noNewMove && !analysis.lastGameMove && <p>Play your reply to add this continuation.</p>}
           <OpeningAnalysis game={game} route={route} book={selected} dataset={dataset}
             staleSources={staleSources} onScopedDatasetChanged={(source, scopedDataset) =>
               setStaleSources(prior => ({ ...prior, [source]: scopedDataset }))}

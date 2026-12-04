@@ -92,7 +92,10 @@ sources, board and authoring controls available.
 ## Authoring and recovery
 
 The handoff provides the chosen complete route and exact continuation start
-to the existing Openings form. An addressed draft from Browse, Games or
+to the existing Openings form. In Browse, Add played line uses all entered
+moves, even with the board rewound. It is available when the selected
+repertoire has a known departure and the entered route includes a learner
+reply at the authoring anchor. An addressed draft from Browse, Games or
 Opening Patterns carries its original dataset. The Library destination page
 checks that dataset in the same read snapshot before looking up repertoires.
 Saved-line navigation and retained rename refresh also check the dataset in
