@@ -1,4 +1,4 @@
-use crate::providers::Provider;
+use crate::{providers::Provider, scanner::Detector};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,33 @@ impl std::error::Error for WorkerUnavailable {}
 
 // A new capture can write a finding, a qualification row and a counter update.
 // Keep the remaining eight writes available for the scan checkpoint.
+pub(crate) fn scan_operation(detector: Detector, archive: bool) -> &'static str {
+    match (detector, archive) {
+        (Detector::Repertoire, true) => "compare_all",
+        (Detector::Capture, true) => "capture_all",
+        (Detector::Repertoire, false) => "compare_new",
+        (Detector::Capture, false) => "capture_new",
+        (Detector::Fork, true) => "fork_all",
+        (Detector::Fork, false) => "fork_new",
+        (Detector::Mate, true) => "mate_all",
+        (Detector::Mate, false) => "mate_new",
+    }
+}
+
+pub(crate) fn scan_detector(operation: &str) -> Option<(Detector, bool)> {
+    match operation {
+        "compare_all" => Some((Detector::Repertoire, true)),
+        "capture_all" => Some((Detector::Capture, true)),
+        "compare_new" => Some((Detector::Repertoire, false)),
+        "capture_new" => Some((Detector::Capture, false)),
+        "fork_all" => Some((Detector::Fork, true)),
+        "fork_new" => Some((Detector::Fork, false)),
+        "mate_all" | "mate_backfill" => Some((Detector::Mate, true)),
+        "mate_new" | "mate_audit" => Some((Detector::Mate, false)),
+        _ => None,
+    }
+}
+
 pub const MAX_FINDINGS_PER_APPLY: usize = 40;
 pub const MAX_APPLY_ROWS: u64 = 128;
 

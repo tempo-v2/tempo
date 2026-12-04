@@ -119,33 +119,6 @@ impl Detector {
         }
     }
 
-    pub fn job(self, archive: bool) -> &'static str {
-        match (self, archive) {
-            (Self::Repertoire, true) => "compare_all",
-            (Self::Capture, true) => "capture_all",
-            (Self::Repertoire, false) => "compare_new",
-            (Self::Capture, false) => "capture_new",
-            (Self::Fork, true) => "fork_all",
-            (Self::Fork, false) => "fork_new",
-            (Self::Mate, true) => "mate_all",
-            (Self::Mate, false) => "mate_new",
-        }
-    }
-
-    pub fn from_job(operation: &str) -> Option<(Self, bool)> {
-        match operation {
-            "compare_all" => Some((Self::Repertoire, true)),
-            "capture_all" => Some((Self::Capture, true)),
-            "compare_new" => Some((Self::Repertoire, false)),
-            "capture_new" => Some((Self::Capture, false)),
-            "fork_all" => Some((Self::Fork, true)),
-            "fork_new" => Some((Self::Fork, false)),
-            "mate_all" | "mate_backfill" => Some((Self::Mate, true)),
-            "mate_new" | "mate_audit" => Some((Self::Mate, false)),
-            _ => None,
-        }
-    }
-
     pub fn accepts(self, observation: &Observation) -> bool {
         matches!(
             (self, observation),

@@ -23,6 +23,19 @@ CREATE TABLE game_mate_audit (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX game_mate_audit_pending ON game_mate_audit(card) WHERE outcome IS NULL;
 
+-- Mutable current card pointers may be revised while their prior content
+-- remains addressable, even if the previous material lesson was never issued.
+CREATE TABLE archived_game_tactic_content (
+    card TEXT NOT NULL REFERENCES tactics(id),
+    version TEXT NOT NULL,
+    name TEXT NOT NULL,
+    route TEXT NOT NULL,
+    title TEXT NOT NULL,
+    answers TEXT NOT NULL,
+    title_after_answer INTEGER NOT NULL,
+    PRIMARY KEY(card,version)
+) STRICT, WITHOUT ROWID;
+
 DROP INDEX jobs_visible_latest;
 CREATE INDEX jobs_visible_latest ON jobs(id)
     WHERE operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all';

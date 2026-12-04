@@ -1737,6 +1737,23 @@ pub(crate) fn withdraw_game_material_at(db: &Connection, game: &str, ply: usize)
     )? == 1)
 }
 
+fn archive_game_tactic_content(db: &rusqlite::Transaction<'_>, card: &str) -> Result<()> {
+    let (published, answers): (Option<String>, String) = db.query_row(
+        "SELECT l.version,c.answers FROM cards c LEFT JOIN lichess_cards l ON l.card=c.id WHERE c.id=?1",
+        [card],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let version = crate::card_revision::tactic_version(published.as_deref(), &answers);
+    db.execute(
+        "INSERT INTO archived_game_tactic_content
+         SELECT t.id,?2,t.name,t.route,c.title,c.answers,c.title_after_answer
+         FROM tactics t JOIN cards c ON c.id=t.id WHERE t.id=?1
+         ON CONFLICT DO NOTHING",
+        params![card, version],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn publish_game_mate(
     db: &rusqlite::Transaction<'_>,
     game: &str,
@@ -1761,6 +1778,7 @@ pub(crate) fn publish_game_mate(
         .optional()?;
     if let Some(id) = existing {
         ensure!(id == plan.id, "Conflicting game tactic identity");
+        archive_game_tactic_content(db, &id)?;
         revise_game_line(db, &id, exercise, answers, label)?;
         db.execute(
             "UPDATE tactics SET retired=0,game_discovery=1 WHERE id=?1",
@@ -1787,6 +1805,7 @@ pub(crate) fn replace_game_fork_with_capture(
         fen,
         moves: vec![best.clone()],
     };
+    archive_game_tactic_content(db, card)?;
     db.execute("DELETE FROM lichess_cards WHERE card=?1", [card])?;
     db.execute(
         "UPDATE tactics SET name=?2,route=?3,game_discovery=0 WHERE id=?1",

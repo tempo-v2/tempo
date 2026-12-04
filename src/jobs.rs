@@ -489,8 +489,8 @@ fn run(
             });
         }
         ("archive", "compare_game") => return feedback_turn(db, writer, staging, job, deadline),
-        ("archive", operation) if Detector::from_job(operation).is_some() => {
-            let (detector, whole_archive) = Detector::from_job(operation).unwrap();
+        ("archive", operation) if job_store::scan_detector(operation).is_some() => {
+            let (detector, whole_archive) = job_store::scan_detector(operation).unwrap();
             if detector_turn(db, writer, staging, job, detector, whole_archive, deadline)? {
                 return Ok(());
             }

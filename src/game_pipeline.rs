@@ -18,7 +18,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior::Immediate, params};
 
 fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
-    if let Some((detector, _)) = Detector::from_job(operation) {
+    if let Some((detector, _)) = job_store::scan_detector(operation) {
         db.execute(
             "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version)
              VALUES ('archive','',?1,'queued',?2,?3) ON CONFLICT(parent_id,operation) DO NOTHING",
@@ -100,10 +100,30 @@ fn archive_game(
             params![added, !added, job],
         )?;
         if added {
-            enqueue(&tx, job, Detector::Repertoire.job(false), &game_id)?;
-            enqueue(&tx, job, Detector::Capture.job(false), &game_id)?;
-            enqueue(&tx, job, Detector::Fork.job(false), &game_id)?;
-            enqueue(&tx, job, Detector::Mate.job(false), &game_id)?;
+            enqueue(
+                &tx,
+                job,
+                job_store::scan_operation(Detector::Repertoire, false),
+                &game_id,
+            )?;
+            enqueue(
+                &tx,
+                job,
+                job_store::scan_operation(Detector::Capture, false),
+                &game_id,
+            )?;
+            enqueue(
+                &tx,
+                job,
+                job_store::scan_operation(Detector::Fork, false),
+                &game_id,
+            )?;
+            enqueue(
+                &tx,
+                job,
+                job_store::scan_operation(Detector::Mate, false),
+                &game_id,
+            )?;
         }
     }
     checkpoint(&tx, false)?;
@@ -119,7 +139,7 @@ pub fn start_scan(db: &mut Connection, job: i64, cursor: &str) -> Result<()> {
         Detector::Fork,
         Detector::Mate,
     ] {
-        let child = stage(&tx, job, detector.job(true))?;
+        let child = stage(&tx, job, job_store::scan_operation(detector, true))?;
         tx.execute(
             "UPDATE jobs SET cursor=?2 WHERE id=?1",
             params![child, cursor],
@@ -238,7 +258,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 batch.version,
                 batch.after,
                 batch.finished,
-                batch.detector.job(batch.cursor.is_some()),
+                job_store::scan_operation(batch.detector, batch.cursor.is_some()),
             ],
         )? == 1,
         "detector checkpoint changed"
@@ -689,84 +709,113 @@ pub(crate) mod tests {
             study::{AnswerAction, AnswerIntentV1, Next},
             study_store,
         };
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("db");
-        let mut db = Database::predecessor(&path, 62)?;
-        let fen = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
-        let old_answer = "d6e6";
-        let pgn = format!(
-            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2"
-        );
-        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
-        games::accept_game(&db, &game)?;
-        let game = game.game.id;
-        let plan = catalog::prepare_tactic(catalog::TacticInput {
-            name: "Earlier material",
-            route: &chess::Route {
-                fen: fen.into(),
-                moves: vec![old_answer.into()],
-            },
-            answers: &[old_answer.into()],
-            source: Some((&game, 0, "d6c6")),
-        })?;
-        let card = catalog::apply_tactic(&db, &plan)?;
-        while !crate::queue_store::seed_batch(&mut db)? {}
-        crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
-        let issued = review::next(
-            &mut db,
-            Next {
-                after: None,
-                dataset: None,
-            },
-        )?
-        .unwrap();
-        assert!(matches!(
-            issued.activity,
-            crate::study::Activity::SingleAnswer { .. }
-        ));
-        drop(db);
+        for issue_before_migration in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("db");
+            let mut db = Database::predecessor(&path, 62)?;
+            let fen = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+            let old_answer = "d6e6";
+            let pgn = format!(
+                "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2"
+            );
+            let game =
+                games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+            games::accept_game(&db, &game)?;
+            let game = game.game.id;
+            let plan = catalog::prepare_tactic(catalog::TacticInput {
+                name: "Earlier material",
+                route: &chess::Route {
+                    fen: fen.into(),
+                    moves: vec![old_answer.into()],
+                },
+                answers: &[old_answer.into()],
+                source: Some((&game, 0, "d6c6")),
+            })?;
+            let card = catalog::apply_tactic(&db, &plan)?;
+            let prior_content: (String, String, String) = db.query_row(
+            "SELECT t.name,t.route,c.answers FROM tactics t JOIN cards c ON t.id=c.id WHERE t.id=?1",
+            [&card], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+            let issued = if issue_before_migration {
+                while !crate::queue_store::seed_batch(&mut db)? {}
+                crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+                let issued = review::next(
+                    &mut db,
+                    Next {
+                        after: None,
+                        dataset: None,
+                    },
+                )?
+                .unwrap();
+                assert!(matches!(
+                    issued.activity,
+                    crate::study::Activity::SingleAnswer { .. }
+                ));
+                Some(issued)
+            } else {
+                None
+            };
+            drop(db);
 
-        Database::migrate_games(&path)?;
-        let mut db = Database::init(&path)?;
-        assert!(catalog::tactics(&db, "")?.is_empty());
-        assert_eq!(study_store::current(&db)?.unwrap().attempt, issued.attempt);
-        let scan = db.query_row(
-            "SELECT id FROM jobs WHERE operation='mate_audit'",
-            [],
-            |row| row.get(0),
+            Database::migrate_games(&path)?;
+            let mut db = Database::init(&path)?;
+            assert!(catalog::tactics(&db, "")?.is_empty());
+            assert_eq!(
+                study_store::current(&db)?.map(|view| view.attempt),
+                issued.as_ref().map(|view| view.attempt)
+            );
+            let scan = db.query_row(
+                "SELECT id FROM jobs WHERE operation='mate_audit'",
+                [],
+                |row| row.get(0),
+            )?;
+            run_mate_scan(&mut db, &game, scan)?;
+            let next_version: String = db.query_row(
+                "SELECT version FROM lichess_cards WHERE card=?1",
+                [&card],
+                |row| row.get(0),
+            )?;
+            assert_eq!(next_version, "short-mate-1");
+            let prior_version = crate::card_revision::tactic_version(None, &prior_content.2);
+            let archived: (String, String, String) = db.query_row(
+            "SELECT name,route,answers FROM archived_game_tactic_content WHERE card=?1 AND version=?2",
+            params![card, prior_version], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        run_mate_scan(&mut db, &game, scan)?;
-        let next_version: String = db.query_row(
-            "SELECT version FROM lichess_cards WHERE card=?1",
-            [&card],
-            |row| row.get(0),
-        )?;
-        assert_eq!(next_version, "short-mate-1");
-        let retained = study_store::current(&db)?.unwrap();
-        assert!(matches!(
-            retained.activity,
-            crate::study::Activity::SingleAnswer { .. }
-        ));
-        let command = || AnswerIntentV1 {
-            attempt: retained.attempt,
-            dataset: retained.dataset.clone(),
-            action: AnswerAction::Play(old_answer.into()),
-        };
-        let accepted = serde_json::to_value(review::answer(&mut db, command())?)?;
-        assert_eq!(accepted["rating"], "Good");
-        assert_eq!(accepted["answers"], serde_json::json!([old_answer]));
-        let before = db.total_changes();
-        assert_eq!(
-            serde_json::to_value(review::answer(&mut db, command())?)?,
-            accepted
-        );
-        assert_eq!(db.total_changes(), before);
+            assert_eq!(archived, prior_content);
+            if !issue_before_migration {
+                assert!(study_store::current(&db)?.is_none());
+                continue;
+            }
+            let retained = study_store::current(&db)?.unwrap();
+            assert!(matches!(
+                retained.activity,
+                crate::study::Activity::SingleAnswer { .. }
+            ));
+            let command = || AnswerIntentV1 {
+                attempt: retained.attempt,
+                dataset: retained.dataset.clone(),
+                action: AnswerAction::Play(old_answer.into()),
+            };
+            let accepted = serde_json::to_value(review::answer(&mut db, command())?)?;
+            assert_eq!(accepted["rating"], "Good");
+            assert_eq!(accepted["answers"], serde_json::json!([old_answer]));
+            let before = db.total_changes();
+            assert_eq!(
+                serde_json::to_value(review::answer(&mut db, command())?)?,
+                accepted
+            );
+            assert_eq!(db.total_changes(), before);
+        }
         Ok(())
     }
 
     fn scan_forks(db: &mut Connection, game: &str, parent: i64, archive: bool) -> Result<()> {
         use crate::capture_publication::test_support::test_deadline;
-        let scan = stage(db, parent, Detector::Fork.job(archive))?;
+        let scan = stage(
+            db,
+            parent,
+            job_store::scan_operation(Detector::Fork, archive),
+        )?;
         let bytes = prepare_capture(
             db,
             game,
@@ -1121,8 +1170,16 @@ pub(crate) mod tests {
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','scan','running')", [])?;
         let parent = db.last_insert_rowid();
         start_scan(&mut db, parent, "fixture-cursor")?;
-        let comparison = stage(&db, parent, Detector::Repertoire.job(true))?;
-        let capture = stage(&db, parent, Detector::Capture.job(true))?;
+        let comparison = stage(
+            &db,
+            parent,
+            job_store::scan_operation(Detector::Repertoire, true),
+        )?;
+        let capture = stage(
+            &db,
+            parent,
+            job_store::scan_operation(Detector::Capture, true),
+        )?;
         complete(&db, comparison, &game)?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [capture])?;
         seal_detector(&mut db, capture, &game, "fixture")?;
@@ -1168,7 +1225,7 @@ pub(crate) mod tests {
         let game = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &game, 1, 10)?;
         archive_upload(&mut db, &game, 1, 20)?;
-        let scan = stage(&db, 1, Detector::Capture.job(false))?;
+        let scan = stage(&db, 1, job_store::scan_operation(Detector::Capture, false))?;
         assert_eq!(
             job_store::pending_game(&db, scan)?.as_deref(),
             Some(game.game.id.as_str())
@@ -1236,7 +1293,11 @@ pub(crate) mod tests {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','scan','done')", [])?;
         let parent = db.last_insert_rowid();
-        let second = stage(&db, parent, Detector::Capture.job(false))?;
+        let second = stage(
+            &db,
+            parent,
+            job_store::scan_operation(Detector::Capture, false),
+        )?;
         db.execute(
             "UPDATE jobs SET status='running',detector_version=2 WHERE id=?1",
             [second],
