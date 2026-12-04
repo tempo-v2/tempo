@@ -200,7 +200,11 @@ fn dispatch(
             db.progress_handler(100, Some(move || Instant::now() >= deadline));
             Ok(json!({"status":"ok","counts":capture_publication::status(&db)?}))
         }
-        Request::Submit { work, evidence } => {
+        Request::Submit {
+            work,
+            evidence,
+            followups,
+        } => {
             let Ok(evidence) = serde_json::from_value(evidence) else {
                 return Ok(serde_json::to_value(wire::SubmitReply::InvalidEvidence)?);
             };
@@ -208,8 +212,15 @@ fn dispatch(
                 let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
                 db.progress_handler(100, Some(move || Instant::now() >= deadline));
                 let snapshot = db.unchecked_transaction()?;
-                capture_publication::prepare_submission(&snapshot, &work, &evidence, deadline)?
+                capture_publication::prepare_submission(
+                    &snapshot, &work, &evidence, &followups, deadline,
+                )?
             };
+            if let Some(capture_publication::PreparedMaterial::NeedPosition(fen)) = prepared {
+                return Ok(serde_json::to_value(wire::SubmitReply::NeedPosition {
+                    fen,
+                })?);
+            }
             let admission = writer.submit_before(true, deadline, None, move |db| {
                 capture_publication::submit_prepared(db, &work, &evidence, prepared, deadline)
             })?;

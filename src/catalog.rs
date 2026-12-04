@@ -1818,6 +1818,35 @@ pub(crate) fn replace_game_fork_with_capture(
     Ok(())
 }
 
+/// Release an audited game tactic after its replacement or clearance.
+pub(crate) fn release_retained_game_tactic(db: &Connection, card: &str) -> Result<()> {
+    db.execute(
+        "UPDATE tactics SET retired=0 WHERE id=?1 AND retired=1",
+        [card],
+    )?;
+    Ok(())
+}
+
+/// Restore only the held fork version this recheck addressed.
+pub(crate) fn release_rechecked_fork(
+    tx: &rusqlite::Transaction<'_>,
+    card: &str,
+    previous: &str,
+    exercise: &crate::full_line::PublishedExercise,
+    label: &str,
+) -> Result<bool> {
+    if crate::full_line_store::published_version(tx, card)?.as_deref() != Some(previous)
+        || tx.execute(
+            "UPDATE tactics SET retired=0 WHERE id=?1 AND game_discovery=1 AND retired=1",
+            [card],
+        )? != 1
+    {
+        return Ok(false);
+    }
+    revise_game_fork(tx, card, exercise, label)?;
+    Ok(true)
+}
+
 /// Discovery always preserves an occupied occurrence, including a retired card.
 pub fn occupied_game_tactic(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(

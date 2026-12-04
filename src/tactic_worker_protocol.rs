@@ -67,8 +67,22 @@ pub struct Work {
 pub enum Request {
     Next,
     Status,
-    Submit { work: Work, evidence: Value },
-    Retry { work: Work, error: Failure },
+    Submit {
+        work: Work,
+        evidence: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        followups: Vec<ScoredPosition>,
+    },
+    Retry {
+        work: Work,
+        error: Failure,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScoredPosition {
+    pub fen: String,
+    pub evidence: Value,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -77,6 +91,7 @@ pub enum SubmitReply {
     Ok { outcome: Verdict },
     InvalidEvidence,
     StaleWork,
+    NeedPosition { fen: String },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
