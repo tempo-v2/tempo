@@ -64,10 +64,13 @@ the addressed occurrence and leaves issued versions and scheduling intact.
 Schema 63 temporarily holds retained game-derived cards and schedules a
 focused audit plus a frozen archive scan. When the short-mate scan clears a
 retained fork with pending capture qualification at the same occurrence, that
-card stays held while the scan advances. Capture acceptance then settles
-the same audit with its saved verdict. A qualified hanging capture uses the
-capture scores, with accepted fork scores available when no capture verdict
-qualifies. A saved learner mate still takes precedence. All three game-tactic detector
+card stays held while the scan advances. If an already qualified fork root
+also fits a hanging capture and the Capture scan has yet to reach it, the
+audit submits that archived decision through the normal Capture intake.
+Capture acceptance settles the same audit with its saved verdict. This
+retained-card audit can use the accepted fork scores if the capture verdict
+does not qualify a hanging capture. Fresh hanging captures require qualifying
+Capture evidence. A saved learner mate still takes precedence. Game-tactic detector
 lanes use the existing runner. Mate preparation uses one game, 60 seconds,
 1,024 plies and 32 MiB. Apply takes at most four findings and 128
 trigger-inclusive writes. Stockfish and other tactic jobs can be unavailable

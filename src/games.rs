@@ -14,6 +14,28 @@ use pgn_reader::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+pub(crate) fn record_capture(
+    db: &Connection,
+    game: &str,
+    detector_version: i64,
+    capture: &crate::scanner::CaptureFinding,
+) -> Result<usize> {
+    Ok(db.execute(
+        "INSERT OR IGNORE INTO missed_captures
+           (game_id,ply,position_id,played_move,captures,fen,detector_version)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            game,
+            capture.ply,
+            capture.position,
+            capture.played,
+            serde_json::to_string(&capture.captures)?,
+            capture.fen,
+            detector_version
+        ],
+    )?)
+}
+
 /// An addressed archived game. The chess payload is identical for every importer.
 pub struct Game {
     pub id: String,

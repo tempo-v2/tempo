@@ -175,13 +175,23 @@ pub fn prepare_capture(
 pub(crate) fn prepare_mates(db: &Connection, game: &str, deadline: Instant) -> Result<Vec<u8>> {
     let (mainline, learner) = games::book_game(db, game)?;
     let audit = game_mates::audit_plies(db, game)?;
-    let findings = scanner::scan_mates(scanner::decisions(&mainline, learner)?, deadline)?;
+    let decisions = scanner::decisions(&mainline, learner)?;
+    let findings = scanner::scan_mates(&decisions, deadline)?;
     let mut bytes = Vec::new();
-    for finding in findings {
-        if matches!(finding, Observation::NoShortMate { ply } if !audit.contains(&ply)) {
-            continue;
-        }
+    for mut finding in findings {
         ensure!(Instant::now() < deadline, "Games turn timed out.");
+        if let Observation::NoShortMate { ply, capture } = &mut finding {
+            let Some(&retained_fork) = audit.get(ply) else {
+                continue;
+            };
+            if retained_fork {
+                let index = decisions
+                    .binary_search_by_key(ply, |decision| decision.ply)
+                    .map_err(|_| anyhow::anyhow!("Missing archived learner decision"))?;
+                *capture = scanner::capture(&decisions[index]);
+                ensure!(Instant::now() < deadline, "Games turn timed out.");
+            }
+        }
         serde_json::to_writer(&mut bytes, &finding)?;
         bytes.push(b'\n');
         ensure!(
@@ -277,12 +287,17 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 );
                 found += game_mates::publish(&tx, &batch.game, finding)?;
             }
-            Observation::NoShortMate { ply } => {
+            Observation::NoShortMate { ply, capture } => {
                 ensure!(
                     batch.version == Detector::Mate.current_version(),
                     "unsupported mate audit"
                 );
-                crate::capture_publication::finish_material_audit(&tx, &batch.game, *ply)?;
+                crate::capture_publication::finish_material_audit(
+                    &tx,
+                    &batch.game,
+                    *ply,
+                    capture.as_ref(),
+                )?;
             }
             Observation::Repertoire {
                 ply,
@@ -331,18 +346,8 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                     ],
                 )?;
             }
-            Observation::Capture {
-                ply,
-                position,
-                fen,
-                played,
-                captures,
-            } => {
-                found += tx.execute(
-                    "INSERT OR IGNORE INTO missed_captures(game_id,ply,position_id,played_move,captures,fen,detector_version)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                    params![batch.game,ply,position,played,serde_json::to_string(captures)?,fen,batch.version],
-                )?;
+            Observation::Capture(capture) => {
+                found += games::record_capture(&tx, &batch.game, batch.version, capture)?;
             }
         }
     }
@@ -568,7 +573,34 @@ pub(crate) mod tests {
     pub(crate) fn run_mate_scan(db: &mut Connection, game: &str, scan: i64) -> Result<()> {
         let deadline = crate::capture_publication::test_support::test_deadline();
         let bytes = prepare_mates(db, game, deadline)?;
-        let findings = serde_json::Deserializer::from_slice(&bytes)
+        run_fixture_scan(db, game, scan, Detector::Mate, &bytes)
+    }
+
+    pub(crate) fn run_capture_scan(db: &mut Connection, game: &str) -> Result<()> {
+        let bytes = prepare_capture(
+            db,
+            game,
+            scanner::tactic_program(Detector::Capture, 1)?,
+            crate::capture_publication::test_support::test_deadline(),
+        )?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','capture_new','queued')",
+            [],
+        )?;
+        let scan = db.last_insert_rowid();
+        run_fixture_scan(db, game, scan, Detector::Capture, &bytes)?;
+        db.execute("UPDATE jobs SET status='done' WHERE id=?1", [scan])?;
+        Ok(())
+    }
+
+    fn run_fixture_scan(
+        db: &mut Connection,
+        game: &str,
+        scan: i64,
+        detector: Detector,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let findings = serde_json::Deserializer::from_slice(bytes)
             .into_iter::<Observation>()
             .collect::<std::result::Result<Vec<_>, _>>()?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
@@ -583,7 +615,7 @@ pub(crate) mod tests {
                 job: scan,
                 game: game.to_owned(),
                 version: 1,
-                detector: Detector::Mate,
+                detector,
                 file,
                 before: 0,
                 after: bytes.len() as u64,
@@ -1185,12 +1217,14 @@ pub(crate) mod tests {
         seal_detector(&mut db, capture, &game, "fixture")?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [capture])?;
         let findings = (0..MAX_FINDINGS_PER_APPLY)
-            .map(|ply| Observation::Capture {
-                ply,
-                position: "fixture".into(),
-                fen: "fixture".into(),
-                played: "e2e4".into(),
-                captures: vec!["d1d5".into()],
+            .map(|ply| {
+                Observation::Capture(scanner::CaptureFinding {
+                    ply,
+                    position: "fixture".into(),
+                    fen: "fixture".into(),
+                    played: "e2e4".into(),
+                    captures: vec!["d1d5".into()],
+                })
             })
             .collect();
         let before = db.total_changes();
@@ -1277,10 +1311,8 @@ pub(crate) mod tests {
             let Some(mut finding) = scanner::capture(decision) else {
                 return Ok(Vec::new());
             };
-            if let Observation::Capture { captures, .. } = &mut finding {
-                captures.truncate(1);
-            }
-            Ok(vec![finding])
+            finding.captures.truncate(1);
+            Ok(vec![Observation::Capture(finding)])
         };
         let replacement = prepare_capture(
             &db,

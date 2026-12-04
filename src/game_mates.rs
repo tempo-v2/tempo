@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 pub(crate) fn upgrade(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("game_mates.sql"))?;
@@ -25,13 +25,13 @@ pub(crate) fn upgrade(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn audit_plies(db: &Connection, game: &str) -> Result<BTreeSet<usize>> {
+pub(crate) fn audit_plies(db: &Connection, game: &str) -> Result<BTreeMap<usize, bool>> {
     let mut query = db.prepare_cached(
-        "SELECT t.game_ply FROM tactics t JOIN game_mate_audit a ON a.card=t.id
+        "SELECT t.game_ply,t.game_discovery FROM tactics t JOIN game_mate_audit a ON a.card=t.id
          WHERE t.game_id=?1 AND a.outcome IS NULL",
     )?;
     Ok(query
-        .query_map([game], |row| row.get(0))?
+        .query_map([game], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
 

@@ -3,7 +3,8 @@ use crate::{
     catalog::{self, GameTacticQualification},
     chess, db,
     full_line::{Branch, PublishedExercise},
-    game_mates, game_tactic_feedback, queue_store,
+    game_mates, game_tactic_feedback, games, queue_store,
+    scanner::{CaptureFinding, Detector},
     tactic_qualification::{self, Decision, Evidence},
     tactic_worker_protocol::{Failure, FindingKind, Work},
     writer::Unavailable,
@@ -427,7 +428,7 @@ fn publish(
             params![work.game, work.ply, outcome, encoded, removed],
         )?;
         if claim == game_mates::MaterialClaim::AwaitingCapture {
-            finish_material_audit(tx, &work.game, work.ply)?;
+            finish_material_audit(tx, &work.game, work.ply, None)?;
         }
     } else {
         tx.execute(
@@ -639,7 +640,12 @@ fn scores_report_mate(board: &Chess, evidence: &Evidence) -> bool {
     matches!(evidence, Evidence::Evaluated { lines, .. } if game_mates::scored_mate(board, lines))
 }
 
-pub(crate) fn finish_material_audit(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+pub(crate) fn finish_material_audit(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    observed_capture: Option<&CaptureFinding>,
+) -> Result<()> {
     let Some(card) = game_mates::audit_card(tx, game, ply)? else {
         return Ok(());
     };
@@ -654,19 +660,39 @@ pub(crate) fn finish_material_audit(tx: &Transaction<'_>, game: &str, ply: usize
     {
         return game_mates::settle_material_audit(tx, &card.card, "withdrawn");
     }
-    if card.fork
-        && capture.is_none()
-        && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM capture_qualification
-                           WHERE game_id=?1 AND ply=?2 AND outcome IS NULL)",
-            params![game, ply],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
-        return game_mates::await_capture(tx, &card.card);
-    }
     let played = chess::parse_move(&board, &card.played)?;
     let captures = chess::missed_captures(&board, played);
+    if card.fork && capture.is_none() {
+        let pending = tx
+            .query_row(
+                "SELECT outcome IS NULL FROM capture_qualification WHERE game_id=?1 AND ply=?2",
+                params![game, ply],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
+        if pending == Some(true) {
+            return game_mates::await_capture(tx, &card.card);
+        }
+        let fork_capture = fork
+            .as_ref()
+            .and_then(|(_, best)| best.as_ref())
+            .filter(|best| captures.contains(best));
+        if let (None, Some(best)) = (pending, fork_capture) {
+            let observed = observed_capture
+                .filter(|candidate| {
+                    candidate.ply == ply
+                        && candidate.position == card.position
+                        && candidate.fen == card.fen
+                        && candidate.played == card.played
+                        && candidate.captures.contains(best)
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Missing archived capture evidence for retained fork")
+                })?;
+            games::record_capture(tx, game, Detector::Capture.current_version(), observed)?;
+            return game_mates::await_capture(tx, &card.card);
+        }
+    }
     let hanging_piece = [&capture, &fork]
         .into_iter()
         .flatten()
@@ -1852,9 +1878,10 @@ mod tests {
             (best, tied, Some((best, 31))),
             (best, long_mate, None),
         ];
-        for (audit_first, (capture_best, capture_score, expected)) in [true, false]
-            .into_iter()
-            .flat_map(|order| cases.map(|case| (order, case)))
+        for ((audit_first, found_first), (capture_best, capture_score, expected)) in
+            [(true, false), (true, true), (false, true)]
+                .into_iter()
+                .flat_map(|order| cases.map(|case| (order, case)))
         {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("db");
@@ -1862,21 +1889,27 @@ mod tests {
             let tx = db.transaction()?;
             crate::games::accept_game(&tx, &game)?;
             tx.execute(
-                "INSERT INTO missed_captures VALUES (?1,0,?2,?3,json_array(?4,?5),?6,1)",
-                params![game_id, position, played, best, other, fen],
+                "INSERT INTO fork_findings
+                   (game_id,ply,detector_version,position_id,played_move,fen,roots)
+                 VALUES (?1,0,1,?2,?3,?4,?5)",
+                params![
+                    game_id,
+                    position,
+                    played,
+                    fen,
+                    serde_json::to_string(&roots)?
+                ],
             )?;
-            let work = next(&tx, 0)?.unwrap();
-            let fork_evidence = fixture_evidence(&work, best)?;
-            let mut capture_evidence = fixture_evidence(&work, capture_best)?;
+            let fork_work = next(&tx, 0)?.unwrap();
+            let fork_evidence = fixture_evidence(&fork_work, best)?;
+            let mut capture_evidence = fixture_evidence(&fork_work, capture_best)?;
             if let Evidence::Evaluated { lines, .. } = &mut capture_evidence {
                 lines[0].score = capture_score;
             }
             tx.execute(
-                "INSERT INTO fork_findings
-                   (game_id,ply,detector_version,position_id,played_move,fen,roots,outcome,evidence,verified_move)
-                 VALUES (?1,0,1,?2,?3,?4,?5,'published',?6,?7)",
-                params![game_id, position, played, fen, serde_json::to_string(&roots)?,
-                    serde_json::to_string(&fork_evidence)?, best],
+                "UPDATE fork_findings SET outcome='published',evidence=?2,verified_move=?3
+                 WHERE game_id=?1 AND ply=0",
+                params![game_id, serde_json::to_string(&fork_evidence)?, best],
             )?;
             catalog::discover_game_tactic(&tx, game_id, 0, played, &fork, label)?;
             game_tactic_feedback::publish(
@@ -1914,17 +1947,26 @@ mod tests {
                     |row| row.get::<_, Option<String>>(0),
                 )?)
             };
+            if found_first {
+                crate::game_pipeline::tests::run_capture_scan(&mut db, game_id)?;
+            }
+            let mut captured_during_audit = None;
             if audit_first {
                 run_audit(&mut db)?;
+                if !found_first {
+                    captured_during_audit = next(&db, 0)?;
+                }
                 let scanned = db.query_row(
                     "SELECT scanned FROM job_games WHERE job_id=?1 AND game_id=?2",
                     params![audit, game_id],
                     |row| row.get::<_, bool>(0),
                 )?;
                 assert!(scanned);
-                assert_eq!(audit_state(&db)?.as_deref(), Some("awaiting_capture"));
-                assert!(catalog::tactics(&db, "")?.is_empty());
-                assert!(comparison(&db, best, "")?.is_null());
+                if found_first {
+                    assert_eq!(audit_state(&db)?.as_deref(), Some("awaiting_capture"));
+                    assert!(catalog::tactics(&db, "")?.is_empty());
+                    assert!(comparison(&db, best, "")?.is_null());
+                }
                 assert!(game_mates::audit_plies(&db, game_id)?.is_empty());
 
                 // A separate scan can have sealed the same negative before
@@ -1942,7 +1984,10 @@ mod tests {
                     "UPDATE jobs SET status='running' WHERE id=?1",
                     [overlapping],
                 )?;
-                let observation = crate::scanner::Observation::NoShortMate { ply: 0 };
+                let observation = crate::scanner::Observation::NoShortMate {
+                    ply: 0,
+                    capture: None,
+                };
                 crate::game_pipeline::apply_detector(
                     &mut db,
                     &crate::game_pipeline::DetectorBatch {
@@ -1959,12 +2004,26 @@ mod tests {
                         cursor: None,
                     },
                 )?;
-                assert_eq!(audit_state(&db)?.as_deref(), Some("awaiting_capture"));
+                if found_first {
+                    assert_eq!(audit_state(&db)?.as_deref(), Some("awaiting_capture"));
+                } else {
+                    crate::game_pipeline::tests::run_capture_scan(&mut db, game_id)?;
+                }
             }
+            let work = next(&db, 0)?.unwrap();
             assert_eq!(
                 submit(&mut db, &work, &capture_evidence, test_deadline())?,
                 "kept"
             );
+            if !found_first {
+                assert_eq!(captured_during_audit.unwrap().token, work.token);
+                let records = db.query_row(
+                    "SELECT count(*) FROM missed_captures WHERE game_id=?1 AND ply=0",
+                    [game_id],
+                    |row| row.get::<_, usize>(0),
+                )?;
+                assert_eq!(records, 1);
+            }
             if !audit_first {
                 assert_eq!(audit_state(&db)?, None);
                 assert!(catalog::tactics(&db, "")?.is_empty());
