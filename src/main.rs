@@ -273,7 +273,7 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if self.0.is::<variant_authoring::DatasetChanged>() {
+        if self.0.is::<opening_variants::DatasetChanged>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"variant_dataset_changed","error":self.0.to_string()})),

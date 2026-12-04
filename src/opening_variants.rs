@@ -66,7 +66,6 @@ pub fn list(db: &Connection, base: &str, color: &str) -> Result<Vec<Variant>> {
 pub struct Reply {
     pub fen: String,
     pub movement: String,
-    pub variant: bool,
 }
 
 type WitnessRoutes = BTreeMap<String, (std::sync::Arc<chess::Route>, usize, String)>;
@@ -152,7 +151,6 @@ fn record_local_reply(
             Reply {
                 fen: chess::fen(board),
                 movement: movement.into(),
-                variant: true,
             },
         );
     }
@@ -284,7 +282,6 @@ fn resolve_lines(
                 Reply {
                     fen: row.get(1)?,
                     movement: answers.into_iter().next().unwrap(),
-                    variant: false,
                 },
             );
         }
@@ -517,12 +514,37 @@ impl Book {
     /// Follow the effective replies, carrying ownership only after reaching a
     /// shared or local position supported by an authored route.
     pub fn scope(&self, route: &chess::Route, color: &str) -> Result<Scope> {
+        self.walk_scope(route, color, |_, _| Ok(()))
+    }
+
+    pub fn require_shared_replies(
+        &self,
+        route: &chess::Route,
+        color: &str,
+        start_at: usize,
+    ) -> Result<()> {
+        self.walk_scope(route, color, |ply, scope| {
+            ensure!(
+                ply < start_at || matches!(scope, Scope::Shared(_)),
+                "This continuation enters the variant. Save the shared segment first."
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn walk_scope(
+        &self,
+        route: &chess::Route,
+        color: &str,
+        mut learner_reply: impl FnMut(usize, &Scope) -> Result<()>,
+    ) -> Result<Scope> {
         let prefix = |route: &chess::Route, ply: usize| chess::Route {
             fen: route.fen.clone(),
             moves: route.moves[..ply].to_vec(),
         };
         let mut scope = Scope::Unowned;
-        walk(route, |board, movement, _| {
+        walk(route, |board, movement, ply| {
             let position = chess::position_id(board);
             if let Some((shared, ply, _)) = self.shared.get(&position) {
                 scope = Scope::Shared(prefix(shared, *ply));
@@ -531,6 +553,7 @@ impl Book {
             }
             if !movement.is_empty() {
                 if chess::color_name(board.turn()) == color {
+                    learner_reply(ply, &scope)?;
                     if let Some(reply) = self.replies.get(&position) {
                         ensure!(
                             reply.movement == movement,
@@ -548,8 +571,20 @@ impl Book {
     }
 }
 
+#[derive(Debug)]
+pub struct DatasetChanged;
+
+impl std::fmt::Display for DatasetChanged {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("This variant command belongs to a different Tempo dataset.")
+    }
+}
+
+impl std::error::Error for DatasetChanged {}
+
 #[derive(Deserialize)]
 pub struct Create {
+    dataset: String,
     base: String,
     color: String,
     name: String,
@@ -559,14 +594,17 @@ pub async fn create(writer: crate::writer::Writer, input: Create) -> crate::ApiR
     let name = catalog::name(&input.name).map_err(ApiError)?.to_owned();
     let id = chess::id(&["opening-variant-v1", &input.base, &input.color, &name]);
     writer.foreground(move |db| {
-        catalog::existing_repertoire(db, &input.base, &input.color)?;
-        db.execute(
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(crate::db::dataset(&tx)? == input.dataset, DatasetChanged);
+        catalog::existing_repertoire(&tx, &input.base, &input.color)?;
+        tx.execute(
             "INSERT OR IGNORE INTO opening_variant(id,base,color,name)
              SELECT ?1,?2,?3,?4 WHERE (SELECT count(*) FROM opening_variant WHERE base=?2 AND color=?3)<128",
             (&id, &input.base, &input.color, &name),
         )?;
-        let revision = basis(db, &input.base, &input.color, &id)?.variant;
-        Ok(serde_json::json!({"id":id,"name":name,"revision":revision}))
+        let revision = basis(&tx, &input.base, &input.color, &id)?.variant;
+        tx.commit()?;
+        Ok(serde_json::json!({"id":id,"name":name,"revision":revision,"dataset":input.dataset}))
     }).await.map(axum::Json).map_err(crate::ApiError)
 }
 
@@ -637,7 +675,7 @@ mod tests {
         let book = resolve(&db, &base, "white", "ruy", &|| false)?;
         let fork = canonical("1. e4 e5 2. Nf3 Nc6")?;
         assert_eq!(book.replies[&fork].movement, "f1b5");
-        assert!(book.replies[&fork].variant);
+        assert!(book.local.contains_key(&fork));
         let italian = catalog::current_opening_reply(&db, &base, &fork)?.unwrap();
         assert_eq!(italian.answers, r#"["f1c4"]"#);
         assert!(
@@ -647,7 +685,7 @@ mod tests {
         );
         let philidor = canonical("1. e4 e5 2. Nf3 d6")?;
         assert_eq!(book.replies[&philidor].movement, "d2d4");
-        assert!(!book.replies[&philidor].variant);
+        assert!(book.shared.contains_key(&philidor));
         assert!(matches!(
             book.scope(&route("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6")?, "white")?,
             Scope::Variant(_)
@@ -687,9 +725,9 @@ mod tests {
         insert_line(&db, "qg", &line)?;
         let book = resolve(&db, &base, "white", "qg", &|| false)?;
         assert_eq!(book.replies[&canonical("1. d4 d5")?].movement, "c2c4");
-        let englund = &book.replies[&canonical("1. d4 e5")?];
-        assert_eq!(englund.movement, "d4e5");
-        assert!(!englund.variant);
+        let englund = canonical("1. d4 e5")?;
+        assert_eq!(book.replies[&englund].movement, "d4e5");
+        assert!(book.shared.contains_key(&englund));
         Ok(())
     }
 

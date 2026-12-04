@@ -3,8 +3,8 @@ use crate::{
     ApiError, catalog, chess,
     db::interactive::opening_authoring,
     opening_variants::{
-        self, Basis, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line, prepare_line,
-        resolve,
+        self, Basis, DatasetChanged, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line,
+        prepare_line, resolve,
     },
     optional_read::Reader,
 };
@@ -47,17 +47,6 @@ pub struct Save {
     command: String,
     dataset: String,
 }
-
-#[derive(Debug)]
-pub struct DatasetChanged;
-
-impl std::fmt::Display for DatasetChanged {
-    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        output.write_str("This variant save belongs to a different Tempo dataset.")
-    }
-}
-
-impl std::error::Error for DatasetChanged {}
 
 struct Edit {
     dataset: String,
@@ -224,13 +213,8 @@ fn prepare_edit(
                     existing.is_none_or(|item| !item.quarantined && item.answers == card.answers),
                     "This continuation changes a shared reply. Review that change in the base repertoire."
                 );
-                ensure!(
-                    book.replies
-                        .get(&card.position)
-                        .is_none_or(|reply| !reply.variant),
-                    "This continuation crosses a variant override. Save the shared segment first."
-                );
             }
+            book.require_shared_replies(&route, &color, start_at)?;
             ensure!(
                 plan.cards.len() <= 16,
                 "Save up to 16 learner replies at a time."
@@ -518,11 +502,11 @@ mod tests {
                 .json(&input)
                 .send()
             };
-            let variant = post("", json!({"name":"Ruy Lopez","base":base,"color":"white"}))
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await?;
+            let dataset = crate::db::dataset(&Database::read(&database)?)?;
+            let create = json!({"dataset":dataset,"name":"Ruy Lopez","base":base,"color":"white"});
+            let variant = post("", create.clone()).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(variant["dataset"], dataset);
+            assert_eq!(post("", create.clone()).await?.error_for_status()?.json::<Value>().await?, variant);
             let draft = json!({"address":{"kind":"override","base":base,"color":"white",
                 "variant":variant["id"],"ply":4},"pgn":"1. e4 e5 2. Nf3 Nc6 3. Bb5"});
             let variant_id = variant["id"].as_str().unwrap();
@@ -575,12 +559,17 @@ mod tests {
             let other_path = root.path().join("other-dataset.sqlite");
             let other_db = Database::init(&other_path)?;
             assert_ne!(crate::db::dataset(&other_db)?, accepted["dataset"]);
+            let other_opening = catalog::OpeningInput {
+                name: "Italian".into(), color: "white".into(), start_at: 0,
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4")?.main
+            };
+            assert_eq!(catalog::save_opening(&other_db, &other_opening, None)?, base);
             // Another dataset can hold a copied receipt. The dataset fence
             // must precede receipt recovery as well as edit validation.
             let accepted_id = accepted["command"].as_str().unwrap();
             crate::opening_replacement::record_receipt(&other_db, accepted_id, &accepted)?;
             let other_writer = crate::writer::Writer::start(other_db, None)?;
-            let other_app = Arc::new(Runtime::new(other_path, other_writer.clone(), None));
+            let other_app = Arc::new(Runtime::new(other_path.clone(), other_writer.clone(), None));
             let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let other_port = other_listener.local_addr()?.port();
             let other_server = tokio::spawn(
@@ -591,7 +580,18 @@ mod tests {
                     .json(&command).send().await?;
                 Ok::<_, reqwest::Error>((reply.status(), reply.json::<Value>().await?))
             }.await;
+            let wrong_create = async {
+                let reply = http.post(format!("http://127.0.0.1:{other_port}/api/coverage/variants"))
+                    .json(&create).send().await?;
+                Ok::<_, reqwest::Error>((reply.status(), reply.json::<Value>().await?))
+            }.await;
             other_server.abort();
+            let (create_status, create_mismatch) = wrong_create?;
+            assert_eq!(create_status, StatusCode::CONFLICT, "variant creation crossed datasets");
+            assert_eq!(create_mismatch["code"], "variant_dataset_changed");
+            assert_eq!(Database::read(&other_path)?.query_row(
+                "SELECT COUNT(*) FROM opening_variant", [], |row| row.get::<_, usize>(0)
+            )?, 0);
             let (status, mismatch) = mismatch?;
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(mismatch["code"], "variant_dataset_changed");
@@ -752,6 +752,63 @@ mod tests {
             post("/save", json!({"draft":draft,"command":preview["command"],"dataset":preview["dataset"]})).await?.error_for_status()?;
             assert_eq!(basis(&db, &base, "white", id)?.variant, 3);
             assert_eq!(count(&db)?, cards_after_shared);
+            let opening = |pgn| -> Result<catalog::OpeningInput> {
+                Ok(catalog::OpeningInput {
+                    name: "Shared ownership regression".into(), color: "white".into(), start_at: 0,
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                })
+            };
+            let shared_base = catalog::save_opening(&db, &opening("1. Nf3 d5")?, None)?;
+            catalog::save_opening(&db, &opening("1. Nf3 c5 2. c4")?, Some(&shared_base))?;
+            catalog::save_opening(&db, &opening("1. Nf3 Nf6 2. g3 d5 3. Bg2 c5")?, Some(&shared_base))?;
+            let variant = post("", json!({
+                "dataset":dataset,"name":"Local endpoint","base":shared_base,"color":"white"
+            })).await?.error_for_status()?.json::<Value>().await?;
+            let variant_id = variant["id"].as_str().unwrap();
+            opening_variants::insert_line(&db, variant_id, &Line {
+                route: chess::parse_gap_pgn("1. Nf3 c5 2. g3 d5")?.main, start_at: 2, replaces: true,
+            })?;
+            db.execute("DELETE FROM coverage_gap_page", [])?;
+            db.execute("DELETE FROM coverage_view", [])?;
+            seed_gap(&db, "shared-crossing", &shared_base, variant_id, "1. Nf3 d5", false)?;
+
+            let crossing_pgn = "1. Nf3 d5 2. g3 c5 3. Bg2 Nf6";
+            let crossing = chess::parse_gap_pgn(crossing_pgn)?.main;
+            // The last position has rejoined shared coverage. Its ownership
+            // must not mask the local learner reply earlier in the paste.
+            let book = resolve(&db, &shared_base, "white", variant_id, &|| false)?;
+            assert!(matches!(book.scope(&crossing, "white")?, Scope::Shared(_)));
+            let crossed_position = chess::position_id(&chess::board_at(&crossing, 4)?);
+            assert!(!book.replies.contains_key(&crossed_position));
+            let prior_basis = basis(&db, &shared_base, "white", variant_id)?;
+            let draft = json!({"address":{"kind":"gap","report":"shared-crossing","gap":0},"pgn":crossing_pgn});
+            let exact = super::command(&dataset, &serde_json::from_value(draft.clone())?, &prior_basis)?;
+            let rejected_preview = post("/preview", draft.clone()).await?;
+            assert!(
+                !rejected_preview.status().is_success(),
+                "shared preview accepted the variant-local reply before later shared re-entry"
+            );
+            assert_eq!(
+                rejected_preview.json::<Value>().await?["error"],
+                "This continuation enters the variant. Save the shared segment first."
+            );
+            let rejected_save = post("/save", json!({"dataset":dataset,"command":exact,"draft":draft})).await?;
+            assert!(!rejected_save.status().is_success());
+            assert_eq!(
+                rejected_save.json::<Value>().await?["error"],
+                "This continuation enters the variant. Save the shared segment first."
+            );
+            assert_eq!(basis(&db, &shared_base, "white", variant_id)?, prior_basis);
+            assert!(
+                catalog::current_opening_reply(&db, &shared_base, &crossed_position)?.is_none()
+            );
+            let trimmed = json!({"address":{"kind":"gap","report":"shared-crossing","gap":0},"pgn":"1. Nf3 d5 2. g3"});
+            let preview = post("/preview", trimmed.clone()).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(preview["destination"], "base");
+            let saved = post("/save", json!({
+                "dataset":dataset,"draft":trimmed,"command":preview["command"]
+            })).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(saved["destination"], "base");
             Ok(())
         }
         .await;
