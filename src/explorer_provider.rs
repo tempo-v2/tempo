@@ -249,6 +249,7 @@ impl std::error::Error for ProfileChanged {}
 #[derive(Clone)]
 pub(crate) struct Endpoint {
     database: PathBuf,
+    dataset: String,
     file: (u64, u64),
     credential_name: String,
     generation: u128,
@@ -268,6 +269,7 @@ impl Endpoint {
                 .to_string();
         Ok(Self {
             database,
+            dataset: dataset.into(),
             file,
             credential_name,
             generation: rand::random(),
@@ -325,6 +327,9 @@ impl Endpoint {
     }
 
     pub(crate) async fn moves(self, input: Query) -> Result<View> {
+        if input.dataset != self.dataset {
+            return Ok(View::DatasetChanged);
+        }
         read(self, input).await
     }
 }
@@ -332,6 +337,7 @@ impl Endpoint {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
+    dataset: String,
     fen: String,
 }
 
@@ -352,6 +358,7 @@ pub(crate) struct Moves {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum View {
     Ready(Moves),
+    DatasetChanged,
     NeedsToken,
     CredentialRejected,
     RateLimited,
@@ -679,22 +686,25 @@ mod tests {
         assert_ne!(next_dataset, crate::db::dataset(&first_db)?);
         drop(next_db);
         fs::rename(&replacement, &second)?;
-        let query = || Query {
-            fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".into(),
+        let prior_dataset = crate::db::dataset(&first_db)?;
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let query = |dataset: &str| Query {
+            dataset: dataset.into(),
+            fen: fen.into(),
         };
         assert!(matches!(
-            restored_endpoint.moves(query()).await?,
+            restored_endpoint.moves(query(&prior_dataset)).await?,
             View::Unavailable
         ));
         let next_db = crate::db::Database::open(&second)?;
-        let next = Endpoint::new(second, &crate::db::dataset(&next_db)?)?;
+        let next = Endpoint::new(second.clone(), &crate::db::dataset(&next_db)?)?;
         let next_status = next.clone().connection(None).await?;
         assert!(
             !next_status.configured,
             "the replacement dataset cannot see the prior token"
         );
         assert!(matches!(
-            next.clone().moves(query()).await?,
+            next.clone().moves(query(&next_dataset)).await?,
             View::NeedsToken
         ));
         assert!(
@@ -713,6 +723,45 @@ mod tests {
         );
         assert_eq!(next.token()?.as_deref(), Some("new_dataset_token"));
         assert_eq!(fs::read(&token_b)?, original_b);
+
+        use axum::{
+            body::{Body, to_bytes},
+            handler::Handler,
+            http::{Request, StatusCode},
+        };
+        use serde_json::{Value, json};
+        let app = std::sync::Arc::new(
+            crate::Runtime::new(second, crate::writer::Writer::start(next_db, None)?, None)
+                .with_explorer(Some(next)),
+        );
+        let post = |body: Value| {
+            let request = Request::post("/api/openings/explorer")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            Handler::call(crate::http_analysis::explorer_moves, request, app.clone())
+        };
+        assert_eq!(
+            post(json!({"fen":fen})).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        // Make credential access observably fail and keep the test offline
+        // even if the dataset fence is bypassed.
+        fs::rename(&reserved, &relocated)?;
+        symlink(&relocated, &reserved)?;
+        let stale = post(json!({"dataset":prior_dataset,"fen":fen})).await;
+        assert_eq!(stale.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&to_bytes(stale.into_body(), 1024).await?)?,
+            json!({"kind":"dataset_changed"}),
+            "rated Explorer must reject a stale dataset before credential access"
+        );
+        let matching = post(json!({"dataset":next_dataset,"fen":fen})).await;
+        assert_eq!(matching.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&to_bytes(matching.into_body(), 1024).await?)?,
+            json!({"kind":"unavailable"})
+        );
         Ok(())
     }
 }

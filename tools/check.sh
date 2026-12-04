@@ -33,6 +33,7 @@ case "${1:-develop}" in
     check_boundary explorer_provider::tests::credential_profiles_and_reserved_paths_cannot_alias
     check_boundary explorer_provider::tests::credentials_require_observed_profile_and_active_dataset
     check_boundary preview_tests::explorer_setup_requires_the_registered_database_file
+    check_boundary preview_tests::similar_moves_checks_dataset_before_reading_the_repertoire
     check_boundary db::interactive::opening_authoring::tests::browser_save_receipt_does_not_restore_a_retired_line
     check_boundary opening_variants::tests::linked_variant_keeps_shared_replies_and_cuts_only_the_replaced_branch
     check_boundary opening_variants::tests::reaches_shared_coverage_by_transposition
@@ -100,7 +101,7 @@ case "${1:-develop}" in
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js study-card-actions.test.js opening-line.test.js drill.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js settings.test.js study-card-actions.test.js opening-line.test.js drill.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

@@ -2287,6 +2287,83 @@ mod preview_tests {
     }
 
     #[tokio::test]
+    async fn similar_moves_checks_dataset_before_reading_the_repertoire() -> Result<()> {
+        use axum::{
+            body::{Body, to_bytes},
+            handler::Handler,
+        };
+        let root = tempfile::tempdir()?;
+        let first = Database::init(&root.path().join("first.sqlite3"))?;
+        let stale_dataset = db::dataset(&first)?;
+        let second_path = root.path().join("second.sqlite3");
+        let second = Database::init(&second_path)?;
+        let dataset = db::dataset(&second)?;
+        assert_ne!(stale_dataset, dataset);
+        let _ = catalog::save_opening(
+            &second,
+            &catalog::OpeningInput {
+                name: "Saved line".into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into()],
+                },
+                start_at: 0,
+            },
+            None,
+        )?;
+        let repertoire = catalog::repertoires_for_color(&second, "white", "")?
+            .pop()
+            .context("missing fixture repertoire")?;
+        let app = Arc::new(Runtime::new(
+            second_path,
+            writer::Writer::start(second, None)?,
+            None,
+        ));
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let post = |body: Value| {
+            let request = Request::post("/api/openings/similar-moves")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            Handler::call(http_analysis::browse_similar_moves, request, app.clone())
+        };
+        assert_eq!(
+            post(json!({"fen":fen,"repertoire_id":repertoire.id,"color":"white"}))
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let stale = post(
+            json!({"dataset":stale_dataset,"fen":fen,"repertoire_id":"missing","color":"white"}),
+        )
+        .await;
+        assert_eq!(
+            stale.status(),
+            StatusCode::OK,
+            "Similar must reject a stale dataset before looking up the missing repertoire"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&to_bytes(stale.into_body(), 1024).await?)?,
+            json!({"status":"dataset_changed"})
+        );
+        let missing =
+            post(json!({"dataset":dataset,"fen":fen,"repertoire_id":"missing","color":"white"}))
+                .await;
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        let valid = post(
+            json!({"dataset":dataset,"fen":fen,"repertoire_id":repertoire.id,"color":"white"}),
+        )
+        .await;
+        assert_eq!(valid.status(), StatusCode::OK);
+        let result: Value = serde_json::from_slice(&to_bytes(valid.into_body(), 16 * 1024).await?)?;
+        assert_eq!(result["basis"]["dataset"], dataset);
+        assert_eq!(result["status"], "ranked");
+        assert_eq!(result["moves"][0]["first_move"], "e2e4");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn study_preparation_start_failure_leaves_health_and_context_available() -> Result<()> {
         let root = tempfile::tempdir()?;
         let database = root.path().join("study.sqlite3");
