@@ -2419,7 +2419,7 @@ mod tests {
         // Poison that payload after the fallback order has been published.
         assert_eq!(
             db.execute(
-                "UPDATE openings SET canonical_route='!' WHERE canonical_route IS NOT NULL",
+                "UPDATE openings SET canonical_route='{}' WHERE canonical_route IS NOT NULL",
                 []
             )?,
             1
@@ -2441,7 +2441,7 @@ mod tests {
             assert!(
                 failure
                     .downcast_ref::<serde_json::Error>()
-                    .is_some_and(serde_json::Error::is_syntax),
+                    .is_some_and(serde_json::Error::is_data),
                 "{failure:#}"
             );
             assert!(
