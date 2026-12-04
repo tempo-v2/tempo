@@ -27,6 +27,8 @@ const openingDraftFor = dataset => openingDraftKey + ":dataset:" + dataset;
 const sameContinuation = (left, right) => left?.source === "browser" && right?.source === "browser" &&
   left.dataset === right.dataset && left.continuationId === right.continuationId;
 const sameSaveRequest = (left, right) => JSON.stringify(left.saveRequest ?? null) === JSON.stringify(right.saveRequest ?? null);
+const sameReplacementRequest = (left, right) => JSON.stringify(left.replacementEntry?.command ?? null) ===
+  JSON.stringify(right.replacementEntry?.command ?? null);
 
 function readBrowserDraft(key) {
   try { return JSON.parse(sessionStorage.getItem(key)); }
@@ -80,8 +82,8 @@ function App({ privateAccess }) {
       sessionStorage.removeItem(openingDraftKey);
     }
   }
-  function updateParkedBrowserDraft(expected, update) {
-    const matches = value => sameContinuation(value, expected) && sameSaveRequest(value, expected);
+  function updateParkedBrowserDraft(expected, update, matchesRequest = sameSaveRequest) {
+    const matches = value => sameContinuation(value, expected) && matchesRequest(value, expected);
     const { dataset } = expected;
     if (matches(openingView.current.draft)) openingView.current = { ...openingView.current, draft: update(openingView.current.draft) };
     setDraft(current => matches(current) ? update(current) : current);
@@ -110,6 +112,17 @@ function App({ privateAccess }) {
       saveRequest: expected.saveRequest, accepted, error });
     updateParkedBrowserDraft(expected, current => accepted ? null : { ...current, saveRequest: null });
     if (currentEditor && accepted && originActive) openBoard();
+  }
+  function browserReplacementSettled(expected, { accepted, error }) {
+    const active = openingView.current;
+    if (active.page === "Openings" && active.openingTab === "Library" &&
+      sameContinuation(active.draft, expected) && sameReplacementRequest(active.draft, expected)) {
+      setBrowserSettlement({ dataset: expected.dataset, continuationId: expected.continuationId,
+        replacementCommand: expected.replacementEntry.command, accepted, error });
+    }
+    updateParkedBrowserDraft(expected, current => ({
+      ...current, replacementEntry: null, replacementSaved: accepted || current.replacementSaved,
+    }), sameReplacementRequest);
   }
   function backToBoard() {
     try { updateParkedBrowserDraft(draft, () => null); } catch { /* Explicitly leaving the editor. */ }
@@ -201,6 +214,7 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
         onBrowserDraft={draft?.source === "browser" ? parkDraft : undefined}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}
+        onBrowserReplacementSettled={browserReplacementSettled}
         browserSettlement={browserSettlement} onBrowserSaveSettled={browserSaveSettled} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
         openGame={openGame} openCapture={openCapture} captured={captured}

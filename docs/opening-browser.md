@@ -102,9 +102,10 @@ revision-checked replacement command. Confirmation is fixed to the proposed
 move. The browser retains the original continuation and exact replacement
 request per dataset before delivery. Leaving the originating view cancels
 its conflict preview. Leaving before delivery keeps a retained command
-available for explicit resume. After the replacement receipt, the
-remaining line is a separate explicit save. A retained in-flight draft can
-be found from Openings after the original tab closes. Browse offers only
+available for explicit resume. A replacement receipt must match the original
+repertoire and practice color. Its outcome reaches the reopened form for
+that command. The remaining line is a separate explicit save. Openings can
+recover a retained in-flight draft after the original tab closes. Browse offers only
 drafts for the dataset verified by application context. A session draft can
 open Browse on reload. The Library editor opens after the user resumes a
 matching draft. Session draft saves and cleanup affect only that dataset.

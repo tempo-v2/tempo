@@ -234,6 +234,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         if (replacementCase === "accepted") {
           return Response.json({ id: "changed-reply", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 });
         }
+        if (replacementCase === "wrong-scope-direct" || replacementCase === "wrong-color-direct") {
+          const repertoire = replacementCase === "wrong-color-direct" ? { id: "saved", color: "black" } : { id: "foreign", color: "white" };
+          return Response.json({ id: "changed-reply", repertoire, requeued: 0, revision: 4 });
+        }
         if (replacementCase === "detached") return new Promise(resolve => { resolveReplacement = resolve; });
         if (replacementCase === "direct") return Response.json({ code: "stale_opening_edit", error: "Reply changed." }, { status: 409 });
         return Response.json({ kind: "pending", command: replacementStatus });
@@ -243,6 +247,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         assert.equal(url.searchParams.get("command"), replacementStatus);
         if (replacementCase === "profile") {
           return Response.json({ kind: "failed", code: "other_opening_dataset", error: "Original profile unavailable." });
+        }
+        if (replacementCase === "wrong-scope-poll" || replacementCase === "accepted-poll") {
+          const id = replacementCase === "accepted-poll" ? "saved" : "foreign";
+          return Response.json({ kind: "saved", receipt: { id: "changed-reply", repertoire: { id, color: "white" }, requeued: 0, revision: 4 } });
         }
         return Response.json({ kind: "failed", code: "opening_edit_failed", error: "Replacement failed." });
       case "/api/openings/repertoires": {
@@ -865,6 +873,71 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Resume line draft");
     await click("Review reply replacement");
     assert.equal(document.querySelector("h1").textContent, "Edit line", "the current presentation can request a fresh preview");
+
+    for (const accepted of [true, false]) {
+      replacementCase = "detached";
+      await openReplacement();
+      await click("Browse");
+      await click("Resume line draft");
+      assert.ok(button("Resume reply replacement"), "the reopened draft initially shows the exact pending replacement");
+      assert.equal(button("Add line").disabled, true);
+      await act(async () => resolveReplacement(accepted
+        ? Response.json({ id: "late-replacement", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 })
+        : Response.json({ code: "stale_opening_edit", error: "Reply changed while this was open." }, { status: 409 })));
+      assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null);
+      assert.equal(Boolean(button("Resume reply replacement")), false, "the reopened draft retires controls for the exact terminal replacement");
+      assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+      const parked = JSON.parse(session.get(parkedA));
+      assert.equal(parked.replacementEntry, null);
+      assert.equal(Boolean(parked.replacementSaved), accepted);
+      assert.equal(button(accepted ? "Save continuation" : "Add line").disabled, false);
+      assert.match(document.body.textContent, accepted ? /Reply replaced/ : /Reply changed while this was open/);
+    }
+
+    replacementCase = "detached";
+    await openReplacement();
+    const priorReplacement = JSON.parse(local.get(journalKey));
+    await click("Browse");
+    const newerReplacement = { ...priorReplacement.replacementEntry,
+      command: { ...priorReplacement.replacementEntry.command, request: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" } };
+    await act(async () => {
+      local.set(journalKey, JSON.stringify({ ...priorReplacement, replacementEntry: newerReplacement }));
+      window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+    });
+    await click("Resume line draft");
+    await act(async () => resolveReplacement(Response.json({ id: "prior-replacement", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 })));
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry, newerReplacement, "a receipt cannot settle a different retained replacement");
+    assert.deepEqual(JSON.parse(session.get(parkedA)).replacementEntry, newerReplacement, "a receipt cannot settle a different parked replacement");
+    assert.equal(Boolean(button("Resume reply replacement")), true);
+
+    replacementCase = "wrong-scope-direct";
+    await openReplacement();
+    const directScopeCommand = replacementRequests.at(-1);
+    assert.equal(Object.hasOwn(directScopeCommand, "expectedRepertoire"), false, "receipt scope never changes the native command fingerprint");
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry?.command, directScopeCommand, "wrong-scope direct receipt keeps exact continuation");
+    assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A") ?? "null")?.expectedRepertoire, { id: "saved", color: "white" });
+    assert.match(document.body.textContent, /Save confirmation was incomplete/);
+    replacementCase = "wrong-color-direct";
+    await click("Retry save");
+    assert.deepEqual(replacementRequests.at(-1), directScopeCommand);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry?.command, directScopeCommand, "a same-ID wrong-color receipt is not accepted");
+    replacementCase = "accepted";
+    await click("Retry save");
+    assert.deepEqual(replacementRequests.at(-1), directScopeCommand);
+    assert.equal(JSON.parse(local.get(journalKey)).replacementSaved, true);
+
+    replacementCase = "wrong-scope-poll";
+    await openReplacement();
+    const pollScopeCommand = replacementRequests.at(-1);
+    assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry?.command, pollScopeCommand, "wrong-scope polled receipt keeps exact continuation");
+    assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A") ?? "null")?.expectedRepertoire, { id: "saved", color: "white" });
+    assert.match(document.body.textContent, /Could not check this save yet/);
+    replacementCase = "accepted-poll";
+    const sentBeforeRecovery = replacementRequests.length;
+    await click("Return to saved lines");
+    assert.equal(replacementRequests.length, sentBeforeRecovery, "a matching polled receipt resolves without another delivery");
+    assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null);
+    assert.equal(JSON.parse(local.get(journalKey)).replacementSaved, true);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

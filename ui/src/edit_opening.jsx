@@ -57,6 +57,8 @@ export const terminalLineEditRejection = problem =>
 const journalEvent = "tempo-line-edit";
 const journalKey = dataset => journalEvent + ":" + dataset;
 const statusKey = dataset => "tempo-line-edit-status:" + dataset;
+const validRepertoireScope = scope => typeof scope?.id === "string" && Boolean(scope.id.trim()) &&
+  ["white", "black"].includes(scope.color);
 
 function validLineEdit(entry, dataset) {
   const command = entry?.command;
@@ -71,7 +73,8 @@ function validLineEdit(entry, dataset) {
   if (command.kind === "replace_reply") {
     return Number.isSafeInteger(command.ply) && command.ply >= 0 && command.ply < 1024 &&
       typeof command.movement === "string" && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(command.movement) &&
-      typeof command.request === "string" && /^[a-f0-9-]{36}$/.test(command.request);
+      typeof command.request === "string" && /^[a-f0-9-]{36}$/.test(command.request) &&
+      (entry.expectedRepertoire === undefined || validRepertoireScope(entry.expectedRepertoire));
   }
   return (command.kind === undefined || command.kind === "edit_route") && Array.isArray(command.moves) &&
     command.moves.length > 0 && command.moves.length <= 1024 && command.moves.every(move => typeof move === "string");
@@ -150,16 +153,17 @@ function stagedLineEdit(command) {
   return command.kind === "replace_reply" || command.kind === "remove_reply";
 }
 
-function savedReceipt(command, result) {
+function savedReceipt({ command, expectedRepertoire }, result) {
   if (!Number.isSafeInteger(result?.revision) || result.revision < 0) return false;
   const scope = result.repertoire;
-  const hasScope = typeof scope?.id === "string" && scope.id.length > 0 && ["white", "black"].includes(scope.color);
-  const changedLine = typeof result.id === "string" && result.id.length > 0 && result.id !== command.line_id;
+  const hasScope = validRepertoireScope(scope);
+  const changedLine = typeof result.id === "string" && Boolean(result.id.trim()) && result.id !== command.line_id;
   switch (command.kind) {
     case "remove_reply": return result.kind === "removed" && hasScope;
     case "replace_reply":
       return result.kind === undefined && changedLine && hasScope && [0, 1].includes(result.requeued)
-        && result.revision === command.revision + 1;
+        && result.revision === command.revision + 1 && (expectedRepertoire === undefined ||
+          (expectedRepertoire?.id === scope.id && expectedRepertoire?.color === scope.color));
     case "edit_route":
       return result.kind === "route_edited" && changedLine && hasScope && result.requeued === 0
         && result.revision > command.revision;
@@ -198,7 +202,7 @@ export async function deliverLineEdit(entry, originActive) {
       });
       return result;
     }
-    if (!savedReceipt(command, result)) throw new Error("Save confirmation was incomplete. Retry this save.");
+    if (!savedReceipt(entry, result)) throw new Error("Save confirmation was incomplete. Retry this save.");
     settleLineEdit(entry);
     return result;
   } catch (problem) {
@@ -229,7 +233,7 @@ export function useLineEditStatus(entry, { onSaved, onDetachedSaved, onRejected,
       try {
         const status = await readView("openings/edit/status?" + query, signal);
         if (status?.kind === "pending") return read("");
-        if (status?.kind === "saved" && savedReceipt(entry.command, status.receipt)) {
+        if (status?.kind === "saved" && savedReceipt(entry, status.receipt)) {
           const matched = settleLineEdit(entry);
           settled = true;
           if (matched || received) {
@@ -321,7 +325,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   }
   async function rejectTerminal(problem, entry) {
     let message = problem.message;
-    try { await onTerminalRejection?.(entry); }
+    try { await onTerminalRejection?.(entry, problem.message); }
     catch (failure) { message += " " + failure.message; }
     if (mounted.current) reject(problem, message);
   }
@@ -333,7 +337,9 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   async function save() {
     if (!mounted.current || saving) return;
     const basis = { dataset: line.dataset, line_id: line.id, revision: line.revision };
-    const entry = attempt ?? { name: line.name, command: replacement ? {
+    const scope = { id: line.repertoire_id, color: line.color };
+    const expectedRepertoire = replacement && validRepertoireScope(scope) ? scope : undefined;
+    const entry = attempt ?? { name: line.name, expectedRepertoire, command: replacement ? {
       kind: "replace_reply", ...basis, ply: replacement.ply, movement: replacement.movement, request: crypto.randomUUID(),
     } : { kind: "edit_route", ...basis, moves } };
     setSaving(true);

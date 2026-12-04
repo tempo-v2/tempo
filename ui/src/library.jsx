@@ -176,7 +176,7 @@ function decodeOpeningPreview(body) {
 }
 
 export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraft, onBackToBoard,
-  browserSettlement, onBrowserSaveSettled }) {
+  browserSettlement, onBrowserSaveSettled, onBrowserReplacementSettled }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
   const renameView = useRef(0);
@@ -241,15 +241,23 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   const [browserAddress] = useState(() => fromGame?.source === "browser"
     ? { dataset: fromGame.dataset, continuationId: fromGame.continuationId } : null);
   useLayoutEffect(() => {
-    if (!saveRequest || !browserAddress || browserSettlement?.dataset !== browserAddress.dataset ||
-      browserSettlement.continuationId !== browserAddress.continuationId ||
-      JSON.stringify(browserSettlement.saveRequest) !== JSON.stringify(saveRequest)) return;
+    if (!browserAddress || browserSettlement?.dataset !== browserAddress.dataset ||
+      browserSettlement.continuationId !== browserAddress.continuationId) return;
+    if (replacementEntry && JSON.stringify(browserSettlement.replacementCommand) === JSON.stringify(replacementEntry.command)) {
+      setReplacementEntry(null);
+      if (browserSettlement.accepted) setReplacementSaved(true);
+      setReplacementPreview(null);
+      setReplyConflict(null);
+      setDraftError(browserSettlement.accepted ? "" : browserSettlement.error);
+      return;
+    }
+    if (!saveRequest || JSON.stringify(browserSettlement.saveRequest) !== JSON.stringify(saveRequest)) return;
     setSaveRequest(null);
     if (browserSettlement.accepted) {
       setCreating(false);
       setDraftPaused(false);
     } else setDraftError(browserSettlement.error);
-  }, [browserAddress, browserSettlement, saveRequest]);
+  }, [browserAddress, browserSettlement, replacementEntry, saveRequest]);
   const continuationId = fromGame?.continuationId;
   const holdDraft = Boolean(replacementEntry || saveRequest);
   const retainedDestination = fromGame && "retainedDestination" in fromGame ? fromGame.retainedDestination : fromGame?.destination;
@@ -563,16 +571,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   const [editStatusError, setEditStatusError] = useState("");
   function finishBrowserReplacement(result, entry) {
     if (!entry || (replacementEntry && entry.command.request !== replacementEntry.command.request)) return false;
-    setReplacementSaved(true);
-    setReplacementEntry(null);
-    void settleBrowserReplacement(entry, true).catch(failure => {
+    void settleBrowserReplacement(entry, true).then(() => {
+      if (!mounted.current) return;
+      refreshSavedRepertoire(result.repertoire, entry.command.dataset);
+      setSavedRevision(revision => revision + 1);
+    }).catch(failure => {
       if (mounted.current) setDraftError(failure.message);
     });
-    setReplacementPreview(null);
-    setReplyConflict(null);
-    setDraftError("");
-    refreshSavedRepertoire(result.repertoire, entry.command.dataset);
-    setSavedRevision(revision => revision + 1);
     return true;
   }
   function finishRecoveredEdit(result, entry) {
@@ -587,21 +592,19 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     refreshSavedRepertoire(scope, entry.command.dataset);
     if (!browserDataset) onSaved();
   }
-  async function settleBrowserReplacement(entry, accepted) {
+  async function settleBrowserReplacement(entry, accepted, error) {
     const command = entry?.command;
     if (!browserDataset || !continuationId || command?.dataset !== browserDataset || command.kind !== "replace_reply" || !command.request) return false;
     try { await settleReplacement(browserDataset, continuationId, command.request, accepted); }
     catch { throw new Error(accepted ? "Reply replaced. This browser could not update the retained continuation."
       : "This browser could not clear the rejected reply replacement from the retained continuation."); }
+    onBrowserReplacementSettled(browserDraft({ replacementEntry: entry }), { accepted, error });
     return true;
   }
-  async function rejectBrowserReplacement(entry) {
-    const settled = await settleBrowserReplacement(entry, false);
-    if (settled && mounted.current) setReplacementEntry(current => current?.command.request === entry.command.request ? null : current);
-  }
+  const rejectBrowserReplacement = (entry, message) => settleBrowserReplacement(entry, false, message);
   async function showReplacementRejection(problem, entry) {
     let message = problem.message;
-    try { await rejectBrowserReplacement(entry); }
+    try { await rejectBrowserReplacement(entry, message); }
     catch (failure) { message += " " + failure.message; }
     if (mounted.current) setDraftError(message);
   }

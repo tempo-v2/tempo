@@ -50,7 +50,7 @@ async function update(dataset, project) {
 export function retainContinuation(draft) {
   return update(draft.dataset, current => {
     if (current && (current.continuationId !== draft.continuationId ||
-      (current.replacementEntry && current.replacementEntry.command.request !== draft.replacementEntry?.command.request) ||
+      (current.replacementEntry && JSON.stringify(current.replacementEntry.command) !== JSON.stringify(draft.replacementEntry?.command)) ||
       (current.saveRequest && JSON.stringify(current.saveRequest) !== JSON.stringify(draft.saveRequest)))) {
       throw new Error("Resume the retained opening continuation before starting another save.");
     }
