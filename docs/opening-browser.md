@@ -89,6 +89,25 @@ win/draw/loss for the selected practice side. Browser requests cancel on
 position change, hide or unmount. An unavailable source leaves the other
 sources, board and authoring controls available.
 
+### Move arrows
+
+In Analyze position, the opening browser can draw up to five arrows for one
+enabled source at a time. The selector starts at Stockfish and can be turned
+off. Green shows the engine's ranking for the side to move. Blue favors
+smaller repertoire distances. Purple favors higher Maia move probabilities.
+Gold and red show Lichess rated and Masters game scores, respectively, using
+wins plus half the draws divided by sample size for the side to move. The
+table shows the underlying game counts. Width indicates rank, and equally
+scored moves receive equal widths. Promotions sharing a path use the
+best-ranked arrow on that path.
+
+Arrow rendering belongs to the browser view. It takes the ready result for
+the current analysis position and the board's legal moves, does no I/O, and
+does not write or persist arrow selection. Source toggles, request keys and
+cancellation are shared with the table. Changing the arrow measure or flipping
+the board makes no requests. A pending or unavailable result draws no arrows
+for that measure. Returning to Browse removes the arrows and stops analysis reads.
+
 ## Authoring and recovery
 
 The handoff provides the chosen complete route and exact continuation start

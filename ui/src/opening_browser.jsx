@@ -3,7 +3,8 @@ import { Chess } from "chess.js";
 import { api, readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
-import { OpeningAnalysis, analysisSources } from "./opening_analysis.jsx";
+import { OpeningAnalysis, analysisSources, useOpeningAnalysis } from "./opening_analysis.jsx";
+import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
 import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
 
@@ -136,6 +137,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [activeDataset, setActiveDataset] = useState(null);
   const [staleSources, setStaleSources] = useState({});
   const [promotionTarget, setPromotionTarget] = useState(null);
+  const [arrowMeasure, setArrowMeasure] = useState("stockfish");
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
   if (dataset && activeDataset !== dataset) {
@@ -163,7 +165,15 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const shown = useMemo(() => moveHistory.slice(0, ply), [moveHistory, ply]);
   const route = useMemo(() => ({ fen: rootFen, moves: shown }), [shown]);
   const game = useMemo(() => position(route), [route]);
-  const legalMoves = useMemo(() => game.moves({ verbose: true }).map(move => move.lan), [game]);
+  const side = game.turn() === "w" ? "white" : "black";
+  const analysisData = useOpeningAnalysis({ game, route, book: selected, dataset, staleSources,
+    onScopedDatasetChanged: (source, scopedDataset) =>
+      setStaleSources(prior => ({ ...prior, [source]: scopedDataset })),
+    enabled: analysis ? session.sources : {},
+  });
+  const legalMoves = useMemo(() => [...analysisData.legal.keys()], [analysisData.legal]);
+  const measure = analysis && session.sources[arrowMeasure] ? arrowMeasure : "off";
+  const arrows = moveArrows(measure, analysisData.sources[measure]?.value, analysisData.legal, side);
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
   // Keep the first departure of the original entry visible while rewinding it.
   const queryMoves = analysis ? shown : entered;
@@ -259,10 +269,11 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     <div className="split">
       <div>
         <ChessBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
-          legal={ply < MAX_PLIES ? legalMoves : []}
+          legal={ply < MAX_PLIES ? legalMoves : []} shapes={arrows}
           lastMove={ply ? [history[ply - 1].from, history[ply - 1].to] : undefined}
           onMove={enter} onRejectedMove={() => sounds.play("illegal")} promotionTarget={promotionTarget} />
         <div ref={setPromotionTarget} />
+        {analysis && <MoveArrowControl measure={measure} onMeasure={setArrowMeasure} enabled={session.sources} />}
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input value={notation} placeholder="e4 or Nf3" maxLength={12}
             aria-invalid={Boolean(notationError)} autoCapitalize="off" spellCheck={false}
@@ -346,9 +357,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           {selected && noNewMove && !resumableDraft && analysis.lastGameMove &&
             <p>Play your reply here, or return to the game to check the full played line against this repertoire.</p>}
           {selected && departed && noNewMove && !analysis.lastGameMove && <p>Play your reply to add this continuation.</p>}
-          <OpeningAnalysis game={game} route={route} book={selected} dataset={dataset}
-            staleSources={staleSources} onScopedDatasetChanged={(source, scopedDataset) =>
-              setStaleSources(prior => ({ ...prior, [source]: scopedDataset }))}
+          <OpeningAnalysis data={analysisData} book={selected} side={side} dataset={dataset}
             next={matched === shown.length ? chosen.next : []} onMove={enter} onSettings={onSettings}
             enabled={session.sources} setEnabled={sources => setSession(prior => ({ ...prior, sources }))} />
         </>}
