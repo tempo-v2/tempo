@@ -114,7 +114,7 @@ function useBook(dataset, moves, selected) {
   return { current, retry: () => retry(n => n + 1), setExtra, busy: Boolean(extra) };
 }
 
-export function OpeningBrowser({ sounds, onDraft, onSettings, onResumeDraft }) {
+export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft }) {
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -127,10 +127,10 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, onResumeDraft }) {
   }), [retry]);
   return <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
-    sounds={sounds} onDraft={onDraft} onSettings={onSettings} onResumeDraft={onResumeDraft} />;
+    sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft} />;
 }
 
-function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, onResumeDraft }) {
+function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft }) {
   const [session, setSession] = useState(fresh);
   const [activeDataset, setActiveDataset] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
@@ -153,6 +153,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   let continuationError = retained === false;
   try { continuation = decodeContinuation(retained, dataset); }
   catch { continuationError = true; }
+  const parkedDraft = useMemo(() => dataset ? readParkedDraft?.(dataset) : null, [dataset, readParkedDraft]);
+  const resumableDraft = continuation ?? parkedDraft;
   const { game: entered, gamePly, analysis, selected, flipped } = session;
   const moveHistory = analysis?.moves ?? entered;
   const ply = analysis?.ply ?? gamePly;
@@ -237,7 +239,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
 
   function draft() {
-    if (!dataset || !shown.length || onResumeDraft || continuation) return;
+    if (!dataset || !shown.length || resumableDraft) return;
     let start = 0;
     if (selected && typeof matched === "number") {
       if (matched === shown.length) return;
@@ -287,8 +289,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </div>
       </div>
       <div>
-        {(onResumeDraft || continuation) && <button type="button"
-          onClick={() => continuation ? onDraft(continuation) : onResumeDraft()}>Resume line draft</button>}
+        {resumableDraft && <button type="button"
+          onClick={() => onDraft(resumableDraft)}>Resume line draft</button>}
         {continuationError && <p role="status">The retained opening continuation could not be checked.</p>}
         {contextError && <p role="alert">{contextError}{" "}<button type="button" onClick={retryContext}>Retry profile</button></p>}
         <label>Repertoire <select aria-label="Repertoire" value={selected ? repertoireKey(selected) : ""} onChange={event =>
@@ -335,7 +337,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {canTryGameMove && <button type="button" onClick={() => enter(gameMove.uci)}>
               Try your game move · {gameMove.san}
             </button>}
-            <button className="primary" type="button" disabled={noNewMove || Boolean(onResumeDraft || continuation)}
+            <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
               onClick={draft}>{possibleReplacement ? "Save line and review reply replacement" : "Add to repertoire"}</button>
           </div>
           {selected && matched === shown.length && <p>These moves are already in {selected.example_line}.</p>}

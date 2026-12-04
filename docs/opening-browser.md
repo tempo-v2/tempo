@@ -77,7 +77,10 @@ revision-checked replacement command. Confirmation is fixed to the proposed
 move. The browser retains the original continuation and exact replacement
 request per dataset before delivery. After the replacement receipt, the
 remaining line is a separate explicit save. A retained in-flight draft can
-be found from Openings after the original tab closes.
+be found from Openings after the original tab closes. Browse offers only
+drafts for the dataset verified by application context. A session draft can
+open Browse on reload. The Library editor opens after the user resumes a
+matching draft. Session draft saves and cleanup affect only that dataset.
 
 The browser retains the exact add command, including its resolved anchor,
 before delivery. Browser commands carry a dataset and UUID through the ordinary

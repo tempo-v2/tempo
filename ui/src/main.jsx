@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@tempo-v2/core-components/styles.css";
 import "./style.css";
@@ -8,7 +8,6 @@ import { StudyOpeningEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
 import { OpeningBrowser } from "./opening_browser.jsx";
-import { decodeContinuation, readContinuation } from "./opening_continuation.js";
 import { Openings, Tactics } from "./library.jsx";
 import { Games } from "./games.jsx";
 import { Settings } from "./settings.jsx";
@@ -22,10 +21,18 @@ import { Gaps } from "./gaps.jsx";
 import { RepertoireConsistency } from "./repertoire_consistency.jsx";
 
 const openingDraftKey = "tempo-opening-browser-draft";
-function savedBrowserDraft() {
+const lastOpeningDraftKey = openingDraftKey + ":last";
+const openingDraftFor = dataset => openingDraftKey + ":dataset:" + dataset;
+
+function hasParkedBrowserDraft() {
+  try { return Boolean(sessionStorage.getItem(lastOpeningDraftKey) || sessionStorage.getItem(openingDraftKey)); }
+  catch { return false; }
+}
+
+function savedBrowserDraft(dataset) {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(openingDraftKey));
-    return saved ? decodeContinuation(readContinuation(saved.dataset), saved.dataset) ?? saved : null;
+    const saved = JSON.parse(sessionStorage.getItem(openingDraftFor(dataset)) ?? sessionStorage.getItem(openingDraftKey));
+    return saved?.source === "browser" && saved.dataset === dataset ? saved : null;
   } catch { return null; }
 }
 
@@ -34,25 +41,40 @@ const tabs = ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"];
 function App({ privateAccess }) {
   const { showOn } = useNotifications();
   const [sounds] = useState(createBoardSounds);
-  const [resumedDraft] = useState(savedBrowserDraft);
-  const [page, setPage] = useState(resumedDraft ? "Openings" : "Study");
+  const [page, setPage] = useState(() => hasParkedBrowserDraft() ? "Openings" : "Study");
   const openingPlayback = useOpeningPlayback(page);
   const pieceGlide = usePieceGlide();
   const [openingEdit, setOpeningEdit] = useState(null);
   const [marked, setMarked] = useState(null);
   const [openingEdited, setOpeningEdited] = useState(null);
-  const [openingTab,setOpeningTab] = useState(resumedDraft ? "Library" : "Browse");
+  const [openingTab,setOpeningTab] = useState("Browse");
   const [captureOpener, setCaptureOpener] = useState(null);
   const [captured, setCaptured] = useState(null);
   const [libraryJump, setLibraryJump] = useState(null);
   const [game, setGame] = useState(null);
   const [createOpening, setCreateOpening] = useState(false);
-  const [draft, setDraft] = useState(resumedDraft);
+  const [draft, setDraft] = useState(null);
+  const parkedDrafts = useRef(new Map());
   const [openingSettings, setOpeningSettings] = useState(false);
+  function readParkedDraft(dataset) {
+    return parkedDrafts.current.get(dataset) ?? savedBrowserDraft(dataset);
+  }
   function parkDraft(value) {
-    if (value) sessionStorage.setItem(openingDraftKey, JSON.stringify(value));
-    else sessionStorage.removeItem(openingDraftKey);
     setDraft(value);
+    if (value) {
+      parkedDrafts.current.set(value.dataset, value);
+      sessionStorage.setItem(openingDraftFor(value.dataset), JSON.stringify(value));
+      sessionStorage.setItem(lastOpeningDraftKey, value.dataset);
+    } else if (draft?.source === "browser") {
+      const { dataset } = draft;
+      parkedDrafts.current.delete(dataset);
+      try {
+        const legacy = JSON.parse(sessionStorage.getItem(openingDraftKey));
+        if (legacy?.dataset === dataset) sessionStorage.removeItem(openingDraftKey);
+      } catch { /* An unusable legacy entry cannot restore a draft. */ }
+      sessionStorage.removeItem(openingDraftFor(dataset));
+      if (sessionStorage.getItem(lastOpeningDraftKey) === dataset) sessionStorage.removeItem(lastOpeningDraftKey);
+    }
   }
   function backToBoard() {
     try { parkDraft(null); } catch { setDraft(null); }
@@ -127,10 +149,13 @@ function App({ privateAccess }) {
         showLichessAnalysis={!privateAccess}
         onAddOpening={() => addOpening(null)}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}
-      {page === "Openings" && <nav aria-label="Openings">{["Browse","Library","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=>setOpeningTab(t)}>{t}</button>)}</nav>}
+      {page === "Openings" && <nav aria-label="Openings">{["Browse","Library","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=> {
+        if (t === "Library" && openingTab !== t && draft?.source === "browser") setDraft(null);
+        setOpeningTab(t);
+      }}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Browse" && <OpeningBrowser
         sounds={sounds} onDraft={editBrowserDraft} onSettings={openExplorerSettings}
-        onResumeDraft={draft?.source === "browser" ? () => setOpeningTab("Library") : undefined} />}
+        readParkedDraft={readParkedDraft} />}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}

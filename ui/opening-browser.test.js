@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -118,5 +119,134 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         }
       }
     });
+  }
+});
+
+test("mounted App offers and opens only drafts for the verified profile", { timeout: 4000 }, async t => {
+  const dir = fileURLToPath(new URL("./src", import.meta.url));
+  const source = await readFile(new URL("./src/main.jsx", import.meta.url), "utf8");
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: dir,
+    stdin: { contents: source.slice(0, source.indexOf('\nconst root = document.getElementById("root")')) +
+      "\nexport { App, Notifications };", resolveDir: dir, loader: "jsx" },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".css": "empty" }, write: false,
+  });
+  const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  const legacyKey = "tempo-opening-browser-draft";
+  const journalKey = "tempo-opening-continuation:A";
+  const aDraft = { dataset: "A", source: "browser", continuationId: "a-draft", start_at: 0,
+    moves: ["e2e4"], destination: "new", color: "white", name: "A draft" };
+  const pending = { ...aDraft, saveRequest: { dataset: "A", request: "a-save" } };
+  const session = new Map([[legacyKey, JSON.stringify(aDraft)]]);
+  const local = new Map([[journalKey, JSON.stringify(pending)], ["tempo-v2-board-sounds", "false"]]);
+  const storage = values => ({
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  });
+  const globals = {
+    window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    Event: window.Event, navigator: { locks: { request: async (_, callback) => callback() } },
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} },
+    sessionStorage: storage(session), localStorage: storage(local),
+  };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  let dataset = "B";
+  let holdContext = true;
+  let confirmContext;
+  const deliveries = [];
+  const unexpected = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    switch (path) {
+      case "/api/context": return holdContext
+        ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
+        : Response.json({ dataset });
+      case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
+      case "/api/openings/repertoires": return Response.json([]);
+      case "/api/openings/engine-moves": return Response.json({ status: "unavailable" });
+      case "/api/openings/maia": return Response.json({ kind: "unavailable" });
+      case "/api/openings":
+        deliveries.push(JSON.parse(request.body));
+        return Response.json({});
+      default: unexpected.push(path); return Response.json({}, { status: 404 });
+    }
+  });
+  const button = label => [...document.querySelectorAll("button")].find(button => button.textContent === label);
+  const click = label => act(async () => {
+    const target = button(label);
+    assert.ok(target && !target.disabled, label);
+    target.click();
+  });
+  const module = { exports: {} };
+  let root;
+  try {
+    new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+    const { App, Notifications } = module.exports;
+    async function mount() {
+      root = createRoot(document.querySelector("#root"));
+      await act(async () => root.render(createElement(Notifications, null, createElement(App))));
+    }
+    await mount();
+    const headingBeforeContext = document.querySelector("h1")?.textContent;
+    // The Browse tab still has to fence the draft even if a stale startup view appeared.
+    if (headingBeforeContext !== "Browse openings") await click("Browse");
+    assert.equal(Boolean(button("Resume line draft")), false, "unverified profile cannot offer the old draft");
+    assert.equal(headingBeforeContext, "Browse openings", "startup never opens the old Library draft before verification");
+    holdContext = false;
+    await act(async () => confirmContext());
+    assert.equal(Boolean(button("Resume line draft")), false, "B cannot resume A's draft");
+    const board = document.querySelector('[aria-label="Interactive chessboard"]');
+    for (const key of ["ArrowUp", "Enter", "ArrowUp", "Enter"]) {
+      await act(async () => {
+        const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "key", { value: key });
+        board.dispatchEvent(event);
+      });
+    }
+    await act(() => new Promise(resolve => setTimeout(resolve, 5)));
+    await click("Analyze position");
+    await click("Add to repertoire");
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+    assert.doesNotMatch(document.body.textContent, /belongs to another Tempo profile/);
+    assert.equal(session.get(legacyKey), JSON.stringify(aDraft), "B parking leaves the old A draft intact");
+    assert.equal(local.get(journalKey), JSON.stringify(pending));
+
+    const bForm = button("Save opening").closest("form");
+    await act(async () => {
+      const select = bForm.querySelector("select");
+      select.querySelector('option[value="new"]').selected = true;
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    assert.equal(button("Save opening").disabled, false);
+    await act(async () => bForm.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+    assert.equal(document.querySelector("h1").textContent, "Browse openings");
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].dataset, "B");
+    assert.deepEqual(deliveries[0].route.moves, ["a2a3"]);
+    assert.equal(session.get(legacyKey), JSON.stringify(aDraft));
+    assert.equal(local.get(journalKey), JSON.stringify(pending));
+
+    await act(async () => root.unmount());
+    dataset = "A";
+    await mount();
+    assert.equal(document.querySelector("h1").textContent, "Browse openings");
+    await click("Resume line draft");
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+    assert.ok(button("Retry save") && !button("Retry save").disabled, "only A can retry the exact original save");
+    assert.equal(session.get(legacyKey), JSON.stringify(aDraft));
+    assert.equal(local.get(journalKey), JSON.stringify(pending));
+    assert.deepEqual(unexpected, []);
+  } finally {
+    if (root) await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
   }
 });
