@@ -53,6 +53,7 @@ test("variant gap preview names the destination and preserves the exact draft fo
     assert.deepEqual(requests, []);
     await act(async () => click("Preview"));
     assert.deepEqual(requests, [{ path: "/api/coverage/variants/preview", body: intended }]);
+    assert.doesNotMatch(document.body.textContent, /then uses the shared continuation/);
     await act(async () => click("Save to Italian · shared by its variants"));
     assert.deepEqual(submitted, { draft: intended, command: "confirmed", expected });
   } finally {
@@ -173,7 +174,7 @@ test("a pending Stockfish comparison leaves Save available and its late reply ca
     }
     return Response.json({
       command: "confirmed", address: draft.address, dataset: "dataset-1", draft: "draft-digest",
-      destination: "variant", variant_name: "Ruy Lopez", comparison: true,
+      destination: "variant", variant_name: "Ruy Lopez", comparison: true, shared_reentry: true,
     });
   });
   const button = label => [...document.querySelectorAll("button")]
@@ -190,6 +191,7 @@ test("a pending Stockfish comparison leaves Save available and its late reply ca
       select.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
     await act(async () => button("Preview").click());
+    assert.match(document.body.textContent, /then uses the shared continuation/);
     await act(async () => button("Compare with Stockfish").click());
     assert.equal(comparisonSignal.aborted, false);
     assert.equal(button("Save to Ruy Lopez").hasAttribute("disabled"), true, "Save waits for the dataset");
