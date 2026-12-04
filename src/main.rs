@@ -1448,6 +1448,20 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     .await
 }
 
+fn registered_explorer(
+    database: &Path,
+    connection: &rusqlite::Connection,
+) -> Result<explorer_provider::Endpoint> {
+    let dataset = db::dataset(connection)?;
+    let endpoint = explorer_provider::Endpoint::new(database.to_owned(), &dataset)?;
+    ensure!(
+        db::opened_file_is_current(connection)?,
+        "The registered database file changed during Lichess Explorer setup"
+    );
+    endpoint.verify_registration()?;
+    Ok(endpoint)
+}
+
 async fn serve_on(
     db: PathBuf,
     listener: tokio::net::TcpListener,
@@ -1476,9 +1490,7 @@ async fn serve_on(
     // Fence the previous worker before any schema or data writes.
     let database_lock = lock_database(&db)?;
     let connection = Database::init(&db)?;
-    let explorer = match db::dataset(&connection)
-        .and_then(|dataset| explorer_provider::Endpoint::new(db.clone(), &dataset))
-    {
+    let explorer = match registered_explorer(&db, &connection) {
         Ok(endpoint) => Some(endpoint),
         Err(error) => {
             eprintln!("Lichess Explorer unavailable: {error:#}");
@@ -2240,6 +2252,39 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[test]
+    fn explorer_setup_requires_the_registered_database_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let database = root.join("active.sqlite3");
+        let original = Database::init(&database)?;
+        // Keep the old connection open for the race without carrying its WAL
+        // contents into the later independent check of the replacement.
+        original.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let original_dataset = db::dataset(&original)?;
+        assert!(registered_explorer(&database, &original).is_ok());
+
+        let replacement = root.join("replacement.sqlite3");
+        let replaced_dataset = db::dataset(&Database::init(&replacement)?)?;
+        assert_ne!(original_dataset, replaced_dataset);
+        std::fs::rename(replacement, &database)?;
+
+        // The connection still supplies A's metadata while the filename now
+        // addresses B's inode, as in a replacement during service setup.
+        assert_eq!(db::dataset(&original)?, original_dataset);
+        let rejected = registered_explorer(&database, &original);
+        assert!(
+            rejected.is_err(),
+            "Explorer setup must reject a split registration"
+        );
+        assert!(!root.join(".tempo-lichess-explorer").exists());
+        drop(original);
+        let current = Database::init(&database)?;
+        assert_eq!(db::dataset(&current)?, replaced_dataset);
+        assert!(registered_explorer(&database, &current).is_ok());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn study_preparation_start_failure_leaves_health_and_context_available() -> Result<()> {

@@ -280,6 +280,10 @@ impl Endpoint {
         Ok(database)
     }
 
+    pub(crate) fn verify_registration(&self) -> Result<()> {
+        self.active_address().map(|_| ())
+    }
+
     fn token(&self) -> Result<Option<String>> {
         self.active_address()?.token(&self.credential_name)
     }

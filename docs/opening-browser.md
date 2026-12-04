@@ -63,7 +63,9 @@ database file identity. A service restart or database replacement invalidates it
 Save and Remove carry the observed identity. The adapter rejects stale commands
 before touching credential storage. Settings retains the draft and requires a
 status reload before a new write. The host reads the dataset identity from
-the already-open registered database during service setup. A mode-0600
+the already-open registered database during service setup. SQLite verifies
+the registration still addresses its open file between two guarded file
+identity checks. A disagreement leaves Explorer unavailable. A mode-0600
 credential file in the private reserved `.tempo-lichess-explorer` directory
 beside the database is named from that dataset identity and the full
 canonical database address. A restarted service retains the credential for

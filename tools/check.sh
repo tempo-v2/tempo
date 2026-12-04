@@ -32,6 +32,7 @@ case "${1:-develop}" in
     check_boundary explorer_provider::tests::credential_is_private_and_exposes_only_connection_status
     check_boundary explorer_provider::tests::credential_profiles_and_reserved_paths_cannot_alias
     check_boundary explorer_provider::tests::credentials_require_observed_profile_and_active_dataset
+    check_boundary preview_tests::explorer_setup_requires_the_registered_database_file
     check_boundary db::interactive::opening_authoring::tests::browser_save_receipt_does_not_restore_a_retired_line
     check_boundary opening_variants::tests::linked_variant_keeps_shared_replies_and_cuts_only_the_replaced_branch
     check_boundary opening_variants::tests::reaches_shared_coverage_by_transposition
