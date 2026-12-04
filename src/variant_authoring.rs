@@ -32,7 +32,18 @@ pub enum Address {
         color: String,
         variant: String,
         position: String,
+        dataset: String,
+        alternate: String,
     },
+}
+
+impl Address {
+    fn check_dataset(&self, actual: &str) -> Result<()> {
+        if let Self::Remove { dataset, .. } = self {
+            ensure!(dataset == actual, DatasetChanged);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,10 +113,12 @@ fn prepare_edit(
         color,
         variant,
         position,
+        alternate,
+        ..
     } = &draft.address
     {
         let basis = basis(db, base, color, variant)?;
-        let selected = opening_variants::removal(db, variant, position)?;
+        let selected = opening_variants::removal(db, variant, position, alternate)?;
         return Ok(Edit {
             command: command(&dataset, draft, &basis)?,
             dataset,
@@ -263,7 +276,9 @@ fn prepare_edit(
 async fn prepare_preview(database: std::path::PathBuf, draft: Draft) -> Result<Edit> {
     crate::optional_read::read_value(Reader::VariantPreview, database, move |db, stopped| {
         let tx = db.transaction()?;
-        prepare_edit(&tx, &draft, crate::db::dataset(&tx)?, stopped)
+        let dataset = crate::db::dataset(&tx)?;
+        draft.address.check_dataset(&dataset)?;
+        prepare_edit(&tx, &draft, dataset, stopped)
     })
     .await
 }
@@ -372,6 +387,7 @@ fn prepare_save(
     let tx = db.transaction()?;
     let dataset = crate::db::dataset(&tx)?;
     ensure!(dataset == input.dataset, DatasetChanged);
+    input.draft.address.check_dataset(&dataset)?;
     if let Some(prior) = crate::opening_replacement::receipt(&tx, &input.command)? {
         return Ok(PreparedSave::Accepted(recover(prior, draft_id)?));
     }
@@ -573,10 +589,27 @@ mod tests {
                 .send()
             };
             let dataset = crate::db::dataset(&Database::read(&database)?)?;
+            use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+            writer.foreground(|db| {
+                db.flush_prepared_statement_cache();
+                db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                    AuthAction::Read { table_name: "coverage_revision" | "opening_line_revision", .. } =>
+                        Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+                Ok(())
+            }).await?;
             let create = json!({"dataset":dataset,"name":"Ruy Lopez","base":base,"color":"white"});
-            let variant = post("", create.clone()).await?.error_for_status()?.json::<Value>().await?;
+            let created = post("", create.clone()).await?;
+            assert_eq!(created.status(), StatusCode::OK, "Create required a base revision read");
+            let variant = created.json::<Value>().await?;
             assert_eq!(variant["dataset"], dataset);
+            assert_eq!(variant["revision"], 0);
             assert_eq!(post("", create.clone()).await?.error_for_status()?.json::<Value>().await?, variant);
+            writer.foreground(|db| {
+                db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                Ok(())
+            }).await?;
             let draft = json!({"address":{"kind":"override","base":base,"color":"white",
                 "variant":variant["id"],"ply":4},"pgn":"1. e4 e5 2. Nf3 Nc6 3. Bb5"});
             let compare_draft = draft.clone();
@@ -628,7 +661,8 @@ mod tests {
             assert_eq!(accepted["destination"], "variant");
             let other_path = root.path().join("other-dataset.sqlite");
             let other_db = Database::init(&other_path)?;
-            assert_ne!(crate::db::dataset(&other_db)?, accepted["dataset"]);
+            let other_dataset = crate::db::dataset(&other_db)?;
+            assert_ne!(other_dataset, accepted["dataset"]);
             let other_opening = catalog::OpeningInput {
                 name: "Italian".into(), color: "white".into(), start_at: 0,
                 route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4")?.main
@@ -776,7 +810,6 @@ mod tests {
             let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
             let (resume_tx, resume_rx) = std::sync::mpsc::channel();
             let racing = tokio::task::spawn_blocking(move || -> Result<PreparedSave> {
-                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
                 let mut reader = Database::read(&duplicate_database)?;
                 let mut paused_tx = Some(paused_tx);
                 reader.authorizer(Some(move |context: AuthContext<'_>| {
@@ -824,11 +857,27 @@ mod tests {
             assert_eq!(italian.movement, "f1c4");
             let replacements = http.get(format!("http://127.0.0.1:{port}/api/coverage/variants/{id}"))
                 .send().await?.error_for_status()?.json::<Value>().await?;
-            let position = replacements["replacements"][0]["position"].clone();
-            let draft = json!({"address":{"kind":"remove","base":base,"color":"white","variant":id,"position":position},"pgn":""});
-            let preview = post("/preview", draft.clone()).await?.error_for_status()?.json::<Value>().await?;
+            let row = &replacements["replacements"][0];
+            assert_eq!(row["movement"], "Bb5");
+            assert_eq!(row["alternate"], "f1b5");
+            assert_eq!(replacements["dataset"], dataset);
+            let removed_draft = json!({"address":{"kind":"remove","base":base,"color":"white","variant":id,
+                "position":row["position"],"dataset":replacements["dataset"],"alternate":row["alternate"]},"pgn":""});
+            let mut wrong_dataset = removed_draft.clone();
+            wrong_dataset["address"]["dataset"] = json!(other_dataset);
+            let wrong_preview = post("/preview", wrong_dataset.clone()).await?;
+            assert_eq!(wrong_preview.status(), StatusCode::CONFLICT, "removal preview used another dataset's row");
+            assert_eq!(wrong_preview.json::<Value>().await?["code"], "variant_dataset_changed");
+            let wrong_command = super::command(
+                &dataset, &serde_json::from_value(wrong_dataset.clone())?, &basis(&db, &base, "white", id)?
+            )?;
+            let wrong_save = post("/save", json!({"draft":wrong_dataset,"command":wrong_command,"dataset":dataset})).await?;
+            assert_eq!(wrong_save.status(), StatusCode::CONFLICT);
+            assert_eq!(wrong_save.json::<Value>().await?["code"], "variant_dataset_changed");
+            let preview = post("/preview", removed_draft.clone()).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(preview["address"], removed_draft["address"]);
             assert_eq!(preview["removes"], 2);
-            post("/save", json!({"draft":draft,"command":preview["command"],"dataset":preview["dataset"]})).await?.error_for_status()?;
+            post("/save", json!({"draft":removed_draft,"command":preview["command"],"dataset":preview["dataset"]})).await?.error_for_status()?;
             assert_eq!(basis(&db, &base, "white", id)?.variant, 3);
             assert_eq!(count(&db)?, cards_after_shared);
             let opening = |pgn| -> Result<catalog::OpeningInput> {
@@ -916,6 +965,23 @@ mod tests {
             assert_eq!(fresh["evaluation"]["status"], "busy");
             assert_eq!(fresh["command"], current["command"]);
             assert_eq!(engine_calls.load(Ordering::SeqCst), 2);
+
+            let mut replacement = compare_draft;
+            replacement["pgn"] = json!("1. e4 e5 2. Nf3 Nc6 3. d4");
+            let next = post("/preview", replacement.clone()).await?.error_for_status()?.json::<Value>().await?;
+            post("/save", json!({"draft":replacement,"command":next["command"],"dataset":next["dataset"]}))
+                .await?.error_for_status()?;
+            let stale = post("/preview", removed_draft.clone()).await?;
+            assert_eq!(stale.status(), StatusCode::CONFLICT, "removal preview substituted the current alternate");
+            assert_eq!(stale.json::<Value>().await?["code"], "stale_gap");
+            let new_basis = basis(&db, &base, "white", id)?;
+            let stale_command = super::command(&dataset, &serde_json::from_value(removed_draft.clone())?, &new_basis)?;
+            let stale_save = post("/save", json!({"draft":removed_draft,"command":stale_command,"dataset":dataset})).await?;
+            assert_eq!(stale_save.status(), StatusCode::CONFLICT);
+            assert_eq!(stale_save.json::<Value>().await?["code"], "stale_gap");
+            assert_eq!(basis(&db, &base, "white", id)?, new_basis);
+            let replacement = browse(id.into()).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(replacement["replacements"][0]["alternate"], "d2d4");
             Ok(())
         }
         .await;

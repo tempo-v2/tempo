@@ -23,15 +23,18 @@ pub struct Basis {
     pub variant: i64,
 }
 
+fn revision(db: &Connection, base: &str, color: &str, id: &str) -> Result<i64> {
+    db.query_row(
+        "SELECT revision FROM opening_variant WHERE id=?1 AND base=?2 AND color=?3",
+        (id, base, color),
+        |row| row.get(0),
+    )
+    .optional()?
+    .context("This variant is unavailable for the selected repertoire.")
+}
+
 pub fn basis(db: &Connection, base: &str, color: &str, id: &str) -> Result<Basis> {
-    let variant = db
-        .query_row(
-            "SELECT revision FROM opening_variant WHERE id=?1 AND base=?2 AND color=?3",
-            (id, base, color),
-            |row| row.get(0),
-        )
-        .optional()?
-        .context("This variant is unavailable for the selected repertoire.")?;
+    let variant = revision(db, base, color, id)?;
     Ok(Basis {
         replies: catalog::authored_reply_revision(db, base)?,
         lines: catalog::game_review_revision(db, base, color)?,
@@ -359,6 +362,7 @@ struct Replacement {
     route: chess::Route,
     ply: usize,
     movement: String,
+    alternate: String,
 }
 
 fn replacements(db: &Connection, variant: &str) -> Result<Vec<Replacement>> {
@@ -366,14 +370,13 @@ fn replacements(db: &Connection, variant: &str) -> Result<Vec<Replacement>> {
     for line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
         let board = chess::board_at(&line.route, line.start_at)?;
         let position = chess::position_id(&board);
-        let movement = pgn_reader::SanPlus::from_move(
-            board.clone(),
-            chess::parse_move(&board, &line.route.moves[line.start_at])?,
-        )
-        .to_string();
+        let alternate = chess::parse_move(&board, &line.route.moves[line.start_at])?;
+        let movement = pgn_reader::SanPlus::from_move(board, alternate).to_string();
+        let alternate = chess::uci(alternate);
         replacements.entry(position.clone()).or_insert(Replacement {
             position,
             movement,
+            alternate,
             ply: line.start_at,
             route: line.route,
         });
@@ -385,23 +388,30 @@ pub async fn list_replacements(database: std::path::PathBuf, variant: String) ->
     crate::optional_read::read(
         crate::optional_read::Reader::VariantReplacements,
         database,
-        move |db| Ok(serde_json::json!({"replacements":replacements(db,&variant)?})),
+        move |db| {
+            let tx = db.transaction()?;
+            let dataset = crate::db::dataset(&tx)?;
+            Ok(serde_json::json!({"dataset":dataset,"replacements":replacements(&tx,&variant)?}))
+        },
     )
     .await
     .map(crate::application::json_view)
     .map_err(ApiError)
 }
 
-pub fn removal(db: &Connection, variant: &str, target: &str) -> Result<Vec<String>> {
-    let mut moves = BTreeMap::new();
-    for replacement in replacements(db, variant)? {
-        let board = chess::board_at(&replacement.route, replacement.ply)?;
-        let movement = chess::parse_move(&board, &replacement.route.moves[replacement.ply])?;
-        moves.insert(replacement.position, chess::uci(movement));
-    }
+pub fn removal(
+    db: &Connection,
+    variant: &str,
+    target: &str,
+    alternate: &str,
+) -> Result<Vec<String>> {
+    let moves = replacements(db, variant)?
+        .into_iter()
+        .map(|replacement| (replacement.position, replacement.alternate))
+        .collect::<BTreeMap<_, _>>();
     ensure!(
-        moves.contains_key(target),
-        "This replacement is no longer saved."
+        moves.get(target).map(String::as_str) == Some(alternate),
+        catalog::Stale
     );
     let mut query = db.prepare(
         "SELECT id,route,start_at FROM opening_variant_line WHERE variant=?1 AND archived=0 LIMIT ?2"
@@ -602,7 +612,7 @@ pub async fn create(writer: crate::writer::Writer, input: Create) -> crate::ApiR
              SELECT ?1,?2,?3,?4 WHERE (SELECT count(*) FROM opening_variant WHERE base=?2 AND color=?3)<128",
             (&id, &input.base, &input.color, &name),
         )?;
-        let revision = basis(&tx, &input.base, &input.color, &id)?.variant;
+        let revision = revision(&tx, &input.base, &input.color, &id)?;
         tx.commit()?;
         Ok(serde_json::json!({"id":id,"name":name,"revision":revision,"dataset":input.dataset}))
     }).await.map(axum::Json).map_err(crate::ApiError)
@@ -762,7 +772,7 @@ mod tests {
         };
         let (independent, _) = prepare_line(&db, &base, "white", "v", independent, &|| false)?;
         insert_line(&db, "v", &independent)?;
-        let removed = removal(&db, "v", &canonical("1. Nf3 c5")?)?;
+        let removed = removal(&db, "v", &canonical("1. Nf3 c5")?, "g2g3")?;
         assert_eq!(removed.len(), 1);
         archive_lines(&db, "v", &removed)?;
         let book = resolve(&db, &base, "white", "v", &|| false)?;
