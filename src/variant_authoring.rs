@@ -3,6 +3,7 @@ use crate::{
     ApiError, catalog, chess,
     db::interactive::opening_authoring,
     opening_variants::{self, Basis, Line, PLY_LIMIT, basis, insert_line, resolve, validate_line},
+    optional_read::Reader,
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
@@ -41,7 +42,19 @@ pub struct Draft {
 pub struct Save {
     draft: Draft,
     command: String,
+    dataset: String,
 }
+
+#[derive(Debug)]
+pub struct DatasetChanged;
+
+impl std::fmt::Display for DatasetChanged {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("This variant save belongs to a different Tempo dataset.")
+    }
+}
+
+impl std::error::Error for DatasetChanged {}
 
 struct Edit {
     dataset: String,
@@ -78,7 +91,12 @@ fn command(dataset: &str, draft: &Draft, basis: &Basis) -> Result<String> {
     ]))
 }
 
-fn prepare_edit(db: &Connection, draft: &Draft, stopped: &dyn Fn() -> bool) -> Result<Edit> {
+fn prepare_edit(
+    db: &Connection,
+    draft: &Draft,
+    dataset: String,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Edit> {
     if let Address::Remove {
         base,
         color,
@@ -88,7 +106,6 @@ fn prepare_edit(db: &Connection, draft: &Draft, stopped: &dyn Fn() -> bool) -> R
     {
         let basis = basis(db, base, color, variant)?;
         let selected = opening_variants::removal(db, variant, position)?;
-        let dataset = crate::db::dataset(db)?;
         return Ok(Edit {
             command: command(&dataset, draft, &basis)?,
             dataset,
@@ -227,7 +244,6 @@ fn prepare_edit(db: &Connection, draft: &Draft, stopped: &dyn Fn() -> bool) -> R
         Mutation::WriteVariant(line)
     };
     let variant_name = opening_variants::name(db, &variant)?;
-    let dataset = crate::db::dataset(db)?;
     let command = command(&dataset, draft, &basis)?;
     Ok(Edit {
         dataset,
@@ -243,22 +259,20 @@ fn prepare_edit(db: &Connection, draft: &Draft, stopped: &dyn Fn() -> bool) -> R
     })
 }
 
-async fn prepare(database: std::path::PathBuf, draft: Draft) -> Result<Edit> {
-    crate::optional_read::read_value(
-        crate::optional_read::Reader::Coverage,
-        database,
-        move |db, stopped| {
-            let tx = db.transaction()?;
-            prepare_edit(&tx, &draft, stopped)
-        },
-    )
+async fn prepare(reader: Reader, database: std::path::PathBuf, draft: Draft) -> Result<Edit> {
+    crate::optional_read::read_value(reader, database, move |db, stopped| {
+        let tx = db.transaction()?;
+        prepare_edit(&tx, &draft, crate::db::dataset(&tx)?, stopped)
+    })
     .await
 }
 
 pub async fn preview(database: std::path::PathBuf, draft: Draft) -> crate::ApiResult {
     let draft_id = draft_identity(&draft).map_err(ApiError)?;
     let address = draft.address.clone();
-    let edit = prepare(database, draft).await.map_err(ApiError)?;
+    let edit = prepare(Reader::VariantPreview, database, draft)
+        .await
+        .map_err(ApiError)?;
     let moves = edit
         .comparison
         .as_ref()
@@ -291,7 +305,9 @@ pub async fn compare(
     opening_engine: Option<crate::opening_engine::Endpoint>,
     draft: Draft,
 ) -> crate::ApiResult {
-    let edit = prepare(database, draft).await.map_err(ApiError)?;
+    let edit = prepare(Reader::VariantCompare, database, draft)
+        .await
+        .map_err(ApiError)?;
     let (fen, moves) = edit
         .comparison
         .context("Select an override to compare.")
@@ -334,10 +350,12 @@ fn prepare_save(
     // A missing receipt and the state used to prepare must describe the same
     // snapshot. Any acceptance after this snapshot is recovered by the writer.
     let tx = db.transaction()?;
+    let dataset = crate::db::dataset(&tx)?;
+    ensure!(dataset == input.dataset, DatasetChanged);
     if let Some(prior) = crate::opening_replacement::receipt(&tx, &input.command)? {
         return Ok(PreparedSave::Accepted(recover(prior, draft_id)?));
     }
-    let edit = prepare_edit(&tx, &input.draft, stopped)?;
+    let edit = prepare_edit(&tx, &input.draft, dataset, stopped)?;
     ensure!(edit.command == input.command, catalog::Stale);
     Ok(PreparedSave::Pending(edit))
 }
@@ -350,13 +368,12 @@ pub async fn save(
     let draft_id = draft_identity(&input.draft).map_err(ApiError)?;
     let preparing_draft = draft_id.clone();
     let address = input.draft.address.clone();
-    let prepared = crate::optional_read::read_value(
-        crate::optional_read::Reader::VariantSave,
-        database,
-        move |db, stopped| prepare_save(db, &input, &preparing_draft, stopped),
-    )
-    .await
-    .map_err(ApiError)?;
+    let prepared =
+        crate::optional_read::read_value(Reader::VariantSave, database, move |db, stopped| {
+            prepare_save(db, &input, &preparing_draft, stopped)
+        })
+        .await
+        .map_err(ApiError)?;
     let edit = match prepared {
         PreparedSave::Accepted(reply) => return Ok(axum::Json(reply)),
         PreparedSave::Pending(edit) => edit,
@@ -375,6 +392,7 @@ fn commit_save(
     address: Address,
 ) -> Result<serde_json::Value> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(crate::db::dataset(&tx)? == edit.dataset, DatasetChanged);
     if let Some(prior) = crate::opening_replacement::receipt(&tx, &edit.command)? {
         return recover(prior, draft_id);
     }
@@ -496,11 +514,27 @@ mod tests {
                 .await?;
             let draft = json!({"address":{"kind":"override","base":base,"color":"white",
                 "variant":variant["id"],"ply":4},"pgn":"1. e4 e5 2. Nf3 Nc6 3. Bb5"});
-            let preview = post("/preview", draft.clone())
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await?;
+            let variant_id = variant["id"].as_str().unwrap();
+            let comparison = Reader::VariantCompare.slot().try_acquire()?;
+            assert_eq!(
+                post("/compare", draft.clone()).await?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            let browse = |address: String| {
+                http.get(format!("http://127.0.0.1:{port}/api/coverage/variants/{address}"))
+                    .send()
+            };
+            let (preview, variants, replacements) = tokio::try_join!(
+                post("/preview", draft.clone()),
+                browse(format!("{base}/white")),
+                browse(variant_id.to_owned())
+            )?;
+            let preview = preview.error_for_status()?.json::<Value>().await?;
+            let variants = variants.error_for_status()?.json::<Value>().await?;
+            let replacements = replacements.error_for_status()?.json::<Value>().await?;
+            assert_eq!(variants["variants"][0]["id"], variant["id"]);
+            assert_eq!(replacements["replacements"], json!([]));
+            drop(comparison);
             assert_eq!(preview["moves"], json!(["Bc4", "Bb5"]));
             assert_eq!(
                 post("/compare", draft.clone())
@@ -510,13 +544,51 @@ mod tests {
                     .await?["evaluation"]["status"],
                 "unavailable"
             );
-            let command = json!({"command":preview["command"],"draft":draft});
+            let command = json!({"command":preview["command"],"draft":draft,"dataset":preview["dataset"]});
+            let intent = serde_json::from_value::<Save>(command.clone())?;
+            let draft_id = draft_identity(&intent.draft)?;
+            let PreparedSave::Pending(edit) = prepare_save(
+                &mut Database::read(&database)?,
+                &intent,
+                &draft_id,
+                &|| false,
+            )? else {
+                anyhow::bail!("Expected an unaccepted edit for the original dataset");
+            };
             let accepted = post("/save", command.clone())
                 .await?
                 .error_for_status()?
                 .json::<Value>()
                 .await?;
             assert_eq!(accepted["destination"], "variant");
+            let other_path = root.path().join("other-dataset.sqlite");
+            let other_db = Database::init(&other_path)?;
+            assert_ne!(crate::db::dataset(&other_db)?, accepted["dataset"]);
+            // Another dataset can hold a copied receipt. The dataset fence
+            // must precede receipt recovery as well as edit validation.
+            let accepted_id = accepted["command"].as_str().unwrap();
+            crate::opening_replacement::record_receipt(&other_db, accepted_id, &accepted)?;
+            let other_writer = crate::writer::Writer::start(other_db, None)?;
+            let other_app = Arc::new(Runtime::new(other_path, other_writer.clone(), None));
+            let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let other_port = other_listener.local_addr()?.port();
+            let other_server = tokio::spawn(
+                axum::serve(other_listener, router(root.path(), other_port, other_app)).into_future()
+            );
+            let mismatch = async {
+                let reply = http.post(format!("http://127.0.0.1:{other_port}/api/coverage/variants/save"))
+                    .json(&command).send().await?;
+                Ok::<_, reqwest::Error>((reply.status(), reply.json::<Value>().await?))
+            }.await;
+            other_server.abort();
+            let (status, mismatch) = mismatch?;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(mismatch["code"], "variant_dataset_changed");
+            let wrong_writer = other_writer
+                .foreground(move |db| commit_save(db, edit, &draft_id, intent.draft.address))
+                .await
+                .unwrap_err();
+            assert!(wrong_writer.is::<DatasetChanged>());
             assert_eq!(
                 post("/save", command.clone())
                     .await?
@@ -561,7 +633,7 @@ mod tests {
                 Some(&base),
             )?;
             assert_eq!(
-                post("/save", json!({"draft":fill,"command":preview["command"]}))
+                post("/save", json!({"draft":fill,"command":preview["command"],"dataset":preview["dataset"]}))
                     .await?
                     .status(),
                 StatusCode::CONFLICT
@@ -586,7 +658,7 @@ mod tests {
             assert_eq!(preview["destination"], "base");
             let shared = post(
                 "/save",
-                json!({"draft":shared,"command":preview["command"]}),
+                json!({"draft":shared,"command":preview["command"],"dataset":preview["dataset"]}),
             )
             .await?
             .error_for_status()?
@@ -605,7 +677,7 @@ mod tests {
                 .error_for_status()?
                 .json::<Value>()
                 .await?;
-            let envelope = json!({"draft":fill,"command":preview["command"]});
+            let envelope = json!({"draft":fill,"command":preview["command"],"dataset":preview["dataset"]});
             let duplicate = serde_json::from_value::<Save>(envelope.clone())?;
             let draft_id = draft_identity(&duplicate.draft)?;
             let preparing_draft = draft_id.clone();
@@ -666,7 +738,7 @@ mod tests {
             let draft = json!({"address":{"kind":"remove","base":base,"color":"white","variant":id,"position":position},"pgn":""});
             let preview = post("/preview", draft.clone()).await?.error_for_status()?.json::<Value>().await?;
             assert_eq!(preview["removes"], 2);
-            post("/save", json!({"draft":draft,"command":preview["command"]})).await?.error_for_status()?;
+            post("/save", json!({"draft":draft,"command":preview["command"],"dataset":preview["dataset"]})).await?.error_for_status()?;
             assert_eq!(basis(&db, &base, "white", id)?.variant, 3);
             assert_eq!(count(&db)?, cards_after_shared);
             Ok(())

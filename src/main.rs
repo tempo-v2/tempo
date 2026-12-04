@@ -266,6 +266,13 @@ impl IntoResponse for ApiError {
             };
             return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
         }
+        if self.0.is::<variant_authoring::DatasetChanged>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"variant_dataset_changed","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<catalog::Stale>() {
             return (
                 StatusCode::CONFLICT,

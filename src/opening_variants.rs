@@ -303,7 +303,7 @@ fn replacements(db: &Connection, variant: &str) -> Result<Vec<Replacement>> {
 
 pub async fn list_replacements(database: std::path::PathBuf, variant: String) -> crate::ViewResult {
     crate::optional_read::read(
-        crate::optional_read::Reader::Coverage,
+        crate::optional_read::Reader::VariantReplacements,
         database,
         move |db| Ok(serde_json::json!({"replacements":replacements(db,&variant)?})),
     )
@@ -472,7 +472,7 @@ pub async fn create(writer: crate::writer::Writer, input: Create) -> crate::ApiR
 
 pub async fn load(database: std::path::PathBuf, base: String, color: String) -> crate::ViewResult {
     crate::optional_read::read(
-        crate::optional_read::Reader::Coverage,
+        crate::optional_read::Reader::VariantList,
         database,
         move |db| Ok(serde_json::json!({"variants":list(db,&base,&color)?})),
     )
