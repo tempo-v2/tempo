@@ -839,7 +839,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
               {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}
             </button>}
             {saveDestination && !busy && !holdDraft && <SimilarMoves
-              key={JSON.stringify([draft, saveDestination.id, saveDestination.color, savedRevision])}
+              key={JSON.stringify([dataset, draft, saveDestination.id, saveDestination.color, savedRevision])}
+              dataset={browserDataset && browserDataset !== dataset ? null : dataset}
               game={game} repertoire={saveDestination} onUse={appendMove} />}
             <label>{saveDestination ? "Line name (required)" : "Opening name (required)"}
               <input required maxLength={160} disabled={busy || holdDraft} value={name} onChange={(e) => setName(e.target.value)} />

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { api, visibleRead } from "./api.js";
 import { mastersResults } from "./opening_explorer.js";
 
@@ -15,14 +15,12 @@ const empty = { kind: "empty" };
 function useSource(key, enabled, load) {
   const [attempt, retry] = useState(0);
   const [result, setResult] = useState(null);
-  const current = useRef(load);
-  current.current = load;
   useEffect(() => {
     if (!enabled) return;
     return visibleRead(async signal => {
       setResult(null);
       try {
-        const value = await current.current(signal);
+        const value = await load(signal);
         if (!signal.aborted) setResult({ key, value });
       } catch {
         if (!signal.aborted) setResult({ key, value: { kind: "unavailable" } });
@@ -87,7 +85,8 @@ function SourceStatus({ source, state, onSettings }) {
   }
 }
 
-export function OpeningAnalysis({ game, route, book, next, onMove, onSettings, enabled, setEnabled }) {
+export function OpeningAnalysis({ game, route, book, next, dataset, scopedDatasetChanged, onScopedDatasetChanged,
+  onMove, onSettings, enabled, setEnabled }) {
   const [showAll, setShowAll] = useState(false);
   const fen = game.fen();
   const color = book?.color ?? (game.turn() === "w" ? "white" : "black");
@@ -95,15 +94,21 @@ export function OpeningAnalysis({ game, route, book, next, onMove, onSettings, e
   const routeKey = JSON.stringify(route.moves);
   const legal = useMemo(() => new Map(game.moves({ verbose: true }).map(move =>
     [move.lan, { san: move.san, castle: move.isKingsideCastle() || move.isQueensideCastle() }])), [game]);
+  const scopedReads = Boolean(dataset) && !scopedDatasetChanged && legal.size > 0;
+  async function checkDataset(read, signal) {
+    const result = await read;
+    if (result.kind === "dataset_changed" && !signal.aborted) onScopedDatasetChanged(dataset);
+    return result;
+  }
   const stock = useSource(fen, enabled.stockfish && legal.size > 0, async signal =>
     stockfish(await post("openings/engine-moves", { fen, scored: true }, 5500, signal)));
-  const matches = useSource(fen + bookKey, enabled.similar && legal.size > 0 && Boolean(book), async signal =>
-    similar(await post("openings/similar-moves", {
-      fen, repertoire_id: book.id, color: book.color, other_positions: true,
-    }, 1500, signal)));
+  const matches = useSource(JSON.stringify([dataset, fen, bookKey]), enabled.similar && scopedReads && Boolean(book), signal =>
+    checkDataset(post("openings/similar-moves", {
+      dataset, fen, repertoire_id: book.id, color: book.color, other_positions: true,
+    }, 1500, signal).then(similar), signal));
   const human = useSource(routeKey, enabled.maia && legal.size > 0, signal => post("openings/maia", route, 9000, signal));
-  const community = useSource(fen, enabled.lichess && legal.size > 0,
-    signal => post("openings/explorer", { fen }, 5500, signal));
+  const community = useSource(JSON.stringify([dataset, fen]), enabled.lichess && scopedReads,
+    signal => checkDataset(post("openings/explorer", { dataset, fen }, 5500, signal), signal));
   const masters = useSource(fen, enabled.masters && legal.size > 0, async signal => ({
     kind: "ready",
     moves: [...await mastersResults(fen, legal, AbortSignal.any([signal, AbortSignal.timeout(5000)]))]
@@ -129,6 +134,9 @@ export function OpeningAnalysis({ game, route, book, next, onMove, onSettings, e
       </label>)}
     </div>
     {enabled.similar && !book && <p>Choose a repertoire to see similar moves.</p>}
+    {scopedDatasetChanged && (enabled.lichess || enabled.similar && book) &&
+      <p role="status">The Tempo profile changed. Reopen Tempo to use repertoire matches and Lichess rated.</p>}
+    {!dataset && enabled.lichess && <p role="status">Lichess rated is available after Tempo verifies the profile.</p>}
     <ul className="analysis-status">{Object.entries(sources).map(([source, state]) =>
       <SourceStatus key={source} source={source} state={state} onSettings={onSettings} />)}</ul>
     {rows.length > 0 && <div className="line-review-table"><table>

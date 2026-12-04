@@ -13,7 +13,7 @@ function defaultMove(similarity, engine) {
   )?.first_move ?? null;
 }
 
-export function SimilarMoves({ game, repertoire, onUse }) {
+export function SimilarMoves({ dataset, game, repertoire, onUse }) {
   const [similarity, setSimilarity] = useState(null);
   const [engine, setEngine] = useState(null);
   const [chosen, setChosen] = useState(null);
@@ -37,6 +37,7 @@ export function SimilarMoves({ game, repertoire, onUse }) {
   }, []);
 
   async function search() {
+    if (!dataset || similarity?.status === "dataset_changed") return;
     current.current?.abort();
     const request = new AbortController();
     current.current = request;
@@ -47,7 +48,7 @@ export function SimilarMoves({ game, repertoire, onUse }) {
     setError(null);
     const { signal } = request;
     const similar = api("openings/similar-moves", {
-      fen, repertoire_id: repertoire.id, color: repertoire.color,
+      dataset, fen, repertoire_id: repertoire.id, color: repertoire.color,
     }, AbortSignal.any([signal, AbortSignal.timeout(1000)]), { requireJson: true })
       .then(setSimilarity)
       .catch(failure => { if (!signal.aborted) setError(failure.message); });
@@ -67,12 +68,14 @@ export function SimilarMoves({ game, repertoire, onUse }) {
   const arrow = selected ? [{ orig: selected.slice(0, 2), dest: selected.slice(2, 4), brush: "green" }] : [];
 
   return <section aria-label="Similar moves">
-    <button type="button" disabled={searching} onClick={search}>Find similar moves</button>
+    <button type="button" disabled={searching || !dataset || similarity?.status === "dataset_changed"}
+      onClick={search}>Find similar moves</button>
     {searching && <span role="status"> Searching…</span>}
     {error && <p role="alert">{error}</p>}
     {similarity?.status === "terminal" && <p>This position has no legal moves.</p>}
     {similarity?.status === "opponent_to_move" && <p>Similar moves are available for your repertoire side.</p>}
-    {similarity?.coverage.kind === "conflict" && <p>This position has an unresolved repertoire conflict.</p>}
+    {similarity?.status === "dataset_changed" && <p role="status">The Tempo profile changed. Reopen Tempo to find similar moves.</p>}
+    {similarity?.coverage?.kind === "conflict" && <p>This position has an unresolved repertoire conflict.</p>}
     {similarity?.status === "ranked" && !moves.length && <p>No legal saved replies match this position.</p>}
     {moves.length > 0 && <>
       <div className="similar-moves-board">

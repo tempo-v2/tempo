@@ -120,7 +120,8 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft })
   useEffect(() => visibleRead(async signal => {
     try {
       const result = await readViewWithRetry("context", signal);
-      if (!signal.aborted) setContext(result?.dataset ? result : { error: "Tempo profile unavailable." });
+      if (!signal.aborted) setContext(typeof result?.dataset === "string" && result.dataset
+        ? result : { error: "Tempo profile unavailable." });
     } catch (error) {
       if (!signal.aborted) setContext({ error: error.message });
     }
@@ -133,6 +134,7 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft })
 function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft }) {
   const [session, setSession] = useState(fresh);
   const [activeDataset, setActiveDataset] = useState(null);
+  const [staleScopedDataset, setStaleScopedDataset] = useState(null);
   const [promotionTarget, setPromotionTarget] = useState(null);
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
@@ -342,7 +344,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           </div>
           {selected && matched === shown.length && <p>These moves are already in {selected.example_line}.</p>}
           {selected && departed && noNewMove && <p>Play your reply to add this continuation.</p>}
-          <OpeningAnalysis game={game} route={route} book={selected}
+          <OpeningAnalysis game={game} route={route} book={selected} dataset={dataset}
+            scopedDatasetChanged={dataset === staleScopedDataset} onScopedDatasetChanged={setStaleScopedDataset}
             next={matched === shown.length ? chosen.next : []} onMove={enter} onSettings={onSettings}
             enabled={session.sources} setEnabled={sources => setSession(prior => ({ ...prior, sources }))} />
         </>}

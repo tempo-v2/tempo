@@ -163,6 +163,7 @@ test("mounted App fences draft recovery and resumes post-settlement edits across
   let holdContext = true;
   let confirmContext;
   const deliveries = [];
+  const similar = [];
   const unexpected = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
     switch (path) {
@@ -170,9 +171,14 @@ test("mounted App fences draft recovery and resumes post-settlement edits across
         ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
         : Response.json({ dataset });
       case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
-      case "/api/openings/repertoires": return Response.json([]);
+      case "/api/openings/repertoires": return Response.json([
+        { id: "saved", color: "white", example_line: "Saved repertoire", name_revision: 1 },
+      ]);
       case "/api/openings/engine-moves": return Response.json({ status: "unavailable" });
       case "/api/openings/maia": return Response.json({ kind: "unavailable" });
+      case "/api/openings/similar-moves":
+        similar.push(JSON.parse(request.body));
+        return Response.json({ status: "dataset_changed" });
       case "/api/openings":
         deliveries.push(JSON.parse(request.body));
         if (deliveries.at(-1).request === "a-save") {
@@ -231,11 +237,17 @@ test("mounted App fences draft recovery and resumes post-settlement edits across
     assert.equal(local.get(journalKey), JSON.stringify(pending));
 
     const bForm = button("Save opening").closest("form");
-    await act(async () => {
+    const selectDestination = value => act(async () => {
       const select = bForm.querySelector("select");
-      select.querySelector('option[value="new"]').selected = true;
+      select.querySelector(`option[value="${value}"]`).selected = true;
       select.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
+    await selectDestination("saved/white");
+    await click("Find similar moves");
+    assert.deepEqual(similar, [{ dataset: "B", fen: "rnbqkbnr/pppppppp/8/8/8/P7/1PPPPPPP/RNBQKBNR b KQkq - 0 1",
+      repertoire_id: "saved", color: "white" }]);
+    assert.match(document.body.textContent, /profile changed/);
+    await selectDestination("new");
     await submit("Save opening");
     assert.equal(document.querySelector("h1").textContent, "Browse openings");
     assert.equal(deliveries.length, 1);

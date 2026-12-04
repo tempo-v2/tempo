@@ -369,8 +369,8 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
         setReviewing(!reviewing);
       }}>{reviewing ? "Close move review" : "Review " + previous[reviewPly]}</button>}
       {reviewing && reviewPly === ply && reviewPly >= 0 &&
-        <LineMoveReview key={reviewPly} board={board} label={previous[reviewPly]} saved={moves[reviewPly]}
-          repertoire={line.repertoire_id} color={line.color} onUse={chooseMove} />}
+        <LineMoveReview key={JSON.stringify([line.dataset, reviewPly])} board={board} label={previous[reviewPly]} saved={moves[reviewPly]}
+          dataset={line.dataset} repertoire={line.repertoire_id} color={line.color} onUse={chooseMove} />}
       <label>Line moves<textarea value={text} readOnly={Boolean(initialMovement)} disabled={Boolean(saving || attempt)} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
       <p>{focused ? (initialMovement ? "Confirm this reply to continue with your analysis line." : "Choose a new repertoire move on the board or edit it in the notation.")

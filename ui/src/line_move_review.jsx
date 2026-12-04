@@ -30,7 +30,7 @@ function gameResults(result, color) {
   return `${total.toLocaleString()} · ${percentages.join(" / ")}`;
 }
 
-export function LineMoveReview({ board, label, saved, repertoire, color, onUse }) {
+export function LineMoveReview({ board, label, saved, dataset, repertoire, color, onUse }) {
   const fen = board.fen();
   const legal = useMemo(() => new Map(board.moves({ verbose: true })
     .map(move => [move.lan, { san: move.san, castle: move.isKingsideCastle() || move.isQueensideCastle() }])), [board]);
@@ -62,6 +62,7 @@ export function LineMoveReview({ board, label, saved, repertoire, color, onUse }
   }, [fen, engineRetry]);
 
   useEffect(() => {
+    if (!dataset) return;
     const request = new AbortController();
     const hide = () => {
       if (document.hidden && !request.signal.aborted) {
@@ -72,7 +73,7 @@ export function LineMoveReview({ board, label, saved, repertoire, color, onUse }
     document.addEventListener("visibilitychange", hide);
     setSimilarity(null);
     if (document.hidden) hide();
-    else api("openings/similar-moves", { fen, repertoire_id: repertoire, color, other_positions: true },
+    else api("openings/similar-moves", { dataset, fen, repertoire_id: repertoire, color, other_positions: true },
       timeout(request, 1500), { requireJson: true })
       .then(reply => { if (!request.signal.aborted) setSimilarity(reply); })
       .catch(() => { if (!request.signal.aborted) setSimilarity({ status: "unavailable" }); });
@@ -80,7 +81,7 @@ export function LineMoveReview({ board, label, saved, repertoire, color, onUse }
       request.abort();
       document.removeEventListener("visibilitychange", hide);
     };
-  }, [fen, repertoire, color, similarityRetry]);
+  }, [dataset, fen, repertoire, color, similarityRetry]);
 
   useEffect(() => {
     const hide = () => {
@@ -129,8 +130,10 @@ export function LineMoveReview({ board, label, saved, repertoire, color, onUse }
     {engine?.status === "evaluated" && <p>{engine.engine} · Depth {engine.depth} · Scores from White’s side</p>}
     {engine && !scores.length && <p>Stockfish {engine.status === "busy" ? "is busy" : "unavailable"}.{" "}
       <button type="button" onClick={() => setEngineRetry(n => n + 1)}>Retry Stockfish</button></p>}
-    {!similarity && <p role="status">Looking for other repertoire positions…</p>}
-    {similarity && similarity.status !== "ranked" && <p>Repertoire matches unavailable.{" "}
+    {dataset && !similarity && <p role="status">Looking for other repertoire positions…</p>}
+    {!dataset && <p>Repertoire matches unavailable.</p>}
+    {similarity?.status === "dataset_changed" && <p role="status">The Tempo profile changed. Reopen Tempo to find repertoire matches.</p>}
+    {dataset && similarity && !["ranked", "dataset_changed"].includes(similarity.status) && <p>Repertoire matches unavailable.{" "}
       <button type="button" onClick={() => setSimilarityRetry(n => n + 1)}>Retry repertoire matches</button></p>}
     {similarity?.coverage?.kind === "conflict" && <p>This position has an unresolved repertoire conflict.</p>}
     {recommended && <p><strong>Suggested move · {legal.get(recommended)?.san}</strong><br />
