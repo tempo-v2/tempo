@@ -117,5 +117,8 @@ before applying freshness or Catalog effects and records it in the same
 transaction as publication. One receipt write counts toward the existing
 128-write limit. An accepted retry returns its original result even if
 a later edit archived the line. A changed payload using the same UUID is
-rejected. Existing no-request callers continue to use the existing line
-authoring contract.
+rejected. The browser requires the saved line and repertoire from the accepted
+response before it clears the exact request. An incomplete response preserves
+the frozen request for retry. A confirmation received after leaving the form
+settles that request while leaving the active page in place. Existing no-request
+callers continue to use the existing line authoring contract.

@@ -24,6 +24,14 @@ import { RepertoireConsistency } from "./repertoire_consistency.jsx";
 const openingDraftKey = "tempo-opening-browser-draft";
 const lastOpeningDraftKey = openingDraftKey + ":last";
 const openingDraftFor = dataset => openingDraftKey + ":dataset:" + dataset;
+const sameContinuation = (left, right) => left?.source === "browser" && right?.source === "browser" &&
+  left.dataset === right.dataset && left.continuationId === right.continuationId;
+const sameSaveRequest = (left, right) => JSON.stringify(left.saveRequest ?? null) === JSON.stringify(right.saveRequest ?? null);
+
+function readBrowserDraft(key) {
+  try { return JSON.parse(sessionStorage.getItem(key)); }
+  catch { return null; }
+}
 
 function hasParkedBrowserDraft() {
   try { return Boolean(sessionStorage.getItem(lastOpeningDraftKey) || sessionStorage.getItem(openingDraftKey)); }
@@ -31,10 +39,8 @@ function hasParkedBrowserDraft() {
 }
 
 function savedBrowserDraft(dataset) {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(openingDraftFor(dataset)) ?? sessionStorage.getItem(openingDraftKey));
-    return saved?.source === "browser" && saved.dataset === dataset ? saved : null;
-  } catch { return null; }
+  const saved = readBrowserDraft(openingDraftFor(dataset)) ?? readBrowserDraft(openingDraftKey);
+  return saved?.source === "browser" && saved.dataset === dataset ? saved : null;
 }
 
 const tabs = ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"];
@@ -56,29 +62,44 @@ function App({ privateAccess }) {
   const [createOpening, setCreateOpening] = useState(false);
   const [draft, setDraft] = useState(null);
   const parkedDrafts = useRef(new Map());
+  const openingView = useRef({ page, openingTab, draft });
+  useLayoutEffect(() => { openingView.current = { page, openingTab, draft }; }, [page, openingTab, draft]);
   const [openingSettings, setOpeningSettings] = useState(false);
   function readParkedDraft(dataset) {
     return parkedDrafts.current.get(dataset) ?? savedBrowserDraft(dataset);
   }
   function parkDraft(value) {
+    openingView.current = { ...openingView.current, draft: value };
     setDraft(value);
-    if (value) {
-      parkedDrafts.current.set(value.dataset, value);
-      sessionStorage.setItem(openingDraftFor(value.dataset), JSON.stringify(value));
-      sessionStorage.setItem(lastOpeningDraftKey, value.dataset);
-    } else if (draft?.source === "browser") {
-      const { dataset } = draft;
-      parkedDrafts.current.delete(dataset);
-      try {
-        const legacy = JSON.parse(sessionStorage.getItem(openingDraftKey));
-        if (legacy?.dataset === dataset) sessionStorage.removeItem(openingDraftKey);
-      } catch { /* An unusable legacy entry cannot restore a draft. */ }
-      sessionStorage.removeItem(openingDraftFor(dataset));
-      if (sessionStorage.getItem(lastOpeningDraftKey) === dataset) sessionStorage.removeItem(lastOpeningDraftKey);
+    parkedDrafts.current.set(value.dataset, value);
+    sessionStorage.setItem(openingDraftFor(value.dataset), JSON.stringify(value));
+    sessionStorage.setItem(lastOpeningDraftKey, value.dataset);
+    const legacy = readBrowserDraft(openingDraftKey);
+    if (sameContinuation(legacy, value) && (!legacy.saveRequest || sameSaveRequest(legacy, value))) {
+      sessionStorage.removeItem(openingDraftKey);
     }
   }
+  function clearBrowserDraft(expected) {
+    const matches = value => sameContinuation(value, expected) && sameSaveRequest(value, expected);
+    const { dataset } = expected;
+    setDraft(current => matches(current) ? null : current);
+    if (matches(parkedDrafts.current.get(dataset))) parkedDrafts.current.delete(dataset);
+    for (const key of [openingDraftFor(dataset), openingDraftKey]) {
+      if (matches(readBrowserDraft(key))) sessionStorage.removeItem(key);
+    }
+    if (sessionStorage.getItem(lastOpeningDraftKey) === dataset && !savedBrowserDraft(dataset)) {
+      sessionStorage.removeItem(lastOpeningDraftKey);
+    }
+  }
+  function browserSaveAccepted(expected, editorMounted) {
+    const active = openingView.current;
+    const returnToBoard = editorMounted && active.page === "Openings" && active.openingTab === "Library" &&
+      sameContinuation(active.draft, expected) && sameSaveRequest(active.draft, expected);
+    clearBrowserDraft(expected);
+    if (returnToBoard) openBoard();
+  }
   function backToBoard() {
-    try { parkDraft(null); } catch { setDraft(null); }
+    try { clearBrowserDraft(draft); } catch { /* Explicitly leaving the editor. */ }
     openBoard();
   }
   function openBoard() {
@@ -167,7 +188,7 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
         onBrowserDraft={draft?.source === "browser" ? parkDraft : undefined}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}
-        onSaved={() => { try { parkDraft(null); } catch { setDraft(null); } }} />}
+        onBrowserSaveAccepted={browserSaveAccepted} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
         openGame={openGame} openCapture={openCapture} captured={captured}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump} />}

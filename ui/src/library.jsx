@@ -136,6 +136,26 @@ function downloadOpeningDraft(draft) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function isBrowserSaveReceipt(receipt, request) {
+  const scope = receipt?.repertoire;
+  return typeof receipt?.id === "string" && Boolean(receipt.id.trim()) &&
+    typeof scope?.id === "string" && Boolean(scope.id.trim()) &&
+    ["white", "black"].includes(scope.color) && scope.color === request.color &&
+    (request.destination.kind === "new" || scope.id === request.destination.repertoire_id);
+}
+
+const browserSaveRejections = new Map([
+  ["invalid_opening_edit", 400], ["opening_reply_conflict", 409], ["content_over_budget", 413],
+]);
+
+function isBrowserSaveRejection(error) {
+  const status = browserSaveRejections.get(error.code);
+  if (status === undefined || status !== error.status || !error.serverMessage?.trim()) return false;
+  return error.code !== "opening_reply_conflict" || error.replies === undefined ||
+    (typeof error.replies?.saved === "string" && Boolean(error.replies.saved.trim()) &&
+      typeof error.replies?.proposed === "string" && Boolean(error.replies.proposed.trim()));
+}
+
 const initial = { fen: new Chess().fen(), moves: [], start_at: 0 };
 
 function decodeOpeningPreview(body) {
@@ -155,7 +175,7 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
-export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraft, onBackToBoard }) {
+export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraft, onBackToBoard, onBrowserSaveAccepted }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
   const renameView = useRef(0);
@@ -377,7 +397,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
 
   async function save(event) {
     event.preventDefault();
-    if (!destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) || (browserDataset && replacementEntry)) return;
+    if (busy || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) || (browserDataset && replacementEntry)) return;
     cancelSource();
     setDraftError("");
     setReplyConflict(null);
@@ -392,37 +412,55 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
     };
     let result;
+    let browserSavePrepared = Boolean(saveRequest);
     try {
       if (!saveRequest) {
         request.start_at = await effectiveStart();
+        if (!mounted.current) return;
         if (request.start_at >= request.route.moves.length) throw new Error("Play your reply before saving the continuation.");
         if (browserDataset) {
           const checkpoint = browserDraft({ saveRequest: request });
           await retainContinuation(checkpoint);
+          browserSavePrepared = true;
+          if (!mounted.current) return;
           setSaveRequest(request);
           try { onBrowserDraft(checkpoint); } catch { /* The durable request is already retained. */ }
         }
       }
       result = await api("openings", request, undefined, { requireJson: Boolean(browserDataset) });
-    } catch (error) {
-      setDraftError(error.message);
-      if (request.dataset && error.code === "other_opening_dataset") {
-        setDraftError("Return to the original Tempo profile to confirm this save.");
-        return;
+      if (browserDataset && !isBrowserSaveReceipt(result, request)) {
+        throw new Error("The save confirmation was incomplete. Retry this save.");
       }
-      if (browserDataset && [400, 409, 413, 422].includes(error.status)) {
+      if (browserDataset) {
         try {
-          await settleLineSave(browserDataset, continuationId, request.request, false);
-          setSaveRequest(null);
+          await settleLineSave(browserDataset, continuationId, request.request, true);
+          onBrowserSaveAccepted(browserDraft({ saveRequest: request }), mounted.current);
         } catch {
-          setDraftError("Could not settle this saved request in the browser. Retry the exact save.");
+          if (mounted.current) notify("Line saved. The retained continuation could not be cleared.");
           return;
         }
       }
+    } catch (error) {
+      if (request.dataset && error.code === "other_opening_dataset") {
+        if (mounted.current) setDraftError("Return to the original Tempo profile to confirm this save.");
+        return;
+      }
+      const rejected = browserSavePrepared && isBrowserSaveRejection(error);
+      if (browserDataset && rejected) {
+        try {
+          await settleLineSave(browserDataset, continuationId, request.request, false);
+          if (mounted.current) setSaveRequest(null);
+        } catch {
+          if (mounted.current) setDraftError("Could not settle this saved request in the browser. Retry the exact save.");
+          return;
+        }
+      }
+      if (!mounted.current) return;
+      setDraftError(error.message);
       if (typeof error.replies?.saved === "string" && typeof error.replies?.proposed === "string") {
         setReplyConflict(error.replies);
       }
-      if (browserDataset && saveDestination && error.code === "opening_reply_conflict" && error.replies) {
+      if (browserDataset && rejected && saveDestination && error.code === "opening_reply_conflict" && error.replies) {
         try {
           const preview = await readReplacement(request.start_at);
           setReplacementPreview(preview);
@@ -431,17 +469,15 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
           setDraftError("Could not locate the saved reply. Keep your draft and try again.");
         }
       }
-      if (error.code === "content_over_budget") setOfflineDraft(request);
+      if (error.code === "content_over_budget" && (!browserDataset || rejected)) setOfflineDraft(request);
       return;
-    } finally { setBusy(false); }
-    setCreating(true);
+    } finally { if (mounted.current) setBusy(false); }
+    if (!mounted.current) return;
     notify("Line is in your repertoire. New responses enter the next daily queue.");
+    if (browserDataset) return;
+    setCreating(true);
     setSavedRevision(revision => revision + 1);
-    if (browserDataset) {
-      try { await settleLineSave(browserDataset, continuationId, request.request, true); }
-      catch { notify("Line saved. The retained continuation could not be cleared."); }
-      onBackToBoard();
-    } else onSaved();
+    onSaved();
     if (request.destination.kind === "new") loadRepertoires();
     refreshSavedRepertoire(result?.repertoire, request.dataset ?? dataset);
   }
@@ -798,7 +834,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   async function discardBrowserDraft() {
     try { await settleLineSave(browserDataset, continuationId, null, true); }
     catch { setDraftError("Could not clear the retained continuation. Try again."); return; }
-    onBackToBoard();
+    if (mounted.current) onBackToBoard();
   }
 
   const draftControls = <div className="controls">

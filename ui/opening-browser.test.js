@@ -143,6 +143,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const session = new Map([[legacyKey, JSON.stringify(aDraft)]]);
   const local = new Map([[journalKey, JSON.stringify(pending)], ["tempo-v2-board-sounds", "false"]]);
   let replacementCleanupFails = false;
+  let holdContinuationWrite = false;
+  let releaseContinuationWrite;
   const storage = values => ({
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => {
@@ -155,8 +157,13 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   });
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
-    Event: window.Event, navigator: { locks: { request: async (_, options, callback) =>
-      (typeof options === "function" ? options : callback)({}) } },
+    Event: window.Event, navigator: { locks: { request: async (key, options, callback) => {
+      const write = typeof options === "function" ? options : callback;
+      if (key === journalKey && holdContinuationWrite) {
+        return new Promise((resolve, reject) => { releaseContinuationWrite = () => Promise.resolve().then(() => write({})).then(resolve, reject); });
+      }
+      return write({});
+    } } },
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
@@ -183,6 +190,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let foreignSavedLinePage = false;
   let replacementCase;
   let resolveReplacement;
+  let saveOpeningReply;
+  let resolveOpeningSave;
+  let resolveAnchor;
+  let holdAnchor = false;
   const replacementRequests = [];
   const replacementStatus = "a".repeat(64);
   const unexpected = [];
@@ -194,6 +205,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
         : Response.json({ dataset });
       case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
+      case "/api/openings/browse/anchor":
+        return holdAnchor ? new Promise(resolve => { resolveAnchor = resolve; }) : Response.json({ kind: "branch", start_at: 0 });
       case "/api/openings/browse/conflict": return Response.json({ kind: "conflict", proposed: "e2e4",
         witness: { line_id: "saved-line", revision: 3, name: "Saved line", ply: 0, start_at: 0,
           route: { fen: gameRoute.fen, moves: ["d2d4"] } } });
@@ -216,7 +229,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         const expected = url.searchParams.get("dataset");
         repertoireReads.push({ expected, active: dataset });
         if (expected && expected !== dataset) return Response.json({ code: "stale_dataset" }, { status: 409 });
-        return Response.json([{ id: "saved", color: "white", example_line: dataset === "A" ? "A repertoire" : "B repertoire", name_revision: 1 }]);
+        const rows = [{ id: "saved", color: "white", example_line: dataset === "A" ? "A repertoire" : "B repertoire", name_revision: 1 }];
+        if (holdAnchor) rows.push({ id: "alternate", color: "white", example_line: "Another A repertoire", name_revision: 1 });
+        return Response.json(rows);
       }
       case "/api/openings/repertoires/saved/white/lines": {
         const expected = url.searchParams.get("dataset");
@@ -284,15 +299,18 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       }
       case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "basis" } });
       case "/api/games/jobs": return Response.json([]);
-      case "/api/openings":
-        deliveries.push(JSON.parse(request.body));
-        if (deliveries.at(-1).dataset && deliveries.at(-1).dataset !== dataset) {
+      case "/api/openings": {
+        const command = JSON.parse(request.body);
+        deliveries.push(command);
+        if (saveOpeningReply) return saveOpeningReply(command);
+        if (command.dataset && command.dataset !== dataset) {
           return Response.json({ code: "other_opening_dataset" }, { status: 409 });
         }
-        if (deliveries.at(-1).request === "a-save") {
-          return Response.json({ error: "Edit this line and try again." }, { status: 422 });
+        if (command.request === "a-save") {
+          return Response.json({ code: "invalid_opening_edit", error: "Edit this line and try again." }, { status: 400 });
         }
-        return Response.json({});
+        return Response.json({ id: "accepted-opening", repertoire: { id: command.destination.repertoire_id ?? "new-opening", color: command.color } });
+      }
       default: unexpected.push(path); return Response.json({}, { status: 404 });
     }
   });
@@ -382,7 +400,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Resume line draft");
     assert.equal(document.querySelector("h1").textContent, "Save analysis line");
     assert.ok(button("Retry save") && !button("Retry save").disabled, "only A can retry the exact original save");
-    assert.equal(session.get(legacyKey), JSON.stringify(aDraft));
+    assert.equal(session.has(legacyKey), false, "resuming A migrates its own legacy parked draft");
+    assert.deepEqual(JSON.parse(session.get(parkedA)).saveRequest, pending.saveRequest);
     assert.equal(local.get(journalKey), JSON.stringify(pending));
 
     await submit("Retry save");
@@ -595,6 +614,96 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     const mismatchedCommand = replacementRequests.at(-1);
     assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry.command, mismatchedCommand);
     assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A")).command, mismatchedCommand);
+
+    local.delete("tempo-line-edit:A");
+    local.delete("tempo-line-edit-status:A");
+    const lateDraft = { ...aDraft, continuationId: "late-save", destination: { id: "saved", color: "white", example_line: "A repertoire" } };
+    local.set(journalKey, JSON.stringify(lateDraft));
+    await click("Openings");
+    await click("Resume line draft");
+    const ambiguous = [
+      () => Response.json({}),
+      () => Response.json({ id: "line", repertoire: { id: "saved", color: "black" } }),
+      () => Response.json({ id: "line", repertoire: { id: "other", color: "white" } }),
+      () => Response.json({}, { status: 409 }),
+      () => new Response("missing JSON", { status: 422 }),
+      () => Response.json({ code: "opening_reply_conflict" }, { status: 409 }),
+      () => Response.json({ code: "opening_reply_conflict", error: "Conflict.", replies: { saved: 123 } }, { status: 409 }),
+      () => Response.json({ code: "invalid_opening_edit", error: 123 }, { status: 400 }),
+      () => Response.json({ code: "unexpected_problem", error: "Unknown rejection." }, { status: 422 }),
+      () => Response.json({ code: "other_opening_dataset", error: "Return to original profile." }, { status: 409 }),
+      () => { throw new TypeError("Save response lost"); },
+    ];
+    let lateCommand;
+    for (const reply of ambiguous) {
+      saveOpeningReply = reply;
+      await submit(lateCommand ? "Retry save" : "Add line");
+      lateCommand ??= deliveries.at(-1);
+      assert.deepEqual(deliveries.at(-1), lateCommand);
+      assert.deepEqual(JSON.parse(local.get(journalKey) ?? "null")?.saveRequest, lateCommand, "ambiguous response retains the exact browser add");
+      assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+      assert.equal(Boolean(button("Retry save")), true);
+    }
+
+    saveOpeningReply = () => new Promise(resolve => { resolveOpeningSave = resolve; });
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), lateCommand);
+    await openPatternEvidence();
+    const newerDraft = { ...lateDraft, name: "Newer parked line",
+      saveRequest: { ...lateCommand, request: "newer-request", name: "Newer parked line" } };
+    session.set(parkedA, JSON.stringify(newerDraft));
+    await act(async () => resolveOpeningSave(Response.json({ id: "late-accepted", repertoire: { id: "saved", color: "white" } })));
+    assert.equal(local.has(journalKey), false, "detached acceptance settles the exact durable command");
+    assert.equal(document.querySelector("h1").textContent, "Opening Patterns", "detached acceptance cannot navigate");
+    assert.equal(session.get(parkedA), JSON.stringify(newerDraft), "a newer parked request for the same continuation survives");
+
+    await click("Add line");
+    await playA3();
+    await submit("Add line");
+    assert.equal(deliveries.at(-1).request, undefined);
+    await click("Browse");
+    await click("Resume line draft");
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line");
+    await act(async () => resolveOpeningSave(Response.json({ id: "late-ordinary", repertoire: { id: "saved", color: "white" } })));
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line", "late ordinary save cannot clear a newer draft view");
+    assert.equal(Boolean(button("Retry save")), true);
+    assert.equal(JSON.parse(session.get(parkedA)).saveRequest.request, "newer-request");
+
+    const beforeDetachedPrepare = deliveries.length;
+    const unsubmitted = { ...lateDraft, continuationId: "detach-before-delivery" };
+    local.set(journalKey, JSON.stringify(unsubmitted));
+    holdAnchor = true;
+    await click("Openings");
+    await click("Resume line draft");
+    await act(async () => {
+      const select = button("Add line").closest("form").querySelector("select");
+      select.querySelector('option[value="alternate/white"]').selected = true;
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await submit("Add line");
+    await openPatternEvidence();
+    holdAnchor = false;
+    await act(async () => resolveAnchor(Response.json({ kind: "branch", start_at: 0 })));
+    assert.equal(deliveries.length, beforeDetachedPrepare, "a detached anchor read cannot start delivery");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, undefined);
+    assert.equal(document.querySelector("h1").textContent, "Opening Patterns");
+
+    await click("Openings");
+    await click("Resume line draft");
+    holdContinuationWrite = true;
+    await submit("Add line");
+    await openPatternEvidence();
+    holdContinuationWrite = false;
+    await act(async () => releaseContinuationWrite());
+    assert.equal(deliveries.length, beforeDetachedPrepare, "detached retention leaves delivery for explicit recovery");
+    assert.equal(document.querySelector("h1").textContent, "Opening Patterns");
+    const detachedRequest = JSON.parse(local.get(journalKey)).saveRequest;
+    assert.equal(typeof detachedRequest.request, "string");
+    await click("Openings");
+    await click("Resume line draft");
+    saveOpeningReply = null;
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), detachedRequest);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());
