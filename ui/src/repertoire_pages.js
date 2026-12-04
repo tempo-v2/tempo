@@ -3,7 +3,7 @@ import { readView } from "./api.js";
 
 export const repertoireKey = ({ id, color }) => id + "/" + color;
 
-export function useRepertoirePages(reload, enabled = true, learnerColor) {
+export function useRepertoirePages(reload, enabled = true, learnerColor, dataset) {
   const [rows, setRows] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [more, setMore] = useState(false);
@@ -32,6 +32,7 @@ export function useRepertoirePages(reload, enabled = true, learnerColor) {
       setBusy(true);
       try {
         const params = new URLSearchParams();
+        if (dataset) params.set("dataset", dataset);
         if (appendPage) {
           params.set("after", tail.id);
           if (!learnerColor) params.set("color", tail.color);
@@ -59,7 +60,7 @@ export function useRepertoirePages(reload, enabled = true, learnerColor) {
         setError(null);
       } catch (failure) {
         if (active && !current.signal.aborted && !refresh) {
-          setError({ message: failure.message, append: appendPage });
+          setError({ message: failure.message, append: appendPage, code: failure.code });
         }
       } finally {
         request = undefined;
@@ -87,7 +88,7 @@ export function useRepertoirePages(reload, enabled = true, learnerColor) {
       request?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [reload, enabled, learnerColor]);
+  }, [reload, enabled, learnerColor, dataset]);
 
   function updateName(entry, name, revision) {
     const key = repertoireKey(entry);

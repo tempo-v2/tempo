@@ -247,12 +247,16 @@ impl OpeningEditStatus {
     }
 }
 
-store_capability!(Repertoires, Query<catalog::RepertoireSelection, Vec<catalog::Repertoire>>, queries::repertoires, database);
+store_capability!(Repertoires, queries::Repertoires, queries::repertoires, database);
 
 impl Repertoires {
-    pub(super) async fn repertoires(&self, selection: catalog::RepertoireSelection) -> ViewResult {
+    pub(super) async fn repertoires(
+        &self,
+        selection: catalog::RepertoireSelection,
+        dataset: Option<String>,
+    ) -> ViewResult {
         self.0
-            .execute(selection)
+            .execute(selection, dataset)
             .await
             .map(json_view)
             .map_err(ApiError)

@@ -86,6 +86,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::tactical_study_acceptance_and_resume_do_not_read_catalog_titles
     check_boundary db::interactive::study::name_deadline_witness::tactical_current_reads_no_catalog_title_columns
     check_boundary preview_tests::study_preparation_start_failure_leaves_health_and_context_available
+    check_boundary preview_tests::repertoire_page_rejects_another_dataset_without_returning_choices
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary drill::tests::color_drill_rotates_and_replays_filters_at_the_introduction_boundary
     check_boundary preview_tests::drill_commands_share_ingress_deadline_and_fence_session_replacement

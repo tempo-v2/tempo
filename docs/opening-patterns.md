@@ -59,7 +59,10 @@ usable if the other one is preparing or unavailable.
 
 On Openings → Opening Patterns, the controller reads application context and
 paged repertoire choices, refreshes the selected report while visible, and
-reads examples only for an expanded row. Filter, dataset, readiness, and
-visibility changes cancel obsolete disposable reads. Replay and Add line use
+reads examples only for an expanded row. Each repertoire page checks the
+context dataset in the same snapshot as its choices. A replacement or a stale
+dataset response discards the old scope and reloads application context.
+Filter, dataset, readiness, and visibility changes cancel obsolete disposable
+reads. Replay and Add line use
 the existing Games and Openings operations, with the recorded game, ply, and
 selected destination. The optional page starts no engine or provider work.

@@ -59,8 +59,7 @@ impl Scope {
 
     pub(crate) fn verify(&self, db: &Connection) -> Result<()> {
         self.validate()?;
-        crate::study::check_dataset(Some(&self.dataset), &db::dataset(db)?)?;
-        Ok(())
+        db::check_dataset(db, &self.dataset)
     }
 
     pub(crate) fn verify_admission(&self, db: &Connection) -> Result<()> {

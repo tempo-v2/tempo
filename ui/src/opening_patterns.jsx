@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { ChessBoard } from "./board.jsx";
 import { api, readView, visibleRead } from "./api.js";
@@ -24,7 +24,7 @@ function SourceStatus({ name, status, noun }) {
   return <li>{name} · {status.evaluated} {noun} evaluated</li>;
 }
 
-function Examples({ row, scope, days, provider, book, onReplay, onDraft }) {
+function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatasetChanged }) {
   const [view, setView] = useState(null);
   const [offset, setOffset] = useState(0);
   const [error, setError] = useState("");
@@ -53,14 +53,19 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft }) {
   useEffect(() => visibleRead(async signal => {
     try {
       const reply = await readView(patternQuery(scope, days, provider, { pattern: row.id, offset }), signal);
-      if (reply.dataset === scope.dataset) {
-        setView(reply);
-        setError("");
+      if (signal.aborted) return;
+      if (reply.dataset !== scope.dataset) {
+        onDatasetChanged(scope.dataset);
+        return;
       }
+      setView(reply);
+      setError("");
     } catch (failure) {
-      if (!signal.aborted) setError(failure.message);
+      if (signal.aborted) return;
+      if (failure.code === "stale_dataset") onDatasetChanged(scope.dataset);
+      else setError(failure.message);
     }
-  }, undefined, { refreshOnReturn: true }), [scope, days, provider, row.id, offset, retry]);
+  }, undefined, { refreshOnReturn: true }), [scope, days, provider, row.id, offset, retry, onDatasetChanged]);
 
   async function draft(example) {
     if (document.hidden) return;
@@ -73,15 +78,21 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft }) {
       const game = await readView("games/archive/" + encodeURIComponent(example.reference) + "?"
         + new URLSearchParams({ dataset: scope.dataset }), controller.signal);
       if (controller.signal.aborted || document.hidden) return;
-      if (game.dataset !== scope.dataset || !Array.isArray(game.route?.moves)
-        || !Number.isInteger(example.ply) || example.ply > game.route.moves.length) {
+      if (game.dataset !== scope.dataset) {
+        onDatasetChanged(scope.dataset);
+        return;
+      }
+      if (!Array.isArray(game.route?.moves) || !Number.isInteger(example.ply) || example.ply > game.route.moves.length) {
         throw new Error("This game position is unavailable.");
       }
       onDraft({ fen: game.route.fen, moves: game.route.moves.slice(0, example.ply),
         start_at: example.ply, color: book.color, destination: book,
         ...(row.kind === "gap" ? { uncoveredReply: example.played } : {}) });
     } catch (failure) {
-      if (!controller.signal.aborted && !document.hidden) setError(failure.message);
+      if (!controller.signal.aborted && !document.hidden) {
+        if (failure.code === "game_dataset_changed") onDatasetChanged(scope.dataset);
+        else setError(failure.message);
+      }
     } finally {
       if (action.current === controller) {
         action.current = null;
@@ -123,7 +134,7 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft }) {
   </div>;
 }
 
-function PatternRows({ book, scope, days, provider, onReplay, onDraft }) {
+function PatternRows({ book, scope, days, provider, onReplay, onDraft, onDatasetChanged }) {
   const [view, setView] = useState(null);
   const [offset, setOffset] = useState(0);
   const [expanded, setExpanded] = useState(null);
@@ -136,25 +147,29 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft }) {
     return visibleRead(async signal => {
       try {
         const reply = await readView(patternQuery(scope, days, provider, { offset }), signal);
-        if (reply.dataset !== scope.dataset) throw new Error("Opening patterns no longer match this dataset.");
-        if (!signal.aborted) {
-          setView(reply);
-          setError("");
-          setBusy(false);
-          const sources = [reply.games, reply.study];
-          if (requestedBasis !== reply.basis || sources.some(source => source.state === "preparing")) {
-            await api(path, scope, AbortSignal.any([signal, AbortSignal.timeout(1000)]));
-            requestedBasis = reply.basis;
-          }
+        if (signal.aborted) return;
+        if (reply.dataset !== scope.dataset) {
+          onDatasetChanged(scope.dataset);
+          return;
+        }
+        setView(reply);
+        setError("");
+        setBusy(false);
+        const sources = [reply.games, reply.study];
+        if (requestedBasis !== reply.basis || sources.some(source => source.state === "preparing")) {
+          await api(path, scope, AbortSignal.any([signal, AbortSignal.timeout(1000)]));
+          requestedBasis = reply.basis;
         }
       } catch (failure) {
-        if (!signal.aborted) {
+        if (signal.aborted) return;
+        if (failure.code === "stale_dataset") onDatasetChanged(scope.dataset);
+        else {
           setError(failure.message);
           setBusy(false);
         }
       }
     }, 2500);
-  }, [scope, days, provider, offset, retry]);
+  }, [scope, days, provider, offset, retry, onDatasetChanged]);
 
   return <>
     <ul className="pattern-source-status" aria-label="Evidence evaluated">
@@ -181,7 +196,7 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft }) {
             <span>Last seen {row.last_seen}</span>
           </span>
         </button>
-        {expanded === row.id && <Examples key={row.id + view.basis} {...{ row, scope, days, provider, book, onReplay, onDraft }} />}
+        {expanded === row.id && <Examples key={row.id + view.basis} {...{ row, scope, days, provider, book, onReplay, onDraft, onDatasetChanged }} />}
       </li>)}
     </ul>
     <div className="controls">
@@ -191,55 +206,75 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft }) {
   </>;
 }
 
-export function OpeningPatterns({ onReplay, onDraft }) {
-  const [dataset, setDataset] = useState(null);
-  const [contextError, setContextError] = useState("");
+function PatternsForDataset({ dataset, filters, setFilters, onReplay, onDraft, onDatasetChanged }) {
+  const { color, days, provider } = filters;
   const [retry, setRetry] = useState(0);
   const [bookKey, setBookKey] = useState("");
-  const [color, setColor] = useState("");
-  const [days, setDays] = useState(30);
-  const [provider, setProvider] = useState("");
-  const books = useRepertoirePages(retry, true, color || undefined);
-  const matchesColor = books.rows.filter(book => !color || book.color === color);
+  const books = useRepertoirePages(retry, Boolean(dataset), color || undefined, dataset);
+  const stale = books.error?.code === "stale_dataset";
+  const matchesColor = stale ? [] : books.rows.filter(book => !color || book.color === color);
   const book = matchesColor.find(item => repertoireKey(item) === bookKey) ?? matchesColor[0];
-
-  useEffect(() => visibleRead(async signal => {
-    try {
-      const context = await readView("context", signal);
-      setDataset(context.dataset);
-      setContextError("");
-    } catch (failure) {
-      if (!signal.aborted) setContextError(failure.message);
-    }
-  }, undefined, { refreshOnReturn: true }), [retry]);
+  useEffect(() => {
+    if (stale) onDatasetChanged(dataset);
+  }, [stale, dataset, onDatasetChanged]);
 
   const bookId = book?.id;
   const bookColor = book?.color;
   const scope = React.useMemo(() => dataset && bookId && { dataset, repertoire: bookId, color: bookColor },
     [dataset, bookId, bookColor]);
-  return <section className="opening-patterns">
-    <h1>Opening Patterns</h1>
+  return <>
     <div className="pattern-filters">
-      <label>Period <select value={days} onChange={event => setDays(Number(event.target.value))}>
+      <label>Period <select value={days} onChange={event => setFilters({ ...filters, days: Number(event.target.value) })}>
         {[7, 30, 90].map(value => <option key={value} value={value}>Last {value} days</option>)}
       </select></label>
-      <label>Color <select value={color} onChange={event => setColor(event.target.value)}>
+      <label>Color <select value={color} onChange={event => setFilters({ ...filters, color: event.target.value })}>
         <option value="">Either color</option><option value="white">White</option><option value="black">Black</option>
       </select></label>
       <label>Repertoire <select disabled={!book} value={book ? repertoireKey(book) : ""} onChange={event => setBookKey(event.target.value)}>
         {!book && <option value="">{books.loaded ? "No repertoire" : "Loading repertoires…"}</option>}
         {matchesColor.map(item => <option key={repertoireKey(item)} value={repertoireKey(item)}>{item.example_line} · {item.color}</option>)}
       </select></label>
-      <label>Game source <select value={provider} onChange={event => setProvider(event.target.value)}>
-        <option value="">All game sources</option><option value="chesscom">Chess.com</option>
-        <option value="lichess">Lichess</option><option value="pgn">PGN imports</option>
+      <label>Game source <select value={provider} onChange={event => setFilters({ ...filters, provider: event.target.value })}>
+        <option value="">All game sources</option><option value="chesscom">Chess.com</option><option value="lichess">Lichess</option>
+        <option value="pgn">PGN imports</option>
       </select></label>
     </div>
-    {books.more && <button disabled={books.busy} onClick={() => books.load(true)}>More repertoires</button>}
-    {(contextError || books.error) && <p role="alert">{contextError || books.error.message}
+    {books.more && !stale && <button disabled={books.busy} onClick={() => books.load(true)}>More repertoires</button>}
+    {books.error && !stale && <p role="alert">{books.error.message}
       {" "}<button onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
-    {books.loaded && !book && <p>No saved repertoire for this color.</p>}
-    {scope && <PatternRows key={JSON.stringify([scope, days, provider])}
-      {...{ book, scope, days, provider, onReplay, onDraft }} />}
+    {books.loaded && !book && !stale && <p>No saved repertoire for this color.</p>}
+    {scope && !stale && <PatternRows key={JSON.stringify([scope, days, provider])}
+      {...{ book, scope, days, provider, onReplay, onDraft, onDatasetChanged }} />}
+  </>;
+}
+
+export function OpeningPatterns({ onReplay, onDraft }) {
+  const [context, setContext] = useState({ dataset: null, rejected: null, reload: 0, error: "" });
+  const [filters, setFilters] = useState({ color: "", days: 30, provider: "" });
+  const onDatasetChanged = useCallback(dataset => {
+    setContext(current => current.dataset === dataset
+      ? { dataset: null, rejected: dataset, reload: current.reload + 1, error: "" }
+      : current);
+  }, []);
+  useEffect(() => visibleRead(async signal => {
+    try {
+      const { dataset } = await readView("context", signal);
+      if (signal.aborted) return;
+      if (typeof dataset !== "string" || !dataset) throw new Error("Opening Patterns could not identify the active dataset.");
+      setContext(current => dataset === current.rejected
+        ? { ...current, error: "Opening Patterns could not confirm the active dataset." }
+        : { ...current, dataset, rejected: null, error: "" });
+    } catch (failure) {
+      if (!signal.aborted) setContext(current => ({ ...current, error: failure.message }));
+    }
+  }, undefined, { refreshOnReturn: true }), [context.reload]);
+
+  return <section className="opening-patterns">
+    <h1>Opening Patterns</h1>
+    {context.error && <p role="alert">{context.error}{" "}<button onClick={() => {
+      setContext(current => ({ ...current, rejected: null, reload: current.reload + 1 }));
+    }}>Retry</button></p>}
+    <PatternsForDataset key={context.dataset} dataset={context.dataset}
+      {...{ filters, setFilters, onReplay, onDraft, onDatasetChanged }} />
   </section>;
 }

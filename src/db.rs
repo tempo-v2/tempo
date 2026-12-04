@@ -720,6 +720,22 @@ pub fn dataset(db: &Connection) -> Result<String> {
     Ok(db.query_row("SELECT dataset FROM metadata", [], |r| r.get(0))?)
 }
 
+#[derive(Debug)]
+pub(crate) struct DatasetMismatch;
+
+impl std::fmt::Display for DatasetMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The Tempo dataset changed.")
+    }
+}
+
+impl std::error::Error for DatasetMismatch {}
+
+pub(crate) fn check_dataset(db: &Connection, expected: &str) -> Result<()> {
+    ensure!(dataset(db)? == expected, DatasetMismatch);
+    Ok(())
+}
+
 pub fn prior_review(db: &Connection, card: &str) -> Result<Option<crate::learning::PriorReview>> {
     use rusqlite::OptionalExtension;
     Ok(db
