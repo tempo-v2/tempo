@@ -4,7 +4,10 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 65;
+pub(crate) const SCHEMA: i32 = 66;
+const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
+const OPENING_PATTERNS: &str = include_str!("opening_patterns.sql");
+const OPENING_STUDY_PLAY: &str = include_str!("opening_study_play.sql");
 const OPENING_VARIANTS: &str = include_str!("opening_variants.sql");
 const OPENING_DUE_PROJECTION: &str = include_str!("opening_due_projection.sql");
 const AUTHORED_PREFIX_ORDER: &str = include_str!("authored_prefix_order.sql");
@@ -136,6 +139,25 @@ impl Database {
              ALTER TABLE study_order_entry DROP COLUMN opening_pass;",
         )?;
         Ok(())
+    }
+
+    /// Let the current Study command seed a real legacy receipt. Restore the
+    /// predecessor's column shape before exercising its stopped migration.
+    #[cfg(test)]
+    pub(crate) fn with_opening_receipt_fixture<T>(
+        db: &mut Connection,
+        seed: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        db.execute_batch(
+            "ALTER TABLE opening_session_receipt ADD COLUMN play_repertoire TEXT;
+             ALTER TABLE opening_session_receipt ADD COLUMN play_color TEXT;",
+        )?;
+        let result = seed(db);
+        db.execute_batch(
+            "ALTER TABLE opening_session_receipt DROP COLUMN play_color;
+             ALTER TABLE opening_session_receipt DROP COLUMN play_repertoire;",
+        )?;
+        result
     }
 
     fn create(path: &Path, version: i32) -> Result<Connection> {
@@ -276,6 +298,11 @@ impl Database {
         }
         if version >= 65 {
             db.execute_batch(OPENING_VARIANTS)?;
+        }
+        if version >= 66 {
+            db.execute_batch(GAME_SOURCE_BASIS)?;
+            db.execute_batch(OPENING_PATTERNS)?;
+            db.execute_batch(OPENING_STUDY_PLAY)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -484,7 +511,12 @@ impl Database {
             if version < 64 {
                 crate::capture_publication::hold_retained_forks(&tx)?;
             }
-            tx.execute_batch(OPENING_VARIANTS)?;
+            if version < 65 {
+                tx.execute_batch(OPENING_VARIANTS)?;
+            }
+            tx.execute_batch(GAME_SOURCE_BASIS)?;
+            tx.execute_batch(OPENING_PATTERNS)?;
+            tx.execute_batch(OPENING_STUDY_PLAY)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -583,6 +615,9 @@ impl Database {
         upgrade_game_mates(&tx)?;
         crate::capture_publication::hold_retained_forks(&tx)?;
         tx.execute_batch(OPENING_VARIANTS)?;
+        tx.execute_batch(GAME_SOURCE_BASIS)?;
+        tx.execute_batch(OPENING_PATTERNS)?;
+        tx.execute_batch(OPENING_STUDY_PLAY)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -703,6 +738,22 @@ pub(crate) fn opened_file_is_current(db: &Connection) -> Result<bool> {
         "SQLite could not verify the registered database file ({status})"
     );
     Ok(moved == 0)
+}
+
+#[derive(Debug)]
+pub(crate) struct DatasetMismatch;
+
+impl std::fmt::Display for DatasetMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The Tempo dataset changed.")
+    }
+}
+
+impl std::error::Error for DatasetMismatch {}
+
+pub(crate) fn check_dataset(db: &Connection, expected: &str) -> Result<()> {
+    ensure!(dataset(db)? == expected, DatasetMismatch);
+    Ok(())
 }
 
 pub fn prior_review(db: &Connection, card: &str) -> Result<Option<crate::learning::PriorReview>> {

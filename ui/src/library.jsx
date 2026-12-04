@@ -174,8 +174,15 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   const [draftPaused, setDraftPaused] = useState(false);
   const [editing, setEditing] = useState(null);
   const [opening, setOpening] = useState(null);
+  const [dataset, setDataset] = useState(null);
+  const [draftDataset, setDraftDataset] = useState(fromGame?.dataset ?? null);
+  const matchingDraftDataset = !draftDataset || dataset === draftDataset;
   const { rows: repertoires, more: moreRepertoires, busy: loadingRepertoires,
-    error: repertoireFailure, load: loadRepertoires, updateName } = useRepertoirePages();
+    error: repertoireFailure, load: loadRepertoires, updateName } = useRepertoirePages(
+    undefined, matchingDraftDataset, undefined, draftDataset);
+  const draftProfileChanged = Boolean(draftDataset &&
+    (dataset && !matchingDraftDataset || repertoireFailure?.code === "stale_dataset"));
+  const canUseDraftProfile = matchingDraftDataset && !draftProfileChanged;
   const selectedBook = repertoires.find(entry => repertoireKey(entry) === selectedRepertoire?.key)
     ?? selectedRepertoire;
   const [destination, setDestination] = useState(fromGame?.destination ?? (fromGame ? null : "new"));
@@ -355,7 +362,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
 
   async function save(event) {
     event.preventDefault();
-    if (!destination || (browserDataset && (!dataset || dataset !== browserDataset || replacementEntry))) return;
+    if (!destination || !canUseDraftProfile || (browserDataset && replacementEntry)) return;
     cancelSource();
     setDraftError("");
     setReplyConflict(null);
@@ -365,7 +372,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     setOfflineDraft(null);
     const request = saveRequest ?? {
       name, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
-      ...(browserDataset ? { dataset: browserDataset, request: crypto.randomUUID() } : {}),
+      ...(draftDataset ? { dataset: draftDataset } : {}),
+      ...(browserDataset ? { request: crypto.randomUUID() } : {}),
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
     };
     let result;
@@ -383,7 +391,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       result = await api("openings", request, undefined, { requireJson: Boolean(browserDataset) });
     } catch (error) {
       setDraftError(error.message);
-      if (browserDataset && error.code === "other_opening_dataset") {
+      if (draftDataset && error.code === "other_opening_dataset") {
         setDraftError("Return to the original Tempo profile to confirm this save.");
         return;
       }
@@ -428,13 +436,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
       list.refresh(repertoireLinesPath(scope));
     }
   }
-  const [dataset, setDataset] = useState(null);
   const [contextFailure, setContextFailure] = useState("");
   const [contextAttempt, setContextAttempt] = useState(0);
   useEffect(() => visibleRead(async signal => {
     try {
       const context = await readViewWithRetry("context", signal);
-      if (!context?.dataset) throw new Error("Could not check the current Tempo profile.");
+      if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Could not check the current Tempo profile.");
       setDataset(context.dataset);
       setContextFailure("");
     } catch (failure) {
@@ -764,12 +771,14 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
 
   const draftControls = <div className="controls">
     <button disabled={busy || holdDraft || draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
-    {!browserDataset && <button disabled={busy} onClick={() => { resetDraft(initial); setUncoveredReply(undefined); setDestination(fromGame ? null : "new");  }}>Start over</button>}
+    {!browserDataset && <button disabled={busy} onClick={() => {
+      resetDraft(initial); setDraftDataset(null); setUncoveredReply(undefined); setDestination(fromGame ? null : "new");
+    }}>Start over</button>}
     <span>{draft.moves.length - draft.start_at} continuation plies</span>
   </div>;
   return <section aria-label="Openings"><h1>{browserDataset ? "Save analysis line" : "Openings"}</h1>
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
-    {browserDataset && dataset && dataset !== browserDataset && <p role="alert">This draft belongs to another Tempo profile.</p>}
+    {draftProfileChanged && <p role="alert">This draft belongs to another Tempo profile.</p>}
     <div className={hasBoard ? "split openings-layout" + (opening ? " opening-replay" : "") : undefined}>
       <div className="openings-board" hidden={!hasBoard}>
         {opening ? <>{!desktop && <>
@@ -820,7 +829,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
           <div ref={setControlsTarget} />
           {drafting && draftControls}
           {drafting && <form onSubmit={save}>
-            <label>Repertoire<select required disabled={busy || holdDraft} value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
+            <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}
+              value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
+              if (!canUseDraftProfile) return;
               const next = e.target.value;
               const entry = choices.find((item) => choiceKey(item) === next);
               setReplyConflict(null);
@@ -833,14 +844,14 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
               {choices.map((entry) => <option key={choiceKey(entry)} value={choiceKey(entry)}>{entry.example_line} ({entry.color})</option>)}
               <option value="new">New repertoire</option>
             </select></label>
-            {repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
-            {(moreRepertoires || repertoireFailure) && <button type="button" disabled={loadingRepertoires}
+            {canUseDraftProfile && repertoireFailure && <p className="error" role="alert">{repertoireFailure.message}</p>}
+            {canUseDraftProfile && (moreRepertoires || repertoireFailure) && <button type="button" disabled={loadingRepertoires}
               onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
               {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}
             </button>}
             {saveDestination && !busy && !holdDraft && <SimilarMoves
               key={JSON.stringify([dataset, draft, saveDestination.id, saveDestination.color, savedRevision])}
-              dataset={browserDataset && browserDataset !== dataset ? null : dataset}
+              dataset={canUseDraftProfile ? dataset : null}
               game={game} repertoire={saveDestination} onUse={appendMove} />}
             <label>{saveDestination ? "Line name (required)" : "Opening name (required)"}
               <input required maxLength={160} disabled={busy || holdDraft} value={name} onChange={(e) => setName(e.target.value)} />
@@ -853,13 +864,14 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
               ? "Play your reply on the board or choose a move from similar positions."
               : "Play a move on the board or use moves from a PGN to start the line."}</p>}
             {replacementSaved && <p role="status">Reply replaced. Your continuation is ready to save.</p>}
-            <button className="primary" disabled={busy || !destination || draft.moves.length <= draft.start_at ||
-              Boolean(browserDataset && (dataset !== browserDataset || replacementEntry))}>
+            <button className="primary" disabled={busy || !destination || !canUseDraftProfile ||
+              draft.moves.length <= draft.start_at || Boolean(browserDataset && replacementEntry)}>
               {saveRequest && !busy ? "Retry save" : replacementSaved ? "Save continuation" : saveDestination ? "Add line" : "Save opening"}
             </button>
             <button type="button" disabled={busy || holdDraft} onClick={() => {
               if (browserDataset) { void discardBrowserDraft(); return; }
               cancelSource();
+              setDraftDataset(null);
               setCreating(false);
               setDraftPaused(false);
               setStartingText("");

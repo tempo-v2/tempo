@@ -610,15 +610,44 @@ pub fn visit_authored_routes(
     stopped: &dyn Fn() -> bool,
     mut visit: impl FnMut(Route) -> Result<()>,
 ) -> Result<bool> {
+    visit_bounded_routes(db, repertoire, color, stopped, false, |route, _| {
+        visit(route)
+    })
+}
+
+/// Visit canonical lines with the first ply authored in the selected repertoire.
+pub(crate) fn visit_game_pattern_routes(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    stopped: &dyn Fn() -> bool,
+    visit: impl FnMut(Route, usize) -> Result<()>,
+) -> Result<bool> {
+    visit_bounded_routes(db, repertoire, color, stopped, true, visit)
+}
+
+fn visit_bounded_routes(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    stopped: &dyn Fn() -> bool,
+    with_authored_start: bool,
+    mut visit: impl FnMut(Route, usize) -> Result<()>,
+) -> Result<bool> {
     const LINE_LIMIT: usize = 2_000;
-    let mut query = db.prepare(
+    let start_at = if with_authored_start {
+        "o.start_at"
+    } else {
+        "0"
+    };
+    let mut query = db.prepare(&format!(
         "SELECT CASE WHEN length(CAST(coalesce(o.canonical_route,o.route) AS BLOB))<=16384
-                    THEN coalesce(o.canonical_route,o.route) END
+                    THEN coalesce(o.canonical_route,o.route) END,{start_at}
          FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          CROSS JOIN openings o ON o.id=m.line
          WHERE (h.repertoire,h.color)=(?1,?2) ORDER BY m.line LIMIT ?3",
-    )?;
+    ))?;
     let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
     let mut moves_left = 100_000usize;
     let mut bytes_left = 4 * 1024 * 1024usize;
@@ -638,7 +667,7 @@ pub fn visit_authored_routes(
             return Ok(false);
         };
         moves_left = remaining;
-        visit(route)?;
+        visit(route, row.get(1)?)?;
     }
     Ok(false)
 }

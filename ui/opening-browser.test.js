@@ -122,7 +122,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   }
 });
 
-test("mounted App fences draft recovery and resumes post-settlement edits across navigation and reload", { timeout: 6000 }, async t => {
+test("mounted App fences opening drafts and resumes post-settlement edits across navigation and reload", { timeout: 6000 }, async t => {
   const dir = fileURLToPath(new URL("./src", import.meta.url));
   const source = await readFile(new URL("./src/main.jsx", import.meta.url), "utf8");
   const { outputFiles: [bundle] } = await build({
@@ -162,25 +162,80 @@ test("mounted App fences draft recovery and resumes post-settlement edits across
   let dataset = "B";
   let holdContext = true;
   let confirmContext;
+  let switchAfterPatternGame = false;
+  let staleFeedbackRead;
+  const gameRoute = { fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    moves: ["e2e4", "e7e5", "g1f3", "g8f6"] };
   const deliveries = [];
   const similar = [];
+  const repertoireReads = [];
+  const feedbackRequests = [];
   const unexpected = [];
+  const staleFeedback = () => Response.json({ code: "stale_dataset", error: "Dataset changed." }, { status: 409 });
   t.mock.method(globalThis, "fetch", async (path, request) => {
-    switch (path) {
+    const url = new URL(path, "http://tempo.test");
+    switch (url.pathname) {
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
         : Response.json({ dataset });
       case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
-      case "/api/openings/repertoires": return Response.json([
-        { id: "saved", color: "white", example_line: "Saved repertoire", name_revision: 1 },
-      ]);
+      case "/api/openings/repertoires": {
+        const expected = url.searchParams.get("dataset");
+        repertoireReads.push({ expected, active: dataset });
+        if (expected && expected !== dataset) return Response.json({ code: "stale_dataset" }, { status: 409 });
+        return Response.json([{ id: "saved", color: "white", example_line: dataset === "A" ? "A repertoire" : "B repertoire", name_revision: 1 }]);
+      }
       case "/api/openings/engine-moves": return Response.json({ status: "unavailable" });
       case "/api/openings/maia": return Response.json({ kind: "unavailable" });
       case "/api/openings/similar-moves":
         similar.push(JSON.parse(request.body));
         return Response.json({ status: "dataset_changed" });
+      case "/api/openings/patterns":
+        if (request.method === "POST") return Response.json({ status: "preparing" });
+        if (url.searchParams.has("pattern")) return Response.json({ dataset: "A", games_state: "ready", study_state: "ready",
+          moves: [], examples: [{ source: "games", reference: "pattern-game", ply: 4, played: "Nf6", day: "2026-12-04" }] });
+        return Response.json({ dataset: "A", basis: "current", games: { state: "ready", evaluated: 7 },
+          study: { state: "ready", evaluated: 2 }, rows: [{ id: "gap", kind: "gap", games: 3, study: 0,
+            example_move: "Nf6", move_count: 1, last_seen: "2026-12-04" }] });
+      case "/api/games/archive/pattern-game":
+        assert.equal(url.searchParams.get("dataset"), "A");
+        if (switchAfterPatternGame) dataset = "B";
+        return Response.json({ dataset: "A", id: "pattern-game", route: gameRoute,
+          white: "White", black: "Black", learner_color: "white" });
+      case "/api/games/archive/pattern-game/repertoires": {
+        const expected = url.searchParams.get("dataset");
+        feedbackRequests.push({ operation: "choices", dataset: expected });
+        if (expected !== dataset || staleFeedbackRead === "choices") return staleFeedback();
+        return Response.json({ game: "pattern-game", learner_color: "white", more: false,
+          choices: [{ id: "saved", color: "white", example_line: "A repertoire" }] });
+      }
+      case "/api/games/archive/pattern-game/opening-review/saved": {
+        const expected = url.searchParams.get("dataset");
+        feedbackRequests.push({ operation: "opening review", dataset: expected });
+        if (expected !== dataset || staleFeedbackRead === "opening review") return staleFeedback();
+        return Response.json({ game: "pattern-game", repertoire: "saved", basis: "a".repeat(64), outcome: "departure",
+          color: "black", ply: 3, move_number: 2, played: "Nf6", prepared: ["Nc6"] });
+      }
+      case "/api/games/archive/pattern-game/feedback/saved": {
+        if (request.method === "POST") {
+          const body = JSON.parse(request.body);
+          feedbackRequests.push({ operation: "comparison command", ...body });
+          if (body.dataset !== dataset) return staleFeedback();
+        } else {
+          const expected = url.searchParams.get("dataset");
+          feedbackRequests.push({ operation: "comparison read", dataset: expected });
+          if (expected !== dataset || staleFeedbackRead === "comparison read") return staleFeedback();
+        }
+        return Response.json({ game: "pattern-game", repertoire: "saved", learner_color: "white",
+          state: "not_compared", current: false, revision: 7, generation: 4 });
+      }
+      case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "basis" } });
+      case "/api/games/jobs": return Response.json([]);
       case "/api/openings":
         deliveries.push(JSON.parse(request.body));
+        if (deliveries.at(-1).dataset && deliveries.at(-1).dataset !== dataset) {
+          return Response.json({ code: "other_opening_dataset" }, { status: 409 });
+        }
         if (deliveries.at(-1).request === "a-save") {
           return Response.json({ error: "Edit this line and try again." }, { status: 422 });
         }
@@ -209,6 +264,17 @@ test("mounted App fences draft recovery and resumes post-settlement edits across
       });
     }
     await act(() => new Promise(resolve => setTimeout(resolve, 5)));
+  }
+  async function openPatternEvidence() {
+    await click("Opening Patterns");
+    await act(async () => document.querySelector(".pattern-row").click());
+  }
+  function openComparison() {
+    return act(async () => {
+      const comparison = document.querySelector(".game-comparison");
+      comparison.open = true;
+      comparison.dispatchEvent(new window.Event("toggle", { bubbles: true }));
+    });
   }
   const module = { exports: {} };
   let root;
@@ -307,6 +373,75 @@ test("mounted App fences draft recovery and resumes post-settlement edits across
     await submit("Save continuation");
     assert.equal(deliveries.at(-1).name, "Edited suffix");
     assert.deepEqual(deliveries.at(-1).route.moves, ["e2e4", "e7e5"]);
+
+    await openPatternEvidence();
+    switchAfterPatternGame = true;
+    const readsBeforeSwitch = repertoireReads.length;
+    const writesBeforeSwitch = deliveries.length;
+    await click("Add line");
+    await playA3();
+    assert.match(document.body.textContent, /belongs to another Tempo profile/);
+    assert.match(document.body.textContent, /A repertoire/);
+    assert.doesNotMatch(document.body.textContent, /B repertoire/);
+    assert.equal(repertoireReads.length, readsBeforeSwitch, "foreign Library cannot query destination choices");
+    assert.equal(button("Find similar moves").disabled, true);
+    assert.equal(button("Add line").disabled, true);
+    await act(async () => button("Add line").closest("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+    assert.equal(deliveries.length, writesBeforeSwitch, "the submit handler fences a foreign profile too");
+
+    dataset = "A";
+    switchAfterPatternGame = false;
+    await openPatternEvidence();
+    await click("Add line");
+    assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
+    await playA3();
+    dataset = "B";
+    await submit("Add line");
+    assert.equal(deliveries.at(-1).dataset, "A", "the endpoint sees the draft address even after Library verified A");
+    assert.match(document.body.textContent, /Return to the original Tempo profile/);
+    dataset = "A";
+    await submit("Add line");
+    assert.deepEqual(deliveries.at(-1), { dataset: "A", name: "", color: "white", start_at: 4,
+      route: { ...gameRoute, moves: [...gameRoute.moves, "a2a3"] }, destination: { kind: "existing", repertoire_id: "saved" } });
+
+    await openPatternEvidence();
+    await click("Replay game");
+    assert.equal(document.querySelector("h1").textContent, "Games");
+    assert.equal(Boolean(button("Review a game before importing")), true);
+    assert.deepEqual(feedbackRequests, [
+      { operation: "choices", dataset: "A" }, { operation: "opening review", dataset: "A" },
+    ]);
+    assert.match(document.body.textContent, /Opponent played an uncovered reply/);
+    await openComparison();
+    assert.deepEqual(feedbackRequests.at(-1), { operation: "comparison read", dataset: "A" });
+    assert.equal(feedbackRequests.length, 3);
+    dataset = "B";
+    await click("Compare game");
+    assert.deepEqual(feedbackRequests.at(-1), { operation: "comparison command", dataset: "A", revision: 7, generation: 4 });
+    assert.equal(feedbackRequests.length, 4, "typed mismatch never refreshes feedback against the new profile");
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.doesNotMatch(document.body.textContent, /Opponent played an uncovered reply/);
+    assert.equal(Boolean(button("Compare game")), false);
+    assert.equal(Boolean(button("Add line for Nf6")), false);
+    await click("Add line from board position");
+    assert.match(document.body.textContent, /belongs to another Tempo profile/, "Games replay keeps the same draft address");
+
+    dataset = "A";
+    for (const operation of ["choices", "opening review", "comparison read"]) {
+      staleFeedbackRead = operation;
+      const before = feedbackRequests.length;
+      await openPatternEvidence();
+      await click("Replay game");
+      if (operation === "comparison read") await openComparison();
+      assert.deepEqual(feedbackRequests.at(-1), { operation, dataset: "A" });
+      assert.equal(feedbackRequests.length - before, ["choices", "opening review", "comparison read"].indexOf(operation) + 1);
+      assert.match(document.body.textContent, /Tempo profile changed/);
+      assert.equal(Boolean(button("Compare game")), false);
+      assert.equal(Boolean(button("Add line from board position")), true);
+      const retired = feedbackRequests.length;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      assert.equal(feedbackRequests.length, retired, "retired feedback cannot refresh on visibility");
+    }
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

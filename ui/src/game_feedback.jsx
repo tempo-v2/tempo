@@ -35,7 +35,15 @@ function gamePath(game) {
   return "games/archive/" + encodeURIComponent(game.id);
 }
 
-export function GameFeedback({ game, ply, onPly, retained, onSelect, onAddLine }) {
+export function GameFeedback(props) {
+  const { game } = props;
+  return <section className="game-feedback" aria-label="Repertoire feedback">
+    <h2>Repertoire feedback</h2>
+    <FeedbackForGame key={JSON.stringify([game.dataset, game.id])} {...props} />
+  </section>;
+}
+
+function FeedbackForGame({ game, ply, onPly, retained, onSelect, onAddLine }) {
   const initialSelection = useRef(retained?.color === game.learner_color ? retained.id : undefined);
   const [selected, setSelected] = useState(null);
   const [query, setQuery] = useState({ after: "" });
@@ -43,10 +51,12 @@ export function GameFeedback({ game, ply, onPly, retained, onSelect, onAddLine }
   const [more, setMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [datasetChanged, setDatasetChanged] = useState(false);
+  const scoped = typeof game.dataset === "string" && Boolean(game.dataset);
 
-  useEffect(() => visibleRead(async (signal) => {
+  useEffect(() => scoped && !datasetChanged ? visibleRead(async (signal) => {
     setLoading(true);
-    const params = new URLSearchParams({ after: query.after });
+    const params = new URLSearchParams({ dataset: game.dataset, after: query.after });
     if (!query.after && initialSelection.current) params.set("selected", initialSelection.current);
     try {
       const page = await readView(gamePath(game) + "/repertoires?" + params, signal);
@@ -68,16 +78,21 @@ export function GameFeedback({ game, ply, onPly, retained, onSelect, onAddLine }
         if (choice) onSelect(choice);
       }
     } catch (failure) {
-      if (!signal.aborted) setError(failure.message);
+      if (signal.aborted) return;
+      if (failure.code === "stale_dataset") setDatasetChanged(true);
+      else setError(failure.message);
     } finally {
       if (!signal.aborted) setLoading(false);
     }
-  }), [game, query, onSelect]);
+  }) : undefined, [game, query, onSelect, scoped, datasetChanged]);
+
+  if (!scoped || datasetChanged) return <p role="status">{datasetChanged
+    ? "The Tempo profile changed. Reopen the game to see repertoire feedback."
+    : "Repertoire feedback is unavailable for this game."}</p>;
 
   const available = selected && !choices.some(choice => choice.id === selected.id)
     ? [...choices, selected] : choices;
-  return <section className="game-feedback" aria-label="Repertoire feedback">
-    <h2>Repertoire feedback</h2>
+  return <>
     {available.length > 0 && <label>Repertoire
       <select value={selected?.id ?? ""} onChange={event => {
         const choice = available.find(entry => entry.id === event.target.value);
@@ -94,10 +109,12 @@ export function GameFeedback({ game, ply, onPly, retained, onSelect, onAddLine }
     {!available.length && !error && <p>{loading ? "Loading repertoires…" : "No repertoire for this side."}</p>}
     {available.length > 0 && !selected && <p>Choose a repertoire to see where the game first departed from it.</p>}
     {selected && <React.Fragment key={selected.id}>
-      <OpeningReview game={game} repertoire={selected} ply={ply} onPly={onPly} onAddLine={onAddLine} />
-      <PositionComparison game={game} repertoire={selected.id} ply={ply} onPly={onPly} />
+      <OpeningReview game={game} repertoire={selected} ply={ply} onPly={onPly} onAddLine={onAddLine}
+        onDatasetChanged={setDatasetChanged} />
+      <PositionComparison game={game} repertoire={selected.id} ply={ply} onPly={onPly}
+        onDatasetChanged={setDatasetChanged} />
     </React.Fragment>}
-  </section>;
+  </>;
 }
 
 function PositionComparison(props) {
@@ -108,7 +125,7 @@ function PositionComparison(props) {
   </details>;
 }
 
-function OpeningReview({ game, repertoire, ply, onPly, onAddLine }) {
+function OpeningReview({ game, repertoire, ply, onPly, onAddLine, onDatasetChanged }) {
   const [view, setView] = useState(null);
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -118,8 +135,9 @@ function OpeningReview({ game, repertoire, ply, onPly, onAddLine }) {
     const path = gamePath(game) + "/opening-review/" + encodeURIComponent(repertoire.id);
     return visibleRead(async (signal) => {
       try {
-        const query = basis ? "?known_basis=" + encodeURIComponent(basis) : "";
-        const reply = await readView(path + query, signal);
+        const query = new URLSearchParams({ dataset: game.dataset });
+        if (basis) query.set("known_basis", basis);
+        const reply = await readView(path + "?" + query, signal);
         if (signal.aborted) return;
         if (reply?.game !== game.id || reply.repertoire !== repertoire.id ||
             typeof reply.basis !== "string" || !/^[a-f0-9]{64}$/.test(reply.basis)) {
@@ -141,10 +159,12 @@ function OpeningReview({ game, repertoire, ply, onPly, onAddLine }) {
         setView(reply);
         setError(false);
       } catch (failure) {
-        if (!signal.aborted) setError(true);
+        if (signal.aborted) return;
+        if (failure.code === "stale_dataset") onDatasetChanged(true);
+        else setError(true);
       }
     }, 5000);
-  }, [game, repertoire, retry]);
+  }, [game, repertoire, retry, onDatasetChanged]);
 
   const continuation = useMemo(() => {
     if (view?.outcome !== "departure" || view.color === game.learner_color) return null;
@@ -221,7 +241,7 @@ function readReport(reply, game, repertoire, cached) {
   return report;
 }
 
-function FeedbackResult({ game, repertoire, ply, onPly }) {
+function FeedbackResult({ game, repertoire, ply, onPly, onDatasetChanged }) {
   const path = gamePath(game) + "/feedback/" + encodeURIComponent(repertoire);
   const [view, setView] = useState(null);
   const [filter, setFilter] = useState("differed");
@@ -244,14 +264,19 @@ function FeedbackResult({ game, repertoire, ply, onPly }) {
       pending = request;
       try {
         const generation = cache?.status.completed?.generation;
-        const reply = await readView(path + (generation == null ? "" : "?known_result=" + generation), request.signal);
+        const query = new URLSearchParams({ dataset: game.dataset });
+        if (generation != null) query.set("known_result", generation);
+        const reply = await readView(path + "?" + query, request.signal);
         if (!active || request.signal.aborted || refresh) return;
         cache = { status: reply, report: readReport(reply, game, repertoire, cache) };
         setView(cache);
         setReadError(null);
       } catch (failure) {
-        if (active && !request.signal.aborted && !refresh &&
-            (!cache || failure.code !== "view_unavailable")) setReadError(failure.message);
+        if (!active || request.signal.aborted) return;
+        if (failure.code === "stale_dataset") {
+          active = false;
+          onDatasetChanged(true);
+        } else if (!refresh && (!cache || failure.code !== "view_unavailable")) setReadError(failure.message);
       } finally {
         pending = null;
         if (active && !document.hidden) timer = setTimeout(poll, refresh ? 0 : pollInterval);
@@ -280,7 +305,7 @@ function FeedbackResult({ game, repertoire, ply, onPly }) {
       pending?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [game, path, repertoire]);
+  }, [game, path, repertoire, onDatasetChanged]);
 
   async function compare() {
     const expected = controller.current;
@@ -289,16 +314,21 @@ function FeedbackResult({ game, repertoire, ply, onPly }) {
     setSending(true);
     setCommandError(null);
     try {
-      const reply = await api(path, { revision, generation }, AbortSignal.timeout(6000), { requireJson: true });
+      const reply = await api(path, { dataset: game.dataset, revision, generation },
+        AbortSignal.timeout(6000), { requireJson: true });
       if (reply?.game !== game.id || reply.repertoire !== repertoire ||
           reply.learner_color !== game.learner_color) throw new Error(feedbackError);
     } catch (failure) {
-      if (controller.current === expected) setCommandError({ revision, generation, message: failure.message });
-    } finally {
-      if (controller.current === expected) {
-        setSending(false);
-        expected.invalidate();
+      if (controller.current !== expected) return;
+      if (failure.code === "stale_dataset") {
+        onDatasetChanged(true);
+        return;
       }
+      setCommandError({ revision, generation, message: failure.message });
+    }
+    if (controller.current === expected) {
+      setSending(false);
+      expected.invalidate();
     }
   }
 

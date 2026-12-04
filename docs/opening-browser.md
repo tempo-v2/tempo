@@ -91,7 +91,11 @@ sources, board and authoring controls available.
 ## Authoring and recovery
 
 The handoff provides the chosen complete route and exact continuation start
-to the existing Openings form. A conflicting learner reply uses the existing
+to the existing Openings form. An addressed draft from Browse, Games or
+Opening Patterns carries its original dataset. The Library destination page
+checks that dataset in the same read snapshot before looking up repertoires.
+The save checks the draft dataset in the writer transaction before opening
+publication. A conflicting learner reply uses the existing
 revision-checked replacement command. Confirmation is fixed to the proposed
 move. The browser retains the original continuation and exact replacement
 request per dataset before delivery. After the replacement receipt, the

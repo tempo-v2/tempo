@@ -31,6 +31,34 @@ def delivery(payload, kind, next_version=5):
 
 
 class JournalTests(unittest.TestCase):
+    def test_prepare_keeps_its_dataset_for_archive_reads_and_stops_on_mismatch(self):
+        class Server:
+            calls = []
+            observations = 0
+
+            def dataset(self):
+                self.observations += 1
+                return "original dataset"
+
+            def request(self, route, body=None):
+                self.calls.append((route, body))
+                raise client.ReplyError(409, {"code": "stale_dataset"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            selections = Path(directory) / "selections.jsonl"
+            manifest = Path(directory) / "manifest.jsonl"
+            selections.write_bytes(client.encode({
+                "kind": "archived_game", "game_id": "game/1", "repertoire_id": "book/2",
+            }) + b"\n")
+            server = Server()
+            with self.assertRaises(client.ReplyError):
+                client.prepare(server, selections, manifest)
+            self.assertEqual(server.observations, 1)
+            self.assertEqual(server.calls, [
+                ("/api/games/archive/game%2F1/feedback/book%2F2?dataset=original+dataset", None),
+            ])
+            self.assertFalse(manifest.exists())
+
     def test_torn_result_replays_exact_payload_then_chains_next_unsent(self):
         first, second = command(1), command(2)
         entries = [{"delivery": "preview", "command": item} for item in [first, second]]

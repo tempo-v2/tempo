@@ -18,6 +18,7 @@ import { useOpeningPlayback } from "./opening_playback.js";
 import { Notifications, ToastOutlet, useNotifications } from "./notifications.jsx";
 
 import { Gaps } from "./gaps.jsx";
+import { OpeningPatterns } from "./opening_patterns.jsx";
 import { RepertoireConsistency } from "./repertoire_consistency.jsx";
 
 const openingDraftKey = "tempo-opening-browser-draft";
@@ -95,6 +96,10 @@ function App({ privateAccess }) {
   useEffect(() => sounds.watchSavedPreference(), [sounds]);
   useEffect(() => { sounds.preload(); }, [sounds]);
   useLayoutEffect(() => sounds.cancel, [sounds, page, openingTab, openingEdit]);
+  function openPatterns() {
+    setPage("Openings");
+    setOpeningTab("Opening Patterns");
+  }
   function openGame(id, ply, dataset) { setGame({ id, ply, dataset }); setPage("Games"); }
   function openCapture(event) {
     showOn("capture");
@@ -149,13 +154,14 @@ function App({ privateAccess }) {
         showLichessAnalysis={!privateAccess}
         onAddOpening={() => addOpening(null)}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}
-      {page === "Openings" && <nav aria-label="Openings">{["Browse","Library","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=> {
+      {page === "Openings" && <nav aria-label="Openings">{["Browse","Library","Opening Patterns","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=> {
         if (t === "Library" && openingTab !== t && draft?.source === "browser") setDraft(null);
         setOpeningTab(t);
       }}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Browse" && <OpeningBrowser
         sounds={sounds} onDraft={editBrowserDraft} onSettings={openExplorerSettings}
         readParkedDraft={readParkedDraft} />}
+      {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
@@ -165,7 +171,8 @@ function App({ privateAccess }) {
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
         openGame={openGame} openCapture={openCapture} captured={captured}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump} />}
-      {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening} openBoard={openBoard} settings={() => setPage("Settings")} />}
+      {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
+        openBoard={openBoard} onOpeningPatterns={openPatterns} settings={() => setPage("Settings")} />}
       {page === "Settings" && <Settings sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback}
         openExplorer={openingSettings} onBackToOpenings={openingSettings ? openBoard : undefined} />}
     </main>

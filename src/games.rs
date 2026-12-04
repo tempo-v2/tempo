@@ -392,29 +392,34 @@ pub struct MissChronology {
     pub origin: &'static str,
 }
 
+const ARCHIVED_CHRONOLOGY_FIELDS: &str = "substr(played_on,1,64),json_extract(occurrence,'$[0]'),
+    json_extract(occurrence,'$[1]'),json_extract(occurrence,'$[2]')";
+
+fn read_chronology(row: &rusqlite::Row<'_>) -> rusqlite::Result<MissChronology> {
+    Ok(miss_chronology(
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+    ))
+}
+
 /// Read only archived chronology and provenance. The date may be only a PGN date.
 pub fn miss_origin(db: &Connection, id: &str) -> Result<MissOrigin> {
-    let (source_url, played_on, utc, time, date) = db.query_row(
+    Ok(db.query_row(
         &format!(
-            "SELECT {DISPLAY_FIELDS},json_extract(occurrence,'$[0]'),
-                 json_extract(occurrence,'$[1]'),json_extract(occurrence,'$[2]')
+            "SELECT {ARCHIVED_CHRONOLOGY_FIELDS},
+                 CASE WHEN length(CAST(source_url AS BLOB))<=2048 THEN source_url END
              FROM games WHERE id=?1"
         ),
         [id],
         |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
+            Ok(MissOrigin {
+                source_url: row.get(4)?,
+                chronology: read_chronology(row)?,
+            })
         },
-    )?;
-    Ok(MissOrigin {
-        source_url,
-        chronology: miss_chronology(played_on, utc, time, date),
-    })
+    )?)
 }
 
 /// Read the archived source date for cue refresh.
@@ -1088,4 +1093,74 @@ mod tests {
         );
         Ok(())
     }
+}
+
+/// Freshness of the archived facts used by Opening Patterns.
+pub(crate) fn pattern_revision(db: &Connection) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT CAST(revision AS TEXT) FROM game_source_basis WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn pattern_high_water(db: &Connection) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT coalesce(max(ordinal),0) FROM games", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+pub(crate) struct PatternGame {
+    pub(crate) ordinal: i64,
+    pub(crate) id: String,
+    pub(crate) color: String,
+    pub(crate) provider: String,
+    pub(crate) opponent: String,
+}
+
+pub(crate) fn pattern_page(
+    db: &Connection,
+    after: i64,
+    through: i64,
+    limit: u8,
+) -> Result<Vec<PatternGame>> {
+    let mut statement = db.prepare_cached(
+        "SELECT g.ordinal,g.id,g.learner_color,coalesce(d.source,''),
+                substr(CASE g.learner_color WHEN 'white' THEN g.black ELSE g.white END,1,80)
+         FROM games g
+         LEFT JOIN game_import_details d ON d.game_id=g.id
+         WHERE g.ordinal>?1 AND g.ordinal<=?2 ORDER BY g.ordinal LIMIT ?3",
+    )?;
+    Ok(statement
+        .query_map(params![after, through, limit], |r| {
+            Ok(PatternGame {
+                ordinal: r.get(0)?,
+                id: r.get(1)?,
+                color: r.get(2)?,
+                provider: r.get(3)?,
+                opponent: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn pattern_day(db: &Connection, id: &str) -> Result<Option<String>> {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    let chronology = db.query_row(
+        &format!("SELECT {ARCHIVED_CHRONOLOGY_FIELDS} FROM games WHERE id=?1"),
+        [id],
+        read_chronology,
+    )?;
+    let Some(day) = chronology.source_date else {
+        return Ok(None);
+    };
+    if let Some(time) = chronology.source_time
+        && let Ok(utc) =
+            NaiveDateTime::parse_from_str(&format!("{day} {time}"), "%Y-%m-%d %H:%M:%S")
+    {
+        return Ok(Some(Local.from_utc_datetime(&utc).date_naive().to_string()));
+    }
+    Ok(day.parse::<NaiveDate>().ok().map(|date| date.to_string()))
 }

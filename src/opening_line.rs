@@ -1010,6 +1010,7 @@ pub fn apply(
         serde_json::from_value(input.action.clone()).map_err(|_| Conflict::Attempt)?;
     let day = learning::day_at(now)?;
     let mut finished = None;
+    let mut graded_play = false;
     let next = run.state.index + usize::from(matches!(action, Action::Advance));
     let valid = matches!(action, Action::Leave)
         || run.day == day
@@ -1085,6 +1086,7 @@ pub fn apply(
                 now,
             )?;
             run.assessment = Some(attempt);
+            graded_play = matches!(action, Action::Play { .. });
         }
         if let Some(content) = &run.exercise.content[index] {
             for movement in effects.covered {
@@ -1118,6 +1120,8 @@ pub fn apply(
             &run.target,
         ),
     )?;
+    let play_repertoire = graded_play.then(|| run.exercise.repertoire.clone());
+    let play_color = graded_play.then(|| run.exercise.color.clone());
     let view = if run.state.phase == Phase::Closed {
         db.execute("DELETE FROM opening_session_current WHERE run=?1", [run.id])?;
         Value::Null
@@ -1127,12 +1131,15 @@ pub fn apply(
     let reply = serde_json::json!({ "dataset":input.dataset,"run":input.run,"revision":input.revision,
         "action":input.action,"view":view });
     db.execute(
-        "INSERT INTO opening_session_receipt VALUES(?1,?2,?3,?4)",
+        "INSERT INTO opening_session_receipt(run,revision,action,reply,play_repertoire,play_color)
+         VALUES(?1,?2,?3,?4,?5,?6)",
         (
             input.run,
             input.revision,
             serde_json::to_string(&input.action)?,
             serde_json::to_string(&reply)?,
+            play_repertoire,
+            play_color,
         ),
     )?;
     Ok(Applied { reply, finished })
@@ -1140,3 +1147,111 @@ pub fn apply(
 
 #[cfg(test)]
 mod tests;
+
+/// Opening Study owns the interpretation of accepted command receipts. This
+/// cursor reads retained, immutable plays and never consults current answers.
+pub(crate) struct PatternPlay {
+    pub(crate) day: String,
+    pub(crate) position: String,
+    pub(crate) fen: String,
+    pub(crate) version: String,
+    pub(crate) answers: Vec<String>,
+    pub(crate) played: String,
+    pub(crate) wrong: bool,
+}
+
+pub(crate) fn pattern_high_water(db: &Connection, repertoire: &str, color: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT max(legacy_through, coalesce((SELECT rowid FROM opening_session_receipt
+             WHERE play_repertoire=?1 AND play_color=?2 ORDER BY rowid DESC LIMIT 1),0))
+         FROM opening_study_play_boundary WHERE singleton=1",
+        (repertoire, color),
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn pattern_page(
+    db: &Connection,
+    after: i64,
+    through: i64,
+    floor: &str,
+    repertoire: &str,
+    color: &str,
+) -> Result<(i64, Vec<(i64, PatternPlay)>)> {
+    let legacy_through: i64 = db.query_row(
+        "SELECT legacy_through FROM opening_study_play_boundary WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    // Take a bounded raw page inside the legacy boundary. Past it the same
+    // verification reads only receipts indexed to the addressed scope.
+    let (page_end, scope_filter) = if after < legacy_through {
+        (through.min(legacy_through), "")
+    } else {
+        (through, "AND play_repertoire=?4 AND play_color=?5")
+    };
+    let mut statement = db.prepare(&format!(
+        "SELECT q.rowid, a.id, s.day, q.action, a.result, a.card_id,
+                json_extract(s.exercise,'$.content[' || json_extract(q.reply,'$.view.opening.index') || ']'),
+                json_extract(s.exercise,'$.steps[' || json_extract(q.reply,'$.view.opening.index') || '].fen')
+         FROM (SELECT rowid,run,action,reply FROM opening_session_receipt
+               WHERE rowid>?1 AND rowid<=?2 {scope_filter} ORDER BY rowid LIMIT 16) q
+         LEFT JOIN opening_session_run s ON s.id=q.run AND s.day>=?3
+                         AND json_extract(s.exercise,'$.repertoire')=?4
+                         AND json_extract(s.exercise,'$.color')=?5
+         LEFT JOIN attempts a ON a.id=json_extract(q.reply,'$.view.opening.assessment')
+                         AND s.id IS NOT NULL AND a.assessment_kind='review' AND a.result IS NOT NULL
+         ORDER BY q.rowid",
+    ))?;
+    let mut rows = statement.query(rusqlite::params![after, page_end, floor, repertoire, color])?;
+    let mut end = page_end;
+    let mut output = Vec::new();
+    while let Some(row) = rows.next()? {
+        end = row.get(0)?;
+        let Some(attempt) = row.get::<_, Option<i64>>(1)? else {
+            continue;
+        };
+        let result = (|| -> Result<Option<PatternPlay>> {
+            let Action::Play { movement } = serde_json::from_str(&row.get::<_, String>(3)?)? else {
+                return Ok(None);
+            };
+            let Ok(study::AnswerReceipt::Versioned { v1 }) =
+                serde_json::from_str(&row.get::<_, String>(4)?)
+            else {
+                return Ok(None);
+            };
+            let AnswerAction::Play(accepted) = v1.action else {
+                return Ok(None);
+            };
+            let (Some(content), Some(fen)) = (
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ) else {
+                return Ok(None);
+            };
+            let issued: Content = serde_json::from_str(&content)?;
+            let board = chess::position(&fen)?;
+            let played = chess::uci(chess::parse_move(&board, &movement)?);
+            if played != accepted
+                || issued.card != row.get::<_, String>(5)?
+                || chess::position_id(&board) != issued.position
+                || issued.version.is_empty()
+            {
+                return Ok(None);
+            }
+            Ok(Some(PatternPlay {
+                day: row.get(2)?,
+                position: issued.position,
+                fen,
+                version: issued.version,
+                answers: issued.answers,
+                played,
+                wrong: matches!(v1.rating, Rating::Again),
+            }))
+        })()?;
+        if let Some(play) = result {
+            output.push((attempt, play));
+        }
+    }
+    Ok((end, output))
+}

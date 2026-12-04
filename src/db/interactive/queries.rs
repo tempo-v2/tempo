@@ -41,13 +41,39 @@ query!(
     OpeningEditStatus,
     crate::opening_reply_job::status
 );
-query!(
-    repertoires,
-    catalog::RepertoireSelection,
-    Vec<catalog::Repertoire>,
-    Repertoires,
-    |db, selection| catalog::repertoire_page(db, selection)
-);
+pub(crate) struct Repertoires(PathBuf);
+
+pub(crate) fn repertoires(database: PathBuf) -> Repertoires {
+    Repertoires(database)
+}
+
+impl Repertoires {
+    pub(crate) async fn execute(
+        &self,
+        selection: catalog::RepertoireSelection,
+        dataset: Option<String>,
+    ) -> anyhow::Result<Vec<u8>> {
+        optional_read::project_before(
+            Reader::Repertoires,
+            self.0.clone(),
+            Instant::now() + optional_read::DEADLINE,
+            optional_read::VM_BUDGET,
+            move |db, _| {
+                let Some(expected) = dataset else {
+                    return catalog::repertoire_page(db, selection).map(Ok);
+                };
+                let snapshot = db.transaction()?;
+                if let Err(failure) = db::check_dataset(&snapshot, &expected) {
+                    let stale = failure.downcast::<db::DatasetMismatch>()?;
+                    return Ok(Err(stale));
+                }
+                catalog::repertoire_page(&snapshot, selection).map(Ok)
+            },
+            |outcome, deadline, cancelled| optional_read::encode(outcome?, deadline, cancelled),
+        )
+        .await
+    }
+}
 query!(
     repertoire,
     (String, String),

@@ -42,7 +42,7 @@ function jobResult(job) {
 const gameLabel = row => `${row.white} vs ${row.black}`;
 const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
-export function Games({ jump, addOpening, settings, sounds, openBoard }) {
+export function Games({ jump, addOpening, settings, sounds, openBoard, onOpeningPatterns }) {
   const [game, setGame] = useState(null);
   const [noteAddress, setNoteAddress] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
@@ -200,7 +200,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard }) {
     if (variation) return;
     addOpening({
       fen: game.route.fen, moves: game.route.moves.slice(0, at), start_at: at,
-      color: game.learner_color, destination, uncoveredReply,
+      dataset: game.dataset, color: game.learner_color, destination, uncoveredReply,
     });
   }
   async function job(path, body) {
@@ -241,6 +241,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard }) {
   const playedSan = useMemo(() => forkPly !== undefined && game
     ? play(position(game.route, forkPly), game.route.moves[forkPly]).san : "", [forkPly, game]);
   return <section aria-label="Games"><h1>Games</h1>
+    <button onClick={onOpeningPatterns}>Opening Patterns</button>
     {visibleGame && noteAddress?.game === game.id && noteAddress.dataset === game.dataset &&
       <PositionNote address={noteAddress} onClose={() => setNoteAddress(null)} />}
     <div className="split">
