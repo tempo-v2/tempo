@@ -1409,6 +1409,14 @@ impl OpeningLabel {
     }
 }
 
+store_capability!(TacticTitle, study_storage::Query<study_storage::TacticTitleQuery, Option<String>>, study_storage::tactic_title, database);
+
+impl TacticTitle {
+    pub(super) async fn read(&self, query: study_storage::TacticTitleQuery) -> ViewResult {
+        self.0.execute(query).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(OpeningHandoff, study_storage::Query<crate::opening_line::StepQuery, bool>, study_storage::opening_handoff, database);
 
 impl OpeningHandoff {

@@ -86,11 +86,7 @@ pub enum RepeatOutcome {
 }
 
 pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM active_cards WHERE id=?1)",
-        [card],
-        |r| r.get(0),
-    )?)
+    crate::catalog::study_available(db, card)
 }
 
 /// Save only this failed target. In particular, accepting Again never draws,
@@ -133,7 +129,7 @@ fn save_repeat(
     now: i64,
     draw: u8,
 ) -> Result<()> {
-    seed_card(db, card)?;
+    seed_card(db, card, true)?;
     db.execute(
         "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
          SELECT p.card_id,p.kind,p.availability_version,s.selected+?4,?3,?2
@@ -506,7 +502,7 @@ pub(crate) fn activate_opening(db: &Connection, card: &str) -> Result<()> {
         )
         .optional()?;
     match existing {
-        None => seed_card(db, card)?,
+        None => seed_card(db, card, true)?,
         Some(false) => {
             db.execute(
                 "UPDATE prepared_queue SET active=1 WHERE card_id=?1",
@@ -630,7 +626,7 @@ fn seed_claimed(tx: rusqlite::Transaction<'_>) -> Result<bool> {
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in &ids {
-        seed_card(&tx, id)?;
+        seed_card(&tx, id, crate::catalog::study_available(&tx, id)?)?;
     }
     let complete = ids.len() < SEED_LIMIT;
     tx.execute(
@@ -643,19 +639,32 @@ fn seed_claimed(tx: rusqlite::Transaction<'_>) -> Result<bool> {
 
 /// Materialize one addressed card so accepted retries do not depend on the
 /// background seed having reached it. No other card or daily allowance is read.
-fn seed_card(db: &Connection, card: &str) -> Result<()> {
-    db.prepare_cached(
-        "INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved,capture_order)
-         SELECT c.id,c.kind,EXISTS(SELECT 1 FROM active_cards active WHERE active.id=c.id),
-             CASE WHEN n.due_at IS NOT NULL AND (l.due_at IS NULL OR n.due_at<l.due_at)
-                  THEN n.due_at ELSE l.due_at END,
-             o.rank,EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=c.id)
-                OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=c.id),c.capture_order
+fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
+    let kind = db
+        .prepare_cached("SELECT kind FROM cards WHERE id=?1")?
+        .query_row([card], |row| row.get::<_, String>(0))
+        .optional()?;
+    let (column, due, rank, opening_due, joins) = if kind.as_deref() == Some("opening") {
+        (
+            ",opening_due_at",
+            "CASE WHEN n.due_at IS NOT NULL AND (l.due_at IS NULL OR n.due_at<l.due_at)
+                  THEN n.due_at ELSE l.due_at END",
+            "o.rank",
+            ",n.due_at",
+            "LEFT JOIN opening_order o ON o.card_id=c.id
+             LEFT JOIN opening_next_study_day n ON n.card=c.id AND n.version=c.answer_version",
+        )
+    } else {
+        ("", "l.due_at", "NULL", "", "")
+    };
+    db.prepare_cached(&format!(
+        "INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved,capture_order{column})
+         SELECT c.id,c.kind,?2,{due},{rank},EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=c.id)
+                OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=c.id),c.capture_order{opening_due}
          FROM cards c
-         LEFT JOIN learning l ON l.card_id=c.id LEFT JOIN opening_order o ON o.card_id=c.id
-         LEFT JOIN opening_next_study_day n ON n.card=c.id AND n.version=c.answer_version
+         LEFT JOIN learning l ON l.card_id=c.id {joins}
          WHERE c.id=?1",
-    )?.execute([card])?;
+    ))?.execute((card, active))?;
     Ok(())
 }
 

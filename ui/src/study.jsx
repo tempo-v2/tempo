@@ -166,6 +166,23 @@ function decodeResult(body, incompleteReply, playable) {
   return body;
 }
 
+function TacticHeading({ dataset, attempt, receiptTitle, visible }) {
+  const [title, setTitle] = useState(null);
+  useEffect(() => {
+    if (!visible || receiptTitle) return;
+    return visibleRead(async signal => {
+      try {
+        const address = new URLSearchParams({ dataset, attempt });
+        const label = await readView(`study/tactic-title?${address}`, signal);
+        if (!signal.aborted) setTitle(typeof label === "string" ? label : null);
+      } catch {
+        if (!signal.aborted) setTitle(null);
+      }
+    }, undefined, { refreshOnReturn: true });
+  }, [dataset, attempt, receiptTitle, visible]);
+  return <h2>{receiptTitle || title || "Tactic"}</h2>;
+}
+
 function decodeStudyReply(body, dataset) {
   if (body === null) return null;
   if (body?.activity_mode === "opening_line") return decodeOpeningLine(body, dataset);
@@ -191,7 +208,6 @@ function decodeStudyReply(body, dataset) {
   return {
     ...body,
     puzzle,
-    title: typeof body.title === "string" ? body.title : "",
     result,
   };
 }
@@ -1126,7 +1142,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </div>
     </div>}
     {card && <>
-      <h2>{card.result ? (card.result.feedback_title || card.title) : movePrompt}</h2>
+      {card.result ? <TacticHeading key={JSON.stringify([card.dataset, card.attempt])}
+        dataset={card.dataset} attempt={card.attempt} receiptTitle={card.result.feedback_title}
+        visible={!studyCovered && !staleDataset} /> : <h2>{movePrompt}</h2>}
       <div ref={setPromotionTarget} />
       {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {showingTacticResult && noteButton}

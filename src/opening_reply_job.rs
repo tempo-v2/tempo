@@ -1169,6 +1169,10 @@ mod tests {
         let path = temp.path().join("retained-reply-repair.sqlite3");
         let mut predecessor = Database::predecessor(&path, version)?;
         Database::add_card_action_fixture(&predecessor)?;
+        // The current publication worker seeds an addressed Queue row. Borrow
+        // its projection column while preparing the predecessor's saved work.
+        predecessor
+            .execute_batch("ALTER TABLE prepared_queue ADD COLUMN opening_due_at INTEGER;")?;
         let original = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"]
             .map(String::from)
             .to_vec();
@@ -1254,6 +1258,7 @@ mod tests {
         queue_store::requeue_corrected_opening(&seed, &replacement, false, now)?;
         while !queue_store::seed_batch(&mut seed)? {}
         Database::remove_card_action_fixture(&seed)?;
+        seed.execute_batch("ALTER TABLE prepared_queue DROP COLUMN opening_due_at;")?;
         drop(seed);
         drop(old);
         drop(writer);

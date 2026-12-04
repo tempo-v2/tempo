@@ -295,6 +295,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
   const journal = new Map();
   const scope = ({ action }) => action.kind === "mark" ? "mark" : "study";
   const fakeGlobals = {
@@ -352,6 +354,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const commands = [];
   const buries = [];
   const nextRequests = [];
+  const titles = [];
   const dataset = "test-dataset";
   const day = "2026-12-03";
   const card = {
@@ -380,6 +383,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       case "/api/study/answer":
         commands.push(JSON.parse(options.body));
         return Response.json({ rating: "Again", display_move: "e2e4", answers: ["e2e4"] });
+      case "/api/study/tactic-title":
+        return new Promise(resolve => titles.push({ address: Object.fromEntries(url.searchParams), signal: options.signal, resolve }));
       case "/api/study/card-notes":
         return Response.json({ error: "Optional notes unavailable" }, { status: 503 });
       case "/api/study/notes/21/address":
@@ -395,6 +400,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     const showStudy = () => act(async () => { root.render(createElement(Notifications, null, createElement(Study, { sounds }))); });
     await showStudy();
     assert.ok(button("Edit"), "editor availability comes from the issued card");
+    assert.equal(titles.length, 0, "blind Study does not request a tactic title");
     await act(async () => { click("Mark"); });
     assert.equal(commands[0].action.kind, "mark");
     assert.equal(button("Reveal answer").disabled, false);
@@ -403,6 +409,21 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     assert.equal(commands[1].attempt, 21);
     assert.match(document.querySelector("main").textContent, /Again/);
     assert.ok(button("Edit"), "optional notes failure leaves Edit available");
+    assert.deepEqual(titles.map(({ address }) => address), [{ dataset, attempt: "21" }]);
+    assert.match(document.querySelector("main").textContent, /Tactic/);
+    assert.equal(button("Next card").disabled, false, "a pending title does not gate Next");
+    await act(async () => { titles[0].resolve(Response.json({ code: "view_unavailable" }, { status: 503 })); });
+    assert.equal(button("Next card").disabled, false, "a failed title does not gate Next");
+    await act(async () => {
+      hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(titles.length, 1, "hidden feedback makes no title request");
+    await act(async () => {
+      hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(titles.length, 2, "returning to visible feedback retries the optional title");
     await act(async () => { click("Bury"); });
     assert.equal(buries.length, 1);
     assert.deepEqual(nextRequests, [], "an incomplete Bury receipt must not request the next card");
@@ -414,6 +435,10 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     assert.deepEqual(nextRequests, [{ dataset, after: null }]);
     assert.equal(journal.has("study"), false);
     assert.ok(button("Reveal answer"), "Study shows the next card only after a complete Bury receipt");
+    assert.equal(titles[1].signal.aborted, true);
+    await act(async () => { titles[1].resolve(Response.json("Late title for attempt 21")); });
+    assert.doesNotMatch(document.querySelector("main").textContent, /Late title/);
+    assert.equal(titles.length, 2, "the next blind tactic makes no title request");
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {

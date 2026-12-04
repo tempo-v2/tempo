@@ -1226,15 +1226,15 @@ mod tests {
     }
 
     #[test]
-    fn schema_60_preserves_the_issued_fork_and_updates_future_issuance() -> Result<()> {
+    fn schema_62_preserves_the_issued_fork_and_updates_future_issuance() -> Result<()> {
         let fen = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
         let best = "d8h4";
         let played = "d8d4";
-        for retained in [false, true] {
+        for predecessor in [None, Some(60), Some(61)] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("db");
-            let mut db = if retained {
-                Database::predecessor(&path, 60)?
+            let mut db = if let Some(version) = predecessor {
+                Database::predecessor(&path, version)?
             } else {
                 Database::init(&path)?
             };
@@ -1273,7 +1273,7 @@ mod tests {
                 });
             }
 
-            if !retained {
+            if predecessor.is_none() {
                 assert_eq!(
                     submit(&mut db, &work, &evidence, test_deadline())?,
                     "published"
@@ -1341,6 +1341,7 @@ mod tests {
             drop(db);
             Database::migrate_games(&path)?;
             let mut db = Database::init(&path)?;
+            assert_eq!(Database::version(&db)?, 62);
             let old_result = answer(&mut db, old_play, played)?;
             assert_eq!(
                 old_result.view.result.as_ref().unwrap().rating.label(),

@@ -113,7 +113,7 @@ test("fork feedback names the actual payoff and keeps it out of blind moves", as
   }
 });
 
-test("automatic tactic feedback requests only a visible first-move miss and shows learner scores", async t => {
+test("automatic tactic feedback checks a visible first-decision Again and uses the authorized learner scores", async t => {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   const root = createRoot(document.querySelector("main"));
@@ -134,10 +134,13 @@ test("automatic tactic feedback requests only a visible first-move miss and show
     t.mock.method(globalThis, "fetch", async url => {
       calls.push(url);
       if (url.includes("/8?")) return new Response(null, { status: 503 });
+      if (url.includes("/9?")) return Response.json(null);
       return Response.json(payload);
     });
+    let shapes;
     function Feedback({ card, visible }) {
       const feedback = useGameTacticFeedback(card, visible);
+      shapes = feedback?.shapes ?? [];
       return createElement(GameTacticComparison, { feedback });
     }
     const render = (puzzle, attempt = 7, visible = true) => act(async () => {
@@ -150,15 +153,21 @@ test("automatic tactic feedback requests only a visible first-move miss and show
     await render({ step: 2, result: { rating: "Again" }, solution });
     await render({ step: 0, result: { rating: "Again" }, solution }, 7, false);
     assert.deepEqual(calls, []);
-    const miss = { step: 0, result: { rating: "Again" }, solution };
-    await render(miss);
+    const firstDecisionAgain = { step: 0, result: { rating: "Again" }, solution };
+    await render(firstDecisionAgain);
     assert.deepEqual(calls, ["/api/study/tactic-feedback/7?dataset=test"]);
+    assert.deepEqual(shapes, expectedShapes);
     assert.match(content(), /Best move · Nxf3\+ · \+3.00/);
     assert.match(content(), /\+1.96 \(1.04 pawns worse\)/);
     assert.match(content(), /Tried in Study.*Opponent gives mate in 3/);
-    await render(miss, 8);
+    await render(firstDecisionAgain, 9); // Reveal has the same settled wire result.
     assert.equal(content(), "");
-    assert.equal(calls.length, 2);
+    assert.deepEqual(shapes, []);
+    assert.deepEqual(calls, ["/api/study/tactic-feedback/7?dataset=test", "/api/study/tactic-feedback/9?dataset=test"]);
+    await render(firstDecisionAgain, 8);
+    assert.equal(content(), "");
+    assert.deepEqual(shapes, []);
+    assert.equal(calls.length, 3);
   } finally {
     await act(async () => root.unmount());
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];

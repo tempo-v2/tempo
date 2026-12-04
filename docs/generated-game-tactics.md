@@ -51,19 +51,21 @@ evaluation, the move played in the game, and the verified target pair for a
 fork. The published position and answer identify an ordinary capture. An
 issued full-line version additionally identifies the fork solution and targets.
 
-The browser requests `GET /api/study/tactic-feedback/{attempt}?dataset=…`
-only for a visible first-move miss. It keys the result by dataset, attempt and
-the revealed board and move, cancels obsolete requests, and does not poll.
-Study authorizes disclosure with the accepted miss and its issued answer.
-A reveal without a move, a successful answer and a miss at a later ply return
-no automatic feedback. The response contains only the best score, the original
+The browser may request `GET /api/study/tactic-feedback/{attempt}?dataset=…`
+for a visible, settled `Again` at the first decision. It keys the result by
+dataset, attempt and the revealed board and move, cancels obsolete requests,
+and does not poll. Study authorizes disclosure only for an accepted incorrect
+move at that decision and uses its issued answer. Reveal without a move shares
+the settled `Again` result and receives an empty feedback response. A successful
+answer and a miss at a later ply have no automatic feedback. The response
+contains only the best score, the original
 game move and score, a distinct Study move and score, and at most two targets.
 The optional read takes one physical slot under the 250 ms and 2 million
 SQLite-step limits. It performs no writes and reads no game archive, detector,
 job, Queue or Learning state. Loss of the read leaves the saved result and
 ordinary correction usable.
 
-Schema 61 uses saved evaluations to qualify retained game tactics and
+Schema 62 uses saved evaluations to qualify retained game tactics and
 publishes a new full-line version for each qualifying fork. An active card
 without qualifying evidence or a verified fork payoff leaves future Study
 availability. A capture with existing pending work can return through its
