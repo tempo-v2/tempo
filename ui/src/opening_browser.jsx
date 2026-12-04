@@ -173,6 +173,9 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const choices = [...catalogChoices.current.values()];
   const orientation = (selected?.color ?? "white") === (flipped ? "black" : "white") ? "white" : "black";
   const departureMove = !analysis && departed ? history[matched] : null;
+  const learnerDeparture = departureMove?.color === selected?.color[0] && Boolean(departureMove);
+  const possibleReplacement = Boolean(departed && chosen?.next.length &&
+    history[matched]?.color === selected?.color[0]);
   useLayoutEffect(() => sounds.cancel, [sounds, selected?.id, flipped, Boolean(analysis)]);
   useEffect(() => {
     if (!dataset) return;
@@ -201,7 +204,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     setNotation("");
     setNotationError("");
     setSession(prior => prior.analysis
-      ? { ...prior, analysis: { moves, ply: moves.length } }
+      ? { ...prior, analysis: { ...prior.analysis, moves, ply: moves.length } }
       : { ...prior, game: moves, gamePly: moves.length });
   }
 
@@ -222,7 +225,11 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     else if (departureMove) {
       moves = entered.slice(0, matched + Number(departureMove.color !== selected.color[0]));
     }
-    setSession(prior => ({ ...prior, analysis: { moves, ply: line ? Math.min(ply, moves.length) : moves.length } }));
+    const lastGameMove = !line && learnerDeparture
+      ? { ply: matched, uci: entered[matched], san: departureMove.san } : null;
+    setSession(prior => ({ ...prior, analysis: {
+      moves, ply: line ? Math.min(ply, moves.length) : moves.length, lastGameMove,
+    } }));
   }
 
   function draft() {
@@ -234,7 +241,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
       start = matched + Number(first.color !== selected.color[0]);
     }
     if (start >= shown.length) return;
-    const possibleReplacement = departed && chosen.next.length > 0 && history[matched].color === selected?.color[0];
     onDraft({ ...route, start_at: start, color: selected?.color, possibleReplacement,
       destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
   }
@@ -300,7 +306,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {chosen.next.length > 0 && <p>Book moves{" · "}{chosen.next.map(move =>
               play(position({ fen: rootFen, moves: entered.slice(0, matched) }), move).san).join(", ")}</p>}
           </>}
-          <div className="controls"><button className="primary" type="button" onClick={() => analyze()}>{departureMove ? "Analyze departure" : "Analyze position"}</button></div>
+          <div className="controls"><button className="primary" type="button" onClick={() => analyze()}>{learnerDeparture ? "Review your missed move" : departureMove ? "Analyze departure" : "Analyze position"}</button></div>
           {chosen ? <>
             {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
             <ul>{chosen.lines.map(line => <li key={line.id}><button type="button" onClick={() => analyze(line)}>{line.name}</button></li>)}</ul>
@@ -322,8 +328,11 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </>}
         {analysis && <>
           <div className="controls">
+            {analysis.lastGameMove?.ply === ply && <button type="button" onClick={() => enter(analysis.lastGameMove.uci)}>
+              Try your game move · {analysis.lastGameMove.san}
+            </button>}
             <button className="primary" type="button" disabled={noNewMove || Boolean(onResumeDraft || continuation)}
-              onClick={draft}>Add to repertoire</button>
+              onClick={draft}>{possibleReplacement ? "Save line and review reply replacement" : "Add to repertoire"}</button>
           </div>
           {selected && matched === shown.length && <p>These moves are already in {selected.example_line}.</p>}
           {selected && departed && noNewMove && <p>Play your reply to add this continuation.</p>}

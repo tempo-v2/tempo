@@ -347,7 +347,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     try {
       const preview = await readReplacement(await effectiveStart());
       setReplacementPreview(preview);
-      if (!preview) setDraftError("There is no current reply conflict. You can add the line.");
+      if (preview) previewReplacement(preview);
+      else setDraftError("There is no current reply conflict. You can add the line.");
     } catch (error) { setDraftError(error.message); }
     finally { setBusy(false); }
   }
@@ -526,11 +527,11 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     } finally { setBusy(false); }
   }
 
-  function previewReplacement() {
-    const witness = replacementPreview?.witness;
+  function previewReplacement(preview = replacementPreview) {
+    const witness = preview?.witness;
     if (!witness || !saveDestination || dataset !== browserDataset || lineEditBlocked) return;
     setEditing({ ...witness, id: witness.line_id, dataset: browserDataset, color: saveDestination.color,
-      repertoire_id: saveDestination.id, initialMovement: replacementPreview.proposed });
+      repertoire_id: saveDestination.id, initialMovement: preview.proposed });
   }
 
   function openEditor(line) {
@@ -805,8 +806,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
           <div className="controls">
             {replyConflict && <span>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></span>}
             <button type="button" disabled={lineEditBlocked || busy || dataset !== browserDataset}
-              onClick={replacementPreview ? previewReplacement : checkReplacement}>
-              {replacementPreview ? "Review reply replacement" : "Check saved reply"}
+              onClick={replacementPreview ? () => previewReplacement() : checkReplacement}>
+              Review reply replacement
             </button>
           </div>}
         {replacementEntry && <p role="status">Reply replacement confirmation is pending.{" "}
