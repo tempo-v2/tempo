@@ -253,6 +253,16 @@ impl IntoResponse for ApiError {
             };
             return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
         }
+        if let Some(error) = self
+            .0
+            .downcast_ref::<db::interactive::opening_authoring::InvalidSave>()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code":"invalid_opening_save","error":error.to_string()})),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<opening_edit::Rejected>() {
             let (status, code) = match error {
                 opening_edit::Rejected::OtherDataset => {
@@ -2659,6 +2669,157 @@ mod preview_tests {
                 .json()
                 .await?;
             assert_eq!(tail, json!([]));
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn browser_opening_save_rejects_invalid_input_and_recovers_accepted_receipts()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("opening-save.sqlite3");
+        let db = Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Saved repertoire".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let writer = writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(path.clone(), writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let url = format!("http://127.0.0.1:{port}/api/openings");
+            let post = |body: &Value| client.post(&url).json(body).send();
+            let payload = |request: &str, name: &str, color: &str, moves: &[&str], target: &str| {
+                json!({"dataset":dataset,"request":request,"name":name,"color":color,
+                    "route":{"fen":"","moves":moves},"start_at":0,
+                    "destination":{"kind":"existing","repertoire_id":target}})
+            };
+            let wrong_side = payload(
+                "88077437-550b-4477-a0db-fb2019850cd1",
+                "Wrong side",
+                "black",
+                &["e2e4"],
+                &repertoire,
+            );
+            let blank_name = payload(
+                "88077437-550b-4477-a0db-fb2019850cd2",
+                " \t",
+                "white",
+                &["e2e4"],
+                &repertoire,
+            );
+            let missing = payload(
+                "88077437-550b-4477-a0db-fb2019850cd3",
+                "New continuation",
+                "white",
+                &["e2e4", "e7e5", "g1f3"],
+                "missing",
+            );
+            let reader = Database::read(&path)?;
+            let counts = || {
+                reader.query_row(
+                    "SELECT (SELECT count(*) FROM openings), (SELECT count(*) FROM cards),
+                        (SELECT count(*) FROM gap_save_receipt)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+            };
+            let baseline = counts()?;
+            let mut rejections = Vec::new();
+            for input in [&wrong_side, &blank_name, &missing] {
+                let response = post(input).await?;
+                let status = response.status();
+                let failure: Value = response.json().await?;
+                assert!(
+                    !failure["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                );
+                rejections.push((status, failure["code"].clone()));
+            }
+            assert_eq!(
+                (rejections, counts()?),
+                (
+                    vec![(StatusCode::BAD_REQUEST, json!("invalid_opening_save")); 3],
+                    baseline
+                ),
+                "definitive opening Save rejections must be typed and leave no effects"
+            );
+
+            let mut corrected = missing;
+            corrected["destination"]["repertoire_id"] = json!(repertoire);
+            writer
+                .submit(false, |db| {
+                    db.execute_batch(
+                        "CREATE TRIGGER fail_browser_receipt BEFORE INSERT ON gap_save_receipt
+                     BEGIN SELECT RAISE(ABORT, 'injected browser receipt failure'); END;",
+                    )?;
+                    Ok(())
+                })?
+                .wait()
+                .await?;
+            let storage = post(&corrected).await?;
+            assert_eq!(storage.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(storage.json::<Value>().await?.get("code").is_none());
+            assert_eq!(counts()?, baseline);
+            writer
+                .submit(false, |db| {
+                    db.execute_batch("DROP TRIGGER fail_browser_receipt")?;
+                    Ok(())
+                })?
+                .wait()
+                .await?;
+
+            let _lookup = optional_read::Reader::OpeningBrowserSaveReceipt
+                .slot()
+                .try_acquire()?;
+            let uncertain = post(&wrong_side).await?;
+            assert_eq!(uncertain.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(uncertain.json::<Value>().await?["code"], "view_unavailable");
+            assert_eq!(counts()?, baseline);
+            let accepted: Value = post(&corrected).await?.error_for_status()?.json().await?;
+            assert_eq!(accepted["repertoire"]["id"], repertoire);
+            let effects = counts()?;
+            assert_eq!(effects.0, baseline.0 + 1);
+            assert_eq!(effects.1, baseline.1 + 1);
+            assert_eq!(effects.2, baseline.2 + 1);
+            writer
+                .submit(false, move |db| {
+                    assert_eq!(db.execute(
+                    "DELETE FROM repertoire_choices WHERE repertoire_id=?1 AND color='white'",
+                    [repertoire],
+                )?, 1);
+                    Ok(())
+                })?
+                .wait()
+                .await?;
+            let replayed: Value = post(&corrected).await?.error_for_status()?.json().await?;
+            assert_eq!(replayed, accepted);
+            assert_eq!(counts()?, effects);
             Ok::<_, anyhow::Error>(())
         }
         .await;

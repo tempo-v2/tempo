@@ -122,7 +122,8 @@ transaction as publication. One receipt write counts toward the existing
 a later edit archived the line. A changed payload using the same UUID is
 rejected. The browser requires the saved line and repertoire from the accepted
 response before it clears the exact request. An incomplete response preserves
-the frozen request for retry. Once the request settles, any reopened form for
-that exact request drops its pending controls. A result received after leaving
+the frozen request for retry. A typed authoring rejection releases that exact
+request so the user can correct the draft. A reopened form drops its pending
+controls when its exact request settles. A result received after leaving
 the form leaves the active view in place. Existing no-request callers continue
 to use the existing line authoring contract.

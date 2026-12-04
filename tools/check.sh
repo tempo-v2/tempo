@@ -35,6 +35,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::explorer_setup_requires_the_registered_database_file
     check_boundary preview_tests::similar_moves_checks_dataset_before_reading_the_repertoire
     check_boundary db::interactive::opening_authoring::tests::browser_save_receipt_does_not_restore_a_retired_line
+    check_boundary preview_tests::browser_opening_save_rejects_invalid_input_and_recovers_accepted_receipts
     check_boundary opening_variants::tests::linked_variant_keeps_shared_replies_and_cuts_only_the_replaced_branch
     check_boundary opening_variants::tests::reaches_shared_coverage_by_transposition
     check_boundary coverage::scan::tests::variant_reentry_follows_changed_shared_coverage_without_restoring_discarded_moves

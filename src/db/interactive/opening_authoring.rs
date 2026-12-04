@@ -95,6 +95,17 @@ pub(crate) struct SaveIdentity {
     fingerprint: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct InvalidSave(pub(crate) String);
+
+impl std::fmt::Display for InvalidSave {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidSave {}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct SaveReceipt {
     fingerprint: String,
@@ -171,7 +182,13 @@ pub(crate) fn apply_in_destination(
     }
     let repertoire = match (destination, source) {
         (Some(OpeningDestination::Existing { repertoire_id }), None) => {
-            catalog::existing_repertoire(&tx, repertoire_id, &plan.color)?;
+            catalog::existing_repertoire(&tx, repertoire_id, &plan.color).map_err(|error| {
+                if error.is::<catalog::MissingRepertoire>() {
+                    InvalidSave(error.to_string()).into()
+                } else {
+                    error
+                }
+            })?;
             Some(repertoire_id.clone())
         }
         (Some(OpeningDestination::New) | None, None) => None,

@@ -664,6 +664,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       () => Response.json({ code: "opening_reply_conflict" }, { status: 409 }),
       () => Response.json({ code: "opening_reply_conflict", error: "Conflict.", replies: { saved: 123 } }, { status: 409 }),
       () => Response.json({ code: "invalid_opening_edit", error: 123 }, { status: 400 }),
+      () => Response.json({ code: "invalid_opening_save" }, { status: 400 }),
+      () => Response.json({ code: "invalid_opening_save", error: "Incomplete service reply." }, { status: 502 }),
+      () => Response.json({ code: "view_unavailable", error: "Could not check the save receipt yet." }, { status: 503 }),
       () => Response.json({ code: "unexpected_problem", error: "Unknown rejection." }, { status: 422 }),
       () => Response.json({ code: "other_opening_dataset", error: "Return to original profile." }, { status: 409 }),
       () => { throw new TypeError("Save response lost"); },
@@ -938,6 +941,63 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(replacementRequests.length, sentBeforeRecovery, "a matching polled receipt resolves without another delivery");
     assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null);
     assert.equal(JSON.parse(local.get(journalKey)).replacementSaved, true);
+
+    async function openInvalidAdd(draft) {
+      await act(async () => {
+        local.set(journalKey, JSON.stringify(draft));
+        window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+      });
+      await click("Openings");
+      await click("Resume line draft");
+    }
+    function changeAddField(label, value) {
+      return act(async () => {
+        const control = [...document.querySelectorAll("form label")].find(element => element.textContent.startsWith(label)).querySelector("select");
+        assert.equal(control.disabled, false, label);
+        control.querySelector(`option[value="${value}"]`).selected = true;
+        control.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+    }
+    function acceptAdd(command) {
+      return Response.json({ id: "corrected-opening", repertoire: { id: command.destination.repertoire_id ?? "corrected-repertoire", color: command.color } });
+    }
+    await openInvalidAdd({ ...aDraft, continuationId: "invalid-practice-color" });
+    await changeAddField("Practice color", "black");
+    saveOpeningReply = command => command.color === "black"
+      ? Response.json({ code: "invalid_opening_save", error: "This line has no new moves for Black." }, { status: 400 })
+      : acceptAdd(command);
+    await submit("Save opening");
+    const invalidColor = deliveries.at(-1);
+    assert.equal(invalidColor.color, "black");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "typed wrong color releases the rejected request");
+    assert.deepEqual(JSON.parse(local.get(journalKey)).moves, ["e2e4"]);
+    assert.match(document.body.textContent, /no new moves for Black/);
+    assert.equal(Boolean(button("Retry save")), false);
+    await changeAddField("Practice color", "white");
+    await submit("Save opening");
+    assert.notEqual(deliveries.at(-1).request, invalidColor.request);
+    assert.equal(deliveries.at(-1).color, "white");
+    assert.deepEqual(deliveries.at(-1).route, invalidColor.route);
+    assert.equal(local.has(journalKey), false);
+
+    await openInvalidAdd({ ...aDraft, continuationId: "deleted-destination",
+      destination: { id: "deleted", color: "white", example_line: "Deleted A repertoire" } });
+    saveOpeningReply = command => command.destination.repertoire_id === "deleted"
+      ? Response.json({ code: "invalid_opening_save", error: "The destination repertoire no longer exists." }, { status: 400 })
+      : acceptAdd(command);
+    await submit("Add line");
+    const deletedDestination = deliveries.at(-1);
+    assert.deepEqual(deletedDestination.destination, { kind: "existing", repertoire_id: "deleted" });
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "typed deleted destination releases the rejected request");
+    assert.deepEqual(JSON.parse(local.get(journalKey)).moves, ["e2e4"]);
+    assert.match(document.body.textContent, /destination repertoire no longer exists/);
+    assert.equal(Boolean(button("Retry save")), false);
+    await changeAddField("Repertoire", "saved/white");
+    await submit("Add line");
+    assert.notEqual(deliveries.at(-1).request, deletedDestination.request);
+    assert.deepEqual(deliveries.at(-1).destination, { kind: "existing", repertoire_id: "saved" });
+    assert.deepEqual(deliveries.at(-1).route, deletedDestination.route);
+    assert.equal(local.has(journalKey), false);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

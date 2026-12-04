@@ -145,7 +145,7 @@ function isBrowserSaveReceipt(receipt, request) {
 }
 
 const browserSaveRejections = new Map([
-  ["invalid_opening_edit", 400], ["opening_reply_conflict", 409], ["content_over_budget", 413],
+  ["invalid_opening_save", 400], ["invalid_opening_edit", 400], ["opening_reply_conflict", 409], ["content_over_budget", 413],
 ]);
 
 function isBrowserSaveRejection(error) {

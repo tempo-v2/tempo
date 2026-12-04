@@ -446,7 +446,7 @@ impl FromRef<App> for SaveOpeningOperation {
 impl SaveOpeningOperation {
     pub(super) async fn save_opening(&self, input: SaveOpening) -> ApiResult {
         let identity = input.identity().map_err(ApiError)?;
-        if let Some(identity) = identity.clone() {
+        let receipt_checked = if let Some(identity) = identity.clone() {
             match crate::optional_read::read_value(
                 crate::optional_read::Reader::OpeningBrowserSaveReceipt,
                 self.database.clone(),
@@ -455,15 +455,25 @@ impl SaveOpeningOperation {
             .await
             {
                 Ok(Some(receipt)) => return command_json(receipt),
-                Ok(None) => {}
-                Err(error) if error.is::<crate::optional_read::Unavailable>() => {}
+                Ok(None) => true,
+                Err(error) if error.is::<crate::optional_read::Unavailable>() => false,
                 Err(error) => return Err(ApiError(error)),
             }
-        }
+        } else {
+            true
+        };
         let plan = prepare(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
-            move || catalog::prepare_opening(&input.opening),
+            move || {
+                catalog::prepare_opening(&input.opening).map_err(|error| {
+                    if receipt_checked {
+                        db::interactive::opening_authoring::InvalidSave(error.to_string()).into()
+                    } else {
+                        crate::optional_read::Unavailable.into()
+                    }
+                })
+            },
         )
         .await?;
         let request = commands::OpeningSave {
