@@ -100,7 +100,9 @@ The save checks the draft dataset in the writer transaction before opening
 publication. A conflicting learner reply uses the existing
 revision-checked replacement command. Confirmation is fixed to the proposed
 move. The browser retains the original continuation and exact replacement
-request per dataset before delivery. After the replacement receipt, the
+request per dataset before delivery. Leaving the originating view cancels
+its conflict preview. Leaving before delivery keeps a retained command
+available for explicit resume. After the replacement receipt, the
 remaining line is a separate explicit save. A retained in-flight draft can
 be found from Openings after the original tab closes. Browse offers only
 drafts for the dataset verified by application context. A session draft can

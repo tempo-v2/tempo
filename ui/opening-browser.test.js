@@ -145,6 +145,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let replacementCleanupFails = false;
   let holdContinuationWrite = false;
   let releaseContinuationWrite;
+  let holdLineEditWrite = false;
+  let releaseLineEditWrite;
   const storage = values => ({
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => {
@@ -161,6 +163,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       const write = typeof options === "function" ? options : callback;
       if (key === journalKey && holdContinuationWrite) {
         return new Promise((resolve, reject) => { releaseContinuationWrite = () => Promise.resolve().then(() => write({})).then(resolve, reject); });
+      }
+      if (key === "tempo-line-edit:A" && holdLineEditWrite) {
+        return new Promise((resolve, reject) => { releaseLineEditWrite = () => Promise.resolve().then(() => write({})).then(resolve, reject); });
       }
       return write({});
     } } },
@@ -190,6 +195,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let foreignSavedLinePage = false;
   let replacementCase;
   let resolveReplacement;
+  let holdConflictRead = false;
+  let releaseConflictRead;
+  let conflictSignal;
   let saveOpeningReply;
   let resolveOpeningSave;
   let resolveAnchor;
@@ -207,13 +215,25 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
       case "/api/openings/browse/anchor":
         return holdAnchor ? new Promise(resolve => { resolveAnchor = resolve; }) : Response.json({ kind: "branch", start_at: 0 });
-      case "/api/openings/browse/conflict": return Response.json({ kind: "conflict", proposed: "e2e4",
-        witness: { line_id: "saved-line", revision: 3, name: "Saved line", ply: 0, start_at: 0,
-          route: { fen: gameRoute.fen, moves: ["d2d4"] } } });
+      case "/api/openings/browse/conflict": {
+        const preview = { kind: "conflict", proposed: "e2e4", witness: { line_id: "saved-line", revision: 3,
+          name: "Saved line", ply: 0, start_at: 0, route: { fen: gameRoute.fen, moves: ["d2d4"] } } };
+        if (holdConflictRead) {
+          conflictSignal = request.signal;
+          return new Promise(resolve => { releaseConflictRead = () => resolve(Response.json(preview)); });
+        }
+        return Response.json(preview);
+      }
       case "/api/openings/edit": {
         const command = JSON.parse(request.body);
         replacementRequests.push(command);
         if (replacementCase === "lost") throw new TypeError("Reply lost");
+        if (replacementCase === "malformed") return Response.json({ code: "stale_opening_edit" }, { status: 502 });
+        if (replacementCase === "malformed-body") return Response.json({ code: "stale_opening_edit" }, { status: 409 });
+        if (replacementCase === "malformed-status") return Response.json({ code: "stale_opening_edit", error: "Invalid proxy reply." }, { status: 502 });
+        if (replacementCase === "accepted") {
+          return Response.json({ id: "changed-reply", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 });
+        }
         if (replacementCase === "detached") return new Promise(resolve => { resolveReplacement = resolve; });
         if (replacementCase === "direct") return Response.json({ code: "stale_opening_edit", error: "Reply changed." }, { status: 409 });
         return Response.json({ kind: "pending", command: replacementStatus });
@@ -563,10 +583,16 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     const replacementDraft = { ...aDraft, destination: { id: "saved", color: "white", example_line: "A repertoire" },
       possibleReplacement: true };
-    async function openReplacement() {
-      local.set(journalKey, JSON.stringify(replacementDraft));
+    async function openReplacementDraft() {
+      await act(async () => {
+        local.set(journalKey, JSON.stringify(replacementDraft));
+        window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+      });
       await click("Openings");
       await click("Resume line draft");
+    }
+    async function openReplacement() {
+      await openReplacementDraft();
       await click("Review reply replacement");
       assert.equal(document.querySelector("h1").textContent, "Edit line");
       await click("Confirm reply replacement");
@@ -759,6 +785,86 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         assert.match(document.body.textContent, /Change this line/);
       }
     }
+
+    replacementCase = "accepted";
+    for (const lock of ["continuation", "primary"]) {
+      const before = replacementRequests.length;
+      holdContinuationWrite = lock === "continuation";
+      holdLineEditWrite = lock === "primary";
+      await openReplacement();
+      assert.equal(replacementRequests.length, before, "the held lock precedes delivery");
+      await openPatternEvidence();
+      await click("Add line");
+      assert.match(document.body.textContent, /New line after Nf6/);
+      holdContinuationWrite = false;
+      holdLineEditWrite = false;
+      await act(async () => lock === "continuation" ? releaseContinuationWrite() : releaseLineEditWrite());
+      assert.equal(replacementRequests.length, before, `${lock} lock released after detachment cannot dispatch replacement`);
+      assert.match(document.body.textContent, /New line after Nf6/, "the new ordinary draft survives the old retention");
+      assert.equal(document.querySelector("h1").textContent, "Openings");
+      const exact = JSON.parse(local.get(journalKey)).replacementEntry.command;
+      assert.equal(exact.kind, "replace_reply");
+      await click("Openings");
+      await click("Resume line draft");
+      await click("Resume reply replacement");
+      assert.deepEqual(replacementRequests.at(-1), exact);
+      assert.equal(replacementRequests.length, before + 1);
+      assert.match(document.body.textContent, /Reply replaced/);
+    }
+    await openReplacement();
+    assert.match(document.body.textContent, /Reply replaced/, "an active confirmation still completes normally");
+
+    replacementCase = "detached";
+    await openReplacement();
+    await openPatternEvidence();
+    await click("Add line");
+    await act(async () => resolveReplacement(Response.json({ id: "detached-reply", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 })));
+    const acceptedReplacement = JSON.parse(local.get(journalKey));
+    assert.equal(acceptedReplacement.replacementEntry, null, "an observed detached acceptance settles the continuation");
+    assert.equal(acceptedReplacement.replacementSaved, true);
+    assert.match(document.body.textContent, /New line after Nf6/, "detached acceptance must leave the newer draft visible");
+
+    replacementCase = "malformed";
+    await openReplacement();
+    const exactMalformed = replacementRequests.at(-1);
+    assert.deepEqual(JSON.parse(local.get(journalKey))?.replacementEntry?.command, exactMalformed, "malformed direct reply retains the continuation");
+    assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A") ?? "null")?.command, exactMalformed, "malformed direct reply retains the primary journal");
+    for (const malformed of ["malformed-body", "malformed-status"]) {
+      replacementCase = malformed;
+      await click("Retry save");
+      assert.deepEqual(replacementRequests.at(-1), exactMalformed);
+      assert.deepEqual(JSON.parse(local.get(journalKey)).replacementEntry.command, exactMalformed);
+      assert.deepEqual(JSON.parse(local.get("tempo-line-edit:A")).command, exactMalformed);
+    }
+    replacementCase = "direct";
+    await click("Retry save");
+    assert.deepEqual(replacementRequests.at(-1), exactMalformed);
+    assert.equal(JSON.parse(local.get(journalKey)).replacementEntry, null, "typed 409 settles the exact retry");
+
+    await openReplacementDraft();
+    holdConflictRead = true;
+    await click("Review reply replacement");
+    await click("Browse moves");
+    holdConflictRead = false;
+    await act(async () => releaseConflictRead());
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line", "late preview cannot open Edit line from the shelf");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines");
+    assert.equal(conflictSignal.aborted, true, "shelf navigation cancels the disposable preview");
+
+    await openReplacementDraft();
+    holdConflictRead = true;
+    saveOpeningReply = () => Response.json({ code: "opening_reply_conflict", error: "Reply conflict.",
+      replies: { saved: "d4", proposed: "e4" } }, { status: 409 });
+    await submit("Add line");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "definite add rejection settles before optional preview");
+    await click("Browse moves");
+    holdConflictRead = false;
+    await act(async () => releaseConflictRead());
+    assert.equal(conflictSignal.aborted, true, "shelf navigation cancels the post-rejection preview");
+    assert.equal(document.querySelector("h3").textContent, "Saved lines");
+    await click("Resume line draft");
+    await click("Review reply replacement");
+    assert.equal(document.querySelector("h1").textContent, "Edit line", "the current presentation can request a fresh preview");
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

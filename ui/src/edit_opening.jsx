@@ -47,11 +47,13 @@ function parseMoves(line, text, focus) {
   return draft;
 }
 
-const rejectedEdits = new Set([
-  "invalid_opening_edit", "stale_opening_edit", "opening_edit_over_budget", "opening_reply_conflict",
-  "superseded_opening_edit", "opening_edit_expired", "opening_edit_failed",
+const directRejectionStatuses = new Map([
+  ["invalid_opening_edit", [400, 409]], ["opening_edit_over_budget", [413, 409]],
+  ["stale_opening_edit", [409]], ["opening_reply_conflict", [409]], ["superseded_opening_edit", [409]],
+  ["opening_edit_expired", [409]], ["opening_edit_failed", [409]],
 ]);
-export const terminalLineEditRejection = problem => rejectedEdits.has(problem?.code);
+export const terminalLineEditRejection = problem =>
+  Boolean(directRejectionStatuses.get(problem?.code)?.includes(problem?.status) && problem.serverMessage?.trim());
 const journalEvent = "tempo-line-edit";
 const journalKey = dataset => journalEvent + ":" + dataset;
 const statusKey = dataset => "tempo-line-edit-status:" + dataset;
@@ -169,7 +171,7 @@ function savedReceipt(command, result) {
   }
 }
 
-export async function deliverLineEdit(entry) {
+export async function deliverLineEdit(entry, originActive) {
   const { command } = entry;
   const known = await editJournal(entry, ({ key, current, serialized, announce }) => {
     if (current && current !== serialized) throw new Error("Return to saved lines to retry the previous save.");
@@ -179,6 +181,7 @@ export async function deliverLineEdit(entry) {
     }
     return knownStatus(entry, serialized);
   });
+  if (originActive && !originActive()) return { kind: "retained" };
   if (known) return { kind: "pending", command: known };
   try {
     const result = await api("openings/edit", command);
@@ -204,10 +207,11 @@ export async function deliverLineEdit(entry) {
   }
 }
 
-export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissing, command: received = null }) {
+export function useLineEditStatus(entry, { onSaved, onDetachedSaved, onRejected, onRead, onMissing, command: received = null }) {
   const known = useSyncExternalStore(watchPending, () => knownStatus(entry));
   const command = entry && stagedLineEdit(entry.command) ? received ?? known : null;
   const saved = useEffectEvent(onSaved);
+  const savedDetached = useEffectEvent(entry => onDetachedSaved?.(entry));
   const rejected = useEffectEvent(onRejected);
   const read = useEffectEvent(onRead);
   const missing = useEffectEvent(onMissing);
@@ -228,9 +232,12 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
         if (status?.kind === "saved" && savedReceipt(entry.command, status.receipt)) {
           const matched = settleLineEdit(entry);
           settled = true;
-          if (mounted.current && (matched || received)) saved(status.receipt, entry);
+          if (matched || received) {
+            if (mounted.current) saved(status.receipt, entry);
+            else await savedDetached(entry);
+          }
         } else if (status?.kind === "failed" && typeof status.code === "string" && typeof status.error === "string") {
-          if (!terminalLineEditRejection(status)) return read(status.error);
+          if (!directRejectionStatuses.has(status.code) || !status.error.trim()) return read(status.error);
           const matched = settleLineEdit(entry);
           settled = true;
           if (matched || received) await rejected(Object.assign(new Error(status.error), { code: status.code }), entry);
@@ -250,7 +257,7 @@ export function useLineEditStatus(entry, { onSaved, onRejected, onRead, onMissin
 }
 
 export function EditOpening({ line, initialPly = null, initialMovement, saveLabel = "Save changes",
-  sounds, onCancel, onReload, onSaved, onAttempt, onTerminalRejection }) {
+  sounds, onCancel, onReload, onSaved, onAttempt, onTerminalRejection, onDetachedAcceptance }) {
   const desktop = useDesktopBoard();
   const [promotionTarget, setPromotionTarget] = useState(null);
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
@@ -271,6 +278,8 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   const recoveryUnavailable = editRecovery.kind === "unavailable";
   const cleanupBlockingSave = ["cleanup", "settling"].includes(editRecovery.kind);
   const mounted = useRef(false);
+  const activeLine = useRef(line);
+  useLayoutEffect(() => { activeLine.current = line; }, [line]);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -318,9 +327,11 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   }
   const awaitingStatus = useLineEditStatus(attempt, {
     command: pendingCommand, onSaved: finish, onRejected: rejectTerminal, onRead: setStatusError,
+    onDetachedSaved: onDetachedAcceptance,
     onMissing: () => { setPendingCommand(null); setFailure("The save could not be found. Retry the original save."); },
   });
   async function save() {
+    if (!mounted.current || saving) return;
     const basis = { dataset: line.dataset, line_id: line.id, revision: line.revision };
     const entry = attempt ?? { name: line.name, command: replacement ? {
       kind: "replace_reply", ...basis, ply: replacement.ply, movement: replacement.movement, request: crypto.randomUUID(),
@@ -328,9 +339,14 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     setSaving(true);
     setFailure("");
     try {
-      await onAttempt?.(entry);
-      const result = await deliverLineEdit(entry);
-      if (!mounted.current) return;
+      const originActive = () => mounted.current && activeLine.current === line;
+      if (await onAttempt?.(entry, originActive) === false || !originActive()) return;
+      const result = await deliverLineEdit(entry, originActive);
+      if (result.kind === "retained") return;
+      if (!originActive()) {
+        if (result.kind !== "pending") await onDetachedAcceptance?.(entry);
+        return;
+      }
       if (result.kind === "pending") {
         setAttempt(entry);
         setPendingCommand(result.command);

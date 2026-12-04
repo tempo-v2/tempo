@@ -266,6 +266,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   const drafting = creating && !draftPaused && !opening;
   const draftPresentation = useRef(0);
   useLayoutEffect(() => { draftPresentation.current += 1; }, [draft, drafting, editing]);
+  function captureDraftPresentation() {
+    const origin = draftPresentation.current;
+    return () => mounted.current && draftPresentation.current === origin;
+  }
   const game = drafting ? position(draft) : null;
   const legal = game?.moves({ verbose: true }).map(({ from, to, promotion }) => from + to + (promotion ?? ""));
 
@@ -377,44 +381,54 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     if (drafting) parkBrowserDraft();
   }, [draft, name, color, destination, replacementEntry, replacementSaved, saveRequest, drafting]);
 
-  async function effectiveStart() {
+  async function effectiveStart(signal) {
     if (!browserDataset || !saveDestination) return browserDataset && destination === "new" ? 0 : draft.start_at;
     if (retainedDestination && choiceKey(retainedDestination) === choiceKey(saveDestination)) return draft.start_at;
+    const deadline = AbortSignal.timeout(1000);
     const reply = await api("openings/browse/anchor", {
       dataset: browserDataset, moves: draft.moves, book: { id: saveDestination.id, color: saveDestination.color },
-    }, AbortSignal.timeout(1000), { requireJson: true });
+    }, signal ? AbortSignal.any([signal, deadline]) : deadline, { requireJson: true });
     if (reply.kind === "covered") throw new Error("These moves are already in this repertoire.");
     if (reply.kind !== "branch") throw new Error("Could not check this repertoire. Try again.");
     return reply.start_at;
   }
 
-  async function readReplacement(startAt) {
+  async function readReplacement(startAt, signal) {
     if (!browserDataset || !saveDestination) return null;
     const preview = await api("openings/browse/conflict", { dataset: browserDataset, moves: draft.moves,
       start_at: startAt, book: { id: saveDestination.id, color: saveDestination.color } },
-    AbortSignal.timeout(1000), { requireJson: true });
+    AbortSignal.any([signal, AbortSignal.timeout(1000)]), { requireJson: true });
     if (preview.kind === "conflict" && preview.witness) return preview;
     if (preview.kind === "clear") return null;
     throw new Error("The saved reply changed or could not be located. Review the repertoire and try again.");
   }
 
   async function checkReplacement() {
+    const originActive = captureDraftPresentation();
+    const request = beginSource();
+    const { signal } = request;
     setBusy(true);
     setDraftError("");
     try {
-      const preview = await readReplacement(await effectiveStart());
+      const start = await effectiveStart(signal);
+      if (!originActive() || signal.aborted) return;
+      const preview = await readReplacement(start, signal);
+      if (!originActive() || signal.aborted) return;
       setReplacementPreview(preview);
       if (preview) previewReplacement(preview);
       else setDraftError("There is no current reply conflict. You can add the line.");
-    } catch (error) { setDraftError(error.message); }
-    finally { setBusy(false); }
+    } catch (error) {
+      if (originActive() && !signal.aborted) setDraftError(error.message);
+    } finally {
+      finishSource(request);
+      if (mounted.current) setBusy(false);
+    }
   }
 
   async function save(event) {
     event.preventDefault();
     if (busy || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) || (browserDataset && replacementEntry)) return;
-    const originatingPresentation = draftPresentation.current;
-    const originActive = () => mounted.current && draftPresentation.current === originatingPresentation;
+    const originActive = captureDraftPresentation();
     cancelSource();
     setDraftError("");
     setReplyConflict(null);
@@ -473,19 +487,22 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
         try { onBrowserSaveSettled(browserDraft({ saveRequest: request }), { accepted: false, error: error.message }); }
         catch { if (mounted.current) notify("Save rejected. The parked continuation could not be updated."); }
       }
-      if (!mounted.current) return;
+      if (!originActive()) return;
       setDraftError(error.message);
       if (typeof error.replies?.saved === "string" && typeof error.replies?.proposed === "string") {
         setReplyConflict(error.replies);
       }
       if (browserDataset && rejected && saveDestination && error.code === "opening_reply_conflict" && error.replies) {
+        const previewRead = beginSource();
+        const { signal } = previewRead;
         try {
-          const preview = await readReplacement(request.start_at);
+          const preview = await readReplacement(request.start_at, signal);
+          if (!originActive() || signal.aborted) return;
           setReplacementPreview(preview);
           if (!preview) setDraftError("The saved reply changed. Review the repertoire and try again.");
         } catch {
-          setDraftError("Could not locate the saved reply. Keep your draft and try again.");
-        }
+          if (originActive() && !signal.aborted) setDraftError("Could not locate the saved reply. Keep your draft and try again.");
+        } finally { finishSource(previewRead); }
       }
       if (error.code === "content_over_budget" && (!browserDataset || rejected)) setOfflineDraft(request);
       return;
@@ -548,8 +565,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     if (!entry || (replacementEntry && entry.command.request !== replacementEntry.command.request)) return false;
     setReplacementSaved(true);
     setReplacementEntry(null);
-    void settleReplacement(browserDataset, continuationId, entry.command.request, true).catch(() => {
-      setDraftError("Reply replaced. This browser could not update the retained continuation.");
+    void settleBrowserReplacement(entry, true).catch(failure => {
+      if (mounted.current) setDraftError(failure.message);
     });
     setReplacementPreview(null);
     setReplyConflict(null);
@@ -570,12 +587,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     refreshSavedRepertoire(scope, entry.command.dataset);
     if (!browserDataset) onSaved();
   }
-  async function rejectBrowserReplacement(entry) {
+  async function settleBrowserReplacement(entry, accepted) {
     const command = entry?.command;
-    if (!browserDataset || !continuationId || command?.dataset !== browserDataset || command.kind !== "replace_reply" || !command.request) return;
-    try { await settleReplacement(browserDataset, continuationId, command.request, false); }
-    catch { throw new Error("This browser could not clear the rejected reply replacement from the retained continuation."); }
-    if (mounted.current) setReplacementEntry(current => current?.command.request === command.request ? null : current);
+    if (!browserDataset || !continuationId || command?.dataset !== browserDataset || command.kind !== "replace_reply" || !command.request) return false;
+    try { await settleReplacement(browserDataset, continuationId, command.request, accepted); }
+    catch { throw new Error(accepted ? "Reply replaced. This browser could not update the retained continuation."
+      : "This browser could not clear the rejected reply replacement from the retained continuation."); }
+    return true;
+  }
+  async function rejectBrowserReplacement(entry) {
+    const settled = await settleBrowserReplacement(entry, false);
+    if (settled && mounted.current) setReplacementEntry(current => current?.command.request === entry.command.request ? null : current);
   }
   async function showReplacementRejection(problem, entry) {
     let message = problem.message;
@@ -602,11 +624,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   }
   async function retryBrowserReplacement() {
     if (!replacementEntry || busy || dataset !== browserDataset) return;
+    const originActive = captureDraftPresentation();
     setBusy(true);
     setDraftError("");
     try {
-      const result = await deliverLineEdit(replacementEntry);
-      if (result.kind !== "pending") finishBrowserReplacement(result, replacementEntry);
+      const result = await deliverLineEdit(replacementEntry, originActive);
+      if (result.kind !== "pending" && result.kind !== "retained") finishBrowserReplacement(result, replacementEntry);
     } catch (problem) {
       if (terminalLineEditRejection(problem)) await showReplacementRejection(problem, replacementEntry);
       else if (mounted.current) setDraftError(problem.message);
@@ -644,9 +667,15 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     initialPly={editing.initialMovement ? editing.ply : null} initialMovement={editing.initialMovement}
     saveLabel={editing.initialMovement ? "Confirm reply replacement" : undefined}
     onTerminalRejection={editing.initialMovement ? rejectBrowserReplacement : undefined}
-    onAttempt={editing.initialMovement ? async entry => {
+    onDetachedAcceptance={editing.initialMovement ? entry => settleBrowserReplacement(entry, true).catch(() => {
+      /* The exact command remains available for recovery if browser storage is unavailable. */
+    }) : undefined}
+    onAttempt={editing.initialMovement ? async (entry, editorActive) => {
+      const presentationActive = captureDraftPresentation();
+      if (!presentationActive() || !editorActive()) return false;
       const parked = browserDraft({ replacementEntry: entry });
       await retainContinuation(parked);
+      if (!presentationActive() || !editorActive()) return false;
       setReplacementEntry(entry);
       try { onBrowserDraft(parked); } catch { /* The durable handoff is already retained. */ }
     } : undefined}
