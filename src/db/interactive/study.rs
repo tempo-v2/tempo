@@ -162,6 +162,83 @@ mod name_deadline_witness {
     use std::time::{Duration, Instant};
 
     #[tokio::test]
+    async fn tactical_current_reads_no_catalog_title_columns() -> Result<()> {
+        let _admission = CURRENT_STUDY_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("tactical-current.sqlite3");
+        let mut db = Database::init(&database)?;
+        let fen = crate::chess::fen(&crate::chess::position("")?);
+        db.execute(
+            r#"INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('t','tactic',CAST(x'ff' AS TEXT),'white',?1,'t','["e2e4"]')"#,
+            [&fen],
+        )?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        let issued = review::next(
+            &mut db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+        )?
+        .context("fixture must issue a tactic")?;
+        let query = current(database);
+        let read = query.read;
+        let guarded_current = |restore_old_dependency| {
+            optional_read::read(query.slot, query.database.clone(), move |connection| {
+                if restore_old_dependency {
+                    // Reintroduce the previous Current dependency into its real
+                    // SELECT without changing durable data or the runtime query.
+                    connection.execute_batch(
+                        "CREATE TEMP VIEW study AS
+                         SELECT active FROM main.study
+                         WHERE (SELECT CASE WHEN title_after_answer=0 THEN title ELSE '' END
+                                FROM main.cards WHERE id='t') IS NOT NULL",
+                    )?;
+                }
+                connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                    AuthAction::Read {
+                        table_name: "cards",
+                        column_name: "title" | "title_after_answer",
+                    } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+                read(connection, ())
+            })
+        };
+
+        let rejected = guarded_current(true)
+            .await
+            .expect_err("the old title read must fail");
+        assert!(
+            matches!(
+                rejected.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
+            ),
+            "{rejected:#}"
+        );
+
+        let blind: Value = serde_json::from_slice(&guarded_current(false).await?)?;
+        assert_eq!(blind["attempt"], issued.attempt);
+        assert!(blind["result"].is_null());
+        review::answer(
+            &mut db,
+            AnswerIntentV1 {
+                attempt: issued.attempt,
+                dataset: issued.dataset,
+                action: crate::study::AnswerAction::Play("e2e4".into()),
+            },
+        )?;
+        let answered: Value = serde_json::from_slice(&guarded_current(false).await?)?;
+        assert_eq!(answered["attempt"], issued.attempt);
+        assert_eq!(answered["result"]["rating"], "Good");
+        assert!(answered["result"].get("feedback_title").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn issued_current_survives_a_slow_optional_catalog_name() -> Result<()> {
         let _admission = CURRENT_STUDY_TEST.lock().await;
         let directory = tempfile::tempdir()?;
