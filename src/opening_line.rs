@@ -1140,3 +1140,99 @@ pub fn apply(
 
 #[cfg(test)]
 mod tests;
+
+/// Opening Study owns the interpretation of accepted command receipts. This
+/// cursor reads retained, immutable plays and never consults current answers.
+pub(crate) struct PatternPlay {
+    pub(crate) day: String,
+    pub(crate) position: String,
+    pub(crate) fen: String,
+    pub(crate) version: String,
+    pub(crate) answers: Vec<String>,
+    pub(crate) played: String,
+    pub(crate) wrong: bool,
+}
+
+pub(crate) fn pattern_high_water(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(rowid),0) FROM opening_session_receipt",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn pattern_page(
+    db: &Connection,
+    after: i64,
+    through: i64,
+    floor: &str,
+    repertoire: &str,
+    color: &str,
+) -> Result<(i64, Vec<(i64, PatternPlay)>)> {
+    let mut statement = db.prepare(
+        "SELECT a.id, s.day, q.action, a.result, a.card_id,
+                json_extract(s.exercise,'$.content[' || json_extract(q.reply,'$.view.opening.index') || ']'),
+                json_extract(s.exercise,'$.steps[' || json_extract(q.reply,'$.view.opening.index') || '].fen')
+         FROM (SELECT rowid,run,action,reply FROM opening_session_receipt
+               WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 16) q
+         JOIN opening_session_run s ON s.id=q.run
+         JOIN attempts a ON a.id=json_extract(q.reply,'$.view.opening.assessment')
+         WHERE s.day>=?3 AND a.assessment_kind='review' AND a.result IS NOT NULL
+                         AND json_extract(s.exercise,'$.repertoire')=?4
+                         AND json_extract(s.exercise,'$.color')=?5
+         ORDER BY q.rowid",
+    )?;
+    let mut rows = statement.query(rusqlite::params![after, through, floor, repertoire, color])?;
+    let mut output = Vec::new();
+    while let Some(row) = rows.next()? {
+        let result = (|| -> Result<Option<PatternPlay>> {
+            let Action::Play { movement } = serde_json::from_str(&row.get::<_, String>(2)?)? else {
+                return Ok(None);
+            };
+            let Ok(study::AnswerReceipt::Versioned { v1 }) =
+                serde_json::from_str(&row.get::<_, String>(3)?)
+            else {
+                return Ok(None);
+            };
+            let AnswerAction::Play(accepted) = v1.action else {
+                return Ok(None);
+            };
+            let (Some(content), Some(fen)) = (
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ) else {
+                return Ok(None);
+            };
+            let issued: Content = serde_json::from_str(&content)?;
+            let board = chess::position(&fen)?;
+            let played = chess::uci(chess::parse_move(&board, &movement)?);
+            if played != accepted
+                || issued.card != row.get::<_, String>(4)?
+                || chess::position_id(&board) != issued.position
+                || issued.version.is_empty()
+            {
+                return Ok(None);
+            }
+            Ok(Some(PatternPlay {
+                day: row.get(1)?,
+                position: issued.position,
+                fen,
+                version: issued.version,
+                answers: issued.answers,
+                played,
+                wrong: matches!(v1.rating, Rating::Again),
+            }))
+        })()?;
+        if let Some(play) = result {
+            output.push((row.get(0)?, play));
+        }
+    }
+    drop(rows);
+    let end: i64 = db.query_row(
+        "SELECT coalesce(max(rowid),?2) FROM (SELECT rowid FROM opening_session_receipt
+         WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 16)",
+        [after, through],
+        |r| r.get(0),
+    )?;
+    Ok((end, output))
+}

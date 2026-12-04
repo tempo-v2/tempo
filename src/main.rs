@@ -37,6 +37,7 @@ mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
 mod opening_line;
+mod opening_patterns;
 mod study_marks;
 use opening_study as opening_session;
 mod game_tactic_feedback;
@@ -890,6 +891,20 @@ async fn game_opening_review(
 ) -> ViewResult {
     api.read(game, repertoire, query).await
 }
+async fn opening_patterns_read(
+    State(api): State<application::OpeningPatterns>,
+    Query(query): Query<opening_patterns::Query>,
+) -> ViewResult {
+    api.read(query).await
+}
+
+async fn opening_patterns_prepare(
+    State(api): State<application::OpeningPatterns>,
+    Json(scope): Json<opening_patterns::Scope>,
+) -> ApiResult {
+    api.prepare(scope).await
+}
+
 async fn feedback_view(
     State(api): State<application::FeedbackView>,
     UrlPath((game, repertoire)): UrlPath<(String, String)>,
@@ -1502,7 +1517,16 @@ async fn serve_on(
                 (None, None)
             }
         };
+    let (patterns_wake, patterns_worker) =
+        match opening_patterns::start(db.clone(), writer.clone(), shutdown.subscribe()) {
+            Ok((wake, worker)) => (Some(wake), Some(worker)),
+            Err(error) => {
+                eprintln!("Opening patterns unavailable: {error}");
+                (None, None)
+            }
+        };
     let (runtime, tactic_handoff) = Runtime::new(db, writer.clone(), staging)
+        .with_opening_patterns(patterns_wake)
         .with_opening_reply_worker(edit_wake.clone())
         .with_workers(shutdown.clone());
     let (runtime, games_thread) = match games {
@@ -1559,9 +1583,15 @@ async fn serve_on(
     };
     tokio::task::spawn_blocking(move || {
         let mut failed = Vec::new();
-        for thread in [recovery, departure_refresh, edit_worker, forecast]
-            .into_iter()
-            .flatten()
+        for thread in [
+            recovery,
+            departure_refresh,
+            edit_worker,
+            forecast,
+            patterns_worker,
+        ]
+        .into_iter()
+        .flatten()
         {
             let name = thread.thread().name().unwrap_or("worker").to_owned();
             if thread.join().is_err() {
@@ -1708,6 +1738,10 @@ fn browser_routes(app: &App) -> Router<App> {
     Router::new()
         .merge(drill::routes())
         .route("/api/openings/repertoires", get(repertoires))
+        .route(
+            "/api/openings/patterns",
+            get(opening_patterns_read).post(opening_patterns_prepare),
+        )
         .route(
             "/api/health",
             get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),

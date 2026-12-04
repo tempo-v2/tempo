@@ -4,7 +4,9 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 65;
+pub(crate) const SCHEMA: i32 = 66;
+const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
+const OPENING_PATTERNS: &str = include_str!("opening_patterns.sql");
 const OPENING_VARIANTS: &str = include_str!("opening_variants.sql");
 const OPENING_DUE_PROJECTION: &str = include_str!("opening_due_projection.sql");
 const AUTHORED_PREFIX_ORDER: &str = include_str!("authored_prefix_order.sql");
@@ -277,6 +279,10 @@ impl Database {
         if version >= 65 {
             db.execute_batch(OPENING_VARIANTS)?;
         }
+        if version >= 66 {
+            db.execute_batch(GAME_SOURCE_BASIS)?;
+            db.execute_batch(OPENING_PATTERNS)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -484,7 +490,11 @@ impl Database {
             if version < 64 {
                 crate::capture_publication::hold_retained_forks(&tx)?;
             }
-            tx.execute_batch(OPENING_VARIANTS)?;
+            if version < 65 {
+                tx.execute_batch(OPENING_VARIANTS)?;
+            }
+            tx.execute_batch(GAME_SOURCE_BASIS)?;
+            tx.execute_batch(OPENING_PATTERNS)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -583,6 +593,8 @@ impl Database {
         upgrade_game_mates(&tx)?;
         crate::capture_publication::hold_retained_forks(&tx)?;
         tx.execute_batch(OPENING_VARIANTS)?;
+        tx.execute_batch(GAME_SOURCE_BASIS)?;
+        tx.execute_batch(OPENING_PATTERNS)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

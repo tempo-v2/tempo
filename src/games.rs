@@ -1089,3 +1089,70 @@ mod tests {
         Ok(())
     }
 }
+
+/// Archive revision for freshness checks without opening any archived game.
+pub(crate) fn pattern_revision(db: &Connection) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT hex(basis)||':'||(SELECT revision FROM game_source_basis WHERE singleton=1)
+         FROM game_archive_basis WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn pattern_high_water(db: &Connection) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT coalesce(max(ordinal),0) FROM games", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+pub(crate) struct PatternGame {
+    pub(crate) ordinal: i64,
+    pub(crate) id: String,
+    pub(crate) color: String,
+    pub(crate) provider: String,
+    pub(crate) opponent: String,
+}
+
+pub(crate) fn pattern_page(
+    db: &Connection,
+    after: i64,
+    through: i64,
+    limit: u8,
+) -> Result<Vec<PatternGame>> {
+    let mut statement = db.prepare_cached(
+        "SELECT g.ordinal,g.id,g.learner_color,coalesce(d.source,''),
+                substr(CASE g.learner_color WHEN 'white' THEN g.black ELSE g.white END,1,80)
+         FROM games g
+         LEFT JOIN game_import_details d ON d.game_id=g.id
+         WHERE g.ordinal>?1 AND g.ordinal<=?2 ORDER BY g.ordinal LIMIT ?3",
+    )?;
+    Ok(statement
+        .query_map(params![after, through, limit], |r| {
+            Ok(PatternGame {
+                ordinal: r.get(0)?,
+                id: r.get(1)?,
+                color: r.get(2)?,
+                provider: r.get(3)?,
+                opponent: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn pattern_day(db: &Connection, id: &str) -> Result<Option<String>> {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    let chronology = miss_origin(db, id)?.chronology;
+    let Some(day) = chronology.source_date else {
+        return Ok(None);
+    };
+    if let Some(time) = chronology.source_time
+        && let Ok(utc) =
+            NaiveDateTime::parse_from_str(&format!("{day} {time}"), "%Y-%m-%d %H:%M:%S")
+    {
+        return Ok(Some(Local.from_utc_datetime(&utc).date_naive().to_string()));
+    }
+    Ok(day.parse::<NaiveDate>().ok().map(|date| date.to_string()))
+}

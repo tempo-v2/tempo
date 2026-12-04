@@ -35,6 +35,7 @@ pub(super) struct Runtime {
     staging: Option<uploads::Staging>,
     game_jobs: jobs::Admission,
     opening_reply_worker: Option<opening_reply_job::Wake>,
+    opening_patterns: Option<crate::opening_patterns::Wake>,
     content_preparation: Arc<Semaphore>,
     games_upload_staging: Arc<Semaphore>,
     games_pgn_receive: Arc<Semaphore>,
@@ -59,6 +60,7 @@ impl Runtime {
                 jobs::Admission::Unavailable
             },
             opening_reply_worker: None,
+            opening_patterns: None,
             staging,
             content_preparation: Arc::new(Semaphore::new(2)),
             games_upload_staging: Arc::new(Semaphore::new(GAMES_UPLOAD_SLOT_COUNT as usize)),
@@ -72,6 +74,14 @@ impl Runtime {
         worker: Option<opening_reply_job::Wake>,
     ) -> Self {
         self.opening_reply_worker = worker;
+        self
+    }
+
+    pub(super) fn with_opening_patterns(
+        mut self,
+        worker: Option<crate::opening_patterns::Wake>,
+    ) -> Self {
+        self.opening_patterns = worker;
         self
     }
 
@@ -1550,3 +1560,48 @@ owned_operation!(RepertoireReviewRoutes { database: PathBuf }, crate::repertoire
 owned_operation!(RepertoireReviewEngine { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::repertoire_consistency::analyze, (address: crate::repertoire_consistency::Address) -> ViewResult);
 owned_operation!(RepertoireReviewPreview { database: PathBuf }, crate::repertoire_consistency::preview, (edit: crate::repertoire_consistency::Edit) -> ViewResult);
 owned_operation!(RepertoireReviewSave { database: PathBuf, writer: writer::Writer }, crate::repertoire_consistency::save, (input: crate::repertoire_consistency::Confirm) -> ApiResult);
+
+pub(super) struct OpeningPatterns {
+    database: PathBuf,
+    worker: Option<crate::opening_patterns::Wake>,
+}
+
+impl FromRef<App> for OpeningPatterns {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            database: app.database.clone(),
+            worker: app.opening_patterns.clone(),
+        }
+    }
+}
+
+impl OpeningPatterns {
+    pub(super) async fn prepare(&self, scope: crate::opening_patterns::Scope) -> ApiResult {
+        let worker = self
+            .worker
+            .as_ref()
+            .ok_or(crate::optional_read::Unavailable)
+            .map_err(|error| ApiError(error.into()))?;
+        let address = scope.clone();
+        crate::optional_read::read(
+            crate::optional_read::Reader::OpeningPatterns,
+            self.database.clone(),
+            move |db| address.verify_admission(db),
+        )
+        .await
+        .map_err(ApiError)?;
+        worker.admit(scope).map_err(ApiError)?;
+        Ok(Json(serde_json::json!({"status":"preparing"})))
+    }
+
+    pub(super) async fn read(&self, query: crate::opening_patterns::Query) -> ViewResult {
+        crate::optional_read::read(
+            crate::optional_read::Reader::OpeningPatterns,
+            self.database.clone(),
+            |db| crate::opening_patterns::read(db, query),
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
+    }
+}
