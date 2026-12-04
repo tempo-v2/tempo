@@ -2,12 +2,14 @@ use crate::{
     game_feedback, game_pipeline,
     job_store::{self, ARCHIVE_RESUME_PAGE, ArchiveGame, FailedTurn, Job},
     providers::{self, Feed, Provider},
+    queue_store::{self, ReadyGeneration},
     scanner::{self, Detector, Observation, REPERTOIRE_VERSION},
     uploads::Staging,
     writer::Writer,
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use rusqlite::{Connection, TransactionBehavior::Immediate};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom},
@@ -23,6 +25,61 @@ use reads::JobReads;
 const GAME_TURN: Duration = Duration::from_secs(60);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 const DAILY_SYNC_POLL: Duration = Duration::from_secs(60);
+const MAINTENANCE_PROBE: Duration = Duration::from_millis(250);
+const STUDY_OFFER: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Default)]
+struct MateMaintenance {
+    offered: Option<(ReadyGeneration, Instant)>,
+    probe_at: Option<Instant>,
+}
+
+impl MateMaintenance {
+    fn wait(self, now: Instant) -> Option<Duration> {
+        self.probe_at
+            .filter(|deadline| *deadline > now)
+            .map(|deadline| deadline.duration_since(now))
+    }
+
+    fn admit(&mut self, now: Instant, ready: Option<ReadyGeneration>) -> bool {
+        let Some(generation) = ready else {
+            self.offered = None;
+            self.probe_at = Some(now + MAINTENANCE_PROBE);
+            return false;
+        };
+        let deadline = self
+            .offered
+            .filter(|(prior, _)| *prior == generation)
+            .map_or(now + STUDY_OFFER, |(_, deadline)| deadline);
+        if now >= deadline {
+            *self = Self::default();
+            return true;
+        }
+        self.offered = Some((generation, deadline));
+        self.probe_at = Some(deadline);
+        false
+    }
+}
+
+/// The optional Catalog batch can invalidate Queue's required order. Sample its
+/// owner within the very transaction that would apply the sealed checkpoint.
+fn apply_mate_maintenance(
+    db: &mut Connection,
+    batch: &game_pipeline::DetectorBatch,
+    mut pacing: MateMaintenance,
+    now: Instant,
+    study_time: i64,
+) -> Result<MateMaintenance> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let ready = queue_store::ready_order_for_maintenance(&tx, study_time)?;
+    if pacing.admit(now, ready) {
+        game_pipeline::apply_detector_in(&tx, batch)?;
+    } else {
+        job_store::yield_turn(&tx, batch.job, None, 0)?;
+    }
+    tx.commit()?;
+    Ok(pacing)
+}
 
 fn daily_sync_day(now: NaiveDateTime) -> NaiveDate {
     let cutoff = NaiveTime::from_hms_opt(23, 45, 0).unwrap();
@@ -70,6 +127,7 @@ pub fn worker(
     let feed = Feed::new(shutdown.clone())?;
     ready.send_replace(true);
     let mut failed: Option<FailedTurn> = None;
+    let mut mate_maintenance = MateMaintenance::default();
     let mut next_sync_check = Instant::now();
     while !*shutdown.borrow() {
         if Instant::now() >= next_sync_check {
@@ -88,14 +146,23 @@ pub fn worker(
             }
         }
         let prior = failed.clone();
+        let allow_mate_maintenance = mate_maintenance.wait(Instant::now()).is_none();
         let admission_deadline = Instant::now() + CLAIM_WAIT;
         match writer.recovery_until(admission_deadline, &shutdown, move |db| {
-            job_store::next(db, prior.as_ref())
+            job_store::next(db, prior.as_ref(), allow_mate_maintenance)
         }) {
             Ok(Some(job)) => {
                 let deadline = Instant::now() + GAME_TURN;
                 let result = db.within_turn(deadline, || {
-                    run(&db, &writer, &feed, &staging, &job, deadline)
+                    run(
+                        &db,
+                        &writer,
+                        &feed,
+                        &staging,
+                        &job,
+                        deadline,
+                        &mut mate_maintenance,
+                    )
                 });
                 // Temporary staging pressure leaves the existing job at its
                 // committed checkpoint. Rotate so a cleanup never owns the runner.
@@ -127,7 +194,11 @@ pub fn worker(
             }
             Ok(None) => {
                 failed = None;
-                sleep(Duration::from_secs(1));
+                if let Some(wait) = mate_maintenance.wait(Instant::now()) {
+                    sleep(wait);
+                } else if allow_mate_maintenance {
+                    sleep(Duration::from_secs(1));
+                }
             }
             Err(error) if *shutdown.borrow() => {
                 return stopped_writer(error).context("Games job claim failed while stopping");
@@ -159,6 +230,7 @@ fn detector_turn(
     detector: Detector,
     whole_archive: bool,
     deadline: Instant,
+    mate_maintenance: &mut MateMaintenance,
 ) -> Result<bool> {
     let id = job.id;
     let (version, sealed) = db.detector_checkpoint(id)?;
@@ -244,10 +316,20 @@ fn detector_turn(
                 .map(|cursor| serde_json::to_string(&cursor))
                 .transpose()?,
         };
-        writer.background_until(deadline, move |db| {
-            let _release = &release;
-            game_pipeline::apply_detector(db, &batch)
-        })?;
+        if matches!(job.operation.as_str(), "mate_audit" | "mate_backfill")
+            && !batch.findings.is_empty()
+        {
+            let pacing = *mate_maintenance;
+            *mate_maintenance = writer.background_until(deadline, move |db| {
+                let _release = &release;
+                apply_mate_maintenance(db, &batch, pacing, Instant::now(), Utc::now().timestamp())
+            })?;
+        } else {
+            writer.background_until(deadline, move |db| {
+                let _release = &release;
+                game_pipeline::apply_detector(db, &batch)
+            })?;
+        }
         return Ok(true);
     }
     let (game, next_cursor) = match cursor {
@@ -427,6 +509,7 @@ fn run(
     staging: &Staging,
     job: &Job,
     deadline: Instant,
+    mate_maintenance: &mut MateMaintenance,
 ) -> Result<()> {
     let id = job.id;
     let mut upload_file = None;
@@ -491,7 +574,16 @@ fn run(
         ("archive", "compare_game") => return feedback_turn(db, writer, staging, job, deadline),
         ("archive", operation) if job_store::scan_detector(operation).is_some() => {
             let (detector, whole_archive) = job_store::scan_detector(operation).unwrap();
-            if detector_turn(db, writer, staging, job, detector, whole_archive, deadline)? {
+            if detector_turn(
+                db,
+                writer,
+                staging,
+                job,
+                detector,
+                whole_archive,
+                deadline,
+                mate_maintenance,
+            )? {
                 return Ok(());
             }
         }
@@ -799,6 +891,230 @@ fn provider_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mate_maintenance_leaves_a_ready_window_at_saturated_tactic_allowance() -> Result<()> {
+        use crate::{
+            chess, daily_store,
+            db::Database,
+            games, queue_store, review,
+            study::{AnswerAction, AnswerIntentV1, Next},
+        };
+        use rusqlite::{
+            hooks::{AuthAction, AuthContext, Authorization},
+            params,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("db"))?;
+        let study_time = Utc::now().timestamp();
+        let day = daily_store::day_at(study_time)?;
+        let fen = chess::fen(&chess::position("")?);
+        db.execute(
+            "UPDATE new_opening_settings SET opening_limit=0,tactic_limit=1",
+            [],
+        )?;
+        for index in 0..=10 {
+            let id = format!("fixture-{index:02}");
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES (?1,'tactic',?1,'white',?2,?1,'[\"e2e4\"]')",
+                (&id, &fen),
+            )?;
+            if index != 0 {
+                db.execute(
+                    "INSERT INTO learning VALUES(?1,1,1,?2,?2)",
+                    (&id, study_time - 60),
+                )?;
+            }
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, study_time)?;
+        let dataset = crate::db::dataset(&db)?;
+        let next_study = |db: &mut Connection, after| {
+            review::next_at(
+                db,
+                Next {
+                    after,
+                    dataset: Some(dataset.clone()),
+                },
+                study_time,
+            )
+        };
+        let answer = |db: &mut Connection, attempt| {
+            review::answer(
+                db,
+                AnswerIntentV1 {
+                    attempt,
+                    dataset: dataset.clone(),
+                    action: AnswerAction::Play("e2e4".into()),
+                },
+            )
+        };
+        let charged = |db: &Connection| {
+            db.query_row(
+                "SELECT tactic_charged FROM daily_day WHERE day=?1",
+                [&day],
+                |row| row.get::<_, usize>(0),
+            )
+        };
+        let mut after = None;
+        while charged(&db)? == 0 {
+            daily_store::order::prepare_test(&mut db, study_time)?;
+            let issued = next_study(&mut db, after)?.context("Missing tactic before saturation")?;
+            answer(&mut db, issued.attempt)?;
+            after = Some(issued.attempt);
+        }
+        assert_eq!(charged(&db)?, 1);
+        let counts = |db: &Connection| daily_store::counts(db, study_time).map(Option::unwrap);
+        assert_eq!(counts(&db)?["new"], 0);
+        assert!(counts(&db)?["reviews"].as_u64().unwrap() > 0);
+
+        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n\
+                   [FEN \"4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1\"]\n\n1. Kc6 1/2-1/2";
+        let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        games::accept_game(&db, &game)?;
+        let game_id = &game.game.id;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status)
+             VALUES ('archive','','mate_audit','running')",
+            [],
+        )?;
+        let job = db.last_insert_rowid();
+        let bytes = game_pipeline::prepare_mates(&db, game_id, Instant::now() + GAME_TURN)?;
+        let batch = game_pipeline::DetectorBatch {
+            job,
+            detector: Detector::Mate,
+            version: 1,
+            game: game_id.clone(),
+            file: Some("mates".into()),
+            before: 0,
+            after: bytes.len() as u64,
+            findings: serde_json::Deserializer::from_slice(&bytes)
+                .into_iter()
+                .collect::<std::result::Result<_, _>>()?,
+            prefixes: Default::default(),
+            finished: true,
+            cursor: None,
+        };
+        assert_eq!(batch.findings.len(), 1);
+        game_pipeline::seal_detector(&mut db, job, game_id, "mates")?;
+        let claim = |db: &mut Connection| {
+            assert_eq!(job_store::next(db, None, true)?.unwrap().id, job);
+            Ok::<_, anyhow::Error>(())
+        };
+        let checkpoint = |db: &Connection| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT detector_game,upload_file,window_offset,cursor FROM jobs WHERE id=?1",
+                [job],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, u64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )?)
+        };
+        let initial_checkpoint = checkpoint(&db)?;
+        let published = |db: &Connection| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT count(*) FROM game_mate_cards",
+                [],
+                |row| row.get::<_, usize>(0),
+            )?)
+        };
+        let start = Instant::now();
+        daily_store::prepare_test_day(&mut db, study_time)?;
+        claim(&mut db)?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "study" | "attempts" | "opening_runs",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let pacing = apply_mate_maintenance(
+            &mut db,
+            &batch,
+            MateMaintenance::default(),
+            start,
+            study_time,
+        )?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(
+            counts(&db)?["preparing"],
+            false,
+            "maintenance invalidated the ready offer"
+        );
+        assert_eq!(checkpoint(&db)?, initial_checkpoint);
+        assert_eq!(published(&db)?, 0);
+        assert_eq!(pacing.wait(start), Some(STUDY_OFFER));
+
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status)
+             VALUES ('archive','','capture_new','queued')",
+            [],
+        )?;
+        let unrelated = db.last_insert_rowid();
+        assert_eq!(
+            job_store::next(&mut db, None, false)?.unwrap().id,
+            unrelated
+        );
+        job_store::complete(&mut db, unrelated, "archive", "", None)?;
+        let offered =
+            next_study(&mut db, after)?.context("No required offer during maintenance pacing")?;
+        let card = crate::study_store::test_attempt_card(&db, offered.attempt)?;
+        assert!(card.starts_with("fixture-") && card != "fixture-00");
+        answer(&mut db, offered.attempt)?;
+
+        // A published generation change during the offer restarts the quiet
+        // interval. Use the real producer and keep the original sealed batch.
+        let invalidate = |db: &Connection, id: &str| {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES (?1,'tactic',?1,'white',?2,?1,'[\"e2e4\"]')",
+                params![id, fen],
+            )
+        };
+        invalidate(&db, "later")?;
+        daily_store::prepare_test_day(&mut db, study_time)?;
+        let elapsed = start + STUDY_OFFER;
+        claim(&mut db)?;
+        let pacing = apply_mate_maintenance(&mut db, &batch, pacing, elapsed, study_time)?;
+        assert_eq!(checkpoint(&db)?, initial_checkpoint);
+        assert_eq!(pacing.wait(elapsed), Some(STUDY_OFFER));
+        invalidate(&db, "stale")?;
+        let expired = elapsed + STUDY_OFFER;
+        claim(&mut db)?;
+        let pacing = apply_mate_maintenance(&mut db, &batch, pacing, expired, study_time)?;
+        assert_eq!(checkpoint(&db)?, initial_checkpoint);
+        assert_eq!(pacing.wait(expired), Some(MAINTENANCE_PROBE));
+        assert_eq!(counts(&db)?["preparing"], true);
+
+        daily_store::prepare_test_day(&mut db, study_time)?;
+        let recovered = expired + MAINTENANCE_PROBE;
+        claim(&mut db)?;
+        let pacing = apply_mate_maintenance(&mut db, &batch, pacing, recovered, study_time)?;
+        assert_eq!(checkpoint(&db)?, initial_checkpoint);
+        assert_eq!(pacing.wait(recovered), Some(STUDY_OFFER));
+        claim(&mut db)?;
+        let pacing =
+            apply_mate_maintenance(&mut db, &batch, pacing, recovered + STUDY_OFFER, study_time)?;
+        assert_eq!(published(&db)?, 1);
+        assert!(checkpoint(&db)?.1.is_none());
+        assert_eq!(counts(&db)?["preparing"], true);
+        assert!(pacing.wait(recovered + STUDY_OFFER).is_none());
+
+        daily_store::prepare_test_day(&mut db, study_time)?;
+        assert_eq!(charged(&db)?, 1);
+        assert_eq!(counts(&db)?["new"], 0);
+        assert_eq!(counts(&db)?["preparing"], false);
+        assert!(next_study(&mut db, Some(offered.attempt))?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn predecessor_chesscom_cursor_reconciles_changed_window_inventory() -> Result<()> {

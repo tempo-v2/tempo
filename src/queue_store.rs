@@ -6,6 +6,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use daily_store::order::ReadyGeneration;
+
 pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
     let (paused, ordering, opening_limit, tactic_limit): (bool, String, u8, u8) = db.query_row(
         "SELECT paused,ordering,opening_limit,tactic_limit FROM new_opening_settings WHERE singleton=1",
@@ -674,6 +676,16 @@ pub fn prepared(db: &Connection) -> Result<bool> {
         [],
         |row| row.get(0),
     )?)
+}
+
+pub(crate) fn ready_order_for_maintenance(
+    db: &Connection,
+    now: i64,
+) -> Result<Option<ReadyGeneration>> {
+    if !prepared(db)? {
+        return Ok(None);
+    }
+    daily_store::ready_required_order(db, now)
 }
 
 #[cfg(test)]

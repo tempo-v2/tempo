@@ -240,6 +240,16 @@ pub struct DetectorBatch {
 }
 
 pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    apply_detector_in(&tx, batch)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn apply_detector_in(
+    tx: &rusqlite::Transaction<'_>,
+    batch: &DetectorBatch,
+) -> Result<()> {
     ensure!(
         batch.findings.len() <= max_findings_per_apply(batch.detector),
         "scan batch exceeds row budget"
@@ -248,7 +258,6 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
         batch.file.is_some() || (batch.finished && batch.findings.is_empty()),
         "only empty work can skip sealing"
     );
-    let tx = db.transaction_with_behavior(Immediate)?;
     let before = tx.total_changes();
     let sealed_game = batch.file.as_ref().map(|_| &batch.game);
     ensure!(
@@ -285,7 +294,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                     batch.version == Detector::Mate.current_version(),
                     "unsupported mate finding"
                 );
-                found += game_mates::publish(&tx, &batch.game, finding)?;
+                found += game_mates::publish(tx, &batch.game, finding)?;
             }
             Observation::NoShortMate { ply, capture } => {
                 ensure!(
@@ -293,7 +302,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                     "unsupported mate audit"
                 );
                 crate::capture_publication::finish_material_audit(
-                    &tx,
+                    tx,
                     &batch.game,
                     *ply,
                     capture.as_ref(),
@@ -307,7 +316,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 played,
             } => {
                 write_mismatch(
-                    &tx,
+                    tx,
                     Mismatch {
                         game: &batch.game,
                         ply: *ply,
@@ -347,7 +356,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
                 )?;
             }
             Observation::Capture(capture) => {
-                found += games::record_capture(&tx, &batch.game, batch.version, capture)?;
+                found += games::record_capture(tx, &batch.game, batch.version, capture)?;
             }
         }
     }
@@ -364,7 +373,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
         }
     }
     if batch.finished {
-        complete_scan_game(&tx, batch.job, &batch.game, batch.cursor.is_some())?;
+        complete_scan_game(tx, batch.job, &batch.game, batch.cursor.is_some())?;
         if batch.detector == Detector::Mate {
             tx.execute(
                 "UPDATE jobs SET added=added+1 WHERE id=?1 AND parent_id IS NULL",
@@ -373,12 +382,11 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
         }
     }
     let cursor = batch.cursor.as_deref().filter(|_| batch.finished);
-    job_store::yield_turn(&tx, batch.job, cursor, 0)?;
+    job_store::yield_turn(tx, batch.job, cursor, 0)?;
     ensure!(
         tx.total_changes() - before <= MAX_APPLY_ROWS,
         "scan apply exceeds row budget"
     );
-    tx.commit()?;
     Ok(())
 }
 

@@ -76,6 +76,16 @@ lanes use the existing runner. Mate preparation uses one game, 60 seconds,
 trigger-inclusive writes. Stockfish and other tactic jobs can be unavailable
 while short mate discovery and Study proceed.
 
+Before applying a nonempty automatic audit or archive backfill batch, the
+Games runner gives Study an opportunity to use the prepared order. In the
+transaction that would apply the batch, application composition asks Queue
+for the current day's ready order. Queue checks its published order and
+required lanes without reading Study attempts. The runner gives the same
+ready order 500 ms before one batch may apply. A stale or changed order
+restarts the wait, and a stale order is checked again after 250 ms. Waiting
+preserves the sealed file, byte offset and archive cursor. Unrelated Games
+jobs can still run, and empty scan turns advance without this check.
+
 ## Review a missed tactic in Study
 
 The publisher saves one addressed immutable feedback record with the catalog

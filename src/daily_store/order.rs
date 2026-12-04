@@ -11,6 +11,23 @@ use std::{collections::VecDeque, time::Instant};
 
 const WINDOW: usize = 64;
 
+/// Identity of one ready prepared order. Consumers may compare it for equality.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadyGeneration(i64);
+
+pub(super) fn ready_generation(db: &Connection, key: &str) -> Result<Option<ReadyGeneration>> {
+    Ok(db
+        .query_row(
+            "SELECT head FROM study_order_state
+             WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1
+               AND authored_prefix_ready=1 AND opening_unavailable=0 AND head IS NOT NULL
+               AND (cursor<size OR complete=1)",
+            [key],
+            |row| Ok(ReadyGeneration(row.get(0)?)),
+        )
+        .optional()?)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub card: String,

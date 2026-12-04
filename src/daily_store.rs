@@ -392,6 +392,23 @@ fn all_lanes_ready(db: &Connection, day: &Day, clock: &Clock) -> Result<bool> {
         && (day.tactic_limit == 0 || day.tactics == Some(clock.tactics)))
 }
 
+pub(crate) fn ready_required_order(
+    db: &Connection,
+    now: i64,
+) -> Result<Option<order::ReadyGeneration>> {
+    let key = day_at(now)?;
+    let Some(generation) = order::ready_generation(db, &key)? else {
+        return Ok(None);
+    };
+    let Some(day) = day(db, &key)? else {
+        return Ok(None);
+    };
+    if !all_lanes_ready(db, &day, &clock(db)?)? {
+        return Ok(None);
+    }
+    Ok(Some(generation))
+}
+
 pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     let Some(day) = day(db, &day_at(now)?)? else {
         return Ok(None);
@@ -442,14 +459,7 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     } else {
         json!(reviews)
     };
-    let order_ready: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM study_order_state
-         WHERE singleton=1 AND day=?1 AND basis=revision AND grouped_ready=1
-           AND authored_prefix_ready=1 AND opening_unavailable=0
-           AND (cursor<size OR complete=1))",
-        [&day.key],
-        |row| row.get(0),
-    )?;
+    let order_ready = order::ready_generation(db, &day.key)?.is_some();
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
         "opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
