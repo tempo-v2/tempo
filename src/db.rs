@@ -1074,7 +1074,7 @@ mod tests {
             submit(&old)?,
             Some(crate::capture_publication::PreparedMaterial::Committed(outcome)) if outcome == "published"
         ));
-        let mut stale = old;
+        let mut stale = old.clone();
         stale.token.push('0');
         assert!(
             submit(&stale)
