@@ -334,6 +334,105 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
     }
 }
 
+/// An explicit Tactics request. Ordinary Next still consumes the daily order.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TacticSource {
+    Captured,
+    Games,
+}
+
+impl TacticSource {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Captured => "captured",
+            Self::Games => "games",
+        }
+    }
+}
+
+// This command uses the current, transactionally maintained Queue projection.
+// It has no access to catalog payloads, Games state or the daily lane policy.
+pub(crate) fn select_tactic(
+    db: &Connection,
+    now: i64,
+    source: TacticSource,
+) -> Result<Option<Selected>> {
+    if let Some(current) = current(db)? {
+        return Ok(Some(current));
+    }
+    anyhow::ensure!(prepared(db)?, Preparing);
+    let day = daily_store::day_at(now)?;
+    let expired: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prepared_queue INDEXED BY prepared_tactic_source_expiry
+          WHERE tactic_source=?1 AND tactic_hold_until<=?2)",
+        (source.key(), &day),
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(!expired, Preparing);
+    for (operator, due) in [("<=", Some(now)), ("IS", None)] {
+        let sql = format!(
+            "SELECT card_id,availability_version,schedule_version
+             FROM prepared_queue INDEXED BY prepared_tactic_backlog
+             WHERE tactic_source=?1 AND active=1 AND reserved=0 AND tactic_hold_until IS NULL
+               AND due_at {operator} ?2
+             ORDER BY due_at,card_id LIMIT 1",
+        );
+        let candidate = db
+            .query_row(&sql, (source.key(), due), |row| {
+                Ok(daily_store::order::Entry {
+                    card: row.get(0)?,
+                    kind: "tactic".to_owned(),
+                    availability: row.get(1)?,
+                    schedule: row.get(2)?,
+                    balance: None,
+                    pending_after: None,
+                    pending_accepted_at: None,
+                    obligation: None,
+                    generation: 0,
+                    ordinal: 0,
+                    opening_pass: None,
+                    mix_before: None,
+                })
+            })
+            .optional()?;
+        let Some(entry) = candidate else { continue };
+        db.execute("DELETE FROM queue_issued", [])?;
+        daily_store::commit_slot(db, &entry.card, now)?;
+        let selected = issue(db, &entry, now)?;
+        // This did not consume the daily head. Its simulated successors must
+        // be rebuilt against the changed slot and real selection counter.
+        db.execute(
+            "UPDATE study_order_state SET revision=revision+1
+             WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
+            [],
+        )?;
+        return Ok(Some(selected));
+    }
+    Ok(None)
+}
+
+pub(crate) fn tactic_holds_need_release(db: &Connection, day: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prepared_queue
+         INDEXED BY prepared_tactic_backlog_expiry WHERE tactic_hold_until<=?1)",
+        [day],
+        |row| row.get(0),
+    )?)
+}
+
+/// The day worker refreshes only the Queue projection, in bounded writes.
+pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
+    db.execute(
+        "UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id IN (
+            SELECT card_id FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
+            WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT 32
+        )",
+        [day],
+    )?;
+    Ok(())
+}
+
 fn issue_pass_member(
     db: &Connection,
     day: &str,
@@ -769,6 +868,195 @@ mod tests {
             }
             _ => Authorization::Allow,
         }
+    }
+
+    fn tactic_selection_access(context: AuthContext<'_>) -> Authorization {
+        use AuthAction::{Delete, Insert, Read, Select, Update};
+
+        // The query reads Queue-owned projections, plus Catalog identity and
+        // kind for the addressed slot and SQLite foreign-key checks.
+        let allowed = match context.action {
+            Read {
+                table_name,
+                column_name,
+            } => {
+                let columns: &[&str] = match table_name {
+                    "cards" => &["id", "kind"],
+                    "daily_clock" => &["current_day", "due_generation"],
+                    "daily_day" => &[
+                        "commitments",
+                        "day",
+                        "due_head",
+                        "opening_charged",
+                        "opening_new_head",
+                        "tactic_charged",
+                        "tactic_new_head",
+                    ],
+                    "daily_due" => &["card_id", "day", "generation"],
+                    "daily_due_size" => &["day", "generation", "remaining"],
+                    "daily_new" => &[
+                        "card_id",
+                        "committed",
+                        "day",
+                        "generation",
+                        "kind",
+                        "waiting",
+                    ],
+                    "daily_new_size" => &["day", "generation", "kind", "ready", "total"],
+                    "prepared_queue" => &[
+                        "active",
+                        "availability_version",
+                        "card_id",
+                        "due_at",
+                        "kind",
+                        "reserved",
+                        "schedule_version",
+                        "tactic_hold_until",
+                        "tactic_source",
+                    ],
+                    "prepared_queue_state" => &["ready", "singleton"],
+                    "queue_issued" => &["availability", "card_id", "kind", "work"],
+                    "queue_pending" => &["accepted_at", "available_after", "card_id", "obligation"],
+                    "queue_state" => &["selected", "singleton"],
+                    "study_order_state" => &["basis", "captured_revision", "revision", "singleton"],
+                    _ => &[],
+                };
+                columns.contains(&column_name)
+            }
+            // Include trigger writes that settle the slot, counts and lease.
+            Update {
+                table_name,
+                column_name,
+            } => matches!(
+                (table_name, column_name),
+                (
+                    "daily_day",
+                    "commitments" | "opening_charged" | "tactic_charged"
+                ) | ("daily_due_size", "remaining")
+                    | ("daily_new", "committed" | "generation")
+                    | ("daily_new_size", "ready" | "total")
+                    | ("prepared_queue", "reserved")
+                    | ("queue_state", "last_kind" | "selected")
+                    | ("study_order_state", "revision")
+            ),
+            Delete { table_name } => matches!(
+                table_name,
+                "daily_due" | "daily_due_size" | "queue_issued" | "queue_pending"
+            ),
+            Insert {
+                table_name: "queue_issued",
+            }
+            | Select => true,
+            _ => false,
+        };
+        if allowed && matches!(context.database_name, None | Some("main")) {
+            Authorization::Allow
+        } else {
+            eprintln!("Unexpected tactic selector SQL capability: {context:?}");
+            Authorization::Deny
+        }
+    }
+
+    #[test]
+    fn tactic_source_selection_uses_only_addressed_queue_capabilities() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "capture", Some(now - 1))?;
+        tactic(&db, "game", None)?;
+        db.execute("UPDATE cards SET tactic_captured=1 WHERE id='capture'", [])?;
+        db.execute(
+            "UPDATE cards SET source_game_id='archive-address',source_ply=5 WHERE id='game'",
+            [],
+        )?;
+        prepare(&mut db, now)?;
+
+        let measure = |db: &mut Connection, source, other_source, expected, expected_writes| {
+            let tx = db.transaction()?;
+            tx.flush_prepared_statement_cache();
+            tx.authorizer(Some(tactic_selection_access));
+            let steps = Arc::new(AtomicUsize::new(0));
+            let count = steps.clone();
+            tx.progress_handler(
+                1,
+                Some(move || {
+                    count.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let result = (|| {
+                let before = tx.total_changes();
+                let selected = select_tactic(&tx, now, source)?.expect("fixture target");
+                let selection_steps = steps.load(Relaxed);
+                let writes = tx.total_changes() - before;
+                let before_resume = tx.total_changes();
+                let resumed = select_tactic(&tx, now, other_source)?;
+                Ok::<_, anyhow::Error>((selected, resumed, selection_steps, writes, before_resume))
+            })();
+            tx.progress_handler(0, None::<fn() -> bool>);
+            tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            let (selected, resumed, selection_steps, writes, before_resume) = result?;
+            assert_eq!(selected.card, expected);
+            assert_eq!(resumed, Some(selected));
+            assert_eq!(tx.total_changes(), before_resume);
+            // An already-stale regular order needs no additional revision write.
+            assert!((expected_writes - 1..=expected_writes).contains(&writes));
+            assert_eq!(
+                tx.query_row(
+                    "SELECT card_id FROM prepared_queue WHERE reserved=1",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )?,
+                expected
+            );
+            let selected_game = expected == "game";
+            assert_eq!(
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM daily_due WHERE card_id='capture'),
+                            EXISTS(SELECT 1 FROM daily_new WHERE card_id='game' AND committed=1)",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+                )?,
+                (selected_game, selected_game)
+            );
+            tx.rollback()?;
+            Ok::<_, anyhow::Error>(selection_steps)
+        };
+        let capture = |db: &mut Connection| {
+            measure(
+                db,
+                TacticSource::Captured,
+                TacticSource::Games,
+                "capture",
+                6,
+            )
+        };
+        let game = |db: &mut Connection| {
+            measure(db, TacticSource::Games, TacticSource::Captured, "game", 8)
+        };
+
+        let small = [capture(&mut db)?, game(&mut db)?];
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             SELECT printf('a-unrelated-%05d',i),'tactic',CAST(x'FF' AS TEXT),'white','unused','unused','[]'
+             FROM n",
+        )?;
+        let large = [capture(&mut db)?, game(&mut db)?];
+        assert!(
+            large
+                .iter()
+                .zip(small)
+                .all(|(actual, baseline)| *actual <= baseline + 32),
+            "unrelated cards grew selection from {small:?} to {large:?} VM steps"
+        );
+        eprintln!(
+            "Tactic selector VM steps, capture and game: {small:?} before growth, {large:?} after growth"
+        );
+        Ok(())
     }
 
     #[test]

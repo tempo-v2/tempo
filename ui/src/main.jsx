@@ -168,6 +168,7 @@ function App({ privateAccess }) {
   function editCard(target) {
     setOpeningEdited(null);
     setOpeningEdit(target);
+    setPage("Study");
   }
   return <PieceGlideContext value={pieceGlide.duration}>
   <div onPointerDownCapture={sounds.unlock} onPointerUpCapture={sounds.unlock} onKeyDownCapture={sounds.unlock}>
@@ -218,7 +219,8 @@ function App({ privateAccess }) {
         browserSettlement={browserSettlement} onBrowserSaveSettled={browserSaveSettled} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
         openGame={openGame} openCapture={openCapture} captured={captured}
-        libraryJump={libraryJump} onLibraryJump={setLibraryJump} />}
+        libraryJump={libraryJump} onLibraryJump={setLibraryJump}
+        playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
         openBoard={openBoard} onOpeningPatterns={openPatterns} settings={() => setPage("Settings")} />}
       {page === "Settings" && <Settings sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback}

@@ -172,6 +172,27 @@ pub(crate) fn bind_solution(
     full_line_store::bind_existing_card(tx, &exercise, &puzzle.id)
 }
 
+pub(crate) fn record_capture_source(tx: &rusqlite::Transaction<'_>, card: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE cards SET tactic_captured=1 WHERE id=?1 AND tactic_captured=0",
+        [card],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn retain_source(
+    tx: &rusqlite::Transaction<'_>,
+    previous: &str,
+    card: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE cards SET tactic_captured=1 WHERE id=?2 AND tactic_captured=0
+         AND EXISTS(SELECT 1 FROM cards WHERE id=?1 AND tactic_captured=1)",
+        (previous, card),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn prioritize(tx: &rusqlite::Transaction<'_>, card: &str) -> Result<()> {
     tx.execute(
         "UPDATE cards SET capture_order=(SELECT sequence+1 FROM daily_clock)
@@ -320,6 +341,170 @@ async fn resolve_lichess(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_capture_and_game_backlogs_share_study_acceptance() -> Result<()> {
+        use crate::{
+            full_line::Move,
+            queue_store::{self, TacticSource},
+            review::{self, FullLineSurface},
+            study::{Activity, AnswerAction, AnswerIntentV1, Next},
+        };
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let arena = tempfile::tempdir()?;
+        let path = arena.path().join("tempo.sqlite3");
+        let mut db = db::Database::predecessor(&path, 66)?;
+        let dataset = db::dataset(&db)?;
+        let command = Command {
+            dataset: dataset.clone(),
+            request: "00000000-0000-4000-8000-000000000002".into(),
+            input: LichessInput {
+                id: "PSjmf".into(),
+                name: Some("From a game".into()),
+            },
+        };
+        let key = command.key("capture-lichess-id-v1")?;
+        let prepared = prepare_lichess(
+            &command.input,
+            serde_json::from_str(include_str!("../tests/fixtures/lichess-capture-PSjmf.json"))?,
+            key.request(),
+        )?;
+        let capture = key.apply(&mut db, &prepared)?;
+        let captured_card = capture["id"].as_str().unwrap();
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        let route = crate::chess::parse_gap_pgn("1. e4 *")?.main;
+        let game_card = crate::catalog::apply_tactic(
+            &db,
+            &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+                name: "Captured",
+                route: &route,
+                answers: &route.moves,
+                source: Some(("recorded-game", 0, "d2d4")),
+            })?,
+        )?;
+        db.execute(
+            "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<160)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers,source_game_id,source_ply)
+             SELECT '!held-'||n,kind,title,color,fen,position_id,answers,source_game_id,source_ply
+             FROM cards CROSS JOIN series WHERE id=?1",
+            [&game_card],
+        )?;
+        db.execute(
+            "INSERT INTO study_card_holds SELECT id,NULL FROM cards WHERE id GLOB '!held-*'",
+            [],
+        )?;
+        let now = chrono::Utc::now().timestamp();
+        while !queue_store::seed_batch(&mut db)? {}
+        db.execute("UPDATE new_opening_settings SET tactic_limit=0", [])?;
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let day = crate::daily_store::day_at(now)?;
+        queue_store::hold_card(&db, &game_card, "tactic", Some(&day))?;
+        assert!(queue_store::tactic_holds_need_release(&db, &day)?);
+        let preparing = review::next_requested(
+            &mut db,
+            (
+                Next {
+                    after: None,
+                    dataset: Some(dataset.clone()),
+                },
+                Some(TacticSource::Games),
+            ),
+        )
+        .err()
+        .expect("expired hold waits for its prepared projection");
+        assert!(preparing.is::<crate::daily_store::Preparing>());
+        queue_store::release_tactic_holds(&db, &day)?;
+        assert!(!queue_store::tactic_holds_need_release(&db, &day)?);
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        db.execute("UPDATE cards SET title=CAST(x'ff' AS TEXT)", [])?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext| match event.action {
+            AuthAction::Read { table_name, .. }
+                if matches!(
+                    table_name,
+                    "games"
+                        | "jobs"
+                        | "tactics"
+                        | "study_order_entry"
+                        | "game_tactic_feedback"
+                        | "tactic_capture_receipts"
+                        | "new_opening_settings"
+                ) =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let next = |after| Next {
+            after,
+            dataset: Some(dataset.clone()),
+        };
+        let capture_view =
+            review::next_requested(&mut db, (next(None), Some(TacticSource::Captured)))?
+                .expect("retained capture is available with daily introductions disabled");
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, capture_view.attempt)?,
+            captured_card
+        );
+        let Activity::FullLine { puzzle, .. } = capture_view.activity else {
+            panic!("capture must use its published solution");
+        };
+        assert!(puzzle.solution.is_none());
+        let other =
+            review::next_requested(&mut db, (next(None), Some(TacticSource::Games)))?.unwrap();
+        assert_eq!(other.attempt, capture_view.attempt);
+        let movement = |step, played: &str| Move {
+            dataset: dataset.clone(),
+            play: puzzle.play,
+            step,
+            played: Some(played.into()),
+        };
+        let first = review::move_full_line(&mut db, movement(0, "g8g7"), FullLineSurface::Study)?;
+        assert!(first.view.result.is_none());
+        assert!(crate::db::prior_review(&db, captured_card)?.is_none());
+        let completed =
+            review::move_full_line(&mut db, movement(2, "f6e5"), FullLineSurface::Study)?;
+        assert!(matches!(
+            completed.view.result.unwrap().rating,
+            crate::learning::Rating::Good
+        ));
+        let changes = db.total_changes();
+        review::move_full_line(&mut db, movement(2, "f6e5"), FullLineSurface::Study)?;
+        assert_eq!(db.total_changes(), changes);
+        let game_view = review::next_requested(
+            &mut db,
+            (next(Some(capture_view.attempt)), Some(TacticSource::Games)),
+        )?
+        .unwrap();
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, game_view.attempt)?,
+            game_card
+        );
+        review::answer(
+            &mut db,
+            AnswerIntentV1 {
+                attempt: game_view.attempt,
+                dataset: dataset.clone(),
+                action: AnswerAction::Play("e2e4".into()),
+            },
+        )?;
+        assert!(
+            review::next_requested(
+                &mut db,
+                (next(Some(game_view.attempt)), Some(TacticSource::Games))
+            )?
+            .is_none()
+        );
+        assert!(
+            review::next_requested(&mut db, (next(None), Some(TacticSource::Captured)))?.is_none()
+        );
+        assert!(crate::db::prior_review(&db, captured_card)?.is_some());
+        assert!(crate::db::prior_review(&db, &game_card)?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn official_lichess_payload_starts_after_setup_and_retains_all_solution_moves() -> Result<()> {

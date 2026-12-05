@@ -1611,11 +1611,23 @@ impl StudyAddNewStatus {
     }
 }
 
-store_capability!(NextReview, study_storage::Command<study::Next, Option<study::Review>>, study_storage::next, writer);
+store_capability!(
+    NextReview,
+    study_storage::Command<
+        (study::Next, Option<crate::queue_store::TacticSource>),
+        Option<study::Review>,
+    >,
+    study_storage::next,
+    writer
+);
 
 impl NextReview {
-    pub(super) async fn next_review(&self, input: study::Next) -> ApiResult {
-        command_json(self.0.execute(input).await.map_err(ApiError)?)
+    pub(super) async fn next_review(
+        &self,
+        input: study::Next,
+        source: Option<crate::queue_store::TacticSource>,
+    ) -> ApiResult {
+        command_json(self.0.execute((input, source)).await.map_err(ApiError)?)
     }
 }
 

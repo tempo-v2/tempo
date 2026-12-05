@@ -5,6 +5,7 @@ import {
 } from "./edit_opening.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
+import { Study } from "./study.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -1018,11 +1019,18 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
   </section>;
 }
 
-export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, libraryJump, onLibraryJump }) {
+const tacticBacklogs = [
+  { source: "captured", label: "Captured" },
+  { source: "games", label: "From your games" },
+];
+
+export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, libraryJump, onLibraryJump,
+  playbackDelayMs, showLichessAnalysis, onEditCard }) {
   const [page, setPage] = useState("packs");
   const libraryButton = useRef(null);
   const openingCapture = Boolean(libraryJump && captured?.id === libraryJump);
   const visiblePage = openingCapture ? "library" : page;
+  const backlog = tacticBacklogs.find(item => item.source === visiblePage);
   useLayoutEffect(() => {
     if (!openingCapture) return;
     setPage("library");
@@ -1033,10 +1041,16 @@ export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, 
     <h1>Tactics</h1>
     <div className="controls">
       <button aria-pressed={visiblePage === "packs"} onClick={() => setPage("packs")}>Packs</button>
+      {tacticBacklogs.map(({ source, label }) =>
+        <button key={source} aria-pressed={visiblePage === source} onClick={() => setPage(source)}>{label}</button>)}
       <button ref={libraryButton} aria-pressed={visiblePage === "library"} onClick={() => setPage("library")}>Puzzle library</button>
       <button className="primary" onClick={openCapture}>Capture</button>
     </div>
-    {visiblePage === "packs" ? <TacticPacks sounds={sounds} overlayOpen={overlayOpen} /> : <TacticLibrary openGame={openGame} sounds={sounds} captured={captured} />}
+    {visiblePage === "packs" && <TacticPacks sounds={sounds} overlayOpen={overlayOpen} />}
+    {visiblePage === "library" && <TacticLibrary openGame={openGame} sounds={sounds} captured={captured} />}
+    {backlog && <Study key={backlog.source} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
+      playbackDelayMs={playbackDelayMs} showLichessAnalysis={showLichessAnalysis}
+      onOpenGame={openGame} onEditCard={onEditCard} />}
   </section>;
 }
 

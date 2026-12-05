@@ -1153,11 +1153,17 @@ async fn study_add_new_status(
 ) -> impl IntoResponse {
     api.study_add_new_status(request).await
 }
+#[derive(Deserialize)]
+struct NextScope {
+    source: Option<queue_store::TacticSource>,
+}
+
 async fn next_review(
     State(api): State<application::NextReview>,
+    Query(scope): Query<NextScope>,
     Json(input): Json<study::Next>,
 ) -> ApiResult {
-    api.next_review(input).await
+    api.next_review(input, scope.source).await
 }
 async fn answer(
     State(api): State<application::Answer>,

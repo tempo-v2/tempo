@@ -290,3 +290,48 @@ Receipt replay creates no additional effects. After Bury acceptance, retry
 uses Next if delivery of the new exercise is interrupted. Visibility and
 unmount cancel disposable reads. Pending commands remain recoverable by
 their own identity when a view closes.
+
+## Captured and game tactic backlogs
+
+Tactics offers **Captured** and **From your games**. They open the shared Study
+exercise controller. An existing active Study exercise resumes first, including
+an opening or a tactic from another source. Once it settles, the next request
+uses the selected backlog. Leaving Tactics leaves the issued Study activity
+available through Current. An accepted Edit opens the existing Study editor.
+A saved Edit recovers through that same editor when a backlog is opened.
+
+The controller sends an explicit `source=captured` or `source=games` on
+`POST /api/study/next`. The same dataset and predecessor-attempt rules apply.
+Omitting the query parameter selects the normal daily order.
+The backlog has no daily-count polling or Add more control. Its Current,
+hand-off, accepted-move and receipt recovery calls use the existing Study
+contracts and visibility rules.
+
+Queue chooses the oldest due card in that source, then the first unseen card by
+stable identity. A saved capture takes precedence over a recorded game
+occurrence. Capture acceptance and replacement preserve capture membership.
+The Catalog's published game and ply identify game tactics. Includes eligible
+retained single-answer and full-line tactics. Titles, source links, Games jobs,
+provider availability and detector findings cannot supply eligibility.
+Reservations, retirement, quarantine and holds remain in effect. A daily
+introduction limit does not cap explicit additional work. A card already
+offered by the daily plan settles its own slot through the normal Queue
+operation.
+
+Queue seeks its transactionally maintained source index on the existing
+prepared card projection, after checking projection readiness. The request
+seeks at most one due and one unseen card and excludes held cards through the
+index. The daily Queue worker releases expired projected holds in batches of
+32. An outstanding expiry for the requested source yields preparing until the
+worker refreshes it. No card content is hydrated until one target wins. Selection obtains the ordinary addressed lease, invalidates any
+incompatible daily order and issues one Study attempt in the existing writer
+transaction. The source is absent from the issued activity and has no
+authority over Chess, Learning, or receipt replay. A lost issuance reply
+recovers the current attempt. Terminal assessment and retries use the ordinary
+Study commands, with no second grade or separate backlog progress state.
+
+Schema 67 adds the source projection offline. It recovers captures from
+retained accepted capture receipts, repair receipts and legacy capture
+priority. An older replacement with no retained capture link cannot be
+reclassified. Game membership comes from recorded publication occurrences.
+The migration preserves issued exercises, receipts and Learning records.
