@@ -93,7 +93,7 @@ function useStudyCounts(dataset, enabled) {
       try {
         const response = await fetch("/api/study/counts", { signal: request.signal });
         const totals = response.ok ? await response.json() : null;
-        const valid = [totals?.new, totals?.reviews].every(validStudyCount) &&
+        const valid = [totals?.new, totals?.reviews, totals?.immediate ?? 0].every(validStudyCount) &&
           typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&
           /^\d{4}-\d{2}-\d{2}$/.test(totals.day);
@@ -318,7 +318,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (empty?.dataset !== freshCounts.dataset) return empty;
       const dayAdvanced = empty.day && freshCounts.day > empty.day;
       const sameDay = !empty.day || freshCounts.day === empty.day;
-      const readyWork = sameDay && !freshCounts.preparing && (freshCounts.new !== 0 || freshCounts.reviews !== 0);
+      const readyWork = sameDay && !freshCounts.preparing &&
+        (freshCounts.new !== 0 || freshCounts.reviews !== 0 || (freshCounts.immediate ?? 0) !== 0);
       if (dayAdvanced || readyWork) return null;
       return empty.day ? empty : { ...empty, day: freshCounts.day };
     });
@@ -1067,7 +1068,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
       {!tacticBacklog && <div className="study-queue-summary">
-        {confirmedCounts && <span>{formatStudyCount(confirmedCounts.new)} new · {formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>}
+        {confirmedCounts && <span>{formatStudyCount(confirmedCounts.new)} new · {formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}
+          {confirmedCounts.immediate ? ` · ${formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due` : ""}
+        </span>}
         {!editedReturn.current && <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset}
           ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
         {onMarkedCards && <button disabled={pending || overlayOpen || !recoveryDataset}

@@ -50,6 +50,7 @@ pub(crate) struct Entry {
     pub kind: String,
     pub availability: i64,
     pub schedule: i64,
+    pub affects_kind_order: bool,
     pub balance: Option<i64>,
     pub pending_after: Option<i64>,
     pub pending_accepted_at: Option<i64>,
@@ -76,11 +77,11 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
         return Ok(None);
     }
     let entry = db.query_row(
-        "SELECT card,kind,availability,schedule,balance,pending_after,pending_accepted_at,obligation,opening_pass FROM study_order_entry
+        "SELECT card,kind,availability,schedule,balance,pending_after,pending_accepted_at,obligation,opening_pass,affects_kind_order FROM study_order_entry
          WHERE generation=?1 AND ordinal=?2",
         (generation,cursor), |r| Ok(Entry { card:r.get(0)?, kind:r.get(1)?, availability:r.get(2)?,
             schedule:r.get(3)?, balance:r.get(4)?, pending_after:r.get(5)?, pending_accepted_at:r.get(6)?,
-            obligation:r.get(7)?, generation, ordinal:cursor, opening_pass:r.get(8)?, mix_before:None }),
+            obligation:r.get(7)?, generation, ordinal:cursor, opening_pass:r.get(8)?, affects_kind_order:r.get(9)?, mix_before:None }),
     ).optional()?.ok_or(Preparing)?;
     Ok(Some(entry))
 }
@@ -122,6 +123,7 @@ struct Input {
     lanes_ready: bool,
     review: [VecDeque<Entry>; 2],
     intro: [VecDeque<Entry>; 2],
+    immediate: VecDeque<Entry>,
     pending: VecDeque<Pending>,
     tactic_pending: VecDeque<Pending>,
     day: Day,
@@ -134,6 +136,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         kind: r.get(1)?,
         availability: r.get(2)?,
         schedule: r.get(3)?,
+        affects_kind_order: true,
         balance: None,
         pending_after: None,
         pending_accepted_at: None,
@@ -182,7 +185,7 @@ fn read_lane(
         ("SELECT n.card_id,n.kind,p.availability_version,p.schedule_version
           FROM daily_new n CROSS JOIN prepared_queue p ON p.card_id=n.card_id
           WHERE n.day=?1 AND n.kind=?2 AND n.generation=?3 AND n.committed=0 AND n.waiting=0
-            AND p.active=1 AND p.reserved=0 AND p.due_at IS NULL
+            AND p.active=1 AND p.reserved=0 AND p.due_at IS NULL AND p.tactic_source IS NULL
             AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
             AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
             AND p.availability_version=n.availability_version ORDER BY n.ordinal,n.card_id LIMIT ?4",
@@ -225,9 +228,10 @@ fn capture(
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    // Charge text before copying it out of SQLite. All five streams share
+    // Charge text before copying it out of SQLite. All streams share
     // this budget, including alternate lane captures for rank publication.
     let mut remaining = super::CAPTURE_BYTES - std::mem::size_of::<Input>() - key.len();
+    let immediate = read_immediate(db, &mut remaining)?;
     let pending = read_pending(db, &day, work.openings, work.tactics, false, &mut remaining)?;
     let tactic_pending = read_pending(db, &day, false, work.tactics, true, &mut remaining)?;
     Ok(Some(Input {
@@ -255,11 +259,31 @@ fn capture(
                 VecDeque::new()
             },
         ],
+        immediate,
         pending,
         tactic_pending,
         day,
         remaining,
     }))
+}
+
+fn read_immediate(db: &Connection, remaining: &mut usize) -> Result<VecDeque<Entry>> {
+    let mut statement = db.prepare_cached(
+        "SELECT card_id,kind,availability_version,schedule_version
+         FROM prepared_queue INDEXED BY prepared_immediate_tactic
+         WHERE active=1 AND reserved=0 AND due_at IS NULL
+           AND tactic_source IS NOT NULL AND tactic_hold_until IS NULL
+         ORDER BY CASE tactic_source WHEN 'captured' THEN 0 ELSE 1 END,availability_version,card_id LIMIT ?1",
+    )?;
+    let mut rows = statement.query([WINDOW])?;
+    let mut entries = VecDeque::new();
+    while let Some(value) = rows.next()? {
+        charge_capture(value, remaining)?;
+        let mut entry = row(value)?;
+        entry.affects_kind_order = false;
+        entries.push_back(entry);
+    }
+    Ok(entries)
 }
 
 fn read_pending(
@@ -276,8 +300,9 @@ fn read_pending(
           EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
             AND n.generation=CASE q.kind WHEN 'opening' THEN ?3 ELSE ?4 END
             AND CASE q.kind WHEN 'opening' THEN ?5 ELSE ?6 END
-            AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id),
-          q.accepted_at,q.obligation
+            AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id AND p.tactic_source IS NULL),
+          q.accepted_at,q.obligation,
+          (p.tactic_source IS NULL OR p.due_at IS NOT NULL)
          FROM queue_pending q INDEXED BY {}
          CROSS JOIN prepared_queue p ON p.card_id=q.card_id
          WHERE {} p.active=1 AND p.availability_version=q.availability
@@ -304,6 +329,7 @@ fn read_pending(
         entry.pending_after = value.get(4)?;
         entry.pending_accepted_at = value.get(7)?;
         entry.obligation = value.get(8)?;
+        entry.affects_kind_order = value.get(9)?;
         pending.push_back(Pending {
             entry,
             after: value.get(4)?,
@@ -331,6 +357,13 @@ impl Input {
         {
             return self.pop_pending();
         }
+        // Game archive backfills can be much larger than a day of regular
+        // work. Alternate opportunities using the persisted selection count.
+        if selected % 2 == 0
+            && let Some(entry) = self.immediate.pop_front()
+        {
+            return Some(entry);
+        }
         let (preferred, balance) =
             daily_plan::mix(&self.key, self.balance, self.reviews, self.introductions);
         let first = usize::from(self.last.as_deref() == Some("opening"));
@@ -347,6 +380,9 @@ impl Input {
                     return Some(entry);
                 }
             }
+        }
+        if let Some(entry) = self.immediate.pop_front() {
+            return Some(entry);
         }
         if self.lanes_ready {
             self.pop_pending()
@@ -374,6 +410,7 @@ impl Input {
             lanes_ready: false,
             review: [VecDeque::new(), self.review[1].clone()],
             intro: [VecDeque::new(), self.intro[1].clone()],
+            immediate: self.immediate.clone(),
             pending,
             tactic_pending: VecDeque::new(),
             day: self.day.clone(),
@@ -409,7 +446,9 @@ impl Input {
                 return (entries, self.lanes_ready);
             };
             entry.mix_before = Some(mix_before);
-            self.last = Some(entry.kind.clone());
+            if entry.affects_kind_order {
+                self.last = Some(entry.kind.clone());
+            }
             entries.push(entry);
         }
         (entries, false)
@@ -455,7 +494,7 @@ fn stage(db: &mut Connection, generation: i64, entries: &[Entry]) -> Result<()> 
     let tx = db.transaction()?;
     {
         let mut insert = tx.prepare_cached(
-            "INSERT INTO study_order_entry VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO study_order_entry VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         )?;
         for (ordinal, entry) in entries.iter().enumerate() {
             insert.execute(params![
@@ -469,7 +508,8 @@ fn stage(db: &mut Connection, generation: i64, entries: &[Entry]) -> Result<()> 
                 entry.pending_after,
                 entry.pending_accepted_at,
                 entry.obligation,
-                entry.opening_pass
+                entry.opening_pass,
+                entry.affects_kind_order
             ])?;
         }
     }
@@ -816,6 +856,90 @@ mod tests {
         charge_capture(rows.next()?.unwrap(), &mut remaining)?;
         assert_eq!(remaining, 0);
         assert!(charge_capture(rows.next()?.unwrap(), &mut remaining).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn immediate_and_ordinary_planning_skip_unrelated_catalog_growth() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        let temp = tempfile::tempdir()?;
+        let mut db = Database::init(&temp.path().join("immediate-index.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        db.execute("UPDATE new_opening_settings SET tactic_limit=1", [])?;
+        db.execute_batch(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+             VALUES ('ordinary','tactic','Ordinary','white','fixture','p','[]',0),
+                    ('captured','tactic','Captured','white','fixture','q','[]',1);",
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        let day = day(&db, &day_at(now)?)?.unwrap();
+        let measure = |db: &Connection| -> Result<usize> {
+            let version = super::super::clock(db)?.tactics;
+            db.flush_prepared_statement_cache();
+            let steps = Arc::new(AtomicUsize::new(0));
+            let count = steps.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    count.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let mut remaining = super::super::CAPTURE_BYTES;
+            let immediate = read_immediate(db, &mut remaining);
+            let ordinary = super::super::tactic_draft(db, &day, version);
+            db.progress_handler(0, None::<fn() -> bool>);
+            assert_eq!(
+                immediate?
+                    .iter()
+                    .map(|entry| entry.card.as_str())
+                    .collect::<Vec<_>>(),
+                ["captured"]
+            );
+            assert_eq!(
+                ordinary?
+                    .selected
+                    .iter()
+                    .map(|(choice, _)| choice.card.as_str())
+                    .collect::<Vec<_>>(),
+                ["ordinary"]
+            );
+            Ok(steps.load(Relaxed))
+        };
+        let before = measure(&db)?;
+        db.execute_batch(
+            "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<10000)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             SELECT printf('zz-ordinary-%05d',n),'tactic',CAST(x'ff' AS TEXT),'white','fixture','p','[]'
+             FROM rows;",
+        )?;
+        let limit = before + 50;
+        let after = measure(&db)?;
+        assert!(
+            after <= limit,
+            "planning grew from {before} to {after} SQLite VM steps"
+        );
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "DROP INDEX prepared_immediate_tactic;
+             CREATE INDEX prepared_immediate_tactic ON prepared_queue(
+                CASE tactic_source WHEN 'captured' THEN 0 ELSE 1 END,availability_version,card_id);",
+        )?;
+        let negative = measure(&tx)?;
+        assert!(
+            negative > limit,
+            "an unfiltered index must fail the same work limit"
+        );
+        tx.rollback()?;
+        assert!(measure(&db)? <= limit);
+        eprintln!(
+            "Immediate and ordinary plan capture: {before} VM steps before growth, {after} after growth, {negative} without the index predicate."
+        );
         Ok(())
     }
 

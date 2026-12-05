@@ -20,6 +20,12 @@ case "${1:-develop}" in
       fi
     }
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
+    check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
+    check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
+    check_boundary daily_store::order::tests::immediate_and_ordinary_planning_skip_unrelated_catalog_growth
+    check_boundary daily_store::tests::capture_of_a_prepared_ordinary_tactic_releases_only_its_unissued_slot
+    check_boundary daily_store::tests::opening_commitment_and_hold_need_no_tactic_intake_facts
+    check_boundary daily_store::tests::schema_68_personal_tactics_are_due_with_zero_new_allowance
     check_boundary queue_store::tests::tactic_source_selection_uses_only_addressed_queue_capabilities
     check_boundary db::interactive::opening_authoring::tests::catalog_restore_has_no_direct_queue_access_and_save_reconciles_exact_work
     check_boundary chess::mates::tests::shortest_distance_and_all_roots_are_proved
@@ -88,6 +94,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::personal_tactic_rename_preserves_learning_and_replays_without_engine
     check_boundary study_card_actions::tests::prepared_tactic_edit_rechecks_newly_blind_study_before_writing
     check_boundary study_card_actions::tests::removing_a_game_tactic_requires_consent_for_the_new_blind_attempt
+    check_boundary study_card_actions::tests::removing_an_unissued_game_review_withdraws_its_prepared_offer
     check_boundary study_card_actions::tests::study_summary_caps_inspection_of_held_pending_cards
     check_boundary opening_reply_job::tests::removal_publishes_one_shared_prefix_and_preserves_accepted_history
     check_boundary opening_reply_job::tests::schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs

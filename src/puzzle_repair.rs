@@ -429,7 +429,6 @@ fn apply_one(
     let corrected = catalog::apply_authored_tactic(&tx, &plan, None)?;
     tactic_capture::bind_solution(&tx, &corrected)?;
     tactic_capture::record_capture_source(&tx, &corrected.id)?;
-    tactic_capture::prioritize(&tx, &corrected.id)?;
     catalog::retire_authored_tactic(&tx, incident.card)?;
     queue_store::cancel(&tx, incident.card)?;
     study_store::close_repair_attempt(&tx, entry.active.as_ref())?;
@@ -464,7 +463,6 @@ mod tests {
         let tx = db.transaction()?;
         let card = catalog::apply_authored_tactic(&tx, &tactic("Captured puzzle", route)?, None)?;
         tactic_capture::bind_solution(&tx, &card)?;
-        tactic_capture::prioritize(&tx, &card.id)?;
         tx.commit()?;
         Ok(card.id)
     }

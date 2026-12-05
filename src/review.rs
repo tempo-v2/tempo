@@ -2221,6 +2221,7 @@ mod tests {
             db.execute_batch(include_str!("authored_prefix_order.sql"))?;
             let now = Utc::now().timestamp();
             let day = daily_store::day_at(now)?;
+            db::Database::add_legacy_tactic_order_fixture(&db)?;
             prepare_evans(&mut db, now, EvansPrefix::Exact)?;
             // Reproduce the old planner output while retaining the actual day, offers and versions.
             assert_eq!(
@@ -2242,6 +2243,7 @@ mod tests {
             } else {
                 None
             };
+            db::Database::remove_legacy_tactic_order_fixture(&db)?;
             db.execute_batch("ALTER TABLE study_order_state DROP COLUMN authored_prefix_ready;")?;
             let read_order = |db: &Connection| {
                 db.query_row(

@@ -194,11 +194,26 @@ pub(crate) fn hold_card(
         (card, until),
     )?;
     if changed != 0 {
-        db.execute(
-            "UPDATE daily_clock SET coverage=coverage+1,
-             openings=openings+(?1='opening'),tactics=tactics+(?1='tactic') WHERE singleton=1",
-            [kind],
-        )?;
+        if kind == "opening" {
+            db.execute(
+                "UPDATE daily_clock SET coverage=coverage+1,openings=openings+1 WHERE singleton=1",
+                [],
+            )?;
+        } else {
+            let (personal, unscheduled): (bool, bool) = db
+                .query_row(
+                    "SELECT tactic_source IS NOT NULL,due_at IS NULL FROM prepared_queue WHERE card_id=?1",
+                    [card],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .unwrap_or_default();
+            db.execute(
+                "UPDATE daily_clock SET coverage=coverage+?1,tactics=tactics+?2,
+                 personal_tactics=personal_tactics+?3 WHERE singleton=1",
+                (!(personal && unscheduled), !personal, personal),
+            )?;
+        }
     }
     Ok(())
 }
@@ -267,10 +282,17 @@ fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result
         .optional()?
         .ok_or(Preparing)?;
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
-    db.execute(
-        "UPDATE queue_state SET selected=selected+1,last_kind=?1 WHERE singleton=1",
-        [kind],
-    )?;
+    if entry.affects_kind_order {
+        db.execute(
+            "UPDATE queue_state SET selected=selected+1,last_kind=?1 WHERE singleton=1",
+            [kind],
+        )?;
+    } else {
+        db.execute(
+            "UPDATE queue_state SET selected=selected+1 WHERE singleton=1",
+            [],
+        )?;
+    }
     Ok(Selected {
         work,
         card: card.to_owned(),
@@ -385,6 +407,7 @@ pub(crate) fn select_tactic(
                     kind: "tactic".to_owned(),
                     availability: row.get(1)?,
                     schedule: row.get(2)?,
+                    affects_kind_order: due.is_some(),
                     balance: None,
                     pending_after: None,
                     pending_accepted_at: None,
@@ -423,13 +446,19 @@ pub(crate) fn tactic_holds_need_release(db: &Connection, day: &str) -> Result<bo
 
 /// The day worker refreshes only the Queue projection, in bounded writes.
 pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
-    db.execute(
+    let released = db.execute(
         "UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id IN (
             SELECT card_id FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
             WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT 32
         )",
         [day],
     )?;
+    if released != 0 {
+        db.execute(
+            "UPDATE daily_clock SET personal_tactics=personal_tactics+1 WHERE singleton=1",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -457,6 +486,7 @@ fn issue_pass_member(
         kind: "opening".to_owned(),
         availability: member.availability,
         schedule: member.schedule,
+        affects_kind_order: true,
         balance: None,
         pending_after: member.pending_after,
         pending_accepted_at: member.pending_accepted_at,
@@ -1031,7 +1061,7 @@ mod tests {
                     [],
                     |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
                 )?,
-                (selected_game, selected_game)
+                (selected_game, false)
             );
             tx.rollback()?;
             Ok::<_, anyhow::Error>(selection_steps)
@@ -1046,7 +1076,7 @@ mod tests {
             )
         };
         let game = |db: &mut Connection| {
-            measure(db, TacticSource::Games, TacticSource::Captured, "game", 8)
+            measure(db, TacticSource::Games, TacticSource::Captured, "game", 4)
         };
 
         let small = [capture(&mut db)?, game(&mut db)?];

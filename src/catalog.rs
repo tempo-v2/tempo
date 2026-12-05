@@ -1387,7 +1387,22 @@ pub fn apply_authored_tactic(
     plan: &TacticPlan,
     source_url: Option<&str>,
 ) -> Result<Tactic> {
-    let id = apply_tactic(db, plan)?;
+    apply_authored_tactic_intake(db, plan, source_url, AuthoredTacticIntake::Import)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AuthoredTacticIntake {
+    Import,
+    Capture,
+}
+
+pub(crate) fn apply_authored_tactic_intake(
+    db: &rusqlite::Transaction<'_>,
+    plan: &TacticPlan,
+    source_url: Option<&str>,
+    intake: AuthoredTacticIntake,
+) -> Result<Tactic> {
+    let id = apply_tactic_intake(db, plan, intake)?;
     let saved = authored_tactic_revision(db, &id)?.ok_or(AuthoredTacticConflict)?;
     ensure!(!saved.retired, RetiredTactic);
     ensure!(plan.matches_authored(&saved)?, AuthoredTacticConflict);
@@ -1649,6 +1664,14 @@ pub fn prepare_tactic(input: TacticInput<'_>) -> Result<TacticPlan> {
 }
 
 pub fn apply_tactic(db: &Connection, plan: &TacticPlan) -> Result<String> {
+    apply_tactic_intake(db, plan, AuthoredTacticIntake::Import)
+}
+
+fn apply_tactic_intake(
+    db: &Connection,
+    plan: &TacticPlan,
+    intake: AuthoredTacticIntake,
+) -> Result<String> {
     let (game, ply, played) = plan
         .source
         .as_ref()
@@ -1659,9 +1682,13 @@ pub fn apply_tactic(db: &Connection, plan: &TacticPlan) -> Result<String> {
         "INSERT OR IGNORE INTO tactics(id,name,route,game_id,game_ply) VALUES (?1,?2,?3,?4,?5)",
         params![plan.id, plan.name, plan.route, game, ply],
     )?;
+    let (capture_column, capture_value) = match intake {
+        AuthoredTacticIntake::Import => ("", ""),
+        AuthoredTacticIntake::Capture => (",tactic_captured", ",1"),
+    };
     db.execute(
-        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,played_move,source_game_id,source_ply)
-         VALUES (?1,'tactic',?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO NOTHING",
+        &format!("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,played_move,source_game_id,source_ply{capture_column})
+         VALUES (?1,'tactic',?2,?3,?4,?5,?6,?7,?8,?9{capture_value}) ON CONFLICT(id) DO NOTHING"),
         params![
             plan.id,
             plan.name,

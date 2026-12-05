@@ -103,7 +103,20 @@ impl Prepared {
     }
 
     pub fn publish(&self, db: &rusqlite::Transaction<'_>) -> Result<catalog::Tactic> {
-        let puzzle = catalog::apply_authored_tactic(db, &self.plan, self.source_url.as_deref())?;
+        self.publish_intake(db, catalog::AuthoredTacticIntake::Import)
+    }
+
+    pub(crate) fn publish_intake(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        intake: catalog::AuthoredTacticIntake,
+    ) -> Result<catalog::Tactic> {
+        let puzzle = catalog::apply_authored_tactic_intake(
+            db,
+            &self.plan,
+            self.source_url.as_deref(),
+            intake,
+        )?;
         db.execute(
             "INSERT INTO tactic_import_provenance(card_id,decision_id,decision) VALUES (?1,?2,?3)
              ON CONFLICT(card_id,decision_id) DO NOTHING",

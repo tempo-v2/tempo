@@ -373,7 +373,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       case "/api/study/next":
         nextRequests.push(JSON.parse(options.body));
         return Response.json({ ...card, attempt: 22 });
-      case "/api/study/counts": return Response.json({ dataset, day, reviews: 1, new: 0, preparing: false, opening_order: "standard" });
+      case "/api/study/counts": return Response.json({ dataset, day, reviews: 1, new: 0, immediate: 2, preparing: false, opening_order: "standard" });
       case "/api/study/card-action": {
         const command = JSON.parse(options.body);
         if (command.action.kind === "bury") {
@@ -422,6 +422,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       return game;
     }
     await showStudy();
+    assert.match(document.querySelector(".study-queue-summary").textContent,
+      /0 new · 1 review\s*· 2 captured or game puzzles due/);
     assert.equal(analysis(), undefined, "blind Study has no outbound analysis link");
     assert.ok(button("Edit"), "editor availability comes from the issued card");
     assert.equal(titles.length, 0, "blind Study does not request a tactic title");
