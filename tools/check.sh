@@ -21,6 +21,7 @@ case "${1:-develop}" in
     }
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary queue_store::tests::tactic_source_selection_uses_only_addressed_queue_capabilities
+    check_boundary db::interactive::opening_authoring::tests::catalog_restore_has_no_direct_queue_access_and_save_reconciles_exact_work
     check_boundary chess::mates::tests::shortest_distance_and_all_roots_are_proved
     check_boundary game_pipeline::tests::mates_from_real_import_deduplicate_and_issue_every_shortest_branch
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two

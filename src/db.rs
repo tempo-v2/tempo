@@ -309,6 +309,7 @@ impl Database {
         }
         if version >= 68 {
             db.execute_batch(include_str!("fork_capture_precedence.sql"))?;
+            db.execute_batch(include_str!("tactic_backlog_projection.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -655,6 +656,7 @@ impl Database {
 
 fn upgrade_fork_capture_precedence(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("fork_capture_precedence.sql"))?;
+    tx.execute_batch(include_str!("tactic_backlog_projection.sql"))?;
     let mut pending = tx.prepare(
         "SELECT r.card FROM fork_payoff_recheck r
          JOIN active_cards c ON c.id=r.card
@@ -1029,10 +1031,59 @@ mod tests {
             },
         )?;
         assert_eq!(
-            (archived.0.as_str(), archived.1.as_str(), archived.2.as_str()),
+            (
+                archived.0.as_str(),
+                archived.1.as_str(),
+                archived.2.as_str()
+            ),
             ("2", "published", roots),
         );
         assert_eq!(learning_snapshot(&db, &card)?.unwrap().due_at, 900);
+        let old = crate::tactic_worker_protocol::Work {
+            kind: crate::tactic_worker_protocol::FindingKind::Fork,
+            game: "game".into(),
+            ply: 0,
+            token: chess::id(&[
+                &dataset(&db)?,
+                "game",
+                "0",
+                "1",
+                "1",
+                fen,
+                &chess::position_id(&board),
+                roots,
+                "fork",
+                "scored-payoff-v1",
+                "retained",
+                "2",
+            ]),
+            fen: fen.into(),
+            depth: crate::tactic_qualification::DEPTH,
+        };
+        let submit = |work| {
+            crate::capture_publication::prepare_submission(
+                &db,
+                work,
+                &crate::tactic_qualification::Evidence::Terminal,
+                &[],
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+        };
+        let before = db.total_changes();
+        assert!(matches!(
+            submit(&old)?,
+            Some(crate::capture_publication::PreparedMaterial::Committed(outcome)) if outcome == "published"
+        ));
+        let mut stale = old;
+        stale.token.push('0');
+        assert!(
+            submit(&stale)
+                .err()
+                .expect("Unaccepted token must be stale")
+                .is::<crate::capture_publication::StaleWork>()
+        );
+        assert_eq!(db.total_changes(), before);
+
         Ok(())
     }
 
