@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const LIMIT: usize = 64 * 1024;
 pub const ENGINE_REQUEST_BYTES: usize = 1024;
 pub const ENGINE_BUSY_FRAME: &[u8] = br#"{"status":"busy"}"#;
-pub const FORK_COMPARISON_DEPTH: u8 = 18;
+pub const FORK_COMPARISON_DEPTH: u8 = 14;
 pub const TACTIC_FOLLOWUP_LIMIT: usize = 3;
 pub const QUICK_MIN_DEPTH: u8 = 6;
 pub const QUICK_MAX_DEPTH: u8 = 12;
