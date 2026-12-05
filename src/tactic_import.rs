@@ -1,4 +1,4 @@
-//! Authored puzzle intake. Source links select import defaults and are catalog metadata.
+//! Authored puzzle intake and verification of the solver start.
 use crate::{catalog, chess, opening_engine, tactic_worker_protocol as wire};
 use anyhow::{Context, Result, ensure};
 use pgn_reader::{SanPlus, shakmaty::Position};
@@ -36,6 +36,12 @@ pub struct PreviewInput {
     pub include_starts: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupDefault {
+    MainLineParity,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Input {
     #[serde(flatten)]
@@ -43,6 +49,8 @@ pub struct Input {
     pub name: Option<String>,
     pub format: Option<Format>,
     pub first_move_is_setup: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_default: Option<SetupDefault>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +64,7 @@ pub struct StartOptions {
     #[serde(flatten)]
     options: Options,
     starts: Vec<PreviewStart>,
+    inferred_setup: bool,
 }
 
 #[derive(Serialize)]
@@ -215,6 +224,7 @@ pub struct Parsed {
     explicit_setup: Option<bool>,
     selected: Option<bool>,
     link_default: bool,
+    inferred_setup: Option<bool>,
     source_route: chess::Route,
     branches: Vec<chess::Route>,
     h0: Interpretation,
@@ -330,7 +340,16 @@ pub fn start_options(input: &OptionsInput, deadline: std::time::Instant) -> Resu
             setup_san,
         });
     }
-    Ok(StartOptions { options, starts })
+    Ok(StartOptions {
+        options,
+        starts,
+        inferred_setup: setup_from_main_line(&puzzle.main),
+    })
+}
+
+fn setup_from_main_line(main: &chess::Route) -> bool {
+    // Legal plies alternate. A complete solution normally ends on the solver's move.
+    main.moves.len().is_multiple_of(2)
 }
 
 pub fn ensure_pgn_size(pgn: &str) -> Result<()> {
@@ -412,12 +431,20 @@ pub fn parse(input: Input, legacy: bool) -> Result<Parsed> {
     let apply_format = legacy
         || (!requires_solver_choice
             && (input.format.is_some() || !matches!(detected.format, Format::GenericPgn)));
+    let inferred_setup = match (legacy, input.first_move_is_setup, input.setup_default) {
+        (false, None, Some(SetupDefault::MainLineParity)) => {
+            Some(setup_from_main_line(&puzzle.main))
+        }
+        _ => None,
+    };
     let selected = input
         .first_move_is_setup
+        .or(inferred_setup)
         .or_else(|| apply_format.then(|| format.first_move_is_setup()));
     // A PGN backlink can be retained on an already trimmed export. Use the
     // detected convention as a proposal unless the score evidence separates it.
     let link_default = !legacy
+        && inferred_setup.is_none()
         && input.first_move_is_setup.is_none()
         && input.format.is_none()
         && !matches!(detected.format, Format::GenericPgn);
@@ -461,6 +488,7 @@ pub fn parse(input: Input, legacy: bool) -> Result<Parsed> {
         explicit_setup: input.first_move_is_setup,
         selected,
         link_default,
+        inferred_setup,
         source_route: puzzle.main,
         branches: puzzle.variations,
         h0,
@@ -709,7 +737,7 @@ impl Parsed {
         let setup = match self.selected {
             Some(setup)
                 if near(setup)
-                    && (!self.link_default
+                    && (!(self.link_default || self.inferred_setup.is_some())
                         || self.candidate(!setup).is_none()
                         || losing(!setup)) =>
             {
@@ -773,10 +801,7 @@ impl Parsed {
             .expect("verified interpretation");
         let plan = prepare_catalog(&self.name, &start.route, &start.answers)?;
         let selected_start = start.start.clone();
-        Prepared::new(
-            plan,
-            self.detected.source_url,
-            json!({
+        let mut decision = json!({
                 "verdict": Verdict::Verified, "policy": POLICY,
                 "original_route": self.source_route, "original_branches": self.branches,
                 "detected_format": self.detected.format, "explicit_format": self.explicit_format,
@@ -786,9 +811,12 @@ impl Parsed {
                 "whole_route_legal": true, "solver_start_verified": true,
                 "whole_solution_engine_checked": false,
                 "start": selected_start, "evidence": verified.evidence
-            }),
-            capture_request,
-        )
+        });
+        if let Some(setup) = self.inferred_setup {
+            decision["setup_default"] = json!(SetupDefault::MainLineParity);
+            decision["inferred_setup"] = json!(setup);
+        }
+        Prepared::new(plan, self.detected.source_url, decision, capture_request)
     }
 }
 
@@ -939,6 +967,7 @@ pub async fn audit_route(
         explicit_setup: None,
         selected: None,
         link_default: false,
+        inferred_setup: None,
         source_route: route.clone(),
         branches: vec![],
         h0,
@@ -1026,6 +1055,7 @@ mod tests {
             name: Some("Exercise".into()),
             format: None,
             first_move_is_setup: choice,
+            setup_default: None,
         }
     }
 
@@ -1144,7 +1174,11 @@ mod tests {
         parsed.validate_selected()?;
         assert_eq!(parsed.h0.start.move_uci, "f3e5");
         assert!(!parsed.h0.solver_mated);
-        let ordinary = parse(input("1. e4 e5 *", Some(false)), false)?;
+        let mut overridden = input("1. e4 e5 *", Some(false));
+        overridden.setup_default = Some(SetupDefault::MainLineParity);
+        let ordinary = parse(overridden, false)?;
+        assert_eq!(ordinary.selected, Some(false));
+        assert_eq!(ordinary.inferred_setup, None);
         ordinary.validate_selected()?;
         assert_eq!(ordinary.h0.route.moves.last().unwrap(), "e7e5");
         Ok(())
