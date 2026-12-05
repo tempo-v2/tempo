@@ -750,7 +750,10 @@ fn seed_claimed(tx: rusqlite::Transaction<'_>) -> Result<bool> {
 /// background seed having reached it. No other card or daily allowance is read.
 fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
     let kind = db
-        .prepare_cached("SELECT kind FROM cards WHERE id=?1")?
+        .prepare_cached(
+            "SELECT kind FROM cards WHERE id=?1
+             AND NOT EXISTS(SELECT 1 FROM prepared_queue WHERE card_id=?1)",
+        )?
         .query_row([card], |row| row.get::<_, String>(0))
         .optional()?;
     let (columns, due, rank, extras, joins) = match kind.as_deref() {
