@@ -697,7 +697,7 @@ fn publish(
     let learner_mate = matches!(prepared, Some(PreparedMaterial::MateTakesPrecedence));
     let mate_precedence = !held
         && (learner_mate
-            || (work.kind == FindingKind::Capture && retained_fork_reports_mate(tx, work)?)
+            || (work.kind == FindingKind::Capture && fork_reports_mate(tx, &work.game, work.ply)?)
             || saved_qualification(
                 tx,
                 match work.kind {
@@ -850,9 +850,16 @@ fn publish(
         }
     } else {
         tx.execute(
-            "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL,verified_move=?5
-             WHERE game_id=?1 AND ply=?2",
-            params![work.game, work.ply, outcome, encoded, verified_move],
+            "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL,verified_move=?5,
+                                      learner_mate=?6 WHERE game_id=?1 AND ply=?2",
+            params![
+                work.game,
+                work.ply,
+                outcome,
+                encoded,
+                verified_move,
+                learner_mate
+            ],
         )?;
         if let Some(movement) = better_capture(&board, &candidate.played, decision)? {
             store_better_capture(tx, &work.game, work.ply, movement)?;
@@ -937,10 +944,11 @@ fn finish_fork_recheck(
     Ok(outcome)
 }
 
-fn retained_fork_reports_mate(db: &Connection, work: &Work) -> Result<bool> {
+fn fork_reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM fork_payoff_recheck WHERE game_id=?1 AND ply=?2 AND learner_mate=1)",
-        params![work.game, work.ply],
+        "SELECT EXISTS(SELECT 1 FROM fork_findings WHERE game_id=?1 AND ply=?2 AND learner_mate=1)
+             OR EXISTS(SELECT 1 FROM fork_payoff_recheck WHERE game_id=?1 AND ply=?2 AND learner_mate=1)",
+        params![game, ply],
         |row| row.get(0),
     )?)
 }
@@ -1200,10 +1208,11 @@ fn settle_capture_material_audit(
     let saved = |kind| saved_qualification(tx, kind, game, ply, &card.fen, &card.played, &board);
     let capture = saved(FindingKind::Capture)?;
     let fork = saved(FindingKind::Fork)?;
-    if [&capture, &fork]
-        .into_iter()
-        .flatten()
-        .any(|(evidence, _)| scores_report_mate(&board, evidence))
+    if fork_reports_mate(tx, game, ply)?
+        || [&capture, &fork]
+            .into_iter()
+            .flatten()
+            .any(|(evidence, _)| scores_report_mate(&board, evidence))
     {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
@@ -2758,6 +2767,74 @@ mod tests {
             "kept"
         );
         assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn deep_fork_mate_blocks_material_in_either_commit_order() -> Result<()> {
+        const FEN: &str = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+        for capture_first in [false, true] {
+            let folder = tempfile::tempdir()?;
+            let mut db = Database::init(&folder.path().join("db"))?;
+            let pgn = format!(
+                "[White \"Opponent\"]\n[Black \"Learner\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n15... Re6 1/2-1/2"
+            );
+            let game =
+                games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+            games::accept_game(&db, &game)?;
+            let board = chess::position(FEN)?;
+            let game = game.game.id;
+            let position = chess::position_id(&board);
+            db.execute(
+                "INSERT INTO missed_captures VALUES (?1,0,?2,'e8e6',json_array('d8d4'),?3,1)",
+                params![game, position, FEN],
+            )?;
+            db.execute(
+                "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+                 VALUES(?1,0,1,?2,'e8e6',?3,?4)",
+                params![game, position, FEN,
+                    serde_json::to_string(&chess::forks::roots(&board, test_deadline())?)?],
+            )?;
+            let capture = candidate(&db, FindingKind::Capture, &game, 0)?
+                .unwrap()
+                .work;
+            let fork = candidate(&db, FindingKind::Fork, &game, 0)?.unwrap().work;
+            let material = fixture_evidence(&capture, "d8d4")?;
+            let shallow = fixture_evidence(&fork, "d8h4")?;
+            let deep = ScoredPosition {
+                fen: FEN.into(),
+                evidence: json!({
+                    "status":"evaluated", "engine":"fixture", "depth":FORK_COMPARISON_DEPTH,
+                    "lines":[
+                        {"first_move":"d8h4", "score":{"kind":"mate", "winner":"black","moves":4}},
+                        {"first_move":"d8d4", "score":{"kind":"centipawns","white":500}}
+                    ]
+                }),
+            };
+            let prepared = prepare_submission(&db, &fork, &shallow, &[deep], test_deadline())?;
+            assert!(matches!(
+                prepared,
+                Some(PreparedMaterial::MateTakesPrecedence)
+            ));
+            if capture_first {
+                assert_eq!(
+                    submit(&mut db, &capture, &material, test_deadline())?,
+                    "published"
+                );
+            }
+            assert_eq!(
+                submit_prepared(&mut db, &fork, &shallow, prepared, test_deadline())?,
+                "best_outside_candidates"
+            );
+            if !capture_first {
+                assert_eq!(
+                    submit(&mut db, &capture, &material, test_deadline())?,
+                    "best_outside_candidates"
+                );
+            }
+            assert!(catalog::tactics(&db, "")?.is_empty());
+            assert!(fork_reports_mate(&db, &game, 0)?);
+        }
         Ok(())
     }
 

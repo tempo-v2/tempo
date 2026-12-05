@@ -61,6 +61,7 @@ case "${1:-develop}" in
     check_boundary db::interactive::tactic_feedback::tests::accepted_misses_disclose_only_saved_scores
     check_boundary capture_publication::tests::pictured_forks_publish_only_the_best_root_with_its_payoff
     check_boundary capture_publication::tests::game_fork_gate_prefers_the_safe_capture_played_in_the_game
+    check_boundary capture_publication::tests::deep_fork_mate_blocks_material_in_either_commit_order
     check_boundary db::tests::schema_67_holds_published_fork_without_changing_its_saved_content
     check_boundary capture_publication::tests::retained_unproved_fork_withdraws_only_future_study_work
     check_boundary capture_publication::tests::unproved_fork_commits_a_verified_game_finding_without_publication

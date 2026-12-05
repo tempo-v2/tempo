@@ -1,3 +1,7 @@
+-- The accepted mate fact must survive either material submission order.
+ALTER TABLE fork_findings ADD COLUMN learner_mate INTEGER NOT NULL DEFAULT 0
+    CHECK(learner_mate IN (0,1));
+
 -- Resolve accepted pre-cutover deliveries without reviving their worker path.
 CREATE TABLE retained_fork_precedence_verdicts (
     game_id TEXT NOT NULL,
