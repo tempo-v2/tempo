@@ -236,6 +236,7 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
   .study-main .board-shell {
     --coordinate-space: 1.5rem;
     width: min(100%, max(6rem, calc(100svh - 13rem)),
+      max(12rem, calc(var(--study-board-space, 100svh) - var(--coordinate-space))),
       max(6rem, calc(var(--study-board-form-space, 100svh) - var(--coordinate-space))));
     margin-inline: auto;
     padding-inline-start: .25rem;

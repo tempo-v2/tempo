@@ -56,3 +56,8 @@ and provisioning.
 Managed qualification verifies the sealed package, rehearses a
 migration from the currently installed database, compares retained data
 and confirms clean stop. Archived replay suites are retired.
+
+For active Study, keep all 64 squares and both coordinate labels visible
+together on entry and after the heading changes. On short screens, fit the
+board to the available height or align it into view when the heading consumes
+that space. Let users scroll to navigation and details.
