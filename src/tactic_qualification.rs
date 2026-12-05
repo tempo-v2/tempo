@@ -47,52 +47,13 @@ pub fn qualify<'a>(
     candidates: &[String],
     evidence: &'a Evidence,
 ) -> Result<Decision<'a>> {
-    let legal = chess::legal(board).into_iter().collect::<HashSet<_>>();
-    let Evidence::Evaluated {
-        engine,
-        depth,
-        lines,
-    } = evidence
-    else {
-        anyhow::bail!("No complete tactic evaluation")
-    };
-    ensure!(
-        *depth == DEPTH && !engine.is_empty() && engine.len() <= 128,
-        "Unexpected tactic evaluation identity"
-    );
-    ensure!(
-        lines
-            .iter()
-            .all(|root| !matches!(root.score, Score::Mate { moves: 0, .. })),
-        "Invalid mate score"
-    );
-    let scored = lines
-        .iter()
-        .map(|line| &line.first_move)
-        .collect::<HashSet<_>>();
-    ensure!(
-        scored.len() == lines.len()
-            && scored.len() == legal.len()
-            && scored.iter().all(|root| legal.contains(*root)),
-        "Incomplete tactic root coverage"
-    );
+    let legal = chess::legal(board);
+    let lines = validated_roots(board, &legal, DEPTH, evidence)?;
     ensure!(
         !candidates.is_empty() && candidates.iter().all(|root| legal.contains(root)),
         "Invalid tactic candidate set"
     );
-    let side = match board.turn() {
-        Color::White => Side::White,
-        Color::Black => Side::Black,
-    };
-    let best = lines
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("No legal tactic roots"))?;
-    ensure!(
-        lines.windows(2).all(
-            |pair| pair[0].score.order(side).cmp(&pair[1].score.order(side)) != Ordering::Less
-        ),
-        "Tactic roots are out of order"
-    );
+    let best = &lines[0];
     if lines
         .iter()
         .skip(1)
@@ -104,6 +65,65 @@ pub fn qualify<'a>(
         return Ok(Decision::BestOutsideCandidates(&best.first_move));
     }
     Ok(Decision::Unique(&best.first_move))
+}
+
+/// Validate an exact common-depth frame, including coverage and mover-relative order.
+pub(crate) fn validated_roots<'a>(
+    board: &Chess,
+    expected: &[String],
+    expected_depth: u8,
+    evidence: &'a Evidence,
+) -> Result<&'a [Root]> {
+    let legal: HashSet<_> = expected.iter().map(String::as_str).collect();
+    let Evidence::Evaluated {
+        engine,
+        depth,
+        lines,
+    } = evidence
+    else {
+        anyhow::bail!("No complete tactic evaluation")
+    };
+    ensure!(
+        *depth == expected_depth && !engine.is_empty() && engine.len() <= 128,
+        "Unexpected tactic evaluation identity"
+    );
+    ensure!(
+        lines
+            .iter()
+            .all(|root| !matches!(root.score, Score::Mate { moves: 0, .. })),
+        "Invalid mate score"
+    );
+    let scored = lines
+        .iter()
+        .map(|line| line.first_move.as_str())
+        .collect::<HashSet<_>>();
+    ensure!(
+        scored.len() == lines.len()
+            && scored.len() == legal.len()
+            && scored.iter().all(|root| legal.contains(*root)),
+        "Incomplete tactic root coverage"
+    );
+    let side = match board.turn() {
+        Color::White => Side::White,
+        Color::Black => Side::Black,
+    };
+    ensure!(!lines.is_empty(), "No legal tactic roots");
+    ensure!(
+        lines.windows(2).all(
+            |pair| pair[0].score.order(side).cmp(&pair[1].score.order(side)) != Ordering::Less
+        ),
+        "Tactic roots are out of order"
+    );
+    Ok(lines)
+}
+
+pub(crate) fn leads_by_clear_margin(lines: &[Root], movement: &str) -> bool {
+    lines.first().is_some_and(|best| {
+        best.first_move == movement
+            && lines[1..]
+                .iter()
+                .all(|other| !best.score.equivalent_to(other.score))
+    })
 }
 
 #[cfg(test)]

@@ -756,24 +756,27 @@ pub fn missed_captures(board: &Chess, played: Move) -> Vec<String> {
     board
         .legal_moves()
         .into_iter()
-        .filter_map(|m| {
-            let victim = m.capture().filter(|&role| value(role) >= 3)?;
-            let mut after = board.clone();
-            after.play_unchecked(m);
-            let gives_back = after.legal_moves().into_iter().any(|reply| {
-                if reply
-                    .capture()
-                    .is_some_and(|role| reply.to() == m.to() || value(role) >= value(victim))
-                {
-                    return true;
-                }
-                let mut response = after.clone();
-                response.play_unchecked(reply);
-                response.is_checkmate()
-            });
-            (!gives_back).then(|| uci(m))
-        })
+        .filter_map(|m| clean_piece_capture(board, m).then(|| uci(m)))
         .collect()
+}
+
+fn clean_piece_capture(board: &Chess, movement: Move) -> bool {
+    let Some(victim) = movement.capture().filter(|&role| value(role) >= 3) else {
+        return false;
+    };
+    let mut after = board.clone();
+    after.play_unchecked(movement);
+    !after.legal_moves().into_iter().any(|reply| {
+        if reply
+            .capture()
+            .is_some_and(|role| reply.to() == movement.to() || value(role) >= value(victim))
+        {
+            return true;
+        }
+        let mut response = after.clone();
+        response.play_unchecked(reply);
+        response.is_checkmate()
+    })
 }
 
 #[cfg(test)]

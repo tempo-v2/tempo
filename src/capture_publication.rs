@@ -6,7 +6,9 @@ use crate::{
     game_mates, game_tactic_feedback, games, queue_store,
     scanner::{CaptureFinding, Detector},
     tactic_qualification::{self, Decision, Evidence},
-    tactic_worker_protocol::{Failure, FindingKind, ScoredPosition, Work},
+    tactic_worker_protocol::{
+        FORK_COMPARISON_DEPTH, Failure, FindingKind, ScoredPosition, TACTIC_FOLLOWUP_LIMIT, Work,
+    },
     writer::Unavailable,
 };
 use anyhow::{Result, ensure};
@@ -124,7 +126,13 @@ fn candidate_at(
             let forks: Vec<chess::forks::ForkRoot> = serde_json::from_str(&payload)?;
             let roots = forks.iter().map(|root| root.movement.clone()).collect();
             let mut identity = identity.to_vec();
-            identity.extend(["fork", "scored-payoff-v1"]);
+            let policy =
+                if db.pragma_query_value(None, "user_version", |row| row.get::<_, u8>(0))? >= 68 {
+                    "scored-payoff-v2"
+                } else {
+                    "scored-payoff-v1"
+                };
+            identity.extend(["fork", policy]);
             if let Some((_, version, _, _)) = &retained {
                 identity.extend(["retained", version]);
             }
@@ -285,6 +293,7 @@ pub(crate) enum PreparedMaterial {
     MateTakesPrecedence,
     HangingPieceTakesPrecedence,
     NeedPosition(String),
+    NeedForkComparison(Vec<String>),
     Unproved,
     Lesson {
         solution: PublishedExercise,
@@ -336,6 +345,56 @@ fn retained_fork_verdict(db: &Connection, work: &Work) -> Result<Option<String>>
     Ok((work.token == token).then_some(outcome))
 }
 
+fn pre_precedence_fork_verdict(db: &Connection, work: &Work) -> Result<Option<String>> {
+    if work.kind != FindingKind::Fork
+        || work.depth != tactic_qualification::DEPTH
+        || db.pragma_query_value(None, "user_version", |row| row.get::<_, u8>(0))? < 68
+    {
+        return Ok(None);
+    }
+    let record = db
+        .query_row(
+            "SELECT dataset,detector_version,position_id,played_move,roots,recheck_version,outcome
+         FROM retained_fork_precedence_verdicts
+         WHERE game_id=?1 AND ply=?2 AND fen=?3 AND dataset=(SELECT dataset FROM metadata)",
+            params![work.game, work.ply, work.fen],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((dataset, detector, position, played, roots, version, outcome)) = record else {
+        return Ok(None);
+    };
+    let detector = detector.to_string();
+    let ply = work.ply.to_string();
+    let mut identity = vec![
+        dataset.as_str(),
+        &work.game,
+        &ply,
+        &detector,
+        "1",
+        &work.fen,
+        &position,
+        &played,
+        &roots,
+        "fork",
+        "scored-payoff-v1",
+    ];
+    if let Some(version) = &version {
+        identity.extend(["retained", version]);
+    }
+    Ok((work.token == chess::id(&identity)).then_some(outcome))
+}
+
 pub(crate) fn prepare_submission(
     db: &Connection,
     work: &Work,
@@ -347,6 +406,13 @@ pub(crate) fn prepare_submission(
     if let Some(outcome) = retained_fork_verdict(db, work)? {
         return Ok(Some(PreparedMaterial::Committed(outcome)));
     }
+    if let Some(outcome) = pre_precedence_fork_verdict(db, work)? {
+        return Ok(Some(PreparedMaterial::Committed(outcome)));
+    }
+    ensure!(
+        followups.len() <= TACTIC_FOLLOWUP_LIMIT,
+        InvalidEvidence(anyhow::anyhow!("Too many tactic follow-up frames"))
+    );
     let candidate = addressed(db, work)?;
     if let Some(outcome) = candidate.result {
         return Ok(Some(PreparedMaterial::Committed(outcome)));
@@ -354,7 +420,7 @@ pub(crate) fn prepare_submission(
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
         .map_err(InvalidEvidence)?;
-    let Evidence::Evaluated { lines, .. } = evidence else {
+    let Evidence::Evaluated { engine, lines, .. } = evidence else {
         unreachable!()
     };
     if game_mates::scored_mate(&board, lines)
@@ -392,6 +458,25 @@ pub(crate) fn prepare_submission(
         .find(|root| root.movement == best)
         .ok_or_else(|| anyhow::anyhow!("Qualified fork is absent from the detector result"))?;
     let targets = chess::forks::verified_targets(&board, root)?;
+    let mut comparisons =
+        chess::forks::direct_captures(&board, root, deadline).map_err(|_| Unavailable)?;
+    let followups = if comparisons.is_empty() {
+        followups
+    } else {
+        comparisons.insert(0, best.to_owned());
+        let Some((frame, remaining)) = followups.split_first() else {
+            return Ok(Some(PreparedMaterial::NeedForkComparison(comparisons)));
+        };
+        let lines = validated_fork_comparison(&board, work, engine, &comparisons, frame)
+            .map_err(InvalidEvidence)?;
+        if game_mates::scored_mate(&board, &lines) {
+            return Ok(Some(PreparedMaterial::MateTakesPrecedence));
+        }
+        if !tactic_qualification::leads_by_clear_margin(&lines, best) {
+            return Ok(Some(PreparedMaterial::Unproved));
+        }
+        remaining
+    };
     let proof = scored_fork(&board, root, followups, deadline)?;
     ensure!(Instant::now() < deadline, Unavailable);
     let payoff = match proof {
@@ -401,10 +486,30 @@ pub(crate) fn prepare_submission(
     };
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     Ok(Some(PreparedMaterial::Lesson {
-        solution: fork_exercise(&card, &board, payoff, "3")?,
+        solution: fork_exercise(&card, &board, payoff, "4")?,
         label: root.piece.label(),
         targets,
     }))
+}
+
+fn validated_fork_comparison(
+    board: &Chess,
+    work: &Work,
+    engine: &str,
+    comparisons: &[String],
+    frame: &ScoredPosition,
+) -> Result<Vec<tactic_qualification::Root>> {
+    ensure!(frame.fen == work.fen, "Fork comparison position changed");
+    let evidence: Evidence = serde_json::from_value(frame.evidence.clone())?;
+    ensure!(
+        matches!(&evidence, Evidence::Evaluated { engine: compared, .. } if compared == engine),
+        "Fork comparison engine changed"
+    );
+    tactic_qualification::validated_roots(board, comparisons, FORK_COMPARISON_DEPTH, &evidence)?;
+    let Evidence::Evaluated { lines, .. } = evidence else {
+        unreachable!("A validated comparison is an evaluated frame");
+    };
+    Ok(lines)
 }
 
 enum ScoredFork {
@@ -496,10 +601,25 @@ pub fn submit(
     deadline: Instant,
 ) -> Result<String> {
     let mut followups = Vec::new();
+    let mut payoff_frames = 0;
     let prepared = loop {
         let prepared = prepare_submission(db, work, evidence, &followups, deadline)?;
-        let Some(PreparedMaterial::NeedPosition(fen)) = prepared else {
-            break prepared;
+        let fen = match prepared {
+            Some(PreparedMaterial::NeedPosition(fen)) => fen,
+            Some(PreparedMaterial::NeedForkComparison(roots)) => {
+                let mut comparison = work.clone();
+                comparison.depth = FORK_COMPARISON_DEPTH;
+                let mut evidence = test_support::fixture_evidence(&comparison, &roots[0])?;
+                if let Evidence::Evaluated { lines, .. } = &mut evidence {
+                    lines.retain(|line| roots.contains(&line.first_move));
+                }
+                followups.push(ScoredPosition {
+                    fen: work.fen.clone(),
+                    evidence: serde_json::to_value(evidence)?,
+                });
+                continue;
+            }
+            _ => break prepared,
         };
         let candidate = addressed(db, work)?;
         let root_board = chess::position(&work.fen)?;
@@ -513,11 +633,12 @@ pub fn submit(
                 fork_lesson("fixture", &root_board, &candidate.forks, best, deadline)?;
             (label, lesson.route().clone(), targets)
         };
-        let best = &route.moves[2 + 2 * followups.len()];
+        let best = &route.moves[2 + 2 * payoff_frames];
         let mut position = work.clone();
         position.fen = fen.clone();
         let evidence = serde_json::to_value(test_support::fixture_evidence(&position, best)?)?;
         followups.push(ScoredPosition { fen, evidence });
+        payoff_frames += 1;
     };
     submit_prepared(db, work, evidence, prepared, deadline)
 }
@@ -576,7 +697,7 @@ fn publish(
     let learner_mate = matches!(prepared, Some(PreparedMaterial::MateTakesPrecedence));
     let mate_precedence = !held
         && (learner_mate
-            || (work.kind == FindingKind::Capture && retained_fork_reports_mate(tx, work)?)
+            || (work.kind == FindingKind::Capture && fork_reports_mate(tx, &work.game, work.ply)?)
             || saved_qualification(
                 tx,
                 match work.kind {
@@ -653,7 +774,8 @@ fn publish(
                                 | PreparedMaterial::HangingPieceTakesPrecedence => "kept",
                                 PreparedMaterial::MateTakesPrecedence => unreachable!(),
                                 PreparedMaterial::Committed(_)
-                                | PreparedMaterial::NeedPosition(_) => {
+                                | PreparedMaterial::NeedPosition(_)
+                                | PreparedMaterial::NeedForkComparison(_) => {
                                     return Err(StaleWork.into());
                                 }
                                 PreparedMaterial::Lesson {
@@ -728,9 +850,16 @@ fn publish(
         }
     } else {
         tx.execute(
-            "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL,verified_move=?5
-             WHERE game_id=?1 AND ply=?2",
-            params![work.game, work.ply, outcome, encoded, verified_move],
+            "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL,verified_move=?5,
+                                      learner_mate=?6 WHERE game_id=?1 AND ply=?2",
+            params![
+                work.game,
+                work.ply,
+                outcome,
+                encoded,
+                verified_move,
+                learner_mate
+            ],
         )?;
         if let Some(movement) = better_capture(&board, &candidate.played, decision)? {
             store_better_capture(tx, &work.game, work.ply, movement)?;
@@ -793,7 +922,11 @@ fn finish_fork_recheck(
                 "kept"
             }
         }
-        Some(PreparedMaterial::Committed(_) | PreparedMaterial::NeedPosition(_)) => {
+        Some(
+            PreparedMaterial::Committed(_)
+            | PreparedMaterial::NeedPosition(_)
+            | PreparedMaterial::NeedForkComparison(_),
+        ) => {
             return Err(StaleWork.into());
         }
         Some(
@@ -811,10 +944,11 @@ fn finish_fork_recheck(
     Ok(outcome)
 }
 
-fn retained_fork_reports_mate(db: &Connection, work: &Work) -> Result<bool> {
+fn fork_reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM fork_payoff_recheck WHERE game_id=?1 AND ply=?2 AND learner_mate=1)",
-        params![work.game, work.ply],
+        "SELECT EXISTS(SELECT 1 FROM fork_findings WHERE game_id=?1 AND ply=?2 AND learner_mate=1)
+             OR EXISTS(SELECT 1 FROM fork_payoff_recheck WHERE game_id=?1 AND ply=?2 AND learner_mate=1)",
+        params![game, ply],
         |row| row.get(0),
     )?)
 }
@@ -1074,10 +1208,11 @@ fn settle_capture_material_audit(
     let saved = |kind| saved_qualification(tx, kind, game, ply, &card.fen, &card.played, &board);
     let capture = saved(FindingKind::Capture)?;
     let fork = saved(FindingKind::Fork)?;
-    if [&capture, &fork]
-        .into_iter()
-        .flatten()
-        .any(|(evidence, _)| scores_report_mate(&board, evidence))
+    if fork_reports_mate(tx, game, ply)?
+        || [&capture, &fork]
+            .into_iter()
+            .flatten()
+            .any(|(evidence, _)| scores_report_mate(&board, evidence))
     {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
@@ -1445,8 +1580,32 @@ mod tests {
             )?;
             let work = next(&db, now)?.unwrap();
             let evidence = fixture_evidence(&work, "d8h4")?;
-            let Some(PreparedMaterial::NeedPosition(fen)) =
+            let Some(PreparedMaterial::NeedForkComparison(compared)) =
                 prepare_submission(&db, &work, &evidence, &[], test_deadline())?
+            else {
+                panic!("Expected the direct capture comparison");
+            };
+            let mut comparison_evidence = fixture_evidence(
+                &Work {
+                    depth: FORK_COMPARISON_DEPTH,
+                    ..work.clone()
+                },
+                "d8h4",
+            )?;
+            if let Evidence::Evaluated { lines, .. } = &mut comparison_evidence {
+                lines.retain(|line| compared.contains(&line.first_move));
+            }
+            let comparison = ScoredPosition {
+                fen: work.fen.clone(),
+                evidence: serde_json::to_value(comparison_evidence)?,
+            };
+            let Some(PreparedMaterial::NeedPosition(fen)) = prepare_submission(
+                &db,
+                &work,
+                &evidence,
+                std::slice::from_ref(&comparison),
+                test_deadline(),
+            )?
             else {
                 panic!("Expected the fork defense position");
             };
@@ -1457,10 +1616,13 @@ mod tests {
                 },
                 "h4d4",
             )?;
-            let followups = vec![ScoredPosition {
-                fen,
-                evidence: serde_json::to_value(&followup)?,
-            }];
+            let followups = vec![
+                comparison,
+                ScoredPosition {
+                    fen,
+                    evidence: serde_json::to_value(&followup)?,
+                },
+            ];
             assert!(matches!(
                 prepare_submission(&db, &work, &evidence, &followups, test_deadline())?,
                 Some(PreparedMaterial::Lesson { .. })
@@ -1495,6 +1657,20 @@ mod tests {
             let (_shutdown, stop) = tokio::sync::watch::channel(false);
             let _handoff = crate::tactic_worker_socket::start(&path, writer.clone(), stop)?;
             let mut reader = Database::open(&path)?;
+            let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
+            wire::send(
+                &mut stream,
+                &wire::Request::Submit {
+                    work: work.clone(),
+                    evidence: evidence.clone(),
+                    followups: vec![],
+                },
+            )
+            .await?;
+            let request: wire::SubmitReply = wire::read(&mut stream).await?;
+            assert!(matches!(request,
+                wire::SubmitReply::NeedForkComparison { roots } if roots == compared));
+
             let submit = || async {
                 let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
                 wire::send(
@@ -2499,6 +2675,209 @@ mod tests {
                 better_capture(&board, played, Decision::Unique(capture))?,
                 None
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn game_fork_gate_prefers_the_safe_capture_played_in_the_game() -> Result<()> {
+        const FEN: &str = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+        let folder = tempfile::tempdir()?;
+        let mut db = Database::init(&folder.path().join("db"))?;
+        let pgn = format!(
+            "[White \"Opponent\"]\n[Black \"Learner\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n15... Qxd4 1/2-1/2"
+        );
+        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        games::accept_game(&db, &game)?;
+        let board = chess::position(FEN)?;
+        db.execute(
+            "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+             VALUES(?1,0,1,?2,'d8d4',?3,?4)",
+            params![game.game.id, chess::position_id(&board), FEN,
+                serde_json::to_string(&chess::forks::roots(&board, test_deadline())?)?],
+        )?;
+        let work = next(&db, 0)?.expect("Saved fork finding");
+        let evidence = fixture_evidence(&work, "d8h4")?;
+        let before = db.total_changes();
+        let Some(PreparedMaterial::NeedForkComparison(roots)) =
+            prepare_submission(&db, &work, &evidence, &[], test_deadline())?
+        else {
+            panic!("A depth-10 lead must not publish the pictured fork");
+        };
+        assert_eq!(roots, ["d8h4", "d8d4"]);
+        let deep = |lines: &[(&str, i32)]| -> Result<ScoredPosition> {
+            Ok(ScoredPosition {
+                fen: FEN.into(),
+                evidence: serde_json::to_value(Evidence::Evaluated {
+                    depth: FORK_COMPARISON_DEPTH,
+                    engine: "fixture".into(),
+                    lines: lines
+                        .iter()
+                        .map(|&(movement, white)| tactic_qualification::Root {
+                            first_move: movement.into(),
+                            score: Score::Centipawns { white },
+                        })
+                        .collect(),
+                })?,
+            })
+        };
+        for scores in [
+            [("d8h4", 510), ("d8d4", 540)],
+            [("d8d4", 556), ("d8h4", 581)],
+        ] {
+            assert!(matches!(
+                prepare_submission(&db, &work, &evidence, &[deep(&scores)?], test_deadline())?,
+                Some(PreparedMaterial::Unproved)
+            ));
+        }
+        assert!(matches!(
+            prepare_submission(
+                &db,
+                &work,
+                &evidence,
+                &[deep(&[("d8h4", 510), ("d8d4", 541)])?],
+                test_deadline(),
+            )?,
+            Some(PreparedMaterial::NeedPosition(_))
+        ));
+        assert!(
+            prepare_submission(
+                &db,
+                &work,
+                &evidence,
+                &[deep(&[("d8h4", 510)])?],
+                test_deadline(),
+            )
+            .err()
+            .expect("Incomplete roots must be rejected")
+            .is::<InvalidEvidence>()
+        );
+        assert_eq!(db.total_changes(), before);
+        let frame = deep(&[("d8d4", 556), ("d8h4", 581)])?;
+        let prepared = prepare_submission(&db, &work, &evidence, &[frame], test_deadline())?;
+        assert_eq!(
+            submit_prepared(&mut db, &work, &evidence, prepared, test_deadline())?,
+            "kept"
+        );
+        assert!(catalog::tactics(&db, "")?.is_empty());
+        assert!(next(&db, 0)?.is_none());
+        let before = db.total_changes();
+        assert_eq!(
+            submit_prepared(&mut db, &work, &evidence, None, test_deadline())?,
+            "kept"
+        );
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_compares_attacked_pieces_outside_the_two_display_targets() -> Result<()> {
+        let fen = "r2qr1kr/ppp2p2/6p1/8/2PN4/PQ6/1P2P1PN/R1B1KB2 b Q - 0 15";
+        let folder = tempfile::tempdir()?;
+        let db = Database::init(&folder.path().join("db"))?;
+        let pgn = format!(
+            "[White \"Opponent\"]\n[Black \"Learner\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... Rxh2 1/2-1/2"
+        );
+        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        games::accept_game(&db, &game)?;
+        let board = chess::position(fen)?;
+        let roots = chess::forks::roots(&board, test_deadline())?;
+        let root = roots.iter().find(|root| root.movement == "d8h4").unwrap();
+        assert_eq!(root.targets, ["e1", "d4"]);
+        db.execute(
+            "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+             VALUES(?1,0,1,?2,'h8h2',?3,?4)",
+            params![game.game.id, chess::position_id(&board), fen, serde_json::to_string(&roots)?],
+        )?;
+        let work = next(&db, 0)?.unwrap();
+        let shallow = fixture_evidence(&work, "d8h4")?;
+        let request = prepare_submission(&db, &work, &shallow, &[], test_deadline())?;
+        assert!(matches!(
+            request, Some(PreparedMaterial::NeedForkComparison(roots))
+            if roots.len() == 3 && roots.contains(&"h8h2".to_owned()) && roots.contains(&"d8d4".to_owned())
+        ));
+        let deep = ScoredPosition {
+            fen: fen.to_owned(),
+            evidence: json!({
+                "status":"evaluated", "engine":"fixture", "depth":FORK_COMPARISON_DEPTH,
+                "lines":[
+                    {"first_move":"d8h4", "score":{"kind":"centipawns","white":510}},
+                    {"first_move":"h8h2", "score":{"kind":"centipawns","white":525}},
+                    {"first_move":"d8d4", "score":{"kind":"centipawns","white":580}}
+                ]
+            }),
+        };
+        assert!(matches!(
+            prepare_submission(&db, &work, &shallow, &[deep], test_deadline())?,
+            Some(PreparedMaterial::Unproved)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deep_fork_mate_blocks_material_in_either_commit_order() -> Result<()> {
+        const FEN: &str = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+        for capture_first in [false, true] {
+            let folder = tempfile::tempdir()?;
+            let mut db = Database::init(&folder.path().join("db"))?;
+            let pgn = format!(
+                "[White \"Opponent\"]\n[Black \"Learner\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n15... Re6 1/2-1/2"
+            );
+            let game =
+                games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+            games::accept_game(&db, &game)?;
+            let board = chess::position(FEN)?;
+            let game = game.game.id;
+            let position = chess::position_id(&board);
+            db.execute(
+                "INSERT INTO missed_captures VALUES (?1,0,?2,'e8e6',json_array('d8d4'),?3,1)",
+                params![game, position, FEN],
+            )?;
+            db.execute(
+                "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+                 VALUES(?1,0,1,?2,'e8e6',?3,?4)",
+                params![game, position, FEN,
+                    serde_json::to_string(&chess::forks::roots(&board, test_deadline())?)?],
+            )?;
+            let capture = candidate(&db, FindingKind::Capture, &game, 0)?
+                .unwrap()
+                .work;
+            let fork = candidate(&db, FindingKind::Fork, &game, 0)?.unwrap().work;
+            let material = fixture_evidence(&capture, "d8d4")?;
+            let shallow = fixture_evidence(&fork, "d8h4")?;
+            let deep = ScoredPosition {
+                fen: FEN.into(),
+                evidence: json!({
+                    "status":"evaluated", "engine":"fixture", "depth":FORK_COMPARISON_DEPTH,
+                    "lines":[
+                        {"first_move":"d8h4", "score":{"kind":"mate", "winner":"black","moves":4}},
+                        {"first_move":"d8d4", "score":{"kind":"centipawns","white":500}}
+                    ]
+                }),
+            };
+            let prepared = prepare_submission(&db, &fork, &shallow, &[deep], test_deadline())?;
+            assert!(matches!(
+                prepared,
+                Some(PreparedMaterial::MateTakesPrecedence)
+            ));
+            if capture_first {
+                assert_eq!(
+                    submit(&mut db, &capture, &material, test_deadline())?,
+                    "published"
+                );
+            }
+            assert_eq!(
+                submit_prepared(&mut db, &fork, &shallow, prepared, test_deadline())?,
+                "best_outside_candidates"
+            );
+            if !capture_first {
+                assert_eq!(
+                    submit(&mut db, &capture, &material, test_deadline())?,
+                    "best_outside_candidates"
+                );
+            }
+            assert!(catalog::tactics(&db, "")?.is_empty());
+            assert!(fork_reports_mate(&db, &game, 0)?);
         }
         Ok(())
     }

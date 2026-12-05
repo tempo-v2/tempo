@@ -750,11 +750,14 @@ fn seed_claimed(tx: rusqlite::Transaction<'_>) -> Result<bool> {
 /// background seed having reached it. No other card or daily allowance is read.
 fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
     let kind = db
-        .prepare_cached("SELECT kind FROM cards WHERE id=?1")?
+        .prepare_cached(
+            "SELECT kind FROM cards WHERE id=?1
+             AND NOT EXISTS(SELECT 1 FROM prepared_queue WHERE card_id=?1)",
+        )?
         .query_row([card], |row| row.get::<_, String>(0))
         .optional()?;
-    let (column, due, rank, opening_due, joins) = if kind.as_deref() == Some("opening") {
-        (
+    let (columns, due, rank, extras, joins) = match kind.as_deref() {
+        Some("opening") => (
             ",opening_due_at",
             "CASE WHEN n.due_at IS NOT NULL AND (l.due_at IS NULL OR n.due_at<l.due_at)
                   THEN n.due_at ELSE l.due_at END",
@@ -762,14 +765,22 @@ fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
             ",n.due_at",
             "LEFT JOIN opening_order o ON o.card_id=c.id
              LEFT JOIN opening_next_study_day n ON n.card=c.id AND n.version=c.answer_version",
-        )
-    } else {
-        ("", "l.due_at", "NULL", "", "")
+        ),
+        Some("tactic") => (
+            ",tactic_source,tactic_hold_until",
+            "l.due_at",
+            "NULL",
+            ",CASE WHEN c.tactic_captured=1 THEN 'captured'
+                   WHEN c.source_game_id IS NOT NULL AND c.source_ply IS NOT NULL THEN 'games' END,
+             CASE WHEN h.card IS NOT NULL THEN coalesce(h.until_day,'~') END",
+            "LEFT JOIN study_card_holds h ON h.card=c.id",
+        ),
+        _ => return Ok(()),
     };
     db.prepare_cached(&format!(
-        "INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved,capture_order{column})
+        "INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved,capture_order{columns})
          SELECT c.id,c.kind,?2,{due},{rank},EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=c.id)
-                OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=c.id),c.capture_order{opening_due}
+                OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=c.id),c.capture_order{extras}
          FROM cards c
          LEFT JOIN learning l ON l.card_id=c.id {joins}
          WHERE c.id=?1",

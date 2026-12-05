@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 67;
+pub(crate) const SCHEMA: i32 = 68;
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
 const OPENING_PATTERNS: &str = include_str!("opening_patterns.sql");
 const OPENING_STUDY_PLAY: &str = include_str!("opening_study_play.sql");
@@ -307,6 +307,10 @@ impl Database {
         if version >= 67 {
             db.execute_batch(include_str!("tactic_backlog.sql"))?;
         }
+        if version >= 68 {
+            db.execute_batch(include_str!("fork_capture_precedence.sql"))?;
+            db.execute_batch(include_str!("tactic_backlog_projection.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -522,7 +526,10 @@ impl Database {
                 tx.execute_batch(OPENING_PATTERNS)?;
                 tx.execute_batch(OPENING_STUDY_PLAY)?;
             }
-            tx.execute_batch(include_str!("tactic_backlog.sql"))?;
+            if version < 67 {
+                tx.execute_batch(include_str!("tactic_backlog.sql"))?;
+            }
+            upgrade_fork_capture_precedence(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -625,6 +632,7 @@ impl Database {
         tx.execute_batch(OPENING_PATTERNS)?;
         tx.execute_batch(OPENING_STUDY_PLAY)?;
         tx.execute_batch(include_str!("tactic_backlog.sql"))?;
+        upgrade_fork_capture_precedence(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -644,6 +652,22 @@ impl Database {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
+}
+
+fn upgrade_fork_capture_precedence(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("fork_capture_precedence.sql"))?;
+    tx.execute_batch(include_str!("tactic_backlog_projection.sql"))?;
+    let mut pending = tx.prepare(
+        "SELECT r.card FROM fork_payoff_recheck r
+         JOIN active_cards c ON c.id=r.card
+         WHERE r.outcome IS NULL AND r.awaiting_mate=0
+         ORDER BY r.card",
+    )?;
+    let mut rows = pending.query([])?;
+    while let Some(row) = rows.next()? {
+        crate::catalog::retire_unverified_game_tactic(tx, row.get_ref(0)?.as_str()?)?;
+    }
+    Ok(())
 }
 
 fn upgrade_game_mates(tx: &rusqlite::Transaction<'_>) -> Result<()> {
@@ -931,6 +955,138 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_67_holds_published_fork_without_changing_its_saved_content() -> Result<()> {
+        use crate::{catalog, chess, full_line::PublishedExercise};
+        use rusqlite::params;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut db = Database::predecessor(&path, 67)?;
+        let fen = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+        let board = chess::position(fen)?;
+        let card = chess::id(&["game-puzzle-v1", "game", "0"]);
+        let exercise = PublishedExercise::from_source(
+            "exercise",
+            &card,
+            "3".to_owned(),
+            chess::Route {
+                fen: fen.to_owned(),
+                moves: ["d8h4", "b3g3", "h4d4"].map(str::to_owned).to_vec(),
+            },
+        )?;
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+             VALUES ('game','w','b','black',zeroblob(8),'fixture','*')",
+            [],
+        )?;
+        assert!(catalog::discover_game_tactic(
+            &tx,
+            "game",
+            0,
+            "d8d4",
+            &exercise,
+            "Queen fork",
+        )?);
+        let roots = r#"[{"movement":"d8h4","piece":"queen","targets":["e1","d4"]}]"#;
+        tx.execute(
+            "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots,outcome,verified_move)
+             VALUES ('game',0,1,?1,'d8d4',?2,?3,'published','d8h4')",
+            params![chess::position_id(&board), fen, roots],
+        )?;
+        tx.execute(
+            "INSERT INTO fork_payoff_recheck(game_id,ply,card,version,awaiting_mate,outcome)
+             VALUES ('game',0,?1,'2',0,'published')",
+            [&card],
+        )?;
+        tx.execute("INSERT INTO learning VALUES (?1,1,1,100,900)", [&card])?;
+        tx.commit()?;
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert!(!db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM active_cards WHERE id=?1)",
+            [&card],
+            |row| row.get::<_, bool>(0),
+        )?);
+        assert!(catalog::held_fork_matches(&db, &card, "3")?);
+        assert!(db.query_row(
+            "SELECT outcome IS NULL FROM fork_payoff_recheck WHERE card=?1",
+            [&card],
+            |row| row.get::<_, bool>(0),
+        )?);
+        let archived = db.query_row(
+            "SELECT recheck_version,outcome,roots FROM retained_fork_precedence_verdicts
+             WHERE game_id='game' AND ply=0",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        assert_eq!(
+            (
+                archived.0.as_str(),
+                archived.1.as_str(),
+                archived.2.as_str()
+            ),
+            ("2", "published", roots),
+        );
+        assert_eq!(learning_snapshot(&db, &card)?.unwrap().due_at, 900);
+        let old = crate::tactic_worker_protocol::Work {
+            kind: crate::tactic_worker_protocol::FindingKind::Fork,
+            game: "game".into(),
+            ply: 0,
+            token: chess::id(&[
+                &dataset(&db)?,
+                "game",
+                "0",
+                "1",
+                "1",
+                fen,
+                &chess::position_id(&board),
+                "d8d4",
+                roots,
+                "fork",
+                "scored-payoff-v1",
+                "retained",
+                "2",
+            ]),
+            fen: fen.into(),
+            depth: crate::tactic_qualification::DEPTH,
+        };
+        let submit = |work| {
+            crate::capture_publication::prepare_submission(
+                &db,
+                work,
+                &crate::tactic_qualification::Evidence::Terminal,
+                &[],
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+        };
+        let before = db.total_changes();
+        assert!(matches!(
+            submit(&old)?,
+            Some(crate::capture_publication::PreparedMaterial::Committed(outcome)) if outcome == "published"
+        ));
+        let mut stale = old.clone();
+        stale.token.push('0');
+        assert!(
+            submit(&stale)
+                .err()
+                .expect("Unaccepted token must be stale")
+                .is::<crate::capture_publication::StaleWork>()
+        );
+        assert_eq!(db.total_changes(), before);
+
+        Ok(())
+    }
 
     #[test]
     fn schema_60_opening_due_projection_preserves_addressed_work() -> Result<()> {
