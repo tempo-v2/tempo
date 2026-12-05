@@ -1051,6 +1051,7 @@ mod tests {
                 "1",
                 fen,
                 &chess::position_id(&board),
+                "d8d4",
                 roots,
                 "fork",
                 "scored-payoff-v1",

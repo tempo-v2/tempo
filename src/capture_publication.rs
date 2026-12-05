@@ -2771,6 +2771,50 @@ mod tests {
     }
 
     #[test]
+    fn fork_compares_attacked_pieces_outside_the_two_display_targets() -> Result<()> {
+        let fen = "r2qr1kr/ppp2p2/6p1/8/2PN4/PQ6/1P2P1PN/R1B1KB2 b Q - 0 15";
+        let folder = tempfile::tempdir()?;
+        let db = Database::init(&folder.path().join("db"))?;
+        let pgn = format!(
+            "[White \"Opponent\"]\n[Black \"Learner\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... Rxh2 1/2-1/2"
+        );
+        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        games::accept_game(&db, &game)?;
+        let board = chess::position(fen)?;
+        let roots = chess::forks::roots(&board, test_deadline())?;
+        let root = roots.iter().find(|root| root.movement == "d8h4").unwrap();
+        assert_eq!(root.targets, ["e1", "d4"]);
+        db.execute(
+            "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+             VALUES(?1,0,1,?2,'h8h2',?3,?4)",
+            params![game.game.id, chess::position_id(&board), fen, serde_json::to_string(&roots)?],
+        )?;
+        let work = next(&db, 0)?.unwrap();
+        let shallow = fixture_evidence(&work, "d8h4")?;
+        let request = prepare_submission(&db, &work, &shallow, &[], test_deadline())?;
+        assert!(matches!(
+            request, Some(PreparedMaterial::NeedForkComparison(roots))
+            if roots.len() == 3 && roots.contains(&"h8h2".to_owned()) && roots.contains(&"d8d4".to_owned())
+        ));
+        let deep = ScoredPosition {
+            fen: fen.to_owned(),
+            evidence: json!({
+                "status":"evaluated", "engine":"fixture", "depth":FORK_COMPARISON_DEPTH,
+                "lines":[
+                    {"first_move":"d8h4", "score":{"kind":"centipawns","white":510}},
+                    {"first_move":"h8h2", "score":{"kind":"centipawns","white":525}},
+                    {"first_move":"d8d4", "score":{"kind":"centipawns","white":580}}
+                ]
+            }),
+        };
+        assert!(matches!(
+            prepare_submission(&db, &work, &shallow, &[deep], test_deadline())?,
+            Some(PreparedMaterial::Unproved)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn deep_fork_mate_blocks_material_in_either_commit_order() -> Result<()> {
         const FEN: &str = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
         for capture_first in [false, true] {
