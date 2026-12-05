@@ -44,6 +44,12 @@ export function ExerciseLayout({ label, board, top, context, boardNote, viewport
     if (desktopBoardMedia.matches || !region || document.hidden || viewport?.scale > 1 || document.activeElement?.closest("dialog[open]")) return;
     const compact = getComputedStyle(region).getPropertyValue("--fit-study-board").trim() === "1";
     const height = viewport?.height ?? window.innerHeight;
+    if (compact) {
+      // Size against the heading even when it grows after the board mounts.
+      // Use document coordinates so scrolling does not resize the board.
+      const boardTop = region.getBoundingClientRect().top + window.scrollY;
+      region.style.setProperty("--study-board-space", `${Math.max(0, Math.floor(height - boardTop))}px`);
+    }
     const form = topRef.current.querySelector("form");
     const formChanged = Boolean(form) !== formWasOpen.current;
     formWasOpen.current = Boolean(form);
