@@ -870,6 +870,195 @@ mod tests {
         }
     }
 
+    fn tactic_selection_access(context: AuthContext<'_>) -> Authorization {
+        use AuthAction::{Delete, Insert, Read, Select, Update};
+
+        // The query reads Queue-owned projections, plus Catalog identity and
+        // kind for the addressed slot and SQLite foreign-key checks.
+        let allowed = match context.action {
+            Read {
+                table_name,
+                column_name,
+            } => {
+                let columns: &[&str] = match table_name {
+                    "cards" => &["id", "kind"],
+                    "daily_clock" => &["current_day", "due_generation"],
+                    "daily_day" => &[
+                        "commitments",
+                        "day",
+                        "due_head",
+                        "opening_charged",
+                        "opening_new_head",
+                        "tactic_charged",
+                        "tactic_new_head",
+                    ],
+                    "daily_due" => &["card_id", "day", "generation"],
+                    "daily_due_size" => &["day", "generation", "remaining"],
+                    "daily_new" => &[
+                        "card_id",
+                        "committed",
+                        "day",
+                        "generation",
+                        "kind",
+                        "waiting",
+                    ],
+                    "daily_new_size" => &["day", "generation", "kind", "ready", "total"],
+                    "prepared_queue" => &[
+                        "active",
+                        "availability_version",
+                        "card_id",
+                        "due_at",
+                        "kind",
+                        "reserved",
+                        "schedule_version",
+                        "tactic_hold_until",
+                        "tactic_source",
+                    ],
+                    "prepared_queue_state" => &["ready", "singleton"],
+                    "queue_issued" => &["availability", "card_id", "kind", "work"],
+                    "queue_pending" => &["accepted_at", "available_after", "card_id", "obligation"],
+                    "queue_state" => &["selected", "singleton"],
+                    "study_order_state" => &["basis", "captured_revision", "revision", "singleton"],
+                    _ => &[],
+                };
+                columns.contains(&column_name)
+            }
+            // Include trigger writes that settle the slot, counts and lease.
+            Update {
+                table_name,
+                column_name,
+            } => matches!(
+                (table_name, column_name),
+                (
+                    "daily_day",
+                    "commitments" | "opening_charged" | "tactic_charged"
+                ) | ("daily_due_size", "remaining")
+                    | ("daily_new", "committed" | "generation")
+                    | ("daily_new_size", "ready" | "total")
+                    | ("prepared_queue", "reserved")
+                    | ("queue_state", "last_kind" | "selected")
+                    | ("study_order_state", "revision")
+            ),
+            Delete { table_name } => matches!(
+                table_name,
+                "daily_due" | "daily_due_size" | "queue_issued" | "queue_pending"
+            ),
+            Insert {
+                table_name: "queue_issued",
+            }
+            | Select => true,
+            _ => false,
+        };
+        if allowed && matches!(context.database_name, None | Some("main")) {
+            Authorization::Allow
+        } else {
+            eprintln!("Unexpected tactic selector SQL capability: {context:?}");
+            Authorization::Deny
+        }
+    }
+
+    #[test]
+    fn tactic_source_selection_uses_only_addressed_queue_capabilities() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "capture", Some(now - 1))?;
+        tactic(&db, "game", None)?;
+        db.execute("UPDATE cards SET tactic_captured=1 WHERE id='capture'", [])?;
+        db.execute(
+            "UPDATE cards SET source_game_id='archive-address',source_ply=5 WHERE id='game'",
+            [],
+        )?;
+        prepare(&mut db, now)?;
+
+        let measure = |db: &mut Connection, source, other_source, expected, expected_writes| {
+            let tx = db.transaction()?;
+            tx.flush_prepared_statement_cache();
+            tx.authorizer(Some(tactic_selection_access));
+            let steps = Arc::new(AtomicUsize::new(0));
+            let count = steps.clone();
+            tx.progress_handler(
+                1,
+                Some(move || {
+                    count.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let result = (|| {
+                let before = tx.total_changes();
+                let selected = select_tactic(&tx, now, source)?.expect("fixture target");
+                let selection_steps = steps.load(Relaxed);
+                let writes = tx.total_changes() - before;
+                let before_resume = tx.total_changes();
+                let resumed = select_tactic(&tx, now, other_source)?;
+                Ok::<_, anyhow::Error>((selected, resumed, selection_steps, writes, before_resume))
+            })();
+            tx.progress_handler(0, None::<fn() -> bool>);
+            tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            let (selected, resumed, selection_steps, writes, before_resume) = result?;
+            assert_eq!(selected.card, expected);
+            assert_eq!(resumed, Some(selected));
+            assert_eq!(tx.total_changes(), before_resume);
+            // An already-stale regular order needs no additional revision write.
+            assert!((expected_writes - 1..=expected_writes).contains(&writes));
+            assert_eq!(
+                tx.query_row(
+                    "SELECT card_id FROM prepared_queue WHERE reserved=1",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )?,
+                expected
+            );
+            let selected_game = expected == "game";
+            assert_eq!(
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM daily_due WHERE card_id='capture'),
+                            EXISTS(SELECT 1 FROM daily_new WHERE card_id='game' AND committed=1)",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+                )?,
+                (selected_game, selected_game)
+            );
+            tx.rollback()?;
+            Ok::<_, anyhow::Error>(selection_steps)
+        };
+        let capture = |db: &mut Connection| {
+            measure(
+                db,
+                TacticSource::Captured,
+                TacticSource::Games,
+                "capture",
+                6,
+            )
+        };
+        let game = |db: &mut Connection| {
+            measure(db, TacticSource::Games, TacticSource::Captured, "game", 8)
+        };
+
+        let small = [capture(&mut db)?, game(&mut db)?];
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             SELECT printf('a-unrelated-%05d',i),'tactic',CAST(x'FF' AS TEXT),'white','unused','unused','[]'
+             FROM n",
+        )?;
+        let large = [capture(&mut db)?, game(&mut db)?];
+        assert!(
+            large
+                .iter()
+                .zip(small)
+                .all(|(actual, baseline)| *actual <= baseline + 32),
+            "unrelated cards grew selection from {small:?} to {large:?} VM steps"
+        );
+        eprintln!(
+            "Tactic selector VM steps, capture and game: {small:?} before growth, {large:?} after growth"
+        );
+        Ok(())
+    }
+
     #[test]
     fn again_saves_only_the_failed_target_and_selects_no_unrelated_work() -> Result<()> {
         let (_directory, mut db, now) = fixture()?;
