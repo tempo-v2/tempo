@@ -10,6 +10,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const LIMIT: usize = 64 * 1024;
 pub const ENGINE_REQUEST_BYTES: usize = 1024;
 pub const ENGINE_BUSY_FRAME: &[u8] = br#"{"status":"busy"}"#;
+pub const FORK_COMPARISON_DEPTH: u8 = 18;
+pub const TACTIC_FOLLOWUP_LIMIT: usize = 3;
 pub const QUICK_MIN_DEPTH: u8 = 6;
 pub const QUICK_MAX_DEPTH: u8 = 12;
 pub const QUICK_MAX_MILLIS: u16 = 1500;
@@ -93,6 +95,7 @@ pub enum SubmitReply {
     StaleWork,
     QueueDeferred,
     NeedPosition { fen: String },
+    NeedForkComparison { roots: Vec<String> },
     Retry { error: Failure },
 }
 

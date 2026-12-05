@@ -143,6 +143,26 @@ pub fn verified_targets(board: &Chess, fork: &ForkRoot) -> Result<[String; 2]> {
     Ok(fork.targets.clone())
 }
 
+/// Find immediate wins of an attacked piece, including the actual game move.
+pub fn direct_captures(board: &Chess, fork: &ForkRoot, deadline: Instant) -> Result<Vec<String>> {
+    let root = super::parse_move(board, &fork.movement)?;
+    let mut captures = Vec::new();
+    for movement in board.legal_moves() {
+        ensure!(Instant::now() < deadline, "Direct capture proof timed out");
+        if movement != root
+            && fork
+                .targets
+                .iter()
+                .any(|target| *target == movement.to().to_string())
+            && super::clean_piece_capture(board, movement)
+            && !board.clone().play(movement)?.is_stalemate()
+        {
+            captures.push(uci(movement));
+        }
+    }
+    Ok(captures)
+}
+
 /// Prove a connected payoff for every legal defense of the scored root.
 /// Present one verified teaching line, not a weaker cooperative defense.
 pub fn payoff(board: &Chess, fork: &ForkRoot, deadline: Instant) -> Result<Option<Payoff>> {

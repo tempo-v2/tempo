@@ -79,7 +79,7 @@ async fn turn(
     admission: &Semaphore,
     pending: &mut Option<Message>,
 ) -> Result<Turn> {
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let (work, mut root, mut followups, mut next_fen) = match pending.as_ref() {
         Some(Message::Submit {
             work,
@@ -106,6 +106,7 @@ async fn turn(
         }
     };
     let search_deadline = deadline - Duration::from_secs(5);
+    let mut comparison = None;
     let failure = loop {
         if let Some(fen) = next_fen.take() {
             if Instant::now() + Duration::from_secs(5) > search_deadline {
@@ -114,7 +115,11 @@ async fn turn(
             let Ok(permit) = admission.try_acquire() else {
                 break Failure::Busy;
             };
-            let search = evaluate_roots(engine, &fen, work.depth).await;
+            let (depth, coverage) = match comparison.take() {
+                Some(moves) => (wire::FORK_COMPARISON_DEPTH, Coverage::Moves { moves }),
+                None => (work.depth, Coverage::All {}),
+            };
+            let search = evaluate_roots(engine, &fen, depth, coverage).await;
             drop(permit);
             let evidence = match search? {
                 Ok(evidence) => evidence,
@@ -151,7 +156,15 @@ async fn turn(
                 return Ok(Turn::Finished);
             }
             wire::SubmitReply::Retry { error } => break error,
-            wire::SubmitReply::NeedPosition { fen } if followups.len() < 2 => next_fen = Some(fen),
+            wire::SubmitReply::NeedPosition { fen }
+                if followups.len() < wire::TACTIC_FOLLOWUP_LIMIT =>
+            {
+                next_fen = Some(fen);
+            }
+            wire::SubmitReply::NeedForkComparison { roots } if followups.is_empty() => {
+                comparison = Some(roots);
+                next_fen = Some(work.fen.clone());
+            }
             _ => break Failure::InvalidEvidence,
         }
     };
@@ -167,14 +180,12 @@ async fn evaluate_roots(
     engine: &Stockfish,
     fen: &str,
     depth: u8,
+    coverage: Coverage,
 ) -> Result<Result<Value, Failure>> {
     let analysis = engine
         .analyze(Request {
             fen: fen.to_owned(),
-            options: Options {
-                depth,
-                coverage: Coverage::All {},
-            },
+            options: Options { depth, coverage },
         })
         .await;
     let analysis = match analysis {

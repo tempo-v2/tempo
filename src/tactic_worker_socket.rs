@@ -282,6 +282,11 @@ fn dispatch(
                         fen,
                     })?);
                 }
+                Ok(Some(capture_publication::PreparedMaterial::NeedForkComparison(roots))) => {
+                    return Ok(serde_json::to_value(
+                        wire::SubmitReply::NeedForkComparison { roots },
+                    )?);
+                }
                 Ok(prepared) => prepared,
                 Err(error) => return uncommitted_submit(error, deadline),
             };
