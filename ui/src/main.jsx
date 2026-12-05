@@ -182,13 +182,17 @@ function App({ privateAccess }) {
     <header className="app-header" onKeyDown={event => {
       if (navigationOpen && event.key === "Escape") closeNavigation();
     }} onBlur={event => {
-      if (!event.currentTarget.contains(event.relatedTarget)) setNavigationOpen(false);
+      // A touch activation in WebKit may blur the toggle before dispatching the tab click.
+      if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setNavigationOpen(false);
     }}>
     <div className="header-actions"><strong>Tempo</strong>
       <button className="primary" onClick={openCapture}>Capture</button>
     </div>
     <button className="navigation-toggle" type="button" aria-label="Menu" aria-controls="main-navigation"
-      aria-expanded={navigationOpen} ref={navigationToggle} onClick={() => setNavigationOpen(open => !open)}>
+      aria-expanded={navigationOpen} ref={navigationToggle} onClick={event => {
+        if (!navigationOpen) event.currentTarget.focus({ preventScroll: true });
+        setNavigationOpen(!navigationOpen);
+      }}>
       <span aria-hidden="true">☰</span>
     </button>
     <nav id="main-navigation" className={navigationOpen ? "navigation-open" : undefined} aria-label="Main navigation">
