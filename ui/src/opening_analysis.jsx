@@ -16,7 +16,10 @@ function useSource(key, enabled, load) {
   const [attempt, retry] = useState(0);
   const [result, setResult] = useState(null);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setResult(null);
+      return;
+    }
     return visibleRead(async signal => {
       setResult(null);
       try {
@@ -86,11 +89,8 @@ function SourceStatus({ source, state, onSettings }) {
   }
 }
 
-export function OpeningAnalysis({ game, route, book, next, dataset, staleSources, onScopedDatasetChanged,
-  onMove, onSettings, enabled, setEnabled }) {
-  const [showAll, setShowAll] = useState(false);
+export function useOpeningAnalysis({ game, route, book, dataset, staleSources, onScopedDatasetChanged, enabled }) {
   const fen = game.fen();
-  const color = book?.color ?? (game.turn() === "w" ? "white" : "black");
   const bookKey = book ? book.id + "/" + book.color : "";
   const routeKey = JSON.stringify(route.moves);
   const legal = useMemo(() => new Map(game.moves({ verbose: true }).map(move =>
@@ -120,6 +120,14 @@ export function OpeningAnalysis({ game, route, book, next, dataset, staleSources
   const unavailable = { value: { kind: "dataset_changed" } };
   const sources = { stockfish: stock, similar: similarChanged && enabled.similar && book ? unavailable : matches,
     maia: human, lichess: ratedChanged && enabled.lichess ? unavailable : community, masters };
+  return { legal, sources };
+}
+
+export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSettings, enabled, setEnabled }) {
+  const [showAll, setShowAll] = useState(false);
+  const { legal, sources } = data;
+  const { stockfish: stock, similar: matches, maia: human, lichess: community, masters } = sources;
+  const color = book?.color ?? side;
   const evaluations = new Map(stock.value.moves?.map(move => [move.first_move, move.score]));
   const distances = new Map(matches.value.moves?.map(move => [move.first_move, move.distance]));
   const rated = new Map(community.value.moves?.map(move => [move.uci, move]));
