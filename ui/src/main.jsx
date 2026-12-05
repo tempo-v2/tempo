@@ -51,6 +51,12 @@ function App({ privateAccess }) {
   const { showOn } = useNotifications();
   const [sounds] = useState(createBoardSounds);
   const [page, setPage] = useState(() => hasParkedBrowserDraft() ? "Openings" : "Study");
+  const [navigationOpen, setNavigationOpen] = useState(false);
+  const navigationToggle = useRef(null);
+  function closeNavigation() {
+    setNavigationOpen(false);
+    if (navigationOpen) navigationToggle.current?.focus({ preventScroll: true });
+  }
   const openingPlayback = useOpeningPlayback(page);
   const pieceGlide = usePieceGlide();
   const [openingEdit, setOpeningEdit] = useState(null);
@@ -149,6 +155,7 @@ function App({ privateAccess }) {
   }
   function openGame(id, ply, dataset) { setGame({ id, ply, dataset }); setPage("Games"); }
   function openCapture(event) {
+    setNavigationOpen(false);
     showOn("capture");
     setCaptureOpener(event.currentTarget);
   }
@@ -172,10 +179,20 @@ function App({ privateAccess }) {
   }
   return <PieceGlideContext value={pieceGlide.duration}>
   <div onPointerDownCapture={sounds.unlock} onPointerUpCapture={sounds.unlock} onKeyDownCapture={sounds.unlock}>
-    <header><div className="header-actions"><strong>Tempo</strong>
+    <header className="app-header" onKeyDown={event => {
+      if (navigationOpen && event.key === "Escape") closeNavigation();
+    }} onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setNavigationOpen(false);
+    }}>
+    <div className="header-actions"><strong>Tempo</strong>
       <button className="primary" onClick={openCapture}>Capture</button>
-    </div><nav aria-label="Main navigation">
-      {tabs.map((tab) => <button key={tab} onClick={() => { setPage(tab); setOpeningSettings(false); if (tab === "Openings")
+    </div>
+    <button className="navigation-toggle" type="button" aria-label="Menu" aria-controls="main-navigation"
+      aria-expanded={navigationOpen} ref={navigationToggle} onClick={() => setNavigationOpen(open => !open)}>
+      <span aria-hidden="true">☰</span>
+    </button>
+    <nav id="main-navigation" className={navigationOpen ? "navigation-open" : undefined} aria-label="Main navigation">
+      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); setPage(tab); setOpeningSettings(false); if (tab === "Openings")
         setOpeningTab("Browse"); setCreateOpening(false); setOpeningEdit(null); setMarked(null); setOpeningEdited(null); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
