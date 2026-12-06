@@ -43,6 +43,12 @@ test("mounted Opening study settles the original start before starting a differe
     { label: "issued Study ignores another dataset's focus when counts fail", foreignFocus: true },
     { label: "legacy ordinary addition waits for its dataset without blocking a focused addition",
       legacy: true, names: ["First line", "Second line"] },
+    { label: "an accepted addition with a lost reply survives a wrong-profile POST",
+      recoverAddition: "post", names: ["First line", "Second line"] },
+    { label: "an admitted addition retains its journal when a receipt poll crosses profiles",
+      recoverAddition: "poll", names: ["First line", "Second line"] },
+    { label: "a conflict from the owning dataset settles the addition",
+      recoverAddition: "conflict", names: ["First line", "Second line"] },
   ]) {
     await t.test(scenario.label, async t => {
       const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
@@ -81,12 +87,15 @@ test("mounted Opening study settles the original start before starting a differe
       let countsDataset = scenario.foreignFocus ? null : dataset;
       let statusDataset = scenario.foreignFocus ? "replacement" : null;
       let contextDataset = null;
+      let additionDataset = "original";
+      let additionReceipt = null;
       let activeStudy = scenario.foreignFocus;
       const recovery = Promise.withResolvers();
       let replayHeld = false;
       const trace = [];
       const scopeEffects = [];
       const additions = [];
+      const additionDeliveries = [];
       const drills = [];
       const stops = [];
       const nexts = [];
@@ -189,6 +198,20 @@ test("mounted Opening study settles the original start before starting a differe
           case "/api/study/add-new": {
             const intent = JSON.parse(options.body);
             assert.equal(intent.opening_focus, focus?.request);
+            if (scenario.recoverAddition) {
+              additionDeliveries.push({ method: "POST", body: options.body, servedBy: additionDataset });
+              if (intent.dataset !== additionDataset) return stale();
+              if (scenario.recoverAddition === "conflict") return Response.json({ status: "conflict" });
+              if (additionReceipt) {
+                assert.equal(options.body, additionReceipt.body);
+                return Response.json(additionReceipt.reply);
+              }
+              additions.push(intent);
+              additionReceipt = { body: options.body, reply: { status: "added", added: 1 } };
+              additionDataset = "replacement";
+              if (scenario.recoverAddition === "post") throw new TypeError("Addition committed, reply lost");
+              return Response.json({ status: "pending" });
+            }
             additions.push(intent);
             if (focus) focus = { ...focus, remaining_slots: 1 };
             return Response.json({ status: "added", added: 1 });
@@ -205,6 +228,15 @@ test("mounted Opening study settles the original start before starting a differe
             return Response.json({ code: "drill_session_expired", error: "Session expired." }, { status: 409 });
           case "/api/drill/stop": return Response.json(null);
           default:
+            if (url.pathname.startsWith("/api/study/add-new/") && scenario.recoverAddition === "poll") {
+              const addressDataset = url.searchParams.get("dataset");
+              additionDeliveries.push({ method: "GET", path, servedBy: additionDataset });
+              const request = JSON.parse(additionReceipt.body).request;
+              assert.equal(url.pathname, "/api/study/add-new/" + request);
+              if (addressDataset && addressDataset !== additionDataset) return stale();
+              // Both profiles may have the same request ID. The unscoped URL would read B's row.
+              return Response.json(additionReceipt.reply);
+            }
             unexpected.push(path);
             return Response.json({ error: "Unexpected request" }, { status: 404 });
         }
@@ -255,19 +287,19 @@ test("mounted Opening study settles the original start before starting a differe
           assert.deepEqual(additions, []);
 
           contextDataset = "replacement";
+          statusDataset = null;
+          focus = { dataset, request: "current", day, scope: { repertoire: "italian", color: "white", line: "second" },
+            paused: false, remaining_slots: 0 };
           const statusesBefore = trace.length;
           await click(retryStatus);
-          assert.equal(trace.length, statusesBefore, "a context mismatch fences the dependent status read");
+          assert.equal(trace.length, statusesBefore + 1, "an active focus is checked against the current context");
           assert.equal(Boolean(button("End focused study")), false);
           assert.equal(Boolean(button(addSlot)), false);
 
           contextDataset = "original";
-          statusDataset = null;
           countsDataset = "replacement";
           await act(async () => window.dispatchEvent(new window.Event("focus")));
           assert.ok(countsReads.includes("replacement"), "the server delivered counts for another dataset");
-          focus = { dataset, request: "current", day, scope: { repertoire: "italian", color: "white", line: "second" },
-            paused: false, remaining_slots: 0 };
           await click(retryStatus);
           await until(() => button("End focused study"), "a matching focus appears with stale counts");
           assert.equal(focusHeading(), "Learning new moves from a saved line");
@@ -389,6 +421,59 @@ test("mounted Opening study settles the original start before starting a differe
           await until(() => button("End focused study"), "reloaded Study finds another selection");
           assert.equal(focusHeading(), "Learning new moves from a repertoire");
           assert.deepEqual(additions, []);
+          assert.deepEqual(unexpected, []);
+          return;
+        }
+        if (scenario.recoverAddition) {
+          const journal = "tempo.study.add-new:original";
+          const retry = "Retry addition";
+          const recoveryMessage = "Return to the original Study profile to confirm this addition.";
+          const visibilityChange = () => act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          await click(addSlot);
+          if (scenario.recoverAddition === "conflict") {
+            assert.match(document.querySelector("main").textContent, /request no longer matches/);
+            assert.equal(session.has(journal), false);
+            assert.equal(additions.length, 0);
+            return;
+          }
+          const saved = session.get(journal);
+          const intent = JSON.parse(saved);
+          assert.equal(intent.opening_focus, started.request);
+          assert.equal(intent.dataset, "original");
+          if (scenario.recoverAddition === "post") {
+            await until(() => button(retry), "the lost acceptance can be retried");
+            assert.equal(contextDataset, null, "the last observed context still identifies A");
+            await click(retry);
+            assert.deepEqual(additionDeliveries[1], { method: "POST", body: saved, servedBy: "replacement" });
+          } else {
+            await visibilityChange();
+            assert.deepEqual(additionDeliveries[1], { method: "GET",
+              path: "/api/study/add-new/" + intent.request + "?dataset=original", servedBy: "replacement" });
+          }
+          await until(() => document.querySelector("main").textContent.includes(recoveryMessage), "the profile change is shown");
+          assert.equal(session.get(journal), saved, "the other profile cannot settle the original addition");
+          assert.deepEqual(additions, [intent], "the addition committed once in A");
+
+          contextDataset = "replacement";
+          const deliveredBefore = additionDeliveries.length;
+          await visibilityChange();
+          await click(retry);
+          assert.equal(additionDeliveries.length, deliveredBefore, "retry and visibility cannot send A's envelope into known B");
+          assert.equal(session.get(journal), saved);
+          if (scenario.recoverAddition === "poll") {
+            activeStudy = true;
+            await mount("reloaded-pending-addition");
+            await until(() => button(retry), "reload leaves recovery available for A's retained Study card");
+            assert.equal(additionDeliveries.length, deliveredBefore, "reload checks context before recovering from A's journal");
+            assert.equal(session.get(journal), saved);
+          }
+
+          contextDataset = "original";
+          additionDataset = "original";
+          await click(retry);
+          await until(() => !session.has(journal), "A recovers and confirms the original receipt");
+          assert.deepEqual(additionDeliveries.at(-1), { method: "POST", body: saved, servedBy: "original" });
+          assert.deepEqual(additions, [intent], "replaying the accepted addition did not add another slot");
           assert.deepEqual(unexpected, []);
           return;
         }

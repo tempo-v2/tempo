@@ -31,6 +31,7 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
   const [failed, setFailed] = useState(false);
   const [status, setStatus] = useState("");
   const current = useRef(entry);
+  const needsDatasetCheck = useRef(Boolean(entry));
   const reportAdded = useEffectEvent(added => onAdded?.(added));
 
   useEffect(() => {
@@ -40,6 +41,8 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
     let inFlight = false;
     let admitted = false;
     const path = "study/add-new";
+    const receiptPath = path + "/" + command.request + "?" + new URLSearchParams({ dataset: command.dataset });
+    const profileMessage = "Return to the original Study profile to confirm this addition.";
 
     function complete(message = "") {
       // The receipt is terminal. A later form submission gets a fresh identity.
@@ -47,6 +50,7 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
         if (sessionStorage.getItem(entry.key) === entry.saved) sessionStorage.removeItem(entry.key);
       } catch { /* The receipt already settled. */ }
       current.current = null;
+      needsDatasetCheck.current = false;
       setEntry(null);
       setFailed(false);
       setStatus(message);
@@ -57,12 +61,23 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
       if (inFlight || document.hidden || controller.signal.aborted) return;
       inFlight = true;
       try {
+        if (needsDatasetCheck.current) {
+          const context = await readView("context", controller.signal);
+          if (context?.dataset !== command.dataset) {
+            setFailed(true);
+            setStatus(profileMessage);
+            return;
+          }
+        }
         const reply = admitted
-          ? await readView(path + "/" + command.request, controller.signal)
+          ? await readView(receiptPath, controller.signal)
           : await api(path, command, controller.signal, { requireJson: true });
         if (controller.signal.aborted) return;
+        needsDatasetCheck.current = false;
         if (reply?.status === "pending") {
           admitted = true;
+          setFailed(false);
+          setStatus("Preparing additional cards…");
           timer = setTimeout(deliver, 750);
           return;
         }
@@ -92,10 +107,12 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
             return;
         }
         throw new Error("Incomplete Study addition reply");
-      } catch {
+      } catch (error) {
         if (!controller.signal.aborted) {
+          const profileChanged = error.status === 409 && error.code === "stale_dataset";
+          if (profileChanged) needsDatasetCheck.current = true;
           setFailed(true);
-          setStatus("The addition could not be confirmed.");
+          setStatus(profileChanged ? profileMessage : "The addition could not be confirmed.");
         }
       } finally {
         inFlight = false;

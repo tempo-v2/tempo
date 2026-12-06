@@ -359,6 +359,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     if (!recoveryDataset || staleDataset || tacticBacklog || studyCovered) return;
     return visibleRead(async signal => {
       try {
+        const { focus: value } = await readView("study/opening-focus", signal);
+        if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
+        if (!value || value.dataset !== recoveryDataset) {
+          focusContextBasis.current = null;
+          rememberFocus(null);
+          setFocusStatusFailed(Boolean(value));
+          return;
+        }
         const context = await readView("context", signal);
         if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
         if (context?.dataset !== recoveryDataset) {
@@ -368,13 +376,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           return;
         }
         focusContextBasis.current = context.dataset;
-        const { focus: value } = await readView("study/opening-focus", signal);
-        if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
-        if (value && value.dataset !== recoveryDataset) {
-          rememberFocus(null);
-          setFocusStatusFailed(true);
-          return;
-        }
         rememberFocus(value);
         setFocusStatusFailed(false);
       } catch {
