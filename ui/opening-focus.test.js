@@ -49,6 +49,8 @@ test("mounted Opening study settles the original start before starting a differe
       recoverAddition: "poll", names: ["First line", "Second line"] },
     { label: "a conflict from the owning dataset settles the addition",
       recoverAddition: "conflict", names: ["First line", "Second line"] },
+    { label: "a profile switch during the start basis read cannot journal or start a new focus",
+      switchDuringBasis: true, names: ["First line", "Second line"] },
   ]) {
     await t.test(scenario.label, async t => {
       const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
@@ -87,12 +89,15 @@ test("mounted Opening study settles the original start before starting a differe
       let countsDataset = scenario.foreignFocus ? null : dataset;
       let statusDataset = scenario.foreignFocus ? "replacement" : null;
       let contextDataset = null;
+      let switchDuringBasis = false;
       let additionDataset = "original";
       let additionReceipt = null;
       let activeStudy = scenario.foreignFocus;
       const recovery = Promise.withResolvers();
       let replayHeld = false;
       const trace = [];
+      const scopeReads = [];
+      const availabilityDatasets = [];
       const scopeEffects = [];
       const additions = [];
       const additionDeliveries = [];
@@ -147,6 +152,13 @@ test("mounted Opening study settles the original start before starting a differe
             })));
           case scopePath: {
             if (options.method !== "POST") {
+              if (switchDuringBasis) {
+                switchDuringBasis = false;
+                dataset = "replacement";
+              }
+              const addressDataset = url.searchParams.get("dataset");
+              scopeReads.push({ addressDataset, dataset });
+              if (addressDataset !== dataset) return stale();
               trace.push({ revision, day });
               return failFocusStatus
                 ? Response.json({ code: "view_unavailable" }, { status: 503 })
@@ -190,11 +202,14 @@ test("mounted Opening study settles the original start before starting a differe
             failFocusStatus = Boolean(scenario.failStatus);
             return Response.json({ request: intent.request, active: true });
           }
-          case scopePath + "/availability":
+          case scopePath + "/availability": {
+            const addressDataset = url.searchParams.get("dataset");
+            availabilityDatasets.push(addressDataset);
             availabilityReads += 1;
-            return scenario.failStatus || availability === null
-              ? Response.json({ code: "view_unavailable" }, { status: 503 })
+            if (addressDataset !== dataset || availability === null) return stale();
+            return scenario.failStatus ? Response.json({ code: "view_unavailable" }, { status: 503 })
               : Response.json({ request: focus?.request, unseen: availability });
+          }
           case "/api/study/add-new": {
             const intent = JSON.parse(options.body);
             assert.equal(intent.opening_focus, focus?.request);
@@ -311,6 +326,16 @@ test("mounted Opening study settles the original start before starting a differe
         }
         await chooseLine(scenario.names[0]);
         trace.length = 0;
+        if (scenario.switchDuringBasis) {
+          switchDuringBasis = true;
+          await click("Learn new moves");
+          assert.deepEqual(scopeReads.at(-1), { addressDataset: "original", dataset: "replacement" });
+          assert.match(document.querySelector("[role=alert]").textContent, /dataset changed/);
+          assert.equal(session.has(journalKey), false, "the foreign revision did not create a local command");
+          assert.deepEqual(trace, [], "the stale basis did not deliver a start");
+          assert.deepEqual(scopeEffects, []);
+          return;
+        }
         await click("Learn new moves");
         assert.match(document.querySelector("[role=alert]").textContent, /Start reply lost/);
         const original = JSON.parse(session.get(journalKey));
@@ -403,6 +428,7 @@ test("mounted Opening study settles the original start before starting a differe
           await click("Check again");
           await until(() => button(addSlot), "failed revalidation restores the optional Add control");
           assert.ok(availabilityReads > readsBefore);
+          assert.equal(availabilityDatasets.at(-1), dataset, "availability sends the focused dataset");
           const readsBeforePublication = availabilityReads;
           availability = true;
           await click("Check again");

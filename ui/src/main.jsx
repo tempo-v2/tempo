@@ -142,7 +142,7 @@ function App({ privateAccess }) {
       const context = await readView("context", delivery.signal);
       if (!stillSelected()) return;
       if (context?.dataset !== dataset) throw new Error("The Study dataset changed. Choose the opening again.");
-      const basis = await readView("study/opening-focus", delivery.signal);
+      const basis = await readView("study/opening-focus?" + new URLSearchParams({ dataset }), delivery.signal);
       if (!stillSelected()) return;
       const intent = { action: "start", request: crypto.randomUUID().replaceAll("-", ""),
         dataset, repertoire, color, line, expected: basis.revision, day: basis.day };

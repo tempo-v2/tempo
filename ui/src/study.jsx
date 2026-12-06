@@ -359,7 +359,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     if (!recoveryDataset || staleDataset || tacticBacklog || studyCovered) return;
     return visibleRead(async signal => {
       try {
-        const { focus: value } = await readView("study/opening-focus", signal);
+        const address = new URLSearchParams({ dataset: recoveryDataset });
+        const { focus: value } = await readView("study/opening-focus?" + address, signal);
         if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
         if (!value || value.dataset !== recoveryDataset) {
           focusContextBasis.current = null;
@@ -378,8 +379,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         focusContextBasis.current = context.dataset;
         rememberFocus(value);
         setFocusStatusFailed(false);
-      } catch {
-        if (!signal.aborted && hasCurrentDataset(recoveryDataset)) setFocusStatusFailed(true);
+      } catch (error) {
+        if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
+        if (error.status === 409 && error.code === "stale_dataset") {
+          focusContextBasis.current = null;
+          rememberFocus(null);
+        }
+        setFocusStatusFailed(true);
       }
     }, focus?.request ? 5000 : 0, { refreshOnReturn: true });
   }, [recoveryDataset, staleDataset, tacticBacklog, studyCovered, focus?.request, focusDay, focusNewCount,
@@ -392,7 +398,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     return visibleRead(async signal => {
       let availability = null;
       try {
-        const reply = await readView("study/opening-focus/availability", signal);
+        const address = new URLSearchParams({ dataset });
+        const reply = await readView("study/opening-focus/availability?" + address, signal);
         if (reply?.request === request && typeof reply.unseen === "boolean") availability = { ...reply, dataset };
       } catch { /* Failed optional reads leave availability unknown. */ }
       if (!signal.aborted && hasCurrentDataset(dataset)) setFocusAvailability(availability);
