@@ -2970,14 +2970,16 @@ mod tests {
                     assert_eq!(act(&mut db, &view, action)?, reply);
                     assert_eq!(db.total_changes(), writes);
                 }
+                if fixture == ItalianFixture::Schema73 && movement == "c2c3" {
+                    // The issued prompt and accepted receipt survived above.
+                    // Rebuild independently before offering later work.
+                    daily_store::prepare_test_day(&mut db, now)?;
+                }
                 view = reply;
                 if index + 1 < expected.len() {
                     let advance = json!({"kind":"advance"});
-                    let dirty_chain = chain && movement == "d2d4";
-                    if dirty_chain || fixture == ItalianFixture::Schema73 && movement == "c2c3" {
-                        if dirty_chain {
-                            db.execute("UPDATE daily_clock SET openings=openings+1", [])?;
-                        }
+                    if chain && movement == "d2d4" {
+                        db.execute("UPDATE daily_clock SET openings=openings+1", [])?;
                         let before = db.total_changes();
                         assert!(
                             act(&mut db, &view, advance.clone())
