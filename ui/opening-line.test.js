@@ -461,3 +461,115 @@ test("mounted Study delivers the same opening commands and effects for every tit
     }
   }
 });
+
+
+test("opening feedback only shows glyphs and game cues for a current settled decision", async t => {
+  const uiDir = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({
+    stdin: {
+      contents: 'export { OpeningLineBoard, decodeOpeningLine } from "./src/opening_line.jsx";',
+      resolveDir: uiDir,
+    },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
+    loader: { ".svg": "dataurl" }, write: false,
+  });
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  const globals = {
+    window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, globals);
+
+  const position = new Chess();
+  const before = position.fen();
+  position.move("e4");
+  const retained = {
+    activity_mode: "opening_line", kind: "opening", result: null,
+    dataset, attempt: run, color: "white", fen: position.fen(), legal: [],
+    opening: {
+      run, revision: 4, index: 0, prompts: 2, phase: "accepted", role: null,
+      assessment: null, repertoire_label: "Italian repertoire",
+      feedback: { before, moves: ["e2e4"], shown: null, correct: true, rating: null },
+    },
+  };
+  const requests = [];
+  const commands = [];
+  const glyphs = () => Response.json({ move: ["only_move"], played: ["white_better"] });
+  const deferred = Promise.withResolvers();
+  let deferFeedback = false;
+  const signals = [];
+  t.mock.method(globalThis, "fetch", async (path, { signal }) => {
+    const url = new URL(path, "http://tempo.test");
+    requests.push(url.pathname + url.search);
+    if (deferFeedback) {
+      signals.push(signal);
+      await deferred.promise;
+    }
+    if (url.pathname === `/api/move-glyphs/opening/${run}`) return glyphs();
+    if (url.pathname === "/api/study/game-departure") {
+      return Response.json(deferFeedback ? { movement: "d2d4", day } : null);
+    }
+    assert.fail(`unexpected request: ${url}`);
+  });
+
+  try {
+    const module = { exports: {} };
+    new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+    const { OpeningLineBoard, decodeOpeningLine } = module.exports;
+    for (const settled of [false, true]) {
+      const root = createRoot(document.querySelector("main"));
+      const view = structuredClone(retained);
+      if (settled) view.opening.settled_feedback = true;
+      const card = decodeOpeningLine(view, dataset);
+      try {
+        await act(async () => root.render(createElement(OpeningLineBoard, {
+          card, send: command => commands.push(command), playbackDelayMs: 0,
+          sounds: { cancel() {}, play() {}, activation() {} },
+        })));
+        if (!settled) {
+          assert.deepEqual(requests, []);
+          assert.equal(document.querySelector('[alt="Only move"]'), null);
+        } else {
+          assert.deepEqual(requests.sort(), [
+            `/api/move-glyphs/opening/${run}?dataset=${dataset}&step=4`,
+            `/api/study/game-departure?dataset=${dataset}&run=${run}&revision=4`,
+          ].sort());
+          assert.ok(document.querySelector('[alt="Only move"]'));
+          assert.ok(document.querySelector('p.feedback [alt="White is better"]'));
+        }
+      } finally {
+        await act(async () => root.unmount());
+      }
+    }
+    assert.deepEqual(commands, [{ kind: "advance" }, { kind: "advance" }]);
+
+    deferFeedback = true;
+    const root = createRoot(document.querySelector("main"));
+    const view = structuredClone(retained);
+    view.opening.settled_feedback = true;
+    const card = decodeOpeningLine(view, dataset);
+    const sounds = { cancel() {}, play() {}, activation() {} };
+    const render = blocked => act(async () => root.render(createElement(OpeningLineBoard, {
+      card, blocked, send: () => {}, playbackDelayMs: 0, sounds,
+    })));
+    try {
+      await render(false);
+      assert.equal(signals.length, 2, "the current result starts one of each optional read");
+      await render(true);
+      assert.ok(signals.every(signal => signal.aborted), "an invalidated Study card cancels both reads");
+      await act(async () => deferred.resolve());
+      assert.equal(document.querySelector('[alt="Only move"]'), null);
+      assert.equal(document.querySelector('.opening-game-move'), null);
+      assert.equal(signals.length, 2, "the invalidated card does not start replacement reads");
+    } finally {
+      deferred.resolve();
+      await act(async () => root.unmount());
+    }
+  } finally {
+    Object.assign(globalThis, previous);
+  }
+});

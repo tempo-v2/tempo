@@ -2100,7 +2100,7 @@ mod tests {
     fn retained_opening_order_uses_only_published_route_availability() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("retained-order.sqlite3");
-        let mut db = Database::predecessor(&path, 75)?;
+        let mut db = Database::predecessor(&path, 76)?;
         let now = Utc::now().timestamp();
         let key = day_at(now)?;
         save_test_opening(&db, "Fixture", "e2e4")?;

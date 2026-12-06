@@ -214,7 +214,7 @@ exact receipts before route validation.
 
 The same canonical source supplies Games opening review, Opening Patterns,
 Coverage, Library replay and draft conflict witnesses. An unavailable witness
-preserves the identified saved and proposed moves. The schema-76 migration
+preserves the identified saved and proposed moves. The schema-77 migration
 replaces the four published views and invalidates the derived opening preparation
 basis and current prepared order. If an active route lacks a canonical payload,
 Catalog advances the affected repertoire's line revision. Games, Patterns,

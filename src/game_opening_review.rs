@@ -101,7 +101,7 @@ mod tests {
     fn review_reads_only_the_addressed_game_and_live_authored_routes() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("review.sqlite");
-        let writer = Database::predecessor(&path, 75)?;
+        let writer = Database::predecessor(&path, 76)?;
         let opening = |fen: &str, moves: &[&str]| catalog::OpeningInput {
             name: "Test book".into(),
             color: "white".into(),

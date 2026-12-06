@@ -1322,7 +1322,7 @@ mod tests {
         let observe = |unavailable: i64| -> Result<usize> {
             let temp = tempfile::tempdir()?;
             let path = temp.path().join("indexed-opening-membership.sqlite3");
-            let mut writer = crate::db::Database::predecessor(&path, 75)?;
+            let mut writer = crate::db::Database::predecessor(&path, 76)?;
             let repertoire = crate::catalog::save_opening(
                 &writer,
                 &serde_json::from_value(json!({

@@ -105,6 +105,7 @@ test("mounted Opening study settles the original start before starting a differe
       const stops = [];
       const nexts = [];
       const countsReads = [];
+      const glyphReads = [];
       const unexpected = [];
       const chess = new Chess();
       const route = { fen: chess.fen(), moves: ["e2e4", "e7e5", "g1f3"] };
@@ -138,6 +139,13 @@ test("mounted Opening study settles the original start before starting a differe
           case "/api/study/tactic-feedback/91":
             return Response.json(null);
           case "/api/study/notes/91/address": return Response.json(null);
+          case "/api/move-glyphs/study/91": {
+            glyphReads.push(url.search);
+            assert.equal(activeStudy, true, "only the retained settled card requests glyphs");
+            assert.equal(url.search, "?dataset=original&step=0");
+            if (contextDataset === "replacement") return stale();
+            return Response.json({ move: ["only_move"], played: [] });
+          }
           case "/api/study/next": {
             nexts.push(JSON.parse(options.body));
             activeStudy = false;
@@ -292,6 +300,8 @@ test("mounted Opening study settles the original start before starting a differe
         await mount("app");
         if (scenario.foreignFocus) {
           await until(() => button("Next card"), "A's issued result is usable");
+          await until(() => document.querySelector('[alt="Only move"]'), "A's settled result can show its optional glyph");
+          assert.deepEqual(glyphReads, ["?dataset=original&step=0"]);
           assert.equal(Boolean(button("End focused study")), false, "B cannot stop focus from A's issued Study");
           assert.equal(Boolean(button(addSlot)), false, "B cannot add slots from A's issued Study");
           const retryStatus = "Retry focused study status";
@@ -490,6 +500,8 @@ test("mounted Opening study settles the original start before starting a differe
             activeStudy = true;
             await mount("reloaded-pending-addition");
             await until(() => button(retry), "reload leaves recovery available for A's retained Study card");
+            assert.deepEqual(glyphReads, ["?dataset=original&step=0"]);
+            assert.equal(document.querySelector('[alt="Only move"]'), null, "a foreign profile supplies no glyph");
             assert.equal(additionDeliveries.length, deliveredBefore, "reload checks context before recovering from A's journal");
             assert.equal(session.get(journal), saved);
           }

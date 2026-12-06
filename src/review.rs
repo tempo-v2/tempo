@@ -2252,7 +2252,7 @@ mod tests {
         use serde_json::json;
         let fixture = tempfile::tempdir()?;
         let path = fixture.path().join("grouped-study-route.sqlite3");
-        let mut db = db::Database::predecessor(&path, 75)?;
+        let mut db = db::Database::predecessor(&path, 76)?;
         let now = Utc::now().timestamp();
         prepare_evans(&mut db, now, EvansPrefix::Exact)?;
         let first = evans_next(&mut db, now)?;
@@ -2745,7 +2745,13 @@ mod tests {
         use serde_json::{Value, json};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("grouped.sqlite3");
-        let mut db = db::Database::init(&path)?;
+        let mut db = if fixture == ItalianFixture::Schema73 {
+            let predecessor = db::Database::predecessor(&path, 73)?;
+            db::Database::add_opening_focus_fixture(&predecessor)?;
+            predecessor
+        } else {
+            db::Database::init(&path)?
+        };
         let pgn = chess::parse_gap_pgn(
             "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 (3... Nf6 4. Ng5) 4. c3 Nf6 5. d4 exd4 6. b4 *",
         )?;
@@ -2947,17 +2953,7 @@ mod tests {
                 assert_eq!(reply["summary_bucket"], bucket);
                 if movement == "c2c3" {
                     if fixture == ItalianFixture::Schema73 {
-                        // This fixture creates current-schema issued state first,
-                        // then models a predecessor just before the stopped upgrade.
-                        db.execute_batch(
-                            "DROP TABLE opening_study_focus;
-                             DROP INDEX queue_opening_focus_pending;
-                             DROP TRIGGER queue_pending_replaced_focus;
-                             ALTER TABLE queue_issued DROP COLUMN opening_focus;
-                             ALTER TABLE queue_pending DROP COLUMN opening_focus;
-                             ALTER TABLE study_add_new DROP COLUMN opening_focus;",
-                        )?;
-                        db.pragma_update(None, "user_version", 73)?;
+                        db::Database::remove_opening_focus_fixture(&db)?;
                         db.execute("UPDATE study_order_state SET basis=revision", [])?;
                     }
                     drop(db);

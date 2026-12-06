@@ -94,6 +94,7 @@ pub enum Reader {
     TacticFeedback,
     TacticForEdit,
     TacticTitle,
+    MoveGlyphs,
     OpeningPatterns,
 }
 

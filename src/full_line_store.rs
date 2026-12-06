@@ -508,48 +508,47 @@ pub fn replay_move(
     Ok(None)
 }
 
-pub(crate) fn missed_first_move(
+/// The published primary move addresses the saved game comparison even when
+/// the settled play selected a different valid branch.
+pub(crate) fn settled_tactic_root(
     db: &Connection,
     play: i64,
     card: String,
-) -> Result<Option<crate::study::TacticMiss>> {
+) -> Result<Option<crate::study::SettledTacticRoot>> {
     let row = db
         .query_row(
-            "SELECT p.version,m.action,m.reply FROM lichess_plays p
-         JOIN lichess_moves m ON m.play=p.id AND m.step=0
-         WHERE p.id=?1 AND p.mode='study' AND p.ply=0 AND p.result IS NOT NULL",
+            "SELECT p.version,v.fen,json_extract(v.moves,'$[0]'),p.result,m.action
+             FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version)
+             LEFT JOIN lichess_moves m ON m.play=p.id AND m.step=0 AND p.ply=0
+             WHERE p.id=?1 AND p.mode='study' AND p.result IS NOT NULL",
             [play],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((version, action, reply)) = row else {
+    let Some((version, fen, Some(best), result, action)) = row else {
         return Ok(None);
     };
-    let crate::study::AnswerAction::Play(tried) = serde_json::from_str(&action)? else {
-        return Ok(None);
+    let tried = match (serde_json::from_str::<Outcome>(&result)?.rating, action) {
+        (crate::learning::Rating::Again, Some(action)) => match serde_json::from_str(&action)? {
+            crate::study::AnswerAction::Play(tried) if tried != best => Some(tried),
+            _ => None,
+        },
+        _ => None,
     };
-    let view: View = serde_json::from_str(&reply)?;
-    if !matches!(
-        view.result.map(|result| result.rating),
-        Some(crate::learning::Rating::Again)
-    ) {
-        return Ok(None);
-    }
-    Ok(view.solution.and_then(|route| {
-        let best = route.moves.into_iter().next()?;
-        (best != tried).then_some(crate::study::TacticMiss {
-            card,
-            fen: route.fen,
-            best,
-            version,
-            tried,
-        })
+    Ok(Some(crate::study::SettledTacticRoot {
+        card,
+        fen,
+        best,
+        version,
+        tried,
     }))
 }
 
@@ -589,4 +588,127 @@ pub fn commit_move(
         params![input.play, input.step, action, saved],
     )?;
     Ok(reply)
+}
+
+/// Look up a ply only on a settled play, using its issued version and branch.
+pub(crate) fn glyph_move(
+    db: &Connection,
+    play: i64,
+    ply: usize,
+) -> Result<Option<crate::chess::MoveContext>> {
+    if ply >= chess::MAX_PLIES
+        || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lichess_plays WHERE id=?1 AND result IS NOT NULL)",
+            [play],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(None);
+    }
+    let issued = load(db, play)?;
+    let Some(movement) = issued.route.moves.get(ply) else {
+        return Ok(None);
+    };
+    let movement = if ply + 1 == issued.ply {
+        issued.final_move.unwrap_or_else(|| movement.clone())
+    } else {
+        movement.clone()
+    };
+    let action = db
+        .query_row(
+            "SELECT action FROM lichess_moves WHERE play=?1 AND step=?2",
+            params![play, ply],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let played = action
+        .map(|action| serde_json::from_str::<crate::study::AnswerAction>(&action))
+        .transpose()?
+        .and_then(|action| action.played().map(str::to_owned));
+    Ok(Some(crate::chess::MoveContext {
+        fen: chess::fen(&chess::board_at(&issued.route, ply)?),
+        movement,
+        played,
+    }))
+}
+
+/// Analyze immutable versions, including former publications retained for play recovery.
+pub(crate) fn published_analysis_move(
+    db: &Connection,
+    row: i64,
+    index: usize,
+) -> Result<Option<chess::PublishedMove>> {
+    let record = db
+        .query_row(
+            "SELECT rowid,CASE WHEN octet_length(fen)<=256 THEN fen END,
+         CASE WHEN octet_length(moves)<=16384 THEN moves END,
+         CASE WHEN octet_length(branches)<=65536 THEN branches END
+         FROM lichess_versions WHERE rowid>=?1 AND rowid>0 ORDER BY rowid LIMIT 1",
+            [row],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(record.map(|(key, fen, moves, branches)| {
+        let index = if key == row { index } else { 0 };
+        let position = fen
+            .zip(moves)
+            .and_then(|(fen, moves)| route_ply(&fen, &moves, branches.as_deref(), index));
+        chess::PublishedMove {
+            row: key,
+            index,
+            position,
+        }
+    }))
+}
+
+fn route_ply(
+    fen: &str,
+    moves: &str,
+    branches: Option<&str>,
+    mut ply: usize,
+) -> Option<(String, String)> {
+    let moves = serde_json::from_str::<Vec<String>>(moves).ok()?;
+    let branches = branches
+        .map(serde_json::from_str::<Vec<Branch>>)
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
+    let routes = if branches.is_empty() {
+        vec![Branch {
+            moves,
+            endings: vec![],
+            checkmate_finish: false,
+        }]
+    } else {
+        branches
+    };
+    for branch in routes {
+        let count = branch.moves.len() + branch.endings.len();
+        if ply < count {
+            let route = chess::Route {
+                fen: fen.to_owned(),
+                moves: branch.moves,
+            };
+            let ordinary = route.moves.get(ply);
+            let (before, movement) = if let Some(movement) = ordinary {
+                (ply, movement)
+            } else {
+                let end = route.moves.len().checked_sub(1)?;
+                (end, branch.endings.get(ply - route.moves.len())?)
+            };
+            return Some((
+                chess::fen(&chess::board_at(&route, before).ok()?),
+                movement.clone(),
+            ));
+        }
+        ply -= count;
+    }
+    None
 }

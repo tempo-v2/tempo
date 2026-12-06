@@ -7,7 +7,7 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@tempo-v2/core-components": "file:vendor/tempo-v2-core-components-0.2.10.tgz",
+    "@tempo-v2/core-components": "file:vendor/tempo-v2-core-components-0.2.11.tgz",
     "chess.js": "1.4.0",
     "react": "19.2.6",
     "react-dom": "19.2.6"
