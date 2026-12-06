@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 const LINE_LIMIT: usize = 100;
 pub(crate) const PLY_LIMIT: usize = 200;
@@ -249,8 +252,66 @@ pub fn resolve(
 ) -> Result<Book> {
     let local_lines = lines(db, variant)?;
     let anchors = explicit_replies(color, &local_lines)?;
-    resolve_lines(db, base, color, &local_lines, &anchors, stopped)
+    resolve_lines(db, base, color, &local_lines, &anchors, stopped, None)
 }
+
+pub(crate) struct BranchCaptureBudget {
+    scopes: Cell<usize>,
+    plies: Cell<usize>,
+    replies: Cell<usize>,
+}
+
+impl BranchCaptureBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            scopes: Cell::new(128),
+            plies: Cell::new(250_000),
+            replies: Cell::new(100_000),
+        }
+    }
+
+    fn charge(left: &Cell<usize>, count: usize, resource: &str) -> Result<()> {
+        let remaining = left.get().checked_sub(count).ok_or_else(|| {
+            anyhow::anyhow!("Opening branch capture exceeded its {resource} limit")
+        })?;
+        left.set(remaining);
+        Ok(())
+    }
+
+    pub(crate) fn scopes(&self, count: usize) -> Result<()> {
+        Self::charge(&self.scopes, count, "repertoire and variant scope")
+    }
+
+    pub(crate) fn plies(&self, count: usize) -> Result<()> {
+        Self::charge(&self.plies, count, "ply")
+    }
+
+    pub(crate) fn reply(&self) -> Result<()> {
+        Self::charge(&self.replies, 1, "reply read")
+    }
+
+    pub(crate) fn scope_lookahead(&self) -> usize {
+        self.scopes.get() + 1
+    }
+}
+
+#[derive(Debug)]
+struct UnreachableOverride {
+    movement: String,
+    fen: String,
+}
+
+impl std::fmt::Display for UnreachableOverride {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "The variant replacement {} at {} has no reachable base reply. Remove it from the variant or restore the base line.",
+            self.movement, self.fen
+        )
+    }
+}
+
+impl std::error::Error for UnreachableOverride {}
 
 fn resolve_lines(
     db: &Connection,
@@ -259,6 +320,7 @@ fn resolve_lines(
     lines: &[Line],
     anchors: &BTreeMap<String, Reply>,
     stopped: &dyn Fn() -> bool,
+    budget: Option<&BranchCaptureBudget>,
 ) -> Result<Book> {
     let mut candidates = BTreeMap::new();
     let mut quarantined = BTreeSet::new();
@@ -275,6 +337,9 @@ fn resolve_lines(
             !stopped() && count < 100_000,
             "Base repertoire exceeds the variant scan budget."
         );
+        if let Some(budget) = budget {
+            budget.reply()?;
+        }
         let id: String = row.get(0)?;
         let answers: Vec<String> = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
         if row.get::<_, bool>(3)? || answers.len() != 1 {
@@ -294,6 +359,9 @@ fn resolve_lines(
     let mut seen_replacements = BTreeSet::new();
     let mut retained_conflicts = BTreeSet::new();
     let complete = catalog::visit_authored_routes(db, base, color, stopped, |route| {
+        if let Some(budget) = budget {
+            budget.plies(route.moves.len())?;
+        }
         let route = std::sync::Arc::new(route);
         walk(&route, |board, movement, ply| {
             let position = chess::position_id(board);
@@ -325,17 +393,23 @@ fn resolve_lines(
         .iter()
         .find(|(position, _)| !seen_replacements.contains(*position))
     {
-        anyhow::bail!(
-            "The variant replacement {} at {} has no reachable base reply. Remove it from the variant or restore the base line.",
-            reply.movement,
-            reply.fen
-        );
+        return Err(UnreachableOverride {
+            movement: reply.movement.clone(),
+            fen: reply.fen.clone(),
+        }
+        .into());
     }
     let mut local = BTreeMap::new();
     for line in lines {
         ensure!(!stopped(), "Variant scan exceeded its deadline.");
+        if let Some(budget) = budget {
+            budget.plies(line.start_at)?;
+        }
         if !follows_replacement(line, anchors, &shared)? {
             continue;
+        }
+        if let Some(budget) = budget {
+            budget.plies(line.route.moves.len())?;
         }
         let route = std::sync::Arc::new(line.route.clone());
         walk_local(color, line, &shared, |position, board, movement, ply| {
@@ -390,30 +464,47 @@ pub(crate) fn visit_study_overrides(
     base: &str,
     color: &str,
     stopped: &dyn Fn() -> bool,
+    budget: &BranchCaptureBudget,
     mut visit: impl FnMut(&str, chess::Route, usize) -> Result<()>,
 ) -> Result<()> {
     let mut query = db.prepare(
-        "SELECT id FROM opening_variant WHERE base=?1 AND color=?2 ORDER BY id LIMIT 129",
+        "SELECT id FROM opening_variant WHERE base=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
     let variants = query
-        .query_map((base, color), |row| row.get::<_, String>(0))?
+        .query_map((base, color, budget.scope_lookahead()), |row| {
+            row.get::<_, String>(0)
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    ensure!(variants.len() <= 128, "Opening branch variant limit");
+    budget.scopes(variants.len())?;
     for variant in variants {
         ensure!(!stopped(), "Opening branch preparation expired");
         let variant_lines = lines(db, &variant)?;
+        for line in variant_lines.iter().filter(|line| line.replaces) {
+            budget.plies(line.start_at)?;
+        }
         let anchors = explicit_replies(color, &variant_lines)?;
         if anchors.is_empty() {
             continue;
         }
-        let Ok(book) = resolve_lines(db, base, color, &variant_lines, &anchors, stopped) else {
+        let book = match resolve_lines(
+            db,
+            base,
+            color,
+            &variant_lines,
+            &anchors,
+            stopped,
+            Some(budget),
+        ) {
+            Ok(book) => book,
             // A later base edit can make a previously published override unavailable.
-            continue;
+            Err(error) if error.is::<UnreachableOverride>() => continue,
+            Err(error) => return Err(error),
         };
         for line in variant_lines.into_iter().filter(|line| line.replaces) {
             let mut route = line.route;
             let ply = line.start_at;
             route.moves.truncate(ply + 1);
+            budget.plies(ply + route.moves.len())?;
             let position = chess::position_id(&chess::board_at(&route, ply)?);
             if book
                 .replies
@@ -515,7 +606,7 @@ pub fn prepare_line(
     );
     current.push(line);
     let anchors = explicit_replies(color, &current)?;
-    let book = resolve_lines(db, base, color, &current, &anchors, stopped)?;
+    let book = resolve_lines(db, base, color, &current, &anchors, stopped, None)?;
     let mut line = current.pop().unwrap();
     ensure!(
         follows_replacement(&line, &anchors, &book.shared)?,

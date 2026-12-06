@@ -79,7 +79,8 @@ reply or variant revisions invalidate the current index. A coalesced Catalog
 worker runs after startup and checks for changes at five-second intervals. It
 uses one worker slot, zero read lock wait, a 60-second look-up, preparation and
 publication deadline and the existing single writer. Capture caps are 128
-repertoire/side scopes, 250,000 route plies and 65,536 distinct witnesses.
+repertoire/side or linked variant scopes, 250,000 replayed route plies,
+100,000 reply reads and 65,536 distinct witnesses.
 Indexed publication stages and reclaims at most 128 rows per transaction. The
 final head switch requires a complete generation at the captured revision.
 Issuance reads at most 2,049 candidate rows including lookahead and pins at most

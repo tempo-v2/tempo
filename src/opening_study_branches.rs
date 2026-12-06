@@ -11,8 +11,6 @@ use std::{
 };
 use tokio::sync::watch;
 
-const MAX_SCOPES: usize = 128;
-const MAX_PLIES: usize = 250_000;
 const MAX_WITNESSES: usize = 65_536;
 const MAX_SNAPSHOT_ROWS: usize = 2_048;
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024;
@@ -110,18 +108,18 @@ fn basis(db: &Connection) -> Result<(i64, Option<i64>)> {
 }
 
 fn build(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<BTreeSet<Witness>> {
+    let budget = opening_variants::BranchCaptureBudget::new();
     let mut heads = db.prepare(
         "SELECT repertoire,color FROM opening_catalog_head WHERE repertoire<>''
          ORDER BY repertoire,color LIMIT ?1",
     )?;
     let heads = heads
-        .query_map([MAX_SCOPES + 1], |r| {
+        .query_map([budget.scope_lookahead()], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    ensure!(heads.len() <= MAX_SCOPES, "Opening branch repertoire limit");
+    budget.scopes(heads.len())?;
     let mut witnesses = BTreeSet::new();
-    let mut plies_left = MAX_PLIES;
     for (repertoire, color) in heads {
         let mut lookup = db.prepare_cached(
             "SELECT CASE WHEN octet_length(answers)<=4096 THEN answers END
@@ -130,9 +128,7 @@ fn build(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<BTreeSet<Witness
         let mut active = HashMap::<String, Option<Vec<String>>>::new();
         let mut visit =
             |owner: &str, route: chess::Route, start_at: usize, only_anchor: bool| -> Result<()> {
-                plies_left = plies_left
-                    .checked_sub(route.moves.len())
-                    .ok_or_else(|| anyhow::anyhow!("Opening branch ply limit"))?;
+                budget.plies(route.moves.len())?;
                 let mut board = chess::position(&route.fen)?;
                 let mut prefix = root(&board);
                 for (ply, raw) in route.moves.iter().enumerate() {
@@ -145,6 +141,7 @@ fn build(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<BTreeSet<Witness
                         } else {
                             let position = chess::position_id(&board);
                             if !active.contains_key(&position) {
+                                budget.reply()?;
                                 let text = lookup
                                     .query_row((&repertoire, &color, &position), |r| {
                                         r.get::<_, Option<String>>(0)
@@ -195,6 +192,7 @@ fn build(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<BTreeSet<Witness
             &repertoire,
             &color,
             stopped,
+            &budget,
             |id, route, ply| visit(id, route, ply, true),
         )?;
     }
@@ -509,6 +507,21 @@ mod tests {
                 let writer = writer.clone();
                 move || -> Result<()> {
                     let mut reader = db::Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    if alternate == "g2g3" {
+                        reader.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                            AuthAction::Read {
+                                table_name: "opening_variant_line",
+                                ..
+                            } => Authorization::Deny,
+                            _ => Authorization::Allow,
+                        }));
+                        assert!(
+                            refresh(&mut reader, &writer, &stopped, Instant::now() + DEADLINE)
+                                .is_err()
+                        );
+                        assert_eq!(basis(&reader)?.1, None);
+                        reader.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                    }
                     refresh(&mut reader, &writer, &stopped, Instant::now() + DEADLINE)
                 }
             })
@@ -593,7 +606,10 @@ mod tests {
             let after = &receipt["view"];
             assert_eq!(after["opening"]["index"], view["opening"]["index"]);
             if result == "nudge" {
-                assert_eq!(after["opening"]["repertoire_nudge"], true);
+                assert_eq!(
+                    after["opening"]["repertoire_nudge"], true,
+                    "{tested}, {alternate}"
+                );
                 assert_eq!(after["opening"]["phase"], "prompt");
                 assert_eq!(after["fen"], view["fen"]);
                 assert!(after["opening"]["feedback"].is_null());

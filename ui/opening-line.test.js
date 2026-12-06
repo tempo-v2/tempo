@@ -23,11 +23,11 @@ function italianCommands(title, miss, nudge, label) {
   chess.move("b4");
   const afterTeach = chess.fen();
   function card(fen, legal, opening) {
-    const label = title(opening.revision);
+    const cardTitle = title(opening.revision);
     return {
       activity_mode: "opening_line", kind: "opening", result: null, editable: true,
       dataset, attempt: run, color: "white", study_day: day, fen, legal,
-      ...(label === undefined ? {} : { title: label }),
+      ...(cardTitle === undefined ? {} : { title: cardTitle }),
       opening: { run, prompts: 6, ...(label ? { repertoire_label: label } : {}),
         assessment: null, feedback: null, ...opening },
     };
