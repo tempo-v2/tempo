@@ -197,7 +197,7 @@ fn apply_rating(
         daily_store::refresh_parent(db, card, now)?;
     }
     let repeat = if matches!(rating, Rating::Again) {
-        queue_store::admit_repeat(db, card, attempt, now)?
+        queue_store::admit_repeat_for_work(db, card, attempt, study_store::work(db, attempt)?, now)?
     } else {
         queue_store::RepeatOutcome::None
     };
@@ -2914,7 +2914,9 @@ mod tests {
                         // then models a predecessor just before the stopped upgrade.
                         db.execute_batch(
                             "DROP TABLE opening_study_focus;
-                             DROP INDEX opening_reply_line_scope;
+                             DROP INDEX queue_opening_focus_pending;
+                             ALTER TABLE queue_issued DROP COLUMN opening_focus;
+                             ALTER TABLE queue_pending DROP COLUMN opening_focus;
                              ALTER TABLE study_add_new DROP COLUMN opening_focus;",
                         )?;
                         db.pragma_update(None, "user_version", 73)?;

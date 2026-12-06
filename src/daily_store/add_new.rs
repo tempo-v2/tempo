@@ -109,6 +109,7 @@ pub fn submit(db: &mut Connection, command: Command, now: i64) -> Result<Reply> 
     }
     if let Some(focus) = &command.opening_focus
         && (command.kind.name() != "opening"
+            || command.quantity != 1
             || !valid_request(focus)
             || !super::focus::owns_request(&tx, &command.day, focus)?)
     {
@@ -204,7 +205,7 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
         return Ok(false);
     }
     if let Some(focus) = &request.opening_focus
-        && !super::focus::owns_request(&tx, &request.day, focus)?
+        && (request.quantity != 1 || !super::focus::owns_request(&tx, &request.day, focus)?)
     {
         tx.commit()?;
         preparation.write(deadline, move |db| {
@@ -231,30 +232,62 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
     } else {
         day.tactic_limit
     };
-    let charged = charged(&tx, &day, &request.kind)?;
-    let baseline = old_limit.max(charged);
+    let used = charged(&tx, &day, &request.kind)?;
+    if let Some(focus) = request.opening_focus.clone()
+        && old_limit > used
+    {
+        tx.commit()?;
+        return preparation.write(deadline, move |db| {
+            let tx = db.transaction_with_behavior(Immediate)?;
+            let now = Utc::now().timestamp();
+            if now >= request.expires || day_at(now)? != request.day {
+                return Ok(false);
+            }
+            if !super::focus::owns_request(&tx, &request.day, &focus)? {
+                finish(&tx, &request.request, "unavailable", None)?;
+            } else {
+                let current =
+                    super::day(&tx, &request.day)?.context("Missing current Study day")?;
+                if current.opening_limit <= charged(&tx, &current, "opening")? {
+                    return Ok(false);
+                }
+                finish(&tx, &request.request, "added", Some(0))?;
+            }
+            tx.commit()?;
+            Ok(true)
+        });
+    }
+    let baseline = old_limit.max(used);
     let ceiling = baseline
         .checked_add(request.quantity as usize)
         .context("Introduction limit overflow")?;
     let mut proposed = day.clone();
     let (mut draft, overlay) = if opening {
         proposed.opening_limit = ceiling;
-        let extension =
-            priority::extended_draft(&tx, &proposed, &clock, || preparation.stopped(deadline))?;
-        (
-            extension.draft,
-            (clock.priority != 0).then_some((
-                extension.prefix,
-                extension.through,
-                extension.basis,
-                extension.updates,
-            )),
-        )
+        let stopped = || preparation.stopped(deadline);
+        if request.opening_focus.is_some() {
+            let input = super::opening_rows(&tx, &proposed, &clock)?.compile(stopped)?;
+            let draft = input
+                .draft_until(clock.openings, &[], input.source(&proposed), &[], stopped)
+                .context(crate::daily_openings::OpeningProjectionExpired)?;
+            (draft, None)
+        } else {
+            let extension = priority::extended_draft(&tx, &proposed, &clock, stopped)?;
+            (
+                extension.draft,
+                (clock.priority != 0).then_some((
+                    extension.prefix,
+                    extension.through,
+                    extension.basis,
+                    extension.updates,
+                )),
+            )
+        }
     } else {
         proposed.tactic_limit = ceiling;
         (tactic_draft(&tx, &proposed, clock.tactics)?, None)
     };
-    let added = draft.selected.len().saturating_sub(baseline - charged);
+    let added = draft.selected.len().saturating_sub(baseline - used);
     tx.commit()?;
     let mut prepared_overlay = None;
     if added != 0 {
@@ -280,6 +313,14 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
         }
         if !draft_current(&tx, &day, &draft)? {
             return Ok(false);
+        }
+        if request.opening_focus.is_some() {
+            let current = super::day(&tx, &request.day)?.context("Missing current Study day")?;
+            if current.opening_limit > charged(&tx, &current, "opening")? {
+                finish(&tx, &request.request, "added", Some(0))?;
+                tx.commit()?;
+                return Ok(true);
+            }
         }
         if added != 0 {
             if !publish_slots(&tx, &day, &draft)? {

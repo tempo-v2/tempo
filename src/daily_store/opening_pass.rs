@@ -20,6 +20,8 @@ pub(crate) struct Pass {
     pub route: chess::Route,
     pub members: Vec<Member>,
     pub balances: Vec<Option<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exhausted_focus_repeat: bool,
 }
@@ -61,12 +63,14 @@ fn eligible(
     card: &str,
     ply: usize,
     introductions: bool,
+    focus_request: Option<&str>,
 ) -> Result<Option<Eligibility>> {
     db.query_row(
         "SELECT p.schedule_version,p.availability_version,q.available_after,q.accepted_at,q.obligation,
              n.card_id IS NOT NULL,coalesce(n.waiting,0),d.card_id IS NOT NULL
          FROM prepared_queue p
          LEFT JOIN queue_pending q ON q.card_id=p.card_id AND q.availability=p.availability_version
+             AND (?6 IS NULL OR q.opening_focus=?6)
          LEFT JOIN daily_due d ON d.day=?1 AND d.generation=?2 AND d.card_id=p.card_id
              AND d.schedule_version=p.schedule_version
          LEFT JOIN daily_new n ON n.day=?1 AND n.generation=?3 AND n.card_id=p.card_id
@@ -76,7 +80,7 @@ fn eligible(
              AND (q.card_id IS NOT NULL OR (p.reserved=0 AND (d.card_id IS NOT NULL OR n.card_id IS NOT NULL)))
              AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id
                  AND (h.until_day IS NULL OR h.until_day>?1))",
-        params![day.key, day.due_head, day.opening_head, introductions, card],
+        params![day.key, day.due_head, day.opening_head, introductions, card, focus_request],
         |r| {
             Ok(Eligibility {
                 member: Member {
@@ -229,19 +233,30 @@ fn prepare_scope(
     remaining: &mut usize,
     deadline: Instant,
 ) -> Result<HashMap<usize, Candidate>> {
-    let mut stmt = db.prepare_cached(
+    let focus_request = if focus.is_some() {
+        Some(super::focus::active_request(db, &day.key)?.ok_or(Preparing)?)
+    } else {
+        None
+    };
+    let exact_line = focus.and_then(|scope| scope.line.as_deref());
+    let route_filter = if exact_line.is_some() {
+        " AND m.line=?3"
+    } else {
+        ""
+    };
+    let mut stmt = db.prepare_cached(&format!(
         "SELECT m.line,octet_length(o.canonical_route),o.start_at
          FROM opening_catalog_head h
          CROSS JOIN opening_catalog_line m ON
              (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          CROSS JOIN openings o ON o.id=m.line
-         WHERE (h.repertoire,h.color)=(?1,?2) AND (?3 IS NULL OR m.line=?3)",
-    )?;
-    let mut rows = stmt.query((
-        repertoire,
-        color,
-        focus.and_then(|scope| scope.line.as_deref()),
+         WHERE (h.repertoire,h.color)=(?1,?2){route_filter}",
     ))?;
+    let mut rows = if let Some(line) = exact_line {
+        stmt.query((repertoire, color, line))?
+    } else {
+        stmt.query((repertoire, color))?
+    };
     // Read only route metadata from the scope cursor. The addressed projection
     // below uses the remaining budget after processing each preceding route.
     let mut load_route = db.prepare_cached(
@@ -318,11 +333,14 @@ fn prepare_scope(
         let work = occurrences
             .into_iter()
             .map(|(ply, card, learned)| {
-                let eligible = eligible(db, day, &card, ply, introductions)?.filter(|work| {
-                    focus.is_none()
-                        || work.member.introduction
-                        || work.member.pending_after.is_some()
-                });
+                let eligible =
+                    eligible(db, day, &card, ply, introductions, focus_request.as_deref())?.filter(
+                        |work| {
+                            focus.is_none()
+                                || work.member.introduction
+                                || work.member.pending_after.is_some()
+                        },
+                    );
                 let parents = if eligible
                     .as_ref()
                     .is_some_and(|work| work.waiting > 0 && work.member.pending_after.is_none())
@@ -403,6 +421,7 @@ fn prepare_scope(
                     route,
                     members,
                     balances,
+                    focus: focus_request.clone(),
                     exhausted_focus_repeat: exhausted_repeat,
                 })?;
                 if let Some(old) = best.get(&index) {
@@ -454,7 +473,12 @@ fn projected_balances(day: &str, anchor: &Entry, members: &[Member]) -> Vec<Opti
         .collect()
 }
 
-pub(crate) fn member_current(db: &Connection, day: &str, member: &Member) -> Result<bool> {
+pub(crate) fn member_current(
+    db: &Connection,
+    day: &str,
+    member: &Member,
+    focus: Option<&str>,
+) -> Result<bool> {
     let Some(day) = super::day(db, day)? else {
         return Ok(false);
     };
@@ -462,7 +486,7 @@ pub(crate) fn member_current(db: &Connection, day: &str, member: &Member) -> Res
     if member.pending_after.is_none() && member.introduction && introductions {
         ensure!(day.openings_ready(&super::clock(db)?), Preparing);
     }
-    let Some(work) = eligible(db, &day, &member.card, member.ply, introductions)? else {
+    let Some(work) = eligible(db, &day, &member.card, member.ply, introductions, focus)? else {
         return Ok(false);
     };
     let current = &work.member;

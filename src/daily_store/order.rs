@@ -4,7 +4,7 @@ use crate::{
     daily_plan::{self, Group},
     queue_store,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::VecDeque, time::Instant};
@@ -366,14 +366,21 @@ fn read_pending(
     focus: Option<&super::focus::Scope>,
     remaining: &mut usize,
 ) -> Result<VecDeque<Pending>> {
-    let scope_filter = if focus.is_some() {
-        "q.kind='opening' AND EXISTS(SELECT 1 FROM active_opening_position c WHERE c.id=q.card_id
-          AND (c.repertoire_id,c.color)=(?8,?9) AND (?10 IS NULL OR EXISTS(
-              SELECT 1 FROM json_each(?10) WHERE value=c.id))) AND"
-    } else if tactic_only {
-        "q.kind='tactic' AND"
-    } else {
-        ""
+    let (pending_source, scope_filter) = match focus {
+        Some(scope) if scope.line.is_some() => (
+            "json_each(?9) member CROSS JOIN queue_pending q ON q.card_id=member.value",
+            "q.kind='opening' AND q.opening_focus=?8 AND",
+        ),
+        Some(_) => (
+            "queue_pending q INDEXED BY queue_opening_focus_pending",
+            "q.opening_focus=?8 AND q.kind='opening' AND EXISTS(
+             SELECT 1 FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.id)=(?9,?10,q.card_id)) AND",
+        ),
+        None if tactic_only => (
+            "queue_pending q INDEXED BY queue_tactic_pending_order",
+            "q.kind='tactic' AND",
+        ),
+        None => ("queue_pending q INDEXED BY queue_pending_order", ""),
     };
     let sql = format!(
         "SELECT q.card_id,q.kind,p.availability_version,p.schedule_version,q.available_after,
@@ -384,14 +391,12 @@ fn read_pending(
             AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id AND p.tactic_source IS NULL),
           q.accepted_at,q.obligation,
           (p.tactic_source IS NULL OR p.due_at IS NOT NULL)
-         FROM queue_pending q INDEXED BY {}
+         FROM {pending_source}
          CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-         WHERE {} p.active=1 AND p.availability_version=q.availability
+         WHERE {scope_filter} p.active=1 AND p.availability_version=q.availability
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
             AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
          ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7",
-        if tactic_only { "queue_tactic_pending_order" } else { "queue_pending_order" },
-        scope_filter,
     );
     let mut pending_stmt = db.prepare_cached(&sql)?;
     let mut params: Vec<&dyn rusqlite::ToSql> = vec![
@@ -403,25 +408,24 @@ fn read_pending(
         &tactics,
         &(WINDOW + 1),
     ];
-    let cards = focus
-        .filter(|scope| scope.line.is_some())
-        .map(|scope| {
+    let exact_cards;
+    let request;
+    if let Some(scope) = focus {
+        request = super::focus::active_request(db, &day.key)?.context(Preparing)?;
+        params.push(&request);
+        if scope.line.is_some() {
             let cards = scope.cards(db)?;
-            Ok::<_, anyhow::Error>(serde_json::to_string(
+            exact_cards = serde_json::to_string(
                 &cards
                     .iter()
                     .filter(|entry| entry.teachable)
                     .map(|entry| &entry.card)
                     .collect::<Vec<_>>(),
-            )?)
-        })
-        .transpose()?;
-    if let Some(scope) = focus {
-        params.extend([
-            &scope.repertoire as &dyn rusqlite::ToSql,
-            &scope.color,
-            &cards,
-        ]);
+            )?;
+            params.push(&exact_cards);
+        } else {
+            params.extend([&scope.repertoire as &dyn rusqlite::ToSql, &scope.color]);
+        }
     }
     let mut pending_rows = pending_stmt.query(rusqlite::params_from_iter(params))?;
     let mut pending = VecDeque::new();

@@ -101,6 +101,16 @@ pub(super) fn scope(db: &Connection, day: &str) -> Result<Option<Scope>> {
         .optional()?)
 }
 
+pub(super) fn active_request(db: &Connection, day: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT request FROM opening_study_focus WHERE active=1 AND day=?1",
+            [day],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 pub(super) fn owns_request(db: &Connection, day: &str, request: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM opening_study_focus WHERE active=1 AND day=?1 AND request=?2)",
@@ -136,15 +146,27 @@ pub(crate) fn unseen(db: &Connection, now: i64) -> Result<Option<Availability>> 
         return Ok(None);
     };
     let scope = current.scope;
-    let unseen = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM active_opening_position c WHERE (c.repertoire_id,c.color)=(?1,?2)
-              AND (?3 IS NULL OR EXISTS(SELECT 1 FROM opening_reply_line l WHERE l.card=c.id AND l.line=?3))
-              AND NOT EXISTS(SELECT 1 FROM learning WHERE card_id=c.id)
-        )",
-        (&scope.repertoire, &scope.color, &scope.line),
-        |row| row.get(0),
-    )?;
+    let unseen = if scope.line.is_some() {
+        let mut unseen = false;
+        let mut learned =
+            db.prepare_cached("SELECT EXISTS(SELECT 1 FROM learning WHERE card_id=?1)")?;
+        for entry in scope.cards(db)?.into_iter().filter(|entry| entry.teachable) {
+            if !learned.query_row([entry.card], |row| row.get::<_, bool>(0))? {
+                unseen = true;
+                break;
+            }
+        }
+        unseen
+    } else {
+        db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM active_opening_position c WHERE (c.repertoire_id,c.color)=(?1,?2)
+                  AND NOT EXISTS(SELECT 1 FROM learning WHERE card_id=c.id)
+            )",
+            (&scope.repertoire, &scope.color),
+            |row| row.get(0),
+        )?
+    };
     Ok(Some(Availability {
         request: current.request,
         unseen,
@@ -216,8 +238,8 @@ pub(crate) fn apply(db: &mut Connection, command: Command, now: i64) -> Result<D
             db::check_dataset(&tx, &dataset)?;
             validate_request(&request)?;
             let changed = tx.execute(
-                "UPDATE opening_study_focus SET active=0 WHERE request=?1 AND active=1",
-                [&request],
+                "UPDATE opening_study_focus SET active=0 WHERE request=?1 AND active=1 AND day=?2",
+                (&request, &day),
             )?;
             (request, false, changed)
         }
@@ -244,20 +266,29 @@ impl Scope {
     pub(super) fn cards(&self, db: &Connection) -> Result<Vec<FocusCard>> {
         if let Some(line) = &self.line {
             let content = db.query_row(
-                "SELECT route,start_at FROM active_opening_routes WHERE id=?1 AND repertoire_id=?2 AND color=?3
-                 AND octet_length(route)<=32768",
+                "SELECT CASE WHEN octet_length(o.canonical_route)<=32768 THEN o.canonical_route
+                         WHEN o.canonical_route IS NULL AND octet_length(o.route)<=32768 THEN o.route END,
+                        o.start_at
+                 FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
+                   ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+                 CROSS JOIN openings o ON o.id=m.line
+                 WHERE (h.repertoire,h.color,m.line)=(?2,?3,?1)",
                 (line, &self.repertoire, &self.color),
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)),
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, usize>(1)?)),
             ).optional()?;
             let Some((route, start_at)) = content else {
                 return Ok(Vec::new());
             };
+            let route = route.ok_or(Preparing)?;
+            let mut remaining = super::CAPTURE_BYTES - route.len();
             let route: chess::Route = serde_json::from_str(&route)?;
             let mut cards = Vec::new();
             let mut unique = HashSet::new();
             let mut complete = true;
             let mut reply = db.prepare_cached(
-                "SELECT c.id,EXISTS(SELECT 1 FROM json_each(c.answers) WHERE value=?4)
+                "SELECT c.id,CASE WHEN octet_length(c.answers)<=?5 THEN
+                    EXISTS(SELECT 1 FROM json_each(c.answers) WHERE value=?4) END,
+                    octet_length(c.answers)
                  FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
             )?;
             chess::visit_route(&route, |ply, board, movement| {
@@ -271,10 +302,26 @@ impl Scope {
                             &self.color,
                             chess::position_id(board),
                             chess::uci(movement),
+                            remaining,
                         ),
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<bool>>(1)?,
+                                row.get::<_, usize>(2)?,
+                            ))
+                        },
                     )
                     .optional()?;
+                let current = current
+                    .map(|(card, matching, answer_bytes)| {
+                        let matching = matching.ok_or(Preparing)?;
+                        remaining = remaining
+                            .checked_sub(answer_bytes + card.len())
+                            .ok_or(Preparing)?;
+                        Ok::<_, Preparing>((card, matching))
+                    })
+                    .transpose()?;
                 match current {
                     Some((card, true)) if unique.insert(card.clone()) => {
                         let teachable = ply >= start_at

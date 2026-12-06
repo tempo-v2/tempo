@@ -95,7 +95,18 @@ pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
 /// Save only this failed target. In particular, accepting Again never draws,
 /// charges, or reserves other targets to fill a speculative repeat deck.
 /// The saved draw counts subsequent real target selections, not context moves.
+#[cfg(test)]
 pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Result<RepeatOutcome> {
+    admit_repeat_for_work(db, card, attempt, None, now)
+}
+
+pub fn admit_repeat_for_work(
+    db: &Connection,
+    card: &str,
+    attempt: i64,
+    work: Option<i64>,
+    now: i64,
+) -> Result<RepeatOutcome> {
     if !can_repeat(db, card)?
         || db.query_row(
             "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
@@ -118,7 +129,7 @@ pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Resu
         return Ok(RepeatOutcome::AlreadyPending { obligation });
     }
     let draw = queue::draw_repeat_offset();
-    save_repeat(db, card, Some(attempt), now, draw)?;
+    save_repeat(db, card, Some(attempt), now, draw, work)?;
     Ok(RepeatOutcome::Deferred {
         obligation: attempt,
         draw,
@@ -131,16 +142,19 @@ fn save_repeat(
     attempt: Option<i64>,
     now: i64,
     draw: u8,
+    work: Option<i64>,
 ) -> Result<()> {
     seed_card(db, card, true)?;
     db.execute(
-        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
-         SELECT p.card_id,p.kind,p.availability_version,s.selected+?4,?3,?2
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation,opening_focus)
+         SELECT p.card_id,p.kind,p.availability_version,s.selected+?4,?3,?2,
+                (SELECT opening_focus FROM queue_issued WHERE work=?5 AND card_id=p.card_id
+                    AND availability=p.availability_version)
          FROM prepared_queue p CROSS JOIN queue_state s WHERE p.card_id=?1 AND p.active=1
          ON CONFLICT(card_id) DO UPDATE SET availability=excluded.availability,
              available_after=excluded.available_after,accepted_at=excluded.accepted_at,
-             obligation=excluded.obligation",
-        params![card, attempt, now, draw],
+             obligation=excluded.obligation,opening_focus=excluded.opening_focus",
+        params![card, attempt, now, draw, work],
     )?;
     Ok(())
 }
@@ -177,7 +191,7 @@ pub fn requeue_corrected_opening(
     } else {
         0
     };
-    save_repeat(db, card, None, now, offset)
+    save_repeat(db, card, None, now, offset, None)
 }
 
 /// Apply one eligibility change; order and lane publication recheck their basis.
@@ -255,31 +269,48 @@ fn opening_current(db: &Connection, card: &str) -> Result<bool> {
     )?)
 }
 
-fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result<Selected> {
+fn issue(
+    db: &Connection,
+    entry: &daily_store::order::Entry,
+    now: i64,
+    focus: Option<&str>,
+) -> Result<Selected> {
     let card = &entry.card;
     let kind = &entry.kind;
     anyhow::ensure!(kind != "opening" || opening_current(db, card)?, Preparing);
-    let work = db
-        .query_row(
-            "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation)
-         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation
+    let params: [&dyn rusqlite::ToSql; 8] = [
+        card,
+        &now,
+        &entry.availability,
+        &entry.schedule,
+        &entry.pending_after,
+        &entry.pending_accepted_at,
+        &entry.obligation,
+        kind,
+    ];
+    let (column, value, focus_guard) = if kind == "opening" {
+        (
+            ",opening_focus",
+            ",coalesce(q.opening_focus,?9)",
+            " AND (?9 IS NULL OR q.card_id IS NULL OR q.opening_focus=?9)",
+        )
+    } else {
+        ("", "", "")
+    };
+    let query = format!(
+        "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation{column})
+         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation{value}
          FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id
          WHERE p.card_id=?1 AND p.active=1 AND p.availability_version=?3 AND p.schedule_version=?4
-           AND p.kind=?8
-           AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7
-         RETURNING work",
-            params![
-                card,
-                now,
-                entry.availability,
-                entry.schedule,
-                entry.pending_after,
-                entry.pending_accepted_at,
-                entry.obligation,
-                kind,
-            ],
-            |r| r.get(0),
-        )
+           AND p.kind=?8 AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7{focus_guard}
+         RETURNING work"
+    );
+    let focus_param: &dyn rusqlite::ToSql = &focus;
+    let params = params
+        .into_iter()
+        .chain((kind == "opening").then_some(focus_param));
+    let work = db
+        .query_row(&query, rusqlite::params_from_iter(params), |r| r.get(0))
         .optional()?
         .ok_or(Preparing)?;
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
@@ -341,6 +372,7 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
                     first,
                     now,
                     pass.exhausted_focus_repeat && pass.members.len() == 1,
+                    pass.focus.as_deref(),
                 )?,
                 None => None,
             };
@@ -366,7 +398,7 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
             return Ok(Some(selected));
         }
         daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now)?;
+        let selected = issue(db, &entry, now, None)?;
         daily_store::order::advance(db, &key, &entry)?;
         Ok(Some(selected))
     })();
@@ -479,7 +511,7 @@ pub(crate) fn select_tactic(
         let Some(entry) = candidate else { continue };
         db.execute("DELETE FROM queue_issued", [])?;
         daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now)?;
+        let selected = issue(db, &entry, now, None)?;
         // This did not consume the daily head. Its simulated successors must
         // be rebuilt against the changed slot and real selection counter.
         db.execute(
@@ -525,6 +557,7 @@ fn issue_pass_member(
     member: &opening_pass::Member,
     now: i64,
     exhausted_focus_repeat: bool,
+    focus: Option<&str>,
 ) -> Result<Option<Selected>> {
     if let Some(after) = member.pending_after.filter(|_| !exhausted_focus_repeat) {
         let selected: i64 = db.query_row(
@@ -536,7 +569,8 @@ fn issue_pass_member(
             return Ok(None);
         }
     }
-    if !opening_pass::member_current(db, day, member)? || !opening_current(db, &member.card)? {
+    if !opening_pass::member_current(db, day, member, focus)? || !opening_current(db, &member.card)?
+    {
         return Ok(None);
     }
     let entry = daily_store::order::Entry {
@@ -555,7 +589,7 @@ fn issue_pass_member(
         mix_before: None,
     };
     daily_store::commit_slot(db, &member.card, now)?;
-    let selected = issue(db, &entry, now)?;
+    let selected = issue(db, &entry, now, focus)?;
     db.execute(
         "UPDATE study_order_state SET basis=NULL WHERE singleton=1",
         [],
@@ -583,7 +617,8 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     else {
         return Ok(None);
     };
-    let Some(selected) = issue_pass_member(db, &day, member, now, false)? else {
+    let Some(selected) = issue_pass_member(db, &day, member, now, false, plan.focus.as_deref())?
+    else {
         return Ok(None);
     };
     if let Some(balance) = plan.balances.get(cursor).copied().flatten() {
@@ -623,9 +658,9 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
         };
         if resume {
             db.execute(
-                "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+                "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation,opening_focus)
                  SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),
-                    ?2,q.obligation FROM queue_issued q
+                    ?2,q.obligation,q.opening_focus FROM queue_issued q
                  CROSS JOIN prepared_queue p ON p.card_id=q.card_id
                  WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability",
                 params![work, now],
@@ -1275,7 +1310,7 @@ mod tests {
             tactic(&db, &format!("new-{index}"), None)?;
         }
         prepare(&mut db, now)?;
-        save_repeat(&db, "failed", Some(42), now, 5)?;
+        save_repeat(&db, "failed", Some(42), now, 5, None)?;
         daily_store::order::prepare_test(&mut db, now)?;
         for index in 0..5 {
             let selected = select(&db, now)?.unwrap();
@@ -1342,7 +1377,7 @@ mod tests {
         let (_directory, mut db, now) = fixture()?;
         tactic(&db, "target", Some(now + 86_400))?;
         prepare(&mut db, now)?;
-        save_repeat(&db, "target", Some(42), now, 5)?;
+        save_repeat(&db, "target", Some(42), now, 5, None)?;
         daily_store::order::prepare_test(&mut db, now)?;
         let first = select(&db, now)?.unwrap();
         let repair = serde_json::to_value(repair_work(&db, "target")?)?;
@@ -1545,7 +1580,7 @@ mod tests {
                 [now + 86_400],
             )?;
             db.execute(
-                "INSERT INTO queue_pending SELECT card_id,kind,availability_version,100000,0,42
+                "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation) SELECT card_id,kind,availability_version,100000,0,42
                  FROM prepared_queue WHERE card_id<>'fresh'",
                 [],
             )?;

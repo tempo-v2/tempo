@@ -92,7 +92,13 @@ impl Pass {
                 }
             } else {
                 let graph = Graph {
-                    routes: &self.input.authored.projection.prerequisites,
+                    routes: &self
+                        .input
+                        .authored
+                        .as_ref()
+                        .expect("ordinary opening projection")
+                        .projection
+                        .prerequisites,
                     availability: &self.input.lifecycles,
                     introduced: &self.input.introduced,
                 };
@@ -503,8 +509,7 @@ pub(super) fn extended_draft(
     let mut pass = Pass::new(basis.clone(), input, day.fresh, clock.sequence, None, 0);
     let mut updates = Vec::new();
     let mut update_bytes = 0;
-    while clock.priority != 0 && pass.input.focus.is_none() && pass.prefix.len() < pass.input.limit
-    {
+    while clock.priority != 0 && pass.prefix.len() < pass.input.limit {
         ensure!(!stopped(), OpeningProjectionExpired);
         pass.roots = goals::roots(db, pass.cursor)?.into();
         if pass.roots.is_empty() {
