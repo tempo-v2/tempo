@@ -609,17 +609,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
         kind: "opening".into(),
         editable: true,
         study_day: run.day,
-        summary_bucket: db.query_row(
-            "SELECT summary_bucket FROM attempts WHERE id=?1",
-            [run.attempt],
-            |row| {
-                Ok(row
-                    .get_ref(0)?
-                    .as_str()
-                    .ok()
-                    .and_then(crate::study_summary::SummaryBucket::from_key))
-            },
-        )?,
+        summary_bucket: crate::study_summary_store::read(db, run.attempt),
         // The opening board uses the separately bounded repertoire label.
         title: String::new(),
         color: run.exercise.color,

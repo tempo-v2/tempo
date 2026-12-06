@@ -9,7 +9,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
     }
     let row = db
         .query_row(
-            "SELECT a.id,c.kind,c.color,c.fen,a.result,a.submission,c.personal_editable,a.summary_bucket
+            "SELECT a.id,c.kind,c.color,c.fen,a.result,a.submission,c.personal_editable
          FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id",
             [],
             |r| {
@@ -21,13 +21,12 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, bool>(6)?,
-                    r.get_ref(7)?.as_str().ok().and_then(SummaryBucket::from_key),
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(attempt, kind, color, fen, result, submission, editable, summary_bucket)| {
+        |(attempt, kind, color, fen, result, submission, editable)| {
             // Openings have exactly one consumer: the contextual opening exercise.
             ensure!(kind == "tactic", Conflict::Attempt);
             let activity = if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
@@ -60,7 +59,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                 legal: chess::legal(&chess::position(&fen)?),
                 fen,
                 activity,
-                summary_bucket,
+                summary_bucket: crate::study_summary_store::read(db, attempt),
                 editable,
                 study_day: crate::learning::day_at(chrono::Utc::now().timestamp())?,
             })

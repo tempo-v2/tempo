@@ -279,13 +279,14 @@ pub fn opening_command_at(
     now: i64,
 ) -> Result<serde_json::Value> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    let next_work = opening_line::next_target(&tx, &input, now)?
-        .map(|card| {
+    let next_work = if let Some(card) = opening_line::next_target(&tx, &input, now)? {
+        Some(
             queue_store::advance_opening_pass(&tx, &card, now)?
-                .map(|work| opening_issuance(&tx, work))
-                .transpose()
-        })
-        .transpose()?;
+                .map(|work| opening_issuance(&tx, work)),
+        )
+    } else {
+        None
+    };
     let applied = opening_line::apply(&tx, input, now, opening_assessment, next_work)?;
     if let Some((work, completed)) = applied.finished {
         queue_store::finish(&tx, work, completed, now)?;
@@ -294,11 +295,19 @@ pub fn opening_command_at(
     Ok(applied.reply)
 }
 
-fn opening_issuance(db: &Connection, work: i64) -> Result<opening_line::Issuance> {
-    Ok(opening_line::Issuance {
+fn opening_issuance(db: &Connection, work: i64) -> opening_line::Issuance {
+    opening_line::Issuance {
         work,
-        summary_bucket: queue_store::summary_bucket(db, work)?,
-    })
+        summary_bucket: issued_summary_bucket(db, work),
+    }
+}
+
+fn issued_summary_bucket(
+    db: &Connection,
+    work: i64,
+) -> Option<crate::study_summary::SummaryBucket> {
+    // The heading indicator can be unavailable while the lease remains valid.
+    queue_store::summary_bucket(db, work).ok().flatten()
 }
 
 pub fn next_requested(
@@ -351,7 +360,7 @@ fn next_with_source(
             Some(opening_line::start_pass(
                 &tx,
                 &target.card,
-                opening_issuance(&tx, target.work)?,
+                opening_issuance(&tx, target.work),
                 now,
                 pass,
             )?)
@@ -360,7 +369,7 @@ fn next_with_source(
             study_store::issue_with_summary(
                 &tx,
                 Some((&target.card, &target.kind)),
-                queue_store::summary_bucket(&tx, target.work)?,
+                issued_summary_bucket(&tx, target.work),
             )?;
             study_store::bind_work(&tx, target.work)?;
             study_store::current(&tx)?
@@ -746,9 +755,13 @@ mod tests {
         db.execute_batch("DROP TRIGGER temp.forbidden_issue_policy")?;
         db.flush_prepared_statement_cache();
         db.authorizer(Some(guard));
-        let result = next_at(&mut db, input(), now)?;
+        let issued = next_at(&mut db, input(), now)?.expect("published target");
         assert_eq!(
-            study_store::test_attempt_card(&db, result.expect("published target").attempt)?,
+            issued.summary_bucket, None,
+            "the display inputs were denied"
+        );
+        assert_eq!(
+            study_store::test_attempt_card(&db, issued.attempt)?,
             targets[1]
         );
         Ok(())
@@ -2816,6 +2829,82 @@ mod tests {
                 |r| r.get::<_, i64>(0)
             )?,
             if chain { 4 } else { 3 }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opening_acceptance_survives_an_unavailable_summary_bucket() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use serde_json::json;
+
+        let files = tempfile::tempdir()?;
+        let mut store = db::Database::init(&files.path().join("opening-summary.sqlite3"))?;
+        crate::catalog::save_opening(
+            &store,
+            &crate::catalog::OpeningInput {
+                name: "One move".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let now = Utc::now().timestamp();
+        test_day(&mut store)?;
+        let issued = next_at(
+            &mut store,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            now,
+        )?
+        .unwrap();
+        assert_eq!(
+            issued.summary_bucket,
+            Some(crate::study_summary::SummaryBucket::New)
+        );
+        let command = || {
+            serde_json::from_value(json!({
+                "dataset": issued.dataset,
+                "run": issued.attempt,
+                "revision": 0,
+                "action": {"kind": "play", "movement": "e2e4"},
+            }))
+        };
+        store.flush_prepared_statement_cache();
+        store.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "attempts",
+                column_name: "summary_bucket",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(
+            opening_line::current_at(&store, now)?
+                .unwrap()
+                .summary_bucket
+                .is_none()
+        );
+        let accepted = opening_command_at(&mut store, command()?, now)?;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+        assert!(accepted["view"].get("summary_bucket").is_none());
+        store.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(
+            store.query_row("SELECT count(*) FROM learning", [], |row| row
+                .get::<_, i64>(0))?,
+            1,
+        );
+        let writes = store.total_changes();
+        assert_eq!(opening_command_at(&mut store, command()?, now)?, accepted);
+        assert_eq!(store.total_changes(), writes);
+        assert_eq!(
+            opening_line::current_at(&store, now)?
+                .unwrap()
+                .summary_bucket,
+            issued.summary_bucket
         );
         Ok(())
     }
