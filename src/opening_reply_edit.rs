@@ -614,6 +614,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reply_edit_bounds_the_selected_and_other_published_routes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = db::Database::init(&temp.path().join("route-budget.sqlite3"))?;
+        let root = authored(&db, "Root", "e2e4 e7e5", 0, None)?;
+        let sibling = authored(&db, "Branch", "e2e4 c7c5", 0, Some(&root))?;
+        let command = ReplaceReply {
+            dataset: db::dataset(&db)?,
+            request: "ead61288-10fb-4c48-9e72-ed5534454bb0".into(),
+            line_id: root.clone(),
+            revision: opening_replacement::revision(&db, &root)?,
+            ply: 0,
+            movement: "d2d4".into(),
+        };
+        let initial = db.total_changes();
+        command.prepare(&db, &|| Ok(()))?;
+        assert_eq!(db.total_changes(), initial);
+        let padding = " ".repeat(MAX_ROUTE_BYTES);
+        for line in [&root, &sibling] {
+            let original: String = db.query_row(
+                "SELECT canonical_route FROM openings WHERE id=?1",
+                [line],
+                |row| row.get(0),
+            )?;
+            db.execute(
+                "UPDATE openings SET canonical_route=canonical_route || ?2 WHERE id=?1",
+                (line, &padding),
+            )?;
+            let writes = db.total_changes();
+            assert!(matches!(
+                command.prepare(&db, &|| Ok(())),
+                Err(error) if matches!(error.downcast_ref::<Rejected>(), Some(Rejected::OverBudget))
+            ));
+            assert_eq!(db.total_changes(), writes);
+            db.execute("UPDATE openings SET canonical_route=?2 WHERE id=?1", (line, original))?;
+        }
+        Ok(())
+    }
+
     fn card_at(repertoire: &str, route: &chess::Route, ply: usize) -> Result<String> {
         Ok(Reply {
             position: chess::position_id(&chess::board_at(route, ply)?),
