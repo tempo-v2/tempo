@@ -115,7 +115,7 @@ function useBook(dataset, moves, selected) {
   return { current, retry: () => retry(n => n + 1), setExtra, busy: Boolean(extra) };
 }
 
-export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft }) {
+export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening }) {
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -129,10 +129,11 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft })
   }), [retry]);
   return <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
-    sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft} />;
+    sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
+    onStudyOpening={onStudyOpening} />;
 }
 
-function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft }) {
+function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening }) {
   const [session, setSession] = useState(fresh);
   const [activeDataset, setActiveDataset] = useState(null);
   const [staleSources, setStaleSources] = useState({});
@@ -249,7 +250,13 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
       ? { ply: matched, uci: entered[matched], san: departureMove.san } : null;
     setSession(prior => ({ ...prior, analysis: {
       moves, ply: line ? Math.min(ply, moves.length) : moves.length, lastGameMove,
+      sourceLine: line ? { id: line.id, name: line.name } : null,
     } }));
+  }
+
+  function studyOpening(line) {
+    onStudyOpening({ dataset, repertoire: selected.id, color: selected.color,
+      name: line?.name ?? selected.example_line, line: line?.id });
   }
 
   function draft(moves) {
@@ -306,6 +313,9 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line} ({book.color})
           </option>)}
         </select></label>
+        {onStudyOpening && dataset && selected && <button type="button" onClick={() => studyOpening(null)}>
+          Study repertoire
+        </button>}
         {current?.error && <p role="alert">{current.error}{" "}<button type="button" onClick={retry}>Retry book lookup</button></p>}
         {!current && dataset && <p role="status">Checking saved lines…</p>}
         {!analysis && <>
@@ -326,7 +336,11 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           </div>
           {chosen ? <>
             {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
-            <ul>{chosen.lines.map(line => <li key={line.id}><button type="button" onClick={() => analyze(line)}>{line.name}</button></li>)}</ul>
+            <ul>{chosen.lines.map(line => <li key={line.id} className="controls">
+              <button type="button" onClick={() => analyze(line)}>{line.name}</button>
+              {onStudyOpening && dataset && <button type="button" aria-label={`Study line ${line.name}`}
+                onClick={() => studyOpening(line)}>Study line</button>}
+            </li>)}</ul>
             {chosen.more_lines && <button type="button" disabled={busy}
               onClick={() => setExtra({ line_after: chosen.more_lines })}>More saved lines</button>}
           </> : <>
@@ -345,6 +359,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </>}
         {analysis && <>
           <div className="controls">
+            {onStudyOpening && dataset && selected && analysis.sourceLine && <button type="button"
+              onClick={() => studyOpening(analysis.sourceLine)}>Study line {analysis.sourceLine.name}</button>}
             {canTryGameMove && <button type="button" onClick={() => enter(gameMove.uci)}>
               Try your game move · {gameMove.san}
             </button>}

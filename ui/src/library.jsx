@@ -178,7 +178,7 @@ function decodeOpeningPreview(body) {
 }
 
 export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard,
-  continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled }) {
+  continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, initialRepertoire }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
   const renameView = useRef(0);
@@ -190,7 +190,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       dismiss(renameToast.current);
     };
   }, [dismiss]);
-  const [selectedRepertoire, setSelectedRepertoire] = useState(null);
+  const [selectedRepertoire, setSelectedRepertoire] = useState(() => initialRepertoire
+    ? { ...initialRepertoire, key: repertoireKey(initialRepertoire) } : null);
   const [rename, setRename] = useState(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState("");
@@ -837,6 +838,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       <button type="button" disabled={renameBusy} onClick={() => setRename(null)}>Cancel rename</button>
     </div>
   </form>;
+  function studyRepertoire(book) {
+    onStudyOpening({ dataset, repertoire: book.id, color: book.color, name: book.example_line });
+  }
+  function studyLine(line) {
+    onStudyOpening({ dataset, repertoire: line.repertoire_id, color: line.color, line: line.id, name: line.name });
+  }
   const savedLines = <section aria-label={selectedBook ? "Saved repertoire lines" : "Repertoires"} className="saved-repertoire-lines">
     {catalogChanged && <p role="status">The Tempo profile changed. Reopen Openings to use the active repertoire library.</p>}
     {renameError && <p className="error" role="alert">{renameError}</p>}
@@ -861,6 +868,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     {selectedBook ? <>
       <div className="controls">
         <button onClick={() => browseRepertoire(null)}>All repertoires</button>
+        {onStudyOpening && <button disabled={!canUseLibrary} onClick={() => studyRepertoire(selectedBook)}>Study repertoire</button>}
         {!rename && <button disabled={renameBusy || renameBlocked || !canUseLibrary} onClick={() => beginRename(selectedBook)}>Rename</button>}
       </div>
       <h2>{selectedBook.example_line} <small>{selectedBook.color === "white" ? "White" : "Black"}</small></h2>
@@ -877,8 +885,11 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               setPly(0);
             }}>{line.name}</button> },
           moves: { label: "Moves", render: line => <LinePreview route={line.route} /> },
-          actions: { label: "Actions", render: line => <button type="button" disabled={lineEditBlocked}
-            aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button> },
+          actions: { label: "Actions", render: line => <div className="repertoire-actions">
+            {onStudyOpening && <button type="button" disabled={!canUseLibrary}
+              aria-label={"Study line " + line.name} onClick={() => studyLine(line)}>Study line</button>}
+            <button type="button" disabled={lineEditBlocked}
+            aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button></div> },
         }} />
       <More list={list} />
     </> : <>
@@ -894,6 +905,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
           actions: { label: "Actions", render: entry => <div className="repertoire-actions">
             <button type="button" disabled={!canUseLibrary} aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
               onClick={() => browseRepertoire(entry)}>Browse moves</button>
+            {onStudyOpening && <button type="button" disabled={!canUseLibrary}
+              aria-label={"Study repertoire " + entry.example_line + " (" + entry.color + ")"}
+              onClick={() => studyRepertoire(entry)}>Study repertoire</button>}
             {(!rename || choiceKey(rename.entry) !== choiceKey(entry)) && <button type="button"
               disabled={renameBusy || renameBlocked || !canUseLibrary}
               aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
@@ -969,6 +983,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
           <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly}
             controlsTarget={controlsTarget}>
             <div className="controls">
+              {onStudyOpening && <button disabled={!canUseLibrary} onClick={() => studyLine(opening)}>Study line</button>}
               <button className="primary" disabled={lineEditBlocked} onClick={() => openEditor(opening)}>Edit line</button>
               {creating ? <button onClick={() => {
                 setOpening(null);

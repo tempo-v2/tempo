@@ -6,9 +6,11 @@ import { ExerciseLayout } from "./exercise_layout.jsx";
 import { useRepertoirePages } from "./repertoire_pages.js";
 import { openingPause } from "./opening_playback.js";
 
-export function Drill({ overlayOpen, playbackDelayMs }) {
+export function Drill({ overlayOpen, playbackDelayMs, opening, onExit }) {
   const [color, choose] = useState(null);
-  return color ? <Session color={color} stop={() => choose(null)} overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
+  const practiceColor = opening?.color ?? color;
+  return practiceColor ? <Session color={practiceColor} opening={opening} stop={onExit ?? (() => choose(null))}
+    overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
     : <section><h1>Drill</h1><div className="controls">
       <button onClick={() => choose("white")}>White</button>
       <button onClick={() => choose("black")}>Black</button>
@@ -74,7 +76,7 @@ function drillPlayback(view, operation, body, issued) {
     playback.moves[0] === body.uci && playback.moves.length <= 2 ? playback : null;
 }
 
-function Session({ color, stop, overlayOpen, playbackDelayMs }) {
+function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
   const startSelection = useRef([]);
@@ -90,7 +92,14 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   const send = useCallback(async (operation, body) => {
     if (active.current) return;
     const issued = latest.current;
-    const delivery = api("drill/" + operation, body, AbortSignal.timeout(2000), { requireJson: true });
+    const signal = AbortSignal.timeout(2000);
+    const request = () => api("drill/" + operation, body, signal, { requireJson: true });
+    const delivery = request().catch(async error => {
+      if (error.status !== 503 || error.code !== "view_unavailable" || !mounted.current) throw error;
+      await new Promise(resolve => setTimeout(resolve, 300));
+      if (!mounted.current || document.hidden || signal.aborted) throw error;
+      return request();
+    });
     active.current = delivery;
     setBusy(true);
     fail(null);
@@ -114,8 +123,10 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   }, []);
   const start = useCallback(() => {
     const ids = startSelection.current;
-    return send("start", { session_id: sessionId, color, ...(ids.length ? { repertoire_ids: ids } : {}) });
-  }, [send, color, sessionId]);
+    const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
+      : ids.length ? { repertoire_ids: ids } : {};
+    return send("start", { session_id: sessionId, color, ...scope });
+  }, [send, color, opening, sessionId]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
@@ -144,6 +155,7 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   }, { pauseMs: playbackDelayMs ?? openingPause.min, overlay: overlayOpen, blocked: busy || !!failure });
   const locked = busy || !!failure || motion.held || motion.moving || motion.previewed || !playing;
   useEffect(() => {
+    if (opening?.line && view?.status === "complete") return;
     if (!["complete", "preparing"].includes(view?.status) || busy || failure || motion.held || motion.moving) return;
     const preparing = view.status === "preparing";
     let timer;
@@ -157,15 +169,16 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [view, command, busy, failure, motion.held, motion.moving]);
+  }, [view, command, busy, failure, motion.held, motion.moving, opening?.line]);
+  function playMove(uci) {
+    if (!locked && !active.current && motion.preview(uci)) command("move", { uci });
+  }
   let board;
   if (motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
     board = <ChessBoard key={key} {...boardProps} orientation={view.color} legal={view.legal_moves}
       shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked}
-      onMove={locked ? undefined : uci => {
-        if (!active.current && motion.preview(uci)) command("move", { uci });
-      }} />;
+      onMove={locked ? undefined : playMove} />;
   }
   function retry() {
     if (["drill_session_expired", "drill_revision_conflict"].includes(failure.code)) {
@@ -178,26 +191,31 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
     }
   }
   return <ExerciseLayout label="Repertoire drill" board={board}>
-    <h1>Drill</h1><p>{color === "white" ? "White" : "Black"}</p>
-    <button aria-expanded={filterOpen} disabled={busy} onClick={() => setFilterOpen(open => !open)}>
+    <h1>{opening?.name ?? "Drill"}</h1><p>{color === "white" ? "White" : "Black"}</p>
+    {opening && <p>Recall introduced moves without changing your review schedule.</p>}
+    {!opening && <button aria-expanded={filterOpen} disabled={busy} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
-    </button>
+    </button>}
     {filterOpen && <RepertoireFilter color={color} selected={selected} view={view}
       pending={busy} failed={!!failure} rejected={filterRejected}
       apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
     {!filterOpen && filterRejected && <p role="alert">{filterTooLarge}</p>}
-    {failure && <div role="alert">{failure.message} <button onClick={retry}>Retry</button></div>}
+    {failure && <div role="alert">{failure.message}{failure.code !== "stale_dataset" &&
+      <> <button onClick={retry}>Retry</button></>}</div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Shown move" />
       : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No introduced lines match this drill.",
-        wrong: "Try again.", reset: "Repertoire changed. Starting again.", playing: "Your move." }[view?.status] ?? "Starting drill…"}</p>}
+        wrong: "Try again.", reset: "Repertoire changed. Starting again.",
+        playing: opening ? "Your move. Select a piece and its destination." : "Your move." }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
-      {playing && <button disabled={locked || !!view.revealed_uci} onClick={() => command("reveal")}>Show move</button>}
+      {playing && (opening && view.revealed_uci
+        ? <button disabled={locked} onClick={() => playMove(view.revealed_uci)}>Play shown move</button>
+        : <button disabled={locked || !!view.revealed_uci} onClick={() => command("reveal")}>Show move</button>)}
       {view && view.status !== "preparing" && <button disabled={busy || !!failure || motion.held || motion.moving}
         onClick={() => command("restart")}>
-        {view.status === "complete" ? "Next line" : view.status === "empty" ? "Try again" : "Restart line"}
+        {view.status === "complete" ? opening?.line ? "Practice again" : "Next line" : view.status === "empty" ? "Try again" : "Restart line"}
       </button>}
-      <button onClick={stop}>Stop</button>
+      <button onClick={stop}>{opening ? "Back to study options" : "Stop"}</button>
     </div>
   </ExerciseLayout>;
 }

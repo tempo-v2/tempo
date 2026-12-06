@@ -92,7 +92,13 @@ impl Pass {
                 }
             } else {
                 let graph = Graph {
-                    routes: &self.input.authored.projection.prerequisites,
+                    routes: &self
+                        .input
+                        .authored
+                        .as_ref()
+                        .expect("ordinary opening projection")
+                        .projection
+                        .prerequisites,
                     availability: &self.input.lifecycles,
                     introduced: &self.input.introduced,
                 };

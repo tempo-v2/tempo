@@ -1645,7 +1645,7 @@ mod tests {
                 (key(start), key(end), until),
             )?;
             tx.execute(
-                "INSERT INTO queue_pending SELECT card_id,kind,availability_version,0,0,NULL
+                "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation) SELECT card_id,kind,availability_version,0,0,NULL
                  FROM prepared_queue WHERE card_id BETWEEN ?1 AND ?2",
                 (key(start), key(end)),
             )?;

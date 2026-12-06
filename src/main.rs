@@ -1165,12 +1165,39 @@ async fn add_study_new(
 ) -> ApiResult {
     api.add_study_new(command).await
 }
+#[derive(Deserialize)]
+struct StudyDatasetQuery {
+    dataset: String,
+}
+
 async fn study_add_new_status(
     State(api): State<application::StudyAddNewStatus>,
     UrlPath(request): UrlPath<String>,
+    Query(query): Query<StudyDatasetQuery>,
 ) -> impl IntoResponse {
-    api.study_add_new_status(request).await
+    api.study_add_new_status(request, query.dataset).await
 }
+async fn change_opening_focus(
+    State(api): State<application::OpeningStudyFocus>,
+    Json(command): Json<daily_store::focus::Command>,
+) -> ApiResult {
+    api.change(command).await
+}
+
+async fn opening_focus_status(
+    State(api): State<application::OpeningStudyFocusStatus>,
+    Query(query): Query<StudyDatasetQuery>,
+) -> ViewResult {
+    api.status(query.dataset).await
+}
+
+async fn opening_focus_unseen(
+    State(api): State<application::OpeningStudyFocusAvailability>,
+    Query(query): Query<StudyDatasetQuery>,
+) -> ViewResult {
+    api.status(query.dataset).await
+}
+
 #[derive(Deserialize)]
 struct NextScope {
     source: Option<queue_store::TacticSource>,
@@ -1932,6 +1959,16 @@ fn browser_routes(app: &App) -> Router<App> {
             post(add_study_new).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/study/add-new/{request}", get(study_add_new_status))
+        .route(
+            "/api/study/opening-focus",
+            get(opening_focus_status)
+                .post(change_opening_focus)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/study/opening-focus/availability",
+            get(opening_focus_unseen),
+        )
         .route("/api/study/next", post(next_review))
         .route("/api/study/answer", post(answer))
         .route("/api/study/opening-line", post(opening_line_command))
@@ -2604,6 +2641,287 @@ mod preview_tests {
         let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
         result?;
         stopped
+    }
+
+    #[tokio::test]
+    async fn opening_focus_reads_require_the_observed_dataset() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        let seed =
+            |name: &str| -> Result<(std::path::PathBuf, rusqlite::Connection, String, String)> {
+                let path = root.path().join(name);
+                let mut db = Database::init(&path)?;
+                let dataset = db::dataset(&db)?;
+                let repertoire = catalog::save_opening(
+                    &db,
+                    &catalog::OpeningInput {
+                        name: "Shared opening".into(),
+                        color: "white".into(),
+                        route: chess::parse_gap_pgn("1. e4 *")?.main,
+                        start_at: 0,
+                    },
+                    None,
+                )?;
+                while !queue_store::seed_batch(&mut db)? {}
+                daily_store::prepare_test_day(&mut db, now)?;
+                Ok((path, db, dataset, repertoire))
+            };
+        let (_, mut previous, previous_dataset, previous_repertoire) = seed("previous.sqlite3")?;
+        let (path, current, dataset, repertoire) = seed("current.sqlite3")?;
+        assert_ne!(previous_dataset, dataset);
+        assert_eq!(previous_repertoire, repertoire);
+        let request = "f1000000000000000000000000000020";
+        let start = |dataset: &str| {
+            json!({
+                "action":"start","dataset":dataset,"request":request,"day":day,"expected":0,
+                "repertoire":repertoire,"line":repertoire,"color":"white"
+            })
+        };
+        previous.execute(
+            "INSERT INTO learning SELECT id,3,5,?1,?2 FROM active_cards",
+            (now - 3600, now + 3600),
+        )?;
+        daily_store::focus::apply(
+            &mut previous,
+            serde_json::from_value(start(&previous_dataset))?,
+            now,
+        )?;
+        let previous_status = serde_json::to_value(daily_store::focus::status(&previous, now)?)?;
+        assert_eq!(
+            serde_json::to_value(daily_store::focus::unseen(&previous, now)?)?,
+            json!({"request":request,"unseen":false}),
+        );
+        let writer = writer::Writer::start(current, None)?;
+        let app = Arc::new(Runtime::new(path, writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let origin = format!("http://127.0.0.1:{port}");
+            let status = format!("{origin}/api/study/opening-focus");
+            let availability = format!("{status}/availability");
+            let get =
+                |endpoint: &str, dataset: &str| client.get(endpoint).query(&[("dataset", dataset)]);
+            let inactive: Value = get(&status, &dataset)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(inactive, json!({"day":day,"revision":0,"focus":null}));
+            let wrong = get(&status, &previous_dataset).send().await?;
+            assert_eq!(wrong.status(), StatusCode::CONFLICT);
+            assert_eq!(wrong.json::<Value>().await?["code"], "stale_dataset");
+            assert_eq!(
+                client.get(&status).send().await?.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                client.get(&availability).send().await?.status(),
+                StatusCode::BAD_REQUEST
+            );
+
+            let accepted: Value = client
+                .post(&status)
+                .header("Origin", &origin)
+                .json(&start(&dataset))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(accepted, json!({"request":request,"active":true}));
+            let active: Value = get(&status, &dataset)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(
+                active["focus"]["request"],
+                previous_status["focus"]["request"]
+            );
+            assert_eq!(active["revision"], previous_status["revision"]);
+            let scoped: Value = get(&availability, &dataset)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(scoped, json!({"request":request,"unseen":true}));
+            let wrong = get(&availability, &previous_dataset).send().await?;
+            assert_eq!(wrong.status(), StatusCode::CONFLICT);
+            assert_eq!(wrong.json::<Value>().await?["code"], "stale_dataset");
+
+            let poisoned = repertoire.clone();
+            writer
+                .foreground(move |db| {
+                    db.execute(
+                        "UPDATE openings SET canonical_route='{}' WHERE id=?1",
+                        [poisoned],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+            assert!(
+                !get(&availability, &dataset)
+                    .send()
+                    .await?
+                    .status()
+                    .is_success()
+            );
+            let after: Value = get(&status, &dataset)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(after, active);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        writer.close();
+        result
+    }
+
+    #[tokio::test]
+    async fn study_addition_receipts_stay_with_the_original_dataset() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let now = chrono::Utc::now().timestamp();
+        let yesterday = now - 86_400;
+        let mut previous = Database::init(&root.path().join("previous.sqlite3"))?;
+        let previous_dataset = db::dataset(&previous)?;
+        let repertoire = catalog::save_opening(
+            &previous,
+            &catalog::OpeningInput {
+                name: "Previous repertoire".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut previous)? {}
+        daily_store::prepare_test_day(&mut previous, yesterday)?;
+
+        let request = "f1000000000000000000000000000010";
+        let focus = "f1000000000000000000000000000011";
+        let old_day = daily_store::day_at(yesterday)?;
+        daily_store::focus::apply(
+            &mut previous,
+            serde_json::from_value(json!({
+                "action":"start", "dataset":previous_dataset, "request":focus, "day":old_day,
+                "expected":0, "repertoire":repertoire, "line":repertoire, "color":"white"
+            }))?,
+            yesterday,
+        )?;
+        let saved = json!({
+            "dataset":previous_dataset, "day":old_day, "request":request,
+            "kind":"opening", "quantity":1, "opening_focus":focus
+        });
+        let settled = serde_json::to_value(daily_store::add_new::submit(
+            &mut previous,
+            serde_json::from_value(saved.clone())?,
+            yesterday,
+        )?)?;
+        assert_eq!(settled, json!({"status":"added","added":0}));
+
+        let database = root.path().join("active.sqlite3");
+        let active = Database::init(&database)?;
+        let active_dataset = db::dataset(&active)?;
+        assert_ne!(previous_dataset, active_dataset);
+        let writer = writer::Writer::start(active, None)?;
+        let app = Arc::new(Runtime::new(database, writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let origin = format!("http://127.0.0.1:{port}");
+            let submit = format!("{origin}/api/study/add-new");
+            let receipt = format!("{submit}/{request}");
+            let post = |input: &Value| client.post(&submit).header("Origin", &origin).json(input);
+            let get = |dataset: &str| client.get(&receipt).query(&[("dataset", dataset)]);
+            let active_command = json!({
+                "dataset":active_dataset, "day":daily_store::day_at(now)?,
+                "request":request, "kind":"tactic", "quantity":1
+            });
+            let pending: Value = post(&active_command)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(pending, json!({"status":"pending"}));
+
+            for response in [
+                post(&saved).send().await?,
+                get(&previous_dataset).send().await?,
+            ] {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                assert_eq!(response.json::<Value>().await?["code"], "stale_dataset");
+            }
+            let unfenced = client.get(&receipt).send().await?;
+            assert_eq!(unfenced.status(), StatusCode::BAD_REQUEST);
+
+            let response = get(&active_dataset).send().await?.error_for_status()?;
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.json::<Value>().await?, pending);
+            let mut collision = active_command.clone();
+            collision["quantity"] = json!(2);
+            assert_eq!(
+                post(&collision)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                json!({"status":"conflict"}),
+            );
+            assert_eq!(
+                get(&active_dataset)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                pending,
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        writer.close();
+        result?;
+
+        let before_replay = previous.total_changes();
+        assert_eq!(
+            serde_json::to_value(daily_store::add_new::status(
+                &previous,
+                request,
+                &previous_dataset,
+            )?)?,
+            settled
+        );
+        assert_eq!(
+            serde_json::to_value(daily_store::add_new::submit(
+                &mut previous,
+                serde_json::from_value(saved)?,
+                now,
+            )?)?,
+            settled
+        );
+        assert_eq!(previous.total_changes(), before_replay);
+        Ok(())
     }
 
     #[tokio::test]

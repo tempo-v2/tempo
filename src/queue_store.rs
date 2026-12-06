@@ -145,6 +145,40 @@ fn save_repeat(
     Ok(())
 }
 
+pub fn admit_opening_repeat(
+    db: &Connection,
+    card: &str,
+    attempt: i64,
+    work: i64,
+    now: i64,
+) -> Result<RepeatOutcome> {
+    let outcome = admit_repeat(db, card, attempt, now)?;
+    if matches!(outcome, RepeatOutcome::Deferred { .. }) {
+        carry_opening_focus(db, card, work)?;
+    }
+    Ok(outcome)
+}
+
+/// Copy focus only from the addressed live opening lease in the same epoch.
+fn carry_opening_focus(db: &Connection, card: &str, work: i64) -> Result<()> {
+    let focus: Option<String> = db
+        .query_row(
+            "SELECT q.opening_focus FROM queue_issued q
+         CROSS JOIN queue_pending p ON p.card_id=q.card_id AND p.availability=q.availability
+         WHERE q.work=?1 AND q.card_id=?2 AND q.kind='opening' AND q.opening_focus IS NOT NULL",
+            (work, card),
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(focus) = focus {
+        db.execute(
+            "UPDATE queue_pending SET opening_focus=?2 WHERE card_id=?1",
+            (card, focus),
+        )?;
+    }
+    Ok(())
+}
+
 /// Whether a version already has addressed work. This does not tell the
 /// authoring command whether the player missed it. Learning owns that fact.
 pub fn has_opening_work(db: &Connection, card: &str) -> Result<bool> {
@@ -255,31 +289,48 @@ fn opening_current(db: &Connection, card: &str) -> Result<bool> {
     )?)
 }
 
-fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result<Selected> {
+fn issue(
+    db: &Connection,
+    entry: &daily_store::order::Entry,
+    now: i64,
+    focus: Option<&str>,
+) -> Result<Selected> {
     let card = &entry.card;
     let kind = &entry.kind;
     anyhow::ensure!(kind != "opening" || opening_current(db, card)?, Preparing);
-    let work = db
-        .query_row(
-            "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation)
-         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation
+    let params: [&dyn rusqlite::ToSql; 8] = [
+        card,
+        &now,
+        &entry.availability,
+        &entry.schedule,
+        &entry.pending_after,
+        &entry.pending_accepted_at,
+        &entry.obligation,
+        kind,
+    ];
+    let (column, value, focus_guard) = if kind == "opening" {
+        (
+            ",opening_focus",
+            ",coalesce(q.opening_focus,?9)",
+            " AND (?9 IS NULL OR q.card_id IS NULL OR q.opening_focus=?9)",
+        )
+    } else {
+        ("", "", "")
+    };
+    let query = format!(
+        "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation{column})
+         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation{value}
          FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id
          WHERE p.card_id=?1 AND p.active=1 AND p.availability_version=?3 AND p.schedule_version=?4
-           AND p.kind=?8
-           AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7
-         RETURNING work",
-            params![
-                card,
-                now,
-                entry.availability,
-                entry.schedule,
-                entry.pending_after,
-                entry.pending_accepted_at,
-                entry.obligation,
-                kind,
-            ],
-            |r| r.get(0),
-        )
+           AND p.kind=?8 AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7{focus_guard}
+         RETURNING work"
+    );
+    let focus_param: &dyn rusqlite::ToSql = &focus;
+    let params = params
+        .into_iter()
+        .chain((kind == "opening").then_some(focus_param));
+    let work = db
+        .query_row(&query, rusqlite::params_from_iter(params), |r| r.get(0))
         .optional()?
         .ok_or(Preparing)?;
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
@@ -335,7 +386,14 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
         if let Some(data) = &entry.opening_pass {
             let pass: opening_pass::Pass = serde_json::from_str(data)?;
             let selected = match pass.members.first() {
-                Some(first) => issue_pass_member(db, &key, first, now)?,
+                Some(first) => issue_pass_member(
+                    db,
+                    &key,
+                    first,
+                    now,
+                    pass.exhausted_focus_repeat && pass.members.len() == 1,
+                    pass.focus.as_deref(),
+                )?,
                 None => None,
             };
             let Some(mut selected) = selected else {
@@ -360,7 +418,7 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
             return Ok(Some(selected));
         }
         daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now)?;
+        let selected = issue(db, &entry, now, None)?;
         daily_store::order::advance(db, &key, &entry)?;
         Ok(Some(selected))
     })();
@@ -473,7 +531,7 @@ pub(crate) fn select_tactic(
         let Some(entry) = candidate else { continue };
         db.execute("DELETE FROM queue_issued", [])?;
         daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now)?;
+        let selected = issue(db, &entry, now, None)?;
         // This did not consume the daily head. Its simulated successors must
         // be rebuilt against the changed slot and real selection counter.
         db.execute(
@@ -518,8 +576,10 @@ fn issue_pass_member(
     day: &str,
     member: &opening_pass::Member,
     now: i64,
+    exhausted_focus_repeat: bool,
+    focus: Option<&str>,
 ) -> Result<Option<Selected>> {
-    if let Some(after) = member.pending_after {
+    if let Some(after) = member.pending_after.filter(|_| !exhausted_focus_repeat) {
         let selected: i64 = db.query_row(
             "SELECT selected FROM queue_state WHERE singleton=1",
             [],
@@ -529,7 +589,8 @@ fn issue_pass_member(
             return Ok(None);
         }
     }
-    if !opening_pass::member_current(db, day, member)? || !opening_current(db, &member.card)? {
+    if !opening_pass::member_current(db, day, member, focus)? || !opening_current(db, &member.card)?
+    {
         return Ok(None);
     }
     let entry = daily_store::order::Entry {
@@ -548,7 +609,7 @@ fn issue_pass_member(
         mix_before: None,
     };
     daily_store::commit_slot(db, &member.card, now)?;
-    let selected = issue(db, &entry, now)?;
+    let selected = issue(db, &entry, now, focus)?;
     db.execute(
         "UPDATE study_order_state SET basis=NULL WHERE singleton=1",
         [],
@@ -576,7 +637,8 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     else {
         return Ok(None);
     };
-    let Some(selected) = issue_pass_member(db, &day, member, now)? else {
+    let Some(selected) = issue_pass_member(db, &day, member, now, false, plan.focus.as_deref())?
+    else {
         return Ok(None);
     };
     if let Some(balance) = plan.balances.get(cursor).copied().flatten() {
@@ -599,23 +661,20 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
 pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<()> {
     db.execute_batch("SAVEPOINT queue_finish")?;
     let result = (|| {
-        let resume = if completed {
-            false
+        let lease: Option<(String, String)> = if completed {
+            None
         } else {
-            let lease: Option<(String, String)> = db
-                .query_row(
-                    "SELECT kind,card_id FROM queue_issued WHERE work=?1",
-                    [work],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            match lease {
-                Some((kind, card)) => kind != "opening" || opening_current(db, &card)?,
-                None => false,
-            }
+            db.query_row(
+                "SELECT kind,card_id FROM queue_issued WHERE work=?1",
+                [work],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
         };
-        if resume {
-            db.execute(
+        if let Some((kind, card)) = lease
+            && (kind != "opening" || opening_current(db, &card)?)
+        {
+            let inserted = db.execute(
                 "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
                  SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),
                     ?2,q.obligation FROM queue_issued q
@@ -623,6 +682,9 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
                  WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability",
                 params![work, now],
             )?;
+            if inserted != 0 && kind == "opening" {
+                carry_opening_focus(db, &card, work)?;
+            }
         }
         db.execute("DELETE FROM queue_issued WHERE work=?1", [work])?;
         Ok(())
@@ -1538,7 +1600,7 @@ mod tests {
                 [now + 86_400],
             )?;
             db.execute(
-                "INSERT INTO queue_pending SELECT card_id,kind,availability_version,100000,0,42
+                "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation) SELECT card_id,kind,availability_version,100000,0,42
                  FROM prepared_queue WHERE card_id<>'fresh'",
                 [],
             )?;

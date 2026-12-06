@@ -1,44 +1,57 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { api, readView } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 
-const journalKey = "tempo.study.add-new";
+const legacyJournalKey = "tempo.study.add-new";
+const journalFor = dataset => legacyJournalKey + ":" + dataset;
 const labels = { opening: "opening moves", tactic: "tactics" };
 
-function readPending() {
-  try {
-    const command = JSON.parse(sessionStorage.getItem(journalKey));
-    return /^[0-9a-f]{32}$/.test(command?.request) && Object.hasOwn(labels, command.kind)
-      ? command : null;
-  } catch {
-    return null;
+function readPending(dataset) {
+  if (!dataset) return null;
+  for (const key of [journalFor(dataset), legacyJournalKey]) {
+    try {
+      const saved = sessionStorage.getItem(key);
+      const command = JSON.parse(saved);
+      if (command?.dataset === dataset && /^[0-9a-f]{32}$/.test(command.request) && Object.hasOwn(labels, command.kind)) {
+        return { command, key, saved };
+      }
+    } catch { /* Check the other supported journal key. */ }
   }
+  return null;
 }
 
-export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
+export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, focusRequest, needsSlot = false, onAdded }) {
   const { notify } = useNotifications();
   const [open, setOpen] = useState(false);
   const [kind, setKind] = useState("opening");
   const [quantity, setQuantity] = useState("5");
-  const [command, setCommand] = useState(readPending);
+  const [entry, setEntry] = useState(() => readPending(dataset));
+  const command = entry?.command;
   const [retry, setRetry] = useState(0);
   const [failed, setFailed] = useState(false);
   const [status, setStatus] = useState("");
-  const current = useRef(command);
+  const current = useRef(entry);
+  const needsDatasetCheck = useRef(Boolean(entry));
+  const reportAdded = useEffectEvent(added => onAdded?.(added));
 
   useEffect(() => {
-    if (!command) return;
+    if (!command || command.dataset !== dataset) return;
     const controller = new AbortController();
     let timer;
     let inFlight = false;
     let admitted = false;
     const path = "study/add-new";
+    const receiptPath = path + "/" + command.request + "?" + new URLSearchParams({ dataset: command.dataset });
+    const profileMessage = "Return to the original Study profile to confirm this addition.";
 
     function complete(message = "") {
       // The receipt is terminal. A later form submission gets a fresh identity.
-      try { sessionStorage.removeItem(journalKey); } catch { /* The receipt already settled. */ }
+      try {
+        if (sessionStorage.getItem(entry.key) === entry.saved) sessionStorage.removeItem(entry.key);
+      } catch { /* The receipt already settled. */ }
       current.current = null;
-      setCommand(null);
+      needsDatasetCheck.current = false;
+      setEntry(null);
       setFailed(false);
       setStatus(message);
       refreshCounts.current?.();
@@ -48,12 +61,23 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
       if (inFlight || document.hidden || controller.signal.aborted) return;
       inFlight = true;
       try {
+        if (needsDatasetCheck.current) {
+          const context = await readView("context", controller.signal);
+          if (context?.dataset !== command.dataset) {
+            setFailed(true);
+            setStatus(profileMessage);
+            return;
+          }
+        }
         const reply = admitted
-          ? await readView(path + "/" + command.request, controller.signal)
+          ? await readView(receiptPath, controller.signal)
           : await api(path, command, controller.signal, { requireJson: true });
         if (controller.signal.aborted) return;
+        needsDatasetCheck.current = false;
         if (reply?.status === "pending") {
           admitted = true;
+          setFailed(false);
+          setStatus("Preparing additional cards…");
           timer = setTimeout(deliver, 750);
           return;
         }
@@ -65,6 +89,7 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
               : labels[command.kind];
             const count = reply.added === command.quantity ? reply.added : `${reply.added} of ${command.quantity}`;
             complete();
+            reportAdded(reply.added);
             notify(`Added ${count} ${type}.`);
             return;
           }
@@ -82,10 +107,12 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
             return;
         }
         throw new Error("Incomplete Study addition reply");
-      } catch {
+      } catch (error) {
         if (!controller.signal.aborted) {
+          const profileChanged = error.status === 409 && error.code === "stale_dataset";
+          if (profileChanged) needsDatasetCheck.current = true;
           setFailed(true);
-          setStatus("The addition could not be confirmed.");
+          setStatus(profileChanged ? profileMessage : "The addition could not be confirmed.");
         }
       } finally {
         inFlight = false;
@@ -102,31 +129,35 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [command, notify, retry, refreshCounts]);
+  }, [entry, command, dataset, notify, retry, refreshCounts]);
 
-  function submit(event) {
+  function submit(event, oneOpening = false) {
     event.preventDefault();
-    if (current.current || !day || !dataset || !ready) return;
-    const amount = Number(quantity);
+    if (current.current || !day || !dataset || !ready || !canSubmit()) return;
+    const amount = oneOpening ? 1 : Number(quantity);
     if (!Number.isInteger(amount) || amount < 1 || amount > 4294967295) return;
     const request = crypto.randomUUID().replaceAll("-", "");
-    const intent = { request, dataset, day, kind, quantity: amount };
+    const intent = { request, dataset, day, kind: oneOpening ? "opening" : kind, quantity: amount,
+      ...(oneOpening ? { opening_focus: focusRequest } : {}) };
+    const entry = { command: intent, key: journalFor(dataset), saved: JSON.stringify(intent) };
     try {
-      sessionStorage.setItem(journalKey, JSON.stringify(intent));
+      sessionStorage.setItem(entry.key, entry.saved);
     } catch {
       setStatus("Tempo could not save this request for retry.");
       return;
     }
-    current.current = intent;
+    current.current = entry;
     setStatus("Preparing additional cards…");
     setFailed(false);
-    setCommand(intent);
+    setEntry(entry);
     setOpen(false);
   }
 
   return <div>
-    <button type="button" aria-expanded={open} disabled={!day || !dataset || !!command}
-      onClick={() => setOpen(value => !value)}>Add more</button>
+    {focusRequest && needsSlot && <button type="button" disabled={!ready || !!command}
+      onClick={event => submit(event, true)}>Add 1 opening slot for today</button>}
+    {!focusRequest && <button type="button" aria-expanded={open} disabled={!day || !dataset || !!command}
+      onClick={() => setOpen(value => !value)}>Add more</button>}
     {open && <form aria-label="Add cards for today" onSubmit={submit}>
       <label>Card type <select value={kind} onChange={event => setKind(event.target.value)}>
         <option value="opening">Opening moves</option>
