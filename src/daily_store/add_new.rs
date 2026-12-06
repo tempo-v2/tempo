@@ -121,13 +121,25 @@ pub fn submit(db: &mut Connection, command: Command, now: i64) -> Result<Reply> 
     {
         return Ok(Reply::Conflict);
     }
-    let pending: usize = tx.query_row(
-        "SELECT count(*) FROM (SELECT 1 FROM study_add_new WHERE day=?1 AND outcome IS NULL LIMIT ?2)",
-        (&command.day, PENDING_LIMIT), |row| row.get(0),
-    )?;
-    ensure!(pending < PENDING_LIMIT, crate::writer::Unavailable);
+    let slot_remains = command.opening_focus.is_some()
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM daily_day
+             WHERE day=?1 AND opening_limit+opening_extra>opening_charged)",
+            [&command.day],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if !slot_remains {
+        let pending: usize = tx.query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM study_add_new WHERE day=?1 AND outcome IS NULL LIMIT ?2)",
+            (&command.day, PENDING_LIMIT), |row| row.get(0),
+        )?;
+        ensure!(pending < PENDING_LIMIT, crate::writer::Unavailable);
+    }
+    let outcome = slot_remains.then_some("added");
+    let added = slot_remains.then_some(0);
     tx.execute(
-        "INSERT INTO study_add_new(request,day,kind,quantity,expires,opening_focus) VALUES(?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO study_add_new(request,day,kind,quantity,expires,opening_focus,outcome,added)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         (
             command.request,
             command.day,
@@ -135,10 +147,12 @@ pub fn submit(db: &mut Connection, command: Command, now: i64) -> Result<Reply> 
             command.quantity,
             now + REQUEST_LIFETIME,
             command.opening_focus,
+            outcome,
+            added,
         ),
     )?;
     tx.commit()?;
-    Ok(Reply::Pending)
+    Ok(added.map_or(Reply::Pending, |added| Reply::Added { added }))
 }
 
 struct Pending {
@@ -349,4 +363,96 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
         Ok(true)
     })?;
     Ok(checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{catalog, queue_store, review, study::Next};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn focused_slot_request_stays_fulfilled_at_zero_after_next_uses_the_slot() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("focused-addition.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=1", [])?;
+        let repertoire = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Italian","color":"white",
+                "route":{"fen":"","moves":["e2e4", "e7e5", "g1f3"]}
+            }))?,
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let focus = "00000000000000000000000000000100";
+        super::super::focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"request":focus,"day":key,"expected":0,
+                "repertoire":repertoire,"color":"white"
+            }))?,
+            now,
+        )?;
+        prepare_test_day(&mut db, now)?;
+
+        let request = "00000000000000000000000000000200";
+        let command = json!({
+            "dataset":dataset,"day":key,"request":request,"kind":"opening",
+            "quantity":1,"opening_focus":focus
+        });
+        assert_eq!(charged(&db, &day(&db, &key)?.unwrap(), "opening")?, 0);
+        let submitted = submit(&mut db, serde_json::from_value(command.clone())?, now)?;
+        let offer = review::next(
+            &mut db,
+            Next {
+                after: None,
+                dataset: Some(dataset),
+            },
+        )?
+        .context("The prepared opening slot must be usable")?;
+        let view = serde_json::to_value(offer)?;
+        assert_eq!(view["opening"]["guide"], "e2e4");
+        let accepted = review::opening_command(
+            &mut db,
+            serde_json::from_value(json!({
+                "dataset":view["dataset"],"run":view["opening"]["run"],
+                "revision":view["opening"]["revision"],"action":{"kind":"play","movement":"e2e4"}
+            }))?,
+        )?;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(charged(&db, &day(&db, &key)?.unwrap(), "opening")?, 1);
+
+        let writer = Writer::start(db, None)?;
+        let mut pass = None;
+        let processed = tokio::task::block_in_place(|| {
+            super::super::turn(&path, &writer, now, Lane::AddNew, &mut pass)
+        })?;
+        writer.close();
+
+        let mut reopened = Database::init(&path)?;
+        assert_eq!(
+            day(&reopened, &key)?.unwrap().opening_limit,
+            1,
+            "the stale request cannot add a slot after Next spends the existing one"
+        );
+        assert!(
+            !processed,
+            "a settled receipt never enters worker admission"
+        );
+        assert!(matches!(submitted, Reply::Added { added: 0 }));
+        assert!(matches!(
+            status(&reopened, request)?,
+            Reply::Added { added: 0 }
+        ));
+        let next_day = now + 86_400;
+        assert!(matches!(
+            submit(&mut reopened, serde_json::from_value(command)?, next_day)?,
+            Reply::Added { added: 0 }
+        ));
+        Ok(())
+    }
 }
