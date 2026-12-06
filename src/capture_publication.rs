@@ -921,6 +921,8 @@ fn finish_fork_recheck(
                     evidence,
                     &targets,
                 )?;
+                let day = games::archived_source_day(tx, &work.game)?;
+                catalog::publish_game_puzzle_day(tx, &card, day)?;
                 "published"
             } else {
                 "kept"
@@ -1307,6 +1309,8 @@ fn settle_capture_material_audit(
     {
         admit(tx)?;
         catalog::release_retained_game_tactic(tx, &card.card)?;
+        let day = games::archived_source_day(tx, game)?;
+        catalog::publish_game_puzzle_day(tx, &card.card, day)?;
     }
     Ok(())
 }
@@ -2478,6 +2482,10 @@ mod tests {
 
             Database::migrate_games(&path)?;
             let mut db = Database::init(&path)?;
+            db.execute(
+                "UPDATE games SET played_on='2026.12.01' WHERE id=?1",
+                [&game.id],
+            )?;
             assert!(!queue_store::can_repeat(&db, &card)?);
             let fork_work = candidate(&db, FindingKind::Fork, &game.id, 0)?
                 .unwrap()
@@ -2570,6 +2578,14 @@ mod tests {
                 assert!(result.unwrap_err().is::<StaleWork>());
             } else {
                 assert_eq!(result?, expected_fork);
+            }
+            if expected_fork == "published" {
+                let day: Option<String> = db.query_row(
+                    "SELECT game_played_day FROM prepared_queue WHERE card_id=?1",
+                    [&card],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(day.as_deref(), Some("2026-12-01"));
             }
             let active_after_recheck = if capture_first {
                 !mate_wins
@@ -3629,6 +3645,9 @@ mod tests {
         let game =
             crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
         let game_id = &game.game.id;
+        let now = chrono::Utc::now().timestamp();
+        let today = crate::daily_store::day_at(now)?;
+        let old_day = crate::daily_store::day_at(now - 180 * 86_400)?;
         let board = chess::position(fen)?;
         let position = chess::position_id(&board);
         let hanging = chess::missed_captures(&board, chess::parse_move(&board, played)?);
@@ -3660,6 +3679,10 @@ mod tests {
             let mut db = Database::predecessor(&path, 62)?;
             let tx = db.transaction()?;
             crate::games::accept_game(&tx, &game)?;
+            tx.execute(
+                "UPDATE games SET played_on=?2 WHERE id=?1",
+                (game_id, &old_day),
+            )?;
             tx.execute(
                 "INSERT INTO fork_findings
                    (game_id,ply,detector_version,position_id,played_move,fen,roots)
@@ -3701,6 +3724,10 @@ mod tests {
 
             Database::migrate_games(&path)?;
             let mut db = Database::init(&path)?;
+            db.execute(
+                "UPDATE games SET played_on=?2 WHERE id=?1",
+                (game_id, &today),
+            )?;
             let audit = db.query_row(
                 "SELECT id FROM jobs WHERE operation='mate_audit'",
                 [],
@@ -3817,6 +3844,12 @@ mod tests {
             let visible = catalog::tactics(&db, "")?;
             if let Some((answer, score)) = expected {
                 assert_eq!(audit_state(&db)?.as_deref(), Some("replaced"));
+                let day: Option<String> = db.query_row(
+                    "SELECT game_played_day FROM prepared_queue WHERE card_id=?1",
+                    [&card],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(day.as_deref(), Some(today.as_str()));
                 assert_eq!(visible[0].route.moves, [answer]);
                 assert_eq!(comparison(&db, answer, "")?["best_score"]["white"], score);
             } else {
@@ -3824,6 +3857,15 @@ mod tests {
                 assert!(visible.is_empty());
                 assert!(comparison(&db, best, "")?.is_null());
             }
+            while !queue_store::seed_batch(&mut db)? {}
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+            let tx = db.transaction()?;
+            let offered = queue_store::select_tactic(&tx, now, queue_store::TacticSource::Games)?;
+            assert_eq!(
+                offered.as_ref().map(|selected| selected.card.as_str()),
+                expected.map(|_| card.as_str())
+            );
+            tx.rollback()?;
         }
         Ok(())
     }
