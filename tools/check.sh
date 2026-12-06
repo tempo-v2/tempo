@@ -151,6 +151,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::focused_repertoire_preserves_its_saved_rank_when_unrelated_routes_are_unavailable
     check_boundary daily_store::tests::focused_availability_uses_the_published_line_and_leaves_stop_available
     check_boundary daily_store::tests::focused_availability_bounds_the_exact_lead_in_witness
+    check_boundary daily_store::tests::focused_availability_and_issuance_include_a_later_authored_occurrence
     check_boundary daily_store::tests::delayed_focused_stop_preserves_todays_grouped_continuation
     check_boundary daily_store::tests::focused_pending_recovers_own_interruption_and_leaves_ordinary_again_queued
     check_boundary drill::tests::color_drill_rotates_and_replays_filters_at_the_introduction_boundary
