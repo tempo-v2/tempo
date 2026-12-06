@@ -409,7 +409,7 @@ mod tests {
             &mut db,
             Next {
                 after: None,
-                dataset: Some(dataset),
+                dataset: Some(dataset.clone()),
             },
         )?
         .context("The prepared opening slot must be usable")?;
@@ -444,7 +444,7 @@ mod tests {
         );
         assert!(matches!(submitted, Reply::Added { added: 0 }));
         assert!(matches!(
-            status(&reopened, request)?,
+            status(&reopened, request, &dataset)?,
             Reply::Added { added: 0 }
         ));
         let next_day = now + 86_400;
