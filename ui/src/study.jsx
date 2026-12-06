@@ -349,7 +349,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (currentRead.current === request) currentRead.current = null;
     }
   }
-  const [promotionTarget, setPromotionTarget] = useState(null);
   const [epoch, setEpoch] = useState(0);
   const [queuedNext, setQueuedNext] = useState(null);
   const mounted = useRef(true);
@@ -1141,7 +1140,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   if (boardMove && !feedback) play(game, boardMove);
   const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color}
     identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
-    lastMove={lastMove} shapes={[...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]} promotionTarget={promotionTarget}
+    lastMove={lastMove} shapes={[...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
     retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
@@ -1164,7 +1163,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       {card.result ? <TacticHeading key={JSON.stringify([card.dataset, card.attempt])}
         dataset={card.dataset} attempt={card.attempt} receiptTitle={card.result.feedback_title}
         visible={!studyCovered && !staleDataset} /> : <h2>{movePrompt}</h2>}
-      <div ref={setPromotionTarget} />
       {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {showingTacticResult && noteButton}
         {canAnalyze && <LichessAnalysis route={{ fen: card.fen, moves: [card.result.display_move] }} color={card.color} />}

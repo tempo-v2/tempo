@@ -322,7 +322,6 @@ export function OpeningLineBoard({
   card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, isHandoff, cardActions, children,
 }) {
   const line = card.opening;
-  const [promotionTarget, setPromotionTarget] = useState(null);
   const auto = useRef(null);
   const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
@@ -398,7 +397,7 @@ export function OpeningLineBoard({
   const { key, ...boardProps } = motion.boardProps;
   const board = <ChessBoard key={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color}
     locked={locked}
-    promotionTarget={promotionTarget} shapes={shapes}
+    shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
     disabled={blocked || held || animating || motion.queued}
@@ -419,7 +418,6 @@ export function OpeningLineBoard({
       {line.repertoire_nudge && !moving &&
         <p className="study-action-state" role="status">{label ? `Try the move for ${label}.` : "Try the move for this repertoire."}</p>}
       {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
-      <div ref={setPromotionTarget} />
       {children}
       {!changed && cardActions?.(locked && (moving || held || blocked))}
       {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&

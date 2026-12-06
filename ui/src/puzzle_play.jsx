@@ -199,7 +199,6 @@ export async function recoverPuzzleActions(scope, {
 
 export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, cardActions }) {
   const [delivery, setDelivery] = useState(null);
-  const [promotionTarget, setPromotionTarget] = useState(null);
   const inFlight = useRef(null);
   const mounted = useRef(false);
   const decision = JSON.stringify([view.dataset, view.play, view.step, view.result !== null]);
@@ -293,7 +292,7 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
   // identifying the learner's accepted answer in the shared feedback.
   const board = <ChessBoard game={failed ? presentation.game : new Chess(view.fen)} orientation={view.color}
     legal={view.legal} identity={`${scope}/${view.dataset}/${view.play}/${view.step}`}
-    lastMove={failed ? presentation.lastMove : lastMove} shapes={[...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]} promotionTarget={promotionTarget}
+    lastMove={failed ? presentation.lastMove : lastMove} shapes={[...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={finished ? undefined : move} locked={blocked || pending || Boolean(issue)} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
@@ -302,7 +301,6 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
     top={scope === "study" ? heading : undefined}>
     {scope !== "study" && heading}
     {!finished && <h2>{view.color === "white" ? "White to move" : "Black to move"}</h2>}
-    <div ref={setPromotionTarget} />
     {finished
       ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>
         {continuation}
