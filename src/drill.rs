@@ -1265,6 +1265,8 @@ mod tests {
                     session_id: "canonical".into(),
                     scope: Scope::new(vec![repertoire.clone()])?,
                     color: "white".into(),
+                    line: None,
+                    dataset: None,
                 },
                 "canonical".into(),
             )
