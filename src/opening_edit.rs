@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+const MAX_SAVED_ROUTE_BYTES: usize = 32 * 1024;
+
 #[derive(Debug)]
 pub enum Rejected {
     OtherDataset,
@@ -117,8 +119,9 @@ pub(crate) fn locate(tx: &Connection, input: Locate) -> Result<Located> {
         return Ok(Located::Unavailable);
     };
     let (name, route, start_at) = tx.query_row(
-        "SELECT name,route,start_at FROM authored_openings WHERE id=?1",
-        [&id],
+        "SELECT name,CASE WHEN octet_length(route)<=?2 THEN route END,start_at
+         FROM authored_openings WHERE id=?1",
+        (&id, MAX_SAVED_ROUTE_BYTES),
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -235,7 +238,6 @@ impl Edit {
     pub fn prepare_route(self, db: &Connection) -> Result<Prepared> {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
         let command = self.command_id("saved-line-route-edit-v2")?;
-        const MAX_SAVED_ROUTE_BYTES: usize = 32 * 1024;
         let (repertoire, name, color, route, start_at) = db
             .query_row(
                 "SELECT repertoire_id,name,color,
@@ -461,13 +463,21 @@ mod tests {
         };
         assert_eq!(id, root.min(sibling));
         assert_eq!(ply, 0);
-        db.execute("UPDATE openings SET canonical_route=NULL WHERE id=?1", [&id])?;
-        let writes = db.total_changes();
-        assert!(matches!(
-            locate(&db, Locate { dataset, card, version: None })?,
-            Located::Unavailable
-        ));
-        assert_eq!(db.total_changes(), writes);
+        let route: String = db.query_row(
+            "SELECT canonical_route FROM openings WHERE id=?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        let oversized = route + &" ".repeat(MAX_SAVED_ROUTE_BYTES);
+        for unavailable in [None, Some(oversized)] {
+            db.execute("UPDATE openings SET canonical_route=?2 WHERE id=?1", (&id, unavailable))?;
+            let writes = db.total_changes();
+            assert!(matches!(
+                locate(&db, Locate { dataset: dataset.clone(), card: card.clone(), version: None })?,
+                Located::Unavailable
+            ));
+            assert_eq!(db.total_changes(), writes);
+        }
         Ok(())
     }
 
