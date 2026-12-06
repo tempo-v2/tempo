@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct Scope {
@@ -295,8 +295,7 @@ impl Scope {
             let route = route.ok_or(Preparing)?;
             let mut remaining = super::CAPTURE_BYTES - route.len();
             let route: chess::Route = serde_json::from_str(&route)?;
-            let mut cards = Vec::new();
-            let mut unique = HashSet::new();
+            let mut occurrences = HashMap::new();
             let mut complete = true;
             let mut reply = db.prepare_cached(
                 "SELECT c.id,CASE WHEN octet_length(c.answers)<=?5 THEN
@@ -336,24 +335,36 @@ impl Scope {
                     })
                     .transpose()?;
                 match current {
-                    Some((card, true)) if unique.insert(card.clone()) => {
-                        let teachable = ply >= start_at
+                    Some((card, true)) => {
+                        let occurrence = occurrences.entry(card).or_insert((ply, false));
+                        if occurrence.1 {
+                            return Ok(());
+                        }
+                        if ply >= start_at
                             || catalog::published_authorizes_prefix(
                                 db,
                                 &self.repertoire,
                                 &self.color,
                                 &route.fen,
                                 &route.moves[..=ply],
-                            )?;
-                        cards.push(FocusCard { card, teachable });
+                            )?
+                        {
+                            *occurrence = (ply, true);
+                        }
                     }
-                    Some((_, true)) => (),
                     Some((_, false)) => complete = false,
                     None => complete = ply < start_at,
                 }
                 Ok(())
             })?;
-            Ok(cards)
+            // Keep the first authorized occurrence in route order. A card with
+            // no authorized occurrence keeps its first place as a prerequisite.
+            let mut ordered: Vec<_> = occurrences.into_iter().collect();
+            ordered.sort_unstable_by_key(|(_, (ply, _))| *ply);
+            Ok(ordered
+                .into_iter()
+                .map(|(card, (_, teachable))| FocusCard { card, teachable })
+                .collect())
         } else {
             let mut cards = db.prepare(
                 "SELECT id FROM active_opening_position WHERE (repertoire_id,color)=(?1,?2) ORDER BY id",

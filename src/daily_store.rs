@@ -3762,6 +3762,44 @@ mod tests {
     }
 
     #[test]
+    fn focused_availability_and_issuance_include_a_later_authored_occurrence() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("repeated-focus.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let line = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Knight return","color":"white","start_at":4,
+                "route":{"fen":"","moves":["g1f3","g8f6","f3g1","f6g8","g1f3"]}
+            }))?,
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let dataset = db::dataset(&db)?;
+        let request = "f1000000000000000000000000000010";
+        let started = focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":day_at(now)?,"request":request,
+                "expected":0,"repertoire":line,"line":line,"color":"white"
+            }))?,
+            now,
+        )?;
+        assert_eq!(serde_json::to_value(started)?["active"], true);
+        assert_eq!(
+            serde_json::to_value(focus::unseen(&db, now)?)?["unseen"],
+            true
+        );
+        prepare_test_day(&mut db, now)?;
+        let issued = open_study(&mut db)?.expect("introduction at the authored occurrence");
+        let view = serde_json::to_value(issued)?;
+        assert_eq!(view["opening"]["index"], 2);
+        assert_eq!(introduction(&view), "g1f3");
+        Ok(())
+    }
+
+    #[test]
     fn focused_availability_bounds_the_exact_lead_in_witness() -> Result<()> {
         use pgn_reader::shakmaty::Position;
         use std::sync::{
