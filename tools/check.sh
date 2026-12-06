@@ -27,6 +27,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::capture_of_a_prepared_ordinary_tactic_releases_only_its_unissued_slot
     check_boundary daily_store::tests::capture_outside_todays_allocation_keeps_its_published_lane_fresh
     check_boundary daily_store::tests::opening_commitment_and_hold_need_no_tactic_intake_facts
+    check_boundary daily_store::tests::daily_preparation_requires_canonical_routes_only_for_the_opening_lane
     check_boundary daily_store::tests::schema_69_game_puzzle_recency_filters_study_and_the_game_backlog
     check_boundary daily_store::tests::schema_68_personal_tactics_are_due_with_zero_new_allowance
     check_boundary queue_store::tests::tactic_source_selection_uses_only_addressed_queue_capabilities
@@ -89,6 +90,7 @@ case "${1:-develop}" in
     check_boundary review::tests::ready_tactic_next_survives_oversized_waiting_opening_prerequisites
     check_boundary review::tests::schema_58_opening_prompt_and_accepted_receipt_survive_grouping_migration
     check_boundary review::tests::schema_59_evans_prepared_order_rebuilds_and_issued_run_stays_pinned
+    check_boundary review::tests::grouped_study_requires_the_canonical_route_but_replays_accepted_commands
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order

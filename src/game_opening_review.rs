@@ -177,7 +177,7 @@ mod tests {
                 | AuthAction::Select
                 | AuthAction::Transaction { .. }
                 | AuthAction::Function {
-                    function_name: "length" | "coalesce",
+                    function_name: "length" | "octet_length" | "coalesce",
                 } => Authorization::Allow,
                 _ => Authorization::Deny,
             }));
@@ -210,15 +210,19 @@ mod tests {
         )?;
         assert_eq!(check(&repertoire, None)?, expected);
         assert_eq!(check(&repertoire, Some(basis))?["outcome"], "unchanged");
-        writer.execute(
-            "UPDATE openings SET canonical_route=NULL WHERE id=?1",
-            [&repertoire],
-        )?;
-        assert!(
-            check(&repertoire, None)
-                .expect_err("missing published route must make the review unavailable")
-                .is::<Unavailable>()
-        );
+        for unavailable in [None, Some("x".repeat(16 * 1024 + 1))] {
+            writer.execute(
+                "UPDATE openings SET canonical_route=?2 WHERE id=?1",
+                (&repertoire, unavailable),
+            )?;
+            assert!(
+                check(&repertoire, None)
+                    .expect_err(
+                        "missing or oversized published route must make the review unavailable"
+                    )
+                    .is::<Unavailable>()
+            );
+        }
         Ok(())
     }
 }

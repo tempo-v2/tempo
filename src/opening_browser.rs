@@ -553,6 +553,13 @@ mod tests {
         let alternative = [&saved[..8], &["c2c4", "g8f6", "b1c3"]].concat();
         let conflict_lookup = || -> Result<Value> {
             let mut reader = Database::read(&path)?;
+            reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "openings",
+                    column_name: "route",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
             let result = conflict(
                 &mut reader,
                 serde_json::from_value(json!({

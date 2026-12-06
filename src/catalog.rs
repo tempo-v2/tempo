@@ -641,7 +641,7 @@ fn visit_bounded_routes(
         "0"
     };
     let mut query = db.prepare(&format!(
-        "SELECT CASE WHEN length(CAST(o.canonical_route AS BLOB))<=16384
+        "SELECT CASE WHEN octet_length(o.canonical_route)<=16384
                     THEN o.canonical_route END,{start_at}
          FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)

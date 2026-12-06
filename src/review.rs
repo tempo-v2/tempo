@@ -2209,6 +2209,33 @@ mod tests {
     }
 
     #[test]
+    fn grouped_study_requires_the_canonical_route_but_replays_accepted_commands() -> Result<()> {
+        use serde_json::json;
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("grouped-study-route.sqlite3");
+        let mut db = db::Database::predecessor(&path, 70)?;
+        let now = Utc::now().timestamp();
+        prepare_evans(&mut db, now, EvansPrefix::Exact)?;
+        let first = evans_next(&mut db, now)?;
+        let action = json!({"kind":"play","movement":"e7e5"});
+        let receipt = opening_command_at(&mut db, evans_command(&first, action.clone())?, now)?;
+        let retained = evans_next(&mut db, now)?;
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        assert_eq!(evans_next(&mut db, now)?, retained);
+        db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+        let before = db.total_changes();
+        assert_eq!(evans_next(&mut db, now)?["opening"]["phase"], "changed");
+        assert_eq!(
+            opening_command_at(&mut db, evans_command(&first, action)?, now)?,
+            receipt
+        );
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
     fn schema_59_evans_prepared_order_rebuilds_and_issued_run_stays_pinned() -> Result<()> {
         use serde_json::json;
         for issue_before_migration in [false, true] {

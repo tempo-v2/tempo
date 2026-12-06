@@ -797,21 +797,18 @@ fn authored_rows(
     let mut bytes = 0;
     let mut lines = Vec::new();
     // The published route view decides membership. Measure the underlying
-    // column directly so SQLite need not materialize the view's COALESCE.
+    // canonical text before materializing it.
     let mut stmt = db.prepare(
-        "SELECT a.id,a.repertoire_id,a.color,a.start_at,
-             CASE WHEN o.canonical_route IS NULL THEN octet_length(o.route)
-                  ELSE octet_length(o.canonical_route) END
+        "SELECT a.id,a.repertoire_id,a.color,a.start_at,octet_length(o.canonical_route)
          FROM active_opening_routes a JOIN openings o ON o.id=a.id ORDER BY a.id",
     )?;
     let mut load_route = db.prepare_cached(
-        "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route
-                     WHEN canonical_route IS NULL AND octet_length(route)<=?2 THEN route END
+        "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route END
          FROM openings WHERE id=?1",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        let route_bytes: usize = r.get(4)?;
+        let route_bytes: usize = r.get::<_, Option<_>>(4)?.ok_or(Preparing)?;
         bytes += route_bytes + r.get_ref(1)?.as_str()?.len() + std::mem::size_of::<SavedLine>();
         ensure!(bytes <= CAPTURE_BYTES, Preparing);
         let id = r.get_ref(0)?.as_str()?;
@@ -1879,6 +1876,49 @@ mod tests {
                 "INSERT INTO learning VALUES(?1,1.0,1.0,?2,?2)",
                 (card, due_at),
             )?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_preparation_requires_canonical_routes_only_for_the_opening_lane() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        for canonical in [true, false] {
+            let path = root.path().join(format!("canonical-{canonical}.sqlite3"));
+            let mut db = Database::init(&path)?;
+            save_test_opening(&db, "Fixture", "e2e4")?;
+            tactic(&db, "independent-tactic", None)?;
+            if !canonical {
+                db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+            } else {
+                db.execute("UPDATE openings SET route='unused historical payload'", [])?;
+            }
+            while !queue_store::seed_batch(&mut db)? {}
+            open_day(&mut db, &key, now)?;
+            let writer = Writer::start(db, None)?;
+            let mut priority = None;
+            let opening = tokio::task::block_in_place(|| {
+                turn(&path, &writer, now, Lane::Openings, &mut priority)
+            });
+            if canonical {
+                assert!(opening?);
+            } else {
+                assert!(
+                    opening
+                        .expect_err("original route must not prepare openings")
+                        .is::<Preparing>()
+                );
+            }
+            assert!(tokio::task::block_in_place(|| {
+                turn(&path, &writer, now, Lane::Tactics, &mut priority)
+            })?);
+            let db = Database::read(&path)?;
+            let day = day(&db, &key)?.context("Missing current Study day")?;
+            let clock = clock(&db)?;
+            assert_eq!(day.openings_ready(&clock), canonical);
+            assert_eq!(day.tactics, Some(clock.tactics));
         }
         Ok(())
     }
