@@ -24,7 +24,7 @@ retry timestamp, game and ply, and resolves ties in favor of captures.
 The private worker continues to supply one depth-10 evaluation of all legal
 roots with its existing physical slot, deadline and message bounds. Work
 tokens bind the dataset, occurrence, finding version, policy, and sealed facts.
-Capture tokens retain their existing representation. Qualification records
+The original capture tokens retain their representation. The finite same-piece recheck uses a separate address. Qualification records
 the same verdict on exact replay. Failed engine work retries independently.
 Study receives only published catalog exercises and their issued answers.
 
@@ -37,7 +37,7 @@ material-winning capture may also deliver mate. A fresh finding publishes no
 Study exercise if the learner already played a supported solution or the proof
 completed without a payoff. Games retains the verified finding in either
 case. Publication and the verdict commit together through the application
-writer. Study presents the uniquely best first move and one connected payoff route.
+writer. Study presents a qualified fork with its uniquely best first move and one connected payoff route.
 Chess proves the payoff against every legal defense and preserves certified
 finishes for the shown defense. The SAN solution and payoff feedback appear
 after the terminal result. Blind exercises keep the payoff and its category
@@ -52,6 +52,24 @@ A deferred submission records no verdict, failure or retry delay. The worker
 retries the same evidence after 250 ms. Busy or lost deliveries keep the
 ordinary exact retry interval. An existing committed verdict can replay
 without consulting Queue or taking a write lock.
+
+## One missed-capture lesson
+
+A missed-capture card teaches one material gain. When the best root is a clean
+detector capture, it can share the lesson with other clean ways to take the
+same piece. Each accepted move must score at least +300 centipawns for the
+mover in the complete depth-10 frame. The group must include all moves within
+30 centipawns of the best move, and the move played in the game must miss the
+group. A proved learner mate still takes precedence. The ordinary unique-best
+rule governs cases outside this exception.
+
+Study issues one versioned set and accepts any member. The learner sees the
+accepted captures and any optional engine preference only after answering.
+Schema 71 rechecks the previously committed capture cohort in bounded worker
+turns. Complete stored scores skip engine admission. The existing search
+budget covers missing or invalid scores. The new verdict and any Catalog
+change commit together. Prior worker receipts, attempts, grading and
+permanent Study holds are preserved.
 
 ## Exact mates from games
 
@@ -103,8 +121,7 @@ Games jobs can still run, and empty scan turns advance without this check.
 The publisher saves one addressed immutable feedback record with the catalog
 publication. It contains the legal root scores from the original depth-10
 evaluation, the move played in the game, and the verified target pair for a
-fork. The published position and answer identify an ordinary capture. An
-issued full-line version additionally identifies the fork solution and targets.
+fork. The published position, preferred move and issued answer version identify a same-piece capture comparison. Earlier singleton captures retain their original feedback address. An issued full-line version identifies the fork solution and targets.
 
 The browser may request `GET /api/study/tactic-feedback/{attempt}?dataset=…`
 for a visible, settled `Again` at the first decision. It keys the result by

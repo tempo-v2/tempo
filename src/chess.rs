@@ -760,7 +760,7 @@ pub fn missed_captures(board: &Chess, played: Move) -> Vec<String> {
         .collect()
 }
 
-fn clean_piece_capture(board: &Chess, movement: Move) -> bool {
+pub(crate) fn clean_piece_capture(board: &Chess, movement: Move) -> bool {
     let Some(victim) = movement.capture().filter(|&role| value(role) >= 3) else {
         return false;
     };

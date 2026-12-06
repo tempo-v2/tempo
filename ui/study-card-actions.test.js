@@ -357,6 +357,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const buries = [];
   const nextRequests = [];
   const titles = [];
+  let captureFeedbackReads = 0;
   const dataset = "test-dataset";
   const day = "2026-12-03";
   const card = {
@@ -393,8 +394,15 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       case "/api/study/tactic-feedback/23":
       case "/api/study/tactic-feedback/21":
         return Response.json(null);
+      case "/api/study/tactic-feedback/24":
+        captureFeedbackReads += 1;
+        return Response.json({ depth: 10, best: "f1h3", targets: [],
+          best_score: { kind: "centipawns", white: 652 }, game: {
+            first_move: "d2d1", score: { kind: "centipawns", white: -970 },
+          } });
       case "/api/study/notes/23/address":
       case "/api/study/notes/21/address":
+      case "/api/study/notes/24/address":
         return Response.json({ code: "note_missing" }, { status: 404 });
       default: assert.fail("Unexpected Study request " + path);
     }
@@ -535,6 +543,22 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     const downloaded = new Chess();
     downloaded.loadPgn(decodeURIComponent(download.getAttribute("href").split(",")[1]));
     assert.deepEqual(downloaded.history({ verbose: true }).map(move => move.lan), longMoves);
+
+    const captureFen = "r1b1k1nr/p1p2p1p/1p1pp1p1/8/8/2NQ3q/PPPK1P2/4RB2 w kq - 0 28";
+    const missedCapture = { ...card, attempt: 24, fen: captureFen,
+      legal: new Chess(captureFen).moves({ verbose: true }).map(move => move.lan) };
+    const studyText = () => document.querySelector("main").textContent;
+    current = () => missedCapture;
+    await remount();
+    assert.ok(button("Reveal answer"));
+    assert.doesNotMatch(studyText(), /Bxh3|Qxh3|Engine preference/);
+    assert.equal(captureFeedbackReads, 0);
+    current = () => ({ ...missedCapture, result: { rating: "Again", display_move: "f1h3",
+      answers: ["f1h3", "d3h3"], played_in_game: "d2d1" } });
+    await remount();
+    assert.match(studyText(), /Answer: Bxh3 or Qxh3/);
+    assert.match(studyText(), /Engine preference · Bxh3 · \+6\.52/);
+    assert.equal(captureFeedbackReads, 1);
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {

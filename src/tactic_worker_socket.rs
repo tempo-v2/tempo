@@ -250,7 +250,7 @@ fn dispatch(
             let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
             db.progress_handler(100, Some(move || Instant::now() >= deadline));
             let snapshot = db.unchecked_transaction()?;
-            Ok(json!({"status":"ok","work":capture_publication::next(&snapshot,now)?}))
+            capture_publication::worker_offer(&snapshot, now)
         }
         Request::Status => {
             let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;

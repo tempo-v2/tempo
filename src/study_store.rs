@@ -104,12 +104,12 @@ pub(crate) fn missed_tactic_root(db: &Connection, attempt: i64) -> Result<Option
         return Ok(None);
     };
     match (v1.rating, v1.action, v1.answers.as_slice()) {
-        (Rating::Again, AnswerAction::Play(tried), [best]) if tried != *best => {
+        (Rating::Again, AnswerAction::Play(tried), [best, ..]) if !v1.answers.contains(&tried) => {
             Ok(Some(TacticMiss {
                 card,
                 fen,
                 best: best.clone(),
-                version: String::new(),
+                version: crate::card_revision::capture_feedback_version(&v1.answers)?,
                 tried,
             }))
         }

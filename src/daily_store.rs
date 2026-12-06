@@ -3423,7 +3423,7 @@ mod tests {
                 0,
                 &fen,
                 "d2d4",
-                Some("e2e4"),
+                Some(&["e2e4".to_owned()]),
             )?;
             assert!(matches!(
                 outcome,

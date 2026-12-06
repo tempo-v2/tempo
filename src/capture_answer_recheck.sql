@@ -1,0 +1,33 @@
+-- Freeze the set of committed captures eligible for the same-piece policy pass.
+-- The predecessor evidence and Submit receipts stay at their original address.
+CREATE TABLE capture_answer_recheck (
+    game_id TEXT NOT NULL,
+    ply INTEGER NOT NULL,
+    outcome TEXT CHECK(outcome IN ('kept','revised','published')),
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    PRIMARY KEY(game_id,ply),
+    FOREIGN KEY(game_id,ply) REFERENCES capture_qualification(game_id,ply)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX capture_answer_recheck_ready
+    ON capture_answer_recheck(retry_at,game_id,ply) WHERE outcome IS NULL;
+
+INSERT INTO capture_answer_recheck(game_id,ply)
+SELECT game_id,ply FROM capture_qualification WHERE outcome IS NOT NULL;
+
+CREATE TABLE capture_answer_recheck_status (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    unresolved INTEGER NOT NULL,
+    kept INTEGER NOT NULL DEFAULT 0,
+    revised INTEGER NOT NULL DEFAULT 0,
+    published INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT INTO capture_answer_recheck_status(singleton,unresolved) VALUES(1,changes());
+CREATE TRIGGER capture_answer_recheck_done AFTER UPDATE OF outcome ON capture_answer_recheck
+WHEN old.outcome IS NULL AND new.outcome IS NOT NULL BEGIN
+    UPDATE capture_answer_recheck_status
+    SET unresolved=unresolved-1, kept=kept+(new.outcome='kept'),
+        revised=revised+(new.outcome='revised'), published=published+(new.outcome='published')
+    WHERE singleton=1;
+END;

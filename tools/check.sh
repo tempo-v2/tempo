@@ -35,6 +35,9 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::mates_from_real_import_deduplicate_and_issue_every_shortest_branch
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
+    check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers
+    check_boundary capture_publication::answer_recheck::tests::schema_70_recheck_preserves_receipts_and_permanent_study_holds
+    check_boundary capture_publication::tests::next_work_reads_the_finding_without_catalog_access
     check_boundary capture_publication::tests::saved_longer_mate_outweighs_material_in_both_submission_orders
     check_boundary capture_publication::tests::late_capture_mate_supersedes_a_retained_fork_in_either_order
     check_boundary job_store::tests::mate_maintenance_retry_does_not_compete_for_foreground_admission

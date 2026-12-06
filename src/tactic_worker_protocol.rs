@@ -104,6 +104,7 @@ pub enum SubmitReply {
 pub enum Verdict {
     Kept,
     Narrowed,
+    Revised,
     Published,
     Equivalent,
     BestOutsideCandidates,
