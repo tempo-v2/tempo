@@ -376,7 +376,8 @@ export function OpeningLineBoard({
 
   const settledFeedback = line.settled_feedback === true && (line.phase === "accepted" || correction || complete);
   const answeredPrefix = line.phase === "accepted" && settledFeedback;
-  const departure = useGameDeparture(card, !held && !moving && !motion.previewed &&
+  const feedbackAvailable = !blocked && !held && !moving && !motion.previewed;
+  const departure = useGameDeparture(card, feedbackAvailable &&
     (correction || line.role === "teach" || answeredPrefix || complete));
 
   const acceptMove = movement => {
@@ -394,7 +395,7 @@ export function OpeningLineBoard({
   const guideShapes = shown && !moving && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
   const shapes = drawDeparture ? departureShapes(guideShapes, departure.movement) : guideShapes;
-  const visibleResult = !held && !moving && !motion.previewed && settledFeedback;
+  const visibleResult = feedbackAvailable && settledFeedback;
   const annotations = useMoveGlyphs("opening", card.dataset, line.run, line.revision, visibleResult);
   const { key, ...boardProps } = motion.boardProps;
   const displayedAnswer = visibleResult && feedback?.moves.length === 1

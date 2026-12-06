@@ -463,7 +463,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
 });
 
 
-test("retained opening replay never requests post-answer glyphs or game cues", async t => {
+test("opening feedback only shows glyphs and game cues for a current settled decision", async t => {
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     stdin: {
@@ -498,13 +498,21 @@ test("retained opening replay never requests post-answer glyphs or game cues", a
   };
   const requests = [];
   const commands = [];
-  t.mock.method(globalThis, "fetch", async path => {
+  const glyphs = () => Response.json({ move: ["only_move"], played: ["white_better"] });
+  const deferred = Promise.withResolvers();
+  let deferFeedback = false;
+  const signals = [];
+  t.mock.method(globalThis, "fetch", async (path, { signal }) => {
     const url = new URL(path, "http://tempo.test");
     requests.push(url.pathname + url.search);
-    if (url.pathname === `/api/move-glyphs/opening/${run}`) {
-      return Response.json({ move: ["only_move"], played: ["white_better"] });
+    if (deferFeedback) {
+      signals.push(signal);
+      await deferred.promise;
     }
-    if (url.pathname === "/api/study/game-departure") return Response.json(null);
+    if (url.pathname === `/api/move-glyphs/opening/${run}`) return glyphs();
+    if (url.pathname === "/api/study/game-departure") {
+      return Response.json(deferFeedback ? { movement: "d2d4", day } : null);
+    }
     assert.fail(`unexpected request: ${url}`);
   });
 
@@ -538,6 +546,29 @@ test("retained opening replay never requests post-answer glyphs or game cues", a
       }
     }
     assert.deepEqual(commands, [{ kind: "advance" }, { kind: "advance" }]);
+
+    deferFeedback = true;
+    const root = createRoot(document.querySelector("main"));
+    const view = structuredClone(retained);
+    view.opening.settled_feedback = true;
+    const card = decodeOpeningLine(view, dataset);
+    const sounds = { cancel() {}, play() {}, activation() {} };
+    const render = blocked => act(async () => root.render(createElement(OpeningLineBoard, {
+      card, blocked, send: () => {}, playbackDelayMs: 0, sounds,
+    })));
+    try {
+      await render(false);
+      assert.equal(signals.length, 2, "the current result starts one of each optional read");
+      await render(true);
+      assert.ok(signals.every(signal => signal.aborted), "an invalidated Study card cancels both reads");
+      await act(async () => deferred.resolve());
+      assert.equal(document.querySelector('[alt="Only move"]'), null);
+      assert.equal(document.querySelector('.opening-game-move'), null);
+      assert.equal(signals.length, 2, "the invalidated card does not start replacement reads");
+    } finally {
+      deferred.resolve();
+      await act(async () => root.unmount());
+    }
   } finally {
     Object.assign(globalThis, previous);
   }
