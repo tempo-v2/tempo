@@ -62,6 +62,8 @@ pub struct View {
     pub prompts: usize,
     pub feedback: Option<Feedback>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_feedback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repertoire_nudge: Option<bool>,
     pub assessment: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -521,6 +523,7 @@ pub(crate) fn start_pass(
             repertoire_label,
         },
         arrival,
+        false,
     )
 }
 
@@ -604,7 +607,16 @@ pub(crate) fn refresh_issued_repertoire_label(
     Ok(())
 }
 
-fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<Review> {
+fn feedback_phase(phase: Phase) -> bool {
+    matches!(phase, Phase::Accepted | Phase::Complete | Phase::Correction)
+}
+
+fn project(
+    db: &Connection,
+    run: Run,
+    arrival: Option<chess::Route>,
+    settled_feedback: bool,
+) -> Result<Review> {
     let state = &run.state;
     let step = &run.exercise.steps[state.index];
     let mut board = chess::position(&step.fen)?;
@@ -653,6 +665,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
                 index: state.index,
                 prompts: run.exercise.steps.len(),
                 feedback,
+                settled_feedback: settled_feedback.then_some(true),
                 repertoire_nudge: state.repertoire_nudge.then_some(true),
                 assessment: run.assessment,
                 guide,
@@ -895,7 +908,18 @@ pub fn current_at(db: &Connection, now: i64) -> Result<Option<Review>> {
         run.state.feedback = None;
         run.assessment = None;
     }
-    project(db, run, None).map(Some)
+    // An accepted automatic Replay/Show can look like an ungraded Play.
+    // Current restores only this addressed action fact, never glyph evidence.
+    let settled_feedback = feedback_phase(run.state.phase)
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM opening_session_receipt
+                 WHERE run=?1 AND revision=?2 AND json_extract(action,'$.kind') IN ('play','reveal'))",
+                (run.id, run.state.revision - 1),
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+    project(db, run, None, settled_feedback).map(Some)
 }
 
 pub fn has_current(db: &Connection) -> Result<bool> {
@@ -1191,7 +1215,9 @@ pub fn apply(
         db.execute("DELETE FROM opening_session_current WHERE run=?1", [run.id])?;
         Value::Null
     } else {
-        serde_json::to_value(project(db, run, None)?)?
+        let settled_feedback = feedback_phase(run.state.phase)
+            && matches!(action, Action::Play { .. } | Action::Reveal);
+        serde_json::to_value(project(db, run, None, settled_feedback)?)?
     };
     let reply = serde_json::json!({ "dataset":input.dataset,"run":input.run,"revision":input.revision,
         "action":input.action,"view":view });

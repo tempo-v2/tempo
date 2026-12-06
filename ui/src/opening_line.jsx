@@ -324,7 +324,6 @@ export function OpeningLineBoard({
 }) {
   const line = card.opening;
   const auto = useRef(null);
-  const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
   const exerciseViewport = useRef(null);
   const feedback = line.feedback;
@@ -358,7 +357,6 @@ export function OpeningLineBoard({
     if ((line.phase !== "accepted" && !replay) || blocked || held || moving ||
         auto.current === line.revision) return;
     auto.current = line.revision;
-    if (replay) replayResultRevision.current = line.revision + 1;
     send({ kind: replay ? "replay" : "advance" });
   }, [line, replay, held, blocked, moving, send]);
 
@@ -376,7 +374,8 @@ export function OpeningLineBoard({
     return () => clearTimeout(timer);
   }, [completionReady, completionPauseMs, line.revision]);
 
-  const answeredPrefix = line.phase === "accepted" && line.revision !== replayResultRevision.current;
+  const settledFeedback = line.settled_feedback === true && (line.phase === "accepted" || correction || complete);
+  const answeredPrefix = line.phase === "accepted" && settledFeedback;
   const departure = useGameDeparture(card, !held && !moving && !motion.previewed &&
     (correction || line.role === "teach" || answeredPrefix || complete));
 
@@ -395,7 +394,7 @@ export function OpeningLineBoard({
   const guideShapes = shown && !moving && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
   const shapes = drawDeparture ? departureShapes(guideShapes, departure.movement) : guideShapes;
-  const visibleResult = !held && !moving && !motion.previewed && (correction || answeredPrefix || complete);
+  const visibleResult = !held && !moving && !motion.previewed && settledFeedback;
   const annotations = useMoveGlyphs("opening", card.dataset, line.run, line.revision, visibleResult);
   const { key, ...boardProps } = motion.boardProps;
   const displayedAnswer = visibleResult && feedback?.moves.length === 1
