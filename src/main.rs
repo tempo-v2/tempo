@@ -4061,6 +4061,28 @@ mod preview_tests {
         assert_eq!(single["format"], "generic_pgn");
         assert_eq!(single["starts"].as_array().unwrap().len(), 1);
         assert_eq!(single["starts"][0]["setup"], false);
+        assert_eq!(single["inferred_setup"], false);
+        for (pgn, expected) in [
+            (PGN, true),
+            ("1. e4 {not a move} (1. d4 d5) e5 *", true),
+            ("1. e4 {not a move} (1. d4 d5) e5 2. Nf3 *", false),
+            (
+                include_str!("../tests/fixtures/lichess-capture-chapter.pgn"),
+                false,
+            ),
+        ] {
+            for puzzle_url in [None, Some(URL)] {
+                let preview: Value = post(
+                    "tactics/import-options",
+                    json!({"pgn":pgn,"puzzle_url":puzzle_url,"include_starts":true}),
+                )
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+                assert_eq!(preview["inferred_setup"], expected, "{pgn}");
+            }
+        }
         assert_eq!(engine_calls.load(SeqCst), 0);
         drop(writes_busy);
         let read = Database::read(&database)?;
@@ -4345,7 +4367,10 @@ mod preview_tests {
         let command = json!({
             "dataset": db::dataset(&read)?,
             "request": "00000000-0000-4000-8000-000000000011",
-            "input": {"pgn": PGN}
+            "input": {
+                "pgn": PGN.lines().filter(|line| !line.starts_with("[Link ")).collect::<Vec<_>>().join("\n"),
+                "setup_default": "main_line_parity"
+            }
         });
         let before_pair = read.query_row(
             "SELECT (SELECT count(*) FROM cards), (SELECT count(*) FROM tactic_import_provenance)",
@@ -4405,6 +4430,16 @@ mod preview_tests {
             .json::<Value>()
             .await?;
         assert_eq!(capture["id"], id);
+        assert_eq!(capture["puzzle"]["route"]["fen"], FEN);
+        let decision: String = read.query_row(
+            "SELECT decision FROM tactic_import_provenance WHERE json_extract(decision, '$.capture_request')=?1",
+            [command["request"].as_str().unwrap()],
+            |row| row.get(0),
+        )?;
+        let decision: Value = serde_json::from_str(&decision)?;
+        assert_eq!(decision["setup_default"], "main_line_parity");
+        assert_eq!(decision["inferred_setup"], true);
+        assert_eq!(decision["applied_setup"], 1);
         let solver_first = r#"[ChapterURL "https://lichess.org/study/iu5BCtnV/Es7tMPbS"]
 [FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
 
@@ -4414,7 +4449,7 @@ mod preview_tests {
             json!({
                 "dataset": command["dataset"],
                 "request":"00000000-0000-4000-8000-000000000013",
-                "input":{"pgn":solver_first}
+                "input":{"pgn":solver_first,"format":"chess_com_puzzle","setup_default":"main_line_parity"}
             }),
         )
         .await?
@@ -4478,6 +4513,14 @@ mod preview_tests {
             .json::<Value>()
             .await?;
         assert_eq!(replay, capture);
+        let mut changed_policy = command.clone();
+        changed_policy["input"]
+            .as_object_mut()
+            .unwrap()
+            .remove("setup_default");
+        let conflict = post("tactics/capture", changed_policy).await?;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(conflict.json::<Value>().await?["code"], "capture_conflict");
         assert_eq!(engine_calls.load(SeqCst), calls_after_save);
         let fresh = json!({
             "dataset": command["dataset"],

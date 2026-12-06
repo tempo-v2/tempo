@@ -52,10 +52,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   const tooLarge = React.useMemo(() => hasPgn && new Blob([input]).size > maxPgnBytes, [hasPgn, input]);
   const starts = detection?.options?.starts ?? [];
   const canSetup = starts.some((start) => start.setup);
-  const requiresSolverChoice = starts.length === 1 && !canSetup
-    && (detectedFormat === "generic_pgn" || format === "generic_pgn");
-  const showsStartChoices = requiresSolverChoice || format === "generic_pgn";
-  const setup = setupChoice ?? (format === null || requiresSolverChoice ? null : format === "chess_com_puzzle");
+  const setup = setupChoice ?? detection?.options?.inferred_setup;
   const solverStart = starts.find((start) => start.setup === setup);
   const needsPreview = hasPgn && !pending && !solverStart;
   const settingsLocked = busy || Boolean(pending);
@@ -116,7 +113,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
             || options.starts.length < 1 || options.starts.length > 2
             || options.starts.some(start => !start || typeof start.setup !== "boolean" || !start.fen
               || !["white", "black"].includes(start.solver) || (start.setup && !start.setup_san))
-            || new Set(options.starts.map(start => start.setup)).size !== options.starts.length) {
+            || new Set(options.starts.map(start => start.setup)).size !== options.starts.length
+            || !options.starts.some(start => start.setup === options.inferred_setup)) {
           throw new Error("The puzzle start could not be previewed.");
         }
         setDetected({ input, url, options });
@@ -170,7 +168,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   function draftInput() {
     return isId ? { id: input.trim(), name } : {
       pgn: input, name, puzzle_url: url, format: formatChoice,
-      first_move_is_setup: setupChoice,
+      first_move_is_setup: setupChoice, setup_default: "main_line_parity",
     };
   }
 
@@ -306,11 +304,16 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
                 <option value="">Automatic</option>
                 {Object.entries(importFormats).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select></label>
-              {format && !showsStartChoices && starts.length > 0 &&
-                <label className="checkbox-label"><input type="checkbox" checked={Boolean(setup)}
-                  disabled={!canSetup && !setup} onChange={(event) => {
-                    setSetupChoice(event.target.checked); setVerification(null); setError("");
-                  }} /> First move is setup</label>}
+              {(canSetup || (starts.length > 0 && setupChoice === true)) && <label>Puzzle start<select value={setupChoice === null ? "" : String(setupChoice)}
+                onChange={(event) => {
+                  setSetupChoice(event.target.value === "" ? null : event.target.value === "true");
+                  setVerification(null);
+                  setError("");
+                }}>
+                <option value="">Automatic</option>
+                <option value="false">The solver plays the first move</option>
+                <option value="true" disabled={!canSetup}>The first move sets up the puzzle</option>
+              </select></label>}
             </>}
           </div>
         </details>
@@ -320,25 +323,11 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
           <p role="alert">{detection.failure}</p>
           <button type="button" onClick={() => { setDetected(null); setPreviewRetry(value => value + 1); }}>Retry preview</button>
         </div>}
-        {showsStartChoices && starts.length > 0 &&
-          <fieldset className="puzzle-start">
-            <legend>Where does the puzzle start?</legend>
-            {(canSetup ? [false, true] : [false]).map(choice => <label key={String(choice)} className="checkbox-label">
-              <input type="radio" name="puzzle-start" checked={setup === choice}
-                onChange={() => { setSetupChoice(choice); setVerification(null); setError(""); }} />
-              {choice ? "The first move sets up the puzzle" : "The solver plays the first move"}
-            </label>)}
-            {canSetup && <small>Choose setup if the PGN starts with the opponent’s move. The solver plays second.</small>}
-          </fieldset>}
-        {format === "generic_pgn" && !requiresSolverChoice && verification?.verdict === "inconclusive" && setupChoice === null &&
-          <button type="button" onClick={() => { setSetupChoice(false); setVerification(null); setError(""); }}>
-            Confirm solver moves first
-          </button>}
         {solverStart && <p className="puzzle-start-summary" role="status">
           <strong>{solverStart.solver === "black" ? "Black to move" : "White to move"}</strong>
           {solverStart.setup_san && <span>The setup move was {solverStart.setup_san}.</span>}
         </p>}
-        {starts.length > 0 && setup === true && !solverStart && <p role="status">No solver move follows the setup. Choose solver-first to continue.</p>}
+        {starts.length > 0 && setup === true && !solverStart && <p role="status">No solver move follows the setup.</p>}
       </fieldset>
       {loadError && <p className="error" role="alert">{loadError}{" "}
         <button type="button" onClick={() => setLoadRetry((value) => value + 1)}>Retry opening Capture</button>

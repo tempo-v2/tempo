@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+
+test("Capture previews the server's inferred start and saves without a setup choice", async t => {
+  const { outputFiles: [bundle] } = await build({
+    stdin: {
+      contents: 'export { TacticCapture } from "./src/tactic_capture.jsx";'
+        + 'export { Notifications } from "./src/notifications.jsx";',
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+    },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "journal-fixture"],
+    plugins: [{
+      name: "capture-journal",
+      setup(builder) {
+        builder.onResolve({ filter: /puzzle-journal\.js$/ }, () => ({ path: "journal-fixture", external: true }));
+      },
+    }],
+    write: false,
+  });
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const pgn = "1. e4 e5 *";
+  const saves = [];
+
+  try {
+    const module = { exports: {} };
+    const require = createRequire(import.meta.url);
+    const journal = {
+      pendingTacticCapture: async () => null,
+      editableTacticCapture: async () => ({ input: { pgn }, message: "", verification: null }),
+      saveTacticCapture: async command => { saves.push(command); },
+      resolveTacticCapture: async () => {},
+    };
+    new Function("require", "module", "exports", bundle.text)(
+      name => name === "journal-fixture" ? journal : require(name), module, module.exports,
+    );
+    const { TacticCapture, Notifications } = module.exports;
+    t.mock.method(globalThis, "fetch", async (path, init) => {
+      switch (path) {
+        case "/api/tactics/capture-context":
+          return Response.json({ dataset: "capture-test" });
+        case "/api/tactics/import-options":
+          assert.deepEqual(JSON.parse(init.body), { pgn, puzzle_url: "", include_starts: true });
+          return Response.json({
+            format: "generic_pgn", inferred_setup: true,
+            starts: [
+              { setup: false, fen: "before-setup", solver: "white" },
+              { setup: true, fen: "after-setup", solver: "black", setup_san: "e4" },
+            ],
+          });
+        case "/api/tactics/capture": {
+          const command = JSON.parse(init.body);
+          assert.deepEqual(command, saves.at(-1));
+          return Response.json({ request: command.request, id: "tactic", puzzle: { id: "tactic" } });
+        }
+        default:
+          assert.fail("Unexpected request " + path);
+      }
+    });
+    const views = [];
+    await act(async () => {
+      root.render(createElement(Notifications, null, createElement(TacticCapture, {
+        onSaved: puzzle => views.push(puzzle),
+      })));
+    });
+    await act(() => new Promise(resolve => setTimeout(resolve, 250)));
+
+    assert.match(document.querySelector(".puzzle-start-summary").textContent, /Black to move.*e4/);
+    assert.equal(document.querySelector("details").hasAttribute("open"), false);
+    assert.equal(document.querySelector('input[type="radio"]'), null);
+    assert.equal(document.querySelector("button.primary").disabled, false);
+    await act(async () => {
+      document.querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    assert.deepEqual(views, [{ id: "tactic" }]);
+    assert.deepEqual(saves.map(({ input }) => input), [{
+      pgn, name: "", puzzle_url: "", format: null, first_move_is_setup: null,
+      setup_default: "main_line_parity",
+    }]);
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+  }
+});

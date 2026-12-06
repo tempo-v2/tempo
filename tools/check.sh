@@ -19,6 +19,7 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    check_boundary preview_tests::authored_pgn_import_normalizes_then_uses_the_existing_study_card
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation

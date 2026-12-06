@@ -792,6 +792,7 @@ impl TacticEdit {
                 name: Some(self.name),
                 format: Some(tactic_import::Format::GenericPgn),
                 first_move_is_setup: Some(false),
+                setup_default: None,
                 source: tactic_import::OptionsInput {
                     pgn: self.pgn,
                     puzzle_url: None,
