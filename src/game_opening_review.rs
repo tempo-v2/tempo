@@ -164,7 +164,7 @@ mod tests {
                 }
                 | AuthAction::Read {
                     table_name: "openings",
-                    column_name: "route" | "canonical_route" | "id",
+                    column_name: "canonical_route" | "id",
                 }
                 | AuthAction::Read {
                     table_name: "opening_catalog_line",
@@ -210,6 +210,15 @@ mod tests {
         )?;
         assert_eq!(check(&repertoire, None)?, expected);
         assert_eq!(check(&repertoire, Some(basis))?["outcome"], "unchanged");
+        writer.execute(
+            "UPDATE openings SET canonical_route=NULL WHERE id=?1",
+            [&repertoire],
+        )?;
+        assert!(
+            check(&repertoire, None)
+                .expect_err("missing published route must make the review unavailable")
+                .is::<Unavailable>()
+        );
         Ok(())
     }
 }

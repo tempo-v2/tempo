@@ -409,8 +409,8 @@ pub(crate) fn conflict(
     };
     let mut query = tx.prepare_cached(
         "SELECT membership.line,
-                CASE WHEN octet_length(coalesce(o.canonical_route,o.route))<=16384
-                     THEN coalesce(o.canonical_route,o.route) END, o.start_at
+                CASE WHEN octet_length(o.canonical_route)<=16384
+                     THEN o.canonical_route END, o.start_at
          FROM opening_reply_line membership
          CROSS JOIN opening_catalog_head h
          CROSS JOIN opening_catalog_line active
@@ -551,16 +551,20 @@ mod tests {
         ];
         assert_eq!(lookup(&other_order)?["books"][0]["matched"], 0);
         let alternative = [&saved[..8], &["c2c4", "g8f6", "b1c3"]].concat();
-        let mut reader = Database::read(&path)?;
-        let conflict_result = conflict(
-            &mut reader,
-            serde_json::from_value(json!({
-                "dataset": dataset, "book": {"id":book, "color":"white"},
-                "moves": alternative, "start_at": 8,
-            }))?,
-            &|| false,
-        )?;
-        let conflict_result = serde_json::to_value(conflict_result)?;
+        let conflict_lookup = || -> Result<Value> {
+            let mut reader = Database::read(&path)?;
+            let result = conflict(
+                &mut reader,
+                serde_json::from_value(json!({
+                    "dataset": dataset, "book": {"id":book, "color":"white"},
+                    "moves": alternative, "start_at": 8,
+                }))?,
+                &|| false,
+            )?;
+            assert_eq!(reader.total_changes(), 0);
+            Ok(serde_json::to_value(result)?)
+        };
+        let conflict_result = conflict_lookup()?;
         assert_eq!(conflict_result["saved"], "f1b5");
         assert_eq!(conflict_result["proposed"], "c2c4");
         assert_eq!(conflict_result["witness"]["line_id"], *line);
@@ -572,6 +576,14 @@ mod tests {
             now_covered["books"][0]["lines"][0]["name"],
             "Caro-Kann after Nf6"
         );
+        writer.execute(
+            "UPDATE openings SET canonical_route=NULL WHERE id=?1",
+            [line],
+        )?;
+        let missing_witness = conflict_lookup()?;
+        assert_eq!(missing_witness["saved"], "f1b5");
+        assert_eq!(missing_witness["proposed"], "c2c4");
+        assert!(missing_witness["witness"].is_null());
         Ok(())
     }
 }
