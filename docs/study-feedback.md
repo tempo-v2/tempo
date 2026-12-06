@@ -415,9 +415,11 @@ Tempo uses the Lichess artwork and notation with these display rules:
   legal roots, a best move at least equal, and a drop of at least 20 points
   for every alternative. An equivalent move or another winning move
   disqualifies the label.
-- A sacrifice badge requires a sound published solution move, a materially
-  costly capture by a best or equivalent defense, and the cost persisting
-  after the mover's next best response or ending in mate for the mover.
+- A sacrifice badge requires a sound published solution move that offers the
+  piece taken by a best or equivalent defense. The defense must take a moved
+  piece or use a new geometric attack on a stationary piece. The move must
+  incur a material cost that persists after the mover's next best response
+  or ends in mate for the mover.
   A centipawn difference within 30 or a forced mate for the same winner
   counts as equivalent for only-move and sacrifice checks.
 

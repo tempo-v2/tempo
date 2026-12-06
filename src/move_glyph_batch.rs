@@ -70,8 +70,8 @@ pub(crate) fn offer(db: &Connection, now: i64) -> Result<Option<GlyphWork>> {
         work.cached_engine = cached_engine(db, &fen)?;
         let mover = board.turn();
         let before = material(&board, mover);
-        let after = board.play(played)?;
-        if after.legal_moves().iter().any(|reply| reply.is_capture() &&
+        let after = board.clone().play(played)?;
+        if after.legal_moves().iter().any(|reply| chess::offers_capture(&board, played, *reply) &&
             after.clone().play(*reply).is_ok_and(|accepted| material(&accepted, mover) < before))
             && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM move_glyph_sacrifice WHERE fen=?1 AND rules=1 AND movement=?2 AND engine=?3)",
@@ -290,7 +290,8 @@ fn sound_sacrifice(
     if !move_glyphs::sound(mover, lines[0].score, line.score) {
         return Ok(Some(false));
     }
-    let after = board.clone().play(chess::parse_move(board, movement)?)?;
+    let played = chess::parse_move(board, movement)?;
+    let after = board.clone().play(played)?;
     let choices = validated_roots(&after, &chess::legal(&after), move_glyphs::DEPTH, defense)?;
     let Some(scored) = line_data.get("lines").and_then(Value::as_array) else {
         return Ok(None);
@@ -301,7 +302,7 @@ fn sound_sacrifice(
             continue;
         }
         let capture = chess::parse_move(&after, &reply.first_move)?;
-        if !capture.is_capture() {
+        if !chess::offers_capture(board, played, capture) {
             continue;
         }
         let accepted = after.clone().play(capture)?;
@@ -348,6 +349,86 @@ mod tests {
                 line
             }).collect::<Vec<_>>(),
         })
+    }
+
+    #[test]
+    fn sacrifice_requires_the_solution_to_offer_the_captured_piece() -> Result<()> {
+        for (fen, movement, capture, response, expected) in [
+            (
+                "4k3/8/8/8/8/6p1/7R/2K5 w - - 0 1",
+                "c1b1",
+                "g3h2",
+                "b1c1",
+                false,
+            ),
+            (
+                "r3k3/8/8/8/8/8/N7/R1K5 w - - 0 1",
+                "a2b4",
+                "a8a1",
+                "c1d2",
+                true,
+            ),
+            (
+                "4k3/8/8/8/3p4/8/4P3/2K5 w - - 0 1",
+                "e2e4",
+                "d4e3",
+                "c1b1",
+                true,
+            ),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let mut db = Database::init(&directory.path().join("db"))?;
+            let board = chess::position(fen)?;
+            let after = board.clone().play(chess::parse_move(&board, movement)?)?;
+            let accepted = after.clone().play(chess::parse_move(&after, capture)?)?;
+            assert!(chess::parse_move(&accepted, response).is_ok());
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+                 VALUES('retained','tactic','Puzzle Rush','white',?1,?2,?3,1)",
+                (
+                    fen,
+                    chess::position_id(&board),
+                    json!([movement]).to_string(),
+                ),
+            )?;
+            let work = offer(&db, 1)?.unwrap();
+            let defense = ScoredPosition {
+                fen: chess::fen(&after),
+                evidence: frame(&after, "test", capture, Some(&[capture, response])),
+            };
+            let prepared = prepare(
+                &db,
+                &work,
+                Some(frame(&board, "test", movement, None)),
+                Some(defense),
+                1,
+            )?
+            .unwrap();
+            apply(&mut db, work.clone(), prepared, 1)?;
+            let view = serde_json::to_value(move_glyphs::read(
+                &db,
+                chess::MoveContext {
+                    fen: fen.into(),
+                    movement: movement.into(),
+                    played: None,
+                },
+            )?)?;
+            assert_eq!(
+                view["move"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == "sacrifice"),
+                expected,
+                "sacrifice annotation for {movement} {capture} {response}",
+            );
+            assert_eq!(
+                work.defense_fen.is_some(),
+                expected,
+                "defense offer for {movement}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

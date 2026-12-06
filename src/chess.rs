@@ -3,7 +3,7 @@ pub(crate) mod mates;
 
 use anyhow::{Context, Result, bail, ensure};
 use pgn_reader::shakmaty::{
-    CastlingMode, Chess, Color, EnPassantMode, Move, Position, Role, fen::Fen, uci::UciMove,
+    CastlingMode, Chess, Color, EnPassantMode, Move, Position, Role, Square, fen::Fen, uci::UciMove,
 };
 use pgn_reader::{RawTag, Reader, SanPlus, Visitor};
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,31 @@ pub fn strict_position(fen: &str) -> Result<Chess> {
 
 pub fn fen(board: &Chess) -> String {
     Fen::from_position(board, EnPassantMode::Legal).to_string()
+}
+
+/// Compare a legal reply capture with the position before the move it answers.
+/// The move offered the victim if it moved that piece or opened the attack.
+pub(crate) fn offers_capture(before: &Chess, played: Move, reply: Move) -> bool {
+    let (attacker, victim) = match reply {
+        Move::Normal {
+            from,
+            to,
+            capture: Some(_),
+            ..
+        } => (from, to),
+        Move::EnPassant { from, to } => (from, Square::from_coords(to.file(), from.rank())),
+        _ => return false,
+    };
+    let moved = if let Some(side) = played.castling_side() {
+        Square::from_coords(side.rook_to_file(), played.to().rank())
+    } else {
+        played.to()
+    };
+    moved == victim
+        || !before
+            .board()
+            .attacks_to(victim, !before.turn(), before.board().occupied())
+            .contains(attacker)
 }
 
 pub fn id(parts: &[&str]) -> String {

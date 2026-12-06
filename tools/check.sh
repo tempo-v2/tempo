@@ -21,6 +21,7 @@ case "${1:-develop}" in
     }
     check_boundary db::interactive::move_glyphs::tests::settled_address_discloses_evidence_and_answer_never_reads_it
     check_boundary move_glyph_batch::tests::partial_defense_and_engine_change_retry_with_one_coherent_root
+    check_boundary move_glyph_batch::tests::sacrifice_requires_the_solution_to_offer_the_captured_piece
     check_boundary move_glyph_batch::tests::schema_73_migrates_and_batch_checkout_replays_with_no_extra_writes
     check_boundary move_glyph_batch::tests::schema_74_adds_glyphs_without_refencing_study_order
     check_boundary move_glyph_batch::tests::schema_75_adds_glyphs_and_preserves_focused_study
