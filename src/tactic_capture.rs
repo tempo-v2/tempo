@@ -146,9 +146,8 @@ impl Key {
         if let Some(reply) = self.receipt(&tx)? {
             return Ok(reply);
         }
-        let puzzle = prepared.publish(&tx)?;
+        let puzzle = prepared.publish_intake(&tx, catalog::AuthoredTacticIntake::Capture)?;
         bind_solution(&tx, &puzzle)?;
-        prioritize(&tx, &puzzle.id)?;
         let reply = json!({"id":puzzle.id,"puzzle":puzzle,"request":self.request});
         tx.execute(
             "INSERT INTO tactic_capture_receipts(command,fingerprint,card_id,reply) VALUES (?1,?2,?3,?4)",
@@ -189,16 +188,6 @@ pub(crate) fn retain_source(
         "UPDATE cards SET tactic_captured=1 WHERE id=?2 AND tactic_captured=0
          AND EXISTS(SELECT 1 FROM cards WHERE id=?1 AND tactic_captured=1)",
         (previous, card),
-    )?;
-    Ok(())
-}
-
-pub(crate) fn prioritize(tx: &rusqlite::Transaction<'_>, card: &str) -> Result<()> {
-    tx.execute(
-        "UPDATE cards SET capture_order=(SELECT sequence+1 FROM daily_clock)
-         WHERE id=?1 AND capture_order IS NULL AND quarantined=0 AND retired=0
-           AND NOT EXISTS(SELECT 1 FROM learning WHERE card_id=?1)",
-        [card],
     )?;
     Ok(())
 }
@@ -354,7 +343,7 @@ mod tests {
 
         let arena = tempfile::tempdir()?;
         let path = arena.path().join("tempo.sqlite3");
-        let mut db = db::Database::predecessor(&path, 66)?;
+        let mut db = db::Database::predecessor(&path, 68)?;
         let dataset = db::dataset(&db)?;
         let command = Command {
             dataset: dataset.clone(),

@@ -173,8 +173,8 @@ fn claim_day(tx: &Connection, key: &str, now: i64) -> Result<()> {
             "INSERT INTO daily_new(day,card_id,kind,ordinal,availability_version,parents,waiting,committed)
           SELECT ?1,p.card_id,p.kind,row_number() OVER (ORDER BY p.kind,p.card_id),p.availability_version,'[]',0,1
           FROM (SELECT card_id,kind,availability_version
-                FROM prepared_queue INDEXED BY prepared_reserved_new
-                WHERE active=1 AND reserved=1 AND due_at IS NULL
+                FROM prepared_queue INDEXED BY prepared_reserved_regular_new
+                WHERE active=1 AND reserved=1 AND due_at IS NULL AND tactic_source IS NULL
                   AND (kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=prepared_queue.card_id))
                 ORDER BY kind,card_id LIMIT 21) p",
             [key],
@@ -446,13 +446,15 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
         (&day.key, day.due_head),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let (committed_new, committed_due, incomplete_pending): (i64, u32, bool) = db.query_row(
+    let (committed_new, committed_due, committed_immediate, incomplete_pending): (i64, u32, u32, bool) = db.query_row(
         "WITH pending AS MATERIALIZED (
            SELECT card_id FROM queue_pending ORDER BY available_after,accepted_at,card_id LIMIT 10001
          ), committed(card_id) AS (
            SELECT card_id FROM queue_issued UNION SELECT card_id FROM pending
          )
-         SELECT coalesce(sum(p.due_at IS NULL),0),coalesce(sum(p.due_at IS NOT NULL),0),
+         SELECT coalesce(sum(p.due_at IS NULL AND p.tactic_source IS NULL),0),
+           coalesce(sum(p.due_at IS NOT NULL),0),
+           coalesce(sum(p.due_at IS NULL AND p.tactic_source IS NOT NULL),0),
            ((SELECT count(*) FROM pending)=10001 AND EXISTS(
               SELECT 1 FROM pending q CROSS JOIN study_card_holds h ON h.card=q.card_id
               WHERE h.until_day IS NULL OR h.until_day>?1))
@@ -462,22 +464,35 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
            AND NOT EXISTS(SELECT 1 FROM daily_due d
              WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)",
         (&day.key, day.due_head),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let incomplete_due = due_window == 10001 && reviews != due_window;
+    let immediate: u32 = db.query_row(
+        "SELECT count(*) FROM (
+           SELECT 1 FROM prepared_queue INDEXED BY prepared_immediate_tactic
+           WHERE active=1 AND reserved=0 AND due_at IS NULL
+             AND tactic_source IS NOT NULL AND tactic_hold_until IS NULL LIMIT 10001
+         )",
+        [],
+        |row| row.get(0),
+    )?;
     reviews += committed_due;
     new += committed_new;
     let cap = crate::queue::COUNT_CAP as u32;
-    let reviews = if reviews > cap {
-        json!({"at_least":cap})
-    } else {
-        json!(reviews)
+    let capped = |count| {
+        if count > cap {
+            json!({"at_least":cap})
+        } else {
+            json!(count)
+        }
     };
+    let reviews = capped(reviews);
+    let immediate = capped(immediate + committed_immediate);
     let order_ready = order::published_order(db, &day.key)?
         .is_some_and(|order| (order.remaining || order.complete) && !order.unavailable_openings);
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
-        "opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
+        "immediate":immediate,"opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
     ))
 }
 
@@ -653,51 +668,33 @@ fn charged(db: &Connection, day: &Day, kind: &str) -> Result<usize> {
 
 fn tactic_draft(db: &Connection, day: &Day, version: i64) -> Result<Draft> {
     let limit = day.tactic_limit.saturating_sub(charged(db, day, "tactic")?);
-    // Only explicit captures can enter after the day's availability cutoff.
-    let eligible = "p.kind='tactic' AND p.active=1 AND p.reserved=0 AND p.due_at IS NULL
-        AND p.schedule_version<=?1
-        AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?2))
-        AND NOT EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?2 AND n.generation=0 AND n.card_id=p.card_id AND n.committed=1)
-        AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)";
+    let mut query = db.prepare(
+        "SELECT p.card_id,p.availability_version
+         FROM prepared_queue p INDEXED BY prepared_ordinary_tactic
+         WHERE p.kind='tactic' AND p.active=1 AND p.reserved=0 AND p.due_at IS NULL
+           AND p.tactic_source IS NULL AND p.availability_version<=?1 AND p.schedule_version<=?1
+           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?2))
+           AND NOT EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?2 AND n.generation=0 AND n.card_id=p.card_id AND n.committed=1)
+         ORDER BY p.card_id LIMIT ?3",
+    )?;
     let mut rows = Vec::new();
     let mut bytes = 0;
-    for (index, restriction, order) in [
-        (
-            "prepared_capture_order",
-            "p.capture_order IS NOT NULL",
-            "p.capture_order,p.card_id",
-        ),
-        (
-            "prepared_ordinary_tactic",
-            "p.capture_order IS NULL AND p.availability_version<=?1",
-            "p.card_id",
-        ),
-    ] {
-        let remaining = limit - rows.len();
-        if remaining == 0 {
-            break;
-        }
-        let mut query = db.prepare(&format!(
-            "SELECT p.card_id,p.availability_version FROM prepared_queue p INDEXED BY {index}
-             WHERE {eligible} AND {restriction} ORDER BY {order} LIMIT ?3"
-        ))?;
-        for row in query.query_map(params![day.high_water, day.key, remaining], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })? {
-            let (card, availability) = row?;
-            bytes += card.len() + size_of::<(Candidate, i64)>();
-            ensure!(
-                bytes <= CAPTURE_BYTES,
-                "Daily tactics exceed their capture budget"
-            );
-            rows.push((
-                Candidate {
-                    card,
-                    prerequisites: daily_plan::Prerequisites::NoneRequired,
-                },
-                availability,
-            ));
-        }
+    for row in query.query_map(params![day.high_water, day.key, limit], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (card, availability) = row?;
+        bytes += card.len() + size_of::<(Candidate, i64)>();
+        ensure!(
+            bytes <= CAPTURE_BYTES,
+            "Daily tactics exceed their capture budget"
+        );
+        rows.push((
+            Candidate {
+                card,
+                prerequisites: daily_plan::Prerequisites::NoneRequired,
+            },
+            availability,
+        ));
     }
     let (candidates, versions): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
     let selected = daily_plan::pick(&candidates, &HashSet::new(), &HashSet::new(), limit)
@@ -1269,7 +1266,7 @@ fn insert_slots(
          SELECT ?1,?2,?3,?4,?5,?6,?7,0,?8 FROM prepared_queue p
          WHERE p.card_id=?2 AND p.active=1 AND p.reserved=0
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
-           AND p.due_at IS NULL AND p.availability_version=?5
+           AND p.due_at IS NULL AND p.tactic_source IS NULL AND p.availability_version=?5
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))",
     )?;
     for (index, (choice, availability)) in rows.iter().enumerate() {
@@ -3330,141 +3327,477 @@ mod tests {
     }
 
     #[test]
-    fn captures_lead_the_next_tactic_build_within_uncommitted_allowance() -> Result<()> {
-        use crate::{tactic_capture, tactic_import};
-        use serde_json::json;
+    fn personal_tactics_are_due_without_using_daily_allocations() -> Result<()> {
+        use crate::{full_line::Move, tactic_capture, tactic_import};
 
         let root = tempfile::tempdir()?;
-        let mut db = Database::init(&root.path().join("capture-order.sqlite3"))?;
+        let path = root.path().join("immediate-tactics.sqlite3");
+        let mut db = Database::init(&path)?;
         let now = Utc::now().timestamp();
         let key = day_at(now)?;
-        db.execute("UPDATE new_opening_settings SET tactic_limit=3", [])?;
-        for card in ["ordinary-a", "ordinary-b", "ordinary-c"] {
-            tactic(&db, card, None)?;
-        }
-        while !queue_store::seed_batch(&mut db)? {}
-        prepare_test_day(&mut db, now)?;
-        let issued = open_study(&mut db)?.unwrap();
-        assert_eq!(
-            crate::study_store::unanswered_card(&db)?.as_deref(),
-            Some("ordinary-a")
-        );
-        commit_slot(&db, "ordinary-b", now)?;
+        db.execute("UPDATE new_opening_settings SET tactic_limit=1", [])?;
+        tactic(&db, "ordinary-new", None)?;
+        tactic(&db, "ordinary-review", Some(now - 1))?;
+        tactic(&db, "held-game", None)?;
         db.execute(
-            "INSERT INTO queue_pending SELECT card_id,kind,availability_version,0,0,NULL
-            FROM prepared_queue WHERE card_id='ordinary-b'",
+            "UPDATE cards SET source_game_id='held',source_ply=0 WHERE id='held-game'",
             [],
         )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
 
-        let capture = |db: &mut Connection, ordinal: i32, pgn: &str| -> Result<String> {
+        let daily_state = |db: &Connection| -> Result<(i64, i64, i64, i64)> {
+            Ok(db.query_row(
+                "SELECT tactic_charged,tactic_first_grades,mix_balance,
+                   (SELECT count(*) FROM daily_due WHERE day=?1 AND generation=d.due_head)
+                 FROM daily_day d WHERE day=?1",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        };
+        let regular_tactics = |db: &Connection| -> Result<Vec<String>> {
+            Ok(db
+                .prepare(
+                    "SELECT card_id FROM daily_new WHERE day=?1 AND kind='tactic' AND committed=0
+                 AND generation=(SELECT tactic_new_head FROM daily_day WHERE day=?1)
+                 ORDER BY ordinal",
+                )?
+                .query_map([&key], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        let capture = |db: &mut Connection, ordinal: i32| -> Result<String> {
             let command = tactic_capture::Command::<tactic_import::Input> {
                 dataset: crate::db::dataset(db)?,
                 request: format!("00000000-0000-4000-8000-{ordinal:012}"),
-                input: serde_json::from_value(json!({"pgn":pgn}))?,
+                input: serde_json::from_value(json!({"pgn":"1. h4 d5 2. h5 *"}))?,
             };
             let key = command.key("capture-pgn-v1")?;
             let plan = tactic_import::fixture(command.input)?;
             let accepted = key.apply(db, &plan)?;
+            let writes = db.total_changes();
             assert_eq!(key.apply(db, &plan)?, accepted);
+            assert_eq!(db.total_changes(), writes);
             Ok(accepted["id"].as_str().unwrap().to_owned())
         };
-        let first = capture(&mut db, 1, "1. h4 d5 2. h5 *")?;
-        let second = capture(&mut db, 2, "1. a4 *")?;
-        let current = day(&db, &key)?.unwrap();
-        let measure = |db: &Connection| -> Result<(Draft, usize)> {
-            use std::sync::{
-                Arc,
-                atomic::{AtomicUsize, Ordering},
-            };
-            let steps = Arc::new(AtomicUsize::new(0));
-            let counter = steps.clone();
-            let version = clock(db)?.tactics;
-            assert_ne!(current.tactics, Some(version));
-            db.progress_handler(
-                1,
-                Some(move || {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                    false
-                }),
-            );
-            let draft = tactic_draft(db, &current, version);
-            db.progress_handler(0, None::<fn() -> bool>);
-            Ok((draft?, steps.load(Ordering::Relaxed)))
+
+        let before = daily_state(&db)?;
+        let first = capture(&mut db, 1)?;
+        let game = {
+            let tx = db.transaction()?;
+            let board = chess::position("")?;
+            let fen = chess::fen(&board);
+            let outcome = catalog::qualify_game_tactic(
+                &tx,
+                "game-occurrence",
+                0,
+                &fen,
+                "d2d4",
+                Some("e2e4"),
+            )?;
+            assert!(matches!(
+                outcome,
+                catalog::GameTacticQualification::Published
+            ));
+            let id = tx.query_row(
+                "SELECT id FROM tactics WHERE game_id='game-occurrence'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?;
+            tx.commit()?;
+            id
         };
-        let (_, before) = measure(&db)?;
+
+        let status = counts(&db, now)?.unwrap();
+        assert_eq!(status["new"], 1, "publication keeps the regular lane ready");
+        assert_eq!(status["reviews"], 1);
+        assert_eq!(status["immediate"], 3);
+        // Requalifying an unseen result changes its version and the combined order only.
         db.execute(
-            "WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<10000)
-             INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
-             SELECT printf('zz-unseen-%05d',n),'tactic','Ordinary','white',?1,'fixture','[\"e2e4\"]'
-             FROM rows",
-            [chess::fen(&chess::position("")?)],
+            "UPDATE cards SET answers=json_array('e2e4','d2d4') WHERE id=?1",
+            [&game],
         )?;
-        let (draft, after) = measure(&db)?;
-        assert!(
-            after <= before + 50,
-            "tactic rebuild grew from {before} to {after} VM steps"
-        );
-        assert_eq!(draft.selected.len(), 1);
-        assert_eq!(draft.selected[0].0.card, first);
-        activate_new(&mut db, &current, &draft)?;
-        assert_eq!(open_study(&mut db)?.unwrap().attempt, issued.attempt);
-        let reserved = answer_and_next(&mut db, issued, "e2e4")?.unwrap();
+        assert_eq!(counts(&db, now)?.unwrap()["new"], 1);
+        let tomorrow = day_at(now + 86_400)?;
+        queue_store::hold_card(&db, "held-game", "tactic", Some(&tomorrow))?;
+        let status = counts(&db, now)?.unwrap();
         assert_eq!(
-            crate::study_store::unanswered_card(&db)?.as_deref(),
-            Some("ordinary-b")
+            status["new"], 1,
+            "burying a personal puzzle keeps the regular lane ready"
         );
-        let captured = answer_and_next(&mut db, reserved, "e2e4")?.unwrap();
+        assert_eq!(status["reviews"], 1);
+        assert_eq!(status["immediate"], 2);
+        // Ordinary late arrivals and game/capture display metadata cannot enter
+        // either prepared lane. Reopening must retain both accepted publications.
+        tactic(&db, "late-ordinary", None)?;
+        db.execute(
+            "UPDATE cards SET title=CAST(x'ff' AS TEXT) WHERE id IN (?1,?2)",
+            (&first, &game),
+        )?;
+        drop(db);
+        let mut db = Database::init(&path)?;
+        prepare_test_day(&mut db, now)?;
+        assert_eq!(daily_state(&db)?, before);
+        assert_eq!(regular_tactics(&db)?, ["ordinary-new"]);
+        let status = counts(&db, now)?.unwrap();
+        assert_eq!(status["new"], 1);
+        assert_eq!(status["reviews"], 1);
+        assert_eq!(status["immediate"], 2);
+
+        let captured = open_study(&mut db)?.unwrap();
         assert_eq!(
-            crate::study_store::unanswered_card(&db)?.as_deref(),
-            Some(first.as_str())
+            crate::study_store::test_attempt_card(&db, captured.attempt)?,
+            first
         );
         let crate::study::Activity::FullLine { puzzle, .. } = captured.activity else {
             panic!("Capture must issue a full-line Study attempt");
         };
-        let move_at = |step, played: &str| crate::full_line::Move {
+        let move_at = |step, played: &str| Move {
             dataset: puzzle.dataset.clone(),
             play: puzzle.play,
             step,
             played: Some(played.to_owned()),
         };
-        let progress = crate::review::move_full_line(
-            &mut db,
-            move_at(0, "h2h4"),
-            crate::review::FullLineSurface::Study,
-        )?;
+        let progress =
+            review::move_full_line(&mut db, move_at(0, "h2h4"), review::FullLineSurface::Study)?;
         assert_eq!(progress.view.step, 2);
         assert!(progress.view.result.is_none() && progress.view.solution.is_none());
         assert!(crate::db::prior_review(&db, &first)?.is_none());
-        let solution = crate::review::move_full_line(
-            &mut db,
-            move_at(2, "h4h5"),
-            crate::review::FullLineSurface::Study,
-        )?;
+        assert_eq!(open_study(&mut db)?.unwrap().attempt, captured.attempt);
+        let completed =
+            review::move_full_line(&mut db, move_at(2, "h4h5"), review::FullLineSurface::Study)?;
         assert!(matches!(
-            solution.view.result.unwrap().rating,
+            completed.view.result.unwrap().rating,
             crate::learning::Rating::Good
         ));
-        assert!(crate::db::prior_review(&db, &first)?.is_some());
-        let version = clock(&db)?.tactics;
-        assert_eq!(capture(&mut db, 3, "1. h4 d5 2. h5 *")?, first);
-        assert_eq!(clock(&db)?.tactics, version);
-        let extra = capture(&mut db, 4, "1. c4 *")?;
-        let current = day(&db, &key)?.unwrap();
-        let draft = tactic_draft(&db, &current, clock(&db)?.tactics)?;
-        assert!(draft.selected.is_empty());
-        let tomorrow = now + 86_400;
-        open_day(&mut db, &day_at(tomorrow)?, tomorrow)?;
-        let draft = tactic_draft(
-            &db,
-            &day(&db, &day_at(tomorrow)?)?.unwrap(),
-            clock(&db)?.tactics,
+
+        assert_eq!(daily_state(&db)?, before);
+        let status = counts(&db, now)?.unwrap();
+        assert_eq!(status["new"], 1);
+        assert_eq!(status["reviews"], 1);
+        assert_eq!(status["immediate"], 1);
+        let ordinary = review::next(
+            &mut db,
+            Next {
+                after: Some(captured.attempt),
+                dataset: Some(puzzle.dataset.clone()),
+            },
+        )?
+        .unwrap();
+        let ordinary_card = crate::study_store::test_attempt_card(&db, ordinary.attempt)?;
+        assert!(matches!(
+            ordinary_card.as_str(),
+            "ordinary-new" | "ordinary-review"
+        ));
+        let game_review = answer_and_next(&mut db, ordinary, "e2e4")?.unwrap();
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, game_review.attempt)?,
+            game
+        );
+        let before_game = daily_state(&db)?;
+        review::answer(
+            &mut db,
+            AnswerIntentV1 {
+                dataset: puzzle.dataset.clone(),
+                attempt: game_review.attempt,
+                action: AnswerAction::Play("e2e4".into()),
+            },
         )?;
-        let order: Vec<_> = draft
-            .selected
-            .iter()
-            .map(|(choice, _)| choice.card.as_str())
-            .collect();
-        assert_eq!(order, [second.as_str(), extra.as_str(), "ordinary-c"]);
+        assert_eq!(daily_state(&db)?, before_game);
+        assert_eq!(counts(&db, now)?.unwrap()["immediate"], 0);
+        let schedule = crate::db::learning_snapshot(&db, &first)?;
+        assert_eq!(capture(&mut db, 2)?, first);
+        assert_eq!(crate::db::learning_snapshot(&db, &first)?, schedule);
+        order::prepare_test(&mut db, now)?;
+        let mut next = review::next(
+            &mut db,
+            Next {
+                after: Some(game_review.attempt),
+                dataset: Some(puzzle.dataset.clone()),
+            },
+        )?;
+        let mut remaining = HashSet::from([ordinary_card]);
+        while let Some(issued) = next {
+            remaining.insert(crate::study_store::unanswered_card(&db)?.unwrap());
+            next = answer_and_next(&mut db, issued, "e2e4")?;
+        }
+        assert_eq!(
+            remaining,
+            HashSet::from(["ordinary-new".into(), "ordinary-review".into()])
+        );
+        assert_eq!(daily_state(&db)?.0, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn capture_outside_todays_allocation_keeps_its_published_lane_fresh() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("unallocated-capture.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET tactic_limit=1", [])?;
+        tactic(&db, "!ordinary", None)?;
+        tactic(&db, "zz-review", Some(now - 60))?;
+        let command = crate::tactic_capture::Command::<crate::tactic_import::Input> {
+            dataset: db::dataset(&db)?,
+            request: "00000000-0000-4000-8000-000000000004".into(),
+            input: serde_json::from_value(json!({"pgn":"1. h4 *"}))?,
+        };
+        let capture = command.key("capture-pgn-v1")?;
+        let prepared = crate::tactic_import::fixture(command.input)?;
+        let unallocated = crate::tactic_import::apply_authored(&mut db, &prepared)?.id;
+        assert!("!ordinary" < unallocated.as_str());
+
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let published = day(&db, &key)?.unwrap();
+        let projection = |db: &Connection| -> Result<(String, i64, usize)> {
+            Ok(db.query_row(
+                "SELECT n.card_id,n.ordinal,d.tactic_charged
+                 FROM daily_day d JOIN daily_new n
+                 ON n.day=d.day AND n.generation=d.tactic_new_head
+                 WHERE d.day=?1 AND n.kind='tactic' AND n.committed=0",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        let allocation = projection(&db)?;
+        assert_eq!(allocation.0, "!ordinary");
+        assert_eq!(counts(&db, now)?.unwrap()["new"], 1);
+
+        // An Add New draft can already include an ordinary exercise outside
+        // the published allocation. Publish its staged rows only if the
+        // captured membership remains valid.
+        let mut expanded = published.clone();
+        expanded.tactic_limit += 1;
+        let mut staged = tactic_draft(&db, &expanded, clock(&db)?.tactics)?;
+        assert_eq!(staged.selected[1].0.card, unallocated);
+        let generation: i64 = db.query_row(
+            "UPDATE daily_clock SET new_generation=new_generation+1 RETURNING new_generation",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO daily_new_stage VALUES (?1,?2,'tactic',?3)",
+            (generation, &key, now + 120),
+        )?;
+        insert_slots(&db, &key, "tactic", generation, 0, &staged.selected)?;
+        staged.staged = Some(generation);
+        assert!(draft_current(&db, &published, &staged)?);
+
+        assert_eq!(capture.apply(&mut db, &prepared)?["id"], unallocated);
+        let status = counts(&db, now)?.unwrap();
+        assert_eq!(
+            status["new"], 1,
+            "Capture must keep unrelated new work ready"
+        );
+        assert_eq!(status["reviews"], 1);
+        assert_eq!(status["immediate"], 1);
+        assert_eq!(projection(&db)?, allocation);
+        let current = day(&db, &key)?.unwrap();
+        assert_eq!(current.tactic_head, published.tactic_head);
+        assert!(ready_work(&db, &current)?.tactics);
+        let tx = db.transaction_with_behavior(Immediate)?;
+        assert!(!publish_slots(&tx, &published, &staged)?);
+        tx.rollback()?;
+
+        // Only the combined order needs rebuilding. Both ordinary lanes and
+        // the personal work reach real Study without altering daily charges.
+        let issued = open_study(&mut db)?.unwrap();
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, issued.attempt)?,
+            unallocated
+        );
+        let crate::study::Activity::FullLine { puzzle, .. } = issued.activity else {
+            panic!("Capture must issue its full-line puzzle");
+        };
+        review::move_full_line(
+            &mut db,
+            crate::full_line::Move {
+                dataset: puzzle.dataset.clone(),
+                play: puzzle.play,
+                step: 0,
+                played: Some("h2h4".to_owned()),
+            },
+            review::FullLineSurface::Study,
+        )?;
+        let mut next = review::next(
+            &mut db,
+            Next {
+                after: Some(issued.attempt),
+                dataset: Some(puzzle.dataset),
+            },
+        )?;
+        let mut remaining = HashSet::new();
+        while let Some(issued) = next {
+            remaining.insert(crate::study_store::test_attempt_card(&db, issued.attempt)?);
+            next = answer_and_next(&mut db, issued, "e2e4")?;
+        }
+        assert_eq!(
+            remaining,
+            HashSet::from(["!ordinary".to_owned(), "zz-review".to_owned()])
+        );
+        assert_eq!(charged(&db, &current, "tactic")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn capture_of_a_prepared_ordinary_tactic_releases_only_its_unissued_slot() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("capture-dedup.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        db.execute("UPDATE new_opening_settings SET tactic_limit=2", [])?;
+        let command = crate::tactic_capture::Command::<crate::tactic_import::Input> {
+            dataset: db::dataset(&db)?,
+            request: "00000000-0000-4000-8000-000000000003".into(),
+            input: serde_json::from_value(json!({"pgn":"1. h4 *"}))?,
+        };
+        let key = command.key("capture-pgn-v1")?;
+        let prepared = crate::tactic_import::fixture(command.input)?;
+        let ordinary = crate::tactic_import::apply_authored(&mut db, &prepared)?.id;
+        tactic(&db, "z-ordinary", None)?;
+        tactic(&db, "zz-next", None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let slots = |db: &Connection| -> Result<Vec<String>> {
+            Ok(db
+                .prepare(
+                    "SELECT n.card_id FROM daily_day d JOIN daily_new n ON n.day=d.day
+                 AND n.generation=d.tactic_new_head WHERE n.kind='tactic' AND n.committed=0
+                 ORDER BY n.ordinal",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        assert_eq!(slots(&db)?, [ordinary.as_str(), "z-ordinary"]);
+        let reply = key.apply(&mut db, &prepared)?;
+        assert_eq!(reply["id"], ordinary);
+        prepare_test_day(&mut db, now)?;
+        assert_eq!(slots(&db)?, ["z-ordinary", "zz-next"]);
+        let issued = open_study(&mut db)?.unwrap();
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, issued.attempt)?,
+            ordinary
+        );
+        assert_eq!(
+            charged(&db, &day(&db, &day_at(now)?)?.unwrap(), "tactic")?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn immediate_tactics_preserve_regular_kind_alternation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("personal-tactic-order.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        opening(&db, "Opening A", &["e2e4"])?;
+        opening(&db, "Opening B", &["d2d4"])?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,?1,?1 FROM cards WHERE kind='opening'",
+            [now - 1],
+        )?;
+        tactic(&db, "regular-tactic", Some(now - 1))?;
+        for card in ["game-a", "game-b", "game-c"] {
+            tactic(&db, card, None)?;
+            db.execute(
+                "UPDATE cards SET source_game_id=?1,source_ply=0 WHERE id=?1",
+                [card],
+            )?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+
+        for expected in ["game-a", "opening", "game-b", "regular-tactic"] {
+            let entry = queue_store::select(&db, now)?.unwrap();
+            if expected == "opening" {
+                assert_eq!(entry.kind, expected);
+            } else {
+                assert_eq!(entry.card, expected);
+            }
+            if expected.starts_with("game-") {
+                db.execute(
+                    "INSERT INTO learning VALUES (?1,1,1,?2,?3)",
+                    (&entry.card, now, now + 86_400),
+                )?;
+            }
+            queue_store::finish(&db, entry.work, true, now)?;
+            if expected == "game-b" {
+                drop(db);
+                db = Database::init(&path)?;
+                db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+                order::prepare_test(&mut db, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opening_commitment_and_hold_need_no_tactic_intake_facts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("opening-hold.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        opening(&db, "Opening", &["e2e4"])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let selected = queue_store::select(&db, now)?.unwrap();
+        assert_eq!(selected.kind, "opening");
+        let tomorrow = day_at(now + 86_400)?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "prepared_queue",
+                column_name: "tactic_source",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(has_unseen_opening_commitment(&db)?);
+        queue_store::hold_card(&db, &selected.card, "opening", Some(&tomorrow))?;
+        Ok(())
+    }
+
+    #[test]
+    fn schema_68_personal_tactics_are_due_with_zero_new_allowance() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("retained-immediate.sqlite3");
+        let db = Database::predecessor(&path, 68)?;
+        let now = Utc::now().timestamp();
+        db.execute("UPDATE new_opening_settings SET tactic_limit=0", [])?;
+        for card in ["captured", "game", "learned", "ordinary"] {
+            tactic(&db, card, (card == "learned").then_some(now + 86_400))?;
+        }
+        db.execute(
+            "UPDATE cards SET tactic_captured=1 WHERE id IN ('captured','learned')",
+            [],
+        )?;
+        db.execute(
+            "UPDATE cards SET source_game_id='game',source_ply=0 WHERE id='game'",
+            [],
+        )?;
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let status = counts(&db, now)?.unwrap();
+        assert_eq!(status["new"], 0);
+        assert_eq!(status["reviews"], 0);
+        assert_eq!(status["immediate"], 2);
+        let mut next = open_study(&mut db)?;
+        let mut selected = Vec::new();
+        while let Some(issued) = next {
+            selected.push(crate::study_store::test_attempt_card(&db, issued.attempt)?);
+            next = answer_and_next(&mut db, issued, "e2e4")?;
+        }
+        assert_eq!(selected, ["captured", "game"]);
+        assert_eq!(
+            charged(&db, &day(&db, &day_at(now)?)?.unwrap(), "tactic")?,
+            0
+        );
+        assert!(crate::db::prior_review(&db, "ordinary")?.is_none());
+        assert_eq!(counts(&db, now)?.unwrap()["immediate"], 0);
         Ok(())
     }
 

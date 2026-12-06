@@ -1506,6 +1506,56 @@ mod tests {
     }
 
     #[test]
+    fn removing_an_unissued_game_review_withdraws_its_prepared_offer() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("remove-prepared.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        add_tactic(&db, "scheduled-game", now - 1)?;
+        db.execute(
+            "UPDATE cards SET source_game_id='past-game',source_ply=0 WHERE id='scheduled-game'",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             SELECT 'ordinary','tactic','Ordinary',color,fen,position_id,answers
+             FROM cards WHERE id='scheduled-game'",
+            [],
+        )?;
+        let key = metadata(&db, "scheduled-game")?.unwrap().target;
+        study_marks::mark(&db, &key.card, &key.version)?;
+        prepare(&mut db, now)?;
+        assert_eq!(daily_store::counts(&db, now)?.unwrap()["reviews"], 1);
+        assert_eq!(daily_store::counts(&db, now)?.unwrap()["new"], 1);
+        let before = db::learning_snapshot(&db, &key.card)?;
+
+        let command = intent(
+            &db,
+            30,
+            Action::RemoveTactic {
+                target: key.clone(),
+            },
+        )?;
+        assert!(matches!(apply_at(&mut db, command, now)?, Receipt::Removed));
+        let counts = daily_store::counts(&db, now)?.unwrap();
+        assert_eq!(counts["reviews"], 0);
+        assert_eq!(counts["new"], 1);
+        assert!(
+            next(&mut db, now)
+                .err()
+                .is_some_and(|error| error.is::<daily_store::Preparing>()),
+            "the withdrawn review must invalidate the previously published head",
+        );
+        prepare(&mut db, now)?;
+        let issued = next(&mut db, now)?.unwrap();
+        assert_eq!(
+            study_store::test_attempt_card(&db, issued.attempt)?,
+            "ordinary"
+        );
+        assert_eq!(db::learning_snapshot(&db, &key.card)?, before);
+        Ok(())
+    }
+
+    #[test]
     fn removing_a_game_tactic_requires_consent_for_the_new_blind_attempt() -> Result<()> {
         let files = tempfile::tempdir()?;
         let mut db = db::Database::init(&files.path().join("remove-race.sqlite3"))?;

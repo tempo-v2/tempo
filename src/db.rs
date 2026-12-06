@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 68;
+pub(crate) const SCHEMA: i32 = 69;
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
 const OPENING_PATTERNS: &str = include_str!("opening_patterns.sql");
 const OPENING_STUDY_PLAY: &str = include_str!("opening_study_play.sql");
@@ -122,11 +122,12 @@ impl Database {
         db.execute_batch(STUDY_CARD_ACTIONS)?;
         db.execute_batch(include_str!("grouped_opening_pass.sql"))?;
         db.execute_batch(AUTHORED_PREFIX_ORDER)?;
-        Ok(())
+        Self::add_legacy_tactic_order_fixture(db)
     }
 
     #[cfg(test)]
     pub(crate) fn remove_card_action_fixture(db: &Connection) -> Result<()> {
+        Self::remove_legacy_tactic_order_fixture(db)?;
         db.execute_batch(
             "DROP TABLE study_card_holds; DROP TABLE study_card_marks;
              DROP TABLE study_card_annotations; DROP TABLE study_card_action_receipts;
@@ -158,6 +159,37 @@ impl Database {
              ALTER TABLE opening_session_receipt DROP COLUMN play_repertoire;",
         )?;
         result
+    }
+
+    /// Issue through the current Queue while seeding pre-67 migration data.
+    /// The predecessor treated all fixture tactics as ordinary daily work.
+    #[cfg(test)]
+    pub(crate) fn add_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "ALTER TABLE prepared_queue ADD COLUMN tactic_source TEXT;
+             ALTER TABLE prepared_queue ADD COLUMN tactic_hold_until TEXT;
+             DROP INDEX prepared_ordinary_tactic;
+             CREATE INDEX prepared_ordinary_tactic ON prepared_queue(card_id);
+             CREATE INDEX prepared_immediate_tactic ON prepared_queue(card_id);
+             CREATE INDEX prepared_reserved_regular_new ON prepared_queue(kind,card_id);
+             ALTER TABLE study_order_entry ADD COLUMN affects_kind_order INTEGER NOT NULL DEFAULT 1;",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP INDEX prepared_immediate_tactic;
+             DROP INDEX prepared_reserved_regular_new;
+             DROP INDEX prepared_ordinary_tactic;
+             CREATE INDEX prepared_ordinary_tactic ON prepared_queue(card_id)
+               WHERE kind='tactic' AND active=1 AND reserved=0 AND due_at IS NULL AND capture_order IS NULL;
+             ALTER TABLE prepared_queue DROP COLUMN tactic_hold_until;
+             ALTER TABLE prepared_queue DROP COLUMN tactic_source;
+             ALTER TABLE study_order_entry DROP COLUMN affects_kind_order;",
+        )?;
+        Ok(())
     }
 
     fn create(path: &Path, version: i32) -> Result<Connection> {
@@ -310,6 +342,9 @@ impl Database {
         if version >= 68 {
             db.execute_batch(include_str!("fork_capture_precedence.sql"))?;
             db.execute_batch(include_str!("tactic_backlog_projection.sql"))?;
+        }
+        if version >= 69 {
+            db.execute_batch(include_str!("immediate_tactics.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -529,7 +564,10 @@ impl Database {
             if version < 67 {
                 tx.execute_batch(include_str!("tactic_backlog.sql"))?;
             }
-            upgrade_fork_capture_precedence(&tx)?;
+            if version < 68 {
+                upgrade_fork_capture_precedence(&tx)?;
+            }
+            tx.execute_batch(include_str!("immediate_tactics.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -633,6 +671,7 @@ impl Database {
         tx.execute_batch(OPENING_STUDY_PLAY)?;
         tx.execute_batch(include_str!("tactic_backlog.sql"))?;
         upgrade_fork_capture_precedence(&tx)?;
+        tx.execute_batch(include_str!("immediate_tactics.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

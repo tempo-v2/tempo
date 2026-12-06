@@ -784,6 +784,7 @@ pub(crate) mod tests {
             [&card], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
             let issued = if issue_before_migration {
+                Database::add_legacy_tactic_order_fixture(&db)?;
                 while !crate::queue_store::seed_batch(&mut db)? {}
                 crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
                 let issued = review::next(
@@ -798,6 +799,7 @@ pub(crate) mod tests {
                     issued.activity,
                     crate::study::Activity::SingleAnswer { .. }
                 ));
+                Database::remove_legacy_tactic_order_fixture(&db)?;
                 Some(issued)
             } else {
                 None
@@ -1266,9 +1268,8 @@ pub(crate) mod tests {
 
     #[test]
     fn retry_publication_uses_saved_capture_and_leaves_archive_and_scan_complete() -> Result<()> {
-        let mut db = Connection::open_in_memory()?;
-        initialize_fixture(&db)?;
-        db.execute_batch(include_str!("game_tactic_feedback.sql"))?;
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("tempo.sqlite3"))?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
         let text = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
         let game = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
