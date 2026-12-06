@@ -3719,12 +3719,34 @@ mod tests {
         let mut db = Database::open(&path)?;
         prepare_test_day(&mut db, now)?;
         let resumed = open_study(&mut db)?.expect("focused child after restart");
-        assert_eq!(introduction(&serde_json::to_value(&resumed)?), "c2c4");
-        assert!(answer_and_next(&mut db, resumed, "c2c4")?.is_none());
+        let resumed = serde_json::to_value(&resumed)?;
+        assert_eq!(introduction(&resumed), "c2c4");
+        let action = json!({"kind":"reveal"});
+        let missed = opening_action(&mut db, &resumed, action.clone())?;
+        assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
+        let after_again = db.total_changes();
+        assert_eq!(opening_action(&mut db, &resumed, action)?, missed);
+        assert_eq!(db.total_changes(), after_again);
+        let focused_again = db.query_row(
+            "SELECT opening_focus,obligation FROM queue_pending WHERE card_id=?1",
+            [&selected.card],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        assert_eq!(focused_again.0, request);
+        assert_eq!(focused_again.1, resumed["attempt"].as_i64().unwrap());
+        let corrected = opening_action(&mut db, &missed, json!({"kind":"play","movement":"c2c4"}))?;
+        assert_eq!(corrected["opening"]["phase"], "complete");
+        opening_action(&mut db, &corrected, json!({"kind":"leave"}))?;
+        let repeat = open_study(&mut db)?.expect("focused Again");
+        assert_eq!(
+            crate::study_store::unanswered_card(&db)?,
+            Some(selected.card)
+        );
+        assert!(answer_and_next(&mut db, repeat, "c2c4")?.is_none());
         assert_eq!(ordinary(&db)?, retained);
         assert_eq!(
             db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))?,
-            1
+            2
         );
         focus::apply(
             &mut db,

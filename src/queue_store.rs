@@ -95,18 +95,7 @@ pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
 /// Save only this failed target. In particular, accepting Again never draws,
 /// charges, or reserves other targets to fill a speculative repeat deck.
 /// The saved draw counts subsequent real target selections, not context moves.
-#[cfg(test)]
 pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Result<RepeatOutcome> {
-    admit_repeat_for_work(db, card, attempt, None, now)
-}
-
-pub fn admit_repeat_for_work(
-    db: &Connection,
-    card: &str,
-    attempt: i64,
-    work: Option<i64>,
-    now: i64,
-) -> Result<RepeatOutcome> {
     if !can_repeat(db, card)?
         || db.query_row(
             "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
@@ -129,7 +118,7 @@ pub fn admit_repeat_for_work(
         return Ok(RepeatOutcome::AlreadyPending { obligation });
     }
     let draw = queue::draw_repeat_offset();
-    save_repeat(db, card, Some(attempt), now, draw, work)?;
+    save_repeat(db, card, Some(attempt), now, draw)?;
     Ok(RepeatOutcome::Deferred {
         obligation: attempt,
         draw,
@@ -142,20 +131,51 @@ fn save_repeat(
     attempt: Option<i64>,
     now: i64,
     draw: u8,
-    work: Option<i64>,
 ) -> Result<()> {
     seed_card(db, card, true)?;
     db.execute(
-        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation,opening_focus)
-         SELECT p.card_id,p.kind,p.availability_version,s.selected+?4,?3,?2,
-                (SELECT opening_focus FROM queue_issued WHERE work=?5 AND card_id=p.card_id
-                    AND availability=p.availability_version)
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+         SELECT p.card_id,p.kind,p.availability_version,s.selected+?4,?3,?2
          FROM prepared_queue p CROSS JOIN queue_state s WHERE p.card_id=?1 AND p.active=1
          ON CONFLICT(card_id) DO UPDATE SET availability=excluded.availability,
              available_after=excluded.available_after,accepted_at=excluded.accepted_at,
-             obligation=excluded.obligation,opening_focus=excluded.opening_focus",
-        params![card, attempt, now, draw, work],
+             obligation=excluded.obligation",
+        params![card, attempt, now, draw],
     )?;
+    Ok(())
+}
+
+pub fn admit_opening_repeat(
+    db: &Connection,
+    card: &str,
+    attempt: i64,
+    work: i64,
+    now: i64,
+) -> Result<RepeatOutcome> {
+    let outcome = admit_repeat(db, card, attempt, now)?;
+    if matches!(outcome, RepeatOutcome::Deferred { .. }) {
+        carry_opening_focus(db, card, work)?;
+    }
+    Ok(outcome)
+}
+
+/// Copy focus only from the addressed live opening lease in the same epoch.
+fn carry_opening_focus(db: &Connection, card: &str, work: i64) -> Result<()> {
+    let focus: Option<String> = db
+        .query_row(
+            "SELECT q.opening_focus FROM queue_issued q
+         CROSS JOIN queue_pending p ON p.card_id=q.card_id AND p.availability=q.availability
+         WHERE q.work=?1 AND q.card_id=?2 AND q.kind='opening' AND q.opening_focus IS NOT NULL",
+            (work, card),
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(focus) = focus {
+        db.execute(
+            "UPDATE queue_pending SET opening_focus=?2 WHERE card_id=?1",
+            (card, focus),
+        )?;
+    }
     Ok(())
 }
 
@@ -191,7 +211,7 @@ pub fn requeue_corrected_opening(
     } else {
         0
     };
-    save_repeat(db, card, None, now, offset, None)
+    save_repeat(db, card, None, now, offset)
 }
 
 /// Apply one eligibility change; order and lane publication recheck their basis.
@@ -641,30 +661,30 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
 pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<()> {
     db.execute_batch("SAVEPOINT queue_finish")?;
     let result = (|| {
-        let resume = if completed {
-            false
+        let lease: Option<(String, String)> = if completed {
+            None
         } else {
-            let lease: Option<(String, String)> = db
-                .query_row(
-                    "SELECT kind,card_id FROM queue_issued WHERE work=?1",
-                    [work],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            match lease {
-                Some((kind, card)) => kind != "opening" || opening_current(db, &card)?,
-                None => false,
-            }
+            db.query_row(
+                "SELECT kind,card_id FROM queue_issued WHERE work=?1",
+                [work],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
         };
-        if resume {
-            db.execute(
-                "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation,opening_focus)
+        if let Some((kind, card)) = lease
+            && (kind != "opening" || opening_current(db, &card)?)
+        {
+            let inserted = db.execute(
+                "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
                  SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),
-                    ?2,q.obligation,q.opening_focus FROM queue_issued q
+                    ?2,q.obligation FROM queue_issued q
                  CROSS JOIN prepared_queue p ON p.card_id=q.card_id
                  WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability",
                 params![work, now],
             )?;
+            if inserted != 0 && kind == "opening" {
+                carry_opening_focus(db, &card, work)?;
+            }
         }
         db.execute("DELETE FROM queue_issued WHERE work=?1", [work])?;
         Ok(())
@@ -1310,7 +1330,7 @@ mod tests {
             tactic(&db, &format!("new-{index}"), None)?;
         }
         prepare(&mut db, now)?;
-        save_repeat(&db, "failed", Some(42), now, 5, None)?;
+        save_repeat(&db, "failed", Some(42), now, 5)?;
         daily_store::order::prepare_test(&mut db, now)?;
         for index in 0..5 {
             let selected = select(&db, now)?.unwrap();
@@ -1377,7 +1397,7 @@ mod tests {
         let (_directory, mut db, now) = fixture()?;
         tactic(&db, "target", Some(now + 86_400))?;
         prepare(&mut db, now)?;
-        save_repeat(&db, "target", Some(42), now, 5, None)?;
+        save_repeat(&db, "target", Some(42), now, 5)?;
         daily_store::order::prepare_test(&mut db, now)?;
         let first = select(&db, now)?.unwrap();
         let repair = serde_json::to_value(repair_work(&db, "target")?)?;

@@ -164,12 +164,32 @@ impl Database {
         result
     }
 
+    /// Borrow the current Queue's focus shapes only while seeding an old database.
+    #[cfg(test)]
+    pub(crate) fn add_opening_focus_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(include_str!("opening_study_focus.sql"))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_opening_focus_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP TABLE opening_study_focus;
+             DROP INDEX queue_opening_focus_pending;
+             DROP TRIGGER queue_pending_replaced_focus;
+             ALTER TABLE queue_issued DROP COLUMN opening_focus;
+             ALTER TABLE queue_pending DROP COLUMN opening_focus;
+             ALTER TABLE study_add_new DROP COLUMN opening_focus;",
+        )?;
+        Ok(())
+    }
+
     /// Issue through the current Queue while seeding pre-67 migration data.
     /// The predecessor treated all fixture tactics as ordinary daily work.
     #[cfg(test)]
     pub(crate) fn add_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(STUDY_SUMMARY_BUCKET)?;
-        db.execute_batch(include_str!("opening_study_focus.sql"))?;
+        Self::add_opening_focus_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE prepared_queue ADD COLUMN tactic_source TEXT;
              ALTER TABLE prepared_queue ADD COLUMN tactic_hold_until TEXT;
@@ -187,13 +207,9 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn remove_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
+        Self::remove_opening_focus_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE attempts DROP COLUMN summary_bucket;
-             DROP TABLE opening_study_focus;
-             DROP INDEX queue_opening_focus_pending;
-             ALTER TABLE queue_issued DROP COLUMN opening_focus;
-             ALTER TABLE queue_pending DROP COLUMN opening_focus;
-             ALTER TABLE study_add_new DROP COLUMN opening_focus;
              DROP INDEX prepared_immediate_tactic;
              DROP INDEX prepared_immediate_game;
              DROP TABLE game_puzzle_day;
