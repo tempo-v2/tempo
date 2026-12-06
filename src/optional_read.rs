@@ -6,8 +6,8 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,7 +27,7 @@ impl std::fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Reader {
     Counts,
     GamesStatus,
@@ -182,19 +182,89 @@ pub(crate) async fn project_before<T: 'static, U: Send + 'static>(
     admission.project(database, sql_steps, work, project).await
 }
 
+// Diagnose required reads without exposing projection contents or logging each retry.
+struct ReadTrace {
+    reader: Reader,
+    started: Instant,
+    stage: AtomicU8,
+    steps: AtomicU32,
+    sqlite_code: AtomicI32,
+}
+
+impl ReadTrace {
+    fn new(reader: Reader) -> Option<Arc<Self>> {
+        matches!(reader, Reader::CurrentStudy | Reader::ApplicationContext).then(|| {
+            Arc::new(Self {
+                reader,
+                started: Instant::now(),
+                stage: AtomicU8::new(0),
+                steps: AtomicU32::new(0),
+                sqlite_code: AtomicI32::new(0),
+            })
+        })
+    }
+
+    fn stage(&self, stage: u8) {
+        self.stage.store(stage, Ordering::Relaxed);
+    }
+
+    fn sqlite(&self, error: &anyhow::Error) {
+        if let Some(code) = error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<rusqlite::Error>()?
+                .sqlite_error()
+                .map(|detail| detail.extended_code)
+        }) {
+            self.sqlite_code.store(code, Ordering::Relaxed);
+        }
+    }
+
+    fn report(&self, reason: &str, lane_occupied: bool) {
+        static LAST: [Mutex<Option<Instant>>; 2] = [const { Mutex::new(None) }; 2];
+        let Ok(mut last) =
+            LAST[usize::from(matches!(self.reader, Reader::CurrentStudy))].try_lock()
+        else {
+            return;
+        };
+        let now = Instant::now();
+        if last.is_some_and(|seen| now.duration_since(seen) < Duration::from_secs(5)) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        let stage =
+            ["dispatch", "open", "query", "encode"][self.stage.load(Ordering::Relaxed) as usize];
+        eprintln!(
+            "Required read reader={:?} stage={stage} reason={reason} elapsed_ms={} sql_steps_sample={} sqlite_code={} lane_occupied={lane_occupied}",
+            self.reader,
+            now.duration_since(self.started).as_millis(),
+            self.steps.load(Ordering::Relaxed),
+            self.sqlite_code.load(Ordering::Relaxed),
+        );
+    }
+}
+
 pub(crate) struct Admission {
     reader: Reader,
     permit: SemaphorePermit<'static>,
     deadline: Instant,
+    trace: Option<Arc<ReadTrace>>,
 }
 
 impl Admission {
     pub fn new(reader: Reader, deadline: Instant) -> Result<Self> {
-        let permit = reader.slot().try_acquire().map_err(|_| Unavailable)?;
+        let trace = ReadTrace::new(reader);
+        let permit = reader.slot().try_acquire().map_err(|_| {
+            if let Some(trace) = &trace {
+                trace.report("admission_refused", true);
+            }
+            Unavailable
+        })?;
         Ok(Self {
             reader,
             permit,
             deadline,
+            trace,
         })
     }
 
@@ -206,12 +276,27 @@ impl Admission {
         project: impl FnOnce(T, Instant, Arc<AtomicBool>) -> Result<U> + Send + 'static,
     ) -> Result<U> {
         let reader = self.reader;
-        run_before(self.permit, self.deadline, move |deadline, cancelled| {
-            let mut db = Database::read_with_busy_timeout(&database, Duration::ZERO)
-                .map_err(|_| Unavailable)?;
-            limit_query(&db, deadline, sql_steps, cancelled.clone());
+        let trace = self.trace.clone();
+        let result = run_before(self.permit, self.deadline, move |deadline, cancelled| {
+            if let Some(trace) = &trace {
+                trace.stage(1);
+            }
+            let mut db =
+                Database::read_with_busy_timeout(&database, Duration::ZERO).map_err(|error| {
+                    if let Some(trace) = &trace {
+                        trace.sqlite(&error);
+                    }
+                    Unavailable
+                })?;
+            if let Some(trace) = &trace {
+                trace.stage(2);
+            }
+            limit_query_traced(&db, deadline, sql_steps, cancelled.clone(), trace.clone());
             let stopped = || Instant::now() >= deadline || cancelled.load(Ordering::Relaxed);
             let value = work(&mut db, &stopped).map_err(|error| {
+                if let Some(trace) = &trace {
+                    trace.sqlite(&error);
+                }
                 if reader.hides_read_errors()
                     || error.chain().any(|cause| {
                         matches!(cause.downcast_ref::<rusqlite::Error>(),
@@ -226,9 +311,25 @@ impl Admission {
                 }
             })?;
             ensure!(!stopped(), Unavailable);
+            if let Some(trace) = &trace {
+                trace.stage(3);
+            }
             project(value, deadline, cancelled)
         })
-        .await
+        .await;
+        if let (Some(trace), Err(error)) = (&self.trace, &result) {
+            let reason = if Instant::now() >= self.deadline {
+                "deadline"
+            } else if trace.steps.load(Ordering::Relaxed) >= sql_steps {
+                "sql_budget"
+            } else if error.is::<Unavailable>() {
+                "unavailable"
+            } else {
+                "work_error"
+            };
+            trace.report(reason, reader.slot().available_permits() == 0);
+        }
+        result
     }
 }
 
@@ -306,14 +407,31 @@ async fn run_before<T: Send + 'static>(
         .map_err(|_| Unavailable)?
 }
 
+#[cfg(test)]
 fn limit_query(db: &Connection, deadline: Instant, budget: u32, cancelled: Arc<AtomicBool>) {
-    let mut steps = 0;
+    limit_query_traced(db, deadline, budget, cancelled, None)
+}
+
+fn limit_query_traced(
+    db: &Connection,
+    deadline: Instant,
+    budget: u32,
+    cancelled: Arc<AtomicBool>,
+    trace: Option<Arc<ReadTrace>>,
+) {
+    let mut steps = 0_u32;
     db.progress_handler(
         1,
         Some(move || {
             steps += 1;
+            let clock_check = steps.is_multiple_of(CLOCK_CHECK_INTERVAL);
+            if (clock_check || steps >= budget)
+                && let Some(trace) = &trace
+            {
+                trace.steps.store(steps, Ordering::Relaxed);
+            }
             steps >= budget
-                || (steps.is_multiple_of(CLOCK_CHECK_INTERVAL)
+                || (clock_check
                     && (Instant::now() >= deadline || cancelled.load(Ordering::Relaxed)))
         }),
     );
