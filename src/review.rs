@@ -2252,7 +2252,13 @@ mod tests {
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
         assert_eq!(evans_next(&mut db, now)?, retained);
-        db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+        // The underlying route is still present, but Catalog no longer
+        // supplies it through the published contract.
+        db.execute_batch(
+            "CREATE TEMP VIEW active_opening_routes AS
+             SELECT id,repertoire_id,color,NULL AS route,start_at
+             FROM main.active_opening_routes;",
+        )?;
         let before = db.total_changes();
         assert_eq!(evans_next(&mut db, now)?["opening"]["phase"], "changed");
         assert_eq!(

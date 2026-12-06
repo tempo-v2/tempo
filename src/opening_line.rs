@@ -918,8 +918,8 @@ pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
 fn source_current(db: &Connection, line: &str, version: &str) -> Result<bool> {
     let route = db
         .query_row(
-            "SELECT CASE WHEN octet_length(o.canonical_route)<=?2 THEN o.canonical_route END
-         FROM active_opening_routes a JOIN openings o ON o.id=a.id WHERE a.id=?1",
+            "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+             FROM active_opening_routes WHERE id=?1",
             (line, MAX_CONTEXT_BYTES),
             |r| r.get::<_, Option<String>>(0),
         )

@@ -672,6 +672,36 @@ fn visit_bounded_routes(
     Ok(false)
 }
 
+/// Check the indexed, exact prefix through the target move on a published line.
+pub(crate) fn published_authorizes_prefix(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    root: &str,
+    prefix: &[String],
+) -> Result<bool> {
+    let Some(ply) = prefix.len().checked_sub(1) else {
+        return Ok(false);
+    };
+    let mut lower = serde_json::to_string(prefix)?;
+    lower.pop();
+    let upper = format!("{lower}~");
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM opening_catalog_head h
+                CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+                    ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+                CROSS JOIN active_opening_routes a ON
+                    (a.id,a.repertoire_id,a.color)=(m.line,h.repertoire,h.color)
+                WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
+                  AND m.drill_path>=?4 AND m.drill_path<?5
+                  AND a.start_at<=?6 AND a.route IS NOT NULL
+            )",
+        )?
+        .query_row((repertoire, color, root, lower, upper, ply), |row| row.get(0))?)
+}
+
 pub fn authored_reply_revision(c: &Connection, rep: &str) -> Result<i64> {
     Ok(c.query_row(
         "SELECT COALESCE((SELECT revision FROM coverage_revision WHERE repertoire=?1),0)",

@@ -28,6 +28,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::capture_outside_todays_allocation_keeps_its_published_lane_fresh
     check_boundary daily_store::tests::opening_commitment_and_hold_need_no_tactic_intake_facts
     check_boundary daily_store::tests::daily_preparation_requires_canonical_routes_only_for_the_opening_lane
+    check_boundary daily_store::tests::retained_opening_order_uses_only_published_route_availability
     check_boundary daily_store::tests::schema_69_game_puzzle_recency_filters_study_and_the_game_backlog
     check_boundary daily_store::tests::schema_68_personal_tactics_are_due_with_zero_new_allowance
     check_boundary queue_store::tests::tactic_source_selection_uses_only_addressed_queue_capabilities

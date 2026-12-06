@@ -796,15 +796,14 @@ fn authored_rows(
     let basis = format!("{}:{}:{}", db::dataset(db)?, day.key, clock.authoring);
     let mut bytes = 0;
     let mut lines = Vec::new();
-    // The published route view decides membership. Measure the underlying
-    // canonical text before materializing it.
+    // Measure the published canonical text before materializing it.
     let mut stmt = db.prepare(
-        "SELECT a.id,a.repertoire_id,a.color,a.start_at,octet_length(o.canonical_route)
-         FROM active_opening_routes a JOIN openings o ON o.id=a.id ORDER BY a.id",
+        "SELECT id,repertoire_id,color,start_at,octet_length(route)
+         FROM active_opening_routes ORDER BY id",
     )?;
     let mut load_route = db.prepare_cached(
-        "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route END
-         FROM openings WHERE id=?1",
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+         FROM active_opening_routes WHERE id=?1",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -1920,6 +1919,41 @@ mod tests {
             assert_eq!(day.openings_ready(&clock), canonical);
             assert_eq!(day.tactics, Some(clock.tactics));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_opening_order_uses_only_published_route_availability() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("retained-order.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        save_test_opening(&db, "Fixture", "e2e4")?;
+        tactic(&db, "independent-tactic", Some(now - 60))?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let read_order = |db: &Connection| -> Result<(bool, i64, i64)> {
+            Ok(db.query_row(
+                "SELECT opening_unavailable,
+                        (SELECT COUNT(*) FROM study_order_entry WHERE generation=s.head AND kind='opening'),
+                        (SELECT COUNT(*) FROM study_order_entry WHERE generation=s.head AND kind='tactic')
+                 FROM study_order_state s",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        };
+        assert_eq!(read_order(&db)?, (false, 1, 1));
+
+        // Keep the prepared commitments and underlying route intact.
+        db.execute_batch(
+            "CREATE TEMP VIEW active_opening_routes AS
+             SELECT id,repertoire_id,color,NULL AS route,start_at
+             FROM main.active_opening_routes;
+             UPDATE study_order_state SET basis=NULL,revision=revision+1;",
+        )?;
+        order::prepare_test(&mut db, now)?;
+        assert_eq!(read_order(&db)?, (true, 0, 1));
+        assert_eq!(order::head(&db, &key)?.unwrap().card, "independent-tactic");
         Ok(())
     }
 
