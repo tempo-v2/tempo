@@ -46,7 +46,15 @@ FROM published_opening_payloads o
 LEFT JOIN opening_catalog_head h ON (h.repertoire,h.color)=(o.repertoire_id,o.color)
 LEFT JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,o.id);
 
--- Rebuild opening readiness and forecasts from the new publication contract.
--- The existing study_order_clock trigger fences any current order revision.
--- Committed work, issued passes, Learning and receipts remain unchanged.
+-- Fence retained prepared and in-progress orders before the clock and
+-- addressed Catalog revisions advance. These rows are disposable projections.
+UPDATE study_order_state SET basis=NULL,captured_revision=NULL,revision=revision+1
+WHERE singleton=1 AND (basis IS NOT NULL OR captured_revision IS NOT NULL);
+
 UPDATE daily_clock SET openings=openings+1,authoring=authoring+1 WHERE singleton=1;
+
+-- Fence evidence calculated from a predecessor fallback. Existing Catalog
+-- triggers advance the related branch witness and preparation generations.
+INSERT INTO opening_line_revision(repertoire,revision)
+SELECT DISTINCT repertoire_id,1 FROM active_opening_routes WHERE route IS NULL
+ON CONFLICT(repertoire) DO UPDATE SET revision=opening_line_revision.revision+1;

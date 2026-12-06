@@ -85,7 +85,8 @@ fn saved_lines(
     let mut expanded_work = 0;
     while let Some(row) = rows.next()? {
         check()?;
-        let route: chess::Route = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        let route = row.get::<_, Option<String>>(2)?.ok_or(catalog::RouteUnavailable)?;
+        let route: chess::Route = serde_json::from_str(&route)?;
         moves += route.moves.len();
         expanded_work += route.moves.len().pow(2);
         ensure!(

@@ -92,8 +92,8 @@ impl EditOpeningPreparation {
     pub(crate) fn execute(
         &self,
         input: crate::opening_edit::Edit,
-    ) -> Result<crate::opening_edit::Prepared> {
-        input.prepare_route(&db::Database::read(&self.0)?)
+    ) -> Result<crate::opening_edit::RouteEditDelivery> {
+        input.prepare_or_replay(&db::Database::read(&self.0)?)
     }
     pub(crate) fn replay_predecessor(&self, input: crate::opening_edit::Edit) -> Result<Value> {
         input.replay_predecessor(&db::Database::read(&self.0)?)

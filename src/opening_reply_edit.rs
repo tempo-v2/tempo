@@ -252,7 +252,7 @@ impl ReplaceReply {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(2)?,
                         row.get::<_, usize>(3)?,
                     ))
                 },
@@ -261,7 +261,7 @@ impl ReplaceReply {
             .ok_or(Rejected::Stale)?;
         let revision = opening_replacement::revision(&tx, &repertoire)?;
         ensure!(revision == self.revision, Rejected::Stale);
-        let selected: chess::Route = serde_json::from_str(&route)?;
+        let selected: chess::Route = serde_json::from_str(&route.ok_or(catalog::RouteUnavailable)?)?;
         let (old, new) = self.replies(&selected, start_at, &color)?;
         prepare_change(
             &tx,
@@ -522,13 +522,13 @@ fn saved_lines(
     let mut context_work = 0;
     while let Some(row) = rows.next()? {
         check()?;
-        let source = row.get_ref(2)?.as_str()?;
+        let source = row.get::<_, Option<String>>(2)?.ok_or(catalog::RouteUnavailable)?;
         bytes += source.len();
         ensure!(
             lines.len() < MAX_LINES && bytes <= MAX_ROUTE_BYTES,
             Rejected::OverBudget
         );
-        let route: chess::Route = serde_json::from_str(source)?;
+        let route: chess::Route = serde_json::from_str(&source)?;
         plies += route.moves.len();
         context_work += route.moves.len().pow(2);
         ensure!(

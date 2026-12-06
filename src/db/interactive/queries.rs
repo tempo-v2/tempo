@@ -28,13 +28,7 @@ query!(
     |db, (id, color, dataset, after)| {
         let snapshot = db.transaction()?;
         db::check_dataset(&snapshot, &dataset)?;
-        catalog::repertoire_lines(&snapshot, &id, &color, &after).map_err(|error| {
-            if error.is::<catalog::RouteUnavailable>() {
-                optional_read::Unavailable.into()
-            } else {
-                error
-            }
-        })
+        catalog::repertoire_lines(&snapshot, &id, &color, &after)
     }
 );
 query!(

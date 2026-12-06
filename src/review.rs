@@ -2973,8 +2973,11 @@ mod tests {
                 view = reply;
                 if index + 1 < expected.len() {
                     let advance = json!({"kind":"advance"});
-                    if chain && movement == "d2d4" {
-                        db.execute("UPDATE daily_clock SET openings=openings+1", [])?;
+                    let dirty_chain = chain && movement == "d2d4";
+                    if dirty_chain || fixture == ItalianFixture::Schema73 && movement == "c2c3" {
+                        if dirty_chain {
+                            db.execute("UPDATE daily_clock SET openings=openings+1", [])?;
+                        }
                         let before = db.total_changes();
                         assert!(
                             act(&mut db, &view, advance.clone())

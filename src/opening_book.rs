@@ -123,7 +123,7 @@ impl Book {
         while let Some(row) = lines.next()? {
             let repertoire: String = row.get(0)?;
             let color: String = row.get(1)?;
-            let route: String = row.get(2)?;
+            let route = row.get::<_, Option<String>>(2)?.ok_or(crate::catalog::RouteUnavailable)?;
             bytes += route.len() + repertoire.len() + 128;
             budget(bytes, stopping)?;
             let route: chess::Route = serde_json::from_str(&route)?;

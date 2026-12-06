@@ -187,6 +187,19 @@ impl Prepared {
     }
 }
 
+pub(crate) enum RouteEditDelivery {
+    Prepared(Prepared),
+    Replay(Value),
+}
+
+pub(crate) fn route_edit_receipt(mut receipt: Value, scope: catalog::RepertoireScope) -> Value {
+    if let Some(fields) = receipt.as_object_mut() {
+        fields.insert("kind".into(), "route_edited".into());
+        fields.insert("repertoire".into(), serde_json::json!(scope));
+    }
+    receipt
+}
+
 impl Edit {
     fn command_id(&self, family: &str) -> Result<String> {
         Ok(chess::id(&[
@@ -202,6 +215,21 @@ impl Edit {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
         opening_replacement::receipt(db, &self.command_id("saved-line-edit-v1")?)?
             .ok_or_else(|| Rejected::Superseded.into())
+    }
+
+    pub(crate) fn prepare_or_replay(self, db: &Connection) -> Result<RouteEditDelivery> {
+        let snapshot = db.unchecked_transaction()?;
+        ensure!(db::dataset(&snapshot)? == self.dataset, Rejected::OtherDataset);
+        let command = self.command_id("saved-line-route-edit-v2")?;
+        if let Some(receipt) = opening_replacement::receipt(&snapshot, &command)? {
+            let scope = snapshot.query_row(
+                "SELECT repertoire_id,color FROM saved_opening_versions WHERE id=?1",
+                [&self.line_id],
+                |row| Ok(catalog::RepertoireScope { id: row.get(0)?, color: row.get(1)? }),
+            )?;
+            return Ok(RouteEditDelivery::Replay(route_edit_receipt(receipt, scope)));
+        }
+        Ok(RouteEditDelivery::Prepared(self.prepare_route(&snapshot)?))
     }
 
     pub fn prepare_route(self, db: &Connection) -> Result<Prepared> {

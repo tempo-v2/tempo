@@ -216,6 +216,8 @@ The same canonical source supplies Games opening review, Opening Patterns,
 Coverage, Library replay and draft conflict witnesses. An unavailable witness
 preserves the identified saved and proposed moves. The schema-75 migration
 replaces the four published views and invalidates the derived opening preparation
-basis and current prepared order through the existing clock. It preserves route,
-Study and Learning rows. The original payload remains available to the stopped historical identity
+basis and current prepared order. If an active route lacks a canonical payload,
+Catalog advances the affected repertoire's line revision. Games, Patterns,
+Coverage and Study branch preparation then reject older route evidence. The
+migration preserves routes, issued activities, Learning and accepted receipts. The original payload remains available to the stopped historical identity
 migration.
