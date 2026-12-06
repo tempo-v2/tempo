@@ -571,3 +571,36 @@ mod tests {
         Ok(())
     }
 }
+
+/// The receipt, rather than the current answer set, determines disclosure.
+pub(crate) fn glyph_move(
+    db: &Connection,
+    attempt: i64,
+) -> Result<Option<crate::chess::MoveContext>> {
+    let row = db
+        .query_row(
+            "SELECT c.fen,a.result FROM attempts a JOIN cards c ON c.id=a.card_id
+         WHERE a.id=?1 AND a.assessment_kind='review' AND c.kind='tactic'
+         AND a.result IS NOT NULL",
+            [attempt],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((fen, receipt)) = row else {
+        return Ok(None);
+    };
+    let AnswerReceipt::Versioned { v1 } = serde_json::from_str(&receipt)? else {
+        return Ok(None);
+    };
+    let played = v1.action.played().map(str::to_owned);
+    let movement = played
+        .as_ref()
+        .filter(|played| matches!(v1.rating, Rating::Good) && v1.answers.contains(played))
+        .or_else(|| v1.answers.first())
+        .cloned();
+    Ok(movement.map(|movement| crate::chess::MoveContext {
+        fen,
+        movement,
+        played,
+    }))
+}

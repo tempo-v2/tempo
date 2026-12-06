@@ -173,3 +173,42 @@ test("automatic tactic feedback checks a visible first-decision Again and uses t
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
   }
 });
+
+test("mounted puzzle shows checkmate on the disclosed board without waiting for annotations", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {} });
+  const root = createRoot(document.querySelector("main"));
+  const requests = [];
+  const fen = "7k/8/5KQ1/8/8/8/8/8 w - - 0 1";
+  const legal = new Chess(fen).moves({ verbose: true }).map(move => move.lan);
+  const blind = {
+    dataset: "glyphs", play: 19, step: 0, mode: "study", color: "white",
+    puzzle: "mate", fen, legal, last_move: null, result: null, solution: null,
+  };
+  try {
+    const { PuzzleBoard, payoffDescription } = await loadExport("src/puzzle_play.jsx");
+    t.mock.method(globalThis, "fetch", async path => {
+      requests.push(String(path));
+      return new Response("null", { headers: { "content-type": "application/json" } });
+    });
+    const sounds = { cancel() {}, play() {} };
+    const render = view => act(async () => root.render(createElement(PuzzleBoard, { view, sounds, scope: "study" })));
+    await render(blind);
+    assert.equal(document.querySelector('img[alt="Checkmate"]'), null);
+    assert.deepEqual(requests, []);
+    const game = new Chess(fen);
+    game.move("Qg7#");
+    const solution = { fen, moves: ["g6g7"] };
+    await render({ ...blind, fen: game.fen(), legal: [], step: 1, last_move: "g6g7", payoff: true,
+      result: { rating: "Good" }, solution });
+    assert.ok(document.querySelector('.tempo-board-surface img[alt="Checkmate"]'));
+    assert.doesNotMatch(document.body.textContent, /gives checkmate/);
+    assert.equal(payoffDescription(solution).payoff, null);
+    assert.equal(requests.length, 1);
+  } finally {
+    await act(async () => root.unmount());
+    for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"]) delete globalThis[key];
+  }
+});

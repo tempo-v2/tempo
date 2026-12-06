@@ -1,3 +1,4 @@
+import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, readView, visibleRead } from "./api.js";
@@ -394,9 +395,15 @@ export function OpeningLineBoard({
   const guideShapes = shown && !moving && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
   const shapes = drawDeparture ? departureShapes(guideShapes, departure.movement) : guideShapes;
+  const visibleResult = !held && !moving && !motion.previewed && (correction || answeredPrefix || complete);
+  const annotations = useMoveGlyphs("opening", card.dataset, line.run, line.revision, visibleResult);
   const { key, ...boardProps } = motion.boardProps;
+  const displayedAnswer = visibleResult && feedback?.moves.length === 1
+    ? play(new Chess(feedback.before), feedback.moves[0]) : null;
+  const badges = displayedAnswer?.after === motion.fen
+    ? boardGlyphs([displayedAnswer.from, displayedAnswer.to], boardProps.game, annotations?.move) : null;
   const board = <ChessBoard key={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color}
-    locked={locked}
+    locked={locked} badges={badges}
     shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
@@ -419,6 +426,10 @@ export function OpeningLineBoard({
         <p className="study-action-state" role="status">{label ? `Try the move for ${label}.` : "Try the move for this repertoire."}</p>}
       {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
       {children}
+      {visibleResult && annotations?.played.includes("blunder") &&
+        <p className="feedback">Played in Study <MoveGlyphs glyphs={annotations.played} /></p>}
+      {!badges && visibleResult && annotations?.move.length > 0 &&
+        <p className="feedback">Repertoire move <MoveGlyphs glyphs={annotations.move} /></p>}
       {!changed && cardActions?.(locked && (moving || held || blocked))}
       {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&
         <ExerciseFeedback fen={feedback.before} answers={[feedback.moves[0]]} rating={feedback.rating} />}

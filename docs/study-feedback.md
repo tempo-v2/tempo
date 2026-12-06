@@ -363,3 +363,40 @@ retained accepted capture receipts, repair receipts and legacy capture
 priority. An older replacement with no retained capture link cannot be
 reclassified. Game membership comes from recorded publication occurrences.
 The migration preserves issued exercises, receipts and Learning records.
+
+## Move glyphs
+
+The shared board anchors badges to the shown move's destination. Checkmate
+comes from the legal result on the displayed board. Study and packs display
+the badges after the solution is open. An opening step must have a settled
+play or reveal receipt at its exact revision. A hidden, covered or obsolete
+review cannot update the displayed decision.
+
+The optional move-glyph read authorizes one addressed decision in its owner,
+then uses the resulting pre-move position and UCI move to look up the display
+projection. It uses the dedicated optional reader and returns compact typed
+glyph identifiers. The lookup may be empty. Current, Next, moves, grading,
+receipt replay and continuation do not wait for it. The browser has one
+request per visible decision and aborts or ignores obsolete responses.
+
+The host annotation batch reads normalized published moves through Catalog
+and full-line Store. A normalized position shares one completed root frame
+across publications. A sacrifice check also uses the exact move and the
+matching engine's best defense. Unfinished checks can be reconsidered on a
+later sweep. The batch writes only its evidence, sacrifice proofs and cursor
+through the normal writer. It has its own owner-only socket and a separate
+physical engine slot, so Capture verification and game qualification have
+independent admission.
+
+Run the following against a served disposable copy first. The status read
+shows its checkpoint and cumulative visits, calculated frames, cache hits
+and retryable visits by source. These are worker counters, so a repeat sweep
+can count a position again. Drain runs through the current sweep and
+watch revisits new, revised and previously unavailable positions after
+each completed sweep.
+
+```sh
+tempo-tactic-worker glyph-status DATABASE
+nice tempo-tactic-worker glyph-drain DATABASE STOCKFISH
+nice tempo-tactic-worker glyph-watch DATABASE STOCKFISH
+```

@@ -16,6 +16,9 @@ await build({
 await Promise.all((await readdir("sounds"))
   .filter((filename) => filename.endsWith(".mp3"))
   .map((filename) => copyFile(`sounds/${filename}`, `dist/assets/${filename}`)));
+await Promise.all((await readdir("glyphs"))
+  .filter(filename => filename.endsWith(".svg"))
+  .map(filename => copyFile(`glyphs/${filename}`, `dist/assets/glyph-${filename}`)));
 // A reload after cutover must fetch the current recovery client, even when
 // the previous release used the same asset filenames.
 const revision = createHash("sha256")

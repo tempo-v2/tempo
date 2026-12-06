@@ -35,6 +35,10 @@ pub fn private_directory_owner(database: &Path) -> io::Result<u32> {
     }
 }
 
+pub fn glyph_path(database: &Path) -> PathBuf {
+    socket_path(database).with_file_name("glyph")
+}
+
 pub fn status_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("status")
 }
@@ -69,6 +73,13 @@ pub struct Work {
 pub enum Request {
     Next,
     Status,
+    GlyphStatus,
+    GlyphNext,
+    GlyphSubmit {
+        work: GlyphWork,
+        frame: Option<Value>,
+        defense: Option<ScoredPosition>,
+    },
     Submit {
         work: Work,
         evidence: Value,
@@ -288,4 +299,15 @@ pub enum QuickRootsReply {
 pub enum QuickRootPairReply {
     Compared { frames: [QuickRootsReply; 2] },
     Failure(QuickRootsReply),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GlyphWork {
+    pub source: u8,
+    pub row: i64,
+    pub ply: usize,
+    pub fen: Option<String>,
+    pub movement: Option<String>,
+    pub cached: bool,
+    pub defense_fen: Option<String>,
 }

@@ -1321,3 +1321,49 @@ pub(crate) fn pattern_page(
     }
     Ok((end, output))
 }
+
+/// Read only the accepted decision at this revision. An automatic replay
+/// shares the Accepted phase but has no learner or reveal action.
+pub(crate) fn glyph_move(
+    db: &Connection,
+    run: i64,
+    revision: i64,
+) -> Result<Option<crate::chess::MoveContext>> {
+    let Some(prior) = revision.checked_sub(1).filter(|value| *value >= 0) else {
+        return Ok(None);
+    };
+    let row = db
+        .query_row(
+            "SELECT json_extract(reply,'$.view.opening.feedback'),action
+         FROM opening_session_receipt WHERE run=?1 AND revision=?2
+         AND json_extract(reply,'$.view.opening.phase') IN ('accepted','complete','correction')
+         AND json_extract(action,'$.kind') IN ('play','reveal')",
+            (run, prior),
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((Some(feedback), action)) = row else {
+        return Ok(None);
+    };
+    #[derive(Deserialize)]
+    struct SavedFeedback {
+        before: String,
+        moves: Vec<String>,
+        shown: Option<String>,
+    }
+    let feedback: SavedFeedback = serde_json::from_str(&feedback)?;
+    let played = match serde_json::from_str(&action)? {
+        Action::Play { movement, .. } => Some(movement),
+        _ => None,
+    };
+    Ok(feedback
+        .moves
+        .into_iter()
+        .next()
+        .or(feedback.shown)
+        .map(|movement| crate::chess::MoveContext {
+            fen: feedback.before,
+            movement,
+            played,
+        }))
+}

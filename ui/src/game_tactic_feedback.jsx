@@ -1,3 +1,4 @@
+import { MoveGlyphs } from "./move_glyphs.jsx";
 import React, { useEffect, useState } from "react";
 import { Chess } from "chess.js";
 import { api, visibleRead } from "./api.js";
@@ -32,6 +33,7 @@ export function decodeTacticFeedback(value, fen, answer) {
     const tried = value.tried ? move(value.tried) : null;
     if (value.tried?.first_move === value.game.first_move) return null;
     return { color, depth: value.depth, best: { san: best.san, score: value.best_score }, game, tried,
+      glyphs: { best: value.best_glyphs, game: value.game_glyphs, tried: value.tried_glyphs },
       shapes: value.targets.map(dest => ({ orig: best.to, dest, brush: "blue" })) };
   } catch {
     return null;
@@ -87,11 +89,11 @@ function comparisonText(score, best, color) {
 
 export function GameTacticComparison({ feedback, multipleAnswers = false }) {
   if (!feedback) return null;
-  const { best, game, tried, color, depth } = feedback;
+  const { best, game, tried, color, depth, glyphs } = feedback;
   return <div className="feedback">
     <p>Stockfish · depth {depth}</p>
-    <p>{multipleAnswers ? "Engine preference" : "Best move"} · {best.san} · {scoreText(best.score, color)}</p>
-    <p>Played in your game · {game.san} · {comparisonText(game.score, best.score, color)}</p>
-    {tried && <p>Tried in Study · {tried.san} · {comparisonText(tried.score, best.score, color)}</p>}
+    <p>{multipleAnswers ? "Engine preference" : "Best move"} · {best.san}<MoveGlyphs glyphs={glyphs?.best} /> · {scoreText(best.score, color)}</p>
+    <p>Played in your game · {game.san}<MoveGlyphs glyphs={glyphs?.game} /> · {comparisonText(game.score, best.score, color)}</p>
+    {tried && <p>Tried in Study · {tried.san}<MoveGlyphs glyphs={glyphs?.tried} /> · {comparisonText(tried.score, best.score, color)}</p>}
   </div>;
 }

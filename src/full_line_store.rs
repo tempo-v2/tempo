@@ -590,3 +590,126 @@ pub fn commit_move(
     )?;
     Ok(reply)
 }
+
+/// Look up a ply only on a settled play, using its issued version and branch.
+pub(crate) fn glyph_move(
+    db: &Connection,
+    play: i64,
+    ply: usize,
+) -> Result<Option<crate::chess::MoveContext>> {
+    if ply >= chess::MAX_PLIES
+        || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lichess_plays WHERE id=?1 AND result IS NOT NULL)",
+            [play],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(None);
+    }
+    let issued = load(db, play)?;
+    let Some(movement) = issued.route.moves.get(ply) else {
+        return Ok(None);
+    };
+    let movement = if ply + 1 == issued.ply {
+        issued.final_move.unwrap_or_else(|| movement.clone())
+    } else {
+        movement.clone()
+    };
+    let action = db
+        .query_row(
+            "SELECT action FROM lichess_moves WHERE play=?1 AND step=?2",
+            params![play, ply],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let played = action
+        .map(|action| serde_json::from_str::<crate::study::AnswerAction>(&action))
+        .transpose()?
+        .and_then(|action| action.played().map(str::to_owned));
+    Ok(Some(crate::chess::MoveContext {
+        fen: chess::fen(&chess::board_at(&issued.route, ply)?),
+        movement,
+        played,
+    }))
+}
+
+/// Analyze immutable versions, including former publications retained for play recovery.
+pub(crate) fn published_analysis_move(
+    db: &Connection,
+    row: i64,
+    index: usize,
+) -> Result<Option<chess::PublishedMove>> {
+    let record = db
+        .query_row(
+            "SELECT rowid,CASE WHEN octet_length(fen)<=256 THEN fen END,
+         CASE WHEN octet_length(moves)<=16384 THEN moves END,
+         CASE WHEN octet_length(branches)<=65536 THEN branches END
+         FROM lichess_versions WHERE rowid>=?1 AND rowid>0 ORDER BY rowid LIMIT 1",
+            [row],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(record.map(|(key, fen, moves, branches)| {
+        let index = if key == row { index } else { 0 };
+        let position = fen
+            .zip(moves)
+            .and_then(|(fen, moves)| route_ply(&fen, &moves, branches.as_deref(), index));
+        chess::PublishedMove {
+            row: key,
+            index,
+            position,
+        }
+    }))
+}
+
+fn route_ply(
+    fen: &str,
+    moves: &str,
+    branches: Option<&str>,
+    mut ply: usize,
+) -> Option<(String, String)> {
+    let moves = serde_json::from_str::<Vec<String>>(moves).ok()?;
+    let branches = branches
+        .map(serde_json::from_str::<Vec<Branch>>)
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
+    let routes = if branches.is_empty() {
+        vec![Branch {
+            moves,
+            endings: vec![],
+            checkmate_finish: false,
+        }]
+    } else {
+        branches
+    };
+    for branch in routes {
+        let count = branch.moves.len() + branch.endings.len();
+        if ply < count {
+            let route = chess::Route {
+                fen: fen.to_owned(),
+                moves: branch.moves,
+            };
+            let ordinary = route.moves.get(ply);
+            let (before, movement) = if let Some(movement) = ordinary {
+                (ply, movement)
+            } else {
+                let end = route.moves.len().checked_sub(1)?;
+                (end, branch.endings.get(ply - route.moves.len())?)
+            };
+            return Some((
+                chess::fen(&chess::board_at(&route, before).ok()?),
+                movement.clone(),
+            ));
+        }
+        ply -= count;
+    }
+    None
+}

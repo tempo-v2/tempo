@@ -1095,6 +1095,17 @@ impl ReadTacticFeedback {
     }
 }
 
+store_capability!(ReadMoveGlyphs,
+    Query<db::interactive::move_glyphs::Input, Option<crate::move_glyphs::View>>,
+    db::interactive::move_glyphs::query, database);
+
+impl ReadMoveGlyphs {
+    pub(super) async fn read(&self, input: db::interactive::move_glyphs::Input) -> ViewResult {
+        let bytes = self.0.execute(input).await.map_err(ApiError)?;
+        Ok(private_note_response(json_view(bytes)))
+    }
+}
+
 store_capability!(ReadStudyNote,
     Query<(String, i64), crate::position_notes::View>,
     db::interactive::position_notes::study, database);

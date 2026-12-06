@@ -12,6 +12,9 @@ pub(crate) struct View {
     best_score: Score,
     game: Root,
     tried: Option<Root>,
+    best_glyphs: Vec<crate::move_glyphs::Glyph>,
+    game_glyphs: Vec<crate::move_glyphs::Glyph>,
+    tried_glyphs: Vec<crate::move_glyphs::Glyph>,
 }
 
 pub(crate) fn publish(
@@ -90,7 +93,15 @@ pub(crate) fn read(
         played == attempted || tried.is_some(),
         "Missing tried tactic score"
     );
+    use pgn_reader::shakmaty::Position;
+    let color = crate::chess::position(fen)?.turn();
+    let glyphs = |score| crate::move_glyphs::comparison_glyphs(color, best.score, score);
     Ok(Some(View {
+        best_glyphs: glyphs(best.score),
+        game_glyphs: glyphs(game.score),
+        tried_glyphs: tried
+            .as_ref()
+            .map_or_else(Vec::new, |line| glyphs(line.score)),
         depth,
         best: best.first_move,
         targets: serde_json::from_str(&targets)?,

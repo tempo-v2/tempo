@@ -1,3 +1,4 @@
+import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { GameTacticComparison } from "./game_tactic_feedback.jsx";
 import { useSuccessContinuation } from "./success_continuation.js";
 import React, { useLayoutEffect, useRef, useState } from "react";
@@ -24,7 +25,7 @@ export function payoffDescription(route) {
   const last = moves.at(-1);
   const secondPawn = moves.length > 1 && moves[0].captured === "p" && last.captured === "p";
   const captured = secondPawn ? "the second pawn" : `a ${pieceNames[last.captured]}`;
-  const payoff = board.isCheckmate() ? `${last.san} gives checkmate.` :
+  const payoff = board.isCheckmate() ? null :
     last.captured ? `${last.san} takes ${captured}.` : `${last.san} completes the solution.`;
   return { notation: `${moves[0].color === "b" ? "…" : ""}${moves.map(move => move.san).join(" ")}`, payoff };
 }
@@ -276,9 +277,12 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
     });
   }
   const finished = view.result !== null;
+  const [review, setReview] = useState(null);
+  const cursor = finished && review?.decision === decision ? review.cursor : null;
   const solved = onSolved && view.result?.rating === "Good";
+  const setCursor = cursor => setReview({ decision, cursor });
   useSuccessContinuation(solved ? JSON.stringify([view.dataset, view.play, view.step]) : null,
-    blocked || pending || Boolean(issue) || holdContinuation, onSolved);
+    blocked || pending || Boolean(issue) || holdContinuation || cursor !== null, onSolved);
   // The receipt remains at the failed decision. Only its presentation applies
   // the shown answer; rendering or resuming this result never submits a move.
   const failed = view.result?.rating === "Again";
@@ -290,9 +294,16 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
   const lastMove = view.last_move ? [view.last_move.slice(0, 2), view.last_move.slice(2, 4)] : undefined;
   // A solved route can end with an opponent reply. Keep that final board while
   // identifying the learner's accepted answer in the shared feedback.
-  const board = <ChessBoard game={failed ? presentation.game : new Chess(view.fen)} orientation={view.color}
+  const displayedIndex = finished ? cursor ?? (failed ? answerIndex : view.step - 1) : null;
+  const annotations = useMoveGlyphs("puzzle", view.dataset, view.play, displayedIndex,
+    finished && !blocked && !holdContinuation);
+  const reviewMove = cursor === null ? null : play(position(view.solution, cursor), view.solution.moves[cursor]);
+  const shownGame = cursor === null ? (failed ? presentation.game : new Chess(view.fen)) : position(view.solution, cursor + 1);
+  const shownMove = reviewMove ? [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
+  const board = <ChessBoard game={shownGame} orientation={view.color}
+    badges={finished && !holdContinuation ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
     legal={view.legal} identity={`${scope}/${view.dataset}/${view.play}/${view.step}`}
-    lastMove={failed ? presentation.lastMove : lastMove} shapes={[...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
+    lastMove={shownMove} shapes={cursor === null ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={finished ? undefined : move} locked={blocked || pending || Boolean(issue)} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
@@ -304,17 +315,27 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
     {finished
       ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>
         {continuation}
+        {view.solution.moves.length > 1 && cursor === null &&
+          <button onClick={() => setCursor(displayedIndex)}>Review solution</button>}
         {retryControl}
       </ExerciseFeedback>
       : <div className="controls">
         <button disabled={blocked || pending || Boolean(issue)} onClick={() => move(null)}>Reveal answer</button>
         {retryControl}
       </div>}
+    {reviewMove && <div className="controls" aria-label="Solution review">
+      <button disabled={cursor === 0} onClick={() => setCursor(cursor - 1)}>Previous move</button>
+      <span>{reviewMove.san}</span>
+      <button disabled={cursor + 1 === view.solution.moves.length} onClick={() => setCursor(cursor + 1)}>Next move</button>
+      <button onClick={() => setReview(null)}>Close review</button>
+    </div>}
+    {annotations?.played.includes("blunder") && !tacticFeedback &&
+      <p className="feedback">Played in puzzle <MoveGlyphs glyphs={annotations.played} /></p>}
     <GameTacticComparison feedback={tacticFeedback} />
     {cardActions?.(pending || Boolean(issue))}
-    {payoff && <div className="feedback">
+    {payoff && (failed || payoff.payoff) && <div className="feedback">
       {failed && <p>Solution · {payoff.notation}</p>}
-      <p>{payoff.payoff}</p>
+      {payoff.payoff && <p>{payoff.payoff}</p>}
     </div>}
     {children}
   </ExerciseLayout>;
