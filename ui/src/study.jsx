@@ -372,7 +372,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     }
     finally { waiting.current = false; setPending(false); }
   }
-  const retryPreparation = useEffectEvent(() => { void run(retry.current); });
+  const retryPreparation = useEffectEvent(op => { void run(op); });
   const preparingNext = error?.studyNext && error.code === "study_preparing";
   const preparationIdentity = preparingNext && JSON.stringify(error.studyNext);
   useEffect(() => {
@@ -385,7 +385,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         identity: preparationIdentity, count: 0, deadline: performance.now() + nextPreparationLimitMs,
       };
     }
-    if (pending || studyCovered) return;
+    const dataset = error.studyNext.dataset;
+    const op = retry.current;
+    if (pending || studyCovered || staleDataset || dataset !== recoveryDataset || !op) return;
     let timer;
     function schedule() {
       clearTimeout(timer);
@@ -393,9 +395,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       const delay = preparationRetryDelays[count] ?? nextPreparationRetryMs;
       if (document.hidden || performance.now() + delay > deadline) return;
       timer = setTimeout(() => {
-        if (document.hidden || covered.current || waiting.current || performance.now() > deadline) return;
+        if (document.hidden || covered.current || waiting.current || performance.now() > deadline ||
+            retry.current !== op || !hasCurrentDataset(dataset)) return;
         preparationRetries.current.count += 1;
-        retryPreparation();
+        retryPreparation(op);
       }, delay);
     }
     schedule();
@@ -404,7 +407,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [error, preparationIdentity, pending, studyCovered]);
+  }, [error, preparationIdentity, pending, studyCovered, staleDataset, recoveryDataset]);
   function dismissStudyNotice() {
     if (noticeId.current === null) return;
     dismiss(noticeId.current);
@@ -880,8 +883,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   useEffect(() => { void run(resumeStudy); }, []);
   const refreshStaleDataset = useEffectEvent(() => { void run(resumeStudy); });
   useEffect(() => {
-    if (staleDataset?.autoRefresh && !pending && !error) refreshStaleDataset();
-  }, [staleDataset, pending, error]);
+    if (staleDataset?.autoRefresh && !pending && (!error || preparingNext)) refreshStaleDataset();
+  }, [staleDataset, pending, error, preparingNext]);
   const correctSingle = card?.result?.rating === "Good";
   useSuccessContinuation(correctSingle ? attemptKey : null, pending || studyCovered || Boolean(error || staleDataset),
     () => next(card.attempt));
