@@ -93,7 +93,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
           contents: args.path.includes("answer")
             ? `export * from "./src/answer-journal.js";
                export const importPredecessorAnswer = async () => {};
-               export const nextSavedAnswer = async () => null;
+               export const nextSavedAnswer = async () => {
+                 if (globalThis.openingJournal.invalidate) globalThis.openingJournal.invalidate();
+                 return null;
+               };
                export const pendingCardAction = async () => null;
                export const nextOpeningAction = async (dataset, after, decision) => {
                  const entry = globalThis.openingJournal.pending;
@@ -374,9 +377,12 @@ test("mounted Study delivers the same opening commands and effects for every tit
     let deliveries = 0;
     let deferFirstNext = null;
     let exerciseExpiry = false;
+    let replacement = false;
     const http = t.mock.method(globalThis, "fetch", async (path, options) => {
       switch (new URL(path, "http://tempo.test").pathname) {
-        case "/api/study": return Response.json(accepted);
+        case "/api/study": return Response.json(replacement
+          ? { ...accepted, dataset: "replacement", attempt: 21, result: null }
+          : accepted);
         case "/api/study/counts":
           return Response.json({ dataset, day, reviews: 1, new: 0, preparing: deliveries < 5 });
         case "/api/study/card-notes": return Response.json(null);
@@ -429,6 +435,21 @@ test("mounted Study delivers the same opening commands and effects for every tit
       } finally {
         clock.mock.restore();
       }
+
+      deliveries = 0;
+      exerciseExpiry = false;
+      await act(async () => root.render(createElement(Notifications, null,
+        createElement(Study, { key: "dataset-change", sounds }))));
+      await until(() => deliveries === 1 && button("Retry next card"), "old dataset is preparing");
+      globalThis.openingJournal.invalidate = () => {
+        delete globalThis.openingJournal.invalidate;
+        replacement = true;
+        throw Object.assign(new Error("The dataset changed"), { code: "stale_dataset" });
+      };
+      await act(async () => window.dispatchEvent(new window.Event("focus")));
+      await until(() => button("Reveal answer"), "command recovery refreshes Study on dataset change");
+      await act(() => new Promise(resolve => setTimeout(resolve, 400)));
+      assert.equal(deliveries, 1, "the old Next is retired when its dataset is invalidated");
     } finally {
       await act(async () => root.unmount());
       http.mock.restore();
