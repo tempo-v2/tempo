@@ -1,4 +1,4 @@
-use crate::{chess, learning::Rating, study::*};
+use crate::{chess, learning::Rating, study::*, study_summary::SummaryBucket};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
     }
     let row = db
         .query_row(
-            "SELECT a.id,c.kind,c.color,c.fen,a.result,a.submission,c.personal_editable
+            "SELECT a.id,c.kind,c.color,c.fen,a.result,a.submission,c.personal_editable,a.summary_bucket
          FROM study s JOIN attempts a ON a.id=s.active JOIN cards c ON c.id=a.card_id",
             [],
             |r| {
@@ -21,12 +21,13 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, bool>(6)?,
+                    r.get_ref(7)?.as_str().ok().and_then(SummaryBucket::from_key),
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(attempt, kind, color, fen, result, submission, editable)| {
+        |(attempt, kind, color, fen, result, submission, editable, summary_bucket)| {
             // Openings have exactly one consumer: the contextual opening exercise.
             ensure!(kind == "tactic", Conflict::Attempt);
             let activity = if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
@@ -59,6 +60,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                 legal: chess::legal(&chess::position(&fen)?),
                 fen,
                 activity,
+                summary_bucket,
                 editable,
                 study_day: crate::learning::day_at(chrono::Utc::now().timestamp())?,
             })
@@ -328,20 +330,40 @@ pub fn begin_next(db: &Connection, input: &Next) -> Result<NextState> {
 
 #[cfg(test)]
 pub fn issue(db: &Connection, card: Option<(&str, &str)>) -> Result<()> {
-    issue_at(db, card, chrono::Utc::now().timestamp())
+    // Seed the predecessor's attempt shape for migration checks.
+    issue_tactic(
+        db,
+        card,
+        "INSERT INTO attempts(card_id,issued_answers)
+         SELECT id,answers FROM cards WHERE id=?1 AND kind='tactic' RETURNING id",
+        |id| [id],
+    )
 }
 
-pub fn issue_at(db: &Connection, card: Option<(&str, &str)>, _now: i64) -> Result<()> {
+pub fn issue_with_summary(
+    db: &Connection,
+    card: Option<(&str, &str)>,
+    summary_bucket: Option<SummaryBucket>,
+) -> Result<()> {
+    issue_tactic(
+        db,
+        card,
+        "INSERT INTO attempts(card_id,issued_answers,summary_bucket)
+         SELECT id,answers,?2 FROM cards WHERE id=?1 AND kind='tactic' RETURNING id",
+        |id| (id, summary_bucket.map(SummaryBucket::as_str)),
+    )
+}
+
+fn issue_tactic<'a, P: rusqlite::Params>(
+    db: &Connection,
+    card: Option<(&'a str, &str)>,
+    statement: &str,
+    parameters: impl FnOnce(&'a str) -> P,
+) -> Result<()> {
     if let Some((id, kind)) = card {
         ensure!(kind == "tactic", Conflict::Attempt);
         let attempt: i64 = db
-            .query_row(
-                "INSERT INTO attempts(card_id,issued_answers)
-                 SELECT id,answers FROM cards WHERE id=?1 AND kind='tactic'
-                 RETURNING id",
-                [id],
-                |row| row.get(0),
-            )
+            .query_row(statement, parameters(id), |row| row.get(0))
             .optional()?
             .ok_or(Conflict::Attempt)?;
         crate::full_line_store::issue_review(db, id, attempt)?;
@@ -494,7 +516,7 @@ mod tests {
             )?;
         }
 
-        issue_at(&db, Some(("previous", "tactic")), now)?;
+        issue(&db, Some(("previous", "tactic")))?;
         let previous = state(&db)?.expect("previous Study attempt");
         let dataset = db::dataset(&db)?;
         let answer = || AnswerIntentV1 {

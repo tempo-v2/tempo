@@ -280,7 +280,11 @@ pub fn opening_command_at(
 ) -> Result<serde_json::Value> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let next_work = opening_line::next_target(&tx, &input, now)?
-        .map(|card| queue_store::advance_opening_pass(&tx, &card, now))
+        .map(|card| {
+            queue_store::advance_opening_pass(&tx, &card, now)?
+                .map(|work| opening_issuance(&tx, work))
+                .transpose()
+        })
         .transpose()?;
     let applied = opening_line::apply(&tx, input, now, opening_assessment, next_work)?;
     if let Some((work, completed)) = applied.finished {
@@ -288,6 +292,13 @@ pub fn opening_command_at(
     }
     tx.commit()?;
     Ok(applied.reply)
+}
+
+fn opening_issuance(db: &Connection, work: i64) -> Result<opening_line::Issuance> {
+    Ok(opening_line::Issuance {
+        work,
+        summary_bucket: queue_store::summary_bucket(db, work)?,
+    })
 }
 
 pub fn next_requested(
@@ -330,7 +341,7 @@ fn next_with_source(
     };
     let view = match selected {
         Some(target) if target.kind == "opening" => {
-            study_store::issue_at(&tx, None, now)?;
+            study_store::issue_with_summary(&tx, None, None)?;
             let pass = target.opening_pass.map(|pass| opening_line::PassContent {
                 line: pass.line,
                 version: pass.version,
@@ -340,18 +351,22 @@ fn next_with_source(
             Some(opening_line::start_pass(
                 &tx,
                 &target.card,
-                target.work,
+                opening_issuance(&tx, target.work)?,
                 now,
                 pass,
             )?)
         }
         Some(target) => {
-            study_store::issue_at(&tx, Some((&target.card, &target.kind)), now)?;
+            study_store::issue_with_summary(
+                &tx,
+                Some((&target.card, &target.kind)),
+                queue_store::summary_bucket(&tx, target.work)?,
+            )?;
             study_store::bind_work(&tx, target.work)?;
             study_store::current(&tx)?
         }
         None => {
-            study_store::issue_at(&tx, None, now)?;
+            study_store::issue_with_summary(&tx, None, None)?;
             None
         }
     };
@@ -638,7 +653,13 @@ mod tests {
                     "daily_clock" => column_name == "due_generation",
                     "prepared_queue" => matches!(
                         column_name,
-                        "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
+                        "card_id"
+                            | "kind"
+                            | "active"
+                            | "availability_version"
+                            | "schedule_version"
+                            | "due_at"
+                            | "tactic_source"
                     ),
                     "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
                     // SQLite checks these keys when preparing the issued attempt
@@ -2233,6 +2254,10 @@ mod tests {
             );
             let issued = if issue_before_migration {
                 // With the retained head still selectable, the same rows issue a singleton.
+                evans_next(&mut db, now)?;
+                // The seeding runtime wrote the new field. A predecessor did
+                // not supply it in either its attempt or its saved receipt.
+                db.execute("UPDATE attempts SET summary_bucket=NULL", [])?;
                 let first = evans_next(&mut db, now)?;
                 assert_eq!(first["opening"]["prompts"], 4);
                 let action = json!({"kind":"play","movement":"e7e5"});
@@ -2480,6 +2505,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("predecessor.sqlite3");
         let mut db = db::Database::predecessor(&path, 58)?;
+        db.execute_batch(db::STUDY_SUMMARY_BUCKET)?;
         let now = Utc::now().timestamp();
         crate::catalog::save_opening(
             &db,
@@ -2523,6 +2549,7 @@ mod tests {
             )?)
         };
         let retained_order = old_order(&db)?;
+        db.execute_batch("ALTER TABLE attempts DROP COLUMN summary_bucket;")?;
         drop(db);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
@@ -2732,6 +2759,8 @@ mod tests {
             for (index, &(role, movement)) in expected.iter().enumerate() {
                 assert_eq!(view["opening"]["run"], run);
                 assert_eq!(view["opening"]["role"], role, "{view}");
+                let bucket = if role == "teach" { "new" } else { "reviews" };
+                assert_eq!(view["summary_bucket"], bucket, "{view}");
                 assert_eq!(
                     view["opening"]["guide"],
                     if role == "teach" {
@@ -2746,6 +2775,7 @@ mod tests {
                     json!({"kind":"play","movement":movement})
                 };
                 let reply = act(&mut db, &view, action.clone())?;
+                assert_eq!(reply["summary_bucket"], bucket);
                 if movement == "c2c3" {
                     drop(db);
                     db = db::Database::init(&path)?;
@@ -2787,6 +2817,49 @@ mod tests {
             )?,
             if chain { 4 } else { 3 }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_70_retained_study_attempt_resumes_without_a_summary_bucket() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("study-summary.sqlite3");
+        let mut predecessor = db::Database::predecessor(&path, 70)?;
+        predecessor.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('retained','tactic','Tactic','white',?1,'retained',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        study_store::issue(&predecessor, Some(("retained", "tactic")))?;
+        let attempt = study_store::state(&predecessor)?.unwrap();
+        let dataset = db::dataset(&predecessor)?;
+        let answer_intent = || AnswerIntentV1 {
+            dataset: dataset.clone(),
+            attempt,
+            action: AnswerAction::Play("e2e4".into()),
+        };
+        let accepted = serde_json::to_value(answer(&mut predecessor, answer_intent())?)?;
+        drop(predecessor);
+
+        db::Database::migrate_games(&path)?;
+        db::Database::migrate_games(&path)?;
+        let mut store = db::Database::init(&path)?;
+        let before = store.total_changes();
+        let current = study_store::current(&store)?.unwrap();
+        assert_eq!(
+            (current.attempt, current.dataset.as_str()),
+            (attempt, dataset.as_str())
+        );
+        assert!(
+            serde_json::to_value(current)?
+                .get("summary_bucket")
+                .is_none()
+        );
+        assert_eq!(
+            serde_json::to_value(answer(&mut store, answer_intent())?)?,
+            accepted
+        );
+        assert_eq!(store.total_changes(), before);
         Ok(())
     }
 
@@ -2853,6 +2926,7 @@ mod tests {
         command(&mut db, &complete, json!({"kind":"leave"}), now)?;
         daily_store::order::prepare_test(&mut db, now)?;
         let retry = open(&mut db, now)?;
+        assert_eq!(retry["summary_bucket"], "reviews");
         let success = command(
             &mut db,
             &retry,

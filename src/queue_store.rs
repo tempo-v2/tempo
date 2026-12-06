@@ -1,6 +1,7 @@
 use crate::{
     daily_store::{self, Preparing, opening_pass},
     queue::{self, NewOpeningOrder, NewOpeningSettings, UpdateNewOpeningSettings},
+    study_summary::SummaryBucket,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -613,6 +614,24 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
             Err(error)
         }
     }
+}
+
+/// Classify the addressed issued contribution to the summary using the same
+/// schedule and personal-puzzle facts as daily_store::counts.
+pub(crate) fn summary_bucket(db: &Connection, work: i64) -> Result<Option<SummaryBucket>> {
+    Ok(db
+        .query_row(
+            "SELECT p.due_at IS NOT NULL,p.tactic_source IS NOT NULL
+         FROM queue_issued q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+         WHERE q.work=?1 AND p.availability_version=q.availability",
+            [work],
+            |row| match (row.get::<_, bool>(0)?, row.get::<_, bool>(1)?) {
+                (true, _) => Ok(SummaryBucket::Reviews),
+                (false, true) => Ok(SummaryBucket::Immediate),
+                (false, false) => Ok(SummaryBucket::New),
+            },
+        )
+        .optional()?)
 }
 
 pub fn counts(db: &Connection, now: i64) -> Result<Option<serde_json::Value>> {

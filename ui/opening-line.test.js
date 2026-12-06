@@ -27,6 +27,7 @@ function italianCommands(title, miss) {
     return {
       activity_mode: "opening_line", kind: "opening", result: null, editable: true,
       dataset, attempt: run, color: "white", study_day: day, fen, legal,
+      summary_bucket: opening.index === 5 ? "new" : "reviews",
       ...(label === undefined ? {} : { title: label }),
       opening: { run, prompts: 6, repertoire_label: "Italian repertoire",
         assessment: null, feedback: null, ...opening },
@@ -122,6 +123,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
 
+  function underlinedCount() {
+    const current = document.querySelectorAll('.study-queue-summary [aria-current="true"]');
+    assert.ok(current.length <= 1);
+    return current[0]?.textContent;
+  }
   function button(name) {
     return [...document.querySelectorAll("button")].find(element => element.textContent === name);
   }
@@ -234,7 +240,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           const sounds = { play() {}, cancel() {} };
           await act(async () => root.render(createElement(Notifications, null,
             createElement(Study, { sounds, playbackDelayMs: 0 }))));
-          await until(() => button("Reveal answer"), "blind c3 review arrives");
+          await until(() => button("Reveal answer") && underlinedCount() === "1 review", "blind c3 review arrives with its queue count underlined");
           if (miss) {
             await act(async () => click("Reveal answer"));
             await until(() => button("Retry") || button("Play shown move"), "uncertain answer can recover");
@@ -242,15 +248,18 @@ test("mounted Study delivers the same opening commands and effects for every tit
             if (!button("Play shown move")) await act(async () => click("Retry"));
             await until(() => button("Play shown move"), "Again produces guided correction");
             assert.match(document.querySelector("main").textContent, /Marked for review/);
+            assert.equal(underlinedCount(), "1 review");
             await act(async () => click("Play shown move"));
           } else {
             await move(["ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "Enter"]);
           }
           await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
           assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
+          assert.equal(underlinedCount(), "1 review", "context preserves the scheduled card category");
           await move(["ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
           await until(() => current?.opening.role === "teach" && document.querySelector("main").textContent.includes("Play b4"), "b4 is taught in the same run");
           assert.equal(button("Reveal answer"), undefined);
+          assert.equal(underlinedCount(), "1 new");
           await move(["ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
           await until(() => trace.next.length === 1 && button("Retry"),
             "accepted Teach and Leave lead to the interrupted Next");
@@ -265,12 +274,54 @@ test("mounted Study delivers the same opening commands and effects for every tit
           await until(() => trace.next.length === 2 && !globalThis.openingJournal.leave,
             "retry Next and finish the opening handoff");
           assert.equal(trace.posted.length, beforeNextRetry, "known answers and Leave are never resent for a failed Next");
+          assert.equal(underlinedCount(), undefined);
           if (baseline) assert.deepEqual(trace, baseline);
           else baseline = trace;
         } finally {
           await act(async () => root.unmount());
           http.mock.restore();
         }
+      }
+    }
+    for (const [bucket, immediate, expected] of [
+      ["immediate", { at_least: 10_000 }, "10,000+ captured or game puzzles due"],
+      ["immediate", 0, undefined],
+      ["immediate", null, undefined],
+      [undefined, 2, undefined],
+      ["unrecognized", 2, undefined],
+    ]) {
+      const module = { exports: {} };
+      new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+      const { Study, Notifications } = module.exports;
+      globalThis.openingJournal = { pending: null, leave: null };
+      const chess = new Chess();
+      const card = {
+        dataset, attempt: 17, kind: "tactic", activity_mode: "single_answer", color: "white",
+        fen: chess.fen(), legal: chess.moves({ verbose: true }).map(move => move.lan), result: null,
+        summary_bucket: bucket,
+      };
+      const http = t.mock.method(globalThis, "fetch", async (path, options) => {
+        assert.ok(!options?.method || options.method === "GET", "the count indicator issues no command");
+        switch (new URL(path, "http://tempo.test").pathname) {
+          case "/api/study": return Response.json(card);
+          case "/api/study/counts": return immediate === null
+            ? Response.json({}, { status: 503 })
+            : Response.json({ dataset, day, reviews: 1, new: 0, immediate, preparing: false });
+          case "/api/study/card-notes": return Response.json(null);
+          default: assert.fail("Unexpected Study request " + path);
+        }
+      });
+      const root = createRoot(document.querySelector("main"));
+      try {
+        const sounds = { play() {}, cancel() {} };
+        await act(async () => root.render(createElement(Notifications, null,
+          createElement(Study, { sounds, playbackDelayMs: 0 }))));
+        await until(() => button("Reveal answer") && (immediate === null ||
+          document.querySelector(".study-queue-summary").textContent.includes("0 new")), "tactic and available counts arrive");
+        assert.equal(underlinedCount(), expected);
+      } finally {
+        await act(async () => root.unmount());
+        http.mock.restore();
       }
     }
   } finally {
