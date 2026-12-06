@@ -115,6 +115,13 @@ impl Database {
                 SELECT id,repertoire_id,color,route,start_at FROM authored_openings;",
             )?;
         }
+        // Current fixture authoring also checks reuse eligibility while the
+        // real predecessor remains unchanged for stopped migration.
+        db.execute_batch(
+            "CREATE TEMP VIEW opening_drill_path_input AS
+             SELECT id,coalesce(octet_length(canonical_route)<=32768,0) AS available
+             FROM openings;",
+        )?;
         Ok(db)
     }
 

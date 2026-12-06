@@ -1139,14 +1139,10 @@ pub(super) fn opening_destination(
     };
     let existing = db
         .query_row(
-            "SELECT id,coalesce(octet_length(canonical_route)<=?4,0) FROM openings
-             WHERE repertoire_id=?1 AND color=?2 AND line_key=?3 AND alias_of IS NULL",
-            (
-                &repertoire,
-                &plan.color,
-                &plan.line_key,
-                MAX_PUBLISHED_ROUTE_BYTES,
-            ),
+            "SELECT o.id,p.available FROM openings o
+             CROSS JOIN opening_drill_path_input p ON p.id=o.id
+             WHERE (o.repertoire_id,o.color,o.line_key)=(?1,?2,?3) AND o.alias_of IS NULL",
+            (&repertoire, &plan.color, &plan.line_key),
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?;

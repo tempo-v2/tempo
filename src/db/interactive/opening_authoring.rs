@@ -379,6 +379,10 @@ mod tests {
                 Transaction {
                     operation: TransactionOperation::Begin | TransactionOperation::Rollback,
                 } => true,
+                Read {
+                    table_name: "opening_drill_path_input",
+                    column_name: "id" | "available",
+                } => true,
                 Read { table_name, .. } => CATALOG_TABLES.contains(&table_name),
                 Insert {
                     table_name: "cards" | "opening_line_label" | "opening_reply_line" | "openings",
@@ -410,6 +414,33 @@ mod tests {
                 Read { table_name, .. } => CATALOG_TABLES.contains(&table_name),
                 _ => false,
             },
+            Some("opening_drill_path_input") => matches!(
+                context.action,
+                Select
+                    | Function {
+                        function_name: "coalesce" | "octet_length",
+                    }
+                    | Read {
+                        table_name: "openings",
+                        column_name: "id"
+                            | "repertoire_id"
+                            | "color"
+                            | "canonical_route"
+                            | "drill_root"
+                            | "drill_path",
+                    }
+            ),
+            Some("opening_line_insert" | "opening_line_activate")
+                if matches!(
+                    context.action,
+                    Read {
+                        table_name: "opening_drill_path_input",
+                        column_name: "id" | "drill_root" | "drill_path",
+                    }
+                ) =>
+            {
+                true
+            }
             Some("opening_catalog_study_name") => matches!(
                 context.action,
                 Select

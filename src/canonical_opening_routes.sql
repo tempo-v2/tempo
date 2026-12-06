@@ -51,6 +51,7 @@ LEFT JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(
 -- Keep the original path bytes on the immutable payload, even if unavailable.
 CREATE VIEW IF NOT EXISTS opening_drill_path_input AS
 SELECT id,repertoire_id,color,
+       coalesce(octet_length(canonical_route)<=32768,0) AS available,
        CASE WHEN octet_length(canonical_route)<=32768 THEN drill_root END AS drill_root,
        CASE WHEN octet_length(canonical_route)<=32768 THEN drill_path END AS drill_path
 FROM openings;

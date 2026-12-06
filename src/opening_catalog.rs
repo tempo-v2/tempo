@@ -100,18 +100,10 @@ pub(crate) fn stage_route(
     catalog::insert_line_payload(db, route, repertoire, &id, true)?;
     db.execute(
         "INSERT INTO opening_catalog_line
-         SELECT repertoire_id,color,?3,id,
-                CASE WHEN octet_length(canonical_route)<=?5 THEN drill_root END,
-                CASE WHEN octet_length(canonical_route)<=?5 THEN drill_path END
-         FROM openings WHERE (repertoire_id,color,id)=(?1,?2,?4)
+         SELECT repertoire_id,color,?3,id,drill_root,drill_path
+         FROM opening_drill_path_input WHERE (repertoire_id,color,id)=(?1,?2,?4)
          ON CONFLICT DO NOTHING",
-        (
-            repertoire,
-            color,
-            generation,
-            &id,
-            catalog::MAX_PUBLISHED_ROUTE_BYTES,
-        ),
+        (repertoire, color, generation, &id),
     )?;
     db.execute(
         "INSERT INTO opening_catalog_route_label(generation,line,name) VALUES(?1,?2,?3)
