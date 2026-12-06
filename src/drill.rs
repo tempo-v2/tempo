@@ -983,6 +983,25 @@ mod tests {
         assert!(s.execute(&read, 3, Action::Restart).is_err());
         s.execute(&read, 4, Action::Move("g1f3".into()))?;
         assert_eq!(s.view.status, "complete");
+        let restart = || {
+            Session::new(
+                &read,
+                Start {
+                    session_id: "canonical".into(),
+                    scope: Scope::new(vec![repertoire.clone()])?,
+                    color: "white".into(),
+                },
+                "canonical".into(),
+            )
+        };
+        writer.execute("UPDATE openings SET canonical_route=NULL WHERE id=?1", [&repertoire])?;
+        let mut available = restart()?;
+        available.execute(&read, 0, Action::Move("e2e4".into()))?;
+        assert_eq!(available.view.last_move.as_deref(), Some("c7c5"));
+
+        writer.execute("UPDATE openings SET canonical_route=NULL WHERE repertoire_id=?1", [&repertoire])?;
+        assert_eq!(restart()?.view.status, "empty");
+
         writer.execute("DELETE FROM learning", [])?;
         s.execute(&read, 5, Action::Restart)?;
         assert_eq!(s.view.status, "empty");
