@@ -113,7 +113,7 @@ test("fork feedback names the actual payoff and keeps it out of blind moves", as
   }
 });
 
-test("automatic tactic feedback checks a visible first-decision Again and uses the authorized learner scores", async t => {
+test("automatic tactic feedback uses saved root scores after any visible settled result", async t => {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   const root = createRoot(document.querySelector("main"));
@@ -134,7 +134,9 @@ test("automatic tactic feedback checks a visible first-decision Again and uses t
     t.mock.method(globalThis, "fetch", async url => {
       calls.push(url);
       if (url.includes("/8?")) return new Response(null, { status: 503 });
-      if (url.includes("/9?")) return Response.json(null);
+      if (!url.includes("/7?")) {
+        return Response.json({ ...payload, targets: [], tried: null, game_glyphs: ["blunder"] });
+      }
       return Response.json(payload);
     });
     let shapes;
@@ -149,25 +151,30 @@ test("automatic tactic feedback checks a visible first-decision Again and uses t
     const content = () => document.querySelector("main").textContent;
 
     await render({ step: 0, result: null });
-    await render({ step: 3, result: { rating: "Good" }, solution });
-    await render({ step: 2, result: { rating: "Again" }, solution });
     await render({ step: 0, result: { rating: "Again" }, solution }, 7, false);
     assert.deepEqual(calls, []);
+    await render({ step: 3, result: { rating: "Good" }, solution }, 10);
+    assert.ok(document.querySelector('img[alt="Blunder"]'));
+    assert.deepEqual(shapes, []);
+    await render({ step: 2, result: { rating: "Again" }, solution }, 11);
+    assert.ok(document.querySelector('img[alt="Blunder"]'));
+    assert.deepEqual(shapes, []);
     const firstDecisionAgain = { step: 0, result: { rating: "Again" }, solution };
     await render(firstDecisionAgain);
-    assert.deepEqual(calls, ["/api/study/tactic-feedback/7?dataset=test"]);
+    assert.deepEqual(calls, [10, 11, 7].map(id => `/api/study/tactic-feedback/${id}?dataset=test`));
     assert.deepEqual(shapes, expectedShapes);
     assert.match(content(), /Best move · Nxf3\+ · \+3.00/);
     assert.match(content(), /\+1.96 \(1.04 pawns worse\)/);
     assert.match(content(), /Tried in Study.*Opponent gives mate in 3/);
     await render(firstDecisionAgain, 9); // Reveal has the same settled wire result.
-    assert.equal(content(), "");
+    assert.ok(document.querySelector('img[alt="Blunder"]'));
+    assert.doesNotMatch(content(), /Tried in Study/);
     assert.deepEqual(shapes, []);
-    assert.deepEqual(calls, ["/api/study/tactic-feedback/7?dataset=test", "/api/study/tactic-feedback/9?dataset=test"]);
+    assert.deepEqual(calls, [10, 11, 7, 9].map(id => `/api/study/tactic-feedback/${id}?dataset=test`));
     await render(firstDecisionAgain, 8);
     assert.equal(content(), "");
     assert.deepEqual(shapes, []);
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 5);
   } finally {
     await act(async () => root.unmount());
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
@@ -207,6 +214,52 @@ test("mounted puzzle shows checkmate on the disclosed board without waiting for 
     assert.doesNotMatch(document.body.textContent, /gives checkmate/);
     assert.equal(payoffDescription(solution).payoff, null);
     assert.equal(requests.length, 1);
+  } finally {
+    await act(async () => root.unmount());
+    for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"]) delete globalThis[key];
+  }
+});
+
+test("mounted full-line review keeps independently scored later attempts beside the original game move", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {} });
+  const root = createRoot(document.querySelector("main"));
+  const start = new Chess();
+  const moves = ["e2e4", "e7e5", "g1f3"];
+  const solution = { fen: start.fen(), moves };
+  const cp = white => ({ kind: "centipawns", white });
+  const comparison = { depth: 10, best: "e2e4", targets: [], best_score: cp(300),
+    game: { first_move: "f2f3", score: cp(-700) }, game_glyphs: ["blunder"] };
+  const defaultView = { dataset: "glyphs", play: 19, mode: "study", color: "white",
+    puzzle: "line", fen: start.fen(), legal: [], last_move: null, result: { rating: "Again" }, solution };
+  const sounds = { play() {}, cancel() {} };
+  try {
+    const { PuzzleBoard } = await loadExport("src/puzzle_play.jsx");
+    const { useGameTacticFeedback } = await loadExport("src/game_tactic_feedback.jsx");
+    const status = [];
+    t.mock.method(globalThis, "fetch", async path => {
+      status.push(path);
+      if (path.includes("tactic-feedback/7")) return Response.json(comparison);
+      if (path.includes("tactic-feedback/8")) return Response.json({ ...comparison, submitted_blunder: true });
+      if (path.includes("move-glyphs/")) return Response.json({ move: [], played: ["blunder"] });
+      throw new Error(`Unexpected request ${path}`);
+    });
+    function Card({ view, attempt }) {
+      const tacticFeedback = useGameTacticFeedback({ attempt, dataset: view.dataset, puzzle: view }, true);
+      return createElement(PuzzleBoard, { view, scope: "study", sounds, tacticFeedback });
+    }
+    const render = (view, attempt) => act(async () => root.render(createElement(Card, { view, attempt })));
+    start.move("e4");
+    start.move("e5");
+    await render({ ...defaultView, fen: start.fen(), step: 2, last_move: "e7e5" }, 7);
+    assert.equal(document.querySelectorAll('img[alt="Blunder"]').length, 2);
+    assert.match(document.querySelector("main").textContent, /Played in puzzle/);
+    assert.ok(status.includes("/api/study/tactic-feedback/7?dataset=glyphs"));
+    await render({ ...defaultView, step: 0 }, 8);
+    assert.equal(document.querySelectorAll('img[alt="Blunder"]').length, 1);
+    assert.doesNotMatch(document.querySelector("main").textContent, /Played in puzzle/);
   } finally {
     await act(async () => root.unmount());
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"]) delete globalThis[key];

@@ -1176,7 +1176,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </ExerciseFeedback> : <div className="controls">
         <button disabled={pending || Boolean(error || staleDataset)} onClick={() => answer(null)}>Reveal answer</button>
       </div>}
-      {moveGlyphs?.played.includes("blunder") && !tacticFeedback &&
+      {moveGlyphs?.played.includes("blunder") && !tacticFeedback?.submittedBlunder &&
         <p className="feedback">Played in Study <MoveGlyphs glyphs={moveGlyphs.played} /></p>}
       <GameTacticComparison feedback={tacticFeedback} multipleAnswers={card.result?.answers.length > 1} />
       {cardActions(Boolean(awaitingResult))}

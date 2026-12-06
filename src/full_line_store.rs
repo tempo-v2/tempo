@@ -508,48 +508,47 @@ pub fn replay_move(
     Ok(None)
 }
 
-pub(crate) fn missed_first_move(
+/// The published primary move addresses the saved game comparison even when
+/// the settled play selected a different valid branch.
+pub(crate) fn settled_tactic_root(
     db: &Connection,
     play: i64,
     card: String,
-) -> Result<Option<crate::study::TacticMiss>> {
+) -> Result<Option<crate::study::SettledTacticRoot>> {
     let row = db
         .query_row(
-            "SELECT p.version,m.action,m.reply FROM lichess_plays p
-         JOIN lichess_moves m ON m.play=p.id AND m.step=0
-         WHERE p.id=?1 AND p.mode='study' AND p.ply=0 AND p.result IS NOT NULL",
+            "SELECT p.version,v.fen,json_extract(v.moves,'$[0]'),p.result,m.action
+             FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version)
+             LEFT JOIN lichess_moves m ON m.play=p.id AND m.step=0 AND p.ply=0
+             WHERE p.id=?1 AND p.mode='study' AND p.result IS NOT NULL",
             [play],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((version, action, reply)) = row else {
+    let Some((version, fen, Some(best), result, action)) = row else {
         return Ok(None);
     };
-    let crate::study::AnswerAction::Play(tried) = serde_json::from_str(&action)? else {
-        return Ok(None);
+    let tried = match (serde_json::from_str::<Outcome>(&result)?.rating, action) {
+        (crate::learning::Rating::Again, Some(action)) => match serde_json::from_str(&action)? {
+            crate::study::AnswerAction::Play(tried) if tried != best => Some(tried),
+            _ => None,
+        },
+        _ => None,
     };
-    let view: View = serde_json::from_str(&reply)?;
-    if !matches!(
-        view.result.map(|result| result.rating),
-        Some(crate::learning::Rating::Again)
-    ) {
-        return Ok(None);
-    }
-    Ok(view.solution.and_then(|route| {
-        let best = route.moves.into_iter().next()?;
-        (best != tried).then_some(crate::study::TacticMiss {
-            card,
-            fen: route.fen,
-            best,
-            version,
-            tried,
-        })
+    Ok(Some(crate::study::SettledTacticRoot {
+        card,
+        fen,
+        best,
+        version,
+        tried,
     }))
 }
 

@@ -12,19 +12,19 @@ function validScore(score) {
 }
 
 export function decodeTacticFeedback(value, fen, answer) {
-  if (!value || !isMove(answer) || value.best !== answer || value.depth !== 10 ||
+  if (!value || !isMove(answer) || !isMove(value.best) || value.depth !== 10 ||
       !validScore(value.best_score) || !Array.isArray(value.targets) ||
       ![0, 2].includes(value.targets.length)) return null;
   try {
     const board = new Chess(fen);
     const color = board.turn();
-    const best = play(board, answer);
+    const best = play(board, value.best);
     const square = /^[a-h][1-8]$/;
     if (new Set(value.targets).size !== value.targets.length ||
         value.targets.some(target => !square.test(target) || board.get(target)?.color !== board.turn() ||
           !board.isAttacked(target, color))) return null;
     const move = (root) => {
-      if (!isMove(root?.first_move) || root.first_move === answer || !validScore(root.score)) {
+      if (!isMove(root?.first_move) || root.first_move === value.best || !validScore(root.score)) {
         throw new Error("Invalid tactic comparison");
       }
       return { san: play(new Chess(fen), root.first_move).san, score: root.score };
@@ -33,8 +33,10 @@ export function decodeTacticFeedback(value, fen, answer) {
     const tried = value.tried ? move(value.tried) : null;
     if (value.tried?.first_move === value.game.first_move) return null;
     return { color, depth: value.depth, best: { san: best.san, score: value.best_score }, game, tried,
+      submittedBlunder: value.submitted_blunder === true,
+      differentBest: value.best !== answer,
       glyphs: { best: value.best_glyphs, game: value.game_glyphs, tried: value.tried_glyphs },
-      shapes: value.targets.map(dest => ({ orig: best.to, dest, brush: "blue" })) };
+      shapes: value.best === answer ? value.targets.map(dest => ({ orig: best.to, dest, brush: "blue" })) : [] };
   } catch {
     return null;
   }
@@ -43,10 +45,8 @@ export function decodeTacticFeedback(value, fen, answer) {
 export function useGameTacticFeedback(card, visible) {
   const [saved, setSaved] = useState(null);
   const puzzle = card?.puzzle;
-  const rootMiss = puzzle
-    ? puzzle.step === 0 && puzzle.result?.rating === "Again"
-    : card?.activity_mode === "single_answer" && card.result?.rating === "Again";
-  const attempt = rootMiss && visible ? card.attempt : null;
+  const settled = puzzle ? puzzle.result : card?.activity_mode === "single_answer" && card.result;
+  const attempt = settled && visible ? card.attempt : null;
   const dataset = attempt ? card.dataset : null;
   const fen = attempt ? (puzzle?.solution.fen ?? card.fen) : null;
   const answer = attempt ? (puzzle?.solution.moves[0] ?? card.result?.display_move) : null;
@@ -92,7 +92,7 @@ export function GameTacticComparison({ feedback, multipleAnswers = false }) {
   const { best, game, tried, color, depth, glyphs } = feedback;
   return <div className="feedback">
     <p>Stockfish · depth {depth}</p>
-    <p>{multipleAnswers ? "Engine preference" : "Best move"} · {best.san}<MoveGlyphs glyphs={glyphs?.best} /> · {scoreText(best.score, color)}</p>
+    <p>{multipleAnswers || feedback.differentBest ? "Engine preference" : "Best move"} · {best.san}<MoveGlyphs glyphs={glyphs?.best} /> · {scoreText(best.score, color)}</p>
     <p>Played in your game · {game.san}<MoveGlyphs glyphs={glyphs?.game} /> · {comparisonText(game.score, best.score, color)}</p>
     {tried && <p>Tried in Study · {tried.san}<MoveGlyphs glyphs={glyphs?.tried} /> · {comparisonText(tried.score, best.score, color)}</p>}
   </div>;

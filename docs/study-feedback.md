@@ -178,10 +178,12 @@ rooted/full-route modes, Practice mode, Repeat command, claim windows or remaini
 review counts. Opening Advance does not wait for Queue preparation or replenish
 claims. Queue readiness is considered only when requesting the next exercise.
 
-`PuzzleBoard` has no solution cursor, solution-controls portal, **Show solution**
-/ **Back to result** toggle or repeat-placement hint. The generic Replay
-component remains for explicit Games and Library browsing; it is not an answer
-feedback fallback. No preference, flag or error branch restores retired paths.
+The former solution-controls portal, **Show solution** / **Back to result** toggle
+and repeat-placement hint remain retired. The generic Replay component is for
+explicit Games and Library browsing. **Review solution** is a distinct, read-only
+walkthrough of the already disclosed, issued solution. Its local viewing position
+does not update the play and pauses automatic success continuation only while
+review is open.
 
 ## Sources, identity and recovery
 
@@ -378,6 +380,14 @@ projection. It uses the dedicated optional reader and returns compact typed
 glyph identifiers. The lookup may be empty. Current, Next, moves, grading,
 receipt replay and continuation do not wait for it. The browser has one
 request per visible decision and aborts or ignores obsolete responses.
+
+Study's optional game comparison can show the scored source-game move on any
+visible settled tactic result, including Reveal, success, and a later miss. The
+game move and engine preference come from the saved frame for the issued root.
+A submitted score and board arrows belong only to a missed root decision. The
+board only draws the arrows while showing that root correction. A source-game
+row with the same scored move may represent the root submission without
+duplicating its blunder badge.
 
 The host annotation batch reads normalized published moves through Catalog
 and full-line Store. A normalized position shares one completed root frame

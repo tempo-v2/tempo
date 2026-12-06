@@ -329,7 +329,7 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
       <button disabled={cursor + 1 === view.solution.moves.length} onClick={() => setCursor(cursor + 1)}>Next move</button>
       <button onClick={() => setReview(null)}>Close review</button>
     </div>}
-    {annotations?.played.includes("blunder") && !tacticFeedback &&
+    {annotations?.played.includes("blunder") && !(displayedIndex === 0 && tacticFeedback?.submittedBlunder) &&
       <p className="feedback">Played in puzzle <MoveGlyphs glyphs={annotations.played} /></p>}
     <GameTacticComparison feedback={tacticFeedback} />
     {cardActions?.(pending || Boolean(issue))}

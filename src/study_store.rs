@@ -80,7 +80,10 @@ pub(crate) fn answered_tactic(db: &Connection, attempt: i64) -> Result<Option<St
         .optional()?)
 }
 
-pub(crate) fn missed_tactic_root(db: &Connection, attempt: i64) -> Result<Option<TacticMiss>> {
+pub(crate) fn settled_tactic_root(
+    db: &Connection,
+    attempt: i64,
+) -> Result<Option<SettledTacticRoot>> {
     let row = db
         .query_row(
             "SELECT a.card_id,c.fen,a.result FROM attempts a JOIN cards c ON c.id=a.card_id
@@ -99,23 +102,25 @@ pub(crate) fn missed_tactic_root(db: &Connection, attempt: i64) -> Result<Option
         return Ok(None);
     };
     if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
-        return crate::full_line_store::missed_first_move(db, play, card);
+        return crate::full_line_store::settled_tactic_root(db, play, card);
     }
     let AnswerReceipt::Versioned { v1 } = serde_json::from_str(&result)? else {
         return Ok(None);
     };
-    match (v1.rating, v1.action, v1.answers.as_slice()) {
-        (Rating::Again, AnswerAction::Play(tried), [best, ..]) if !v1.answers.contains(&tried) => {
-            Ok(Some(TacticMiss {
-                card,
-                fen,
-                best: best.clone(),
-                version: crate::card_revision::capture_feedback_version(&v1.answers)?,
-                tried,
-            }))
-        }
-        _ => Ok(None),
-    }
+    let Some(best) = v1.answers.first() else {
+        return Ok(None);
+    };
+    let tried = match (v1.rating, v1.action) {
+        (Rating::Again, AnswerAction::Play(tried)) if !v1.answers.contains(&tried) => Some(tried),
+        _ => None,
+    };
+    Ok(Some(SettledTacticRoot {
+        card,
+        fen,
+        best: best.clone(),
+        version: crate::card_revision::capture_feedback_version(&v1.answers)?,
+        tried,
+    }))
 }
 
 #[cfg(test)]
