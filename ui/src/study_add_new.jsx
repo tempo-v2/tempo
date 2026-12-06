@@ -15,7 +15,7 @@ function readPending() {
   }
 }
 
-export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
+export function StudyAddNew({ day, dataset, ready, refreshCounts, focusRequest, needsSlot = false }) {
   const { notify } = useNotifications();
   const [open, setOpen] = useState(false);
   const [kind, setKind] = useState("opening");
@@ -104,13 +104,14 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
     };
   }, [command, notify, retry, refreshCounts]);
 
-  function submit(event) {
+  function submit(event, oneOpening = false) {
     event.preventDefault();
     if (current.current || !day || !dataset || !ready) return;
-    const amount = Number(quantity);
+    const amount = oneOpening ? 1 : Number(quantity);
     if (!Number.isInteger(amount) || amount < 1 || amount > 4294967295) return;
     const request = crypto.randomUUID().replaceAll("-", "");
-    const intent = { request, dataset, day, kind, quantity: amount };
+    const intent = { request, dataset, day, kind: oneOpening ? "opening" : kind, quantity: amount,
+      ...(oneOpening ? { opening_focus: focusRequest } : {}) };
     try {
       sessionStorage.setItem(journalKey, JSON.stringify(intent));
     } catch {
@@ -125,8 +126,10 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts }) {
   }
 
   return <div>
-    <button type="button" aria-expanded={open} disabled={!day || !dataset || !!command}
-      onClick={() => setOpen(value => !value)}>Add more</button>
+    {focusRequest && needsSlot && <button type="button" disabled={!ready || !!command}
+      onClick={event => submit(event, true)}>Add 1 opening slot for today</button>}
+    {!focusRequest && <button type="button" aria-expanded={open} disabled={!day || !dataset || !!command}
+      onClick={() => setOpen(value => !value)}>Add more</button>}
     {open && <form aria-label="Add cards for today" onSubmit={submit}>
       <label>Card type <select value={kind} onChange={event => setKind(event.target.value)}>
         <option value="opening">Opening moves</option>

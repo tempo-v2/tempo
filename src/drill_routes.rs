@@ -12,6 +12,7 @@ pub(crate) struct Root {
     pub color: String,
     pub introduced_through: i64,
     basis: Basis,
+    exact_path: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -93,6 +94,7 @@ pub(crate) fn root_page(
             fen,
             color: color.to_owned(),
             basis: cursor.basis.clone(),
+            exact_path: None,
             introduced_through: cursor.introduced_through,
         };
         if !moves(db, repertoire, &root, &[])?.is_empty() {
@@ -105,6 +107,44 @@ pub(crate) fn root_page(
     Ok(RootPage::More(cursor))
 }
 
+/// Read one published route by its owning repertoire, color and saved line.
+pub(crate) fn exact_root(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    line: &str,
+) -> Result<Option<Root>> {
+    let content = db
+        .query_row(
+            "SELECT m.drill_root,m.drill_path FROM opening_catalog_head h
+             CROSS JOIN opening_catalog_line m
+             ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+             WHERE (h.repertoire,h.color,m.line)=(?1,?2,?3)
+               AND m.drill_root IS NOT NULL AND octet_length(m.drill_path)<=?4",
+            (repertoire, color, line, chess::MAX_PLIES * 8 + 2),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((fen, path)) = content else {
+        return Ok(None);
+    };
+    let exact_path: Vec<String> = serde_json::from_str(&path)?;
+    ensure!(exact_path.len() <= chess::MAX_PLIES, "Invalid drill route");
+    let root = Root {
+        repertoire: repertoire.to_owned(),
+        color: color.to_owned(),
+        fen,
+        introduced_through: db.query_row(
+            "SELECT coalesce(max(sequence),0) FROM opening_introduction_order",
+            [],
+            |row| row.get(0),
+        )?,
+        basis: basis(db, repertoire)?,
+        exact_path: Some(exact_path),
+    };
+    Ok((!moves(db, repertoire, &root, &[])?.is_empty()).then_some(root))
+}
+
 pub(crate) fn current(db: &Connection, repertoire: &str, issued: &Root) -> Result<bool> {
     Ok(basis(db, repertoire)? == issued.basis)
 }
@@ -112,6 +152,9 @@ pub(crate) fn current(db: &Connection, repertoire: &str, issued: &Root) -> Resul
 // Canonical UCI tokens contain no JSON escapes. All paths that start with
 // this exact token end here (']') or continue (',') after its closing quote.
 fn has_prefix(db: &Connection, repertoire: &str, root: &Root, path: &[String]) -> Result<bool> {
+    if let Some(exact) = &root.exact_path {
+        return Ok(exact.starts_with(path));
+    }
     let mut key = serde_json::to_string(path)?;
     key.pop();
     let upper = format!("{key}~");

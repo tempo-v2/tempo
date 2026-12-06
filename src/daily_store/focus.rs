@@ -1,0 +1,319 @@
+//! Explicit Study scope for today's prepared introduction order.
+use super::{Preparing, charged, day, day_at};
+use crate::{chess, db};
+use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::Position;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct Scope {
+    pub repertoire: String,
+    pub color: String,
+    pub line: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum Command {
+    Start {
+        dataset: String,
+        request: String,
+        day: String,
+        expected: i64,
+        #[serde(flatten)]
+        scope: Scope,
+    },
+    Stop {
+        dataset: String,
+        request: String,
+    },
+}
+
+#[derive(Serialize)]
+pub(crate) struct Delivery {
+    request: String,
+    active: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Current {
+    request: String,
+    day: String,
+    dataset: String,
+    scope: Scope,
+    remaining_slots: usize,
+    paused: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Status {
+    day: String,
+    revision: i64,
+    focus: Option<Current>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Availability {
+    request: String,
+    unseen: bool,
+}
+
+fn revision(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT rowid*2+1-active FROM opening_study_focus
+             ORDER BY rowid DESC LIMIT 1),0)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn status(db: &Connection, now: i64) -> Result<Status> {
+    Ok(Status {
+        day: day_at(now)?,
+        revision: revision(db)?,
+        focus: current(db, now)?,
+    })
+}
+
+fn validate_request(request: &str) -> Result<()> {
+    ensure!(
+        request.len() == 32 && request.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid opening study request"
+    );
+    Ok(())
+}
+
+pub(super) fn scope(db: &Connection, day: &str) -> Result<Option<Scope>> {
+    Ok(db
+        .query_row(
+            "SELECT repertoire,color,line FROM opening_study_focus WHERE active=1 AND day=?1",
+            [day],
+            |row| {
+                Ok(Scope {
+                    repertoire: row.get(0)?,
+                    color: row.get(1)?,
+                    line: row.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(super) fn owns_request(db: &Connection, day: &str, request: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_study_focus WHERE active=1 AND day=?1 AND request=?2)",
+        (day, request),
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn current(db: &Connection, now: i64) -> Result<Option<Current>> {
+    let key = day_at(now)?;
+    let Some((request, scope)) = db.query_row(
+        "SELECT request,repertoire,color,line FROM opening_study_focus WHERE active=1 AND day=?1",
+        [&key],
+        |row| Ok((row.get(0)?, Scope { repertoire: row.get(1)?, color: row.get(2)?, line: row.get(3)? })),
+    ).optional()? else {
+        return Ok(None);
+    };
+    let today = day(db, &key)?.ok_or(Preparing)?;
+    Ok(Some(Current {
+        request,
+        day: key,
+        dataset: db::dataset(db)?,
+        scope,
+        remaining_slots: today
+            .opening_limit
+            .saturating_sub(charged(db, &today, "opening")?),
+        paused: today.opening_paused,
+    }))
+}
+
+pub(crate) fn unseen(db: &Connection, now: i64) -> Result<Option<Availability>> {
+    let Some(current) = current(db, now)? else {
+        return Ok(None);
+    };
+    let scope = current.scope;
+    let unseen = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM active_opening_position c WHERE (c.repertoire_id,c.color)=(?1,?2)
+              AND (?3 IS NULL OR EXISTS(SELECT 1 FROM opening_reply_line l WHERE l.card=c.id AND l.line=?3))
+              AND NOT EXISTS(SELECT 1 FROM learning WHERE card_id=c.id)
+        )",
+        (&scope.repertoire, &scope.color, &scope.line),
+        |row| row.get(0),
+    )?;
+    Ok(Some(Availability {
+        request: current.request,
+        unseen,
+    }))
+}
+
+pub(crate) fn apply(db: &mut Connection, command: Command, now: i64) -> Result<Delivery> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let day = day_at(now)?;
+    let (request, active, changed) = match command {
+        Command::Start {
+            dataset,
+            request,
+            day: observed_day,
+            expected,
+            scope,
+        } => {
+            db::check_dataset(&tx, &dataset)?;
+            validate_request(&request)?;
+            ensure!(
+                !scope.repertoire.is_empty()
+                    && scope.repertoire.len() <= 128
+                    && matches!(scope.color.as_str(), "white" | "black")
+                    && scope
+                        .line
+                        .as_ref()
+                        .is_none_or(|line| !line.is_empty() && line.len() <= 128),
+                "Invalid opening study scope"
+            );
+            if let Some((saved, saved_day, active)) = tx.query_row(
+                "SELECT repertoire,color,line,day,active FROM opening_study_focus WHERE request=?1",
+                [&request],
+                |row| Ok((Scope { repertoire: row.get(0)?, color: row.get(1)?, line: row.get(2)? },
+                    row.get::<_, String>(3)?, row.get::<_, bool>(4)?)),
+            ).optional()? {
+                ensure!(saved == scope, "Opening study request already used");
+                return Ok(Delivery { request, active: active && saved_day == day });
+            }
+            if observed_day != day || revision(&tx)? != expected {
+                return Ok(Delivery {
+                    request,
+                    active: false,
+                });
+            }
+            let additions_pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM study_add_new
+                 WHERE day=?1 AND kind='opening' AND outcome IS NULL AND opening_focus IS NULL)",
+                [&day],
+                |row| row.get(0),
+            )?;
+            ensure!(!additions_pending, crate::writer::Unavailable);
+            let exists: bool = tx.query_row(
+                "SELECT CASE WHEN ?3 IS NULL THEN EXISTS(SELECT 1 FROM repertoire_choices
+                    WHERE repertoire_id=?1 AND color=?2)
+                 ELSE EXISTS(SELECT 1 FROM active_opening_routes WHERE id=?3 AND repertoire_id=?1 AND color=?2)
+                 END",
+                (&scope.repertoire, &scope.color, &scope.line),
+                |row| row.get(0),
+            )?;
+            ensure!(exists, "This opening is no longer available");
+            tx.execute("UPDATE opening_study_focus SET active=0 WHERE active=1", [])?;
+            let changed = tx.execute(
+                "INSERT INTO opening_study_focus VALUES(?1,?2,?3,?4,?5,1)",
+                (&request, &day, &scope.repertoire, &scope.color, &scope.line),
+            )?;
+            (request, true, changed)
+        }
+        Command::Stop { dataset, request } => {
+            db::check_dataset(&tx, &dataset)?;
+            validate_request(&request)?;
+            let changed = tx.execute(
+                "UPDATE opening_study_focus SET active=0 WHERE request=?1 AND active=1",
+                [&request],
+            )?;
+            (request, false, changed)
+        }
+    };
+    if changed > 0 {
+        // The active attempt owns its issued exercise. Only its unissued Queue
+        // continuation was prepared for the former selection.
+        tx.execute("DELETE FROM queue_opening_pass WHERE singleton=1", [])?;
+        tx.execute(
+            "UPDATE daily_clock SET openings=openings+1 WHERE singleton=1",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(Delivery { request, active })
+}
+
+pub(super) struct FocusCard {
+    pub card: String,
+    pub teachable: bool,
+}
+
+impl Scope {
+    pub(super) fn cards(&self, db: &Connection) -> Result<Vec<FocusCard>> {
+        if let Some(line) = &self.line {
+            let content = db.query_row(
+                "SELECT route,start_at FROM active_opening_routes WHERE id=?1 AND repertoire_id=?2 AND color=?3
+                 AND octet_length(route)<=32768",
+                (line, &self.repertoire, &self.color),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)),
+            ).optional()?;
+            let Some((route, start_at)) = content else {
+                return Ok(Vec::new());
+            };
+            let route: chess::Route = serde_json::from_str(&route)?;
+            let mut cards = Vec::new();
+            let mut unique = HashSet::new();
+            let mut complete = true;
+            let mut reply = db.prepare_cached(
+                "SELECT c.id,EXISTS(SELECT 1 FROM json_each(c.answers) WHERE value=?4)
+                 FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
+            )?;
+            chess::visit_route(&route, |ply, board, movement| {
+                if !complete || chess::color_name(board.turn()) != self.color {
+                    return Ok(());
+                }
+                let current = reply
+                    .query_row(
+                        (
+                            &self.repertoire,
+                            &self.color,
+                            chess::position_id(board),
+                            chess::uci(movement),
+                        ),
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                    )
+                    .optional()?;
+                match current {
+                    Some((card, true)) if unique.insert(card.clone()) => {
+                        let teachable = ply >= start_at
+                            || super::opening_pass::authored_prefix(
+                                db,
+                                &self.repertoire,
+                                &self.color,
+                                &route,
+                                ply,
+                            )?;
+                        cards.push(FocusCard { card, teachable });
+                    }
+                    Some((_, true)) => (),
+                    Some((_, false)) => complete = false,
+                    None => complete = ply < start_at,
+                }
+                Ok(())
+            })?;
+            Ok(cards)
+        } else {
+            let mut cards = db.prepare(
+                "SELECT id FROM active_opening_position WHERE (repertoire_id,color)=(?1,?2) ORDER BY id",
+            )?;
+            let mut rows = cards.query((&self.repertoire, &self.color))?;
+            let mut result = Vec::new();
+            let mut bytes = 0;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                bytes += id.len() + std::mem::size_of::<String>();
+                ensure!(
+                    bytes <= super::CAPTURE_BYTES / 4,
+                    "Opening study scope exceeds its budget"
+                );
+                result.push(FocusCard {
+                    card: id,
+                    teachable: true,
+                });
+            }
+            Ok(result)
+        }
+    }
+}

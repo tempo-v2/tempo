@@ -284,7 +284,7 @@ async function readCurrent(signal) {
   }
 }
 
-export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog }) {
+export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
   const { notify, dismiss } = useNotifications();
   const [card, setCard] = useState(null);
   const [resuming, setResuming] = useState(false);
@@ -312,6 +312,54 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const [counts, invalidateCounts] = useStudyCounts(card?.dataset ?? editedReturn.current, !tacticBacklog);
   const confirmedCounts = counts?.ready;
   const freshCounts = counts?.fresh ? counts.latest : null;
+  const [focus, setFocus] = useState(null);
+  const [focusError, setFocusError] = useState(null);
+  const [stoppingFocus, setStoppingFocus] = useState(false);
+  const focusDataset = counts?.latest.dataset;
+  const focusDay = counts?.latest.day;
+  const focusNewCount = counts?.latest.new;
+  useEffect(() => {
+    if (tacticBacklog || studyCovered) return;
+    return visibleRead(async signal => {
+      try {
+        const { focus: value } = await readView("study/opening-focus", signal);
+        if (!signal.aborted && (!value || !focusDataset || focusDataset === value.dataset)) setFocus(value);
+      } catch { /* An unavailable status must leave the current card usable. */ }
+    }, focus?.request ? 5000 : 0, { refreshOnReturn: true });
+  }, [tacticBacklog, studyCovered, focus?.request, focusDataset, focusDay, focusNewCount, card?.attempt, card?.opening?.run]);
+  const [focusAvailability, setFocusAvailability] = useState(null);
+  useEffect(() => {
+    if (!focus?.request || studyCovered) return;
+    const request = focus.request;
+    return visibleRead(async signal => {
+      try {
+        const availability = await readView("study/opening-focus/availability", signal);
+        if (!signal.aborted && availability?.request === request) setFocusAvailability(availability);
+      } catch { /* Keep the focus controls usable when availability is unknown. */ }
+    }, 0, { refreshOnReturn: true });
+  }, [focus?.request, studyCovered, focusNewCount, card?.attempt, card?.opening?.run]);
+  const focusName = focus?.request && focus.request === openingFocusSelection?.focusRequest
+    ? openingFocusSelection.name : null;
+  const scopeUnseen = focusAvailability?.request === focus?.request ? focusAvailability?.unseen : null;
+  async function stopOpeningFocus() {
+    if (!focus || stoppingFocus) return;
+    setStoppingFocus(true);
+    setFocusError(null);
+    try {
+      const receipt = await api("study/opening-focus", { action: "stop", request: focus.request, dataset: focus.dataset },
+        AbortSignal.timeout(3000), { requireJson: true });
+      if (receipt?.request !== focus.request || receipt.active !== false) {
+        throw new Error("Could not confirm the end of focused study.");
+      }
+      setFocus(current => current?.request === focus.request ? null : current);
+      invalidateCounts.current?.();
+      onOpeningFocusStop?.();
+    } catch (problem) {
+      setFocusError(problem.message);
+    } finally {
+      setStoppingFocus(false);
+    }
+  }
   const [loaded, setLoaded] = useState(false);
   const [emptyResult, setEmptyResult] = useState(null);
   useLayoutEffect(() => {
@@ -1081,14 +1129,23 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
       {!tacticBacklog && <div className="study-queue-summary">
-        {confirmedCounts && <span>
+        {!focus && confirmedCounts && <span>
           <span aria-current={summaryBucket === "new" || undefined}>{formatStudyCount(confirmedCounts.new)} new</span>
           {" · "}
           <span aria-current={summaryBucket === "reviews" || undefined}>{formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>
           {confirmedCounts.immediate ? <>{" · "}<span aria-current={summaryBucket === "immediate" || undefined}>{formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due</span></> : null}
         </span>}
-        {!editedReturn.current && <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset}
-          ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
+        {focus && <div>
+          <strong>{focusName ? `Learning new moves from ${focusName}` : "Focused opening study"}</strong>
+          <button onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</button>
+          {focusError && <p role="alert">{focusError}</p>}
+          {focus.paused && <p>New opening moves are paused in Settings.</p>}
+          {!focus.paused && !focus.remaining_slots && scopeUnseen !== false &&
+            <p>Today’s new-opening allowance is used. Add a slot to continue.</p>}
+        </div>}
+        {!editedReturn.current && <StudyAddNew day={focus?.day ?? counts?.latest.day} dataset={focus?.dataset ?? counts?.latest.dataset}
+          ready={Boolean(focus ?? freshCounts)} refreshCounts={invalidateCounts} focusRequest={focus?.request}
+          needsSlot={Boolean(focus && !focus.paused && !focus.remaining_slots && scopeUnseen !== false)} />}
         {onMarkedCards && <button disabled={pending || overlayOpen || !recoveryDataset}
           onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</button>}
       </div>}
@@ -1160,9 +1217,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {error && <div className="error" role={error.code === "study_preparing" ? "status" : "alert"}>{error.message} {retryControl}</div>}
     {!loaded && !error && <p role="status">{pending ? "Checking for study cards…" : "Loading Study…"}</p>}
     {loaded && !card && !error && <div className="study-action">
-      <p role="status">{pending ? "Checking for study cards…" : counts?.latest.preparing
+      <p role="status">{pending ? "Checking for study cards…" : focus && scopeUnseen === false
+        ? "You’ve learned the available moves in this selection." : counts?.latest.preparing
         ? "Preparing today’s study cards…" : emptyResult?.dataset === recoveryDataset
-          ? tacticBacklog ? "No due or new puzzles are ready in this backlog." : "No study cards are ready now."
+          ? tacticBacklog ? "No due or new puzzles are ready in this backlog."
+            : focus ? scopeUnseen === false ? "You’ve learned the available moves in this selection." : "No new moves from this selection are ready now."
+            : "No study cards are ready now."
           : "Check whether study cards are ready."}</p>
       <div className="controls">
         <button onClick={() => next()} disabled={pending || Boolean(staleDataset)}>Check again</button>

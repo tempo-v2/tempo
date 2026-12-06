@@ -16,6 +16,39 @@ pub(crate) fn next(
     }
 }
 
+pub(crate) fn opening_focus(
+    writer: Writer,
+) -> Command<daily_store::focus::Command, daily_store::focus::Delivery> {
+    Command {
+        writer,
+        apply: |db, input| daily_store::focus::apply(db, input, chrono::Utc::now().timestamp()),
+    }
+}
+
+pub(crate) fn opening_focus_status(database: PathBuf) -> Query<(), daily_store::focus::Status> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningStudyFocus,
+        read: |db, ()| {
+            let tx = db.transaction()?;
+            daily_store::focus::status(&tx, chrono::Utc::now().timestamp())
+        },
+    }
+}
+
+pub(crate) fn opening_focus_unseen(
+    database: PathBuf,
+) -> Query<(), Option<daily_store::focus::Availability>> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningStudyFocusAvailability,
+        read: |db, ()| {
+            let tx = db.transaction()?;
+            daily_store::focus::unseen(&tx, chrono::Utc::now().timestamp())
+        },
+    }
+}
+
 pub(crate) fn answer(writer: Writer) -> Command<AnswerIntentV1, AcceptedView> {
     Command {
         writer,

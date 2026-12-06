@@ -2,7 +2,7 @@
 use crate::{
     ApiError, application::App, catalog, chess, drill_routes as route, drill_signals, optional_read,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRef, FromRequest, Request, State},
@@ -111,6 +111,7 @@ struct StartRequest {
     color: String,
     repertoire_id: Option<String>,
     repertoire_ids: Option<Vec<String>>,
+    line: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +142,7 @@ struct Start {
     session_id: String,
     scope: Scope,
     color: String,
+    line: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -369,6 +371,10 @@ impl Session {
         } else {
             ""
         };
+        if self.source.line.is_some() {
+            self.preparing = None;
+            return self.prepare_page(read);
+        }
         self.preparing = match prior.as_ref().filter(|_| !rotate) {
             Some(repertoire) => Some(Search {
                 repertoire: repertoire.clone(),
@@ -398,6 +404,15 @@ impl Session {
     fn prepare_page(&mut self, read: &Read<'_>) -> Result<()> {
         self.view.playback = None;
         self.root = None;
+        if let Some(line) = &self.source.line {
+            let repertoire = self
+                .source
+                .scope
+                .0
+                .first()
+                .context("Missing exact line repertoire")?;
+            self.root = route::exact_root(read.db, repertoire, &self.source.color, line)?;
+        }
         if let Some(mut search) = self.preparing.take() {
             match route::root_page(
                 read.db,
@@ -495,6 +510,7 @@ impl Session {
         }
         self.view.playback = None;
         if let Action::Filter(scope) = &action {
+            ensure!(self.source.line.is_none(), Conflict::Revision);
             self.source.scope = scope.clone();
             self.reset(read, None, false)?;
         } else if action == Action::Continue && self.preparing.is_some() {
@@ -587,10 +603,20 @@ async fn start(
     let ids = input
         .repertoire_ids
         .unwrap_or_else(|| input.repertoire_id.into_iter().collect());
+    if input
+        .line
+        .as_ref()
+        .is_some_and(|line| ids.len() != 1 || line.is_empty() || line.len() > 128)
+    {
+        return Err(ApiError(anyhow::anyhow!(
+            "Send an addressed line and one repertoire"
+        )));
+    }
     let source = Start {
         session_id: input.session_id,
         color: input.color,
         scope: Scope::new(ids).map_err(ApiError)?,
+        line: input.line,
     };
     let slot = service.slot(&source.session_id, true).map_err(ApiError)?;
     admission
@@ -607,7 +633,8 @@ async fn start(
                 if let Some(existing) = saved.as_mut() {
                     ensure!(
                         existing.initial_scope == source.scope
-                            && existing.source.color == source.color,
+                            && existing.source.color == source.color
+                            && existing.source.line == source.line,
                         Conflict::Revision
                     );
                     if let Some(root) = &existing.root {
@@ -724,6 +751,100 @@ async fn stop(
 mod tests {
     use super::*;
     use drill_signals::Signal;
+    #[tokio::test]
+    async fn selected_line_recalls_its_own_branch_without_writing_learning() -> Result<()> {
+        use serde_json::{Value, json};
+        let _drill = HTTP_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("selected-line.sqlite3");
+        let conn = crate::db::Database::init(&database)?;
+        let book = catalog::save_opening(
+            &conn,
+            &serde_json::from_value(json!({
+                "name":"Other line","color":"white","route":{"fen":"",
+                    "moves":["e2e4","e7e5","g1f3","b8c6","f1c4","g8f6","d2d3"]}
+            }))?,
+            None,
+        )?;
+        let line = catalog::save_opening(
+            &conn,
+            &serde_json::from_value(json!({
+                "name":"Giuoco Piano","color":"white","route":{"fen":"",
+                    "moves":["e2e4","e7e5","g1f3","b8c6","f1c4","f8c5","c2c3"]}
+            }))?,
+            Some(&book),
+        )?;
+        conn.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM active_cards WHERE kind='opening'",
+            [],
+        )?;
+        let writer = crate::writer::Writer::start(conn, None)?;
+        let app = Arc::new(crate::Runtime::new(database.clone(), writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let root = directory.path().to_owned();
+        let server =
+            tokio::spawn(async move { axum::serve(listener, crate::router(&root, 0, app)).await });
+        let client = reqwest::Client::new();
+        let post = |command: &'static str, body: Value| {
+            let client = &client;
+            let url = format!("{origin}/api/drill/{command}");
+            async move {
+                Ok::<Value, anyhow::Error>(
+                    client
+                        .post(url)
+                        .json(&body)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?,
+                )
+            }
+        };
+        let run = async {
+            let mut view = post(
+                "start",
+                json!({
+                    "session_id":"f0000000000000000000000000000000","color":"white",
+                    "repertoire_ids":[book],"line":line
+                }),
+            )
+            .await?;
+            for (ply, expected) in [
+                ("e2e4", "e7e5"),
+                ("g1f3", "b8c6"),
+                ("f1c4", "f8c5"),
+                ("c2c3", "c2c3"),
+            ] {
+                view = post(
+                    "move",
+                    json!({
+                        "session_id":view["session_id"],"incarnation":view["incarnation"],
+                        "revision":view["revision"],"uci":ply
+                    }),
+                )
+                .await?;
+                assert_eq!(view["last_move"], expected);
+            }
+            assert_eq!(view["status"], "complete");
+            let read = crate::db::Database::read(&database)?;
+            let changed: i64 = read.query_row(
+                "SELECT count(*) FROM learning WHERE last_at<>1 OR due_at<>2",
+                [],
+                |r| r.get(0),
+            )?;
+            let attempts: i64 =
+                read.query_row("SELECT count(*) FROM attempts", [], |r| r.get(0))?;
+            assert_eq!((changed, attempts), (0, 0));
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        writer.close();
+        run
+    }
+
     #[tokio::test]
     async fn color_drill_rotates_and_replays_filters_at_the_introduction_boundary() -> Result<()> {
         use serde_json::{Value, json};
@@ -932,6 +1053,7 @@ mod tests {
         let src = Start {
             session_id: "test".into(),
             scope: Scope::new(vec![])?,
+            line: None,
             color: "white".into(),
         };
         let mut s = Session::new(&read, src, "test".into())?;
@@ -1009,6 +1131,7 @@ mod tests {
                     let start = Start {
                         color: "white".into(),
                         scope: Scope::new(vec![rep.clone()])?,
+                        line: None,
                         session_id: "test".into(),
                     };
                     let mut session = Session::new(&read, start, "test".into())?;
@@ -1080,6 +1203,7 @@ mod tests {
         };
         let start = Start {
             scope: Scope::new(vec![repertoire.clone()])?,
+            line: None,
             color: "white".into(),
             session_id: "test".into(),
         };

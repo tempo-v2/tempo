@@ -1,6 +1,7 @@
 //! Persisted daily membership. The serving reader only sees prepared work.
 
 pub(crate) mod add_new;
+pub(crate) mod focus;
 pub(crate) mod forecast;
 pub(crate) mod opening_pass;
 pub(crate) mod order;
@@ -909,6 +910,7 @@ fn authored_rows(
 
 struct Openings<T = Authored> {
     authored: T,
+    focus: Option<(focus::Scope, Vec<focus::FocusCard>)>,
     available: HashMap<String, i64>,
     priority_available: HashMap<String, i64>,
     lifecycles: HashMap<String, i64>,
@@ -924,6 +926,7 @@ impl Openings<AuthoredRows> {
     fn compile(self, stop: impl Fn() -> bool) -> Result<Openings> {
         Ok(Openings {
             authored: self.authored.compile(stop)?,
+            focus: self.focus,
             available: self.available,
             priority_available: self.priority_available,
             lifecycles: self.lifecycles,
@@ -943,6 +946,21 @@ fn openings(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings> {
 }
 
 fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<AuthoredRows>> {
+    let focus = focus::scope(db, &day.key)?
+        .map(|scope| {
+            let cards = scope.cards(db)?;
+            Ok::<_, anyhow::Error>((scope, cards))
+        })
+        .transpose()?;
+    let focused: HashSet<_> = focus
+        .iter()
+        .flat_map(|(_, cards)| {
+            cards
+                .iter()
+                .filter(|entry| entry.teachable)
+                .map(|entry| entry.card.as_str())
+        })
+        .collect();
     let authored = authored_rows(db, day, clock, Projection::Prerequisites)?;
     let mut available = HashMap::new();
     let mut priority_available = HashMap::new();
@@ -989,7 +1007,7 @@ fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<Au
         }
         if eligible && schedule <= day.high_water && !learned && !reserved && !committed && !active
         {
-            if availability <= day.high_water {
+            if availability <= day.high_water || focused.contains(card.as_str()) {
                 available.insert(card.clone(), availability);
             }
             if clock.priority != 0 {
@@ -1003,6 +1021,7 @@ fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<Au
         .saturating_sub(charged(db, day, "opening")?);
     Ok(Openings {
         authored,
+        focus,
         available,
         priority_available,
         lifecycles,
@@ -1113,29 +1132,68 @@ impl Openings {
         prefix: &[crate::opening_priority::Proof],
         expired: impl Fn() -> bool,
     ) -> Option<Draft> {
-        let priority_ids: HashSet<_> = prefix.iter().map(|proof| proof.card.as_str()).collect();
-        let mut candidates: Vec<_> = prefix
-            .iter()
-            .map(|proof| Candidate {
+        let mut candidates = Vec::new();
+        if let Some((scope, cards)) = &self.focus {
+            let mut preceding = Vec::new();
+            let members: HashSet<_> = cards.iter().map(|entry| &entry.card).collect();
+            for entry in cards {
+                let card = &entry.card;
+                if expired() {
+                    return None;
+                }
+                if entry.teachable && self.available.contains_key(card) {
+                    let prerequisites = if scope.line.is_some() {
+                        Prerequisites::Routes(vec![preceding.clone()])
+                    } else {
+                        match self.authored.projection.prerequisites.get(card).cloned() {
+                            Some(Prerequisites::Routes(mut routes)) => {
+                                routes.retain(|parents| {
+                                    parents.iter().all(|parent| {
+                                        members.contains(parent) || self.introduced.contains(parent)
+                                    })
+                                });
+                                Prerequisites::Routes(routes)
+                            }
+                            Some(other) => other,
+                            None => Prerequisites::Unknown,
+                        }
+                    };
+                    candidates.push(Candidate {
+                        card: card.clone(),
+                        prerequisites,
+                    });
+                }
+                if scope.line.is_some() && !self.introduced.contains(card) {
+                    if !entry.teachable
+                        || !self.available.contains_key(card) && !self.pinned.contains(card)
+                    {
+                        break;
+                    }
+                    preceding.push(card.clone());
+                }
+            }
+        } else {
+            let priority_ids: HashSet<_> = prefix.iter().map(|proof| proof.card.as_str()).collect();
+            candidates.extend(prefix.iter().map(|proof| Candidate {
                 card: proof.card.clone(),
                 prerequisites: Prerequisites::Routes(vec![proof.parents.clone()]),
-            })
-            .collect();
-        for card in ordered {
-            if expired() {
-                return None;
-            }
-            if self.available.contains_key(card) && !priority_ids.contains(card.as_str()) {
-                candidates.push(Candidate {
-                    card: card.clone(),
-                    prerequisites: self
-                        .authored
-                        .projection
-                        .prerequisites
-                        .get(card)
-                        .cloned()
-                        .unwrap_or(Prerequisites::Unknown),
-                });
+            }));
+            for card in ordered {
+                if expired() {
+                    return None;
+                }
+                if self.available.contains_key(card) && !priority_ids.contains(card.as_str()) {
+                    candidates.push(Candidate {
+                        card: card.clone(),
+                        prerequisites: self
+                            .authored
+                            .projection
+                            .prerequisites
+                            .get(card)
+                            .cloned()
+                            .unwrap_or(Prerequisites::Unknown),
+                    });
+                }
             }
         }
         let selected = daily_plan::pick_until(
@@ -1707,7 +1765,7 @@ fn turn_controlled(
         })?;
         return Ok(true);
     }
-    if matches!(lane, Lane::Openings) && clock.priority != 0 {
+    if matches!(lane, Lane::Openings) && clock.priority != 0 && focus::scope(&tx, &key)?.is_none() {
         return priority::turn(&read, tx, preparation, day, clock, priority, read_deadline);
     }
     if matches!(lane, Lane::Openings) && !day.openings_ready(&clock) {
@@ -3092,6 +3150,98 @@ mod tests {
             add_new::status(&readback, &format!("{:032x}", 1))?,
             add_new::Reply::Added { added: 5 }
         ));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn focused_line_uses_ordinary_intake_and_preserves_competing_moves() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("focused.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+        let save = |name: &str, moves: &[&str], repertoire: Option<&str>| {
+            let input = serde_json::from_value(json!({
+                "name":name,"color":"white","route":{"fen":"","moves":moves}
+            }))?;
+            crate::catalog::save_opening(&db, &input, repertoire)
+        };
+        let book = save(
+            "Italian",
+            &["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3"],
+            None,
+        )?;
+        let line = save(
+            "Giuoco Piano",
+            &["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3"],
+            Some(&book),
+        )?;
+        save("London", &["d2d4", "d7d5", "c1f4"], None)?;
+        db.execute(
+            r#"INSERT INTO learning SELECT id,3,5,?1,?2 FROM cards
+             WHERE answers IN ('["e2e4"]','["g1f3"]','["f1c4"]')"#,
+            (now - 86400, now + 86400),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let request = "00000000000000000000000000000100";
+        let start = || {
+            serde_json::from_value(json!({
+                "action":"start", "dataset":dataset,"request":request,"day":today,"expected":0,
+                "repertoire":book,"line":line,"color":"white"
+            }))
+        };
+        focus::apply(&mut db, start()?, now)?;
+        focus::apply(&mut db, start()?, now)?;
+        let persisted = serde_json::to_value(focus::current(&db, now)?.unwrap())?;
+        assert_eq!(persisted["remaining_slots"], 0);
+        assert_eq!(
+            serde_json::to_value(focus::unseen(&db, now)?)?["unseen"],
+            true
+        );
+        let writer = Writer::start(db, None)?;
+        let mut pass = None;
+        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Openings, &mut pass))?;
+        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Order, &mut pass))?;
+        writer
+            .foreground(move |db| {
+                assert!(open_study(db)?.is_none());
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, i64>(0))?,
+                    3
+                );
+                Ok(())
+            })
+            .await?;
+        let addition = serde_json::from_value(json!({
+            "dataset":dataset,"day":today,"request":"00000000000000000000000000000200",
+            "kind":"opening","quantity":1,"opening_focus":request
+        }))?;
+        writer
+            .foreground(move |db| {
+                add_new::submit(db, addition, now)?;
+                Ok(())
+            })
+            .await?;
+        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::AddNew, &mut pass))?;
+        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Order, &mut pass))?;
+        writer.foreground(move |db| {
+            let offer = open_study(db)?.expect("one focused opening");
+            let view = serde_json::to_value(&offer)?;
+            assert_eq!(introduction(&view), "c2c3");
+            let accepted = opening_action(db, &view, json!({"kind":"play","movement":"c2c3"}))?;
+            assert_eq!(accepted["opening"]["rating"], "Good");
+            opening_action(db, &accepted, json!({"kind":"advance"}))?;
+            let moves = db.prepare(
+                "SELECT answers FROM cards JOIN learning ON learning.card_id=cards.id ORDER BY answers",
+            )?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(moves, [r#"["c2c3"]"#, r#"["e2e4"]"#, r#"["f1c4"]"#, r#"["g1f3"]"#]);
+            assert_eq!(charged(db, &day(db, &today)?.unwrap(), "opening")?, 1);
+            Ok(())
+        }).await?;
+        writer.close();
         Ok(())
     }
 

@@ -128,6 +128,8 @@ case "${1:-develop}" in
     check_boundary preview_tests::repertoire_page_rejects_another_dataset_without_returning_choices
     check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
+    check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
+    check_boundary daily_store::tests::focused_line_uses_ordinary_intake_and_preserves_competing_moves
     check_boundary drill::tests::color_drill_rotates_and_replays_filters_at_the_introduction_boundary
     check_boundary preview_tests::drill_commands_share_ingress_deadline_and_fence_session_replacement
     check_boundary drill::tests::replay_preserves_branch_and_consumes_zero_learning_or_queue_work

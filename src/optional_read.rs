@@ -62,6 +62,8 @@ pub enum Reader {
     OpeningMissPreview,
     OpeningMissReceipt,
     OpeningPriorityStatus,
+    OpeningStudyFocus,
+    OpeningStudyFocusAvailability,
     StudyAddition,
     BookMissStatus,
     BookMissSettings,

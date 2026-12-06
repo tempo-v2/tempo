@@ -30,6 +30,7 @@ pub struct Command {
     day: String,
     kind: Kind,
     quantity: u32,
+    opening_focus: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -85,12 +86,13 @@ pub fn submit(db: &mut Connection, command: Command, now: i64) -> Result<Reply> 
     }
     if let Some(existing) = tx
         .query_row(
-            "SELECT day,kind,quantity,outcome,added FROM study_add_new WHERE request=?1",
+            "SELECT day,kind,quantity,outcome,added,opening_focus FROM study_add_new WHERE request=?1",
             [&command.request],
             |row| {
                 let matches = row.get::<_, String>(0)? == command.day
                     && row.get::<_, String>(1)? == command.kind.name()
-                    && row.get::<_, u32>(2)? == command.quantity;
+                    && row.get::<_, u32>(2)? == command.quantity
+                    && row.get::<_, Option<String>>(5)? == command.opening_focus;
                 if matches {
                     receipt(row, 3)
                 } else {
@@ -105,19 +107,33 @@ pub fn submit(db: &mut Connection, command: Command, now: i64) -> Result<Reply> 
     if day_at(now)? != command.day {
         return Ok(Reply::Expired);
     }
+    if let Some(focus) = &command.opening_focus
+        && (command.kind.name() != "opening"
+            || !valid_request(focus)
+            || !super::focus::owns_request(&tx, &command.day, focus)?)
+    {
+        return Ok(Reply::Conflict);
+    }
+    if command.opening_focus.is_none()
+        && command.kind.name() == "opening"
+        && super::focus::scope(&tx, &command.day)?.is_some()
+    {
+        return Ok(Reply::Conflict);
+    }
     let pending: usize = tx.query_row(
         "SELECT count(*) FROM (SELECT 1 FROM study_add_new WHERE day=?1 AND outcome IS NULL LIMIT ?2)",
         (&command.day, PENDING_LIMIT), |row| row.get(0),
     )?;
     ensure!(pending < PENDING_LIMIT, crate::writer::Unavailable);
     tx.execute(
-        "INSERT INTO study_add_new(request,day,kind,quantity,expires) VALUES(?1,?2,?3,?4,?5)",
+        "INSERT INTO study_add_new(request,day,kind,quantity,expires,opening_focus) VALUES(?1,?2,?3,?4,?5,?6)",
         (
             command.request,
             command.day,
             command.kind.name(),
             command.quantity,
             now + REQUEST_LIFETIME,
+            command.opening_focus,
         ),
     )?;
     tx.commit()?;
@@ -130,6 +146,7 @@ struct Pending {
     kind: String,
     quantity: u32,
     expires: i64,
+    opening_focus: Option<String>,
 }
 
 fn finish(db: &Connection, request: &str, outcome: &str, added: Option<usize>) -> Result<()> {
@@ -148,7 +165,7 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
     let tx = db.unchecked_transaction()?;
     let Some(request) = tx
         .query_row(
-            "SELECT request,day,kind,quantity,expires FROM study_add_new
+            "SELECT request,day,kind,quantity,expires,opening_focus FROM study_add_new
          WHERE outcome IS NULL ORDER BY day,expires,rowid LIMIT 1",
             [],
             |row| {
@@ -158,6 +175,7 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
                     kind: row.get(2)?,
                     quantity: row.get(3)?,
                     expires: row.get(4)?,
+                    opening_focus: row.get(5)?,
                 })
             },
         )
@@ -184,6 +202,15 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
     let clock = clock(&tx)?;
     if clock.current_day.as_ref() != Some(&today) {
         return Ok(false);
+    }
+    if let Some(focus) = &request.opening_focus
+        && !super::focus::owns_request(&tx, &request.day, focus)?
+    {
+        tx.commit()?;
+        preparation.write(deadline, move |db| {
+            finish(db, &request.request, "unavailable", None)
+        })?;
+        return Ok(true);
     }
     let opening = request.kind == "opening";
     if day.intake_held || opening && day.opening_paused {

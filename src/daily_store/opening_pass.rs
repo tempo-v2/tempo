@@ -20,6 +20,8 @@ pub(crate) struct Pass {
     pub route: chess::Route,
     pub members: Vec<Member>,
     pub balances: Vec<Option<i64>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exhausted_focus_repeat: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +123,7 @@ fn planner_parents(
 pub(super) fn prepare(
     db: &Connection,
     day: &Day,
+    focus: Option<&super::focus::Scope>,
     entries: &mut [Entry],
     selected: i64,
     remaining: &mut usize,
@@ -158,6 +161,7 @@ pub(super) fn prepare(
             entries,
             &ranks,
             &anchors,
+            focus,
             &repertoire,
             &color,
             selected,
@@ -169,6 +173,10 @@ pub(super) fn prepare(
             entries[index].opening_pass = Some(pass.data);
         }
     }
+    ensure!(
+        focus.is_none() || entries.iter().all(|entry| entry.opening_pass.is_some()),
+        Preparing
+    );
     Ok(())
 }
 
@@ -178,12 +186,42 @@ struct Candidate {
     line: String,
 }
 
+/// A lead-in can be introduced only if an active line authors this exact
+/// canonical prefix at the learner occurrence.
+pub(super) fn authored_prefix(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    route: &chess::Route,
+    ply: usize,
+) -> Result<bool> {
+    let mut lower = serde_json::to_string(&route.moves[..=ply])?;
+    lower.pop();
+    let upper = format!("{lower}~");
+    let mut query = db.prepare_cached(
+        "SELECT EXISTS(
+            SELECT 1 FROM opening_catalog_head h
+            CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+                ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+            CROSS JOIN openings o ON o.id=m.line
+            WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
+              AND m.drill_path>=?4 AND m.drill_path<?5 AND o.start_at<=?6
+        )",
+    )?;
+    Ok(
+        query.query_row((repertoire, color, &route.fen, lower, upper, ply), |row| {
+            row.get(0)
+        })?,
+    )
+}
+
 fn prepare_scope(
     db: &Connection,
     day: &Day,
     entries: &[Entry],
     ranks: &HashMap<String, usize>,
     anchors: &[usize],
+    focus: Option<&super::focus::Scope>,
     repertoire: &str,
     color: &str,
     selected: i64,
@@ -197,9 +235,13 @@ fn prepare_scope(
          CROSS JOIN opening_catalog_line m ON
              (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          CROSS JOIN openings o ON o.id=m.line
-         WHERE (h.repertoire,h.color)=(?1,?2)",
+         WHERE (h.repertoire,h.color)=(?1,?2) AND (?3 IS NULL OR m.line=?3)",
     )?;
-    let mut rows = stmt.query((repertoire, color))?;
+    let mut rows = stmt.query((
+        repertoire,
+        color,
+        focus.and_then(|scope| scope.line.as_deref()),
+    ))?;
     // Read only route metadata from the scope cursor. The addressed projection
     // below uses the remaining budget after processing each preceding route.
     let mut load_route = db.prepare_cached(
@@ -213,16 +255,6 @@ fn prepare_scope(
              CASE WHEN octet_length(c.answers)<=?4 THEN c.answers END
          FROM active_opening_position c
          WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
-    )?;
-    let mut authored_prefix = db.prepare_cached(
-        "SELECT EXISTS(
-            SELECT 1 FROM opening_catalog_head h
-            CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
-                ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-            CROSS JOIN openings o ON o.id=m.line
-            WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
-              AND m.drill_path>=?4 AND m.drill_path<?5 AND o.start_at<=?6
-        )",
     )?;
     while let Some(row) = rows.next()? {
         ensure!(Instant::now() < deadline, Preparing);
@@ -267,15 +299,7 @@ fn prepare_scope(
                 let authored = if ply >= start_at {
                     true
                 } else {
-                    // Match complete canonical move tokens from the same root.
-                    // A matching position reached by another path is insufficient.
-                    let mut lower = serde_json::to_string(&route.moves[..=ply])?;
-                    lower.pop();
-                    let upper = format!("{lower}~");
-                    authored_prefix.query_row(
-                        (repertoire, color, &route.fen, &lower, &upper, ply),
-                        |row| row.get::<_, bool>(0),
-                    )?
+                    authored_prefix(db, repertoire, color, &route, ply)?
                 };
                 if authored && seen.insert(card.clone()) {
                     occurrences.push((ply, card, learned));
@@ -294,7 +318,11 @@ fn prepare_scope(
         let work = occurrences
             .into_iter()
             .map(|(ply, card, learned)| {
-                let eligible = eligible(db, day, &card, ply, introductions)?;
+                let eligible = eligible(db, day, &card, ply, introductions)?.filter(|work| {
+                    focus.is_none()
+                        || work.member.introduction
+                        || work.member.pending_after.is_some()
+                });
                 let parents = if eligible
                     .as_ref()
                     .is_some_and(|work| work.waiting > 0 && work.member.pending_after.is_none())
@@ -317,7 +345,8 @@ fn prepare_scope(
             let selected = selected.saturating_add(index as i64);
             // Queue can shorten spacing for a lone exhausted anchor. It keeps
             // that selection as one card rather than extending the exception.
-            if anchor.pending_after.is_some_and(|after| after > selected) {
+            let exhausted_repeat = anchor.pending_after.is_some_and(|after| after > selected);
+            if exhausted_repeat && focus.is_none() {
                 continue;
             }
             let mut introduced: HashSet<_> = learned_context.iter().collect();
@@ -333,16 +362,20 @@ fn prepare_scope(
                 }
                 if let Some(work) = work
                     && (work.member.anchor(anchor)
-                        || work.member.pending_after.map_or_else(
-                            || work.waiting == 0 || parents.iter().all(|p| introduced.contains(p)),
-                            |after| after <= selected.saturating_add(members.len() as i64),
-                        ))
+                        || !exhausted_repeat
+                            && work.member.pending_after.map_or_else(
+                                || {
+                                    work.waiting == 0
+                                        || parents.iter().all(|p| introduced.contains(p))
+                                },
+                                |after| after <= selected.saturating_add(members.len() as i64),
+                            ))
                 {
                     introduced.insert(card);
                     members.push(work.member.clone());
                 }
             }
-            if members.len() < 2 || !members.iter().any(|m| m.anchor(anchor)) {
+            if (focus.is_none() && members.len() < 2) || !members.iter().any(|m| m.anchor(anchor)) {
                 continue;
             }
             let mut priority: Vec<_> = members
@@ -359,13 +392,18 @@ fn prepare_scope(
                 route
                     .moves
                     .truncate(members.last().expect("grouped targets").ply + 1);
-                let balances = projected_balances(&day.key, anchor, &members);
+                let balances = if focus.is_some() {
+                    vec![None; members.len()]
+                } else {
+                    projected_balances(&day.key, anchor, &members)
+                };
                 let data = serde_json::to_string(&Pass {
                     line: line.clone(),
                     version: version.clone(),
                     route,
                     members,
                     balances,
+                    exhausted_focus_repeat: exhausted_repeat,
                 })?;
                 if let Some(old) = best.get(&index) {
                     *remaining += old.data.len();

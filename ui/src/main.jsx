@@ -4,6 +4,7 @@ import "@tempo-v2/core-components/styles.css";
 import "./style.css";
 import { Study } from "./study.jsx";
 import { Drill } from "./drill.jsx";
+import { api, readView } from "./api.js";
 import { StudyOpeningEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
@@ -64,6 +65,58 @@ function App({ privateAccess }) {
   const [marked, setMarked] = useState(null);
   const [openingEdited, setOpeningEdited] = useState(null);
   const [openingTab,setOpeningTab] = useState("Browse");
+  const [openingStudy, setOpeningStudy] = useState(null);
+  const [openingStudyMode, setOpeningStudyMode] = useState(null);
+  const [openingStudyError, setOpeningStudyError] = useState(null);
+  const openingStudyCommand = useRef(null);
+  const openingStudyDelivery = useRef(null);
+
+  async function startOpeningIntroductions() {
+    if (!openingStudy || openingStudyDelivery.current) return;
+    const { dataset, repertoire, color, line } = openingStudy;
+    const journal = "tempo.opening-focus:" + dataset;
+    const sameScope = value => value?.dataset === dataset && value.repertoire === repertoire &&
+      value.color === color && value.line === line;
+    const delivery = new AbortController();
+    openingStudyDelivery.current = delivery;
+    setOpeningStudyMode("starting");
+    setOpeningStudyError(null);
+    try {
+      let intent = JSON.parse(sessionStorage.getItem(journal));
+      if (intent && !sameScope(intent)) {
+        throw new Error("Return to the previous opening to confirm its Study request.");
+      }
+      if (!intent) {
+        const previous = await readView("study/opening-focus", AbortSignal.timeout(3000));
+        intent = { action: "start", request: crypto.randomUUID().replaceAll("-", ""),
+          dataset, repertoire, color, line, expected: previous.revision, day: previous.day };
+        sessionStorage.setItem(journal, JSON.stringify(intent));
+      }
+      openingStudyCommand.current = intent;
+      const receipt = await api("study/opening-focus", intent, AbortSignal.timeout(3000), { requireJson: true });
+      if (receipt?.request !== intent.request || typeof receipt.active !== "boolean") {
+        throw new Error("Could not confirm focused study.");
+      }
+      sessionStorage.removeItem(journal);
+      if (openingStudyCommand.current !== intent) return;
+      openingStudyCommand.current = null;
+      if (receipt.active) {
+        setOpeningStudy(current => current && { ...current, focusRequest: receipt.request });
+        setPage("Study");
+      }
+      else setOpeningStudyError("The selected Study scope changed. Choose Learn new moves again.");
+    } catch (problem) {
+      if (problem.status >= 400 && problem.status < 500 && problem.status !== 408) {
+        sessionStorage.removeItem(journal);
+      }
+      setOpeningStudyError(problem.message);
+    } finally {
+      if (openingStudyDelivery.current === delivery) {
+        openingStudyDelivery.current = null;
+        setOpeningStudyMode(null);
+      }
+    }
+  }
   const [captureOpener, setCaptureOpener] = useState(null);
   const [captured, setCaptured] = useState(null);
   const [libraryJump, setLibraryJump] = useState(null);
@@ -209,11 +262,25 @@ function App({ privateAccess }) {
       <span aria-hidden="true">☰</span>
     </button>
     <nav id="main-navigation" className={navigationOpen ? "navigation-open" : undefined} aria-label="Main navigation">
-      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); setPage(tab); setOpeningSettings(false); if (tab === "Openings")
+      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); openingStudyCommand.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyMode(null); if (tab === "Openings")
         setOpeningTab("Browse"); setCreateOpening(false); setOpeningEdit(null); setMarked(null); setOpeningEdited(null); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
     <main>
+      {page === "Opening study" && openingStudy && (openingStudyMode === "recall"
+        ? <Drill opening={openingStudy} onExit={() => setOpeningStudyMode(null)}
+          playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />
+        : <section>
+          <h1>{openingStudy.name}</h1>
+          <button onClick={() => setPage("Openings")} disabled={openingStudyMode === "starting"}>Back to Library</button>
+          {openingStudyError && <p role="alert">{openingStudyError}</p>}
+          <div className="controls">
+            <button disabled={openingStudyMode === "starting"} onClick={() => setOpeningStudyMode("recall")}>Recall learned moves</button>
+            <button className="primary" disabled={openingStudyMode === "starting"} onClick={startOpeningIntroductions}>
+              {openingStudyMode === "starting" ? "Preparing study…" : "Learn new moves"}
+            </button>
+          </div>
+        </section>)}
       {page === "Drill" && <Drill overlayOpen={Boolean(captureOpener)} playbackDelayMs={openingPlayback.delay} />}
       {page === "Study" && openingEdit?.kind === "opening" && <StudyOpeningEditor target={openingEdit} sounds={sounds}
         onCancel={() => setOpeningEdit(null)}
@@ -232,6 +299,7 @@ function App({ privateAccess }) {
         onDeleteOpening={detail => editCard({ ...detail.target, dataset: marked, kind: "delete_opening", title: detail.title })} />}
       {page === "Study" && !openingEdit && !marked && <Study key={openingEdited ? "edited-return" : "study"}
         onOpenGame={openGame} onEditCard={editCard} onMarkedCards={setMarked} openingEdited={openingEdited}
+        openingFocusSelection={openingStudy} onOpeningFocusStop={openingStudy ? () => setPage("Opening study") : undefined}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         showLichessAnalysis={!privateAccess}
         onAddOpening={() => addOpening(null)}
@@ -247,6 +315,13 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
+        onStudyOpening={opening => {
+          openingStudyCommand.current = null;
+          setOpeningStudy(opening);
+          setOpeningStudyMode(null);
+          setOpeningStudyError(null);
+          setPage("Opening study");
+        }}
         onContinuationDraft={isContinuationDraft(draft) ? parkDraft : undefined}
         onDiscardContinuation={expected => updateParkedContinuation(expected, () => null)}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}

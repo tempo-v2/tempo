@@ -6,9 +6,11 @@ import { ExerciseLayout } from "./exercise_layout.jsx";
 import { useRepertoirePages } from "./repertoire_pages.js";
 import { openingPause } from "./opening_playback.js";
 
-export function Drill({ overlayOpen, playbackDelayMs }) {
+export function Drill({ overlayOpen, playbackDelayMs, opening, onExit }) {
   const [color, choose] = useState(null);
-  return color ? <Session color={color} stop={() => choose(null)} overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
+  const practiceColor = opening?.color ?? color;
+  return practiceColor ? <Session color={practiceColor} opening={opening} stop={onExit ?? (() => choose(null))}
+    overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
     : <section><h1>Drill</h1><div className="controls">
       <button onClick={() => choose("white")}>White</button>
       <button onClick={() => choose("black")}>Black</button>
@@ -74,10 +76,10 @@ function drillPlayback(view, operation, body, issued) {
     playback.moves[0] === body.uci && playback.moves.length <= 2 ? playback : null;
 }
 
-function Session({ color, stop, overlayOpen, playbackDelayMs }) {
+function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
-  const startSelection = useRef([]);
+  const startSelection = useRef(opening ? [opening.repertoire] : []);
   const [response, show] = useState(null);
   const view = response?.view;
   const [busy, setBusy] = useState(true);
@@ -114,8 +116,8 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   }, []);
   const start = useCallback(() => {
     const ids = startSelection.current;
-    return send("start", { session_id: sessionId, color, ...(ids.length ? { repertoire_ids: ids } : {}) });
-  }, [send, color, sessionId]);
+    return send("start", { session_id: sessionId, color, ...(ids.length ? { repertoire_ids: ids } : {}), ...(opening?.line ? { line: opening.line } : {}) });
+  }, [send, color, opening?.line, sessionId]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
@@ -144,6 +146,7 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   }, { pauseMs: playbackDelayMs ?? openingPause.min, overlay: overlayOpen, blocked: busy || !!failure });
   const locked = busy || !!failure || motion.held || motion.moving || motion.previewed || !playing;
   useEffect(() => {
+    if (opening?.line && view?.status === "complete") return;
     if (!["complete", "preparing"].includes(view?.status) || busy || failure || motion.held || motion.moving) return;
     const preparing = view.status === "preparing";
     let timer;
@@ -157,7 +160,7 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [view, command, busy, failure, motion.held, motion.moving]);
+  }, [view, command, busy, failure, motion.held, motion.moving, opening?.line]);
   let board;
   if (motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
@@ -178,10 +181,11 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
     }
   }
   return <ExerciseLayout label="Repertoire drill" board={board}>
-    <h1>Drill</h1><p>{color === "white" ? "White" : "Black"}</p>
-    <button aria-expanded={filterOpen} disabled={busy} onClick={() => setFilterOpen(open => !open)}>
+    <h1>{opening?.name ?? "Drill"}</h1><p>{color === "white" ? "White" : "Black"}</p>
+    {opening && <p>Recall introduced moves without changing your review schedule.</p>}
+    {!opening && <button aria-expanded={filterOpen} disabled={busy} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
-    </button>
+    </button>}
     {filterOpen && <RepertoireFilter color={color} selected={selected} view={view}
       pending={busy} failed={!!failure} rejected={filterRejected}
       apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
@@ -190,14 +194,15 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Shown move" />
       : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No introduced lines match this drill.",
-        wrong: "Try again.", reset: "Repertoire changed. Starting again.", playing: "Your move." }[view?.status] ?? "Starting drill…"}</p>}
+        wrong: "Try again.", reset: "Repertoire changed. Starting again.",
+        playing: opening ? "Your move. Select a piece and its destination." : "Your move." }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
       {playing && <button disabled={locked || !!view.revealed_uci} onClick={() => command("reveal")}>Show move</button>}
       {view && view.status !== "preparing" && <button disabled={busy || !!failure || motion.held || motion.moving}
         onClick={() => command("restart")}>
-        {view.status === "complete" ? "Next line" : view.status === "empty" ? "Try again" : "Restart line"}
+        {view.status === "complete" ? opening?.line ? "Practice again" : "Next line" : view.status === "empty" ? "Try again" : "Restart line"}
       </button>}
-      <button onClick={stop}>Stop</button>
+      <button onClick={stop}>{opening ? "Back to study options" : "Stop"}</button>
     </div>
   </ExerciseLayout>;
 }

@@ -1611,6 +1611,29 @@ impl StudyAddNewStatus {
     }
 }
 
+store_capability!(OpeningStudyFocus, study_storage::Command<daily_store::focus::Command, daily_store::focus::Delivery>, study_storage::opening_focus, writer);
+store_capability!(OpeningStudyFocusStatus, study_storage::Query<(), daily_store::focus::Status>, study_storage::opening_focus_status, database);
+
+store_capability!(OpeningStudyFocusAvailability, study_storage::Query<(), Option<daily_store::focus::Availability>>, study_storage::opening_focus_unseen, database);
+
+impl OpeningStudyFocusAvailability {
+    pub(super) async fn status(&self) -> ViewResult {
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
+    }
+}
+
+impl OpeningStudyFocus {
+    pub(super) async fn change(&self, input: daily_store::focus::Command) -> ApiResult {
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
+    }
+}
+
+impl OpeningStudyFocusStatus {
+    pub(super) async fn status(&self) -> ViewResult {
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(
     NextReview,
     study_storage::Command<

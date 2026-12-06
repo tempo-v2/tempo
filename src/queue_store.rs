@@ -335,7 +335,13 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
         if let Some(data) = &entry.opening_pass {
             let pass: opening_pass::Pass = serde_json::from_str(data)?;
             let selected = match pass.members.first() {
-                Some(first) => issue_pass_member(db, &key, first, now)?,
+                Some(first) => issue_pass_member(
+                    db,
+                    &key,
+                    first,
+                    now,
+                    pass.exhausted_focus_repeat && pass.members.len() == 1,
+                )?,
                 None => None,
             };
             let Some(mut selected) = selected else {
@@ -518,8 +524,9 @@ fn issue_pass_member(
     day: &str,
     member: &opening_pass::Member,
     now: i64,
+    exhausted_focus_repeat: bool,
 ) -> Result<Option<Selected>> {
-    if let Some(after) = member.pending_after {
+    if let Some(after) = member.pending_after.filter(|_| !exhausted_focus_repeat) {
         let selected: i64 = db.query_row(
             "SELECT selected FROM queue_state WHERE singleton=1",
             [],
@@ -576,7 +583,7 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     else {
         return Ok(None);
     };
-    let Some(selected) = issue_pass_member(db, &day, member, now)? else {
+    let Some(selected) = issue_pass_member(db, &day, member, now, false)? else {
         return Ok(None);
     };
     if let Some(balance) = plan.balances.get(cursor).copied().flatten() {

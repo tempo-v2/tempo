@@ -1156,6 +1156,25 @@ async fn study_add_new_status(
 ) -> impl IntoResponse {
     api.study_add_new_status(request).await
 }
+async fn change_opening_focus(
+    State(api): State<application::OpeningStudyFocus>,
+    Json(command): Json<daily_store::focus::Command>,
+) -> ApiResult {
+    api.change(command).await
+}
+
+async fn opening_focus_status(
+    State(api): State<application::OpeningStudyFocusStatus>,
+) -> ViewResult {
+    api.status().await
+}
+
+async fn opening_focus_unseen(
+    State(api): State<application::OpeningStudyFocusAvailability>,
+) -> ViewResult {
+    api.status().await
+}
+
 #[derive(Deserialize)]
 struct NextScope {
     source: Option<queue_store::TacticSource>,
@@ -1917,6 +1936,16 @@ fn browser_routes(app: &App) -> Router<App> {
             post(add_study_new).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/study/add-new/{request}", get(study_add_new_status))
+        .route(
+            "/api/study/opening-focus",
+            get(opening_focus_status)
+                .post(change_opening_focus)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/study/opening-focus/availability",
+            get(opening_focus_unseen),
+        )
         .route("/api/study/next", post(next_review))
         .route("/api/study/answer", post(answer))
         .route("/api/study/opening-line", post(opening_line_command))
