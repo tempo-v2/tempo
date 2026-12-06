@@ -2382,7 +2382,9 @@ mod tests {
                     Err(error) if error.is::<daily_store::Preparing>()
                 ));
                 assert_eq!(db.total_changes(), before);
-                daily_store::order::prepare_test(&mut db, now)?;
+                // Schema migration also fenced the day's opening lane. The worker
+                // publishes that lane before building a new prepared order.
+                daily_store::prepare_test_day(&mut db, now)?;
                 assert_ne!(
                     daily_store::order::head(&db, &day)?.unwrap().generation,
                     old_order.0
