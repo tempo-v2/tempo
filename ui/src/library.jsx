@@ -980,7 +980,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             </div>
           </Replay>
         </> : drafting && <ChessBoard game={game} legal={legal} orientation={color} identity="opening-editor"
-          promotionTarget={controlsTarget}
           onRejectedMove={() => sounds.play("illegal")}
           locked={Boolean(continuation && (busy || holdDraft))}
           onMove={appendMove} />}
