@@ -389,6 +389,26 @@ board only draws the arrows while showing that root correction. A source-game
 row with the same scored move may represent the root submission without
 duplicating its blunder badge.
 
+Tempo uses the Lichess artwork and notation with these display rules:
+
+- A legal mating move gets the checkmate badge from its displayed board.
+- A saved move gets an advantage badge at absolute White-relative scores of
+  50, 150 and 300 centipawns, or the winning badge for a forced mate. Actual
+  checkmate takes precedence on the board.
+- The blunder badge requires a loss of at least 30 percentage points against
+  the best move in the same completed search frame. Use mover-relative
+  centipawns clamped to ±1,000 in `100 / (1 + exp(-0.00368208 × cp))`.
+  A forced mate maps to 100 or 0 for the mover.
+- The only-move badge applies to a sole legal move. Otherwise require all
+  legal roots, a best move at least equal, and a drop of at least 20 points
+  for every alternative. An equivalent move or another winning move
+  disqualifies the label.
+- A sacrifice badge requires a sound published solution move, a materially
+  costly capture by a best or equivalent defense, and the cost persisting
+  after the mover's next best response or ending in mate for the mover.
+  A centipawn difference within 30 or a forced mate for the same winner
+  counts as equivalent for only-move and sacrifice checks.
+
 The host annotation batch reads normalized published moves through Catalog
 and full-line Store. A normalized position shares one completed root frame
 across publications. A sacrifice check also uses the exact move and the
