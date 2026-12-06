@@ -50,11 +50,19 @@ WHEN new.active<>old.active BEGIN
       (SELECT due_head FROM daily_day WHERE day=(SELECT current_day FROM daily_clock)));
 END;
 
--- Capturing an existing ordinary candidate removes its exact uncommitted
--- daily row. Staged ordinary lanes are fenced if that card was in their pool.
+-- A promotion fences drafts captured from the old candidate pool. Rebase
+-- an already fresh ordinary lane only when its exact published membership
+-- is unchanged. The combined order still needs the newly eligible puzzle.
 CREATE TRIGGER daily_personal_tactic_source AFTER UPDATE OF tactic_source ON prepared_queue
 WHEN old.tactic_source IS NULL AND new.tactic_source IS NOT NULL AND new.due_at IS NULL
 BEGIN
+  UPDATE daily_day SET tactics_version=tactics_version+1
+    WHERE day=(SELECT current_day FROM daily_clock)
+      AND tactics_version=(SELECT tactics FROM daily_clock)
+      AND new.active=1 AND old.availability_version<=high_water AND old.schedule_version<=high_water
+      AND NOT EXISTS(SELECT 1 FROM daily_new
+        WHERE day=daily_day.day AND generation=daily_day.tactic_new_head
+          AND card_id=new.card_id AND committed=0);
   DELETE FROM daily_new WHERE card_id=new.card_id AND committed=0
     AND day=(SELECT current_day FROM daily_clock)
     AND generation=(SELECT d.tactic_new_head FROM daily_day d

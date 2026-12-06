@@ -3529,6 +3529,118 @@ mod tests {
     }
 
     #[test]
+    fn capture_outside_todays_allocation_keeps_its_published_lane_fresh() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("unallocated-capture.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET tactic_limit=1", [])?;
+        tactic(&db, "!ordinary", None)?;
+        tactic(&db, "zz-review", Some(now - 60))?;
+        let command = crate::tactic_capture::Command::<crate::tactic_import::Input> {
+            dataset: db::dataset(&db)?,
+            request: "00000000-0000-4000-8000-000000000004".into(),
+            input: serde_json::from_value(json!({"pgn":"1. h4 *"}))?,
+        };
+        let capture = command.key("capture-pgn-v1")?;
+        let prepared = crate::tactic_import::fixture(command.input)?;
+        let unallocated = crate::tactic_import::apply_authored(&mut db, &prepared)?.id;
+        assert!("!ordinary" < unallocated.as_str());
+
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let published = day(&db, &key)?.unwrap();
+        let projection = |db: &Connection| -> Result<(String, i64, usize)> {
+            Ok(db.query_row(
+                "SELECT n.card_id,n.ordinal,d.tactic_charged
+                 FROM daily_day d JOIN daily_new n
+                 ON n.day=d.day AND n.generation=d.tactic_new_head
+                 WHERE d.day=?1 AND n.kind='tactic' AND n.committed=0",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        let allocation = projection(&db)?;
+        assert_eq!(allocation.0, "!ordinary");
+        assert_eq!(counts(&db, now)?.unwrap()["new"], 1);
+
+        // An Add New draft can already include an ordinary exercise outside
+        // the published allocation. Publish its staged rows only if the
+        // captured membership remains valid.
+        let mut expanded = published.clone();
+        expanded.tactic_limit += 1;
+        let mut staged = tactic_draft(&db, &expanded, clock(&db)?.tactics)?;
+        assert_eq!(staged.selected[1].0.card, unallocated);
+        let generation: i64 = db.query_row(
+            "UPDATE daily_clock SET new_generation=new_generation+1 RETURNING new_generation",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO daily_new_stage VALUES (?1,?2,'tactic',?3)",
+            (generation, &key, now + 120),
+        )?;
+        insert_slots(&db, &key, "tactic", generation, 0, &staged.selected)?;
+        staged.staged = Some(generation);
+        assert!(draft_current(&db, &published, &staged)?);
+
+        assert_eq!(capture.apply(&mut db, &prepared)?["id"], unallocated);
+        let status = counts(&db, now)?.unwrap();
+        assert_eq!(
+            status["new"], 1,
+            "Capture must keep unrelated new work ready"
+        );
+        assert_eq!(status["reviews"], 1);
+        assert_eq!(status["immediate"], 1);
+        assert_eq!(projection(&db)?, allocation);
+        let current = day(&db, &key)?.unwrap();
+        assert_eq!(current.tactic_head, published.tactic_head);
+        assert!(ready_work(&db, &current)?.tactics);
+        let tx = db.transaction_with_behavior(Immediate)?;
+        assert!(!publish_slots(&tx, &published, &staged)?);
+        tx.rollback()?;
+
+        // Only the combined order needs rebuilding. Both ordinary lanes and
+        // the personal work reach real Study without altering daily charges.
+        let issued = open_study(&mut db)?.unwrap();
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, issued.attempt)?,
+            unallocated
+        );
+        let crate::study::Activity::FullLine { puzzle, .. } = issued.activity else {
+            panic!("Capture must issue its full-line puzzle");
+        };
+        review::move_full_line(
+            &mut db,
+            crate::full_line::Move {
+                dataset: puzzle.dataset.clone(),
+                play: puzzle.play,
+                step: 0,
+                played: Some("h2h4".to_owned()),
+            },
+            review::FullLineSurface::Study,
+        )?;
+        let mut next = review::next(
+            &mut db,
+            Next {
+                after: Some(issued.attempt),
+                dataset: Some(puzzle.dataset),
+            },
+        )?;
+        let mut remaining = HashSet::new();
+        while let Some(issued) = next {
+            remaining.insert(crate::study_store::test_attempt_card(&db, issued.attempt)?);
+            next = answer_and_next(&mut db, issued, "e2e4")?;
+        }
+        assert_eq!(
+            remaining,
+            HashSet::from(["!ordinary".to_owned(), "zz-review".to_owned()])
+        );
+        assert_eq!(charged(&db, &current, "tactic")?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn capture_of_a_prepared_ordinary_tactic_releases_only_its_unissued_slot() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut db = Database::init(&root.path().join("capture-dedup.sqlite3"))?;

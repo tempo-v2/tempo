@@ -24,6 +24,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
     check_boundary daily_store::order::tests::immediate_and_ordinary_planning_skip_unrelated_catalog_growth
     check_boundary daily_store::tests::capture_of_a_prepared_ordinary_tactic_releases_only_its_unissued_slot
+    check_boundary daily_store::tests::capture_outside_todays_allocation_keeps_its_published_lane_fresh
     check_boundary daily_store::tests::opening_commitment_and_hold_need_no_tactic_intake_facts
     check_boundary daily_store::tests::schema_68_personal_tactics_are_due_with_zero_new_allowance
     check_boundary queue_store::tests::tactic_source_selection_uses_only_addressed_queue_capabilities
