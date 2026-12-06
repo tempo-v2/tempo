@@ -100,10 +100,18 @@ pub(crate) fn stage_route(
     catalog::insert_line_payload(db, route, repertoire, &id, true)?;
     db.execute(
         "INSERT INTO opening_catalog_line
-         SELECT repertoire_id,color,?3,id,drill_root,drill_path
+         SELECT repertoire_id,color,?3,id,
+                CASE WHEN octet_length(canonical_route)<=?5 THEN drill_root END,
+                CASE WHEN octet_length(canonical_route)<=?5 THEN drill_path END
          FROM openings WHERE (repertoire_id,color,id)=(?1,?2,?4)
          ON CONFLICT DO NOTHING",
-        (repertoire, color, generation, &id),
+        (
+            repertoire,
+            color,
+            generation,
+            &id,
+            catalog::MAX_PUBLISHED_ROUTE_BYTES,
+        ),
     )?;
     db.execute(
         "INSERT INTO opening_catalog_route_label(generation,line,name) VALUES(?1,?2,?3)
@@ -111,6 +119,29 @@ pub(crate) fn stage_route(
         (generation, &id, &route.name),
     )?;
     Ok(id)
+}
+
+/// Change a disposable fixture's route payload and its derived membership
+/// to simulate corrupt retained state after migration. Production authoring never edits bytes
+/// under the identity of a published route.
+#[cfg(test)]
+pub(crate) fn set_test_canonical_route(
+    db: &Connection,
+    line: &str,
+    route: Option<&str>,
+) -> Result<()> {
+    db.execute(
+        "UPDATE openings SET canonical_route=?2 WHERE id=?1",
+        (line, route),
+    )?;
+    db.execute(
+        "UPDATE opening_catalog_line
+         SET (drill_root,drill_path)=(
+             SELECT drill_root,drill_path FROM opening_drill_path_input WHERE id=?1
+         ) WHERE line=?1",
+        [line],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn stage_reply_payload(

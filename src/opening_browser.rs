@@ -80,8 +80,7 @@ fn has_path(db: &Connection, book: &Address, root: &str, key: &str) -> Result<bo
          CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
-           AND m.drill_path>=?4 AND m.drill_path<?5
-           AND EXISTS(SELECT 1 FROM opening_available_paths p WHERE p.id=m.line))",
+           AND m.drill_path>=?4 AND m.drill_path<?5)",
     )?;
     Ok(
         query.query_row((&book.id, &book.color, root, key, format!("{key}~")), |r| {
@@ -128,7 +127,6 @@ fn lines(
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
            AND m.drill_path>=?4 AND m.drill_path<?5
-           AND EXISTS(SELECT 1 FROM opening_available_paths p WHERE p.id=m.line)
            AND (m.drill_path,m.line)>(?6,?7)
          ORDER BY m.drill_path,m.line LIMIT ?8",
     )?;
@@ -527,7 +525,6 @@ mod tests {
                         "repertoire_choices",
                         "opening_catalog_head",
                         "opening_catalog_line",
-                        "opening_available_paths",
                         "opening_line_revision",
                         "published_opening_payloads",
                         "openings",
@@ -592,10 +589,13 @@ mod tests {
             now_covered["books"][0]["lines"][0]["name"],
             "Caro-Kann after Nf6"
         );
-        writer.execute("UPDATE openings SET canonical_route=NULL WHERE id=?1", [line])?;
+        crate::opening_catalog::set_test_canonical_route(&writer, line, None)?;
         let unavailable = lookup(&saved)?;
         assert!(
-            unavailable["books"][0]["lines"].as_array().unwrap().iter()
+            unavailable["books"][0]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .all(|entry| entry["id"] != *line)
         );
         for route in [None, Some(r#"{"fen":"invalid","moves":["e2e4"]}"#)] {

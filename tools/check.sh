@@ -148,6 +148,7 @@ case "${1:-develop}" in
     check_boundary drill::tests::color_drill_rotates_and_replays_filters_at_the_introduction_boundary
     check_boundary preview_tests::drill_commands_share_ingress_deadline_and_fence_session_replacement
     check_boundary drill::tests::replay_preserves_branch_and_consumes_zero_learning_or_queue_work
+    check_boundary drill::tests::indexed_opening_readers_skip_retained_unavailable_paths
     check_boundary preview_tests::external_opening_miss_routes_are_absent_from_private_web
     check_boundary games::tests::archive_freshness_is_independent_of_job_status_and_private_acceptance_facts
     check_boundary opening_patterns::tests::prepared_patterns_group_repeated_moves_and_keep_sources_independent

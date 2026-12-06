@@ -158,16 +158,10 @@ pub(crate) fn unseen(db: &Connection, now: i64) -> Result<Option<Availability>> 
         }
         unseen
     } else {
-        let incomplete: bool = db.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM active_opening_routes
-                WHERE (repertoire_id,color)=(?1,?2)
-                  AND (route IS NULL OR octet_length(route)>?3)
-            )",
-            (&scope.repertoire, &scope.color, catalog::MAX_PUBLISHED_ROUTE_BYTES),
-            |row| row.get(0),
-        )?;
-        ensure!(!incomplete, catalog::RouteUnavailable);
+        ensure!(
+            !catalog::published_scope_is_incomplete(db, &scope.repertoire, &scope.color)?,
+            catalog::RouteUnavailable
+        );
         db.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM active_opening_position c WHERE (c.repertoire_id,c.color)=(?1,?2)
@@ -232,7 +226,12 @@ pub(crate) fn apply(db: &mut Connection, command: Command, now: i64) -> Result<D
                 let available: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM active_opening_routes
                      WHERE (id,repertoire_id,color)=(?1,?2,?3) AND octet_length(route)<=?4)",
-                    (line, &scope.repertoire, &scope.color, catalog::MAX_PUBLISHED_ROUTE_BYTES),
+                    (
+                        line,
+                        &scope.repertoire,
+                        &scope.color,
+                        catalog::MAX_PUBLISHED_ROUTE_BYTES,
+                    ),
                     |row| row.get(0),
                 )?;
                 ensure!(available, catalog::RouteUnavailable);
@@ -277,12 +276,19 @@ pub(super) struct FocusCard {
 impl Scope {
     pub(super) fn cards(&self, db: &Connection) -> Result<Vec<FocusCard>> {
         if let Some(line) = &self.line {
-            let content = db.query_row(
-                "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at
+            let content = db
+                .query_row(
+                    "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at
                  FROM active_opening_routes WHERE (id,repertoire_id,color)=(?1,?2,?3)",
-                (line, &self.repertoire, &self.color, catalog::MAX_PUBLISHED_ROUTE_BYTES),
-                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, usize>(1)?)),
-            ).optional()?;
+                    (
+                        line,
+                        &self.repertoire,
+                        &self.color,
+                        catalog::MAX_PUBLISHED_ROUTE_BYTES,
+                    ),
+                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, usize>(1)?)),
+                )
+                .optional()?;
             let Some((route, start_at)) = content else {
                 return Ok(Vec::new());
             };

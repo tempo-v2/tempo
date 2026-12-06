@@ -96,7 +96,6 @@ pub(crate) fn root_page(
          CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          WHERE (h.repertoire,h.color)=(?1,?2) AND m.drill_root>?3
-           AND EXISTS(SELECT 1 FROM opening_available_paths p WHERE p.id=m.line)
          ORDER BY m.drill_root LIMIT 1",
     )?;
     for _ in 0..STARTS_PER_PAGE {
@@ -137,8 +136,7 @@ fn exact_path(
              CROSS JOIN opening_catalog_line m
              ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
              WHERE (h.repertoire,h.color,m.line)=(?1,?2,?3)
-               AND m.drill_root IS NOT NULL AND octet_length(m.drill_path)<=?4
-               AND EXISTS(SELECT 1 FROM opening_available_paths p WHERE p.id=m.line)",
+               AND m.drill_root IS NOT NULL AND octet_length(m.drill_path)<=?4",
             (repertoire, color, line, chess::MAX_PLIES * 8 + 2),
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
@@ -223,8 +221,7 @@ fn has_prefix(db: &Connection, repertoire: &str, root: &Root, path: &[String]) -
       CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
       ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
       WHERE (h.repertoire,h.color,m.drill_root)=(?1,?5,?2)
-      AND m.drill_path>=?3 AND m.drill_path<?4
-      AND EXISTS(SELECT 1 FROM opening_available_paths p WHERE p.id=m.line))",
+      AND m.drill_path>=?3 AND m.drill_path<?4)",
     )?;
     Ok(
         exists.query_row(params![repertoire, root.fen, key, upper, root.color], |r| {

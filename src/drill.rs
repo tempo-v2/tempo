@@ -929,21 +929,19 @@ mod tests {
             });
             let unavailable_line = line.clone();
             let canonical = writer.foreground(move |db| {
-                Ok(db.query_row(
-                    "UPDATE openings SET canonical_route=NULL WHERE id=?1 RETURNING route",
+                let canonical: String = db.query_row(
+                    "SELECT canonical_route FROM openings WHERE id=?1",
                     [&unavailable_line],
-                    |row| row.get::<_, String>(0),
-                )?)
+                    |row| row.get(0),
+                )?;
+                crate::opening_catalog::set_test_canonical_route(db, &unavailable_line, None)?;
+                Ok(canonical)
             }).await?;
             view = response("restart", cursor(&view)).await?;
             assert_eq!(view["status"], "empty");
             let restored_line = line.clone();
             writer.foreground(move |db| {
-                db.execute(
-                    "UPDATE openings SET canonical_route=?2 WHERE id=?1",
-                    (&restored_line, canonical),
-                )?;
-                Ok(())
+                crate::opening_catalog::set_test_canonical_route(db, &restored_line, Some(&canonical))
             }).await?;
             view = response("restart", cursor(&view)).await?;
             view = play(&view, "e2e4").await?;
@@ -1170,15 +1168,8 @@ mod tests {
             }
             | AuthAction::Read {
                 table_name: "opening_catalog_line",
-                column_name: "repertoire" | "color" | "generation" | "line" | "drill_root" | "drill_path",
-            }
-            | AuthAction::Read {
-                table_name: "opening_available_paths",
-                column_name: "id",
-            }
-            | AuthAction::Read {
-                table_name: "openings",
-                column_name: "id" | "canonical_route",
+                column_name:
+                    "repertoire" | "color" | "generation" | "line" | "drill_root" | "drill_path",
             }
             | AuthAction::Read {
                 table_name: "opening_catalog_reply",
@@ -1271,11 +1262,17 @@ mod tests {
                 "canonical".into(),
             )
         };
-        writer.execute("UPDATE openings SET canonical_route=NULL WHERE id=?1", [&repertoire])?;
+        crate::opening_catalog::set_test_canonical_route(&writer, &repertoire, None)?;
         let mut available = restart()?;
         let prefix = ["e2e4".to_owned()];
         let moves = route::moves(&db, &repertoire, available.root.as_ref().unwrap(), &prefix)?;
-        assert_eq!(moves.iter().map(|movement| movement.uci.as_str()).collect::<Vec<_>>(), ["c7c5"]);
+        assert_eq!(
+            moves
+                .iter()
+                .map(|movement| movement.uci.as_str())
+                .collect::<Vec<_>>(),
+            ["c7c5"]
+        );
         available.execute(&read, 0, Action::Move("e2e4".into()))?;
         assert_eq!(available.view.last_move.as_deref(), Some("c7c5"));
 
@@ -1297,7 +1294,14 @@ mod tests {
                 Some(&repertoire),
             )?;
         }
-        writer.execute("UPDATE openings SET canonical_route=NULL WHERE repertoire_id=?1", [&repertoire])?;
+        writer.execute(
+            "UPDATE openings SET canonical_route=NULL WHERE repertoire_id=?1",
+            [&repertoire],
+        )?;
+        writer.execute(
+            "UPDATE opening_catalog_line SET drill_root=NULL,drill_path=NULL WHERE repertoire=?1",
+            [&repertoire],
+        )?;
         assert!(matches!(
             route::root_page(&db, &repertoire, "white", None)?,
             route::RootPage::Done(None)
@@ -1309,6 +1313,137 @@ mod tests {
         assert_eq!(s.view.status, "empty");
         Ok(())
     }
+
+    #[test]
+    fn indexed_opening_readers_skip_retained_unavailable_paths() -> Result<()> {
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let observe = |unavailable: i64| -> Result<usize> {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("indexed-opening-membership.sqlite3");
+            let mut writer = crate::db::Database::predecessor(&path, 75)?;
+            let repertoire = crate::catalog::save_opening(
+                &writer,
+                &serde_json::from_value(json!({
+                    "name":"Healthy sibling", "color":"white",
+                    "route":{"fen":"","moves":["e2e4","e7e5","g1f3"]}
+                }))?,
+                None,
+            )?;
+            writer.execute(
+                "INSERT INTO learning SELECT id,1,1,1,2 FROM active_cards WHERE kind='opening'",
+                [],
+            )?;
+            let canonical = writer.query_row(
+                "SELECT canonical_route FROM openings WHERE id=?1",
+                [&repertoire],
+                |row| row.get::<_, String>(0),
+            )?;
+            let healthy_root = chess::fen(&Chess::default());
+            let oversized = format!("{canonical}{}", " ".repeat(32 * 1024));
+            let tx = writer.transaction()?;
+            for ix in 0..unavailable {
+                let id = format!("unavailable-{ix:04}");
+                tx.execute(
+                    "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,canonical_route,archived)
+                     VALUES (?1,?2,'Unavailable','white',?3,0,?4,1)",
+                    (&id, &repertoire, &canonical, (ix % 2 == 0).then_some(oversized.as_str())),
+                )?;
+                let stored_root = if ix % 2 == 0 {
+                    healthy_root.clone()
+                } else {
+                    format!("!unavailable-{ix:04}")
+                };
+                tx.execute(
+                    "INSERT INTO opening_catalog_line
+                     VALUES (?1,'white',0,?2,?3,json_array('e2e4','c7c5'))",
+                    (&repertoire, &id, stored_root),
+                )?;
+            }
+            tx.commit()?;
+            let revision = crate::catalog::game_review_revision(&writer, &repertoire, "white")?;
+            drop(writer);
+            crate::db::Database::migrate_games(&path)?;
+            let mut db = crate::db::Database::read(&path)?;
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM opening_catalog_line
+                     WHERE repertoire=?1 AND drill_root IS NULL AND drill_path IS NULL",
+                    [&repertoire],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                unavailable,
+            );
+            assert_eq!(
+                crate::catalog::game_review_revision(&db, &repertoire, "white")?,
+                revision + 1
+            );
+            let steps = Arc::new(AtomicUsize::new(0));
+            let meter = steps.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    meter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            );
+            let route::RootPage::Done(Some(root)) =
+                route::root_page(&db, &repertoire, "white", None)?
+            else {
+                anyhow::bail!("missing the healthy indexed Drill root");
+            };
+            assert_eq!(root.fen, healthy_root);
+            let moves = route::moves(&db, &repertoire, &root, &["e2e4".into()])?;
+            assert_eq!(
+                moves
+                    .iter()
+                    .map(|movement| movement.uci.as_str())
+                    .collect::<Vec<_>>(),
+                ["e7e5"]
+            );
+            assert!(crate::catalog::published_scope_is_incomplete(
+                &db,
+                &repertoire,
+                "white"
+            )?);
+            assert!(crate::catalog::published_authorizes_prefix(
+                &db,
+                &repertoire,
+                "white",
+                &healthy_root,
+                &["e2e4".into()],
+            )?);
+            assert!(!crate::catalog::published_authorizes_prefix(
+                &db,
+                &repertoire,
+                "white",
+                &healthy_root,
+                &["e2e4".into(), "c7c5".into()],
+            )?);
+            let dataset = crate::db::dataset(&db)?;
+            let browse: Value = serde_json::to_value(crate::opening_browser::read(
+                &mut db,
+                serde_json::from_value(json!({
+                    "dataset":dataset,"book":{"id":repertoire,"color":"white"},"moves":["e2e4"]
+                }))?,
+                &|| false,
+            )?)?;
+            let lines = browse["books"][0]["lines"].as_array().unwrap();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0]["id"], repertoire);
+            Ok(steps.load(Ordering::Relaxed))
+        };
+
+        let small = observe(2)?;
+        let grown = observe(1_000)?;
+        assert!(
+            grown <= small + 512,
+            "unavailable paths increased indexed consumer work from {small} to {grown} VM steps"
+        );
+        Ok(())
+    }
+
     #[test]
     fn increasing_archived_misses_changes_the_reply_in_a_live_repetition() -> Result<()> {
         use crate::{catalog, games::miss_counts, scanner::AuthoredReply};

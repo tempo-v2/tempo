@@ -689,6 +689,24 @@ fn visit_bounded_routes(
     Ok(false)
 }
 
+/// Check the current scope's Catalog-owned path index for unavailable routes.
+pub(crate) fn published_scope_is_incomplete(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM opening_catalog_head h
+            CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+              ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+            WHERE (h.repertoire,h.color)=(?1,?2) AND m.drill_root IS NULL
+        )",
+        (repertoire, color),
+        |row| row.get(0),
+    )?)
+}
+
 /// Check the indexed, exact prefix through the target move on a published line.
 pub(crate) fn published_authorizes_prefix(
     db: &Connection,
@@ -703,20 +721,26 @@ pub(crate) fn published_authorizes_prefix(
     let mut lower = serde_json::to_string(prefix)?;
     lower.pop();
     let upper = format!("{lower}~");
-    Ok(db
+    const WITNESSES: usize = 128;
+    let (checked, authorized): (usize, bool) = db
         .prepare_cached(
-            "SELECT EXISTS(
-                SELECT 1 FROM opening_catalog_head h
+            "WITH candidates AS MATERIALIZED (
+                SELECT m.line FROM opening_catalog_head h
                 CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
                     ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-                CROSS JOIN active_opening_routes a ON
-                    (a.id,a.repertoire_id,a.color)=(m.line,h.repertoire,h.color)
                 WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
                   AND m.drill_path>=?4 AND m.drill_path<?5
-                  AND a.start_at<=?6 AND a.route IS NOT NULL
-            )",
+                LIMIT ?7
+            )
+            SELECT count(*),coalesce(max(o.start_at<=?6),0)
+            FROM candidates CROSS JOIN openings o ON o.id=candidates.line",
         )?
-        .query_row((repertoire, color, root, lower, upper, ply), |row| row.get(0))?)
+        .query_row(
+            (repertoire, color, root, lower, upper, ply, WITNESSES + 1),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+    ensure!(authorized || checked <= WITNESSES, RouteUnavailable);
+    Ok(authorized)
 }
 
 pub fn authored_reply_revision(c: &Connection, rep: &str) -> Result<i64> {
@@ -1115,9 +1139,14 @@ pub(super) fn opening_destination(
     };
     let existing = db
         .query_row(
-            "SELECT id,canonical_route IS NOT NULL FROM openings
+            "SELECT id,coalesce(octet_length(canonical_route)<=?4,0) FROM openings
              WHERE repertoire_id=?1 AND color=?2 AND line_key=?3 AND alias_of IS NULL",
-            (&repertoire, &plan.color, &plan.line_key),
+            (
+                &repertoire,
+                &plan.color,
+                &plan.line_key,
+                MAX_PUBLISHED_ROUTE_BYTES,
+            ),
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?;
