@@ -27,6 +27,8 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::capture_of_a_prepared_ordinary_tactic_releases_only_its_unissued_slot
     check_boundary daily_store::tests::capture_outside_todays_allocation_keeps_its_published_lane_fresh
     check_boundary daily_store::tests::opening_commitment_and_hold_need_no_tactic_intake_facts
+    check_boundary daily_store::tests::daily_preparation_requires_canonical_routes_only_for_the_opening_lane
+    check_boundary daily_store::tests::retained_opening_order_uses_only_published_route_availability
     check_boundary daily_store::tests::schema_69_game_puzzle_recency_filters_study_and_the_game_backlog
     check_boundary daily_store::tests::schema_68_personal_tactics_are_due_with_zero_new_allowance
     check_boundary queue_store::tests::tactic_source_selection_uses_only_addressed_queue_capabilities
@@ -47,6 +49,8 @@ case "${1:-develop}" in
     check_boundary jobs::tests::mate_maintenance_leaves_a_ready_window_at_saturated_tactic_allowance
     check_boundary jobs::tests::mate_maintenance_can_advance_while_opening_projection_stays_unavailable
     check_boundary opening_browser::tests::published_path_and_conflict_use_only_addressed_openings
+    check_boundary opening_edit::tests::shared_reply_locates_one_current_authored_route
+    check_boundary opening_edit::tests::reactivating_an_archived_route_preserves_the_editing_lines_label
     check_boundary explorer_provider::tests::credential_is_private_and_exposes_only_connection_status
     check_boundary explorer_provider::tests::credential_profiles_and_reserved_paths_cannot_alias
     check_boundary explorer_provider::tests::credentials_require_observed_profile_and_active_dataset
@@ -102,6 +106,7 @@ case "${1:-develop}" in
     check_boundary review::tests::ready_tactic_next_survives_oversized_waiting_opening_prerequisites
     check_boundary review::tests::schema_58_opening_prompt_and_accepted_receipt_survive_grouping_migration
     check_boundary review::tests::schema_59_evans_prepared_order_rebuilds_and_issued_run_stays_pinned
+    check_boundary review::tests::grouped_study_requires_the_canonical_route_but_replays_accepted_commands
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
@@ -112,6 +117,7 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::removing_a_game_tactic_requires_consent_for_the_new_blind_attempt
     check_boundary study_card_actions::tests::removing_an_unissued_game_review_withdraws_its_prepared_offer
     check_boundary study_card_actions::tests::study_summary_caps_inspection_of_held_pending_cards
+    check_boundary opening_reply_edit::tests::reply_edit_bounds_the_selected_and_other_published_routes
     check_boundary opening_reply_job::tests::removal_publishes_one_shared_prefix_and_preserves_accepted_history
     check_boundary opening_reply_job::tests::schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs
     check_boundary preview_tests::direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay

@@ -202,3 +202,22 @@ must create zero additional effects. Again must select and charge zero unrelated
 cards. An unfinished Leave must preserve target work and use the same context
 builder next time. An unknown or malformed context must never fall back to a
 contextless opening card.
+
+## Published opening routes
+
+Catalog publishes the canonical route for the addressed opening version. Queue
+preparation and Study's current-source check use that published route within
+their existing budgets. An unavailable canonical route leaves the opening
+projection preparing or the affected issued opening changed. Tactical
+preparation remains independent. Accepted opening commands replay from their
+exact receipts before route validation.
+
+The same canonical source supplies Games opening review, Opening Patterns,
+Coverage, Library replay and draft conflict witnesses. An unavailable witness
+preserves the identified saved and proposed moves. The schema-75 migration
+replaces the four published views and invalidates the derived opening preparation
+basis and current prepared order. If an active route lacks a canonical payload,
+Catalog advances the affected repertoire's line revision. Games, Patterns,
+Coverage and Study branch preparation then reject older route evidence. The
+migration preserves routes, issued activities, Learning and accepted receipts. The original payload remains available to the stopped historical identity
+migration.

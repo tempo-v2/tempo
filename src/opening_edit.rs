@@ -117,16 +117,20 @@ pub(crate) fn locate(tx: &Connection, input: Locate) -> Result<Located> {
         return Ok(Located::Unavailable);
     };
     let (name, route, start_at) = tx.query_row(
-        "SELECT name,route,start_at FROM authored_openings WHERE id=?1",
-        [&id],
+        "SELECT name,CASE WHEN octet_length(route)<=?2 THEN route END,start_at
+         FROM authored_openings WHERE id=?1",
+        (&id, catalog::MAX_PUBLISHED_ROUTE_BYTES),
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(1)?,
                 row.get::<_, usize>(2)?,
             ))
         },
     )?;
+    let Some(route) = route else {
+        return Ok(Located::Unavailable);
+    };
     let route: chess::Route = serde_json::from_str(&route)?;
     ensure!(
         route.moves.len() <= chess::MAX_PLIES,
@@ -184,6 +188,19 @@ impl Prepared {
     }
 }
 
+pub(crate) enum RouteEditDelivery {
+    Prepared(Prepared),
+    Replay(Value),
+}
+
+pub(crate) fn route_edit_receipt(mut receipt: Value, scope: catalog::RepertoireScope) -> Value {
+    if let Some(fields) = receipt.as_object_mut() {
+        fields.insert("kind".into(), "route_edited".into());
+        fields.insert("repertoire".into(), serde_json::json!(scope));
+    }
+    receipt
+}
+
 impl Edit {
     fn command_id(&self, family: &str) -> Result<String> {
         Ok(chess::id(&[
@@ -201,19 +218,36 @@ impl Edit {
             .ok_or_else(|| Rejected::Superseded.into())
     }
 
+    pub(crate) fn prepare_or_replay(self, db: &Connection) -> Result<RouteEditDelivery> {
+        let snapshot = db.unchecked_transaction()?;
+        ensure!(db::dataset(&snapshot)? == self.dataset, Rejected::OtherDataset);
+        let command = self.command_id("saved-line-route-edit-v2")?;
+        if let Some(receipt) = opening_replacement::receipt(&snapshot, &command)? {
+            let scope = snapshot.query_row(
+                "SELECT repertoire_id,color FROM saved_opening_versions WHERE id=?1",
+                [&self.line_id],
+                |row| Ok(catalog::RepertoireScope { id: row.get(0)?, color: row.get(1)? }),
+            )?;
+            return Ok(RouteEditDelivery::Replay(route_edit_receipt(receipt, scope)));
+        }
+        Ok(RouteEditDelivery::Prepared(self.prepare_route(&snapshot)?))
+    }
+
     pub fn prepare_route(self, db: &Connection) -> Result<Prepared> {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
         let command = self.command_id("saved-line-route-edit-v2")?;
         let (repertoire, name, color, route, start_at) = db
             .query_row(
-                "SELECT repertoire_id,name,color,route,start_at FROM saved_opening_versions WHERE id=?1",
-                [&self.line_id],
+                "SELECT repertoire_id,name,color,
+                        CASE WHEN octet_length(route)<=?2 THEN route END,start_at
+                 FROM saved_opening_versions WHERE id=?1",
+                (&self.line_id, catalog::MAX_PUBLISHED_ROUTE_BYTES),
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(3)?,
                         row.get::<_, usize>(4)?,
                     ))
                 },
@@ -223,7 +257,7 @@ impl Edit {
         let mut input = catalog::OpeningInput {
             name,
             color,
-            route: serde_json::from_str(&route)?,
+            route: serde_json::from_str(&route.ok_or(catalog::RouteUnavailable)?)?,
             start_at,
         };
         ensure!(
@@ -417,8 +451,8 @@ mod tests {
         let Located::Editable { id, ply, .. } = locate(
             &mut db,
             Locate {
-                dataset,
-                card,
+                dataset: dataset.clone(),
+                card: card.clone(),
                 version: None,
             },
         )?
@@ -427,6 +461,21 @@ mod tests {
         };
         assert_eq!(id, root.min(sibling));
         assert_eq!(ply, 0);
+        let route: String = db.query_row(
+            "SELECT canonical_route FROM openings WHERE id=?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        let oversized = route + &" ".repeat(catalog::MAX_PUBLISHED_ROUTE_BYTES);
+        for unavailable in [None, Some(oversized)] {
+            db.execute("UPDATE openings SET canonical_route=?2 WHERE id=?1", (&id, unavailable))?;
+            let writes = db.total_changes();
+            assert!(matches!(
+                locate(&db, Locate { dataset: dataset.clone(), card: card.clone(), version: None })?,
+                Located::Unavailable
+            ));
+            assert_eq!(db.total_changes(), writes);
+        }
         Ok(())
     }
 
@@ -442,6 +491,19 @@ mod tests {
             apply(&mut db, first)?;
             let revision = opening_replacement::revision(&db, &root)?;
             let second = command(&db, &sibling, revision, "e2e4 e7e5")?;
+            let original: String = db.query_row(
+                "UPDATE openings SET canonical_route=NULL WHERE id=?1 RETURNING route",
+                [&root],
+                |row| row.get(0),
+            )?;
+            let before = opening_replacement::revision(&db, &root)?;
+            let blocked = command(&db, &sibling, revision, "e2e4 e7e5")?;
+            assert!(matches!(
+                apply(&mut db, blocked),
+                Err(error) if error.is::<catalog::RouteUnavailable>()
+            ));
+            assert_eq!(opening_replacement::revision(&db, &root)?, before);
+            db.execute("UPDATE openings SET canonical_route=?2 WHERE id=?1", (&root, original))?;
             let receipt = apply(&mut db, second)?;
             assert_eq!(receipt["id"], root);
             let seen = db.total_changes();

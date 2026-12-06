@@ -192,19 +192,15 @@ fn prepare_scope(
     deadline: Instant,
 ) -> Result<HashMap<usize, Candidate>> {
     let mut stmt = db.prepare_cached(
-        "SELECT m.line,octet_length(o.canonical_route),o.start_at
-         FROM opening_catalog_head h
-         CROSS JOIN opening_catalog_line m ON
-             (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-         CROSS JOIN openings o ON o.id=m.line
-         WHERE (h.repertoire,h.color)=(?1,?2)",
+        "SELECT id,octet_length(route),start_at
+         FROM active_opening_routes WHERE (repertoire_id,color)=(?1,?2)",
     )?;
     let mut rows = stmt.query((repertoire, color))?;
     // Read only route metadata from the scope cursor. The addressed projection
     // below uses the remaining budget after processing each preceding route.
     let mut load_route = db.prepare_cached(
-        "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route END
-         FROM openings WHERE id=?1",
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+         FROM active_opening_routes WHERE id=?1",
     )?;
     let mut best = HashMap::<usize, Candidate>::new();
     let anchor_ids: HashSet<_> = anchors.iter().map(|&i| entries[i].card.as_str()).collect();
@@ -214,21 +210,9 @@ fn prepare_scope(
          FROM active_opening_position c
          WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
     )?;
-    let mut authored_prefix = db.prepare_cached(
-        "SELECT EXISTS(
-            SELECT 1 FROM opening_catalog_head h
-            CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
-                ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-            CROSS JOIN openings o ON o.id=m.line
-            WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
-              AND m.drill_path>=?4 AND m.drill_path<?5 AND o.start_at<=?6
-        )",
-    )?;
     while let Some(row) = rows.next()? {
         ensure!(Instant::now() < deadline, Preparing);
-        let Some(route_bytes) = row.get::<_, Option<usize>>(1)? else {
-            continue;
-        };
+        let route_bytes = row.get::<_, Option<usize>>(1)?.ok_or(Preparing)?;
         let allowance = MAX_ROUTE_BYTES.min(*remaining);
         ensure!(route_bytes <= allowance, Preparing);
         let line: String = row.get(0)?;
@@ -269,12 +253,8 @@ fn prepare_scope(
                 } else {
                     // Match complete canonical move tokens from the same root.
                     // A matching position reached by another path is insufficient.
-                    let mut lower = serde_json::to_string(&route.moves[..=ply])?;
-                    lower.pop();
-                    let upper = format!("{lower}~");
-                    authored_prefix.query_row(
-                        (repertoire, color, &route.fen, &lower, &upper, ply),
-                        |row| row.get::<_, bool>(0),
+                    crate::catalog::published_authorizes_prefix(
+                        db, repertoire, color, &route.fen, &route.moves[..=ply],
                     )?
                 };
                 if authored && seen.insert(card.clone()) {

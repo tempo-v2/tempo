@@ -796,22 +796,18 @@ fn authored_rows(
     let basis = format!("{}:{}:{}", db::dataset(db)?, day.key, clock.authoring);
     let mut bytes = 0;
     let mut lines = Vec::new();
-    // The published route view decides membership. Measure the underlying
-    // column directly so SQLite need not materialize the view's COALESCE.
+    // Measure the published canonical text before materializing it.
     let mut stmt = db.prepare(
-        "SELECT a.id,a.repertoire_id,a.color,a.start_at,
-             CASE WHEN o.canonical_route IS NULL THEN octet_length(o.route)
-                  ELSE octet_length(o.canonical_route) END
-         FROM active_opening_routes a JOIN openings o ON o.id=a.id ORDER BY a.id",
+        "SELECT id,repertoire_id,color,start_at,octet_length(route)
+         FROM active_opening_routes ORDER BY id",
     )?;
     let mut load_route = db.prepare_cached(
-        "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route
-                     WHEN canonical_route IS NULL AND octet_length(route)<=?2 THEN route END
-         FROM openings WHERE id=?1",
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+         FROM active_opening_routes WHERE id=?1",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        let route_bytes: usize = r.get(4)?;
+        let route_bytes: usize = r.get::<_, Option<_>>(4)?.ok_or(Preparing)?;
         bytes += route_bytes + r.get_ref(1)?.as_str()?.len() + std::mem::size_of::<SavedLine>();
         ensure!(bytes <= CAPTURE_BYTES, Preparing);
         let id = r.get_ref(0)?.as_str()?;
@@ -1880,6 +1876,106 @@ mod tests {
                 (card, due_at),
             )?;
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_preparation_requires_canonical_routes_only_for_the_opening_lane() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        for canonical in [true, false] {
+            let path = root.path().join(format!("canonical-{canonical}.sqlite3"));
+            let mut db = Database::init(&path)?;
+            save_test_opening(&db, "Fixture", "e2e4")?;
+            tactic(&db, "independent-tactic", None)?;
+            if !canonical {
+                db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+            } else {
+                db.execute("UPDATE openings SET route='unused historical payload'", [])?;
+            }
+            while !queue_store::seed_batch(&mut db)? {}
+            open_day(&mut db, &key, now)?;
+            let writer = Writer::start(db, None)?;
+            let mut priority = None;
+            let opening = tokio::task::block_in_place(|| {
+                turn(&path, &writer, now, Lane::Openings, &mut priority)
+            });
+            if canonical {
+                assert!(opening?);
+            } else {
+                assert!(
+                    opening
+                        .expect_err("original route must not prepare openings")
+                        .is::<Preparing>()
+                );
+            }
+            assert!(tokio::task::block_in_place(|| {
+                turn(&path, &writer, now, Lane::Tactics, &mut priority)
+            })?);
+            let db = Database::read(&path)?;
+            let day = day(&db, &key)?.context("Missing current Study day")?;
+            let clock = clock(&db)?;
+            assert_eq!(day.openings_ready(&clock), canonical);
+            assert_eq!(day.tactics, Some(clock.tactics));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_opening_order_uses_only_published_route_availability() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("retained-order.sqlite3");
+        let mut db = Database::predecessor(&path, 74)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        save_test_opening(&db, "Fixture", "e2e4")?;
+        tactic(&db, "independent-tactic", Some(now - 60))?;
+        db.execute(
+            "INSERT INTO learning
+             SELECT id,5,3,?1,?2 FROM active_cards WHERE kind='opening'",
+            (now - 86400, now - 60),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let read_order = |db: &Connection| -> Result<(bool, i64, i64)> {
+            Ok(db.query_row(
+                "SELECT opening_unavailable,
+                        (SELECT COUNT(*) FROM study_order_entry WHERE generation=s.head AND kind='opening'),
+                        (SELECT COUNT(*) FROM study_order_entry WHERE generation=s.head AND kind='tactic')
+                 FROM study_order_state s",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        };
+        assert_eq!(read_order(&db)?, (false, 1, 1));
+
+        // Model a retained order already published before Catalog made
+        // canonical availability authoritative for all consumers.
+        db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+        let tactic_version = day(&db, &key)?.unwrap().tactics;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        let retained_day = day(&db, &key)?.unwrap();
+        assert!(!retained_day.openings_ready(&clock(&db)?));
+        assert_eq!(retained_day.tactics, tactic_version);
+        assert!(matches!(queue_store::select(&db, now), Err(error) if error.is::<Preparing>()));
+
+        // A publication substitution holds the underlying canonical value fixed
+        // and leaves only the published route unavailable.
+        db.execute(
+            "UPDATE openings SET canonical_route=route WHERE canonical_route IS NULL",
+            [],
+        )?;
+        db.execute_batch(
+            "CREATE TEMP VIEW active_opening_routes AS
+             SELECT id,repertoire_id,color,NULL AS route,start_at
+             FROM main.active_opening_routes;",
+        )?;
+        order::prepare_test(&mut db, now)?;
+        assert_eq!(read_order(&db)?, (true, 0, 1));
+        assert_eq!(order::head(&db, &key)?.unwrap().card, "independent-tactic");
         Ok(())
     }
 

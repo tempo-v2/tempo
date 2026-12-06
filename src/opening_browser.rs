@@ -80,7 +80,8 @@ fn has_path(db: &Connection, book: &Address, root: &str, key: &str) -> Result<bo
          CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
-           AND m.drill_path>=?4 AND m.drill_path<?5)",
+           AND m.drill_path>=?4 AND m.drill_path<?5
+           AND EXISTS(SELECT 1 FROM opening_available_paths p WHERE p.id=m.line))",
     )?;
     Ok(
         query.query_row((&book.id, &book.color, root, key, format!("{key}~")), |r| {
@@ -127,6 +128,7 @@ fn lines(
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
            AND m.drill_path>=?4 AND m.drill_path<?5
+           AND EXISTS(SELECT 1 FROM opening_available_paths p WHERE p.id=m.line)
            AND (m.drill_path,m.line)>(?6,?7)
          ORDER BY m.drill_path,m.line LIMIT ?8",
     )?;
@@ -409,8 +411,8 @@ pub(crate) fn conflict(
     };
     let mut query = tx.prepare_cached(
         "SELECT membership.line,
-                CASE WHEN octet_length(coalesce(o.canonical_route,o.route))<=16384
-                     THEN coalesce(o.canonical_route,o.route) END, o.start_at
+                CASE WHEN octet_length(o.canonical_route)<=16384
+                     THEN o.canonical_route END, o.start_at
          FROM opening_reply_line membership
          CROSS JOIN opening_catalog_head h
          CROSS JOIN opening_catalog_line active
@@ -432,9 +434,11 @@ pub(crate) fn conflict(
         let Some(encoded) = row.get::<_, Option<String>>(1)? else {
             continue;
         };
-        let route: chess::Route = serde_json::from_str(&encoded)?;
+        let Ok(route) = serde_json::from_str::<chess::Route>(&encoded) else {
+            continue;
+        };
         let mut index_of_move = None;
-        chess::visit_route(&route, |index, board, movement| {
+        let visited = chess::visit_route(&route, |index, board, movement| {
             ensure!(!stopped(), Unavailable);
             if index >= start_at
                 && chess::uci(movement) == saved
@@ -443,7 +447,11 @@ pub(crate) fn conflict(
                 index_of_move.get_or_insert(index);
             }
             Ok(())
-        })?;
+        });
+        if visited.is_err() {
+            ensure!(!stopped(), Unavailable);
+            continue;
+        }
         if let Some(ply) = index_of_move {
             let name = tx
                 .query_row(
@@ -519,6 +527,7 @@ mod tests {
                         "repertoire_choices",
                         "opening_catalog_head",
                         "opening_catalog_line",
+                        "opening_available_paths",
                         "opening_line_revision",
                         "published_opening_payloads",
                         "openings",
@@ -551,16 +560,27 @@ mod tests {
         ];
         assert_eq!(lookup(&other_order)?["books"][0]["matched"], 0);
         let alternative = [&saved[..8], &["c2c4", "g8f6", "b1c3"]].concat();
-        let mut reader = Database::read(&path)?;
-        let conflict_result = conflict(
-            &mut reader,
-            serde_json::from_value(json!({
-                "dataset": dataset, "book": {"id":book, "color":"white"},
-                "moves": alternative, "start_at": 8,
-            }))?,
-            &|| false,
-        )?;
-        let conflict_result = serde_json::to_value(conflict_result)?;
+        let conflict_lookup = || -> Result<Value> {
+            let mut reader = Database::read(&path)?;
+            reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "openings",
+                    column_name: "route",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            let result = conflict(
+                &mut reader,
+                serde_json::from_value(json!({
+                    "dataset": dataset, "book": {"id":book, "color":"white"},
+                    "moves": alternative, "start_at": 8,
+                }))?,
+                &|| false,
+            )?;
+            assert_eq!(reader.total_changes(), 0);
+            Ok(serde_json::to_value(result)?)
+        };
+        let conflict_result = conflict_lookup()?;
         assert_eq!(conflict_result["saved"], "f1b5");
         assert_eq!(conflict_result["proposed"], "c2c4");
         assert_eq!(conflict_result["witness"]["line_id"], *line);
@@ -572,6 +592,22 @@ mod tests {
             now_covered["books"][0]["lines"][0]["name"],
             "Caro-Kann after Nf6"
         );
+        writer.execute("UPDATE openings SET canonical_route=NULL WHERE id=?1", [line])?;
+        let unavailable = lookup(&saved)?;
+        assert!(
+            unavailable["books"][0]["lines"].as_array().unwrap().iter()
+                .all(|entry| entry["id"] != *line)
+        );
+        for route in [None, Some(r#"{"fen":"invalid","moves":["e2e4"]}"#)] {
+            writer.execute(
+                "UPDATE openings SET canonical_route=?2 WHERE id=?1",
+                (line, route),
+            )?;
+            let missing_witness = conflict_lookup()?;
+            assert_eq!(missing_witness["saved"], "f1b5");
+            assert_eq!(missing_witness["proposed"], "c2c4");
+            assert!(missing_witness["witness"].is_null());
+        }
         Ok(())
     }
 }
