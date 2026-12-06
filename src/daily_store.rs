@@ -13,7 +13,7 @@ use crate::{
     writer::Writer,
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
 use std::{
@@ -42,6 +42,17 @@ pub(crate) fn day_at(now: i64) -> Result<String> {
         .context("Invalid Study clock")?
         .with_timezone(&Local)
         .date_naive()
+        .to_string())
+}
+
+// Today and the preceding 89 calendar days in the Study time zone.
+const GAME_PUZZLE_DAYS: u64 = 90;
+
+pub(crate) fn game_puzzle_start(day: &str) -> Result<String> {
+    Ok(day
+        .parse::<NaiveDate>()?
+        .checked_sub_days(Days::new(GAME_PUZZLE_DAYS - 1))
+        .context("Invalid game puzzle window")?
         .to_string())
 }
 
@@ -471,9 +482,14 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
         "SELECT count(*) FROM (
            SELECT 1 FROM prepared_queue INDEXED BY prepared_immediate_tactic
            WHERE active=1 AND reserved=0 AND due_at IS NULL
-             AND tactic_source IS NOT NULL AND tactic_hold_until IS NULL LIMIT 10001
+             AND tactic_source='captured' AND tactic_hold_until IS NULL
+           UNION ALL
+           SELECT 1 FROM prepared_queue INDEXED BY prepared_immediate_game
+           WHERE active=1 AND reserved=0 AND due_at IS NULL
+             AND tactic_source='games' AND tactic_hold_until IS NULL
+             AND game_played_day BETWEEN ?1 AND ?2 LIMIT 10001
          )",
-        [],
+        (game_puzzle_start(&day.key)?, &day.key),
         |row| row.get(0),
     )?;
     reviews += committed_due;
@@ -512,19 +528,28 @@ fn due_rows(db: &Connection, day: &Day) -> Result<Vec<Due>> {
         FROM prepared_queue p WHERE p.active=1 AND p.reserved=0 AND p.due_at<=?1
           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
           AND p.schedule_version<=?2 AND p.availability_version<=?2
+          AND (p.tactic_source IS NOT 'games' OR p.game_played_day BETWEEN ?4 AND ?3)
           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?3))
           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)
         ORDER BY p.due_at,p.card_id"
     ))?;
-    let rows = stmt.query_map((day.cutoff, day.high_water, &day.key), |r| {
-        Ok(Due {
-            card: r.get(0)?,
-            kind: r.get(1)?,
-            schedule: r.get(2)?,
-            group: r.get(3)?,
-            slot: r.get(4)?,
-        })
-    })?;
+    let rows = stmt.query_map(
+        (
+            day.cutoff,
+            day.high_water,
+            &day.key,
+            game_puzzle_start(&day.key)?,
+        ),
+        |r| {
+            Ok(Due {
+                card: r.get(0)?,
+                kind: r.get(1)?,
+                schedule: r.get(2)?,
+                group: r.get(3)?,
+                slot: r.get(4)?,
+            })
+        },
+    )?;
     let mut items = Vec::new();
     let mut bytes = 0;
     for row in rows {
@@ -580,9 +605,11 @@ fn stage_due(
         WHERE p.card_id=?4 AND p.active=1 AND p.reserved=0 AND p.schedule_version=?5
           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
           AND p.availability_version<=?6
+          AND (p.tactic_source IS NOT 'games' OR p.game_played_day BETWEEN ?7 AND ?1)
           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)",
     )?;
+    let game_start = game_puzzle_start(&day.key)?;
     for (offset, due) in rows.iter().enumerate() {
         insert.execute(params![
             day.key,
@@ -590,7 +617,8 @@ fn stage_due(
             start + offset,
             due.card,
             due.schedule,
-            day.high_water
+            day.high_water,
+            game_start
         ])?;
     }
     drop(insert);
@@ -3338,6 +3366,8 @@ mod tests {
         db.execute("UPDATE new_opening_settings SET tactic_limit=1", [])?;
         tactic(&db, "ordinary-new", None)?;
         tactic(&db, "ordinary-review", Some(now - 1))?;
+        crate::games::test_puzzle_game(&db, "held", Some(&key))?;
+        crate::games::test_puzzle_game(&db, "game-occurrence", Some(&key))?;
         tactic(&db, "held-game", None)?;
         db.execute(
             "UPDATE cards SET source_game_id='held',source_ply=0 WHERE id='held-game'",
@@ -3699,6 +3729,7 @@ mod tests {
         )?;
         tactic(&db, "regular-tactic", Some(now - 1))?;
         for card in ["game-a", "game-b", "game-c"] {
+            crate::games::test_puzzle_game(&db, card, Some(&day_at(now)?))?;
             tactic(&db, card, None)?;
             db.execute(
                 "UPDATE cards SET source_game_id=?1,source_ply=0 WHERE id=?1",
@@ -3757,11 +3788,155 @@ mod tests {
     }
 
     #[test]
+    fn schema_69_game_puzzle_recency_filters_study_and_the_game_backlog() -> Result<()> {
+        use crate::queue_store::TacticSource;
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("retained-game-window.sqlite3");
+        let mut db = Database::predecessor(&path, 69)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let first = game_puzzle_start(&key)?;
+        let first_day = first.parse::<NaiveDate>()?;
+        let expired = first_day.pred_opt().unwrap().to_string();
+        let tomorrow = key.parse::<NaiveDate>()?.succ_opt().unwrap().to_string();
+        db.execute("UPDATE new_opening_settings SET tactic_limit=0", [])?;
+        for (card, played, due) in [
+            ("a-old-intro", Some(expired.as_str()), None),
+            ("b-unknown", None, None),
+            ("c-future", Some(tomorrow.as_str()), None),
+            ("d-invalid", Some("2026.02.30"), None),
+            ("e-boundary", Some(first.as_str()), None),
+            ("f-old-review", Some(expired.as_str()), Some(now - 2)),
+            ("g-recent-review", Some(key.as_str()), Some(now - 1)),
+        ] {
+            crate::games::test_puzzle_game(&db, card, played)?;
+            tactic(&db, card, due)?;
+            db.execute(
+                "UPDATE cards SET source_game_id=?1,source_ply=0 WHERE id=?1",
+                [card],
+            )?;
+        }
+        db.execute(
+            "UPDATE games SET occurrence=json_array(?1,NULL,NULL) WHERE id='e-boundary'",
+            [&first],
+        )?;
+        db.execute(
+            "UPDATE games SET played_on=?1 WHERE id='e-boundary'",
+            [&expired],
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        db.execute(
+            "UPDATE cards SET title=CAST(x'ff' AS TEXT) WHERE kind='tactic'",
+            [],
+        )?;
+        let old_review = crate::db::learning_snapshot(&db, "f-old-review")?;
+        let verify_counts = |db: &Connection, immediate, reviews| -> Result<()> {
+            let status = counts(db, now)?.unwrap();
+            assert_eq!(status["immediate"], immediate);
+            assert_eq!(status["reviews"], reviews);
+            Ok(())
+        };
+        prepare_test_day(&mut db, now)?;
+        verify_counts(&db, 1, 1)?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "games" | "game_puzzle_chronology",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let dataset = crate::db::dataset(&db)?;
+        let next = |after| Next {
+            after,
+            dataset: Some(dataset.clone()),
+        };
+        let boundary = review::next_at(&mut db, next(None), now)?.unwrap();
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, boundary.attempt)?,
+            "e-boundary"
+        );
+        assert_eq!(
+            review::next_requested(&mut db, (next(None), Some(TacticSource::Games)))?
+                .unwrap()
+                .attempt,
+            boundary.attempt
+        );
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        db.execute(
+            "UPDATE games SET occurrence='[null,null,null]' WHERE id='e-boundary'",
+            [],
+        )?;
+        let answer = || AnswerIntentV1 {
+            dataset: dataset.clone(),
+            attempt: boundary.attempt,
+            action: AnswerAction::Play("e2e4".into()),
+        };
+        let receipt = review::answer(&mut db, answer())?;
+        assert_eq!(
+            serde_json::to_value(receipt)?,
+            serde_json::to_value(review::answer(&mut db, answer())?)?
+        );
+
+        let scheduled = review::next_requested(
+            &mut db,
+            (next(Some(boundary.attempt)), Some(TacticSource::Games)),
+        )?
+        .unwrap();
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, scheduled.attempt)?,
+            "g-recent-review"
+        );
+        review::answer(
+            &mut db,
+            AnswerIntentV1 {
+                dataset: dataset.clone(),
+                attempt: scheduled.attempt,
+                action: AnswerAction::Play("e2e4".into()),
+            },
+        )?;
+        assert!(
+            review::next_requested(
+                &mut db,
+                (next(Some(scheduled.attempt)), Some(TacticSource::Games))
+            )?
+            .is_none()
+        );
+        assert_eq!(
+            crate::db::learning_snapshot(&db, "f-old-review")?,
+            old_review
+        );
+        db.execute(
+            "UPDATE games SET played_on=replace(?1,'-','.') WHERE id='f-old-review'",
+            [&key],
+        )?;
+        prepare_test_day(&mut db, now)?;
+        verify_counts(&db, 0, 1)?;
+        assert_eq!(
+            crate::db::learning_snapshot(&db, "f-old-review")?,
+            old_review
+        );
+        let restored = review::next_at(&mut db, next(None), now)?.unwrap();
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, restored.attempt)?,
+            "f-old-review"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn schema_68_personal_tactics_are_due_with_zero_new_allowance() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("retained-immediate.sqlite3");
         let db = Database::predecessor(&path, 68)?;
         let now = Utc::now().timestamp();
+        crate::games::test_puzzle_game(&db, "game", Some(&day_at(now)?))?;
         db.execute("UPDATE new_opening_settings SET tactic_limit=0", [])?;
         for card in ["captured", "game", "learned", "ordinary"] {
             tactic(&db, card, (card == "learned").then_some(now + 86_400))?;

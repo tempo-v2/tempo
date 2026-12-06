@@ -436,6 +436,16 @@ pub fn archived_source_day(db: &Connection, id: &str) -> Result<Option<NaiveDate
     })
 }
 
+#[cfg(test)]
+pub(crate) fn test_puzzle_game(db: &Connection, id: &str, day: Option<&str>) -> Result<()> {
+    db.execute(
+        "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome,played_on)
+         VALUES (?1,'w','b','white',zeroblob(8),'[null,null,null]','*',?2)",
+        (id, day),
+    )?;
+    Ok(())
+}
+
 fn archived_display_date(played_on: Option<&str>) -> Option<NaiveDate> {
     let played_on = played_on?;
     NaiveDate::parse_from_str(played_on, "%Y.%m.%d")

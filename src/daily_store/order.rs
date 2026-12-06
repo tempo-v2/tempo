@@ -5,7 +5,7 @@ use crate::{
     queue_store,
 };
 use anyhow::{Result, ensure};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::VecDeque, time::Instant};
 
@@ -231,7 +231,7 @@ fn capture(
     // Charge text before copying it out of SQLite. All streams share
     // this budget, including alternate lane captures for rank publication.
     let mut remaining = super::CAPTURE_BYTES - std::mem::size_of::<Input>() - key.len();
-    let immediate = read_immediate(db, &mut remaining)?;
+    let immediate = read_immediate(db, &day.key, &mut remaining)?;
     let pending = read_pending(db, &day, work.openings, work.tactics, false, &mut remaining)?;
     let tactic_pending = read_pending(db, &day, false, work.tactics, true, &mut remaining)?;
     Ok(Some(Input {
@@ -267,21 +267,46 @@ fn capture(
     }))
 }
 
-fn read_immediate(db: &Connection, remaining: &mut usize) -> Result<VecDeque<Entry>> {
-    let mut statement = db.prepare_cached(
+fn read_immediate(db: &Connection, day: &str, remaining: &mut usize) -> Result<VecDeque<Entry>> {
+    let mut entries = VecDeque::new();
+    let mut captured = db.prepare_cached(
         "SELECT card_id,kind,availability_version,schedule_version
          FROM prepared_queue INDEXED BY prepared_immediate_tactic
          WHERE active=1 AND reserved=0 AND due_at IS NULL
-           AND tactic_source IS NOT NULL AND tactic_hold_until IS NULL
-         ORDER BY CASE tactic_source WHEN 'captured' THEN 0 ELSE 1 END,availability_version,card_id LIMIT ?1",
+           AND tactic_source='captured' AND tactic_hold_until IS NULL
+         ORDER BY availability_version,card_id LIMIT ?1",
     )?;
-    let mut rows = statement.query([WINDOW])?;
-    let mut entries = VecDeque::new();
+    let mut games = db.prepare_cached(
+        "SELECT card_id,kind,availability_version,schedule_version
+         FROM prepared_queue INDEXED BY prepared_immediate_game
+         WHERE active=1 AND reserved=0 AND due_at IS NULL
+           AND tactic_source='games' AND tactic_hold_until IS NULL
+           AND game_played_day=?1
+         ORDER BY availability_version,card_id LIMIT ?2",
+    )?;
+    let mut rows = captured.query([WINDOW])?;
     while let Some(value) = rows.next()? {
         charge_capture(value, remaining)?;
         let mut entry = row(value)?;
         entry.affects_kind_order = false;
         entries.push_back(entry);
+    }
+    let capacity = WINDOW - entries.len();
+    if capacity > 0 {
+        let first = super::game_puzzle_start(day)?.parse::<NaiveDate>()?;
+        let mut candidates = Vec::new();
+        for date in first.iter_days().take(super::GAME_PUZZLE_DAYS as usize) {
+            let mut rows = games.query((date.to_string(), capacity))?;
+            while let Some(value) = rows.next()? {
+                charge_capture(value, remaining)?;
+                let mut entry = row(value)?;
+                entry.affects_kind_order = false;
+                candidates.push(entry);
+            }
+        }
+        candidates
+            .sort_unstable_by(|a, b| (a.availability, &a.card).cmp(&(b.availability, &b.card)));
+        entries.extend(candidates.into_iter().take(capacity));
     }
     Ok(entries)
 }
@@ -891,7 +916,7 @@ mod tests {
                 }),
             );
             let mut remaining = super::super::CAPTURE_BYTES;
-            let immediate = read_immediate(db, &mut remaining);
+            let immediate = read_immediate(db, &day.key, &mut remaining);
             let ordinary = super::super::tactic_draft(db, &day, version);
             db.progress_handler(0, None::<fn() -> bool>);
             assert_eq!(
@@ -927,8 +952,7 @@ mod tests {
         let tx = db.transaction()?;
         tx.execute_batch(
             "DROP INDEX prepared_immediate_tactic;
-             CREATE INDEX prepared_immediate_tactic ON prepared_queue(
-                CASE tactic_source WHEN 'captured' THEN 0 ELSE 1 END,availability_version,card_id);",
+             CREATE INDEX prepared_immediate_tactic ON prepared_queue(availability_version,card_id);",
         )?;
         let negative = measure(&tx)?;
         assert!(
