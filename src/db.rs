@@ -169,6 +169,7 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn add_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(STUDY_SUMMARY_BUCKET)?;
+        db.execute_batch(include_str!("opening_study_focus.sql"))?;
         db.execute_batch(
             "ALTER TABLE prepared_queue ADD COLUMN tactic_source TEXT;
              ALTER TABLE prepared_queue ADD COLUMN tactic_hold_until TEXT;
@@ -188,6 +189,11 @@ impl Database {
     pub(crate) fn remove_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(
             "ALTER TABLE attempts DROP COLUMN summary_bucket;
+             DROP TABLE opening_study_focus;
+             DROP INDEX queue_opening_focus_pending;
+             ALTER TABLE queue_issued DROP COLUMN opening_focus;
+             ALTER TABLE queue_pending DROP COLUMN opening_focus;
+             ALTER TABLE study_add_new DROP COLUMN opening_focus;
              DROP INDEX prepared_immediate_tactic;
              DROP INDEX prepared_immediate_game;
              DROP TABLE game_puzzle_day;
