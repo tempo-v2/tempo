@@ -3,6 +3,7 @@ import {
   EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
   useLineEditStatus, usePendingLineEdit,
 } from "./edit_opening.jsx";
+import { PositionEngineReview } from "./position_engine_review.jsx";
 import { SimilarMoves } from "./similar_moves.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Study } from "./study.jsx";
@@ -288,7 +289,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     const played = play(board, move);
     sounds.play(moveCue(played, board));
     editDraft({ ...draft, moves: [...draft.moves, move] });
+  }
 
+  function appendContinuation(moves) {
+    if (busy || holdDraft) return;
+    const board = position(draft);
+    for (const move of moves) play(board, move);
+    resetDraft({ ...draft, moves: [...draft.moves, ...moves] });
   }
 
   function cancelSource() {
@@ -519,7 +526,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     if (!originActive()) return;
     notify("Line is in your repertoire. New responses enter the next daily queue.");
     if (browserDataset) return;
-    setCreating(true);
+    if (fromGame) {
+      setCreating(false);
+      setDraftPaused(false);
+    }
     setSavedRevision(revision => revision + 1);
     onSaved();
     if (request.destination.kind === "new") loadRepertoires();
@@ -893,7 +903,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
     {!browserDataset && <button disabled={busy} onClick={() => {
       resetDraft(initial); setDraftDataset(null); setUncoveredReply(undefined); setDestination(fromGame ? null : "new");
     }}>Start over</button>}
-    <span>{draft.moves.length - draft.start_at} continuation plies</span>
+    <span>{showGameDraft ? `Line through ${game.moveNumber() - Number(game.turn() === "w")}${game.turn() === "w" ? "..." : "."}${game.history().at(-1)}` :
+      `${draft.moves.length - draft.start_at} continuation plies`}</span>
   </div>;
   return <section aria-label="Openings"><h1>{browserDataset ? "Save analysis line" : "Openings"}</h1>
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
@@ -947,6 +958,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
           {drafting && draftControls}
+          {showGameDraft && !busy && !holdDraft && <PositionEngineReview key={JSON.stringify([dataset, draft.fen, draft.moves])}
+            board={game} onUse={appendMove} onUseLine={appendContinuation} />}
           {drafting && <form onSubmit={save}>
             <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}
               value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
@@ -980,7 +993,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onBrowserDraf
             </select></label>
             {saveDestination && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
             {draft.moves.length <= draft.start_at && <p>{showGameDraft
-              ? "Play your reply on the board or choose a move from similar positions."
+              ? "Play your reply on the board or ask Stockfish for suggestions."
               : "Play a move on the board or use moves from a PGN to start the line."}</p>}
             {replacementSaved && <p role="status">Reply replaced. Your continuation is ready to save.</p>}
             <button className="primary" disabled={busy || !destination || !canUseDraftProfile || (Boolean(saveDestination) && !canUseLibrary) ||

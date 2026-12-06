@@ -8,6 +8,7 @@ import { More } from "./library.jsx";
 import { emptyArchive, observeGameArchive } from "./game_archive.js";
 import { decodeGameJobs } from "./game_job_status.js";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
+import { PositionEngineReview } from "./position_engine_review.jsx";
 import { PositionNote } from "./position_note.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -67,7 +68,11 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const [fork, setFork] = useState(null);
   const visibleGame = game && (mode === "games" ? !fork : dataset && fork?.dataset === dataset);
   const [{ ply, variation }, setReplayPosition] = useState({ ply: 0, variation: null });
-  const setPly = (ply) => setReplayPosition(current => ({ ...current, ply }));
+  const [analysisIntent, setAnalysisIntent] = useState(null);
+  const setPly = (ply) => {
+    setAnalysisIntent(null);
+    setReplayPosition(current => ({ ...current, ply }));
+  };
   const [repertoire, setRepertoire] = useState(null);
   const [username, setUsername] = useState("");
   const [pgn, setPgn] = useState("");
@@ -98,6 +103,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   }, []);
   const [replayFailure, setReplayFailure] = useState(null);
   function openReplay(selection) {
+    setAnalysisIntent(null);
     cancelReplay.current?.();
     setReplayFailure(null);
     cancelReplay.current = visibleRead(async (signal) => {
@@ -189,10 +195,16 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     if (mode === "forks") clearReplay();
   }, [dataset]);
   function reviewPosition(target) {
+    setAnalysisIntent(null);
     setReplayPosition({ ply: target, variation: null });
     if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
+  function analyzeMove(target) {
+    reviewPosition(target);
+    setAnalysisIntent({ game, ply: target });
+  }
   function showVariation(kind, ply, movement) {
+    setAnalysisIntent(null);
     setReplayPosition({ ply: ply + 1, variation: { kind, ply, movement } });
     if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
@@ -210,6 +222,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     finally { setBusy(false); }
   }
   function clearReplay() {
+    setAnalysisIntent(null);
     setNoteAddress(null);
     cancelReplay.current?.();
     setReplayFailure(null);
@@ -248,7 +261,10 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       <div>{visibleGame && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
         <Replay sounds={sounds} route={reviewRoute} color={game.learner_color} ply={ply} onPly={setPly}
-          controlsTarget={controlsTarget}>
+          controlsTarget={controlsTarget} renderPositionControls={board => !fork && !variation && ply < game.route.moves.length &&
+            <PositionEngineReview key={JSON.stringify([game.dataset, game.id, ply, board.fen()])}
+              board={board} played={game.route.moves[ply]}
+              intent={analysisIntent?.game === game && analysisIntent.ply === ply ? analysisIntent : null} />}>
           <div className="controls">
             <button disabled={Boolean(variation)} onClick={() => draftOpening(ply)}>Add line from board position</button>
             {notePly < game.route.moves.length && <button type="button"
@@ -277,7 +293,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           game={game} variation={variation} onReview={reviewPosition}
           onShow={(ply, movement) => showVariation("capture", ply, movement)} onReset={closeCaptureVariation} />}
         {visibleGame && !fork && !variation && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
-          retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} />}
+          retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} onAnalyze={analyzeMove} />}
         <h2>Game archive</h2>
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
           <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}
@@ -308,6 +324,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
                   className={game?.id === row.id ? "selected" : undefined} onClick={() => {
                     cancelReplay.current?.();
                     setReplayFailure(null);
+                    setAnalysisIntent(null);
                     setGame(row);
                     setFork(null);
                     setReplayPosition({ ply: 0, variation: null });

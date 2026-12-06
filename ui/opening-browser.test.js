@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
@@ -237,6 +238,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const similar = [];
   const repertoireReads = [];
   const feedbackRequests = [];
+  const engineRequests = [];
+  const suggestedLine = ["f3e5", "d7d6", "e5f3", "f6e4", "d2d4", "d6d5", "f1d3", "f8d6",
+    "e1g1", "e8g8", "c2c4", "c7c6"];
+  let engineFixture = false;
+  let engineUnavailable = true;
   const savedLineReads = [];
   const renameReads = [];
   let switchAfterRename = false;
@@ -334,7 +340,19 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         if (expected !== dataset) return staleFeedback();
         return Response.json({ id: "saved", color: "white", example_line: "Verified current name", name_revision: 2 });
       }
-      case "/api/openings/engine-moves": return Response.json({ status: "unavailable" });
+      case "/api/openings/engine-moves": {
+        const input = JSON.parse(request.body);
+        engineRequests.push(input);
+        if (!engineFixture || engineUnavailable) return Response.json({ status: "unavailable" });
+        const board = new Chess(input.fen);
+        const index = (board.moveNumber() - 3) * 2 + Number(board.turn() === "b");
+        const first = suggestedLine[index];
+        const roots = board.moves({ verbose: true }).map(move => move.lan);
+        assert.ok(roots.includes(first));
+        if (!input.scored) return Response.json({ status: "ranked", first_moves: [first] });
+        return Response.json({ status: "evaluated", depth: 8, lines: [first, ...roots.filter(move => move !== first)]
+          .map((first_move, index) => ({ first_move, score: { kind: "centipawns", white: index ? -24 : 118 } })) });
+      }
       case "/api/openings/maia": return Response.json({ kind: "unavailable" });
       case "/api/openings/similar-moves":
         similar.push(JSON.parse(request.body));
@@ -349,7 +367,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/games/archive/pattern-game":
         assert.equal(url.searchParams.get("dataset"), "A");
         if (switchAfterPatternGame) dataset = "B";
-        return Response.json({ dataset: "A", id: "pattern-game", route: gameRoute,
+        return Response.json({ dataset: "A", id: "pattern-game",
+          route: engineFixture ? { ...gameRoute, moves: [...gameRoute.moves, "a2a3"] } : gameRoute,
           white: "White", black: "Black", learner_color: "white" });
       case "/api/games/archive/pattern-game/repertoires": {
         const expected = url.searchParams.get("dataset");
@@ -595,6 +614,52 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
       assert.equal(feedbackRequests.length, retired, "retired feedback cannot refresh on visibility");
     }
+
+    staleFeedbackRead = undefined;
+    engineFixture = true;
+    const beforeEngine = engineRequests.length;
+    const beforeOpeningSave = deliveries.length;
+    await openPatternEvidence();
+    await click("Replay game");
+    await click("Review uncovered reply");
+    assert.equal(engineRequests.length, beforeEngine, "replay and its opening report make no engine request");
+    await click("Analyze your move with Stockfish");
+    assert.match(document.body.textContent, /Stockfish is unavailable/);
+    const address = new Chess(gameRoute.fen);
+    for (const move of gameRoute.moves) address.move(move);
+    assert.deepEqual(engineRequests.at(-1), { fen: address.fen(), scored: true });
+    engineUnavailable = false;
+    await click("Analyze 3.a3 with Stockfish");
+    assert.match(document.body.textContent, /Nxe5 · \+1\.18 · Best move/);
+    assert.match(document.body.textContent, /a3 · -0\.24 · Played/);
+
+    await click("Add line for Nf6");
+    assert.equal(engineRequests.length, beforeEngine + 2, "opening the draft makes no engine request");
+    await playA3();
+    assert.equal(button("Add line").disabled, false, "manual authoring remains available");
+    await click("Undo");
+    await click("Build a line with Stockfish");
+    const moveLimit = document.querySelector('input[type="number"]');
+    assert.ok(moveLimit);
+    assert.equal(Boolean(moveLimit.closest("form")), false, "optional preview validation cannot gate the durable save form");
+    await click("Preview Stockfish continuation");
+    const path = new Chess(address.fen());
+    const expectedPositions = suggestedLine.map(move => {
+      const fen = path.fen();
+      path.move(move);
+      return { fen };
+    });
+    assert.deepEqual(engineRequests.slice(beforeEngine + 2), expectedPositions);
+    assert.equal(deliveries.length, beforeOpeningSave, "preview performs no durable write");
+    assert.equal(button("Add line").disabled, true, "preview has not edited the draft");
+    await click("Use this continuation");
+    assert.match(document.body.textContent, /Line through 8\.\.\.c6/);
+    await submit("Add line");
+    assert.deepEqual(deliveries.at(-1), { dataset: "A", name: "", color: "white", start_at: 4,
+      route: { ...gameRoute, moves: [...gameRoute.moves, ...suggestedLine] }, destination: { kind: "existing", repertoire_id: "saved" } });
+    assert.equal(deliveries.length, beforeOpeningSave + 1);
+    assert.equal(Boolean(button("Resume line draft")), false);
+    engineFixture = false;
 
     async function openLibrary() {
       await click("Openings");
