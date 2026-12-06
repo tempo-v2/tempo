@@ -308,6 +308,6 @@ pub struct GlyphWork {
     pub ply: usize,
     pub fen: Option<String>,
     pub movement: Option<String>,
-    pub cached: bool,
+    pub cached_engine: Option<String>,
     pub defense_fen: Option<String>,
 }

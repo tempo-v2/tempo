@@ -154,7 +154,9 @@ pub(crate) fn read(db: &Connection, disclosed: chess::MoveContext) -> Result<Vie
     }
     if db
         .query_row(
-            "SELECT proved FROM move_glyph_sacrifice WHERE fen=?1 AND rules=1 AND movement=?2",
+            "SELECT sacrifice.proved FROM move_glyph_sacrifice sacrifice
+             JOIN move_glyph_evidence root USING (fen,rules,engine)
+             WHERE sacrifice.fen=?1 AND sacrifice.rules=1 AND sacrifice.movement=?2",
             (chess::fen(&board), &disclosed.movement),
             |row| row.get::<_, bool>(0),
         )

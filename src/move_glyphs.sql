@@ -11,6 +11,7 @@ CREATE TABLE move_glyph_sacrifice (
     fen TEXT NOT NULL,
     rules INTEGER NOT NULL,
     movement TEXT NOT NULL,
+    engine TEXT NOT NULL,
     proved INTEGER NOT NULL CHECK(proved IN (0,1)),
     PRIMARY KEY(fen,rules,movement)
 ) STRICT;

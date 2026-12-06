@@ -220,46 +220,24 @@ async fn glyph_turn(path: &Path, engine: &Stockfish, admission: &Semaphore) -> R
         return Ok(false);
     };
     let deadline = Instant::now() + Duration::from_secs(5);
-    let analyze = |fen| {
-        engine.analyze_until(
-            Request {
-                fen,
-                options: Options {
-                    depth: 10,
-                    coverage: Coverage::All {},
-                },
-            },
-            tokio::time::sleep_until(deadline),
-        )
-    };
     let mut frame = None;
-    if let Some(fen) = work.fen.as_ref().filter(|_| !work.cached)
-        && let Ok(analysis @ Analysis::Evaluated { .. }) = analyze(fen.clone()).await
+    if work.cached_engine.is_none()
+        && let Some(fen) = &work.fen
     {
-        let mut value = serde_json::to_value(analysis)?;
-        if let Some(lines) = value["lines"].as_array_mut() {
-            for line in lines {
-                if let Some(line) = line.as_object_mut() {
-                    line.remove("variation");
-                }
-            }
-        }
-        frame = Some(value);
+        frame = glyph_frame(engine, fen, deadline, 0).await?;
     }
     let mut defense = None;
-    if let Some(fen) = work
-        .defense_fen
-        .as_ref()
-        .filter(|_| work.cached || frame.is_some())
-        && let Ok(analysis @ Analysis::Evaluated { .. }) = analyze(fen.clone()).await
+    if (work.cached_engine.is_some() || frame.is_some())
+        && let Some(fen) = &work.defense_fen
+        && let Some(evidence) = glyph_frame(engine, fen, deadline, 2).await?
     {
-        let mut evidence = serde_json::to_value(analysis)?;
-        if let Some(lines) = evidence["lines"].as_array_mut() {
-            for line in lines {
-                if let Some(variation) = line["variation"].as_array_mut() {
-                    variation.truncate(2);
-                }
-            }
+        if work
+            .cached_engine
+            .as_deref()
+            .is_some_and(|cached| evidence["engine"].as_str() != Some(cached))
+            && let Some(root_fen) = &work.fen
+        {
+            frame = glyph_frame(engine, root_fen, deadline, 0).await?;
         }
         defense = Some(wire::ScoredPosition {
             fen: fen.clone(),
@@ -278,6 +256,43 @@ async fn glyph_turn(path: &Path, engine: &Stockfish, admission: &Semaphore) -> R
         .await?,
     )?;
     Ok(true)
+}
+
+async fn glyph_frame(
+    engine: &Stockfish,
+    fen: &str,
+    deadline: Instant,
+    pv_plies: usize,
+) -> Result<Option<Value>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    let request = Request {
+        fen: fen.to_owned(),
+        options: Options {
+            depth: 10,
+            coverage: Coverage::All {},
+        },
+    };
+    let Ok(analysis @ Analysis::Evaluated { .. }) = engine
+        .analyze_until(request, tokio::time::sleep_until(deadline))
+        .await
+    else {
+        return Ok(None);
+    };
+    let mut evidence = serde_json::to_value(analysis)?;
+    if let Some(lines) = evidence["lines"].as_array_mut() {
+        for line in lines {
+            if pv_plies == 0 {
+                line.as_object_mut()
+                    .context("Invalid scored root")?
+                    .remove("variation");
+            } else if let Some(variation) = line["variation"].as_array_mut() {
+                variation.truncate(pv_plies);
+            }
+        }
+    }
+    Ok(Some(evidence))
 }
 
 fn bind_engine(database: &Path) -> Result<UnixListener> {

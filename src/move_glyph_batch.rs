@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Position, Role};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
 const NEXT_SWEEP_SECONDS: i64 = 3600;
@@ -48,7 +48,7 @@ pub(crate) fn offer(db: &Connection, now: i64) -> Result<Option<GlyphWork>> {
         ply,
         fen: None,
         movement: None,
-        cached: false,
+        cached_engine: None,
         defense_fen: None,
     };
     let item = if source < 3 {
@@ -67,19 +67,15 @@ pub(crate) fn offer(db: &Connection, now: i64) -> Result<Option<GlyphWork>> {
         && let Ok(played) = chess::parse_move(&board, &movement)
     {
         let fen = chess::fen(&board);
-        work.cached = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM move_glyph_evidence WHERE fen=?1 AND rules=1)",
-            [&fen],
-            |r| r.get(0),
-        )?;
+        work.cached_engine = cached_engine(db, &fen)?;
         let mover = board.turn();
         let before = material(&board, mover);
         let after = board.play(played)?;
         if after.legal_moves().iter().any(|reply| reply.is_capture() &&
             after.clone().play(*reply).is_ok_and(|accepted| material(&accepted, mover) < before))
             && !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM move_glyph_sacrifice WHERE fen=?1 AND rules=1 AND movement=?2)",
-                (&fen, &movement), |r| r.get::<_, bool>(0),
+                "SELECT EXISTS(SELECT 1 FROM move_glyph_sacrifice WHERE fen=?1 AND rules=1 AND movement=?2 AND engine=?3)",
+                (&fen, &movement, work.cached_engine.as_deref()), |r| r.get::<_, bool>(0),
             )?
         {
             work.defense_fen = Some(chess::fen(&after));
@@ -90,12 +86,21 @@ pub(crate) fn offer(db: &Connection, now: i64) -> Result<Option<GlyphWork>> {
     Ok(Some(work))
 }
 
+fn cached_engine(db: &Connection, fen: &str) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT engine FROM move_glyph_evidence WHERE fen=?1 AND rules=1 AND scores IS NOT NULL",
+        [fen],
+        |row| row.get(0),
+    ).optional()?)
+}
+
 type Cursor = (u8, i64, usize, i64);
 
 pub(crate) struct Prepared {
     basis: Cursor,
     frame: Option<(String, String, String)>,
-    sacrifice: Option<bool>,
+    sacrifice: Option<(String, bool)>,
+    refresh_pending: bool,
 }
 
 pub(crate) fn apply(
@@ -108,19 +113,37 @@ pub(crate) fn apply(
     if cursor(&tx)? != prepared.basis {
         return Ok(());
     }
+    if let Some(fen) = &work.fen
+        && cached_engine(&tx, fen)? != work.cached_engine
+    {
+        return Ok(());
+    }
     let calculated = prepared.frame.is_some();
+    let needs_defense = work.defense_fen.is_some() && prepared.sacrifice.is_none();
     if let (Some(fen), Some((engine, glyphs, scores))) = (&work.fen, prepared.frame) {
         tx.execute(
-            "INSERT INTO move_glyph_evidence VALUES (?1,1,?2,?3,?4) ON CONFLICT DO NOTHING",
+            "INSERT INTO move_glyph_evidence VALUES (?1,1,?2,?3,?4)
+             ON CONFLICT (fen,rules) DO UPDATE SET engine=excluded.engine,
+                glyphs=excluded.glyphs, scores=excluded.scores
+             WHERE engine!=excluded.engine OR scores IS NULL",
             (fen, engine, glyphs, scores),
         )?;
+    } else if prepared.refresh_pending {
+        // Keep complete display evidence while making the next sweep obtain a
+        // root frame before retrying defense on the current engine.
+        tx.execute(
+            "UPDATE move_glyph_evidence SET scores=NULL WHERE fen=?1 AND rules=1 AND engine=?2",
+            (&work.fen, &work.cached_engine),
+        )?;
     }
-    if let (Some(fen), Some(movement), Some(proved)) =
+    if let (Some(fen), Some(movement), Some((engine, proved))) =
         (&work.fen, &work.movement, prepared.sacrifice)
     {
         tx.execute(
-            "INSERT INTO move_glyph_sacrifice VALUES (?1,1,?2,?3) ON CONFLICT DO NOTHING",
-            (fen, movement, proved),
+            "INSERT INTO move_glyph_sacrifice VALUES (?1,1,?2,?3,?4)
+             ON CONFLICT (fen,rules,movement) DO UPDATE SET engine=excluded.engine,
+                proved=excluded.proved WHERE engine!=excluded.engine",
+            (fen, movement, engine, proved),
         )?;
     }
     let (source, row, ply, wait) = if work.row == 0 {
@@ -134,8 +157,8 @@ pub(crate) fn apply(
     } else {
         (work.source, work.row + 1, 0, 0)
     };
-    let unavailable = (work.fen.is_some() && !work.cached && !calculated)
-        || (work.defense_fen.is_some() && prepared.sacrifice.is_none());
+    let cached = work.cached_engine.is_some() && !calculated && !prepared.refresh_pending;
+    let unavailable = (work.fen.is_some() && !cached && !calculated) || needs_defense;
     tx.execute(
         "UPDATE move_glyph_batch SET source=?1,row_cursor=?2,ply=?3,next_sweep=?4 WHERE singleton=1",
         (source, row, ply, wait),
@@ -144,7 +167,7 @@ pub(crate) fn apply(
         tx.execute(
             "UPDATE move_glyph_counts SET examined=examined+1,calculated=calculated+?2,
              skipped=skipped+?3,unavailable=unavailable+?4 WHERE source=?1",
-            (work.source, calculated, work.cached, unavailable),
+            (work.source, calculated, cached, unavailable),
         )?;
     }
     tx.commit()?;
@@ -166,26 +189,39 @@ pub(crate) fn prepare(
         basis,
         frame: None,
         sacrifice: None,
+        refresh_pending: false,
     };
     let Some(fen) = &work.fen else {
         return Ok(Some(prepared));
     };
     let board = chess::strict_position(fen)?;
-    let root: Option<Evidence> = if work.cached && defense.is_some() {
-        db.query_row(
-            "SELECT scores FROM move_glyph_evidence WHERE fen=?1 AND rules=1",
-            [fen],
-            |row| row.get::<_, Option<String>>(0),
-        )?
-        .map(|scores| serde_json::from_str(&scores))
-        .transpose()?
-    } else if !work.cached {
-        frame.map(serde_json::from_value).transpose()?
+    let defense = if let (Some(defense), Some(expected)) = (defense, &work.defense_fen) {
+        ensure!(&defense.fen == expected, "Wrong sacrifice defense position");
+        let position = chess::strict_position(expected)?;
+        let evidence: Evidence = serde_json::from_value(defense.evidence.clone())?;
+        validated_roots(
+            &position,
+            &chess::legal(&position),
+            move_glyphs::DEPTH,
+            &evidence,
+        )?;
+        Some((defense.evidence, evidence))
     } else {
         None
     };
-    if let Some(evidence @ Evidence::Evaluated { engine, .. }) = &root {
-        if !work.cached {
+    let defense_engine = defense
+        .as_ref()
+        .and_then(|(_, evidence)| evaluated_engine(evidence));
+    let refresh = work
+        .cached_engine
+        .as_deref()
+        .zip(defense_engine)
+        .is_some_and(|(cached, defense)| cached != defense);
+    let offered_root = frame.map(serde_json::from_value::<Evidence>).transpose()?;
+    let root = if work.cached_engine.is_none() || refresh {
+        let root = offered_root.filter(|root| !refresh || evaluated_engine(root) == defense_engine);
+        prepared.refresh_pending = refresh && root.is_none();
+        if let Some(evidence @ Evidence::Evaluated { engine, .. }) = &root {
             let glyphs = move_glyphs::classify(&board, evidence)?;
             prepared.frame = Some((
                 engine.clone(),
@@ -193,14 +229,33 @@ pub(crate) fn prepare(
                 serde_json::to_string(evidence)?,
             ));
         }
-        if let (Some(movement), Some(defense), Some(expected)) =
-            (&work.movement, defense, &work.defense_fen)
-        {
-            ensure!(&defense.fen == expected, "Wrong sacrifice defense position");
-            prepared.sacrifice = sound_sacrifice(&board, movement, evidence, defense)?;
-        }
+        root
+    } else if defense.is_some() {
+        let scores: String = db.query_row(
+            "SELECT scores FROM move_glyph_evidence WHERE fen=?1 AND rules=1",
+            [fen],
+            |row| row.get(0),
+        )?;
+        Some(serde_json::from_str(&scores)?)
+    } else {
+        None
+    };
+    if let (Some(root), Some((line_data, defense)), Some(movement)) =
+        (root, defense, &work.movement)
+        && let Some(engine) = evaluated_engine(&root)
+        && Some(engine) == evaluated_engine(&defense)
+    {
+        prepared.sacrifice = sound_sacrifice(&board, movement, &root, &defense, &line_data)?
+            .map(|proof| (engine.to_owned(), proof));
     }
     Ok(Some(prepared))
+}
+
+fn evaluated_engine(evidence: &Evidence) -> Option<&str> {
+    match evidence {
+        Evidence::Evaluated { engine, .. } => Some(engine),
+        Evidence::Terminal => None,
+    }
 }
 
 fn material(board: &Chess, color: Color) -> i32 {
@@ -224,7 +279,8 @@ fn sound_sacrifice(
     board: &Chess,
     movement: &str,
     root: &Evidence,
-    defense: ScoredPosition,
+    defense: &Evidence,
+    line_data: &Value,
 ) -> Result<Option<bool>> {
     let lines = validated_roots(board, &chess::legal(board), move_glyphs::DEPTH, root)?;
     let Some(line) = lines.iter().find(|line| line.first_move == movement) else {
@@ -235,20 +291,11 @@ fn sound_sacrifice(
         return Ok(Some(false));
     }
     let after = board.clone().play(chess::parse_move(board, movement)?)?;
-    ensure!(
-        chess::fen(&after) == defense.fen,
-        "Wrong sacrifice defense position"
-    );
-    let evidence: Evidence = serde_json::from_value(defense.evidence.clone())?;
-    if !matches!((root, &evidence),
-        (Evidence::Evaluated { engine: root_engine, .. }, Evidence::Evaluated { engine, .. }) if root_engine == engine)
-    {
+    let choices = validated_roots(&after, &chess::legal(&after), move_glyphs::DEPTH, defense)?;
+    let Some(scored) = line_data.get("lines").and_then(Value::as_array) else {
         return Ok(None);
-    }
-    let choices = validated_roots(&after, &chess::legal(&after), move_glyphs::DEPTH, &evidence)?;
-    let Some(scored) = defense.evidence.get("lines").and_then(Value::as_array) else {
-        return Ok(Some(false));
     };
+    let mut unfinished = false;
     for (reply, scored_reply) in choices.iter().zip(scored) {
         if !move_glyphs::equivalent(choices[0].score, reply.score) {
             continue;
@@ -261,25 +308,169 @@ fn sound_sacrifice(
         if material(&accepted, mover) >= material(board, mover) {
             continue;
         }
-        let Some(response) = scored_reply["variation"].get(1).and_then(Value::as_str) else {
+        let variation = &scored_reply["variation"];
+        let response = (variation.get(0).and_then(Value::as_str) == Some(&reply.first_move))
+            .then(|| variation.get(1).and_then(Value::as_str))
+            .flatten()
+            .and_then(|movement| chess::parse_move(&accepted, movement).ok());
+        let Some(response) = response else {
+            unfinished |= !accepted.is_game_over();
             continue;
         };
-        if let Ok(response) = chess::parse_move(&accepted, response) {
-            let continuation = accepted.play(response)?;
-            if continuation.is_checkmate()
-                || material(&continuation, mover) < material(board, mover)
-            {
-                return Ok(Some(true));
-            }
+        let continuation = accepted.play(response)?;
+        if continuation.is_checkmate() || material(&continuation, mover) < material(board, mover) {
+            return Ok(Some(true));
         }
     }
-    Ok(Some(false))
+    Ok((!unfinished).then_some(false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::Database;
+
+    fn frame(board: &Chess, engine: &str, best: &str, variation: Option<&[&str]>) -> Value {
+        let mut legal = chess::legal(board);
+        legal.sort_by_key(|movement| movement != best);
+        json!({
+            "status": "evaluated",
+            "engine": engine,
+            "depth": move_glyphs::DEPTH,
+            "lines": legal.iter().map(|movement| {
+                let mut line = json!({
+                    "first_move": movement,
+                    "score": {"kind": "centipawns", "white": if movement == best && board.turn() == Color::White { 300 } else { 0 }},
+                });
+                if movement == best && let Some(variation) = variation {
+                    line["variation"] = json!(variation);
+                }
+                line
+            }).collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn partial_defense_and_engine_change_retry_with_one_coherent_root() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut db = Database::init(&path)?;
+        let fen = "4k3/8/8/8/8/2p5/R7/2K5 w - - 0 1";
+        let movement = "a2b2";
+        let capture = "c3b2";
+        let board = chess::position(fen)?;
+        let after = board.clone().play(chess::parse_move(&board, movement)?)?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+             VALUES('retained','tactic','Puzzle Rush','white',?1,?2,?3,1)",
+            (
+                fen,
+                chess::position_id(&board),
+                json!([movement]).to_string(),
+            ),
+        )?;
+        let defense = |engine: &str, variation: Option<&[&str]>| ScoredPosition {
+            fen: chess::fen(&after),
+            evidence: frame(&after, engine, capture, variation),
+        };
+        let rewind = |db: &Connection| -> Result<()> {
+            db.execute(
+                "UPDATE move_glyph_batch SET row_cursor=0,ply=0 WHERE singleton=1",
+                [],
+            )?;
+            Ok(())
+        };
+        let proof = |db: &Connection| -> Result<Option<(String, bool)>> {
+            Ok(db.query_row(
+                "SELECT engine,proved FROM move_glyph_sacrifice WHERE fen=?1 AND rules=1 AND movement=?2",
+                (fen, movement), |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?)
+        };
+
+        let work = offer(&db, 1)?.unwrap();
+        assert_eq!(
+            work.defense_fen.as_deref(),
+            Some(chess::fen(&after).as_str())
+        );
+        let root = frame(&board, "older", movement, None);
+        let prepared = prepare(
+            &db,
+            &work,
+            Some(root),
+            Some(defense("older", Some(&[capture]))),
+            1,
+        )?
+        .unwrap();
+        apply(&mut db, work, prepared, 1)?;
+        assert_eq!(proof(&db)?, None);
+        rewind(&db)?;
+
+        let work = offer(&db, 2)?.unwrap();
+        assert_eq!(work.cached_engine.as_deref(), Some("older"));
+        let prepared = prepare(
+            &db,
+            &work,
+            None,
+            Some(defense("older", Some(&[capture, "a1a8"]))),
+            2,
+        )?
+        .unwrap();
+        apply(&mut db, work.clone(), prepared, 2)?;
+        assert_eq!(proof(&db)?, None);
+        rewind(&db)?;
+
+        db.execute(
+            "INSERT INTO move_glyph_sacrifice VALUES (?1,1,'a2a1','older',1)",
+            [fen],
+        )?;
+        let newest = Some(defense("newer", Some(&[capture, "c1d1"])));
+        let prepared = prepare(&db, &work, None, newest.clone(), 3)?.unwrap();
+        apply(&mut db, work.clone(), prepared, 3)?;
+        assert_eq!(proof(&db)?, None);
+        assert_eq!(cached_engine(&db, fen)?, None);
+        rewind(&db)?;
+
+        let new_work = offer(&db, 4)?.unwrap();
+        assert!(new_work.cached_engine.is_none());
+        let newest_root = frame(&board, "newer", movement, None);
+        let prepared = prepare(&db, &new_work, Some(newest_root), newest, 4)?.unwrap();
+        // An old preparation racing this one cannot replace its display evidence.
+        let replay = prepare(
+            &db,
+            &new_work,
+            Some(frame(&board, "older", movement, None)),
+            Some(defense("older", Some(&[capture, "c1d1"]))),
+            4,
+        )?
+        .unwrap();
+        apply(&mut db, new_work.clone(), prepared, 4)?;
+        assert_eq!(cached_engine(&db, fen)?.as_deref(), Some("newer"));
+        assert_eq!(proof(&db)?, Some(("newer".into(), true)));
+        rewind(&db)?;
+        let before = db.total_changes();
+        apply(&mut db, new_work, replay, 4)?;
+        assert_eq!(db.total_changes(), before);
+        let read = move_glyphs::read(
+            &db,
+            chess::MoveContext {
+                fen: fen.into(),
+                movement: movement.into(),
+                played: None,
+            },
+        )?;
+        assert_eq!(serde_json::to_value(read)?["move"][0], "sacrifice");
+        assert!(offer(&db, 5)?.unwrap().defense_fen.is_none());
+        let stale = move_glyphs::read(
+            &db,
+            chess::MoveContext {
+                fen: fen.into(),
+                movement: "a2a1".into(),
+                played: None,
+            },
+        )?;
+        assert_eq!(serde_json::to_value(stale)?["move"], json!([]));
+        Ok(())
+    }
 
     #[test]
     fn schema_73_migrates_and_batch_checkout_replays_with_no_extra_writes() -> Result<()> {
