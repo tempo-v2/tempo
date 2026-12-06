@@ -131,6 +131,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
+    check_boundary daily_store::add_new::tests::focused_slot_request_stays_fulfilled_at_zero_after_next_uses_the_slot
     check_boundary daily_store::tests::focused_line_uses_ordinary_intake_and_preserves_competing_moves
     check_boundary daily_store::tests::focused_repertoire_preserves_its_saved_rank_when_unrelated_routes_are_unavailable
     check_boundary daily_store::tests::focused_availability_uses_the_published_line_and_leaves_stop_available
