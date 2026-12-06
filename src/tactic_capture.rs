@@ -364,6 +364,12 @@ mod tests {
         drop(db);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        crate::games::test_puzzle_game(
+            &db,
+            "recorded-game",
+            Some(&crate::daily_store::day_at(now)?),
+        )?;
         let route = crate::chess::parse_gap_pgn("1. e4 *")?.main;
         let game_card = crate::catalog::apply_tactic(
             &db,
@@ -374,6 +380,8 @@ mod tests {
                 source: Some(("recorded-game", 0, "d2d4")),
             })?,
         )?;
+        let day = crate::games::archived_source_day(&db, "recorded-game")?;
+        crate::catalog::publish_game_puzzle_day(&db, &game_card, day)?;
         db.execute(
             "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<160)
              INSERT INTO cards(id,kind,title,color,fen,position_id,answers,source_game_id,source_ply)
@@ -385,7 +393,6 @@ mod tests {
             "INSERT INTO study_card_holds SELECT id,NULL FROM cards WHERE id GLOB '!held-*'",
             [],
         )?;
-        let now = chrono::Utc::now().timestamp();
         while !queue_store::seed_batch(&mut db)? {}
         db.execute("UPDATE new_opening_settings SET tactic_limit=0", [])?;
         crate::daily_store::prepare_test_day(&mut db, now)?;

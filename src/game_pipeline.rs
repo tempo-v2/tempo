@@ -653,8 +653,9 @@ pub(crate) mod tests {
         let import = |db: &mut Connection, fen, moves| -> Result<(String, i64)> {
             db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','running')", [])?;
             let parent = db.last_insert_rowid();
+            let day = crate::daily_store::day_at(chrono::Utc::now().timestamp())?;
             let pgn = format!(
-                "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n{moves} 1/2-1/2"
+                "[White \"Learner\"]\n[Date \"{day}\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n{moves} 1/2-1/2"
             );
             let game =
                 games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
