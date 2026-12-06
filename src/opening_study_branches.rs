@@ -362,6 +362,31 @@ mod tests {
     use chrono::Utc;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn deny_unissued_branch_reads(db: &Connection) -> Arc<AtomicUsize> {
+        db.flush_prepared_statement_cache();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe = reads.clone();
+        db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name:
+                    "opening_study_branch"
+                    | "opening_study_branch_basis"
+                    | "opening_variant"
+                    | "opening_variant_line",
+                ..
+            } => {
+                probe.fetch_add(1, Ordering::Relaxed);
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        reads
+    }
 
     fn save(db: &Connection, name: &str, color: &str, pgn: &str) -> Result<String> {
         catalog::save_opening(
@@ -583,18 +608,7 @@ mod tests {
             assert!(view["opening"].get("guide").is_none());
             assert!(view["opening"].get("repertoire_nudge").is_none());
 
-            db.flush_prepared_statement_cache();
-            db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-                AuthAction::Read {
-                    table_name:
-                        "opening_study_branch"
-                        | "opening_study_branch_basis"
-                        | "opening_variant"
-                        | "opening_variant_line",
-                    ..
-                } => Authorization::Deny,
-                _ => Authorization::Allow,
-            }));
+            let reads = deny_unissued_branch_reads(&db);
             let writes = db.total_changes();
             let action = if preseason {
                 json!({"kind":"play","movement":alternate})
@@ -603,6 +617,11 @@ mod tests {
             };
             let receipt =
                 review::opening_command_at(&mut db, command(&view, action.clone())?, now)?;
+            assert_eq!(
+                reads.load(Ordering::Relaxed),
+                0,
+                "Play attempted a branch read"
+            );
             let after = &receipt["view"];
             assert_eq!(after["opening"]["index"], view["opening"]["index"]);
             if result == "nudge" {
@@ -620,12 +639,18 @@ mod tests {
                 drop(db);
                 let mut db = db::Database::open(&path)?;
                 assert_eq!(issue(&mut db, now)?["opening"]["repertoire_nudge"], true);
+                let reads = deny_unissued_branch_reads(&db);
                 let writes = db.total_changes();
                 assert_eq!(
                     review::opening_command_at(&mut db, command(&view, action)?, now)?,
                     receipt
                 );
                 assert_eq!(db.total_changes(), writes);
+                assert_eq!(
+                    reads.load(Ordering::Relaxed),
+                    0,
+                    "Replay attempted a branch read"
+                );
                 assert!(
                     review::opening_command_at(&mut db, command(&view, play(target))?, now)
                         .is_err()
@@ -636,6 +661,11 @@ mod tests {
                     target
                 };
                 let grade = review::opening_command_at(&mut db, command(after, play(retry))?, now)?;
+                assert_eq!(
+                    reads.load(Ordering::Relaxed),
+                    0,
+                    "Retry attempted a branch read"
+                );
                 assert_eq!(
                     grade["view"]["opening"]["feedback"]["rating"],
                     if retry == target { "Good" } else { "Again" }
