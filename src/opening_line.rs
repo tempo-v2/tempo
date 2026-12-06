@@ -74,6 +74,7 @@ pub struct View {
 
 pub struct Assessment {
     pub attempt: i64,
+    pub work: Option<i64>,
     pub card: String,
     pub version: String,
     pub day: String,
@@ -1165,6 +1166,7 @@ pub fn apply(
                 db,
                 Assessment {
                     attempt,
+                    work: step.target.then_some(run.work),
                     card: content.card.clone(),
                     version: content.version.clone(),
                     day: run.day.clone(),

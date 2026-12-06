@@ -221,7 +221,7 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
   }
   .study-main .study-detail { grid-area: panel; }
   .study-main .study-context { width: auto; }
-  .study-board:empty { aspect-ratio: 1; }
+  .study-board:empty { aspect-ratio: 1; pointer-events: none; }
 }
 
 @media (max-width: 760px) {

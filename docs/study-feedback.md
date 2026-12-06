@@ -187,11 +187,23 @@ review is open.
 
 ## Sources, identity and recovery
 
-On entry, Study reads Current. HTTP 503 with `view_unavailable` gets one
-retry after 300 ms, with a one-second client deadline per delivery. Navigation and
-tab hiding cancel the delivery and the retry delay. A visible return resumes a
-cancelled Current read. A second failure exposes manual Retry. Only a valid
-empty response can begin Next.
+On entry, Study reads Current. An empty Current calls Application Context for
+the authoritative dataset before requesting Next. Each required read has a
+750 ms server deadline and a two-second client deadline per delivery. The
+server keeps one physical slot per reader, zero SQLite busy wait, a shared
+two-million-step SQLite budget per delivery, and a 2 MiB response limit.
+The browser retries typed HTTP 503 `view_unavailable` after 300, 900, and
+1,800 ms. The retry allowance belongs to
+that read and exhaustion exposes manual Retry. Hiding the tab or covering Study
+cancels the delivery or delay, and visible, uncovered Study resumes with the
+remaining allowance. Navigation and replacement cancel obsolete deliveries.
+Invalid responses and other error codes go directly to the existing error
+handling. These reads create no attempts, grades, or receipt effects.
+
+Typed required-read failures carry a small `X-Tempo-Read-Diagnostic`
+response header with the reader, failure stage, elapsed time, sampled SQL
+steps, SQLite error code when available, and observed slot occupancy. The
+browser bases retry decisions on the existing HTTP status and response code.
 
 The opening heading displays the addressed repertoire name carried by Current
 or Next before input, alongside the issued practice color. A view without an

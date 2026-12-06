@@ -21,7 +21,9 @@ case "${1:-develop}" in
     }
     check_boundary db::interactive::move_glyphs::tests::settled_address_discloses_evidence_and_answer_never_reads_it
     check_boundary move_glyph_batch::tests::partial_defense_and_engine_change_retry_with_one_coherent_root
+    check_boundary move_glyph_batch::tests::schema_73_migrates_and_batch_checkout_replays_with_no_extra_writes
     check_boundary move_glyph_batch::tests::schema_74_adds_glyphs_without_refencing_study_order
+    check_boundary move_glyph_batch::tests::schema_75_adds_glyphs_and_preserves_focused_study
     check_boundary preview_tests::authored_pgn_import_normalizes_then_uses_the_existing_study_card
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
@@ -123,6 +125,8 @@ case "${1:-develop}" in
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
     check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
     check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name
+    check_boundary preview_tests::routed_required_reads_survive_optional_dispatch_deadline
+    check_boundary preview_tests::study_current_and_opening_label_have_independent_admission
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
     check_boundary opening_line::tests::prepared_opening_and_receipt_do_not_depend_on_card_titles
     check_boundary opening_line::tests::singleton_context_caps_authoritative_payload_on_issue_and_resume
@@ -132,6 +136,15 @@ case "${1:-develop}" in
     check_boundary preview_tests::repertoire_page_rejects_another_dataset_without_returning_choices
     check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
+    check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
+    check_boundary daily_store::add_new::tests::focused_slot_request_stays_fulfilled_at_zero_after_next_uses_the_slot
+    check_boundary daily_store::tests::focused_line_uses_ordinary_intake_and_preserves_competing_moves
+    check_boundary preview_tests::study_addition_receipts_stay_with_the_original_dataset
+    check_boundary preview_tests::opening_focus_reads_require_the_observed_dataset
+    check_boundary daily_store::tests::focused_repertoire_preserves_its_saved_rank_when_unrelated_routes_are_unavailable
+    check_boundary daily_store::tests::focused_availability_uses_the_published_line_and_leaves_stop_available
+    check_boundary daily_store::tests::delayed_focused_stop_preserves_todays_grouped_continuation
+    check_boundary daily_store::tests::focused_pending_recovers_own_interruption_and_leaves_ordinary_again_queued
     check_boundary drill::tests::color_drill_rotates_and_replays_filters_at_the_introduction_boundary
     check_boundary preview_tests::drill_commands_share_ingress_deadline_and_fence_session_replacement
     check_boundary drill::tests::replay_preserves_branch_and_consumes_zero_learning_or_queue_work
@@ -151,7 +164,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js settings.test.js study-card-actions.test.js opening-line.test.js drill.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-card-actions.test.js opening-line.test.js drill.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

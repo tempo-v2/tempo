@@ -4,7 +4,7 @@ use crate::{
     daily_plan::{self, Group},
     queue_store,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::VecDeque, time::Instant};
@@ -130,6 +130,7 @@ struct Input {
     reviews: i64,
     introductions: i64,
     lanes_ready: bool,
+    focus: Option<super::focus::Scope>,
     review: [VecDeque<Entry>; 2],
     intro: [VecDeque<Entry>; 2],
     immediate: VecDeque<Entry>,
@@ -231,18 +232,53 @@ fn capture(
         Some(LaneReplacement::Due(head)) => day.due_head = Some(head),
         None => {}
     }
-    let work = ready_work(db, &day)?;
     let (selected, last) = db.query_row(
         "SELECT selected,last_kind FROM queue_state WHERE singleton=1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    // Charge text before copying it out of SQLite. All streams share
-    // this budget, including alternate lane captures for rank publication.
+    // All captured streams share this byte budget.
     let mut remaining = super::CAPTURE_BYTES - std::mem::size_of::<Input>() - key.len();
+    if let Some(scope) = super::focus::scope(db, key)? {
+        let ready = day.openings_ready(&super::clock(db)?)
+            && super::pending_unlock(db, day.opening_head)?.is_none();
+        let intro = if ready && !day.opening_paused && day.opening_limit > 0 {
+            read_lane(db, &day, "opening", false, &mut remaining)?
+        } else {
+            VecDeque::new()
+        };
+        let pending = read_pending(db, &day, ready, false, false, Some(&scope), &mut remaining)?;
+        return Ok(Some(Input {
+            revision,
+            key: key.to_owned(),
+            selected,
+            last,
+            balance: day.mix_balance,
+            reviews: 0,
+            introductions: intro.len() as i64,
+            lanes_ready: ready,
+            focus: Some(scope),
+            review: [VecDeque::new(), VecDeque::new()],
+            intro: [intro, VecDeque::new()],
+            immediate: VecDeque::new(),
+            pending,
+            tactic_pending: VecDeque::new(),
+            day,
+            remaining,
+        }));
+    }
+    let work = ready_work(db, &day)?;
     let immediate = read_immediate(db, &day.key, &mut remaining)?;
-    let pending = read_pending(db, &day, work.openings, work.tactics, false, &mut remaining)?;
-    let tactic_pending = read_pending(db, &day, false, work.tactics, true, &mut remaining)?;
+    let pending = read_pending(
+        db,
+        &day,
+        work.openings,
+        work.tactics,
+        false,
+        None,
+        &mut remaining,
+    )?;
+    let tactic_pending = read_pending(db, &day, false, work.tactics, true, None, &mut remaining)?;
     Ok(Some(Input {
         revision,
         key: key.to_owned(),
@@ -252,6 +288,7 @@ fn capture(
         reviews: work.reviews,
         introductions: work.introductions,
         lanes_ready: day.due_head.is_some() && !work.openings_pending && !work.tactics_pending,
+        focus: None,
         review: [
             read_lane(db, &day, "opening", true, &mut remaining)?,
             read_lane(db, &day, "tactic", true, &mut remaining)?,
@@ -326,8 +363,25 @@ fn read_pending(
     openings: bool,
     tactics: bool,
     tactic_only: bool,
+    focus: Option<&super::focus::Scope>,
     remaining: &mut usize,
 ) -> Result<VecDeque<Pending>> {
+    let (pending_source, scope_filter) = match focus {
+        Some(scope) if scope.line.is_some() => (
+            "json_each(?9) member CROSS JOIN queue_pending q ON q.card_id=member.value",
+            "q.kind='opening' AND q.opening_focus=?8 AND",
+        ),
+        Some(_) => (
+            "queue_pending q INDEXED BY queue_opening_focus_pending",
+            "q.opening_focus=?8 AND q.kind='opening' AND EXISTS(
+             SELECT 1 FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.id)=(?9,?10,q.card_id)) AND",
+        ),
+        None if tactic_only => (
+            "queue_pending q INDEXED BY queue_tactic_pending_order",
+            "q.kind='tactic' AND",
+        ),
+        None => ("queue_pending q INDEXED BY queue_pending_order", ""),
+    };
     let sql = format!(
         "SELECT q.card_id,q.kind,p.availability_version,p.schedule_version,q.available_after,
           EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
@@ -337,25 +391,43 @@ fn read_pending(
             AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id AND p.tactic_source IS NULL),
           q.accepted_at,q.obligation,
           (p.tactic_source IS NULL OR p.due_at IS NOT NULL)
-         FROM queue_pending q INDEXED BY {}
+         FROM {pending_source}
          CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-         WHERE {} p.active=1 AND p.availability_version=q.availability
+         WHERE {scope_filter} p.active=1 AND p.availability_version=q.availability
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
             AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
          ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7",
-        if tactic_only { "queue_tactic_pending_order" } else { "queue_pending_order" },
-        if tactic_only { "q.kind='tactic' AND" } else { "" },
     );
     let mut pending_stmt = db.prepare_cached(&sql)?;
-    let mut pending_rows = pending_stmt.query((
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![
         &day.key,
-        day.due_head,
-        day.opening_head,
-        day.tactic_head,
-        openings,
-        tactics,
-        WINDOW + 1,
-    ))?;
+        &day.due_head,
+        &day.opening_head,
+        &day.tactic_head,
+        &openings,
+        &tactics,
+        &(WINDOW + 1),
+    ];
+    let exact_cards;
+    let request;
+    if let Some(scope) = focus {
+        request = super::focus::active_request(db, &day.key)?.context(Preparing)?;
+        params.push(&request);
+        if scope.line.is_some() {
+            let cards = scope.cards(db)?;
+            exact_cards = serde_json::to_string(
+                &cards
+                    .iter()
+                    .filter(|entry| entry.teachable)
+                    .map(|entry| &entry.card)
+                    .collect::<Vec<_>>(),
+            )?;
+            params.push(&exact_cards);
+        } else {
+            params.extend([&scope.repertoire as &dyn rusqlite::ToSql, &scope.color]);
+        }
+    }
+    let mut pending_rows = pending_stmt.query(rusqlite::params_from_iter(params))?;
     let mut pending = VecDeque::new();
     while let Some(value) = pending_rows.next()? {
         charge_capture(value, remaining)?;
@@ -384,6 +456,20 @@ impl Input {
     }
 
     fn choose(&mut self, selected: i64) -> Option<Entry> {
+        if self.focus.is_some() {
+            if self
+                .pending
+                .front()
+                .is_some_and(|pending| pending.after <= selected)
+            {
+                return self.pop_pending();
+            }
+            if let Some(entry) = self.intro[0].pop_front() {
+                self.introductions -= 1;
+                return Some(entry);
+            }
+            return self.lanes_ready.then(|| self.pop_pending()).flatten();
+        }
         if self
             .pending
             .front()
@@ -442,6 +528,7 @@ impl Input {
             introductions: self.intro[1].len() as i64
                 + pending.iter().map(|p| p.intro).sum::<i64>(),
             lanes_ready: false,
+            focus: self.focus.clone(),
             review: [VecDeque::new(), self.review[1].clone()],
             intro: [VecDeque::new(), self.intro[1].clone()],
             immediate: self.immediate.clone(),
@@ -460,6 +547,7 @@ impl Input {
         let opening_result = super::opening_pass::prepare(
             db,
             &self.day,
+            self.focus.as_ref(),
             &mut entries,
             self.selected,
             &mut self.remaining,
@@ -468,6 +556,7 @@ impl Input {
         db.progress_handler(0, None::<fn() -> bool>);
         match opening_result {
             Ok(()) => (entries, complete, false),
+            Err(_) if self.focus.is_some() => (Vec::new(), false, true),
             Err(_) => (tactics.build().0, false, true),
         }
     }

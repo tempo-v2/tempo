@@ -485,7 +485,7 @@ mod tests {
         drop(predecessor);
         Database::migrate_games(&path)?;
         let db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 75);
+        assert_eq!(Database::version(&db)?, 76);
         let order = db.query_row(
             "SELECT revision,basis,captured_revision FROM study_order_state WHERE singleton=1",
             [],
@@ -498,6 +498,79 @@ mod tests {
             },
         )?;
         assert_eq!(order, (10, Some(10), Some(10)));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM move_glyph_evidence", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_75_adds_glyphs_and_preserves_focused_study() -> Result<()> {
+        use crate::{catalog, daily_store, daily_store::focus};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut predecessor = Database::predecessor(&path, 75)?;
+        let now = chrono::Utc::now().timestamp();
+        let dataset = crate::db::dataset(&predecessor)?;
+        let day = daily_store::day_at(now)?;
+        let repertoire = catalog::save_opening(
+            &predecessor,
+            &catalog::OpeningInput {
+                name: "Retained focus".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let start = || focus::Command::Start {
+            dataset: dataset.clone(),
+            request: "00000000000000000000000000000001".into(),
+            day: day.clone(),
+            expected: 0,
+            scope: focus::Scope {
+                repertoire: repertoire.clone(),
+                color: "white".into(),
+                line: None,
+            },
+        };
+        let receipt = serde_json::to_value(focus::apply(&mut predecessor, start(), now)?)?;
+        assert_eq!(receipt["active"], true);
+        while !crate::queue_store::seed_batch(&mut predecessor)? {}
+        daily_store::prepare_test_day(&mut predecessor, now)?;
+        let status = serde_json::to_value(focus::status(&predecessor, now)?)?;
+        assert_eq!(status["focus"]["scope"]["repertoire"], repertoire);
+        let ready_order = |db: &Connection| -> Result<(i64, i64, i64, i64)> {
+            Ok(db.query_row(
+                "SELECT revision,basis,captured_revision,head FROM study_order_state
+                 WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        };
+        let order = ready_order(&predecessor)?;
+        assert_eq!(order.0, order.1);
+        assert!(!predecessor.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='move_glyph_evidence')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
+        drop(predecessor);
+
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, 76);
+        assert_eq!(ready_order(&db)?, order);
+        assert_eq!(serde_json::to_value(focus::status(&db, now)?)?, status);
+        let writes = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(focus::apply(&mut db, start(), now)?)?,
+            receipt
+        );
+        assert_eq!(db.total_changes(), writes);
         assert_eq!(
             db.query_row("SELECT count(*) FROM move_glyph_evidence", [], |row| row
                 .get::<_, i64>(0))?,

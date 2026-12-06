@@ -1,6 +1,7 @@
 //! Persisted daily membership. The serving reader only sees prepared work.
 
 pub(crate) mod add_new;
+pub(crate) mod focus;
 pub(crate) mod forecast;
 pub(crate) mod opening_pass;
 pub(crate) mod order;
@@ -783,7 +784,7 @@ impl AuthoredRows {
 
 #[cfg(test)]
 fn authored(db: &Connection, day: &Day, clock: &Clock, projection: Projection) -> Result<Authored> {
-    authored_rows(db, day, clock, projection)?.compile(|| false)
+    authored_rows(db, day, clock, projection, None)?.compile(|| false)
 }
 
 fn authored_rows(
@@ -791,6 +792,7 @@ fn authored_rows(
     day: &Day,
     clock: &Clock,
     projection: Projection,
+    scope: Option<&focus::Scope>,
 ) -> Result<AuthoredRows> {
     let include_forecast = matches!(projection, Projection::Forecast);
     let basis = format!("{}:{}:{}", db::dataset(db)?, day.key, clock.authoring);
@@ -798,18 +800,26 @@ fn authored_rows(
     let mut lines = Vec::new();
     // The published route view decides membership. Measure the underlying
     // column directly so SQLite need not materialize the view's COALESCE.
-    let mut stmt = db.prepare(
+    let route_filter = if scope.is_some() {
+        " WHERE (a.repertoire_id,a.color)=(?1,?2)"
+    } else {
+        ""
+    };
+    let mut stmt = db.prepare(&format!(
         "SELECT a.id,a.repertoire_id,a.color,a.start_at,
              CASE WHEN o.canonical_route IS NULL THEN octet_length(o.route)
                   ELSE octet_length(o.canonical_route) END
-         FROM active_opening_routes a JOIN openings o ON o.id=a.id ORDER BY a.id",
-    )?;
+         FROM active_opening_routes a JOIN openings o ON o.id=a.id{route_filter} ORDER BY a.id",
+    ))?;
     let mut load_route = db.prepare_cached(
         "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route
                      WHEN canonical_route IS NULL AND octet_length(route)<=?2 THEN route END
          FROM openings WHERE id=?1",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = match scope {
+        Some(scope) => stmt.query((&scope.repertoire, &scope.color))?,
+        None => stmt.query([])?,
+    };
     while let Some(r) = rows.next()? {
         let route_bytes: usize = r.get(4)?;
         bytes += route_bytes + r.get_ref(1)?.as_str()?.len() + std::mem::size_of::<SavedLine>();
@@ -838,15 +848,26 @@ fn authored_rows(
     } else {
         "NULL"
     };
-    let mut stmt = db.prepare(&format!(
-        "SELECT id,repertoire_id,position_id,octet_length(answers),{metadata_columns}
-         FROM active_cards WHERE kind='opening' ORDER BY id"
-    ))?;
+    let reply_query = if scope.is_some() {
+        "SELECT c.id,c.repertoire_id,c.position_id,octet_length(c.answers),NULL,NULL
+         FROM active_opening_position c CROSS JOIN cards payload ON payload.id=c.id
+         WHERE (c.repertoire_id,c.color)=(?1,?2) AND payload.retired=0 ORDER BY c.id"
+            .to_owned()
+    } else {
+        format!(
+            "SELECT id,repertoire_id,position_id,octet_length(answers),{metadata_columns}
+             FROM active_cards WHERE kind='opening' ORDER BY id"
+        )
+    };
+    let mut stmt = db.prepare(&reply_query)?;
     let mut load_reply = db.prepare(&format!(
         "SELECT CASE WHEN octet_length(answers)<=?2 THEN answers END,{fen_column}
          FROM cards WHERE id=?1"
     ))?;
-    let mut rows = stmt.query([])?;
+    let mut rows = match scope {
+        Some(scope) => stmt.query((&scope.repertoire, &scope.color))?,
+        None => stmt.query([])?,
+    };
     while let Some(r) = rows.next()? {
         let card: String = r.get(0)?;
         let repertoire: String = r.get(1)?;
@@ -908,7 +929,8 @@ fn authored_rows(
 }
 
 struct Openings<T = Authored> {
-    authored: T,
+    authored: Option<T>,
+    focus: Option<(focus::Scope, Vec<focus::FocusCard>)>,
     available: HashMap<String, i64>,
     priority_available: HashMap<String, i64>,
     lifecycles: HashMap<String, i64>,
@@ -923,7 +945,8 @@ struct Openings<T = Authored> {
 impl Openings<AuthoredRows> {
     fn compile(self, stop: impl Fn() -> bool) -> Result<Openings> {
         Ok(Openings {
-            authored: self.authored.compile(stop)?,
+            authored: self.authored.map(|rows| rows.compile(stop)).transpose()?,
+            focus: self.focus,
             available: self.available,
             priority_available: self.priority_available,
             lifecycles: self.lifecycles,
@@ -943,24 +966,66 @@ fn openings(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings> {
 }
 
 fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<AuthoredRows>> {
-    let authored = authored_rows(db, day, clock, Projection::Prerequisites)?;
+    let mut focus = focus::scope(db, &day.key)?
+        .map(|scope| {
+            let cards = scope.cards(db)?;
+            Ok::<_, anyhow::Error>((scope, cards))
+        })
+        .transpose()?;
+    let focused: HashSet<_> = focus
+        .iter()
+        .flat_map(|(_, cards)| {
+            cards
+                .iter()
+                .filter(|entry| entry.teachable)
+                .map(|entry| entry.card.as_str())
+        })
+        .collect();
+    let authored = match &focus {
+        Some((scope, _)) if scope.line.is_some() => None,
+        _ => Some(authored_rows(
+            db,
+            day,
+            clock,
+            Projection::Prerequisites,
+            focus.as_ref().map(|(scope, _)| scope),
+        )?),
+    };
+    let priority = focus.is_none() && clock.priority != 0;
     let mut available = HashMap::new();
     let mut priority_available = HashMap::new();
     let mut lifecycles = HashMap::new();
     let mut schedule_held = HashSet::new();
-    let mut bytes = authored.bytes;
+    let mut bytes = authored.as_ref().map_or(0, |rows| rows.bytes);
     let mut introduced = HashSet::new();
     let mut pinned = HashSet::new();
     // Queue leases and released targets protect pending introductions during replanning.
-    let mut stmt = db.prepare("SELECT p.card_id,p.availability_version,p.schedule_version,
+    let from = if focus.is_some() {
+        "json_each(?2) member CROSS JOIN prepared_queue p ON p.card_id=member.value"
+    } else {
+        "prepared_queue p"
+    };
+    let mut stmt = db.prepare(&format!("SELECT p.card_id,p.availability_version,p.schedule_version,
             p.due_at IS NOT NULL,p.reserved,coalesce(n.committed,0),
             EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)
                 OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability=p.availability_version),
             NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
-        FROM prepared_queue p LEFT JOIN daily_new n ON n.day=?1 AND n.generation=0 AND n.card_id=p.card_id AND n.committed=1
+        FROM {from} LEFT JOIN daily_new n ON n.day=?1 AND n.generation=0 AND n.card_id=p.card_id AND n.committed=1
         WHERE p.kind='opening' AND p.active=1
-          AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)")?;
-    let mut rows = stmt.query([&day.key])?;
+          AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)"))?;
+    let mut rows = if let Some((_, cards)) = &focus {
+        let members =
+            serde_json::to_string(&cards.iter().map(|entry| &entry.card).collect::<Vec<_>>())?;
+        bytes += members.len()
+            + cards
+                .iter()
+                .map(|entry| entry.card.len() + size_of::<focus::FocusCard>())
+                .sum::<usize>();
+        ensure!(bytes <= CAPTURE_BYTES, Preparing);
+        stmt.query((&day.key, members))?
+    } else {
+        stmt.query([&day.key])?
+    };
     while let Some(r) = rows.next()? {
         let card: String = r.get(0)?;
         let availability: i64 = r.get(1)?;
@@ -970,13 +1035,17 @@ fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<Au
         let committed: bool = r.get(5)?;
         let active: bool = r.get(6)?;
         let eligible: bool = r.get(7)?;
+        if focus.is_some() {
+            bytes += 3 * (card.len() + size_of::<(String, i64)>());
+            ensure!(bytes <= CAPTURE_BYTES, Preparing);
+        }
         if learned {
             introduced.insert(card.clone());
         }
         if !learned && active {
             pinned.insert(card.clone());
         }
-        if clock.priority != 0 {
+        if priority {
             bytes += 3 * (card.len() + size_of::<String>() + size_of::<i64>());
             ensure!(
                 bytes <= CAPTURE_BYTES,
@@ -989,20 +1058,35 @@ fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<Au
         }
         if eligible && schedule <= day.high_water && !learned && !reserved && !committed && !active
         {
-            if availability <= day.high_water {
+            if availability <= day.high_water || focused.contains(card.as_str()) {
                 available.insert(card.clone(), availability);
             }
-            if clock.priority != 0 {
+            if priority {
                 priority_available.insert(card, availability);
             }
         }
     }
-    let saved_order = saved_opening_order(db, day, clock)?;
+    let saved_order = match &mut focus {
+        Some((scope, cards)) if scope.line.is_none() => {
+            let order = saved_opening_order(db, day, clock, Some(scope), CAPTURE_BYTES - bytes)?;
+            cards.sort_unstable_by(|a, b| {
+                order
+                    .get(&a.card)
+                    .unwrap_or(&usize::MAX)
+                    .cmp(order.get(&b.card).unwrap_or(&usize::MAX))
+                    .then_with(|| a.card.cmp(&b.card))
+            });
+            order
+        }
+        Some(_) => HashMap::new(),
+        None => saved_opening_order(db, day, clock, None, CAPTURE_BYTES)?,
+    };
     let limit = day
         .opening_limit
         .saturating_sub(charged(db, day, "opening")?);
     Ok(Openings {
         authored,
+        focus,
         available,
         priority_available,
         lifecycles,
@@ -1019,20 +1103,38 @@ fn saved_opening_order(
     db: &Connection,
     day: &Day,
     clock: &Clock,
+    scope: Option<&focus::Scope>,
+    budget: usize,
 ) -> Result<HashMap<String, usize>> {
     let mut saved_order = HashMap::new();
     if day.mode == "maia"
         && let Some(previous) = &clock.last_order
     {
-        let mut stmt = db.prepare(
+        let query = if scope.is_some() {
+            "SELECT o.card_id,o.ordinal FROM daily_day d
+             CROSS JOIN active_opening_position c
+             CROSS JOIN daily_opening_order o ON (o.day,o.card_id)=(d.day,c.id)
+             WHERE d.day=?1 AND d.order_profile=?2 AND (c.repertoire_id,c.color)=(?3,?4)"
+        } else {
             "SELECT o.card_id,o.ordinal FROM daily_opening_order o
-             JOIN daily_day d USING(day) WHERE o.day=?1 AND d.order_profile=?2",
-        )?;
-        for row in stmt.query_map((previous, daily_forecast::PROFILE), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))
-        })? {
-            let (key, order) = row?;
-            saved_order.insert(key, order);
+             JOIN daily_day d USING(day) WHERE o.day=?1 AND d.order_profile=?2"
+        };
+        let mut stmt = db.prepare(query)?;
+        let mut rows = match scope {
+            Some(scope) => stmt.query((
+                previous,
+                daily_forecast::PROFILE,
+                &scope.repertoire,
+                &scope.color,
+            ))?,
+            None => stmt.query((previous, daily_forecast::PROFILE))?,
+        };
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            bytes += key.len() + size_of::<(String, usize)>();
+            ensure!(bytes <= budget, Preparing);
+            saved_order.insert(key, row.get(1)?);
         }
     }
     Ok(saved_order)
@@ -1062,9 +1164,32 @@ fn order_openings(
 }
 
 impl Openings {
+    fn source(&self, day: &Day) -> &'static str {
+        if day.fresh
+            && self
+                .focus
+                .as_ref()
+                .is_none_or(|(scope, _)| scope.line.is_none())
+        {
+            "maia"
+        } else if self.saved_order.is_empty() {
+            "standard"
+        } else {
+            "saved"
+        }
+    }
+
     fn saved_order_until(&self, stopped: impl Fn() -> bool) -> Option<Vec<String>> {
         let mut ordered = std::collections::BTreeSet::new();
-        for card in &self.authored.keys {
+        if self.focus.is_some() {
+            return Some(Vec::new());
+        }
+        for card in &self
+            .authored
+            .as_ref()
+            .expect("ordinary opening projection")
+            .keys
+        {
             if stopped() {
                 return None;
             }
@@ -1085,7 +1210,13 @@ impl Openings {
 
     #[cfg(test)]
     fn ordered(&self, scores: Option<&Response>) -> Vec<String> {
-        order_openings(self.authored.keys.clone(), &self.saved_order, scores)
+        order_openings(
+            self.authored
+                .as_ref()
+                .map_or_else(Vec::new, |rows| rows.keys.clone()),
+            &self.saved_order,
+            scores,
+        )
     }
 
     #[cfg(test)]
@@ -1113,29 +1244,78 @@ impl Openings {
         prefix: &[crate::opening_priority::Proof],
         expired: impl Fn() -> bool,
     ) -> Option<Draft> {
-        let priority_ids: HashSet<_> = prefix.iter().map(|proof| proof.card.as_str()).collect();
-        let mut candidates: Vec<_> = prefix
-            .iter()
-            .map(|proof| Candidate {
+        let mut candidates = Vec::new();
+        if let Some((scope, cards)) = &self.focus {
+            let mut preceding = Vec::new();
+            let members: HashSet<_> = cards.iter().map(|entry| &entry.card).collect();
+            for entry in cards {
+                let card = &entry.card;
+                if expired() {
+                    return None;
+                }
+                if entry.teachable && self.available.contains_key(card) {
+                    let prerequisites = if scope.line.is_some() {
+                        Prerequisites::Routes(vec![preceding.clone()])
+                    } else {
+                        match self
+                            .authored
+                            .as_ref()
+                            .expect("repertoire projection")
+                            .projection
+                            .prerequisites
+                            .get(card)
+                            .cloned()
+                        {
+                            Some(Prerequisites::Routes(mut routes)) => {
+                                routes.retain(|parents| {
+                                    parents.iter().all(|parent| {
+                                        members.contains(parent) || self.introduced.contains(parent)
+                                    })
+                                });
+                                Prerequisites::Routes(routes)
+                            }
+                            Some(other) => other,
+                            None => Prerequisites::Unknown,
+                        }
+                    };
+                    candidates.push(Candidate {
+                        card: card.clone(),
+                        prerequisites,
+                    });
+                }
+                if scope.line.is_some() && !self.introduced.contains(card) {
+                    if !entry.teachable
+                        || !self.available.contains_key(card) && !self.pinned.contains(card)
+                    {
+                        break;
+                    }
+                    preceding.push(card.clone());
+                }
+            }
+        } else {
+            let priority_ids: HashSet<_> = prefix.iter().map(|proof| proof.card.as_str()).collect();
+            candidates.extend(prefix.iter().map(|proof| Candidate {
                 card: proof.card.clone(),
                 prerequisites: Prerequisites::Routes(vec![proof.parents.clone()]),
-            })
-            .collect();
-        for card in ordered {
-            if expired() {
-                return None;
-            }
-            if self.available.contains_key(card) && !priority_ids.contains(card.as_str()) {
-                candidates.push(Candidate {
-                    card: card.clone(),
-                    prerequisites: self
-                        .authored
-                        .projection
-                        .prerequisites
-                        .get(card)
-                        .cloned()
-                        .unwrap_or(Prerequisites::Unknown),
-                });
+            }));
+            for card in ordered {
+                if expired() {
+                    return None;
+                }
+                if self.available.contains_key(card) && !priority_ids.contains(card.as_str()) {
+                    candidates.push(Candidate {
+                        card: card.clone(),
+                        prerequisites: self
+                            .authored
+                            .as_ref()
+                            .expect("ordinary opening projection")
+                            .projection
+                            .prerequisites
+                            .get(card)
+                            .cloned()
+                            .unwrap_or(Prerequisites::Unknown),
+                    });
+                }
             }
         }
         let selected = daily_plan::pick_until(
@@ -1707,20 +1887,14 @@ fn turn_controlled(
         })?;
         return Ok(true);
     }
-    if matches!(lane, Lane::Openings) && clock.priority != 0 {
+    if matches!(lane, Lane::Openings) && clock.priority != 0 && focus::scope(&tx, &key)?.is_none() {
         return priority::turn(&read, tx, preparation, day, clock, priority, read_deadline);
     }
     if matches!(lane, Lane::Openings) && !day.openings_ready(&clock) {
         let mut draft = if day.opening_limit > 0 || has_unseen_opening_commitment(&tx)? {
             let input =
                 opening_rows(&tx, &day, &clock)?.compile(|| preparation.stopped(read_deadline))?;
-            let source = if day.fresh {
-                "maia"
-            } else if input.saved_order.is_empty() {
-                "standard"
-            } else {
-                "saved"
-            };
+            let source = input.source(&day);
             let stopped = || preparation.stopped(read_deadline);
             let order = input
                 .saved_order_until(stopped)
@@ -2033,12 +2207,12 @@ mod tests {
                 [tomorrow + 86_400],
             )?;
             db.execute(
-                "INSERT INTO queue_pending SELECT card_id,kind,availability_version,100000,0,42
+                "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation) SELECT card_id,kind,availability_version,100000,0,42
                  FROM prepared_queue WHERE card_id<>'carried'",
                 [],
             )?;
             db.execute(
-                "INSERT INTO queue_pending SELECT card_id,kind,availability_version,0,0,NULL
+                "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation) SELECT card_id,kind,availability_version,0,0,NULL
                  FROM prepared_queue WHERE card_id='carried'",
                 [],
             )?;
@@ -3089,9 +3263,510 @@ mod tests {
             20
         );
         assert!(matches!(
-            add_new::status(&readback, &format!("{:032x}", 1))?,
+            add_new::status(&readback, &format!("{:032x}", 1), &db::dataset(&readback)?)?,
             add_new::Reply::Added { added: 5 }
         ));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn focused_line_uses_ordinary_intake_and_preserves_competing_moves() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("focused.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+        let save = |db: &Connection, name: &str, moves: &[&str], repertoire: Option<&str>| {
+            let input = serde_json::from_value(json!({
+                "name":name,"color":"white","route":{"fen":"","moves":moves}
+            }))?;
+            crate::catalog::save_opening(db, &input, repertoire)
+        };
+        let book = save(
+            &db,
+            "Italian",
+            &["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3"],
+            None,
+        )?;
+        let unrelated = save(&db, "London", &["d2d4", "d7d5", "c1f4"], None)?;
+        db.execute(
+            r#"INSERT INTO learning SELECT id,3,5,?1,?2 FROM cards
+             WHERE answers IN ('["e2e4"]','["g1f3"]','["f1c4"]')"#,
+            (now - 86400, now + 86400),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let line = save(
+            &db,
+            "Giuoco Piano",
+            &[
+                "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "d2d4",
+            ],
+            Some(&book),
+        )?;
+        let current = day(&db, &today)?.unwrap();
+        let late: String = db.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('c2c3')",
+            [],
+            |r| r.get(0),
+        )?;
+        let reset: String = db.query_row(
+            "SELECT id FROM active_cards WHERE repertoire_id=?1 AND answers=json_array('d2d4')",
+            [&book],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO learning VALUES(?1,3,5,?2,?3)",
+            (&reset, now - 3600, now + 3600),
+        )?;
+        db::reset_review(&db, &reset)?;
+        let mut proposed = current.clone();
+        proposed.opening_limit = 10;
+        assert!(
+            !openings(&db, &proposed, &clock(&db)?)?
+                .available
+                .contains_key(&late)
+        );
+        let (goal_card, version): (String, i64) = db.query_row(
+            "SELECT c.id,p.availability_version FROM active_cards c JOIN prepared_queue p ON p.card_id=c.id
+             WHERE c.repertoire_id=?1 AND c.answers=json_array('d2d4')",
+            [&unrelated], |r| Ok((r.get(0)?,r.get(1)?)),
+        )?;
+        let (goal, _) = crate::opening_priority::join(&db, &goal_card, version)?;
+        let prefix = serde_json::to_string(&[crate::opening_priority::Proof {
+            card: goal_card.clone(),
+            parents: Vec::new(),
+        }])?;
+        crate::opening_priority::publish_prefix(
+            &db,
+            &crate::opening_priority::Basis::current(&db)?.unwrap(),
+            &prefix,
+            0,
+            goal,
+        )?;
+        let original_projection = db.query_row(
+            "SELECT prefix,processed_through,revision FROM opening_priority_projection",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )?;
+        db.execute(
+            "UPDATE openings SET canonical_route='{}' WHERE id IN (?1,?2)",
+            (&book, &unrelated),
+        )?;
+        db.execute(
+            "UPDATE daily_day SET mode='maia',order_profile=?1 WHERE day=?2",
+            (daily_forecast::PROFILE, &today),
+        )?;
+        db.execute("UPDATE daily_clock SET last_order_day=?1", [&today])?;
+        db.execute(
+            "INSERT INTO daily_opening_order VALUES(?1,?2,-1)",
+            (&today, &goal_card),
+        )?;
+        let request = "00000000000000000000000000000100";
+        let start = || {
+            serde_json::from_value(json!({
+                "action":"start", "dataset":dataset,"request":request,"day":today,"expected":0,
+                "repertoire":book,"line":line,"color":"white"
+            }))
+        };
+        focus::apply(&mut db, start()?, now)?;
+        focus::apply(&mut db, start()?, now)?;
+        let read = Database::read(&path)?;
+        read.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "daily_opening_order" | "opening_priority_projection",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let focused = openings(&read, &proposed, &clock(&read)?)?;
+        assert!(focused.available.contains_key(&late));
+        assert!(!focused.available.contains_key(&reset));
+        assert!(read.query_row(
+            "SELECT schedule_version>?2 FROM prepared_queue WHERE card_id=?1",
+            (&reset, proposed.high_water),
+            |r| r.get::<_, bool>(0),
+        )?);
+
+        drop(read);
+        let persisted = serde_json::to_value(focus::current(&db, now)?.unwrap())?;
+        assert_eq!(persisted["remaining_slots"], 0);
+        assert_eq!(
+            serde_json::to_value(focus::unseen(&db, now)?)?["unseen"],
+            true
+        );
+        let writer = Writer::start(db, None)?;
+        let mut pass = None;
+        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Openings, &mut pass))?;
+        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Order, &mut pass))?;
+        writer
+            .foreground(move |db| {
+                assert!(open_study(db)?.is_none());
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, i64>(0))?,
+                    3
+                );
+                Ok(())
+            })
+            .await?;
+        let addition_id = |index: u32| format!("{index:032x}");
+        let additions = [1, 2, 3].map(|index| {
+            json!({
+                "dataset":dataset,"day":today,"request":addition_id(index),
+                "kind":"opening","quantity":if index == 3 { 2 } else { 1 },"opening_focus":request
+            })
+        });
+        writer
+            .foreground(move |db| {
+                for (index, addition) in additions.into_iter().enumerate() {
+                    let reply = add_new::submit(db, serde_json::from_value(addition)?, now)?;
+                    assert!(if index == 2 {
+                        matches!(reply, add_new::Reply::Conflict)
+                    } else {
+                        matches!(reply, add_new::Reply::Pending)
+                    });
+                }
+                Ok(())
+            })
+            .await?;
+        for _ in 0..2 {
+            tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::AddNew, &mut pass))?;
+        }
+        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Order, &mut pass))?;
+        writer.foreground(move |db| {
+            let granted = [1, 2].map(|index| add_new::status(db, &addition_id(index), &dataset));
+            let added = granted.into_iter().map(|reply| match reply? {
+                add_new::Reply::Added { added } => Ok(added),
+                _ => anyhow::bail!("Missing focused addition receipt"),
+            }).collect::<Result<Vec<_>>>()?;
+            assert_eq!(added.iter().sum::<usize>(), 1);
+            assert_eq!(day(db, &today)?.unwrap().opening_limit, 1);
+            let offer = open_study(db)?.expect("one focused opening");
+            let view = serde_json::to_value(&offer)?;
+            assert_eq!(introduction(&view), "c2c3");
+            let accepted = opening_action(db, &view, json!({"kind":"play","movement":"c2c3"}))?;
+            assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+            assert_eq!(
+                opening_action(db, &view, json!({"kind":"play","movement":"c2c3"}))?,
+                accepted,
+            );
+            let moves = db.prepare(
+                "SELECT answers FROM cards JOIN learning ON learning.card_id=cards.id ORDER BY answers",
+            )?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(moves, [r#"["c2c3"]"#, r#"["e2e4"]"#, r#"["f1c4"]"#, r#"["g1f3"]"#]);
+            assert_eq!(charged(db, &day(db, &today)?.unwrap(), "opening")?, 1);
+            focus::apply(db, serde_json::from_value(json!({
+                "action":"stop","request":request,"dataset":dataset
+            }))?, now)?;
+            let actual = db.query_row(
+                "SELECT prefix,processed_through,revision FROM opening_priority_projection", [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?,r.get::<_, i64>(2)?)),
+            )?;
+            assert_eq!(actual, original_projection);
+            Ok(())
+        }).await?;
+        writer.close();
+        Ok(())
+    }
+
+    #[test]
+    fn focused_repertoire_preserves_its_saved_rank_when_unrelated_routes_are_unavailable()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("repertoire-focus.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=1", [])?;
+        let save = |name: &str, moves: &[&str], repertoire: Option<&str>| {
+            catalog::save_opening(
+                &db,
+                &serde_json::from_value(json!({
+                    "name":name,"color":"white","route":{"fen":"","moves":moves}
+                }))?,
+                repertoire,
+            )
+        };
+        let book = save("First line", &["e2e4", "e7e5", "g1f3"], None)?;
+        save("Second line", &["e2e4", "c7c5", "b1c3"], Some(&book))?;
+        let outsider = save("Unrelated", &["d2d4"], None)?;
+        db.execute(
+            "INSERT INTO learning SELECT id,3,5,?1,?2 FROM cards WHERE answers=json_array('e2e4')",
+            (now - 3600, now + 3600),
+        )?;
+        let (first, last): (String,String) = db.query_row(
+            "SELECT min(id),max(id) FROM active_cards WHERE repertoire_id=?1 AND answers<>json_array('e2e4')",
+            [&book], |r| Ok((r.get(0)?,r.get(1)?)),
+        )?;
+        let outsider_card: String = db.query_row(
+            "SELECT id FROM active_cards WHERE repertoire_id=?1",
+            [&outsider],
+            |r| r.get(0),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        db.execute(
+            "UPDATE openings SET canonical_route='{}' WHERE id=?1",
+            [&outsider],
+        )?;
+        db.execute(
+            "UPDATE daily_day SET mode='maia',order_profile=?1 WHERE day=?2",
+            (daily_forecast::PROFILE, &key),
+        )?;
+        db.execute("UPDATE daily_clock SET last_order_day=?1", [&key])?;
+        // The failed/out-of-scope ordinal must not even be decoded.
+        db.execute(
+            "INSERT INTO daily_opening_order VALUES(?1,?2,-1), (?1,?3,0), (?1,?4,1)",
+            (&key, outsider_card, &last, &first),
+        )?;
+        let request = "f1000000000000000000000000000004";
+        let dataset = db::dataset(&db)?;
+        focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":key,"request":request,
+                "expected":0,"repertoire":book,"color":"white"
+            }))?,
+            now,
+        )?;
+        prepare_test_day(&mut db, now)?;
+        assert_eq!(peek(&db, now)?.unwrap().0, last);
+        db.execute(
+            "UPDATE daily_opening_order SET ordinal=2 WHERE day=?1 AND card_id=?2",
+            (&key, &last),
+        )?;
+        prepare_test_day(&mut db, now)?;
+        assert_eq!(peek(&db, now)?.unwrap().0, first);
+        let issued = open_study(&mut db)?.expect("ranked repertoire introduction");
+        let movement: String = db.query_row(
+            "SELECT json_extract(answers,'$[0]') FROM cards WHERE id=?1",
+            [&first],
+            |r| r.get(0),
+        )?;
+        assert_eq!(introduction(&serde_json::to_value(issued)?), &movement);
+        Ok(())
+    }
+
+    #[test]
+    fn focused_availability_uses_the_published_line_and_leaves_stop_available() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("availability.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let book = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Original", "color":"white", "route":{"fen":"","moves":["e2e4"]}
+            }))?,
+            None,
+        )?;
+        catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Sibling", "color":"white", "route":{"fen":"","moves":["e2e4","e7e5","g1f3"]}
+            }))?,
+            Some(&book),
+        )?;
+        prepare_test_day(&mut db, now)?;
+        let dataset = db::dataset(&db)?;
+        let request = "f1000000000000000000000000000001";
+        focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":day_at(now)?,"request":request,
+                "expected":0,"repertoire":book,"line":book,"color":"white"
+            }))?,
+            now,
+        )?;
+        assert_eq!(
+            serde_json::to_value(focus::unseen(&db, now)?)?["unseen"],
+            true
+        );
+        db.execute("UPDATE openings SET archived=1 WHERE id=?1", [&book])?;
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM opening_reply_line link JOIN active_opening_position c
+             ON c.id=link.card WHERE link.line=?1 AND NOT EXISTS(SELECT 1 FROM learning WHERE card_id=c.id))",
+            [&book], |r| r.get::<_, bool>(0),
+        )?);
+        assert_eq!(
+            serde_json::to_value(focus::unseen(&db, now)?)?["unseen"],
+            false
+        );
+        assert!(focus::current(&db, now)?.is_some());
+        focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"stop","dataset":dataset,"request":request
+            }))?,
+            now,
+        )?;
+        assert!(focus::current(&db, now)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_focused_stop_preserves_todays_grouped_continuation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("rollover.sqlite3"))?;
+        let yesterday = Utc::now().timestamp() - 86_400;
+        let now = yesterday + 86_400;
+        let dataset = db::dataset(&db)?;
+        let book = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Grouped", "color":"white", "route":{"fen":"","moves":["d2d4","d7d5","c2c4"]}
+            }))?,
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, yesterday)?;
+        let request = "f1000000000000000000000000000002";
+        focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":day_at(yesterday)?,"request":request,
+                "expected":0,"repertoire":book,"line":book,"color":"white"
+            }))?,
+            yesterday,
+        )?;
+
+        prepare_test_day(&mut db, now)?;
+        assert!(focus::current(&db, now)?.is_none());
+        let selected = queue_store::select(&db, now)?.expect("ordinary opening after rollover");
+        assert_eq!(selected.opening_pass.as_ref().unwrap().targets.len(), 2);
+        let before: (String, i64, i64) = db.query_row(
+            "SELECT plan,cursor,openings FROM queue_opening_pass CROSS JOIN daily_clock",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"stop","dataset":dataset,"request":request
+            }))?,
+            now,
+        )?;
+        let after = db.query_row(
+            "SELECT plan,cursor,openings FROM queue_opening_pass CROSS JOIN daily_clock",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(before, after);
+        Ok(())
+    }
+
+    #[test]
+    fn focused_pending_recovers_own_interruption_and_leaves_ordinary_again_queued() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("pending.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let day = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        let book = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Grouped", "color":"white", "route":{"fen":"","moves":["d2d4","d7d5","c2c4"]}
+            }))?,
+            None,
+        )?;
+        let root_card: String = db.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('d2d4')",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO learning VALUES(?1,3,5,?2,?3)",
+            (&root_card, now - 3600, now + 3600),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        queue_store::admit_repeat(&db, &root_card, 42, now)?;
+        let ordinary = |db: &Connection| -> Result<(i64, i64, Option<String>)> {
+            Ok(db.query_row("SELECT obligation,available_after,opening_focus FROM queue_pending WHERE card_id=?1",
+                [&root_card], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        };
+        let retained = ordinary(&db)?;
+        assert_eq!(retained.2, None);
+        let request = "f1000000000000000000000000000003";
+        focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":day,"request":request,
+                "expected":0,"repertoire":book,"line":book,"color":"white"
+            }))?,
+            now,
+        )?;
+        prepare_test_day(&mut db, now)?;
+        let selected = queue_store::select(&db, now)?.expect("focused child");
+        assert_ne!(selected.card, root_card);
+        assert_eq!(selected.opening_pass.unwrap().targets.len(), 1);
+        queue_store::finish(&db, selected.work, false, now)?;
+        let pending = db.query_row(
+            "SELECT opening_focus FROM queue_pending WHERE card_id=?1",
+            [&selected.card],
+            |r| r.get::<_, String>(0),
+        )?;
+        assert_eq!(pending, request);
+        assert_eq!(ordinary(&db)?, retained);
+        drop(db);
+        let mut db = Database::open(&path)?;
+        prepare_test_day(&mut db, now)?;
+        let resumed = open_study(&mut db)?.expect("focused child after restart");
+        let resumed = serde_json::to_value(&resumed)?;
+        assert_eq!(introduction(&resumed), "c2c4");
+        let action = json!({"kind":"reveal"});
+        let missed = opening_action(&mut db, &resumed, action.clone())?;
+        assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
+        let after_again = db.total_changes();
+        assert_eq!(opening_action(&mut db, &resumed, action)?, missed);
+        assert_eq!(db.total_changes(), after_again);
+        let focused_again = db.query_row(
+            "SELECT opening_focus,obligation FROM queue_pending WHERE card_id=?1",
+            [&selected.card],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        assert_eq!(focused_again.0, request);
+        assert_eq!(focused_again.1, resumed["attempt"].as_i64().unwrap());
+        let corrected = opening_action(&mut db, &missed, json!({"kind":"play","movement":"c2c4"}))?;
+        assert_eq!(corrected["opening"]["phase"], "complete");
+        opening_action(&mut db, &corrected, json!({"kind":"leave"}))?;
+        let repeat = open_study(&mut db)?.expect("focused Again");
+        assert_eq!(
+            crate::study_store::unanswered_card(&db)?,
+            Some(selected.card)
+        );
+        assert!(answer_and_next(&mut db, repeat, "c2c4")?.is_none());
+        assert_eq!(ordinary(&db)?, retained);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"stop","dataset":dataset,"request":request
+            }))?,
+            now,
+        )?;
+        db.execute("UPDATE queue_state SET selected=?1", [retained.1])?;
+        prepare_test_day(&mut db, now)?;
+        let ordinary_again = queue_store::select(&db, now)?.expect("ordinary Again after stop");
+        assert_eq!(ordinary_again.card, root_card);
+        assert_eq!(
+            db.query_row(
+                "SELECT obligation FROM queue_issued WHERE work=?1",
+                [ordinary_again.work],
+                |r| r.get::<_, i64>(0)
+            )?,
+            retained.0
+        );
         Ok(())
     }
 
@@ -3133,7 +3808,7 @@ mod tests {
         .await??;
         let mut db = Database::open(&path)?;
         assert!(matches!(
-            add_new::status(&db, "aabbccddeeff0123aabbccddeeff0123")?,
+            add_new::status(&db, "aabbccddeeff0123aabbccddeeff0123", &db::dataset(&db)?)?,
             add_new::Reply::Added { added: 3 }
         ));
         assert_eq!(day(&db, &today)?.unwrap().opening_limit, 3);
@@ -3214,7 +3889,7 @@ mod tests {
         assert_eq!(prefix.len(), 3);
         assert_eq!(prefix[2].card, target);
         assert!(matches!(
-            add_new::status(&db, "0123456789abcdef0123456789abcdef")?,
+            add_new::status(&db, "0123456789abcdef0123456789abcdef", &db::dataset(&db)?)?,
             add_new::Reply::Added { added: 3 }
         ));
         let current = day(&db, &today)?.unwrap();
@@ -4202,6 +4877,8 @@ mod tests {
         let first = peek(&db, now)?.unwrap().0;
         let other = input
             .authored
+            .as_ref()
+            .unwrap()
             .keys
             .iter()
             .find(|id| **id != first)
@@ -4209,7 +4886,7 @@ mod tests {
             .clone();
         let batch = Response {
             profile: daily_forecast::PROFILE.to_owned(),
-            basis: input.authored.basis.clone(),
+            basis: input.authored.as_ref().unwrap().basis.clone(),
             succeeded: true,
             scores: [
                 (first.clone(), Score::Estimated { probability: 0.3 }),

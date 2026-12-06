@@ -6,7 +6,8 @@ use std::{path::Path, time::Duration};
 
 pub(crate) const CAPTURE_ANSWER_SCHEMA: i32 = 72;
 const STUDY_ORDER_FENCE_SCHEMA: i32 = 74;
-pub(crate) const SCHEMA: i32 = 75;
+const OPENING_STUDY_FOCUS_SCHEMA: i32 = 75;
+pub(crate) const SCHEMA: i32 = 76;
 pub(crate) const STUDY_SUMMARY_BUCKET: &str =
     "ALTER TABLE attempts ADD COLUMN summary_bucket TEXT;";
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
@@ -165,11 +166,32 @@ impl Database {
         result
     }
 
+    /// Borrow the current Queue's focus shapes only while seeding an old database.
+    #[cfg(test)]
+    pub(crate) fn add_opening_focus_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(include_str!("opening_study_focus.sql"))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_opening_focus_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP TABLE opening_study_focus;
+             DROP INDEX queue_opening_focus_pending;
+             DROP TRIGGER queue_pending_replaced_focus;
+             ALTER TABLE queue_issued DROP COLUMN opening_focus;
+             ALTER TABLE queue_pending DROP COLUMN opening_focus;
+             ALTER TABLE study_add_new DROP COLUMN opening_focus;",
+        )?;
+        Ok(())
+    }
+
     /// Issue through the current Queue while seeding pre-67 migration data.
     /// The predecessor treated all fixture tactics as ordinary daily work.
     #[cfg(test)]
     pub(crate) fn add_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(STUDY_SUMMARY_BUCKET)?;
+        Self::add_opening_focus_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE prepared_queue ADD COLUMN tactic_source TEXT;
              ALTER TABLE prepared_queue ADD COLUMN tactic_hold_until TEXT;
@@ -187,6 +209,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn remove_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
+        Self::remove_opening_focus_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE attempts DROP COLUMN summary_bucket;
              DROP INDEX prepared_immediate_tactic;
@@ -373,7 +396,10 @@ impl Database {
         if version >= STUDY_ORDER_FENCE_SCHEMA {
             db.execute_batch(include_str!("fence_study_order.sql"))?;
         }
-        if version >= 75 {
+        if version >= OPENING_STUDY_FOCUS_SCHEMA {
+            db.execute_batch(include_str!("opening_study_focus.sql"))?;
+        }
+        if version >= 76 {
             db.execute_batch(include_str!("move_glyphs.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -615,6 +641,9 @@ impl Database {
             if version < STUDY_ORDER_FENCE_SCHEMA {
                 tx.execute_batch(include_str!("fence_study_order.sql"))?;
             }
+            if version < OPENING_STUDY_FOCUS_SCHEMA {
+                tx.execute_batch(include_str!("opening_study_focus.sql"))?;
+            }
             tx.execute_batch(include_str!("move_glyphs.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -725,6 +754,7 @@ impl Database {
         tx.execute_batch(include_str!("capture_answer_recheck.sql"))?;
         tx.execute_batch(include_str!("opening_study_branches.sql"))?;
         tx.execute_batch(include_str!("fence_study_order.sql"))?;
+        tx.execute_batch(include_str!("opening_study_focus.sql"))?;
         tx.execute_batch(include_str!("move_glyphs.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;

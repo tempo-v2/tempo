@@ -599,6 +599,7 @@ fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> 
     let path = dir.path().join("predecessor.sqlite");
     let mut db = db::Database::predecessor(&path, 65)?;
     db.execute_batch(db::STUDY_SUMMARY_BUCKET)?;
+    db::Database::add_opening_focus_fixture(&db)?;
     let scope = Scope {
         dataset: db::dataset(&db)?,
         repertoire: save_main_line(&db)?,
@@ -623,6 +624,7 @@ fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> 
     let original = receipts(&db)?;
     assert_eq!(original.len(), 2);
     db.execute_batch("ALTER TABLE attempts DROP COLUMN summary_bucket;")?;
+    db::Database::remove_opening_focus_fixture(&db)?;
     drop(db);
     db::Database::migrate_games(&path)?;
     let mut db = db::Database::init(&path)?;

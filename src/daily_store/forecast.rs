@@ -161,7 +161,7 @@ fn materialize_claim(
     let Some(day) = day(&tx, &ticket.day)? else {
         return Ok(None);
     };
-    let snapshot = authored_rows(&tx, &day, &clock(&tx)?, Projection::Forecast)?;
+    let snapshot = authored_rows(&tx, &day, &clock(&tx)?, Projection::Forecast, None)?;
     tx.commit()?;
     let request = snapshot
         .compile(|| Instant::now() >= budget || stop.is_some_and(|s| *s.borrow()))?
@@ -224,6 +224,9 @@ pub fn submit(
     let Some(today) = day(&tx, &ticket.day)? else {
         return Ok(Delivery::Stale);
     };
+    if focus::scope(&tx, &ticket.day)?.is_some() {
+        return Ok(Delivery::Busy);
+    }
     let Some(staged_offset) = staged_order(&tx, &ticket.day)? else {
         return Ok(Delivery::Stale);
     };
@@ -243,7 +246,8 @@ pub fn submit(
             keys.push(key);
         }
     }
-    let saved_order = saved_opening_order(&tx, &today, &snapshot_clock)?;
+    let saved_order =
+        saved_opening_order(&tx, &today, &snapshot_clock, None, CAPTURE_BYTES - bytes)?;
     tx.commit()?;
     if Instant::now() >= read_limit {
         return Ok(Delivery::Stale);
@@ -306,7 +310,7 @@ pub fn submit(
     let Some(day) = day(&tx, &ticket.day)? else {
         return Ok(Delivery::Stale);
     };
-    if !day.openings_ready(&clock) {
+    if focus::scope(&tx, &day.key)?.is_some() || !day.openings_ready(&clock) {
         return Ok(Delivery::Busy);
     }
     let overlay = if clock.priority == 0 {
