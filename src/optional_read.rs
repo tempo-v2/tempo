@@ -3,12 +3,10 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, ErrorCode};
 use serde::Serialize;
 use std::{
-    fs::File,
     io::{self, Write},
-    os::fd::AsFd,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -190,7 +188,33 @@ pub(crate) async fn project_before<T: 'static, U: Send + 'static>(
     admission.project(database, sql_steps, work, project).await
 }
 
-// Diagnose required reads without exposing projection contents or logging each retry.
+pub(super) struct ReadDiagnostic {
+    reader: Reader,
+    stage: &'static str,
+    reason: &'static str,
+    elapsed_ms: u128,
+    sql_steps_sample: u32,
+    sqlite_code: i32,
+    lane_occupied: bool,
+}
+
+impl std::fmt::Display for ReadDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "reader={:?} stage={} reason={} elapsed_ms={} sql_steps_sample={} sqlite_code={} lane_occupied={}",
+            self.reader,
+            self.stage,
+            self.reason,
+            self.elapsed_ms,
+            self.sql_steps_sample,
+            self.sqlite_code,
+            self.lane_occupied,
+        )
+    }
+}
+
+// Required-read diagnostics carry fixed facts and never include the projection or SQL text.
 struct ReadTrace {
     reader: Reader,
     started: Instant,
@@ -227,47 +251,17 @@ impl ReadTrace {
         }
     }
 
-    fn report(&self, reason: &'static str, lane_occupied: bool) {
-        static LAST: [Mutex<Option<Instant>>; 2] = [const { Mutex::new(None) }; 2];
-        static WRITER: Semaphore = Semaphore::const_new(1);
-        let Ok(mut last) =
-            LAST[usize::from(matches!(self.reader, Reader::CurrentStudy))].try_lock()
-        else {
-            return;
-        };
-        let now = Instant::now();
-        if last.is_some_and(|seen| now.duration_since(seen) < Duration::from_secs(5)) {
-            return;
+    fn snapshot(&self, reason: &'static str, lane_occupied: bool) -> ReadDiagnostic {
+        ReadDiagnostic {
+            reader: self.reader,
+            stage: ["dispatch", "open", "query", "encode"]
+                [self.stage.load(Ordering::Relaxed) as usize],
+            reason,
+            elapsed_ms: self.started.elapsed().as_millis(),
+            sql_steps_sample: self.steps.load(Ordering::Relaxed),
+            sqlite_code: self.sqlite_code.load(Ordering::Relaxed),
+            lane_occupied,
         }
-        let Ok(writer) = WRITER.try_acquire() else {
-            return;
-        };
-        *last = Some(now);
-        drop(last);
-
-        let reader = self.reader;
-        let stage =
-            ["dispatch", "open", "query", "encode"][self.stage.load(Ordering::Relaxed) as usize];
-        let elapsed_ms = now.duration_since(self.started).as_millis();
-        let steps = self.steps.load(Ordering::Relaxed);
-        let sqlite_code = self.sqlite_code.load(Ordering::Relaxed);
-
-        // Isolate filesystem latency from HTTP responses and runtime shutdown.
-        // Keep the only writer slot until the physical write returns.
-        let _ = std::thread::Builder::new().spawn(move || {
-            let _writer = writer;
-            let Ok(fd) = io::stderr().as_fd().try_clone_to_owned() else {
-                return;
-            };
-            let mut sink = File::from(fd);
-            if !sink.metadata().is_ok_and(|metadata| metadata.is_file()) {
-                return;
-            }
-            let line = format!(
-                "Required read reader={reader:?} stage={stage} reason={reason} elapsed_ms={elapsed_ms} sql_steps_sample={steps} sqlite_code={sqlite_code} lane_occupied={lane_occupied}\n",
-            );
-            let _ = sink.write_all(line.as_bytes());
-        });
     }
 }
 
@@ -282,10 +276,11 @@ impl Admission {
     pub fn new(reader: Reader, deadline: Instant) -> Result<Self> {
         let trace = ReadTrace::new(reader);
         let permit = reader.slot().try_acquire().map_err(|_| {
+            let error = anyhow::Error::from(Unavailable);
             if let Some(trace) = &trace {
-                trace.report("admission_refused", true);
+                return error.context(trace.snapshot("admission_refused", true));
             }
-            Unavailable
+            error
         })?;
         Ok(Self {
             reader,
@@ -344,19 +339,22 @@ impl Admission {
             project(value, deadline, cancelled)
         })
         .await;
-        if let (Some(trace), Err(error)) = (&self.trace, &result) {
-            let reason = if Instant::now() >= self.deadline {
-                "deadline"
-            } else if trace.steps.load(Ordering::Relaxed) >= sql_steps {
-                "sql_budget"
-            } else if error.is::<Unavailable>() {
-                "unavailable"
-            } else {
-                "work_error"
-            };
-            trace.report(reason, reader.slot().available_permits() == 0);
-        }
-        result
+        result.map_err(|error| {
+            if let Some(trace) = &self.trace
+                && error.is::<Unavailable>()
+            {
+                let reason = if Instant::now() >= self.deadline {
+                    "deadline"
+                } else if trace.steps.load(Ordering::Relaxed) >= sql_steps {
+                    "sql_budget"
+                } else {
+                    "unavailable"
+                };
+                return error
+                    .context(trace.snapshot(reason, reader.slot().available_permits() == 0));
+            }
+            error
+        })
     }
 }
 

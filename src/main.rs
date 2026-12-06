@@ -383,12 +383,20 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if self.0.is::<optional_read::Unavailable>() {
-            return (
+        if let Some(unavailable) = self.0.downcast_ref::<optional_read::Unavailable>() {
+            let mut response = (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"code":"view_unavailable","error":self.0.to_string()})),
+                Json(json!({"code":"view_unavailable","error":unavailable.to_string()})),
             )
                 .into_response();
+            if let Some(diagnostic) = self.0.downcast_ref::<optional_read::ReadDiagnostic>()
+                && let Ok(value) = axum::http::HeaderValue::from_str(&diagnostic.to_string())
+            {
+                response
+                    .headers_mut()
+                    .insert("x-tempo-read-diagnostic", value);
+            }
+            return response;
         }
         if self.0.is::<writer::Unavailable>() {
             return (
@@ -3401,7 +3409,18 @@ mod preview_tests {
             lock.execute_batch("BEGIN EXCLUSIVE")?;
             let response = current().await?;
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
+            let diagnostic = response.headers()["x-tempo-read-diagnostic"].to_str()?;
+            assert!(diagnostic.starts_with("reader=CurrentStudy stage="));
+            assert!(diagnostic.contains("reason=unavailable"));
+            let sqlite_code = diagnostic
+                .split_ascii_whitespace()
+                .find_map(|field| field.strip_prefix("sqlite_code="))
+                .context("missing SQLite extended result code")?
+                .parse::<i32>()?;
+            assert_eq!(sqlite_code & 0xff, rusqlite::ffi::SQLITE_BUSY);
+            assert_eq!(response.json::<Value>().await?, json!({
+                "code":"view_unavailable", "error":"This view is temporarily unavailable."
+            }));
             lock.execute_batch("ROLLBACK")?;
             let mut resumed = current().await?.error_for_status()?.json::<Value>().await?;
             assert_eq!(
@@ -3421,6 +3440,85 @@ mod preview_tests {
         server.abort();
         private_server.abort();
         result
+    }
+
+    #[test]
+    fn routed_required_reads_survive_optional_dispatch_deadline() -> Result<()> {
+        use optional_read::Reader;
+        use tokio::sync::oneshot;
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+                let root = tempfile::tempdir()?;
+                let database = root.path().join("read-deadlines.sqlite3");
+                let connection = Database::init(&database)?;
+                let dataset = db::dataset(&connection)?;
+                let writer = writer::Writer::start(connection, None)?;
+                let app = Arc::new(Runtime::new(database, writer, None));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let port = listener.local_addr()?.port();
+                let server = tokio::spawn(
+                    axum::serve(listener, router(root.path(), port, app)).into_future(),
+                );
+                let result = async {
+                    // Occupy the blocking worker before issuing real HTTP reads. Release it
+                    // after the optional deadline but within the required reads' deadline.
+                    let (started, running) = oneshot::channel();
+                    let (release, blocked) = oneshot::channel::<()>();
+                    let blocker = tokio::task::spawn_blocking(move || {
+                        let _ = started.send(());
+                        let _ = blocked.blocking_recv();
+                    });
+                    running.await?;
+                    let http = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(3))
+                        .build()?;
+                    let origin = format!("http://127.0.0.1:{port}");
+                    let study = tokio::spawn(http.get(format!("{origin}/api/study")).send());
+                    let context = tokio::spawn(http.get(format!("{origin}/api/context")).send());
+                    let capture = tokio::spawn(
+                        http.get(format!("{origin}/api/tactics/capture-context"))
+                            .send(),
+                    );
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        while [
+                            Reader::CurrentStudy,
+                            Reader::ApplicationContext,
+                            Reader::CaptureContext,
+                        ]
+                        .iter()
+                        .any(|reader| reader.slot().available_permits() != 0)
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await?;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let _ = release.send(());
+                    blocker.await?;
+
+                    let response = capture.await??;
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(!response.headers().contains_key("x-tempo-read-diagnostic"));
+                    assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
+                    assert_eq!(
+                        study.await??.error_for_status()?.json::<Value>().await?,
+                        Value::Null
+                    );
+                    assert_eq!(
+                        context.await??.error_for_status()?.json::<Value>().await?,
+                        json!({"dataset":dataset})
+                    );
+                    Ok(())
+                }
+                .await;
+                server.abort();
+                result
+            })
     }
 
     #[tokio::test]
