@@ -93,10 +93,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           contents: args.path.includes("answer")
             ? `export * from "./src/answer-journal.js";
                export const importPredecessorAnswer = async () => {};
-               export const nextSavedAnswer = async () => {
-                 if (globalThis.openingJournal.invalidate) globalThis.openingJournal.invalidate();
-                 return null;
-               };
+               export const nextSavedAnswer = async () => null;
                export const pendingCardAction = async () => null;
                export const nextOpeningAction = async (dataset, after, decision) => {
                  const entry = globalThis.openingJournal.pending;
@@ -104,7 +101,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
                      (decision && (entry.intent.run !== decision.run || entry.intent.revision !== decision.revision))) return null;
                  return entry;
                };
-               export const savedOpeningLeave = async () => globalThis.openingJournal.leave;
+               export const savedOpeningLeave = async () => {
+                 if (globalThis.openingJournal.invalidate) globalThis.openingJournal.invalidate();
+                 return globalThis.openingJournal.leave;
+               };
                export const saveOpeningAction = entry => globalThis.openingJournal.save(entry);
                export const resolveOpeningAction = intent => globalThis.openingJournal.resolve(intent);
                export const hasPendingOpeningLeave = async () => !!globalThis.openingJournal.pending;
