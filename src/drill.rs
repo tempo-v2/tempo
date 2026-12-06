@@ -781,25 +781,32 @@ mod tests {
         let writer = crate::writer::Writer::start(conn, None)?;
         let app = Arc::new(crate::Runtime::new(database.clone(), writer.clone(), None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let origin = format!("http://{}", listener.local_addr()?);
+        let port = listener.local_addr()?.port();
+        let origin = format!("http://127.0.0.1:{port}");
         let root = directory.path().to_owned();
         let server =
-            tokio::spawn(async move { axum::serve(listener, crate::router(&root, 0, app)).await });
+            tokio::spawn(
+                async move { axum::serve(listener, crate::router(&root, port, app)).await },
+            );
         let client = reqwest::Client::new();
         let post = |command: &'static str, body: Value| {
             let client = &client;
             let url = format!("{origin}/api/drill/{command}");
+            let origin = &origin;
             async move {
-                Ok::<Value, anyhow::Error>(
-                    client
-                        .post(url)
+                for attempt in 0..10 {
+                    let reply = client
+                        .post(&url)
+                        .header(reqwest::header::ORIGIN, origin)
                         .json(&body)
                         .send()
-                        .await?
-                        .error_for_status()?
-                        .json()
-                        .await?,
-                )
+                        .await?;
+                    if reply.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE || attempt == 9 {
+                        return Ok::<Value, anyhow::Error>(reply.error_for_status()?.json().await?);
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                unreachable!()
             }
         };
         let run = async {

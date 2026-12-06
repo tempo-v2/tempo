@@ -2910,6 +2910,13 @@ mod tests {
                 assert_eq!(reply["summary_bucket"], bucket);
                 if movement == "c2c3" {
                     if fixture == ItalianFixture::Schema73 {
+                        // This fixture creates current-schema issued state first,
+                        // then models a predecessor just before the stopped upgrade.
+                        db.execute_batch(
+                            "DROP TABLE opening_study_focus;
+                             DROP INDEX opening_reply_line_scope;
+                             ALTER TABLE study_add_new DROP COLUMN opening_focus;",
+                        )?;
                         db.pragma_update(None, "user_version", 73)?;
                         db.execute("UPDATE study_order_state SET basis=revision", [])?;
                     }
