@@ -473,6 +473,40 @@ mod tests {
     }
 
     #[test]
+    fn schema_74_adds_glyphs_without_refencing_study_order() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let predecessor = Database::predecessor(&path, 74)?;
+        predecessor.execute(
+            "UPDATE study_order_state SET revision=10,basis=10,captured_revision=10,
+             authored_prefix_ready=1 WHERE singleton=1",
+            [],
+        )?;
+        drop(predecessor);
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, 75);
+        let order = db.query_row(
+            "SELECT revision,basis,captured_revision FROM study_order_state WHERE singleton=1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )?;
+        assert_eq!(order, (10, Some(10), Some(10)));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM move_glyph_evidence", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
     fn schema_73_migrates_and_batch_checkout_replays_with_no_extra_writes() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");

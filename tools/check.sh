@@ -21,6 +21,7 @@ case "${1:-develop}" in
     }
     check_boundary db::interactive::move_glyphs::tests::settled_address_discloses_evidence_and_answer_never_reads_it
     check_boundary move_glyph_batch::tests::partial_defense_and_engine_change_retry_with_one_coherent_root
+    check_boundary move_glyph_batch::tests::schema_74_adds_glyphs_without_refencing_study_order
     check_boundary preview_tests::authored_pgn_import_normalizes_then_uses_the_existing_study_card
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
