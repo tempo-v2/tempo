@@ -598,6 +598,7 @@ fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("predecessor.sqlite");
     let mut db = db::Database::predecessor(&path, 65)?;
+    db.execute_batch(db::STUDY_SUMMARY_BUCKET)?;
     let scope = Scope {
         dataset: db::dataset(&db)?,
         repertoire: save_main_line(&db)?,
@@ -605,6 +606,8 @@ fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> 
     };
     let now = chrono::Utc::now().timestamp();
     let issued = start_study(&mut db, &scope, now)?;
+    // The current helper issued the attempt, but schema 65 projected no bucket.
+    db.execute_batch("UPDATE attempts SET summary_bucket=NULL;")?;
     db::Database::with_opening_receipt_fixture(&mut db, |db| {
         let missed = study_action(db, &issued, json!({"kind":"play","movement":"d2d4"}), now)?;
         assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
@@ -619,6 +622,7 @@ fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> 
     };
     let original = receipts(&db)?;
     assert_eq!(original.len(), 2);
+    db.execute_batch("ALTER TABLE attempts DROP COLUMN summary_bucket;")?;
     drop(db);
     db::Database::migrate_games(&path)?;
     let mut db = db::Database::init(&path)?;

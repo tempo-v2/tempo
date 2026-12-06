@@ -279,15 +279,35 @@ pub fn opening_command_at(
     now: i64,
 ) -> Result<serde_json::Value> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    let next_work = opening_line::next_target(&tx, &input, now)?
-        .map(|card| queue_store::advance_opening_pass(&tx, &card, now))
-        .transpose()?;
+    let next_work = if let Some(card) = opening_line::next_target(&tx, &input, now)? {
+        Some(
+            queue_store::advance_opening_pass(&tx, &card, now)?
+                .map(|work| opening_issuance(&tx, work)),
+        )
+    } else {
+        None
+    };
     let applied = opening_line::apply(&tx, input, now, opening_assessment, next_work)?;
     if let Some((work, completed)) = applied.finished {
         queue_store::finish(&tx, work, completed, now)?;
     }
     tx.commit()?;
     Ok(applied.reply)
+}
+
+fn opening_issuance(db: &Connection, work: i64) -> opening_line::Issuance {
+    opening_line::Issuance {
+        work,
+        summary_bucket: issued_summary_bucket(db, work),
+    }
+}
+
+fn issued_summary_bucket(
+    db: &Connection,
+    work: i64,
+) -> Option<crate::study_summary::SummaryBucket> {
+    // The heading indicator can be unavailable while the lease remains valid.
+    queue_store::summary_bucket(db, work).ok().flatten()
 }
 
 pub fn next_requested(
@@ -330,7 +350,7 @@ fn next_with_source(
     };
     let view = match selected {
         Some(target) if target.kind == "opening" => {
-            study_store::issue_at(&tx, None, now)?;
+            study_store::issue_with_summary(&tx, None, None)?;
             let pass = target.opening_pass.map(|pass| opening_line::PassContent {
                 line: pass.line,
                 version: pass.version,
@@ -340,18 +360,22 @@ fn next_with_source(
             Some(opening_line::start_pass(
                 &tx,
                 &target.card,
-                target.work,
+                opening_issuance(&tx, target.work),
                 now,
                 pass,
             )?)
         }
         Some(target) => {
-            study_store::issue_at(&tx, Some((&target.card, &target.kind)), now)?;
+            study_store::issue_with_summary(
+                &tx,
+                Some((&target.card, &target.kind)),
+                issued_summary_bucket(&tx, target.work),
+            )?;
             study_store::bind_work(&tx, target.work)?;
             study_store::current(&tx)?
         }
         None => {
-            study_store::issue_at(&tx, None, now)?;
+            study_store::issue_with_summary(&tx, None, None)?;
             None
         }
     };
@@ -725,9 +749,13 @@ mod tests {
         db.execute_batch("DROP TRIGGER temp.forbidden_issue_policy")?;
         db.flush_prepared_statement_cache();
         db.authorizer(Some(guard));
-        let result = next_at(&mut db, input(), now)?;
+        let issued = next_at(&mut db, input(), now)?.expect("published target");
         assert_eq!(
-            study_store::test_attempt_card(&db, result.expect("published target").attempt)?,
+            issued.summary_bucket, None,
+            "the display inputs were denied"
+        );
+        assert_eq!(
+            study_store::test_attempt_card(&db, issued.attempt)?,
             targets[1]
         );
         Ok(())
@@ -2233,6 +2261,10 @@ mod tests {
             );
             let issued = if issue_before_migration {
                 // With the retained head still selectable, the same rows issue a singleton.
+                evans_next(&mut db, now)?;
+                // The seeding runtime wrote the new field. A predecessor did
+                // not supply it in either its attempt or its saved receipt.
+                db.execute("UPDATE attempts SET summary_bucket=NULL", [])?;
                 let first = evans_next(&mut db, now)?;
                 assert_eq!(first["opening"]["prompts"], 4);
                 let action = json!({"kind":"play","movement":"e7e5"});
@@ -2480,6 +2512,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("predecessor.sqlite3");
         let mut db = db::Database::predecessor(&path, 58)?;
+        db.execute_batch(db::STUDY_SUMMARY_BUCKET)?;
         let now = Utc::now().timestamp();
         crate::catalog::save_opening(
             &db,
@@ -2523,6 +2556,7 @@ mod tests {
             )?)
         };
         let retained_order = old_order(&db)?;
+        db.execute_batch("ALTER TABLE attempts DROP COLUMN summary_bucket;")?;
         drop(db);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
@@ -2732,6 +2766,8 @@ mod tests {
             for (index, &(role, movement)) in expected.iter().enumerate() {
                 assert_eq!(view["opening"]["run"], run);
                 assert_eq!(view["opening"]["role"], role, "{view}");
+                let bucket = if role == "teach" { "new" } else { "reviews" };
+                assert_eq!(view["summary_bucket"], bucket, "{view}");
                 assert_eq!(
                     view["opening"]["guide"],
                     if role == "teach" {
@@ -2746,6 +2782,7 @@ mod tests {
                     json!({"kind":"play","movement":movement})
                 };
                 let reply = act(&mut db, &view, action.clone())?;
+                assert_eq!(reply["summary_bucket"], bucket);
                 if movement == "c2c3" {
                     drop(db);
                     db = db::Database::init(&path)?;
@@ -2787,6 +2824,125 @@ mod tests {
             )?,
             if chain { 4 } else { 3 }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn opening_acceptance_survives_an_unavailable_summary_bucket() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use serde_json::json;
+
+        let files = tempfile::tempdir()?;
+        let mut store = db::Database::init(&files.path().join("opening-summary.sqlite3"))?;
+        crate::catalog::save_opening(
+            &store,
+            &crate::catalog::OpeningInput {
+                name: "One move".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let now = Utc::now().timestamp();
+        test_day(&mut store)?;
+        let issued = next_at(
+            &mut store,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            now,
+        )?
+        .unwrap();
+        assert_eq!(
+            issued.summary_bucket,
+            Some(crate::study_summary::SummaryBucket::New)
+        );
+        let command = || {
+            serde_json::from_value(json!({
+                "dataset": issued.dataset,
+                "run": issued.attempt,
+                "revision": 0,
+                "action": {"kind": "play", "movement": "e2e4"},
+            }))
+        };
+        store.flush_prepared_statement_cache();
+        store.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "attempts",
+                column_name: "summary_bucket",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(
+            opening_line::current_at(&store, now)?
+                .unwrap()
+                .summary_bucket
+                .is_none()
+        );
+        let accepted = opening_command_at(&mut store, command()?, now)?;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+        assert!(accepted["view"].get("summary_bucket").is_none());
+        store.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(
+            store.query_row("SELECT count(*) FROM learning", [], |row| row
+                .get::<_, i64>(0))?,
+            1,
+        );
+        let writes = store.total_changes();
+        assert_eq!(opening_command_at(&mut store, command()?, now)?, accepted);
+        assert_eq!(store.total_changes(), writes);
+        assert_eq!(
+            opening_line::current_at(&store, now)?
+                .unwrap()
+                .summary_bucket,
+            issued.summary_bucket
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_70_retained_study_attempt_resumes_without_a_summary_bucket() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("study-summary.sqlite3");
+        let mut predecessor = db::Database::predecessor(&path, 70)?;
+        predecessor.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('retained','tactic','Tactic','white',?1,'retained',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        study_store::issue(&predecessor, Some(("retained", "tactic")))?;
+        let attempt = study_store::state(&predecessor)?.unwrap();
+        let dataset = db::dataset(&predecessor)?;
+        let answer_intent = || AnswerIntentV1 {
+            dataset: dataset.clone(),
+            attempt,
+            action: AnswerAction::Play("e2e4".into()),
+        };
+        let accepted = serde_json::to_value(answer(&mut predecessor, answer_intent())?)?;
+        drop(predecessor);
+
+        db::Database::migrate_games(&path)?;
+        db::Database::migrate_games(&path)?;
+        let mut store = db::Database::init(&path)?;
+        let before = store.total_changes();
+        let current = study_store::current(&store)?.unwrap();
+        assert_eq!(
+            (current.attempt, current.dataset.as_str()),
+            (attempt, dataset.as_str())
+        );
+        assert!(
+            serde_json::to_value(current)?
+                .get("summary_bucket")
+                .is_none()
+        );
+        assert_eq!(
+            serde_json::to_value(answer(&mut store, answer_intent())?)?,
+            accepted
+        );
+        assert_eq!(store.total_changes(), before);
         Ok(())
     }
 
@@ -2853,6 +3009,7 @@ mod tests {
         command(&mut db, &complete, json!({"kind":"leave"}), now)?;
         daily_store::order::prepare_test(&mut db, now)?;
         let retry = open(&mut db, now)?;
+        assert_eq!(retry["summary_bucket"], "reviews");
         let success = command(
             &mut db,
             &retry,
