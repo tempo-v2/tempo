@@ -753,9 +753,9 @@ impl std::error::Error for OverBudget {}
 
 pub const ONLINE_WRITE_LIMIT: usize = 128;
 // Reply, catalog membership, prepared membership, availability stamp, and revisions.
-pub const OPENING_REPLY_WRITES: usize = 6;
+pub const OPENING_REPLY_WRITES: usize = 7;
 // Route payload, catalog membership, line and daily revisions, and a restored label.
-pub const OPENING_LINE_WRITES: usize = 5;
+pub const OPENING_LINE_WRITES: usize = 6;
 
 pub fn check_opening_write_budget(db: &Connection, before: u64) -> Result<()> {
     ensure!(
@@ -1723,6 +1723,7 @@ pub enum GameTacticQualification {
     Published,
     Kept,
     Narrowed,
+    Revised,
     ReplacedFork,
     Removed { card: String },
 }
@@ -1733,16 +1734,42 @@ pub(crate) enum CaptureQueueImpact {
     ChangesCatalog,
 }
 
+pub(crate) struct RetainedCaptureTarget {
+    pub card: String,
+    pub retired: bool,
+    pub fork: bool,
+}
+
+pub(crate) fn retained_capture_recheck_target(
+    db: &Connection,
+    game: &str,
+    ply: usize,
+) -> Result<Option<RetainedCaptureTarget>> {
+    Ok(db
+        .query_row(
+            "SELECT id,retired,game_discovery FROM tactics WHERE game_id=?1 AND game_ply=?2",
+            params![game, ply],
+            |row| {
+                Ok(RetainedCaptureTarget {
+                    card: row.get(0)?,
+                    retired: row.get(1)?,
+                    fork: row.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// Check the single occurrence that ordinary capture qualification may change.
 pub(crate) fn capture_queue_impact(
     db: &Connection,
     game: &str,
     ply: usize,
-    answer: Option<&str>,
+    answers: Option<&[String]>,
 ) -> Result<CaptureQueueImpact> {
     let current = db
         .query_row(
-            "SELECT t.id,t.retired,t.game_discovery,json_array_length(c.answers),
+            "SELECT t.id,t.retired,t.game_discovery,c.answers,
                 EXISTS(SELECT 1 FROM game_tactic_feedback_pending p WHERE p.card=t.id)
          FROM tactics t JOIN cards c ON c.id=t.id
          WHERE t.game_id=?1 AND t.game_ply=?2",
@@ -1752,19 +1779,20 @@ pub(crate) fn capture_queue_impact(
                     row.get::<_, String>(0)?,
                     row.get::<_, bool>(1)?,
                     row.get::<_, bool>(2)?,
-                    row.get::<_, usize>(3)?,
+                    row.get::<_, String>(3)?,
                     row.get::<_, bool>(4)?,
                 ))
             },
         )
         .optional()?;
-    Ok(match (current, answer) {
+    let encoded = answers.map(serde_json::to_string).transpose()?;
+    Ok(match (current, encoded) {
         (None, Some(_)) => CaptureQueueImpact::ChangesCatalog,
         (Some((_, _, true, _, _)), Some(_)) => CaptureQueueImpact::ChangesCatalog,
         (Some((_, false, false, _, _)), None) => CaptureQueueImpact::ChangesCatalog,
         (Some((card, true, false, _, _)), None) => CaptureQueueImpact::CancelRetired { card },
-        (Some((_, retired, false, answers, deferred)), Some(_))
-            if answers != 1 || retired && deferred =>
+        (Some((_, retired, false, current, deferred)), Some(answers))
+            if current != answers || retired && deferred =>
         {
             CaptureQueueImpact::ChangesCatalog
         }
@@ -1839,12 +1867,12 @@ pub(crate) fn finish_deferred_game_capture(
 pub(crate) fn qualified_capture_is_current(
     db: &Connection,
     card: &str,
-    best: &str,
+    answers: &[String],
 ) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tactics t JOIN cards c ON c.id=t.id
-         WHERE t.id=?1 AND t.game_discovery=0 AND t.retired=0 AND c.answers=json_array(?2))",
-        params![card, best],
+         WHERE t.id=?1 AND t.game_discovery=0 AND t.retired=0 AND c.answers=?2)",
+        params![card, serde_json::to_string(answers)?],
         |row| row.get(0),
     )?)
 }
@@ -1958,12 +1986,12 @@ pub(crate) fn replace_game_fork_with_capture(
     card: &str,
     ply: usize,
     fen: String,
-    best: String,
+    answers: &[String],
 ) -> Result<()> {
     let label = format!("Missed capture · move {}", ply / 2 + 1);
     let route = Route {
         fen,
-        moves: vec![best.clone()],
+        moves: vec![answers.first().context("Missing capture answer")?.clone()],
     };
     archive_game_tactic_content(db, card)?;
     db.execute("DELETE FROM lichess_cards WHERE card=?1", [card])?;
@@ -1972,8 +2000,8 @@ pub(crate) fn replace_game_fork_with_capture(
         params![card, label, serde_json::to_string(&route)?],
     )?;
     db.execute(
-        "UPDATE cards SET answers=json_array(?2),title=?3 WHERE id=?1",
-        params![card, best, label],
+        "UPDATE cards SET answers=?2,title=?3 WHERE id=?1",
+        params![card, serde_json::to_string(answers)?, label],
     )?;
     Ok(())
 }
@@ -2045,7 +2073,7 @@ pub fn qualify_game_tactic(
     ply: usize,
     fen: &str,
     played: &str,
-    answer: Option<&str>,
+    answers: Option<&[String]>,
 ) -> Result<GameTacticQualification> {
     let existing = db
         .query_row(
@@ -2063,18 +2091,31 @@ pub fn qualify_game_tactic(
             },
         )
         .optional()?;
-    let Some((id, saved_fen, saved_played, saved_answers, discovery)) = existing else {
-        if let Some(answer) = answer {
+    let prepared = answers
+        .map(|answers| {
             let route = Route {
                 fen: fen.to_owned(),
-                moves: vec![answer.to_owned()],
+                moves: vec![answers.first().context("Missing capture answer")?.clone()],
             };
-            let plan = prepare_tactic(TacticInput {
+            let mut plan = prepare_tactic(TacticInput {
                 name: &format!("Missed capture · move {}", ply / 2 + 1),
                 route: &route,
-                answers: &route.moves,
+                answers,
                 source: Some((game, ply, played)),
             })?;
+            let mut canonical: Vec<String> = serde_json::from_str(&plan.answers)?;
+            let preferred = canonical
+                .binary_search(&route.moves[0])
+                .ok()
+                .context("Noncanonical capture root")?;
+            canonical[..=preferred].rotate_right(1);
+            ensure!(answers == canonical, "Noncanonical capture answer set");
+            plan.answers = serde_json::to_string(answers)?;
+            Ok::<_, anyhow::Error>(plan)
+        })
+        .transpose()?;
+    let Some((id, saved_fen, saved_played, saved_answers, discovery)) = existing else {
+        if let Some(plan) = prepared {
             apply_tactic(db, &plan)?;
             return Ok(GameTacticQualification::Published);
         }
@@ -2085,38 +2126,43 @@ pub fn qualify_game_tactic(
         "Published tactic position changed"
     );
     if discovery {
-        let Some(best) = answer else {
+        let Some(answers) = answers else {
             return Ok(GameTacticQualification::Absent);
         };
-        replace_game_fork_with_capture(db, &id, ply, saved_fen, best.to_owned())?;
+        replace_game_fork_with_capture(db, &id, ply, saved_fen, answers)?;
         db.execute("UPDATE tactics SET retired=0 WHERE id=?1", [&id])?;
         return Ok(GameTacticQualification::ReplacedFork);
     }
-    let Some(answer) = answer else {
+    let Some(plan) = prepared else {
         db.execute("UPDATE tactics SET retired=1 WHERE id=?1", [&id])?;
         return Ok(GameTacticQualification::Removed { card: id });
     };
-    let original: Vec<String> = serde_json::from_str(&saved_answers)?;
-    ensure!(
-        original.iter().any(|move_| move_ == answer),
-        "Published tactic candidates changed"
-    );
-    if original.len() == 1 {
+    if saved_answers == plan.answers {
         return Ok(GameTacticQualification::Kept);
     }
-    let route = Route {
-        fen: saved_fen,
-        moves: vec![answer.to_owned()],
-    };
+    let answers = answers.context("Missing capture answers")?;
+    if let [answer] = answers {
+        let original: Vec<String> = serde_json::from_str(&saved_answers)?;
+        ensure!(
+            original.contains(answer),
+            "Published tactic candidates changed"
+        );
+    } else {
+        archive_game_tactic_content(db, &id)?;
+    }
     db.execute(
         "UPDATE tactics SET route=?2 WHERE id=?1",
-        params![id, serde_json::to_string(&route)?],
+        params![id, plan.route],
     )?;
     db.execute(
         "UPDATE cards SET answers=?2 WHERE id=?1",
-        params![id, serde_json::to_string(&route.moves)?],
+        params![id, plan.answers],
     )?;
-    Ok(GameTacticQualification::Narrowed)
+    Ok(if answers.len() == 1 {
+        GameTacticQualification::Narrowed
+    } else {
+        GameTacticQualification::Revised
+    })
 }
 
 /// Interpret the existing single-active-reply policy for Games. Missing or

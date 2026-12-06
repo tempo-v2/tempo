@@ -98,11 +98,14 @@ async fn turn(
             let Some(work) = serde_json::from_value::<Option<Work>>(reply["work"].take())? else {
                 return Ok(Turn::Idle);
             };
-            if admission.available_permits() == 0 {
+            if let Some(evidence) = reply.get_mut("evidence") {
+                (work, Some(evidence.take()), Vec::new(), None)
+            } else if admission.available_permits() == 0 {
                 return Ok(Turn::Idle);
+            } else {
+                let fen = work.fen.clone();
+                (work, None, Vec::new(), Some(fen))
             }
-            let fen = work.fen.clone();
-            (work, None, Vec::new(), Some(fen))
         }
     };
     let search_deadline = deadline - Duration::from_secs(5);
@@ -587,6 +590,63 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retained_scores_submit_with_no_available_engine_permit() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("tempo-retained-score-{}", std::process::id()));
+        let socket = UnixListener::bind(&path)?;
+        let engine = Stockfish::new("/nonexistent/stockfish".into());
+        let admission = Semaphore::new(0);
+        let mut pending = None;
+        let evidence =
+            serde_json::json!({"status":"evaluated","depth":10,"lines":[],"engine":"stored"});
+        let deliver = async {
+            let (mut intake, _) = socket.accept().await?;
+            assert!(matches!(
+                wire::read::<Message>(&mut intake).await?,
+                Message::Next
+            ));
+            wire::send(
+                &mut intake,
+                &serde_json::json!({
+                    "status":"ok",
+                    "work":{"game":"game","ply":0,"token":"recheck","fen":"root","depth":10},
+                    "evidence":evidence,
+                }),
+            )
+            .await?;
+            let (mut writer, _) = socket.accept().await?;
+            let Message::Submit {
+                work,
+                evidence: submitted,
+                followups,
+            } = wire::read::<Message>(&mut writer).await?
+            else {
+                anyhow::bail!("Expected a retained Submit")
+            };
+            assert_eq!(work.token, "recheck");
+            assert_eq!(submitted, evidence);
+            assert!(followups.is_empty());
+            wire::send(
+                &mut writer,
+                &wire::SubmitReply::Ok {
+                    outcome: wire::Verdict::Revised,
+                },
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (handled, delivered) = timeout_at(Instant::now() + Duration::from_secs(5), async {
+            tokio::join!(turn(&path, &engine, &admission, &mut pending), deliver)
+        })
+        .await?;
+        delivered?;
+        assert_eq!(handled?, Turn::Finished);
+        assert!(pending.is_none());
+        fs::remove_file(path)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn busy_or_lost_submit_replays_the_exact_frame_without_searching() -> Result<()> {

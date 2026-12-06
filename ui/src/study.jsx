@@ -349,7 +349,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (currentRead.current === request) currentRead.current = null;
     }
   }
-  const [promotionTarget, setPromotionTarget] = useState(null);
   const [epoch, setEpoch] = useState(0);
   const [queuedNext, setQueuedNext] = useState(null);
   const mounted = useRef(true);
@@ -1064,12 +1063,17 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const withNote = exercise => <>{exercise}{noteAddress &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}</>;
+  const summaryBucket = staleDataset || card?.opening?.phase === "changed" ||
+    (pending && returningFromEdit(card)) ? null : card?.summary_bucket;
   const heading = <>
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
       {!tacticBacklog && <div className="study-queue-summary">
-        {confirmedCounts && <span>{formatStudyCount(confirmedCounts.new)} new · {formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}
-          {confirmedCounts.immediate ? ` · ${formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due` : ""}
+        {confirmedCounts && <span>
+          <span aria-current={summaryBucket === "new" || undefined}>{formatStudyCount(confirmedCounts.new)} new</span>
+          {" · "}
+          <span aria-current={summaryBucket === "reviews" || undefined}>{formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>
+          {confirmedCounts.immediate ? <>{" · "}<span aria-current={summaryBucket === "immediate" || undefined}>{formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due</span></> : null}
         </span>}
         {!editedReturn.current && <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset}
           ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
@@ -1136,7 +1140,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   if (boardMove && !feedback) play(game, boardMove);
   const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color}
     identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
-    lastMove={lastMove} shapes={[...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]} promotionTarget={promotionTarget}
+    lastMove={lastMove} shapes={[...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
     retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
@@ -1159,7 +1163,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       {card.result ? <TacticHeading key={JSON.stringify([card.dataset, card.attempt])}
         dataset={card.dataset} attempt={card.attempt} receiptTitle={card.result.feedback_title}
         visible={!studyCovered && !staleDataset} /> : <h2>{movePrompt}</h2>}
-      <div ref={setPromotionTarget} />
       {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {showingTacticResult && noteButton}
         {canAnalyze && <LichessAnalysis route={{ fen: card.fen, moves: [card.result.display_move] }} color={card.color} />}
@@ -1168,7 +1171,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </ExerciseFeedback> : <div className="controls">
         <button disabled={pending || Boolean(error || staleDataset)} onClick={() => answer(null)}>Reveal answer</button>
       </div>}
-      <GameTacticComparison feedback={tacticFeedback} />
+      <GameTacticComparison feedback={tacticFeedback} multipleAnswers={card.result?.answers.length > 1} />
       {cardActions(Boolean(awaitingResult))}
       {annotations}
     </>}

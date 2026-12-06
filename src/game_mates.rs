@@ -49,6 +49,7 @@ fn catalog_card(db: &Connection, game: &str, ply: usize) -> Result<Option<String
 pub(crate) enum MaterialClaim {
     Open,
     Held,
+    AwaitingMateAudit,
     AwaitingCapture,
 }
 
@@ -56,7 +57,7 @@ pub(crate) fn material_claim(db: &Connection, game: &str, ply: usize) -> Result<
     let hold: Option<String> = db.query_row(
         "SELECT CASE WHEN EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)
            THEN 'held'
-           ELSE (SELECT coalesce(a.outcome,'held')
+           ELSE (SELECT coalesce(a.outcome,'awaiting_mate_audit')
                  FROM tactics t JOIN game_mate_audit a ON a.card=t.id
                  WHERE t.game_id=?1 AND t.game_ply=?2
                    AND (a.outcome IS NULL OR a.outcome='awaiting_capture'))
@@ -66,10 +67,21 @@ pub(crate) fn material_claim(db: &Connection, game: &str, ply: usize) -> Result<
     )?;
     Ok(match hold.as_deref() {
         Some("held") => MaterialClaim::Held,
+        Some("awaiting_mate_audit") => MaterialClaim::AwaitingMateAudit,
         Some("awaiting_capture") => MaterialClaim::AwaitingCapture,
         None => MaterialClaim::Open,
         Some(_) => unreachable!(),
     })
+}
+
+/// A completed material audit can withdraw a card for lack of capture
+/// evidence. Positive same-occurrence mate claims are checked separately.
+pub(crate) fn material_audit_withdrew(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_mate_audit WHERE card=?1 AND outcome='withdrawn')",
+        [card],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn scored_mate(board: &Chess, roots: &[Root]) -> bool {

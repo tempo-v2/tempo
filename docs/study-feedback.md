@@ -12,8 +12,9 @@ first learner decision on its published route and stops after the selected
 target. Introduced prefix decisions are recalled on their first encounter that
 day. Exact position/version/move context already covered that day replays;
 unintroduced prefix moves are shown without assessment or recall coverage.
-An incorrect qualifying recall receives Again. Correct incidental recall does
-not advance its schedule. The backend supplies the authoritative assessment.
+A qualifying repertoire mix-up gets one ungraded retry. Other incorrect blind
+recall receives Again. Correct incidental recall does not advance its schedule.
+The backend supplies the authoritative assessment.
 
 Ordinary single-answer Study accepts tactics only. Published full-line tactics
 use the same puzzle controller as Tactics pack play. An opening-shaped ordinary
@@ -30,6 +31,9 @@ insufficient.
   in green and named in chess notation. A completed single answer or tactic
   demonstrates the answer. A continuing opening guides its correction with
   `Play <move>` and **Play shown move** on the same board.
+- A published missed-capture lesson can accept more than one move for the
+  same material win. Feedback lists all issued answers and demonstrates one.
+  Any optional engine preference is displayed separately from the assessment.
 - `ExerciseFeedback` owns result status and answer notation; `moveShapes` owns
   the answer arrow and destination ring. `answerPresentation` demonstrates an
   issued answer without submitting another move.
@@ -50,6 +54,30 @@ insufficient.
   next card or an empty queue and applies to directly delivered and resumed
   Leave when the accepted result is still available. Study exit or dataset
   invalidation dismisses it. Display adds zero reads, commands or durable state.
+
+## Current card in the queue summary
+
+The Study heading underlines New, Reviews, or Captured or game puzzles due
+for the issued scheduled card. Queue classifies its addressed lease through
+the same schedule and personal-puzzle facts as the summary: a Learning
+schedule means Reviews, an unscheduled personal puzzle contributes to
+immediate puzzles, and other unscheduled work contributes to New. Retry
+placement and plan state have no display authority.
+
+The application reads at most one lease and its keyed Queue projection when
+issuing an attempt. Study saves the display category with that attempt in
+the existing insert. Study reads the optional scalar by scheduled attempt ID
+when projecting a view. Opening lead-ins, corrections and feedback share the
+scheduled attempt's category until issuance of the next scheduled target.
+Tactic Answer, puzzle Move, exact replay and counts require no new reads or
+writes for the indicator. The
+category has no authority over grading, progression or preparation. A failed
+category lookup omits the underline while issuance and acceptance continue.
+
+Schema 71 adds a nullable attempt field without rewriting retained rows or
+receipts. For a missing value, an unplayable opening or an absent matching
+count, the heading shows no underline. The browser displays this field from
+its current validated card and existing counts without a new query.
 
 ## Lichess analysis
 

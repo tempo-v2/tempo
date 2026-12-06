@@ -145,7 +145,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
 }
 
 export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes,
-  drawnShapes, onDrawingChange, promotionTarget, locked = false, retainMoveOnLock = false, animationDurationMs }) {
+  drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const ref = useRef(null);
@@ -165,16 +165,25 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   const choices = !locked && onMove && promotion?.key === key ? promotion.choices : null;
   const defaultPromotion = choices?.find(move => move[4] === "q") ?? choices?.[0];
   const promotionSpaceTarget = useRef(null);
-  useLayoutEffect(() => {
-    if (locked || !onMove) setPromotion(null);
-  }, [locked, Boolean(onMove)]);
+  if (promotion && !choices) setPromotion(null);
   useLayoutEffect(() => {
     promotionSpaceTarget.current = null;
     if (choices) firstPromotion.current?.focus();
   }, [choices]);
   const turn = game.turn() === "w" ? "white" : "black";
+  function cancelPromotion() {
+    setPromotion(null);
+    ref.current?.clearInput();
+    ref.current?.focus();
+  }
   const promotionControls = choices && <div className="promotion" role="group" aria-label="Piece to promote to"
     onKeyDown={event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelPromotion();
+        return;
+      }
       if (event.key !== "Enter" && event.key !== " ") return;
       // The board can open these controls and move focus during keydown.
       if (event.repeat) event.preventDefault();
@@ -185,22 +194,21 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
       if (promotionSpaceTarget.current !== event.target) event.preventDefault();
       promotionSpaceTarget.current = null;
     }}>
-    {choices.map((move) => {
-      const { role, label } = promotions[move[4]];
-      return <button key={move} ref={move === defaultPromotion ? firstPromotion : undefined} onClick={() => {
-        ref.current?.previewPromotion(move.slice(2, 4), role);
-        setPromotion(null);
-        onMove(move);
-      }}>{label}</button>;
-    })}
-    <button onClick={() => {
-      setPromotion(null);
-      ref.current?.clearInput();
-      ref.current?.focus();
-    }}>Cancel</button>
+    <div className="promotion-pieces">
+      {choices.map((move) => {
+        const piece = promotions[move[4]];
+        return <button key={move} type="button" aria-label={piece.label}
+          ref={move === defaultPromotion ? firstPromotion : undefined} onClick={() => {
+            ref.current?.previewPromotion(move.slice(2, 4), piece.role);
+            setPromotion(null);
+            onMove(move);
+          }}><span className="promotion-icon" data-piece={`${turn}-${piece.role}`} aria-hidden="true" /></button>;
+      })}
+    </div>
+    <button type="button" onClick={cancelPromotion}>Cancel</button>
   </div>;
   return <div className="board-shell">
-    <Board ref={ref} animationDurationMs={animationDurationMs ?? pieceGlideMs} positionIdentity={key} positionRevision={0} fen={fen}
+    <Board ref={ref} className="board-display" animationDurationMs={animationDurationMs ?? pieceGlideMs} positionIdentity={key} positionRevision={0} fen={fen}
       orientation={orientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
       drawnShapes={drawnShapes} lockedDrawingBrush={onDrawingChange ? "blue" : undefined}
       drawingEnabled={drawnShapes ? Boolean(onDrawingChange) : undefined}
@@ -214,12 +222,12 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
       destinations={destinations}
       onRejectedMove={onRejectedMove}
       onMove={onMove ? ({ from, to, positionIdentity }) => {
-        if (positionIdentity !== key) return;
-        const choices = legal.filter((move) => move.startsWith(from + to));
-        if (choices.length === 1) onMove(choices[0]);
-        if (choices.length > 1) setPromotion({ key, choices });
+        if (positionIdentity !== key || locked || choices) return;
+        const matching = legal.filter(move => move.startsWith(from + to));
+        if (matching.length === 1) onMove(matching[0]);
+        if (matching.length > 1) setPromotion({ key, choices: matching });
       } : undefined} />
-    {promotionControls && (promotionTarget ? createPortal(promotionControls, promotionTarget) : promotionControls)}
+    {promotionControls}
   </div>;
 }
 

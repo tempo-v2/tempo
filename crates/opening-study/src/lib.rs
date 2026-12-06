@@ -29,7 +29,11 @@ pub enum Phase {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    Play { movement: String },
+    Play {
+        movement: String,
+        #[serde(default)]
+        repertoire_retry: bool,
+    },
     Reveal,
     Advance,
     Replay,
@@ -85,6 +89,8 @@ pub struct State {
     pub phase: Phase,
     pub role: Option<Role>,
     pub feedback: Option<Feedback>,
+    #[serde(default)]
+    pub repertoire_nudge: bool,
 }
 
 #[derive(Debug, Default)]
@@ -110,6 +116,7 @@ impl State {
             phase: Phase::Prompt,
             role: Some(first.role(covered)),
             feedback: None,
+            repertoire_nudge: false,
         }
     }
 
@@ -118,6 +125,20 @@ impl State {
         self.phase = Phase::Changed;
         self.role = None;
         self.feedback = None;
+        self.repertoire_nudge = false;
+    }
+
+    /// Keep the same blind prompt open after a published repertoire mix-up.
+    pub fn nudge(&mut self) -> bool {
+        if self.phase != Phase::Prompt
+            || !matches!(self.role, Some(Role::Scheduled | Role::Recall))
+            || self.repertoire_nudge
+        {
+            return false;
+        }
+        self.revision += 1;
+        self.repertoire_nudge = true;
+        true
     }
 
     /// The adapter validates legal moves before calling this function. The only
@@ -160,7 +181,7 @@ impl State {
                 self.phase = Phase::Accepted;
                 self.role = None;
             }
-            Action::Play { movement } if self.phase == Phase::Correction => {
+            Action::Play { movement, .. } if self.phase == Phase::Correction => {
                 if movement != &step.movement {
                     return Err(Invalid::Correction);
                 }
@@ -183,7 +204,7 @@ impl State {
                     ) =>
             {
                 let played = match action {
-                    Action::Play { movement } => Some(movement),
+                    Action::Play { movement, .. } => Some(movement),
                     _ => None,
                 };
                 let correct = played.is_some_and(|movement| step.answers.contains(movement));
@@ -226,6 +247,7 @@ impl State {
             }
             _ => return Err(Invalid::Action),
         }
+        self.repertoire_nudge = false;
         self.revision += 1;
         Ok(effects)
     }
@@ -266,6 +288,7 @@ mod tests {
                 &steps,
                 &Action::Play {
                     movement: "c2c3".into(),
+                    repertoire_retry: false,
                 },
                 false,
             )
@@ -279,6 +302,7 @@ mod tests {
                 &steps,
                 &Action::Play {
                     movement: "b2b4".into(),
+                    repertoire_retry: false,
                 },
                 false,
             )

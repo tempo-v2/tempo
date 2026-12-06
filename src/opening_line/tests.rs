@@ -72,6 +72,7 @@ impl Fixture {
                 issued_answers TEXT,submission TEXT,result TEXT,assessment_kind TEXT NOT NULL DEFAULT 'review') STRICT;
             CREATE TABLE opening_line_run(id INTEGER PRIMARY KEY) STRICT;
             CREATE TABLE opening_line_receipt(run INTEGER,revision INTEGER,action TEXT,reply TEXT) STRICT;")?;
+        db.execute_batch(crate::db::STUDY_SUMMARY_BUCKET)?;
         db.execute_batch(include_str!("../opening_session.sql"))?;
         db.execute_batch(include_str!("../opening_study_play.sql"))?;
         db.execute_batch(

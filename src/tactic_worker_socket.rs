@@ -213,6 +213,11 @@ fn sqlite_busy(error: &anyhow::Error) -> bool {
 
 // Only callers that know the submission did not reach commit may use this reply.
 fn uncommitted_submit(error: anyhow::Error, deadline: Instant) -> Result<Value> {
+    if error.is::<capture_publication::PendingMateAudit>() {
+        return Ok(serde_json::to_value(wire::SubmitReply::Retry {
+            error: wire::Failure::Busy,
+        })?);
+    }
     if error.is::<capture_publication::InvalidEvidence>()
         || error.is::<capture_publication::StaleWork>()
         || sqlite_busy(&error)
@@ -250,7 +255,7 @@ fn dispatch(
             let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
             db.progress_handler(100, Some(move || Instant::now() >= deadline));
             let snapshot = db.unchecked_transaction()?;
-            Ok(json!({"status":"ok","work":capture_publication::next(&snapshot,now)?}))
+            capture_publication::worker_offer(&snapshot, now)
         }
         Request::Status => {
             let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;

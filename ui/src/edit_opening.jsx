@@ -263,7 +263,6 @@ export function useLineEditStatus(entry, { onSaved, onDetachedSaved, onRejected,
 export function EditOpening({ line, initialPly = null, initialMovement, saveLabel = "Save changes",
   sounds, onCancel, onReload, onSaved, onAttempt, onTerminalRejection, onDetachedAcceptance }) {
   const desktop = useDesktopBoard();
-  const [promotionTarget, setPromotionTarget] = useState(null);
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
   const [cursor, setCursor] = useState(initialMovement ? initialPly + 1 : initialPly);
   const [reviewing, setReviewing] = useState(false);
@@ -391,12 +390,11 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   </>;
   return <section aria-label="Edit repertoire line"><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}
     <div className="split"><div>
-      <ChessBoard game={board} orientation={line.color} identity={line.id} promotionTarget={promotionTarget} locked={locked}
+      <ChessBoard game={board} orientation={line.color} identity={line.id} locked={locked}
         legal={playing ? board.moves({ verbose: true }).map(move => move.lan) : []}
         onRejectedMove={() => sounds.play("illegal")} onMove={playing ? chooseMove : undefined} />
     </div><div tabIndex={desktop ? 0 : undefined} role="region" aria-label="Line details">
       {desktop && <h2>{line.name}</h2>}
-      <div ref={setPromotionTarget} />
       {positionControls}
       {reviewPly >= 0 && <button type="button" aria-expanded={reviewing} onClick={() => {
         setCursor(reviewPly);

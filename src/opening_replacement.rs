@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Choices = BTreeMap<String, String>;
-pub(crate) const RETIRE_WRITES: usize = 10;
+pub(crate) const RETIRE_WRITES: usize = 11;
 
 #[derive(Serialize)]
 pub struct ChangedLine {

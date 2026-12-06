@@ -61,6 +61,8 @@ pub struct View {
     pub index: usize,
     pub prompts: usize,
     pub feedback: Option<Feedback>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repertoire_nudge: Option<bool>,
     pub assessment: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
@@ -103,6 +105,8 @@ struct Exercise {
     #[serde(default)]
     source: Option<(String, String)>,
     steps: Vec<session::Step>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    repertoire_retries: std::collections::BTreeMap<usize, Vec<String>>,
     content: Vec<Option<Content>>,
 }
 
@@ -283,6 +287,8 @@ fn hydrate(
     );
     let mut board = chess::position(&route.fen).context(ContextUnavailable)?;
     let mut steps: Vec<session::Step> = Vec::new();
+    let mut prefix = crate::opening_study_branches::root(&board);
+    let mut prefixes = Vec::new();
     let mut content = Vec::new();
     let mut arrival = None;
     for (ply, input) in route.moves.iter().enumerate() {
@@ -309,6 +315,7 @@ fn hydrate(
                     ContextUnavailable
                 );
             }
+            prefixes.push(prefix.clone());
             steps.push(session::Step {
                 fen: chess::fen(&board),
                 movement: movement_text,
@@ -328,6 +335,7 @@ fn hydrate(
                 moves: vec![movement_text],
             });
         }
+        prefix = crate::opening_study_branches::extend(&prefix, input);
         board.play_unchecked(movement);
     }
     ensure!(
@@ -359,6 +367,16 @@ fn hydrate(
         introduced,
     }));
     ensure!(steps.len() <= chess::MAX_PLIES / 2 + 1, ContextUnavailable);
+    prefixes.push(prefix);
+    let prompts: Vec<_> = prefixes
+        .iter()
+        .zip(&steps)
+        .enumerate()
+        .filter(|(_, (_, step))| step.introduced && step.answers.contains(&step.movement))
+        .map(|(index, (prefix, step))| (index, prefix.as_str(), step.movement.as_str()))
+        .collect();
+    let repertoire_retries =
+        crate::opening_study_branches::issued_retries(db, &repertoire, &color, &prompts);
     Ok((
         Exercise {
             color,
@@ -366,6 +384,7 @@ fn hydrate(
             context_version,
             source: pass.map(|pass| (pass.line.clone(), pass.version.clone())),
             steps,
+            repertoire_retries,
             content,
         },
         arrival,
@@ -391,26 +410,53 @@ fn covered(db: &Connection, exercise: &Exercise, index: usize, day: &str) -> Res
     )?)
 }
 
-fn insert_attempt(db: &Connection, content: &Content) -> Result<i64> {
+#[derive(Clone, Copy)]
+pub(crate) struct Issuance {
+    pub work: i64,
+    pub summary_bucket: Option<crate::study_summary::SummaryBucket>,
+}
+
+fn insert_attempt(
+    db: &Connection,
+    content: &Content,
+    summary_bucket: Option<crate::study_summary::SummaryBucket>,
+) -> Result<i64> {
     db.execute(
-        "INSERT INTO attempts(card_id,issued_answers) VALUES(?1,?2)",
-        (&content.card, serde_json::to_string(&content.answers)?),
+        "INSERT INTO attempts(card_id,issued_answers,summary_bucket) VALUES(?1,?2,?3)",
+        (
+            &content.card,
+            serde_json::to_string(&content.answers)?,
+            summary_bucket.map(crate::study_summary::SummaryBucket::as_str),
+        ),
     )?;
     Ok(db.last_insert_rowid())
 }
 
 #[cfg(test)]
 pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review> {
-    start_pass(db, card, work, now, None)
+    start_pass(
+        db,
+        card,
+        Issuance {
+            work,
+            summary_bucket: None,
+        },
+        now,
+        None,
+    )
 }
 
 pub(crate) fn start_pass(
     db: &Connection,
     card: &str,
-    work: i64,
+    issued: Issuance,
     now: i64,
     pass: Option<PassContent>,
 ) -> Result<Review> {
+    let Issuance {
+        work,
+        summary_bucket,
+    } = issued;
     ensure!(
         !db.is_autocommit(),
         "Opening start requires the application transaction"
@@ -422,11 +468,15 @@ pub(crate) fn start_pass(
         .as_ref()
         .and_then(|p| p.targets.last())
         .map_or(card, |(_, card)| card);
-    let (exercise, arrival, repertoire_label) = hydrate(db, terminal, pass.as_ref())?;
+    let (mut exercise, arrival, repertoire_label) = hydrate(db, terminal, pass.as_ref())?;
     if let Some((line, version)) = &exercise.source {
         ensure!(source_current(db, line, version)?, ContextUnavailable);
     }
-    let encoded = serde_json::to_string(&exercise)?;
+    let mut encoded = serde_json::to_string(&exercise)?;
+    if encoded.len() > MAX_EXERCISE_BYTES && !exercise.repertoire_retries.is_empty() {
+        exercise.repertoire_retries.clear();
+        encoded = serde_json::to_string(&exercise)?;
+    }
     ensure!(encoded.len() <= MAX_EXERCISE_BYTES, ContextUnavailable);
     let day = learning::day_at(now)?;
     let state = session::State::new(&exercise.steps[0], covered(db, &exercise, 0, &day)?);
@@ -438,6 +488,7 @@ pub(crate) fn start_pass(
             .flatten()
             .find(|content| content.card == card)
             .ok_or(ContextUnavailable)?,
+        summary_bucket,
     )?;
     db.execute(
         "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,issued_repertoire_label)
@@ -581,6 +632,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
         kind: "opening".into(),
         editable: true,
         study_day: run.day,
+        summary_bucket: crate::study_summary_store::read(db, run.attempt),
         // The opening board uses the separately bounded repertoire label.
         title: String::new(),
         color: run.exercise.color,
@@ -601,6 +653,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
                 index: state.index,
                 prompts: run.exercise.steps.len(),
                 feedback,
+                repertoire_nudge: state.repertoire_nudge.then_some(true),
                 assessment: run.assessment,
                 guide,
                 arrival,
@@ -988,7 +1041,7 @@ pub fn apply(
     input: Command,
     now: i64,
     assess: fn(&Connection, Assessment, i64) -> Result<()>,
-    next_work: Option<Option<i64>>,
+    next_work: Option<Option<Issuance>>,
 ) -> Result<Applied> {
     ensure!(
         !db.is_autocommit(),
@@ -1015,7 +1068,7 @@ pub fn apply(
         || run.day == day
             && next < run.exercise.steps.len()
             && content_current(db, &run, next)?
-            && next_work != Some(None);
+            && !matches!(next_work, Some(None));
     if !valid {
         run.state.changed();
         run.assessment = None;
@@ -1024,19 +1077,23 @@ pub fn apply(
             run.settled = true;
         }
     } else {
-        if let Some(Some(work)) = next_work {
+        if let Some(Some(Issuance {
+            work,
+            summary_bucket,
+        })) = next_work
+        {
             let content = run.exercise.content[next]
                 .as_ref()
                 .ok_or(Conflict::Attempt)?;
             run.work = work;
-            run.attempt = insert_attempt(db, content)?;
+            run.attempt = insert_attempt(db, content, summary_bucket)?;
             run.target.clone_from(&content.card);
             remember_pass_target(db, run.id, run.state.revision + 1, content)?;
             run.settled = false;
         }
         let index = run.state.index;
         let step = &run.exercise.steps[index];
-        if let Action::Play { movement } = &mut action {
+        if let Action::Play { movement, .. } = &mut action {
             *movement = chess::uci(
                 chess::parse_move(&chess::position(&step.fen)?, movement)
                     .map_err(|_| Conflict::IllegalMove)?,
@@ -1047,13 +1104,21 @@ pub fn apply(
         } else {
             false
         };
-        let effects = run
-            .state
-            .apply(&run.exercise.steps, &action, next_covered)
-            .map_err(|error| match error {
-                session::Invalid::Action => Conflict::Attempt,
-                session::Invalid::Correction => Conflict::IllegalMove,
-            })?;
+        let nudge = matches!(&action, Action::Play { movement, repertoire_retry: true }
+            if !step.answers.contains(movement)
+                && run.exercise.repertoire_retries.get(&index)
+                    .is_some_and(|moves| moves.contains(movement)))
+            && run.state.nudge();
+        let effects = if nudge {
+            session::Effects::default()
+        } else {
+            run.state
+                .apply(&run.exercise.steps, &action, next_covered)
+                .map_err(|error| match error {
+                    session::Invalid::Action => Conflict::Attempt,
+                    session::Invalid::Correction => Conflict::IllegalMove,
+                })?
+        };
         if matches!(action, Action::Advance | Action::Leave) {
             run.assessment = None;
         }
@@ -1064,10 +1129,10 @@ pub fn apply(
             let attempt = if step.target {
                 run.attempt
             } else {
-                insert_attempt(db, content)?
+                insert_attempt(db, content, None)?
             };
             let answer_action = match &action {
-                Action::Play { movement } => AnswerAction::Play(movement.clone()),
+                Action::Play { movement, .. } => AnswerAction::Play(movement.clone()),
                 Action::Reveal => AnswerAction::Reveal,
                 _ => unreachable!("assessment is an answer"),
             };
@@ -1211,7 +1276,8 @@ pub(crate) fn pattern_page(
             continue;
         };
         let result = (|| -> Result<Option<PatternPlay>> {
-            let Action::Play { movement } = serde_json::from_str(&row.get::<_, String>(3)?)? else {
+            let Action::Play { movement, .. } = serde_json::from_str(&row.get::<_, String>(3)?)?
+            else {
                 return Ok(None);
             };
             let Ok(study::AnswerReceipt::Versioned { v1 }) =

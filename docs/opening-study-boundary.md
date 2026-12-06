@@ -20,8 +20,9 @@ exercise recalls e4, Nf3 and Bc4 and then tests c3 after ...Bc5. The second repl
 the shared prefix and asks its selected fourth move after ...Nf6. Queue order
 changes which branch comes first, never how either exercise is constructed.
 
-Correct incidental recall changes only Study coverage. An eligible blind miss or
-Reveal creates Again for that contextual decision. A shown unknown prefix is
+Correct incidental recall changes only Study coverage. An eligible repertoire
+mix-up gets a reminder and leaves the same blind prompt open. Other blind
+misses and Reveal create Again for that contextual decision. A shown unknown prefix is
 explicitly ungraded and creates neither Learning nor recall coverage. Guided
 correction does not create a second grade. The selected target receives its
 normal assessment. Accepted alternatives retain their grade; if an incidental
@@ -55,6 +56,44 @@ scans the retained retry backlog or creates the new day inline. Passive Current
 reads expose an expired unfinished exercise as changed, with no playable prompt,
 so yesterday's deep cursor cannot bypass today's contextual recall. Closing that
 exercise releases its target normally; the next exercise starts from its context.
+
+## Repertoire reminders
+
+At issue, the Openings adapter can attach a bounded snapshot of published branch
+moves. A branch requires the same practice side, canonical root and exact moves
+by both sides before a differing authored learner move in another repertoire.
+An effective authored override in a linked variant qualifies. Study receives
+canonical moves for addressed prompt indices. It uses the issued answer, the
+legal submitted move, the prompt role and whether the prompt already received
+a reminder. Display names and Queue origin have no authority.
+
+A supported Play at a blind scheduled or recall prompt can consume its one
+reminder. The same prompt advances one revision, restores its input position
+and stays blind. The run and receipt commit together. The reminder accepts no
+assessment, coverage, obligation, lease completion or additional allowance.
+A correct retry receives the usual Good for scheduled review or exact coverage
+for recall. Another miss or Reveal follows the usual Again path.
+
+Schema 73 adds disposable Catalog projection tables. Changes to authored route,
+reply or variant revisions invalidate the current index. A coalesced Catalog
+worker runs after startup and checks for changes at five-second intervals. It
+uses one worker slot, zero read lock wait, a 60-second look-up, preparation and
+publication deadline and the existing single writer. Capture caps are 128
+repertoire/side or linked variant scopes, 250,000 replayed route plies,
+100,000 reply reads and 65,536 distinct witnesses.
+Indexed publication stages and reclaims at most 128 rows per transaction. The
+final head switch requires a complete generation at the captured revision.
+Issuance reads at most 2,049 candidate rows including lookahead and pins at most
+16 KiB in the issued exercise. An absent, stale, or over-budget projection
+leaves ordinary grading available. Play and receipt replay do no index or
+cross-repertoire reads.
+
+The existing Play action can carry `repertoire_retry: true`. Its exact receipt
+may carry `repertoire_nudge: true` only for the retained blind prompt. Older
+clients omit the capability. Issued predecessor runs have no branch snapshot,
+and their saved commands and receipts retain their original semantics. The
+browser uses the issued repertoire heading or generic text and adds no request
+or move hint for the reminder.
 
 ## Opening presentation
 
@@ -163,3 +202,19 @@ must create zero additional effects. Again must select and charge zero unrelated
 cards. An unfinished Leave must preserve target work and use the same context
 builder next time. An unknown or malformed context must never fall back to a
 contextless opening card.
+
+## Published opening routes
+
+Catalog publishes the canonical route for the addressed opening version. Queue
+preparation and Study's current-source check use that published route within
+their existing budgets. An unavailable canonical route leaves the opening
+projection preparing or the affected issued opening changed. Tactical
+preparation remains independent. Accepted opening commands replay from their
+exact receipts before route validation.
+
+The same canonical source supplies Games opening review, Opening Patterns,
+Coverage, Library replay and draft conflict witnesses. An unavailable witness
+preserves the identified saved and proposed moves. The schema-74 migration
+replaces the four published views without rewriting route, Study or Learning
+rows. The original payload remains available to the stopped historical identity
+migration.

@@ -42,6 +42,7 @@ mod opening_engine;
 mod opening_line;
 mod opening_maia;
 mod opening_patterns;
+mod opening_study_branches;
 mod study_marks;
 use opening_study as opening_session;
 mod game_tactic_feedback;
@@ -67,6 +68,8 @@ mod scanner;
 mod study;
 mod study_card_actions;
 mod study_store;
+mod study_summary;
+mod study_summary_store;
 mod tactic_audit;
 mod tactic_capture;
 mod tactic_import;
@@ -1605,6 +1608,17 @@ async fn serve_on(
                 (None, None)
             }
         };
+    let opening_branches = if without_worker {
+        None
+    } else {
+        match opening_study_branches::start(db.clone(), writer.clone(), shutdown.subscribe()) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                eprintln!("Opening branch preparation unavailable: {error}");
+                None
+            }
+        }
+    };
     let (patterns_wake, patterns_worker) =
         match opening_patterns::start(db.clone(), writer.clone(), shutdown.subscribe()) {
             Ok((wake, worker)) => (Some(wake), Some(worker)),
@@ -1678,6 +1692,7 @@ async fn serve_on(
             edit_worker,
             forecast,
             patterns_worker,
+            opening_branches,
         ]
         .into_iter()
         .flatten()

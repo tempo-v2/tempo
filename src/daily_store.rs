@@ -3396,7 +3396,7 @@ mod tests {
 
     #[test]
     fn personal_tactics_are_due_without_using_daily_allocations() -> Result<()> {
-        use crate::{full_line::Move, tactic_capture, tactic_import};
+        use crate::{full_line::Move, study_summary::SummaryBucket, tactic_capture, tactic_import};
 
         let root = tempfile::tempdir()?;
         let path = root.path().join("immediate-tactics.sqlite3");
@@ -3463,7 +3463,7 @@ mod tests {
                 0,
                 &fen,
                 "d2d4",
-                Some("e2e4"),
+                Some(&["e2e4".to_owned()]),
             )?;
             assert!(matches!(
                 outcome,
@@ -3517,6 +3517,7 @@ mod tests {
         assert_eq!(status["immediate"], 2);
 
         let captured = open_study(&mut db)?.unwrap();
+        assert_eq!(captured.summary_bucket, Some(SummaryBucket::Immediate));
         assert_eq!(
             crate::study_store::test_attempt_card(&db, captured.attempt)?,
             first
@@ -3535,7 +3536,9 @@ mod tests {
         assert_eq!(progress.view.step, 2);
         assert!(progress.view.result.is_none() && progress.view.solution.is_none());
         assert!(crate::db::prior_review(&db, &first)?.is_none());
-        assert_eq!(open_study(&mut db)?.unwrap().attempt, captured.attempt);
+        let resumed = open_study(&mut db)?.unwrap();
+        assert_eq!(resumed.attempt, captured.attempt);
+        assert_eq!(resumed.summary_bucket, captured.summary_bucket);
         let completed =
             review::move_full_line(&mut db, move_at(2, "h4h5"), review::FullLineSurface::Study)?;
         assert!(matches!(
@@ -3561,7 +3564,16 @@ mod tests {
             ordinary_card.as_str(),
             "ordinary-new" | "ordinary-review"
         ));
+        assert_eq!(
+            ordinary.summary_bucket,
+            Some(if ordinary_card == "ordinary-new" {
+                SummaryBucket::New
+            } else {
+                SummaryBucket::Reviews
+            }),
+        );
         let game_review = answer_and_next(&mut db, ordinary, "e2e4")?.unwrap();
+        assert_eq!(game_review.summary_bucket, Some(SummaryBucket::Immediate));
         assert_eq!(
             crate::study_store::test_attempt_card(&db, game_review.attempt)?,
             game
@@ -3590,7 +3602,16 @@ mod tests {
         )?;
         let mut remaining = HashSet::from([ordinary_card]);
         while let Some(issued) = next {
-            remaining.insert(crate::study_store::unanswered_card(&db)?.unwrap());
+            let card = crate::study_store::unanswered_card(&db)?.unwrap();
+            assert_eq!(
+                issued.summary_bucket,
+                Some(if card == "ordinary-new" {
+                    SummaryBucket::New
+                } else {
+                    SummaryBucket::Reviews
+                }),
+            );
+            remaining.insert(card);
             next = answer_and_next(&mut db, issued, "e2e4")?;
         }
         assert_eq!(
@@ -3598,6 +3619,27 @@ mod tests {
             HashSet::from(["ordinary-new".into(), "ordinary-review".into()])
         );
         assert_eq!(daily_state(&db)?.0, 1);
+
+        db.execute(
+            "UPDATE learning SET due_at=?1 WHERE card_id=?2",
+            (now - 1, &game),
+        )?;
+        let tomorrow = now + 86_400;
+        prepare_test_day(&mut db, tomorrow)?;
+        let scheduled_game = review::next_at(
+            &mut db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            tomorrow,
+        )?
+        .expect("the game puzzle is now offered as a scheduled review");
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, scheduled_game.attempt)?,
+            game
+        );
+        assert_eq!(scheduled_game.summary_bucket, Some(SummaryBucket::Reviews));
         Ok(())
     }
 

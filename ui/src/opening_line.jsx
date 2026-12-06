@@ -89,6 +89,8 @@ export function decodeOpeningLine(body, dataset) {
       if (arrival.fen() !== board.fen()) throw invalid();
     }
     if ((prompt || changed) && (feedback !== null || line.assessment !== null)) throw invalid();
+    if (line.repertoire_nudge !== undefined &&
+        (line.repertoire_nudge !== true || !prompt || !["scheduled", "recall"].includes(line.role))) throw invalid();
     if (prompt && board.turn() !== body.color[0]) throw invalid();
     const playable = new Set(board.moves({ verbose: true }).map(move => move.lan));
     if (guided && !playable.has(line.guide)) throw invalid();
@@ -121,6 +123,7 @@ function openingReceipt(body, { version, intent, issued }) {
   const { dataset, run, revision, action } = intent;
   if (body?.dataset !== dataset || body.run !== run || body.revision !== revision ||
       body.action?.kind !== action.kind || body.action.movement !== action.movement ||
+      body.action.repertoire_retry !== action.repertoire_retry ||
       !Object.hasOwn(body, "view")) throw invalid();
   if (action.kind === "leave") {
     if (body.view !== null) throw invalid();
@@ -138,6 +141,13 @@ function openingReceipt(body, { version, intent, issued }) {
     // so the server projects the prefix position before the accepted playback.
     const matchesIssued = action.kind === "advance" ? issued.phase === "accepted" : sameBoard(view.fen, issued.fen);
     if (line.index !== issued.index || !matchesIssued) throw invalid();
+    return view;
+  }
+  if (line.repertoire_nudge) {
+    if (action.kind !== "play" || action.repertoire_retry !== true ||
+        issued.phase !== "prompt" || issued.repertoireNudge ||
+        line.role !== issued.role || line.index !== issued.index ||
+        !sameBoard(view.fen, issued.fen)) throw invalid();
     return view;
   }
   if (action.kind === "advance") {
@@ -223,7 +233,7 @@ export async function deliverOpeningAction(entry, recovering = false, onStaleDat
 export function openingActionDelivery(intent, card, onStaleDataset) {
   const { index, phase, prompts, role, guide } = card.opening;
   let entry = { version: 2, intent, issued: {
-    index, phase, prompts, role, guide, fen: card.fen,
+    index, phase, prompts, role, guide, fen: card.fen, repertoireNudge: card.opening.repertoire_nudge,
   } };
   let saved = false;
   return async () => {
@@ -312,7 +322,6 @@ export function OpeningLineBoard({
   card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, isHandoff, cardActions, children,
 }) {
   const line = card.opening;
-  const [promotionTarget, setPromotionTarget] = useState(null);
   const auto = useRef(null);
   const replayResultRevision = useRef(null);
   const submittedCard = useRef(null);
@@ -326,7 +335,7 @@ export function OpeningLineBoard({
   const { arrival } = line;
   const motion = useBoardPlayback({
     identity: `opening/${card.dataset}/${line.run}`, revision: line.revision,
-    version: line.phase, source: card, fen: card.fen,
+    version: line.phase, source: card, fen: card.fen, instant: line.repertoire_nudge,
     playback: arrival ? { before: arrival.fen, moves: arrival.moves, reset: true }
       : feedback ? { before: feedback.before, moves: feedback.moves, reset: false } : null,
   }, {
@@ -374,7 +383,7 @@ export function OpeningLineBoard({
     if (locked || submittedCard.current === card || (correction && movement !== line.guide) ||
         !motion.preview(movement)) return;
     submittedCard.current = card;
-    send({ kind: "play", movement });
+    send({ kind: "play", movement, repertoire_retry: true });
   };
   const shown = line.guide ?? feedback?.shown;
   const directed = line.role === "teach" || correction;
@@ -388,7 +397,7 @@ export function OpeningLineBoard({
   const { key, ...boardProps } = motion.boardProps;
   const board = <ChessBoard key={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color}
     locked={locked}
-    promotionTarget={promotionTarget} shapes={shapes}
+    shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
   const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
     disabled={blocked || held || animating || motion.queued}
@@ -406,8 +415,9 @@ export function OpeningLineBoard({
     <div className="study-action">
       {isHandoff && !changed && !correction && !complete && (line.revision === 0 || replay || moving) &&
         <p className="study-action-state" role="status">Next opening move</p>}
+      {line.repertoire_nudge && !moving &&
+        <p className="study-action-state" role="status">{label ? `Try the move for ${label}.` : "Try the move for this repertoire."}</p>}
       {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
-      <div ref={setPromotionTarget} />
       {children}
       {!changed && cardActions?.(locked && (moving || held || blocked))}
       {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&

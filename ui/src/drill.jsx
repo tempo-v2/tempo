@@ -78,7 +78,6 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
   const startSelection = useRef([]);
-  const [promotionTarget, setPromotionTarget] = useState(null);
   const [response, show] = useState(null);
   const view = response?.view;
   const [busy, setBusy] = useState(true);
@@ -163,7 +162,6 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
   if (motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
     board = <ChessBoard key={key} {...boardProps} orientation={view.color} legal={view.legal_moves}
-      promotionTarget={promotionTarget}
       shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked}
       onMove={locked ? undefined : uci => {
         if (!active.current && motion.preview(uci)) command("move", { uci });
@@ -180,7 +178,6 @@ function Session({ color, stop, overlayOpen, playbackDelayMs }) {
     }
   }
   return <ExerciseLayout label="Repertoire drill" board={board}>
-    <div ref={setPromotionTarget} />
     <h1>Drill</h1><p>{color === "white" ? "White" : "Black"}</p>
     <button aria-expanded={filterOpen} disabled={busy} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
