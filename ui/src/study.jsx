@@ -1297,7 +1297,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     send={action => run(() => applyOpeningAction(card, action))}>
     {focusControls}
     {focus && card.opening.phase === "prompt" && card.opening.role === "recall" &&
-      <p>Recall the moves you know to reach the new move.</p>}
+      <p>Play the move you remember.</p>}
     {focus && card.opening.phase === "prompt" && card.opening.role === "teach" &&
       <p>Select a piece and its destination on the board.</p>}
     {error && <div role="alert">{error.message} {retryControl}</div>}
