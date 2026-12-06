@@ -15,7 +15,7 @@ pub(crate) struct View {
     best_glyphs: Vec<crate::move_glyphs::Glyph>,
     game_glyphs: Vec<crate::move_glyphs::Glyph>,
     tried_glyphs: Vec<crate::move_glyphs::Glyph>,
-    submitted_blunder: bool,
+    submitted_is_game: bool,
 }
 
 pub(crate) fn publish(
@@ -97,16 +97,11 @@ pub(crate) fn read(
     let tried_glyphs = tried
         .as_ref()
         .map_or_else(Vec::new, |line| glyphs(line.score));
-    let submitted_blunder = if attempted == Some(played.as_str()) {
-        game_glyphs.contains(&crate::move_glyphs::Glyph::Blunder)
-    } else {
-        tried_glyphs.contains(&crate::move_glyphs::Glyph::Blunder)
-    };
     Ok(Some(View {
         best_glyphs: glyphs(best.score),
         game_glyphs,
         tried_glyphs,
-        submitted_blunder,
+        submitted_is_game: attempted == Some(played.as_str()),
         depth,
         best: best.first_move,
         targets: if attempted.is_some() {

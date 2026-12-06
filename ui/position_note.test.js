@@ -220,7 +220,7 @@ test("mounted puzzle shows checkmate on the disclosed board without waiting for 
   }
 });
 
-test("mounted full-line review keeps independently scored later attempts beside the original game move", async t => {
+test("mounted full-line review keeps nonduplicate glyphs for the exact submitted ply", async t => {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true,
@@ -231,7 +231,7 @@ test("mounted full-line review keeps independently scored later attempts beside 
   const solution = { fen: start.fen(), moves };
   const cp = white => ({ kind: "centipawns", white });
   const comparison = { depth: 10, best: "e2e4", targets: [], best_score: cp(300),
-    game: { first_move: "f2f3", score: cp(-700) }, game_glyphs: ["blunder"] };
+    game: { first_move: "f2f3", score: cp(200) }, game_glyphs: ["white_better"] };
   const defaultView = { dataset: "glyphs", play: 19, mode: "study", color: "white",
     puzzle: "line", fen: start.fen(), legal: [], last_move: null, result: { rating: "Again" }, solution };
   const sounds = { play() {}, cancel() {} };
@@ -242,8 +242,10 @@ test("mounted full-line review keeps independently scored later attempts beside 
     t.mock.method(globalThis, "fetch", async path => {
       status.push(path);
       if (path.includes("tactic-feedback/7")) return Response.json(comparison);
-      if (path.includes("tactic-feedback/8")) return Response.json({ ...comparison, submitted_blunder: true });
-      if (path.includes("move-glyphs/")) return Response.json({ move: [], played: ["blunder"] });
+      if (path.includes("tactic-feedback/8")) return Response.json({ ...comparison, submitted_is_game: true });
+      if (path.includes("tactic-feedback/9")) return Response.json({ ...comparison,
+        tried: { first_move: "g1f3", score: cp(700) }, tried_glyphs: ["white_winning"] });
+      if (path.includes("move-glyphs/")) return Response.json({ move: [], played: ["white_better", "white_winning"] });
       throw new Error(`Unexpected request ${path}`);
     });
     function Card({ view, attempt }) {
@@ -254,12 +256,23 @@ test("mounted full-line review keeps independently scored later attempts beside 
     start.move("e4");
     start.move("e5");
     await render({ ...defaultView, fen: start.fen(), step: 2, last_move: "e7e5" }, 7);
-    assert.equal(document.querySelectorAll('img[alt="Blunder"]').length, 2);
-    assert.match(document.querySelector("main").textContent, /Played in puzzle/);
+    const submitted = () => [...document.querySelectorAll("p.feedback")]
+      .find(row => row.textContent.includes("Played in puzzle"));
+    const glyphs = () => {
+      assert.ok(submitted(), "submitted glyph row is visible");
+      return [...submitted().querySelectorAll("img")].map(node => node.alt);
+    };
+    assert.deepEqual(glyphs(), ["White is better", "White is winning"]);
     assert.ok(status.includes("/api/study/tactic-feedback/7?dataset=glyphs"));
-    await render({ ...defaultView, step: 0 }, 8);
-    assert.equal(document.querySelectorAll('img[alt="Blunder"]').length, 1);
-    assert.doesNotMatch(document.querySelector("main").textContent, /Played in puzzle/);
+
+    await render({ ...defaultView, play: 20, step: 0 }, 8);
+    assert.deepEqual(glyphs(), ["White is winning"], "same-game score covers only its displayed glyph");
+
+    await render({ ...defaultView, play: 21, step: 0 }, 9);
+    assert.deepEqual(glyphs(), ["White is better"], "another game move cannot cover the submitted glyph");
+
+    await render({ ...defaultView, play: 22, step: 0, solution: { ...solution, moves: ["d2d4"] } }, 8);
+    assert.deepEqual(glyphs(), ["White is better", "White is winning"], "a different displayed root cannot cover the submitted move");
   } finally {
     await act(async () => root.unmount());
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"]) delete globalThis[key];

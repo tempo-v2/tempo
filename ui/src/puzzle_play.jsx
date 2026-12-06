@@ -1,5 +1,5 @@
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
-import { GameTacticComparison } from "./game_tactic_feedback.jsx";
+import { GameTacticComparison, remainingSubmittedGlyphs } from "./game_tactic_feedback.jsx";
 import { useSuccessContinuation } from "./success_continuation.js";
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -297,6 +297,8 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
   const displayedIndex = finished ? cursor ?? (failed ? answerIndex : view.step - 1) : null;
   const annotations = useMoveGlyphs("puzzle", view.dataset, view.play, displayedIndex,
     finished && !blocked && !holdContinuation);
+  const submittedGlyphs = remainingSubmittedGlyphs(annotations,
+    failed && view.step === 0 && displayedIndex === 0 ? tacticFeedback : null);
   const reviewMove = cursor === null ? null : play(position(view.solution, cursor), view.solution.moves[cursor]);
   const shownGame = cursor === null ? (failed ? presentation.game : new Chess(view.fen)) : position(view.solution, cursor + 1);
   const shownMove = reviewMove ? [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
@@ -329,8 +331,8 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
       <button disabled={cursor + 1 === view.solution.moves.length} onClick={() => setCursor(cursor + 1)}>Next move</button>
       <button onClick={() => setReview(null)}>Close review</button>
     </div>}
-    {annotations?.played.includes("blunder") && !(displayedIndex === 0 && tacticFeedback?.submittedBlunder) &&
-      <p className="feedback">Played in puzzle <MoveGlyphs glyphs={annotations.played} /></p>}
+    {submittedGlyphs.length > 0 &&
+      <p className="feedback">Played in puzzle <MoveGlyphs glyphs={submittedGlyphs} /></p>}
     <GameTacticComparison feedback={tacticFeedback} />
     {cardActions?.(pending || Boolean(issue))}
     {payoff && (failed || payoff.payoff) && <div className="feedback">

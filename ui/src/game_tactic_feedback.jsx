@@ -33,13 +33,20 @@ export function decodeTacticFeedback(value, fen, answer) {
     const tried = value.tried ? move(value.tried) : null;
     if (value.tried?.first_move === value.game.first_move) return null;
     return { color, depth: value.depth, best: { san: best.san, score: value.best_score }, game, tried,
-      submittedBlunder: value.submitted_blunder === true,
+      submittedGlyphs: tried ? value.tried_glyphs : value.submitted_is_game === true ? value.game_glyphs : [],
       differentBest: value.best !== answer,
       glyphs: { best: value.best_glyphs, game: value.game_glyphs, tried: value.tried_glyphs },
       shapes: value.best === answer ? value.targets.map(dest => ({ orig: best.to, dest, brush: "blue" })) : [] };
   } catch {
     return null;
   }
+}
+
+// Only the visibly rendered comparison for this submitted root can cover glyphs.
+export function remainingSubmittedGlyphs(annotations, rootComparison) {
+  const covered = !rootComparison?.differentBest && Array.isArray(rootComparison?.submittedGlyphs)
+    ? rootComparison.submittedGlyphs : [];
+  return annotations?.played.filter(glyph => !covered.includes(glyph)) ?? [];
 }
 
 export function useGameTacticFeedback(card, visible) {

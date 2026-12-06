@@ -24,7 +24,7 @@ import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { successPauseMs, useSuccessContinuation } from "./success_continuation.js";
 import { useNotifications } from "./notifications.jsx";
-import { GameTacticComparison, useGameTacticFeedback } from "./game_tactic_feedback.jsx";
+import { GameTacticComparison, remainingSubmittedGlyphs, useGameTacticFeedback } from "./game_tactic_feedback.jsx";
 import { PositionNote, checkStudyNoteAddress } from "./position_note.jsx";
 
 const preparationRetryDelays = [300, 900, 1800];
@@ -1149,6 +1149,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const feedback = card?.result && answerPresentation(card.fen, card.result.answers, card.result.display_move);
   const game = feedback?.game ?? (card && new Chess(card.fen));
   const movePrompt = game?.turn() === "w" ? "White to move" : "Black to move";
+  const submittedGlyphs = remainingSubmittedGlyphs(moveGlyphs, tacticFeedback);
   const displayed = card?.result?.display_move;
   const awaitingResult = !card?.result && submitted?.key === attemptKey ? submitted.move : undefined;
   const boardMove = displayed ?? awaitingResult;
@@ -1188,8 +1189,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </ExerciseFeedback> : <div className="controls">
         <button disabled={pending || Boolean(error || staleDataset)} onClick={() => answer(null)}>Reveal answer</button>
       </div>}
-      {moveGlyphs?.played.includes("blunder") && !tacticFeedback?.submittedBlunder &&
-        <p className="feedback">Played in Study <MoveGlyphs glyphs={moveGlyphs.played} /></p>}
+      {submittedGlyphs.length > 0 &&
+        <p className="feedback">Played in Study <MoveGlyphs glyphs={submittedGlyphs} /></p>}
       <GameTacticComparison feedback={tacticFeedback} multipleAnswers={card.result?.answers.length > 1} />
       {cardActions(Boolean(awaitingResult))}
       {annotations}

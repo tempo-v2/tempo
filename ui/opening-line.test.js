@@ -502,7 +502,7 @@ test("retained opening replay never requests post-answer glyphs or game cues", a
     const url = new URL(path, "http://tempo.test");
     requests.push(url.pathname + url.search);
     if (url.pathname === `/api/move-glyphs/opening/${run}`) {
-      return Response.json({ move: ["only_move"], played: [] });
+      return Response.json({ move: ["only_move"], played: ["white_better"] });
     }
     if (url.pathname === "/api/study/game-departure") return Response.json(null);
     assert.fail(`unexpected request: ${url}`);
@@ -531,6 +531,7 @@ test("retained opening replay never requests post-answer glyphs or game cues", a
             `/api/study/game-departure?dataset=${dataset}&run=${run}&revision=4`,
           ].sort());
           assert.ok(document.querySelector('[alt="Only move"]'));
+          assert.ok(document.querySelector('p.feedback [alt="White is better"]'));
         }
       } finally {
         await act(async () => root.unmount());

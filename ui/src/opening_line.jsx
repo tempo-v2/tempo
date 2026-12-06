@@ -425,7 +425,7 @@ export function OpeningLineBoard({
         <p className="study-action-state" role="status">{label ? `Try the move for ${label}.` : "Try the move for this repertoire."}</p>}
       {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
       {children}
-      {visibleResult && annotations?.played.includes("blunder") &&
+      {visibleResult && annotations?.played.length > 0 &&
         <p className="feedback">Played in Study <MoveGlyphs glyphs={annotations.played} /></p>}
       {!badges && visibleResult && annotations?.move.length > 0 &&
         <p className="feedback">Repertoire move <MoveGlyphs glyphs={annotations.move} /></p>}

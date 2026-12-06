@@ -135,7 +135,7 @@ mod tests {
             assert_eq!(feedback["game"]["first_move"], played);
             assert_eq!(feedback["best_score"]["white"], 31);
             assert_eq!(feedback["game_glyphs"][0], "blunder");
-            assert_eq!(feedback["submitted_blunder"], expected.is_some());
+            assert_eq!(feedback["submitted_is_game"], expected == Some(played));
             if let Some(move_) = expected {
                 first_miss.get_or_insert(attempt);
                 if move_ != played {
@@ -217,7 +217,7 @@ mod tests {
                     },
                     Root {
                         first_move: "f2f3".into(),
-                        score: Score::Centipawns { white: -700 },
+                        score: Score::Centipawns { white: 200 },
                     },
                 ],
             },
@@ -253,8 +253,8 @@ mod tests {
             }
             let feedback = serde_json::to_value(read(&mut reader, key())?)?;
             assert_eq!(feedback["game"]["first_move"], "f2f3");
-            assert_eq!(feedback["game_glyphs"][0], "blunder");
-            assert_eq!(feedback["submitted_blunder"], expected);
+            assert_eq!(feedback["game_glyphs"][0], "white_better");
+            assert_eq!(feedback["submitted_is_game"], expected);
             assert_eq!(
                 feedback["targets"],
                 if expected {
@@ -290,9 +290,9 @@ mod tests {
             review::FullLineSurface::Study,
         )?;
         let feedback = serde_json::to_value(read(&mut reader, key())?)?;
-        assert_eq!(feedback["game_glyphs"][0], "blunder");
+        assert_eq!(feedback["game_glyphs"][0], "white_better");
         assert_eq!(
-            feedback["submitted_blunder"], false,
+            feedback["submitted_is_game"], false,
             "same UCI on a later ply is a different move"
         );
         assert_eq!(feedback["targets"], json!([]));
