@@ -25,12 +25,13 @@ pub(crate) fn opening_focus(
     }
 }
 
-pub(crate) fn opening_focus_status(database: PathBuf) -> Query<(), daily_store::focus::Status> {
+pub(crate) fn opening_focus_status(database: PathBuf) -> Query<String, daily_store::focus::Status> {
     Query {
         database,
         slot: optional_read::Reader::OpeningStudyFocus,
-        read: |db, ()| {
+        read: |db, dataset| {
             let tx = db.transaction()?;
+            crate::db::check_dataset(&tx, &dataset)?;
             daily_store::focus::status(&tx, chrono::Utc::now().timestamp())
         },
     }
@@ -38,12 +39,13 @@ pub(crate) fn opening_focus_status(database: PathBuf) -> Query<(), daily_store::
 
 pub(crate) fn opening_focus_unseen(
     database: PathBuf,
-) -> Query<(), Option<daily_store::focus::Availability>> {
+) -> Query<String, Option<daily_store::focus::Availability>> {
     Query {
         database,
         slot: optional_read::Reader::OpeningStudyFocusAvailability,
-        read: |db, ()| {
+        read: |db, dataset| {
             let tx = db.transaction()?;
+            crate::db::check_dataset(&tx, &dataset)?;
             daily_store::focus::unseen(&tx, chrono::Utc::now().timestamp())
         },
     }
