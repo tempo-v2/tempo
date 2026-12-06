@@ -52,11 +52,18 @@ pub(super) fn saved_evidence(db: &Connection, candidate: &Candidate) -> Result<O
 }
 
 pub(super) fn prepare(
+    db: &Connection,
     candidate: &Candidate,
     evidence: &Evidence,
     deadline: Instant,
 ) -> Result<PreparedMaterial> {
     let board = checked_position(&candidate.work.fen, &candidate.position, &candidate.played)?;
+    if let Some(saved) = saved_evidence(db, candidate)? {
+        ensure!(
+            serde_json::to_vec(&saved)? == serde_json::to_vec(evidence)?,
+            InvalidEvidence(anyhow::anyhow!("Saved capture evidence changed"))
+        );
+    }
     let (_, mut answers) = tactic_qualification::qualify_capture(
         &board,
         &candidate.roots,
@@ -83,15 +90,19 @@ pub(super) fn apply(
 ) -> Result<String> {
     let before = tx.total_changes();
     let work = &candidate.work;
-    let outcome = match answers {
-        Some(answers)
-            if game_mates::material_claim(tx, &work.game, work.ply)?
-                == game_mates::MaterialClaim::Open
-                && !fork_reports_mate(tx, &work.game, work.ply)? =>
-        {
-            apply_qualified(tx, candidate, evidence, answers, admit)?
+    let outcome = if let Some(answers) = answers {
+        match game_mates::material_claim(tx, &work.game, work.ply)? {
+            game_mates::MaterialClaim::AwaitingMateAudit
+            | game_mates::MaterialClaim::AwaitingCapture => {
+                return Err(super::PendingMateAudit.into());
+            }
+            game_mates::MaterialClaim::Open if !fork_reports_mate(tx, &work.game, work.ply)? => {
+                apply_qualified(tx, candidate, evidence, answers, admit)?
+            }
+            _ => "kept",
         }
-        _ => "kept",
+    } else {
+        "kept"
     };
     tx.execute(
         "UPDATE capture_answer_recheck SET outcome=?3,last_error=NULL
@@ -119,14 +130,28 @@ fn apply_qualified(
         params![work.game, work.ply],
         |row| row.get(0),
     )?;
-    if target
-        .as_ref()
-        .is_some_and(|target| target.fork || (target.retired && !predecessor_equivalent))
-        || (target.is_none() && !predecessor_equivalent)
+    match &target {
+        Some(target) if target.fork => return Ok("kept"),
+        Some(target)
+            if target.retired
+                && !predecessor_equivalent
+                && !game_mates::material_audit_withdrew(tx, &target.card)? =>
+        {
+            return Ok("kept");
+        }
+        None if !predecessor_equivalent => return Ok("kept"),
+        _ => {}
+    }
+
+    let reactivating = target.as_ref().is_some_and(|target| target.retired);
+    if !reactivating
+        && matches!(
+            catalog::capture_queue_impact(tx, &work.game, work.ply, Some(answers))?,
+            catalog::CaptureQueueImpact::None
+        )
     {
         return Ok("kept");
     }
-
     admit(tx)?;
     let outcome = catalog::qualify_game_tactic(
         tx,
@@ -191,7 +216,14 @@ mod tests {
 
     #[test]
     fn schema_70_recheck_preserves_receipts_and_permanent_study_holds() -> Result<()> {
-        for hold in [false, true] {
+        for (hold, mate_first, recheck_first, already_current) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let missing_evidence = hold || mate_first || recheck_first;
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("db");
             let mut db = Database::predecessor(&path, 70)?;
@@ -237,7 +269,7 @@ mod tests {
                 lines,
             };
             let encoded = serde_json::to_string(&evidence)?;
-            let saved = if hold { "null" } else { &encoded };
+            let saved = if missing_evidence { "null" } else { &encoded };
             db.execute(
                 "UPDATE capture_qualification SET outcome='narrowed',evidence=?2 WHERE game_id=?1 AND ply=0",
                 params![game, saved],
@@ -267,6 +299,10 @@ mod tests {
                 queue_store::hold_card(&db, &card, "tactic", None)?;
                 queue_store::cancel(&db, &card)?;
             }
+            if mate_first || recheck_first {
+                catalog::retire_unverified_game_tactic(&db, &card)?;
+                db.execute("INSERT INTO game_mate_audit(card) VALUES (?1)", [&card])?;
+            }
             drop(db);
 
             Database::migrate_games(&path)?;
@@ -275,7 +311,7 @@ mod tests {
             let offered = worker_offer(&db, 0)?;
             let recheck: Work = serde_json::from_value(offered["work"].clone())?;
             assert_ne!(recheck.token, original.token);
-            if hold {
+            if missing_evidence {
                 assert!(offered.get("evidence").is_none());
                 capture_publication::retry(&mut db, &recheck, Failure::Busy, 0, deadline())?;
                 assert!(worker_offer(&db, 0)?["work"].is_null());
@@ -288,30 +324,85 @@ mod tests {
                 capture_publication::submit(&mut db, &original, &evidence, deadline())?,
                 "narrowed"
             );
-            let prepared =
-                capture_publication::prepare_submission(&db, &recheck, &evidence, &[], deadline())?;
-            let rejected =
-                submit_with_admission(&mut db, &recheck, &evidence, prepared, deadline(), |_| {
-                    anyhow::bail!("Publication admission failed")
-                });
-            assert!(rejected.is_err());
-            assert_eq!(status(&db)?.unwrap()["unresolved"], 1);
-            let addresses = || {
-                db.query_row("SELECT answers FROM cards WHERE id=?1", [&card], |row| {
-                    row.get::<_, String>(0)
-                })
+            let settle_mate_audit = |db: &mut Connection| -> Result<()> {
+                let tx = db.transaction()?;
+                capture_publication::finish_material_audit(&tx, &game, 0, None)?;
+                tx.commit()?;
+                assert!(game_mates::material_audit_withdrew(db, &card)?);
+                Ok(())
             };
-            assert_eq!(serde_json::from_str::<Value>(&addresses()?)?, json!([BEST]));
+            if recheck_first {
+                let error = capture_publication::submit(&mut db, &recheck, &evidence, deadline())
+                    .expect_err("pending mate audit must not finish the recheck");
+                assert!(error.is::<super::super::PendingMateAudit>());
+                assert_eq!(status(&db)?.unwrap()["unresolved"], 1);
+            }
+            if mate_first || recheck_first {
+                settle_mate_audit(&mut db)?;
+            }
+            if already_current {
+                let tx = db.transaction()?;
+                let answers = [BEST.to_owned(), OTHER.to_owned()];
+                assert!(matches!(
+                    catalog::qualify_game_tactic(&tx, &game, 0, FEN, PLAYED, Some(&answers))?,
+                    GameTacticQualification::Revised
+                ));
+                publish_capture_feedback(&tx, &card, FEN, &answers, PLAYED, &evidence)?;
+                tx.commit()?;
+                let prepared = capture_publication::prepare_submission(
+                    &db,
+                    &recheck,
+                    &evidence,
+                    &[],
+                    deadline(),
+                )?;
+                assert_eq!(
+                    submit_with_admission(
+                        &mut db,
+                        &recheck,
+                        &evidence,
+                        prepared,
+                        deadline(),
+                        |_| { anyhow::bail!("A verdict-only recheck cannot need Queue admission") }
+                    )?,
+                    "kept"
+                );
+                assert_eq!(status(&db)?.unwrap()["kept"], 1);
+            } else {
+                let prepared = capture_publication::prepare_submission(
+                    &db,
+                    &recheck,
+                    &evidence,
+                    &[],
+                    deadline(),
+                )?;
+                let rejected = submit_with_admission(
+                    &mut db,
+                    &recheck,
+                    &evidence,
+                    prepared,
+                    deadline(),
+                    |_| anyhow::bail!("Publication admission failed"),
+                );
+                assert!(rejected.is_err());
+                assert_eq!(status(&db)?.unwrap()["unresolved"], 1);
+                let before: String =
+                    db.query_row("SELECT answers FROM cards WHERE id=?1", [&card], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(serde_json::from_str::<Value>(&before)?, json!([BEST]));
 
-            assert_eq!(
-                capture_publication::submit(&mut db, &recheck, &evidence, deadline())?,
-                "revised"
-            );
-            assert_eq!(
-                capture_publication::submit(&mut db, &recheck, &evidence, deadline())?,
-                "revised"
-            );
-            assert_eq!(status(&db)?.unwrap()["revised"], 1);
+                assert_eq!(
+                    capture_publication::submit(&mut db, &recheck, &evidence, deadline())?,
+                    "revised"
+                );
+                assert_eq!(
+                    capture_publication::submit(&mut db, &recheck, &evidence, deadline())?,
+                    "revised"
+                );
+                assert_eq!(status(&db)?.unwrap()["revised"], 1);
+                assert!(!catalog::retired_game_tactic(&db, &card)?);
+            }
             assert!(worker_offer(&db, 60)?["work"].is_null());
             assert_eq!(
                 db.query_row(

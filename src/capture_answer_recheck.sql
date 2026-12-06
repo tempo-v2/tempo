@@ -1,5 +1,11 @@
 -- Freeze the set of committed captures eligible for the same-piece policy pass.
 -- The predecessor evidence and Submit receipts stay at their original address.
+ALTER TABLE capture_qualification ADD COLUMN accepted_answers TEXT
+    CHECK(accepted_answers IS NULL OR (
+        octet_length(accepted_answers)<=4096 AND json_valid(accepted_answers)
+        AND json_type(accepted_answers)='array' AND json_array_length(accepted_answers)>1
+    ));
+
 CREATE TABLE capture_answer_recheck (
     game_id TEXT NOT NULL,
     ply INTEGER NOT NULL,

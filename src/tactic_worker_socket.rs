@@ -213,6 +213,11 @@ fn sqlite_busy(error: &anyhow::Error) -> bool {
 
 // Only callers that know the submission did not reach commit may use this reply.
 fn uncommitted_submit(error: anyhow::Error, deadline: Instant) -> Result<Value> {
+    if error.is::<capture_publication::PendingMateAudit>() {
+        return Ok(serde_json::to_value(wire::SubmitReply::Retry {
+            error: wire::Failure::Busy,
+        })?);
+    }
     if error.is::<capture_publication::InvalidEvidence>()
         || error.is::<capture_publication::StaleWork>()
         || sqlite_busy(&error)
