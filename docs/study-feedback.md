@@ -187,8 +187,11 @@ feedback fallback. No preference, flag or error branch restores retired paths.
 
 On entry, Study reads Current. An empty Current calls Application Context for
 the authoritative dataset before requesting Next. Each required read has a
-one-second client deadline per delivery and retries typed HTTP 503
-`view_unavailable` after 300, 900, and 1,800 ms. The retry allowance belongs to
+750 ms server deadline and a two-second client deadline per delivery. The
+server keeps one physical slot per reader, zero SQLite busy wait, a shared
+two-million-step SQLite budget per delivery, and a 2 MiB response limit.
+The browser retries typed HTTP 503 `view_unavailable` after 300, 900, and
+1,800 ms. The retry allowance belongs to
 that read and exhaustion exposes manual Retry. Hiding the tab or covering Study
 cancels the delivery or delay, and visible, uncovered Study resumes with the
 remaining allowance. Navigation and replacement cancel obsolete deliveries.

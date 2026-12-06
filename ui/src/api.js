@@ -38,8 +38,8 @@ export function fileText(event, setter, setError, signal, maxMiB = 64) {
 }
 
 // Only disposable reads use this deadline. Durable commands keep their recovery rules.
-export function readView(path, signal) {
-  const deadline = AbortSignal.timeout(1000);
+export function readView(path, signal, timeoutMs = 1000) {
+  const deadline = AbortSignal.timeout(timeoutMs);
   return api(path, undefined, signal ? AbortSignal.any([signal, deadline]) : deadline);
 }
 

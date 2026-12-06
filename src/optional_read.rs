@@ -14,6 +14,7 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(crate) const DEADLINE: Duration = Duration::from_millis(250);
+const REQUIRED_DEADLINE: Duration = Duration::from_millis(750);
 pub(crate) const VM_BUDGET: u32 = 2_000_000;
 const CLOCK_CHECK_INTERVAL: u32 = 1_000;
 const MAX_JSON: usize = 2 * 1024 * 1024;
@@ -95,6 +96,19 @@ pub enum Reader {
 }
 
 impl Reader {
+    fn is_required_study_read(self) -> bool {
+        matches!(self, Self::CurrentStudy | Self::ApplicationContext)
+    }
+
+    fn deadline(self) -> Instant {
+        Instant::now()
+            + if self.is_required_study_read() {
+                REQUIRED_DEADLINE
+            } else {
+                DEADLINE
+            }
+    }
+
     pub(super) fn slot(self) -> &'static Semaphore {
         const LANES: usize = Reader::OpeningPatterns as usize + 1;
         static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
@@ -126,15 +140,7 @@ pub async fn read_until<T: Serialize + 'static>(
     database: PathBuf,
     work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
 ) -> Result<Vec<u8>> {
-    project_before(
-        reader,
-        database,
-        Instant::now() + DEADLINE,
-        VM_BUDGET,
-        work,
-        encode,
-    )
-    .await
+    project_before(reader, database, reader.deadline(), VM_BUDGET, work, encode).await
 }
 
 /// Serialize while the read's deadline and response size limit still apply.
@@ -162,7 +168,7 @@ pub async fn read_value<T: Send + 'static>(
     project_before(
         reader,
         database,
-        Instant::now() + DEADLINE,
+        reader.deadline(),
         VM_BUDGET,
         work,
         |value, _, _| Ok(value),
@@ -193,7 +199,7 @@ struct ReadTrace {
 
 impl ReadTrace {
     fn new(reader: Reader) -> Option<Arc<Self>> {
-        matches!(reader, Reader::CurrentStudy | Reader::ApplicationContext).then(|| {
+        reader.is_required_study_read().then(|| {
             Arc::new(Self {
                 reader,
                 started: Instant::now(),
@@ -234,7 +240,8 @@ impl ReadTrace {
         drop(last);
         let stage =
             ["dispatch", "open", "query", "encode"][self.stage.load(Ordering::Relaxed) as usize];
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "Required read reader={:?} stage={stage} reason={reason} elapsed_ms={} sql_steps_sample={} sqlite_code={} lane_occupied={lane_occupied}",
             self.reader,
             now.duration_since(self.started).as_millis(),

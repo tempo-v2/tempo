@@ -264,6 +264,7 @@ function waitForStudyRead(signal, availability, delay) {
 }
 
 const requiredReadRetryDelays = [300, 900, 1800];
+const requiredReadTimeoutMs = 2000;
 
 async function readRequiredView(path, signal, availability, consume) {
   let retries = 0;
@@ -286,7 +287,7 @@ async function readRequiredView(path, signal, availability, consume) {
         }
         let payload;
         try {
-          payload = await readView(path, visibleSignal);
+          payload = await readView(path, visibleSignal, requiredReadTimeoutMs);
         } catch (error) {
           if (visibleSignal.aborted || error.status !== 503 || error.code !== "view_unavailable"
               || retries === requiredReadRetryDelays.length) throw error;
