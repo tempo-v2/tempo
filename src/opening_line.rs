@@ -62,6 +62,8 @@ pub struct View {
     pub prompts: usize,
     pub feedback: Option<Feedback>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_feedback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repertoire_nudge: Option<bool>,
     pub assessment: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -521,6 +523,7 @@ pub(crate) fn start_pass(
             repertoire_label,
         },
         arrival,
+        false,
     )
 }
 
@@ -604,7 +607,16 @@ pub(crate) fn refresh_issued_repertoire_label(
     Ok(())
 }
 
-fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<Review> {
+fn feedback_phase(phase: Phase) -> bool {
+    matches!(phase, Phase::Accepted | Phase::Complete | Phase::Correction)
+}
+
+fn project(
+    db: &Connection,
+    run: Run,
+    arrival: Option<chess::Route>,
+    settled_feedback: bool,
+) -> Result<Review> {
     let state = &run.state;
     let step = &run.exercise.steps[state.index];
     let mut board = chess::position(&step.fen)?;
@@ -653,6 +665,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
                 index: state.index,
                 prompts: run.exercise.steps.len(),
                 feedback,
+                settled_feedback: settled_feedback.then_some(true),
                 repertoire_nudge: state.repertoire_nudge.then_some(true),
                 assessment: run.assessment,
                 guide,
@@ -895,7 +908,18 @@ pub fn current_at(db: &Connection, now: i64) -> Result<Option<Review>> {
         run.state.feedback = None;
         run.assessment = None;
     }
-    project(db, run, None).map(Some)
+    // An accepted automatic Replay/Show can look like an ungraded Play.
+    // Current restores only this addressed action fact, never glyph evidence.
+    let settled_feedback = feedback_phase(run.state.phase)
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM opening_session_receipt
+                 WHERE run=?1 AND revision=?2 AND json_extract(action,'$.kind') IN ('play','reveal'))",
+                (run.id, run.state.revision - 1),
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+    project(db, run, None, settled_feedback).map(Some)
 }
 
 pub fn has_current(db: &Connection) -> Result<bool> {
@@ -1191,7 +1215,9 @@ pub fn apply(
         db.execute("DELETE FROM opening_session_current WHERE run=?1", [run.id])?;
         Value::Null
     } else {
-        serde_json::to_value(project(db, run, None)?)?
+        let settled_feedback = feedback_phase(run.state.phase)
+            && matches!(action, Action::Play { .. } | Action::Reveal);
+        serde_json::to_value(project(db, run, None, settled_feedback)?)?
     };
     let reply = serde_json::json!({ "dataset":input.dataset,"run":input.run,"revision":input.revision,
         "action":input.action,"view":view });
@@ -1320,4 +1346,50 @@ pub(crate) fn pattern_page(
         }
     }
     Ok((end, output))
+}
+
+/// Read only the accepted decision at this revision. An automatic replay
+/// shares the Accepted phase but has no learner or reveal action.
+pub(crate) fn glyph_move(
+    db: &Connection,
+    run: i64,
+    revision: i64,
+) -> Result<Option<crate::chess::MoveContext>> {
+    let Some(prior) = revision.checked_sub(1).filter(|value| *value >= 0) else {
+        return Ok(None);
+    };
+    let row = db
+        .query_row(
+            "SELECT json_extract(reply,'$.view.opening.feedback'),action
+         FROM opening_session_receipt WHERE run=?1 AND revision=?2
+         AND json_extract(reply,'$.view.opening.phase') IN ('accepted','complete','correction')
+         AND json_extract(action,'$.kind') IN ('play','reveal')",
+            (run, prior),
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((Some(feedback), action)) = row else {
+        return Ok(None);
+    };
+    #[derive(Deserialize)]
+    struct SavedFeedback {
+        before: String,
+        moves: Vec<String>,
+        shown: Option<String>,
+    }
+    let feedback: SavedFeedback = serde_json::from_str(&feedback)?;
+    let played = match serde_json::from_str(&action)? {
+        Action::Play { movement, .. } => Some(movement),
+        _ => None,
+    };
+    Ok(feedback
+        .moves
+        .into_iter()
+        .next()
+        .or(feedback.shown)
+        .map(|movement| crate::chess::MoveContext {
+            fen: feedback.before,
+            movement,
+            played,
+        }))
 }

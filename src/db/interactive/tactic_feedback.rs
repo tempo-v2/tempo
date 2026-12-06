@@ -25,7 +25,7 @@ fn read(
 ) -> Result<Option<game_tactic_feedback::View>> {
     let tx = db.transaction()?;
     ensure!(db::dataset(&tx)? == dataset, Conflict::Dataset);
-    let Some(miss) = study_store::missed_tactic_root(&tx, attempt)? else {
+    let Some(miss) = study_store::settled_tactic_root(&tx, attempt)? else {
         return Ok(None);
     };
     game_tactic_feedback::read(
@@ -34,7 +34,7 @@ fn read(
         &miss.fen,
         &miss.best,
         &miss.version,
-        &miss.tried,
+        miss.tried.as_deref(),
     )
 }
 
@@ -77,6 +77,21 @@ mod tests {
         )?;
         publish_fixture(&mut db)?;
         let card = crate::catalog::tactics(&db, "")?.remove(0).id;
+        let mut scores: Vec<crate::tactic_qualification::Root> =
+            serde_json::from_str(&db.query_row(
+                "SELECT scores FROM game_tactic_feedback WHERE card=?1",
+                [&card],
+                |row| row.get::<_, String>(0),
+            )?)?;
+        for root in &mut scores {
+            if root.first_move == played || root.first_move == tried {
+                root.score = crate::tactic_qualification::Score::Centipawns { white: -700 };
+            }
+        }
+        db.execute(
+            "UPDATE game_tactic_feedback SET scores=?1 WHERE card=?2",
+            params![serde_json::to_string(&scores)?, card],
+        )?;
         let dataset = db::dataset(&db)?;
         let mut reader = Database::read_with_busy_timeout(&path, std::time::Duration::ZERO)?;
         reader.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
@@ -116,18 +131,21 @@ mod tests {
             };
             let accepted = serde_json::to_value(review::answer(&mut db, intent())?)?;
             let feedback = serde_json::to_value(read(&mut reader, key())?)?;
+            assert_eq!(feedback["best"], best);
+            assert_eq!(feedback["game"]["first_move"], played);
+            assert_eq!(feedback["best_score"]["white"], 31);
+            assert_eq!(feedback["game_glyphs"][0], "blunder");
+            assert_eq!(feedback["submitted_is_game"], expected == Some(played));
             if let Some(move_) = expected {
                 first_miss.get_or_insert(attempt);
-                assert_eq!(feedback["best"], best);
-                assert_eq!(feedback["game"]["first_move"], played);
-                assert_eq!(feedback["best_score"]["white"], 31);
                 if move_ != played {
                     assert_eq!(feedback["tried"]["first_move"], tried);
                 } else {
                     assert!(feedback["tried"].is_null());
                 }
             } else {
-                assert!(feedback.is_null());
+                assert!(feedback["tried"].is_null());
+                assert_eq!(feedback["targets"], json!([]));
             }
             assert_eq!(
                 serde_json::to_value(review::answer(&mut db, intent())?)?,
@@ -157,6 +175,127 @@ mod tests {
              ALTER TABLE feedback_fixture RENAME TO game_tactic_feedback;",
         )?;
         assert_eq!(serde_json::to_value(read(&mut reader, missed())?)?, before);
+        Ok(())
+    }
+    #[test]
+    fn settled_full_line_compares_its_published_root_after_a_later_miss() -> Result<()> {
+        use crate::{
+            full_line::{Move, PublishedExercise},
+            full_line_store,
+            tactic_qualification::{Evidence, Root, Score},
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut db = Database::init(&path)?;
+        let fen = chess::fen(&chess::position("")?);
+        let exercise = PublishedExercise::from_source(
+            "comparison",
+            "line",
+            "issued".into(),
+            chess::Route {
+                fen: fen.clone(),
+                moves: vec!["e2e4".into(), "e7e5".into(), "g1f3".into()],
+            },
+        )?;
+        let tx = db.transaction()?;
+        full_line_store::publish(&tx, &exercise)?;
+        let card = full_line_store::register_card(&tx, &exercise, "Line")?;
+        game_tactic_feedback::publish(
+            &tx,
+            &card,
+            &fen,
+            "e2e4",
+            "issued",
+            "f2f3",
+            &Evidence::Evaluated {
+                depth: 10,
+                engine: "test".into(),
+                lines: vec![
+                    Root {
+                        first_move: "e2e4".into(),
+                        score: Score::Centipawns { white: 300 },
+                    },
+                    Root {
+                        first_move: "f2f3".into(),
+                        score: Score::Centipawns { white: 200 },
+                    },
+                ],
+            },
+            &["e5".into(), "f5".into()],
+        )?;
+        tx.commit()?;
+        let dataset = db::dataset(&db)?;
+        let mut reader = Database::read_with_busy_timeout(&path, std::time::Duration::ZERO)?;
+        for (played, expected) in [(Some("f2f3"), true), (Some("g1f3"), false), (None, false)] {
+            study_store::issue(&db, Some((&card, "tactic")))?;
+            let attempt = study_store::state(&db)?.unwrap();
+            let play = full_line_store::for_review(&db, attempt)?.unwrap();
+            let key = || (dataset.clone(), attempt);
+            let deliver = |db: &mut Connection, step, played: Option<&str>| {
+                review::move_full_line(
+                    db,
+                    Move {
+                        dataset: dataset.clone(),
+                        play,
+                        step,
+                        played: played.map(str::to_owned),
+                    },
+                    review::FullLineSurface::Study,
+                )
+            };
+            assert!(read(&mut reader, key())?.is_none());
+            if expected {
+                deliver(&mut db, 0, played)?;
+            } else {
+                deliver(&mut db, 0, Some("e2e4"))?;
+                assert!(read(&mut reader, key())?.is_none());
+                deliver(&mut db, 2, played)?;
+            }
+            let feedback = serde_json::to_value(read(&mut reader, key())?)?;
+            assert_eq!(feedback["game"]["first_move"], "f2f3");
+            assert_eq!(feedback["game_glyphs"][0], "white_better");
+            assert_eq!(feedback["submitted_is_game"], expected);
+            assert_eq!(
+                feedback["targets"],
+                if expected {
+                    json!(["e5", "f5"])
+                } else {
+                    json!([])
+                }
+            );
+        }
+        study_store::issue(&db, Some((&card, "tactic")))?;
+        let attempt = study_store::state(&db)?.unwrap();
+        let play = full_line_store::for_review(&db, attempt)?.unwrap();
+        let key = || (dataset.clone(), attempt);
+        review::move_full_line(
+            &mut db,
+            Move {
+                dataset: dataset.clone(),
+                play,
+                step: 0,
+                played: Some("e2e4".into()),
+            },
+            review::FullLineSurface::Study,
+        )?;
+        assert!(read(&mut reader, key())?.is_none());
+        review::move_full_line(
+            &mut db,
+            Move {
+                dataset: dataset.clone(),
+                play,
+                step: 2,
+                played: Some("f2f3".into()),
+            },
+            review::FullLineSurface::Study,
+        )?;
+        let feedback = serde_json::to_value(read(&mut reader, key())?)?;
+        assert_eq!(feedback["game_glyphs"][0], "white_better");
+        assert_eq!(
+            feedback["submitted_is_game"], false,
+            "same UCI on a later ply is a different move"
+        );
+        assert_eq!(feedback["targets"], json!([]));
         Ok(())
     }
 }

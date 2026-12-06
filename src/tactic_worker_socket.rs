@@ -42,17 +42,23 @@ pub struct Handoff {
     pub owner: u32,
     work: JoinHandle<Result<()>>,
     status: Option<JoinHandle<Result<()>>>,
+    glyph: Option<JoinHandle<Result<()>>>,
 }
 
 impl Handoff {
     pub async fn join(self) -> Result<()> {
-        let (work, status) = tokio::join!(self.work, async {
-            match self.status {
+        async fn finish(task: Option<JoinHandle<Result<()>>>) -> Result<()> {
+            match task {
                 Some(task) => task.await?,
                 None => Ok(()),
             }
-        });
+        }
+        let (work, status, glyph) =
+            tokio::join!(self.work, finish(self.status), finish(self.glyph));
         work??;
+        if let Err(error) = glyph {
+            eprintln!("Move glyph batch stopped with an error: {error:#}");
+        }
         status
     }
 }
@@ -71,13 +77,32 @@ pub fn start(database: &Path, writer: Writer, stop: watch::Receiver<bool>) -> Re
         bind(&path)?,
         database.to_owned(),
         writer.clone(),
-        false,
+        Lane::Publication,
         stop.clone(),
     );
     let status = match bind(&wire::status_path(database)) {
-        Ok(status) => Some(listen(status, database.to_owned(), writer, true, stop)),
+        Ok(status) => Some(listen(
+            status,
+            database.to_owned(),
+            writer.clone(),
+            Lane::Status,
+            stop.clone(),
+        )),
         Err(error) => {
             eprintln!("Tactic worker status unavailable: {error:#}");
+            None
+        }
+    };
+    let glyph = match bind(&wire::glyph_path(database)) {
+        Ok(socket) => Some(listen(
+            socket,
+            database.to_owned(),
+            writer,
+            Lane::Glyph,
+            stop,
+        )),
+        Err(error) => {
+            eprintln!("Move glyph batch unavailable: {error:#}");
             None
         }
     };
@@ -85,6 +110,7 @@ pub fn start(database: &Path, writer: Writer, stop: watch::Receiver<bool>) -> Re
         owner,
         work,
         status,
+        glyph,
     })
 }
 
@@ -98,11 +124,34 @@ fn bind(path: &Path) -> Result<UnixListener> {
     Ok(UnixListener::bind(path)?)
 }
 
+#[derive(Clone, Copy)]
+enum Lane {
+    Publication,
+    Status,
+    Glyph,
+}
+
+impl Lane {
+    fn accepts(self, request: &Request) -> bool {
+        match self {
+            Self::Publication => matches!(
+                request,
+                Request::Next | Request::Submit { .. } | Request::Retry { .. }
+            ),
+            Self::Status => matches!(request, Request::Status),
+            Self::Glyph => matches!(
+                request,
+                Request::GlyphNext | Request::GlyphSubmit { .. } | Request::GlyphStatus
+            ),
+        }
+    }
+}
+
 fn listen(
     listener: UnixListener,
     database: PathBuf,
     writer: Writer,
-    status: bool,
+    lane: Lane,
     mut stop: watch::Receiver<bool>,
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
@@ -117,7 +166,7 @@ fn listen(
                 stream,
                 database.clone(),
                 writer.clone(),
-                status,
+                lane,
                 pacing.clone(),
                 &mut stop,
             )
@@ -133,11 +182,11 @@ async fn handle(
     mut stream: UnixStream,
     database: PathBuf,
     writer: Writer,
-    status: bool,
+    lane: Lane,
     pacing: Arc<Mutex<PublicationPacing>>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let budget = if status {
+    let budget = if matches!(lane, Lane::Status) {
         Duration::from_millis(250)
     } else {
         IO_DEADLINE
@@ -148,7 +197,7 @@ async fn handle(
         _ = stop.wait_for(|stopping| *stopping) => return Ok(()),
         result = timeout_at(deadline.into(), wire::read(&mut stream)) => result??,
     };
-    if status != matches!(request, Request::Status) {
+    if !lane.accepts(&request) {
         tokio::time::timeout_at(
             deadline.into(),
             wire::send(&mut stream, &json!({"status":"unsupported"})),
@@ -156,7 +205,10 @@ async fn handle(
         .await??;
         return Ok(());
     }
-    let work_deadline = if matches!(request, Request::Submit { .. }) {
+    let work_deadline = if matches!(
+        request,
+        Request::Submit { .. } | Request::GlyphSubmit { .. }
+    ) {
         deadline - SUBMIT_REPLY_MARGIN
     } else {
         deadline
@@ -262,6 +314,33 @@ fn dispatch(
             db.progress_handler(100, Some(move || Instant::now() >= deadline));
             Ok(json!({"status":"ok","counts":capture_publication::status(&db)?}))
         }
+        Request::GlyphStatus | Request::GlyphNext => {
+            let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
+            db.progress_handler(100, Some(move || Instant::now() >= deadline));
+            if matches!(request, Request::GlyphStatus) {
+                Ok(json!({"status":"ok", "counts":crate::move_glyph_batch::status(&db)?}))
+            } else {
+                Ok(json!({"status":"ok", "work":crate::move_glyph_batch::offer(&db, now)?}))
+            }
+        }
+        Request::GlyphSubmit {
+            work,
+            frame,
+            defense,
+        } => {
+            let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
+            db.progress_handler(100, Some(move || Instant::now() >= deadline));
+            let snapshot = db.unchecked_transaction()?;
+            let prepared = crate::move_glyph_batch::prepare(&snapshot, &work, frame, defense, now)?;
+            drop(snapshot);
+            if let Some(prepared) = prepared {
+                let admission = writer.submit_before(true, deadline, None, move |db| {
+                    crate::move_glyph_batch::apply(db, work, prepared, now)
+                })?;
+                tokio::runtime::Handle::current().block_on(admission.wait())?;
+            }
+            Ok(json!({"status":"ok"}))
+        }
         Request::Submit {
             work,
             evidence,
@@ -361,7 +440,7 @@ mod tests {
                 server,
                 dir.path().join("missing-db"),
                 writer,
-                false,
+                Lane::Publication,
                 Arc::default(),
                 &mut stop
             ),

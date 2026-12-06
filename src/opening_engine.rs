@@ -15,21 +15,6 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-// Scores on the private engine interface are relative to White. Consumers
-// compare them from the side to move, keeping mate distance separate from CP.
-impl wire::Score {
-    pub(crate) fn order(self, side: wire::Side) -> (i8, i64) {
-        match self {
-            Self::Centipawns { white } => (
-                0,
-                i64::from(white) * if side == wire::Side::White { 1 } else { -1 },
-            ),
-            Self::Mate { winner, moves } if winner == side => (1, -i64::from(moves)),
-            Self::Mate { moves, .. } => (-1, i64::from(moves)),
-        }
-    }
-}
-
 /// Require one valid score for every legal root before comparing evaluations.
 pub fn rank_roots(board: &Chess, mut lines: Vec<wire::Root>) -> Result<Vec<wire::Root>> {
     let mut legal: std::collections::HashSet<_> = chess::legal(board).into_iter().collect();

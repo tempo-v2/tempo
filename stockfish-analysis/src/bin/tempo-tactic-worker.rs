@@ -208,6 +208,93 @@ async fn evaluate_roots(
     Ok(Ok(evidence))
 }
 
+// One disposable annotation job on the independently admitted host batch.
+async fn glyph_turn(path: &Path, engine: &Stockfish, admission: &Semaphore) -> Result<bool> {
+    let mut reply = request(path, &Message::GlyphNext).await?;
+    accepted(&reply)?;
+    let Some(work) = serde_json::from_value::<Option<wire::GlyphWork>>(reply["work"].take())?
+    else {
+        return Ok(false);
+    };
+    let Ok(_permit) = admission.try_acquire() else {
+        return Ok(false);
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut frame = None;
+    if work.cached_engine.is_none()
+        && let Some(fen) = &work.fen
+    {
+        frame = glyph_frame(engine, fen, deadline, 0).await?;
+    }
+    let mut defense = None;
+    if (work.cached_engine.is_some() || frame.is_some())
+        && let Some(fen) = &work.defense_fen
+        && let Some(evidence) = glyph_frame(engine, fen, deadline, 2).await?
+    {
+        if work
+            .cached_engine
+            .as_deref()
+            .is_some_and(|cached| evidence["engine"].as_str() != Some(cached))
+            && let Some(root_fen) = &work.fen
+        {
+            frame = glyph_frame(engine, root_fen, deadline, 0).await?;
+        }
+        defense = Some(wire::ScoredPosition {
+            fen: fen.clone(),
+            evidence,
+        });
+    }
+    accepted(
+        &request(
+            path,
+            &Message::GlyphSubmit {
+                work,
+                frame,
+                defense,
+            },
+        )
+        .await?,
+    )?;
+    Ok(true)
+}
+
+async fn glyph_frame(
+    engine: &Stockfish,
+    fen: &str,
+    deadline: Instant,
+    pv_plies: usize,
+) -> Result<Option<Value>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    let request = Request {
+        fen: fen.to_owned(),
+        options: Options {
+            depth: 10,
+            coverage: Coverage::All {},
+        },
+    };
+    let Ok(analysis @ Analysis::Evaluated { .. }) = engine
+        .analyze_until(request, tokio::time::sleep_until(deadline))
+        .await
+    else {
+        return Ok(None);
+    };
+    let mut evidence = serde_json::to_value(analysis)?;
+    if let Some(lines) = evidence["lines"].as_array_mut() {
+        for line in lines {
+            if pv_plies == 0 {
+                line.as_object_mut()
+                    .context("Invalid scored root")?
+                    .remove("variation");
+            } else if let Some(variation) = line["variation"].as_array_mut() {
+                variation.truncate(pv_plies);
+            }
+        }
+    }
+    Ok(Some(evidence))
+}
+
 fn bind_engine(database: &Path) -> Result<UnixListener> {
     let path = wire::engine_path(database);
     wire::private_directory_owner(database)?;
@@ -531,29 +618,63 @@ async fn accept_engine(
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (operation, database, executable) = match args.as_slice() {
-        [operation, database] if operation == "status" => (operation, database, None),
-        [operation, database, executable] if operation == "drain" || operation == "watch" => {
+        [operation, database] if operation == "status" || operation == "glyph-status" => {
+            (operation, database, None)
+        }
+        [operation, database, executable]
+            if matches!(
+                operation.as_str(),
+                "drain" | "watch" | "glyph-drain" | "glyph-watch"
+            ) =>
+        {
             (operation, database, Some(PathBuf::from(executable)))
         }
         _ => anyhow::bail!(
-            "usage: tempo-tactic-worker status DATABASE | (drain|watch) DATABASE STOCKFISH"
+            "usage: tempo-tactic-worker (status|glyph-status) DATABASE | (drain|watch|glyph-drain|glyph-watch) DATABASE STOCKFISH"
         ),
     };
     let database = fs::canonicalize(database)?;
     let path = wire::socket_path(&database);
     let status = wire::status_path(&database);
     let Some(executable) = executable else {
+        if operation == "glyph-status" {
+            let reply = request(&wire::glyph_path(&database), &Message::GlyphStatus).await?;
+            accepted(&reply)?;
+            println!("{}", reply["counts"]);
+            return Ok(());
+        }
         return report(&status).await;
+    };
+    let glyph_batch = matches!(operation.as_str(), "glyph-drain" | "glyph-watch");
+    let lock_file = if glyph_batch {
+        "glyph-batch.lock"
+    } else {
+        "worker.lock"
     };
     let _lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path.with_file_name("worker.lock"))?;
+        .open(path.with_file_name(lock_file))?;
     _lock
         .try_lock_exclusive()
         .context("Another tactic worker owns this database")?;
     let engine = Stockfish::new(executable);
+    if glyph_batch {
+        let slot = Semaphore::new(1);
+        loop {
+            match glyph_turn(&wire::glyph_path(&database), &engine, &slot).await {
+                Ok(true) => sleep(Duration::from_millis(100)).await,
+                Ok(false) if operation == "glyph-drain" => return Ok(()),
+                Ok(false) => sleep(Duration::from_secs(5)).await,
+                Err(error) if operation == "glyph-drain" => return Err(error),
+                Err(error) => {
+                    eprintln!("Move glyph batch: {error:#}");
+                    sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    }
     let admission = std::sync::Arc::new(Semaphore::new(1));
     if operation == "watch" {
         match bind_engine(&database) {

@@ -1,3 +1,4 @@
+import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { activityAddress, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { CardAnnotations, useCardFeedback } from "./marked_cards.jsx";
@@ -23,7 +24,7 @@ import { ChessBoard, play } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { successPauseMs, useSuccessContinuation } from "./success_continuation.js";
 import { useNotifications } from "./notifications.jsx";
-import { GameTacticComparison, useGameTacticFeedback } from "./game_tactic_feedback.jsx";
+import { GameTacticComparison, remainingSubmittedGlyphs, useGameTacticFeedback } from "./game_tactic_feedback.jsx";
 import { PositionNote, checkStudyNoteAddress } from "./position_note.jsx";
 
 const preparationRetryDelays = [300, 900, 1800];
@@ -1039,6 +1040,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
 
   const tacticFeedback = useGameTacticFeedback(card, !studyCovered && !staleDataset);
+  const moveGlyphs = useMoveGlyphs("study", card?.dataset, card?.attempt, 0,
+    card?.activity_mode === "single_answer" && Boolean(card.result) && !studyCovered && !staleDataset);
   const cardFeedback = useCardFeedback(card, !overlayOpen);
   const annotations = cardFeedback && <CardAnnotations
     key={cardFeedback.target.version} annotation={cardFeedback} />;
@@ -1128,7 +1131,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     heading={heading} cardActions={cardActions}
     onSolved={() => {
       if (card.puzzle.payoff) {
-        noticeId.current = notify(payoffDescription(card.puzzle.solution).payoff, openingConfirmationMs);
+        const payoff = payoffDescription(card.puzzle.solution);
+        noticeId.current = notify(payoff.payoff ?? payoff.notation.split(" ").at(-1), openingConfirmationMs);
       }
       return next(card.attempt);
     }}
@@ -1145,6 +1149,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const feedback = card?.result && answerPresentation(card.fen, card.result.answers, card.result.display_move);
   const game = feedback?.game ?? (card && new Chess(card.fen));
   const movePrompt = game?.turn() === "w" ? "White to move" : "Black to move";
+  const submittedGlyphs = remainingSubmittedGlyphs(moveGlyphs, tacticFeedback);
   const displayed = card?.result?.display_move;
   const awaitingResult = !card?.result && submitted?.key === attemptKey ? submitted.move : undefined;
   const boardMove = displayed ?? awaitingResult;
@@ -1152,6 +1157,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   if (boardMove && !feedback) play(game, boardMove);
   const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color}
     identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
+    badges={feedback && !studyCovered && !staleDataset ? boardGlyphs(lastMove, game, moveGlyphs?.move) : null}
     lastMove={lastMove} shapes={[...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
     retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
@@ -1183,6 +1189,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </ExerciseFeedback> : <div className="controls">
         <button disabled={pending || Boolean(error || staleDataset)} onClick={() => answer(null)}>Reveal answer</button>
       </div>}
+      {submittedGlyphs.length > 0 &&
+        <p className="feedback">Played in Study <MoveGlyphs glyphs={submittedGlyphs} /></p>}
       <GameTacticComparison feedback={tacticFeedback} multipleAnswers={card.result?.answers.length > 1} />
       {cardActions(Boolean(awaitingResult))}
       {annotations}

@@ -23,6 +23,20 @@ pub struct Route {
     pub moves: Vec<String>,
 }
 
+/// The exact position and moves already disclosed by the decision owner.
+pub(crate) struct MoveContext {
+    pub fen: String,
+    pub movement: String,
+    pub played: Option<String>,
+}
+
+/// Address of one normalized move available for background analysis.
+pub(crate) struct PublishedMove {
+    pub row: i64,
+    pub index: usize,
+    pub position: Option<(String, String)>,
+}
+
 #[derive(Debug)]
 pub struct Pgn {
     pub tags: BTreeMap<String, String>,

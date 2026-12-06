@@ -436,3 +436,18 @@ button.gap-recommended:not(:disabled) { background-color: #214d36; border-color:
 .pattern-game-list > li { padding: .45rem 0; }
 .pattern-game-list .controls { margin-top: .35rem; }
 .pattern-board { max-width: 18rem; margin: .75rem 0; }
+
+.board-move-glyphs {
+  position: absolute;
+  inline-size: 12.5%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+.move-glyph { inline-size: 1.2em; block-size: 1.2em; vertical-align: middle; }
+.board-move-glyphs .move-glyph {
+  inline-size: 45%;
+  block-size: auto;
+  filter: drop-shadow(0 1px 2px #0008);
+}

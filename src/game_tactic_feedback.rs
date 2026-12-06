@@ -12,6 +12,10 @@ pub(crate) struct View {
     best_score: Score,
     game: Root,
     tried: Option<Root>,
+    best_glyphs: Vec<crate::move_glyphs::Glyph>,
+    game_glyphs: Vec<crate::move_glyphs::Glyph>,
+    tried_glyphs: Vec<crate::move_glyphs::Glyph>,
+    submitted_is_game: bool,
 }
 
 pub(crate) fn publish(
@@ -50,7 +54,7 @@ pub(crate) fn read(
     fen: &str,
     best: &str,
     version: &str,
-    attempted: &str,
+    attempted: Option<&str>,
 ) -> Result<Option<View>> {
     let saved = db
         .query_row(
@@ -81,19 +85,30 @@ pub(crate) fn read(
     for root in lines {
         if root.first_move == played {
             game = Some(root);
-        } else if root.first_move == attempted {
+        } else if Some(root.first_move.as_str()) == attempted {
             tried = Some(root);
         }
     }
     let game = game.ok_or_else(|| anyhow::anyhow!("Missing played tactic score"))?;
-    ensure!(
-        played == attempted || tried.is_some(),
-        "Missing tried tactic score"
-    );
+    use pgn_reader::shakmaty::Position;
+    let color = crate::chess::position(fen)?.turn();
+    let glyphs = |score| crate::move_glyphs::comparison_glyphs(color, best.score, score);
+    let game_glyphs = glyphs(game.score);
+    let tried_glyphs = tried
+        .as_ref()
+        .map_or_else(Vec::new, |line| glyphs(line.score));
     Ok(Some(View {
+        best_glyphs: glyphs(best.score),
+        game_glyphs,
+        tried_glyphs,
+        submitted_is_game: attempted == Some(played.as_str()),
         depth,
         best: best.first_move,
-        targets: serde_json::from_str(&targets)?,
+        targets: if attempted.is_some() {
+            serde_json::from_str(&targets)?
+        } else {
+            Vec::new()
+        },
         best_score: best.score,
         game,
         tried,

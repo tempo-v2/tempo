@@ -19,6 +19,9 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    check_boundary db::interactive::move_glyphs::tests::settled_address_discloses_evidence_and_answer_never_reads_it
+    check_boundary move_glyph_batch::tests::partial_defense_and_engine_change_retry_with_one_coherent_root
+    check_boundary move_glyph_batch::tests::schema_74_adds_glyphs_without_refencing_study_order
     check_boundary preview_tests::authored_pgn_import_normalizes_then_uses_the_existing_study_card
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
@@ -75,6 +78,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::tests::retained_fork_converted_to_capture_discloses_its_accepted_scores
     check_boundary capture_publication::tests::retained_capture_qualification_and_mate_audit_settle_in_either_order
     check_boundary db::interactive::tactic_feedback::tests::accepted_misses_disclose_only_saved_scores
+    check_boundary db::interactive::tactic_feedback::tests::settled_full_line_compares_its_published_root_after_a_later_miss
     check_boundary capture_publication::tests::pictured_forks_publish_only_the_best_root_with_its_payoff
     check_boundary capture_publication::tests::game_fork_gate_prefers_the_safe_capture_played_in_the_game
     check_boundary capture_publication::tests::fork_compares_attacked_pieces_outside_the_two_display_targets

@@ -2708,7 +2708,11 @@ mod tests {
         use serde_json::{Value, json};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("grouped.sqlite3");
-        let mut db = db::Database::init(&path)?;
+        let mut db = if fixture == ItalianFixture::Schema73 {
+            db::Database::predecessor(&path, 73)?
+        } else {
+            db::Database::init(&path)?
+        };
         let pgn = chess::parse_gap_pgn(
             "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 (3... Nf6 4. Ng5) 4. c3 Nf6 5. d4 exd4 6. b4 *",
         )?;
@@ -2910,7 +2914,6 @@ mod tests {
                 assert_eq!(reply["summary_bucket"], bucket);
                 if movement == "c2c3" {
                     if fixture == ItalianFixture::Schema73 {
-                        db.pragma_update(None, "user_version", 73)?;
                         db.execute("UPDATE study_order_state SET basis=revision", [])?;
                     }
                     drop(db);

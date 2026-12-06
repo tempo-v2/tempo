@@ -178,10 +178,12 @@ rooted/full-route modes, Practice mode, Repeat command, claim windows or remaini
 review counts. Opening Advance does not wait for Queue preparation or replenish
 claims. Queue readiness is considered only when requesting the next exercise.
 
-`PuzzleBoard` has no solution cursor, solution-controls portal, **Show solution**
-/ **Back to result** toggle or repeat-placement hint. The generic Replay
-component remains for explicit Games and Library browsing; it is not an answer
-feedback fallback. No preference, flag or error branch restores retired paths.
+The former solution-controls portal, **Show solution** / **Back to result** toggle
+and repeat-placement hint remain retired. The generic Replay component is for
+explicit Games and Library browsing. **Review solution** is a distinct, read-only
+walkthrough of the already disclosed, issued solution. Its local viewing position
+does not update the play and pauses automatic success continuation only while
+review is open.
 
 ## Sources, identity and recovery
 
@@ -363,3 +365,68 @@ retained accepted capture receipts, repair receipts and legacy capture
 priority. An older replacement with no retained capture link cannot be
 reclassified. Game membership comes from recorded publication occurrences.
 The migration preserves issued exercises, receipts and Learning records.
+
+## Move glyphs
+
+The shared board anchors badges to the shown move's destination. Checkmate
+comes from the legal result on the displayed board. Study and packs display
+the badges after the solution is open. An opening step must have a settled
+play or reveal receipt at its exact revision. A hidden, covered or obsolete
+review cannot update the displayed decision.
+
+The optional move-glyph read authorizes one addressed decision in its owner,
+then uses the resulting pre-move position and UCI move to look up the display
+projection. It uses the dedicated optional reader and returns compact typed
+glyph identifiers. The lookup may be empty. Current, Next, moves, grading,
+receipt replay and continuation do not wait for it. The browser has one
+request per visible decision and aborts or ignores obsolete responses.
+
+Study's optional game comparison can show the scored source-game move on any
+visible settled tactic result, including Reveal, success, and a later miss. The
+game move and engine preference come from the saved frame for the issued root.
+A submitted score and board arrows belong only to a missed root decision. The
+board only draws the arrows while showing that root correction. A source-game
+row with the same scored move may represent the root submission without
+duplicating its blunder badge.
+
+Tempo uses the Lichess artwork and notation with these display rules:
+
+- A legal mating move gets the checkmate badge from its displayed board.
+- A saved move gets an advantage badge at absolute White-relative scores of
+  50, 150 and 300 centipawns, or the winning badge for a forced mate. Actual
+  checkmate takes precedence on the board.
+- The blunder badge requires a loss of at least 30 percentage points against
+  the best move in the same completed search frame. Use mover-relative
+  centipawns clamped to ±1,000 in `100 / (1 + exp(-0.00368208 × cp))`.
+  A forced mate maps to 100 or 0 for the mover.
+- The only-move badge applies to a sole legal move. Otherwise require all
+  legal roots, a best move at least equal, and a drop of at least 20 points
+  for every alternative. An equivalent move or another winning move
+  disqualifies the label.
+- A sacrifice badge requires a sound published solution move, a materially
+  costly capture by a best or equivalent defense, and the cost persisting
+  after the mover's next best response or ending in mate for the mover.
+  A centipawn difference within 30 or a forced mate for the same winner
+  counts as equivalent for only-move and sacrifice checks.
+
+The host annotation batch reads normalized published moves through Catalog
+and full-line Store. A normalized position shares one completed root frame
+across publications. A sacrifice check also uses the exact move and the
+matching engine's best defense. Unfinished checks can be reconsidered on a
+later sweep. The batch writes only its evidence, sacrifice proofs and cursor
+through the normal writer. It has its own owner-only socket and a separate
+physical engine slot, so Capture verification and game qualification have
+independent admission.
+
+Run the following against a served disposable copy first. The status read
+shows its checkpoint and cumulative visits, calculated frames, cache hits
+and retryable visits by source. These are worker counters, so a repeat sweep
+can count a position again. Drain runs through the current sweep and
+watch revisits new, revised and previously unavailable positions after
+each completed sweep.
+
+```sh
+tempo-tactic-worker glyph-status DATABASE
+nice tempo-tactic-worker glyph-drain DATABASE STOCKFISH
+nice tempo-tactic-worker glyph-watch DATABASE STOCKFISH
+```

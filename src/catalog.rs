@@ -1339,6 +1339,55 @@ pub(crate) enum OpeningDestination {
 
 const TACTIC_FIELDS: &str = "id,name,route,game_id,game_ply,source_url";
 
+/// One normalized Catalog answer for optional position analysis. Catalog alone
+/// classifies source groups and decides which publications the feeder visits.
+pub(crate) fn published_analysis_move(
+    db: &Connection,
+    source: u8,
+    row: i64,
+    index: usize,
+) -> Result<Option<chess::PublishedMove>> {
+    let record = db
+        .query_row(
+            "SELECT c.rowid,CASE WHEN octet_length(c.fen)<=256 THEN c.fen END,
+         CASE WHEN octet_length(c.answers)<=16384 THEN c.answers END,
+         CASE WHEN c.kind='opening' THEN CASE WHEN EXISTS(SELECT 1
+              FROM current_opening_catalog_reply m WHERE m.card=c.id) THEN 2 ELSE -1 END
+              WHEN c.retired OR c.quarantined THEN -1
+              WHEN c.tactic_captured THEN 0
+              WHEN c.source_game_id IS NOT NULL AND c.source_ply IS NOT NULL THEN 1 ELSE 0 END
+         FROM cards c WHERE c.rowid>=?1 AND c.rowid>0 ORDER BY c.rowid LIMIT 1",
+            [row],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i32>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(record.map(|(key, fen, answers, group)| {
+        let index = if key == row { index } else { 0 };
+        let position = fen
+            .zip(answers)
+            .filter(|_| group == i32::from(source))
+            .and_then(|(fen, answers)| {
+                let movement = serde_json::from_str::<Vec<String>>(&answers)
+                    .ok()?
+                    .into_iter()
+                    .nth(index)?;
+                Some((fen, movement))
+            });
+        chess::PublishedMove {
+            row: key,
+            index,
+            position,
+        }
+    }))
+}
+
 fn tactic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tactic> {
     let route: String = row.get(2)?;
     Ok(Tactic {
