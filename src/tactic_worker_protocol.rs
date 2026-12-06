@@ -109,6 +109,7 @@ pub enum Verdict {
     Equivalent,
     BestOutsideCandidates,
     PlayedBest,
+    MatePrecedence,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

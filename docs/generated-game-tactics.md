@@ -70,6 +70,11 @@ turns. Complete stored scores skip engine admission. The existing search
 budget covers missing or invalid scores. The new verdict and any Catalog
 change commit together. Prior worker receipts, attempts, grading and
 permanent Study holds are preserved.
+When recheck evidence or a local proof establishes a learner mate, publication
+records mate precedence for that occurrence and withdraws affected material
+from future Study. An already published mate remains eligible. Later capture
+and fork publication observes the accepted mate fact. The recheck status
+reports mate verdicts and actual material withdrawals separately.
 
 ## Exact mates from games
 

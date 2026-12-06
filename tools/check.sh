@@ -37,6 +37,8 @@ case "${1:-develop}" in
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers
     check_boundary capture_publication::tests::material_audit_uses_committed_capture_answers_and_does_not_requalify_legacy_scores
+    check_boundary capture_publication::answer_recheck::tests::fallback_mate_receipt_withdraws_material_and_governs_later_fork
+    check_boundary capture_publication::answer_recheck::tests::fallback_local_mate_leaves_an_already_published_mate_eligible
     check_boundary capture_publication::answer_recheck::tests::schema_71_recheck_preserves_receipts_and_permanent_study_holds
     check_boundary capture_publication::tests::next_work_reads_the_finding_without_catalog_access
     check_boundary capture_publication::tests::saved_longer_mate_outweighs_material_in_both_submission_orders

@@ -351,7 +351,7 @@ fn record_retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> 
 
 pub(crate) enum PreparedMaterial {
     Committed(String),
-    CaptureAnswerRecheck(Option<Vec<String>>),
+    CaptureAnswerRecheck(answer_recheck::RecheckDecision),
     CaptureAnswers(Vec<String>),
     MateTakesPrecedence,
     HangingPieceTakesPrecedence,
@@ -491,6 +491,11 @@ pub(crate) fn prepare_submission(
     let Evidence::Evaluated { engine, lines, .. } = evidence else {
         return Err(InvalidEvidence(anyhow::anyhow!("No complete tactic evaluation")).into());
     };
+    if answer_recheck::reports_mate(db, &work.game, work.ply)? {
+        tactic_qualification::qualify(&board, &candidate.roots, evidence)
+            .map_err(InvalidEvidence)?;
+        return Ok(None);
+    }
     let (decision, capture_answers) = if work.kind == FindingKind::Capture {
         tactic_qualification::qualify_capture(&board, &candidate.roots, &candidate.played, evidence)
             .map_err(InvalidEvidence)?
@@ -767,10 +772,10 @@ fn publish(
         return Ok(result);
     }
     if candidate.capture_answer_recheck {
-        let Some(PreparedMaterial::CaptureAnswerRecheck(answers)) = prepared else {
+        let Some(PreparedMaterial::CaptureAnswerRecheck(decision)) = prepared else {
             return Err(StaleWork.into());
         };
-        return answer_recheck::apply(tx, &candidate, evidence, answers.as_deref(), admit);
+        return answer_recheck::apply(tx, &candidate, evidence, decision, admit);
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
@@ -786,6 +791,7 @@ fn publish(
     let learner_mate = matches!(prepared, Some(PreparedMaterial::MateTakesPrecedence));
     let mate_precedence = !held
         && (learner_mate
+            || answer_recheck::reports_mate(tx, &work.game, work.ply)?
             || (work.kind == FindingKind::Capture && fork_reports_mate(tx, &work.game, work.ply)?)
             || saved_opposite_mate(
                 tx,
@@ -1365,6 +1371,11 @@ fn settle_capture_material_audit(
     let Some(card) = game_mates::audit_card(tx, game, ply)? else {
         return Ok(());
     };
+    if answer_recheck::reports_mate(tx, game, ply)? {
+        settle_fork_mate_prerequisite(tx, game, ply, false)?;
+        game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
+        return Ok(());
+    }
     let board = checked_position(&card.fen, &card.position, &card.played)?;
     let finding =
         |kind| addressed_material_finding(tx, kind, game, ply, &card.fen, &card.played, &board);

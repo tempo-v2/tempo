@@ -136,7 +136,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [session, setSession] = useState(fresh);
   const [activeDataset, setActiveDataset] = useState(null);
   const [staleSources, setStaleSources] = useState({});
-  const [promotionTarget, setPromotionTarget] = useState(null);
   const [arrowMeasure, setArrowMeasure] = useState("stockfish");
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
@@ -271,8 +270,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         <ChessBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
           legal={ply < MAX_PLIES ? legalMoves : []} shapes={arrows}
           lastMove={ply ? [history[ply - 1].from, history[ply - 1].to] : undefined}
-          onMove={enter} onRejectedMove={() => sounds.play("illegal")} promotionTarget={promotionTarget} />
-        <div ref={setPromotionTarget} />
+          onMove={enter} onRejectedMove={() => sounds.play("illegal")} />
         {analysis && <MoveArrowControl measure={measure} onMeasure={setArrowMeasure} enabled={session.sources} />}
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input value={notation} placeholder="e4 or Nf3" maxLength={12}
