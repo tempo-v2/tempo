@@ -31,6 +31,9 @@ insufficient.
   in green and named in chess notation. A completed single answer or tactic
   demonstrates the answer. A continuing opening guides its correction with
   `Play <move>` and **Play shown move** on the same board.
+- A published missed-capture lesson can accept more than one move for the
+  same material win. Feedback lists all issued answers and demonstrates one.
+  Any optional engine preference is displayed separately from the assessment.
 - `ExerciseFeedback` owns result status and answer notation; `moveShapes` owns
   the answer arrow and destination ring. `answerPresentation` demonstrates an
   issued answer without submitting another move.

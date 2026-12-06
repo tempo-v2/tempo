@@ -104,10 +104,12 @@ pub enum SubmitReply {
 pub enum Verdict {
     Kept,
     Narrowed,
+    Revised,
     Published,
     Equivalent,
     BestOutsideCandidates,
     PlayedBest,
+    MatePrecedence,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
