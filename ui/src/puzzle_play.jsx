@@ -295,15 +295,15 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
   // A solved route can end with an opponent reply. Keep that final board while
   // identifying the learner's accepted answer in the shared feedback.
   const displayedIndex = finished ? cursor ?? (failed ? answerIndex : view.step - 1) : null;
-  const annotations = useMoveGlyphs("puzzle", view.dataset, view.play, displayedIndex,
-    finished && !blocked && !holdContinuation);
+  const showAnnotations = finished && !blocked && !holdContinuation;
+  const annotations = useMoveGlyphs("puzzle", view.dataset, view.play, displayedIndex, showAnnotations);
   const submittedGlyphs = remainingSubmittedGlyphs(annotations,
     failed && view.step === 0 && displayedIndex === 0 ? tacticFeedback : null);
   const reviewMove = cursor === null ? null : play(position(view.solution, cursor), view.solution.moves[cursor]);
   const shownGame = cursor === null ? (failed ? presentation.game : new Chess(view.fen)) : position(view.solution, cursor + 1);
   const shownMove = reviewMove ? [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
   const board = <ChessBoard game={shownGame} orientation={view.color}
-    badges={finished && !holdContinuation ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
+    badges={showAnnotations ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
     legal={view.legal} identity={`${scope}/${view.dataset}/${view.play}/${view.step}`}
     lastMove={shownMove} shapes={cursor === null ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
     onRejectedMove={() => sounds.play("illegal")}

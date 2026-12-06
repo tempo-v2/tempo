@@ -188,6 +188,7 @@ test("mounted puzzle shows checkmate on the disclosed board without waiting for 
     requestAnimationFrame: () => 1, cancelAnimationFrame: () => {} });
   const root = createRoot(document.querySelector("main"));
   const requests = [];
+  const delayed = Promise.withResolvers();
   const fen = "7k/8/5KQ1/8/8/8/8/8 w - - 0 1";
   const legal = new Chess(fen).moves({ verbose: true }).map(move => move.lan);
   const blind = {
@@ -196,25 +197,51 @@ test("mounted puzzle shows checkmate on the disclosed board without waiting for 
   };
   try {
     const { PuzzleBoard, payoffDescription } = await loadExport("src/puzzle_play.jsx");
-    t.mock.method(globalThis, "fetch", async path => {
-      requests.push(String(path));
-      return new Response("null", { headers: { "content-type": "application/json" } });
+    t.mock.method(globalThis, "fetch", async (path, { signal }) => {
+      assert.equal(path, "/api/move-glyphs/puzzle/19?dataset=glyphs&step=0");
+      requests.push(signal);
+      if (requests.length === 1) await delayed.promise;
+      return Response.json({ move: ["only_move"], played: ["white_better"] });
     });
     const sounds = { cancel() {}, play() {} };
-    const render = view => act(async () => root.render(createElement(PuzzleBoard, { view, sounds, scope: "study" })));
+    const render = (view, blocked = false) => act(async () =>
+      root.render(createElement(PuzzleBoard, { view, blocked, sounds, scope: "study" })));
+    const checkmate = () => document.querySelector('.tempo-board-surface img[alt="Checkmate"]');
     await render(blind);
-    assert.equal(document.querySelector('img[alt="Checkmate"]'), null);
+    assert.equal(checkmate(), null);
     assert.deepEqual(requests, []);
+
     const game = new Chess(fen);
     game.move("Qg7#");
     const solution = { fen, moves: ["g6g7"] };
-    await render({ ...blind, fen: game.fen(), legal: [], step: 1, last_move: "g6g7", payoff: true,
-      result: { rating: "Good" }, solution });
-    assert.ok(document.querySelector('.tempo-board-surface img[alt="Checkmate"]'));
+    const settled = { ...blind, fen: game.fen(), legal: [], step: 1, last_move: "g6g7", payoff: true,
+      result: { rating: "Good" }, solution };
+    await render(settled, true);
+    assert.ok(!checkmate(), "an invalidated puzzle cannot draw a local mate badge");
+    assert.deepEqual(requests, []);
+
+    await render(settled);
+    assert.ok(checkmate(), "a valid mate displays while the optional read is pending");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].aborted, false);
     assert.doesNotMatch(document.body.textContent, /gives checkmate/);
     assert.equal(payoffDescription(solution).payoff, null);
-    assert.equal(requests.length, 1);
+
+    await render(settled, true);
+    assert.ok(requests[0].aborted);
+    assert.equal(checkmate(), null);
+    await act(async () => delayed.resolve());
+    assert.equal(document.querySelector('[alt="Only move"]'), null);
+    assert.equal(document.querySelector('p.feedback [alt="White is better"]'), null);
+    assert.equal(requests.length, 1, "a blocked puzzle cannot start a replacement read");
+
+    await render(settled);
+    assert.ok(checkmate());
+    assert.ok(document.querySelector('[alt="Only move"]'));
+    assert.ok(document.querySelector('p.feedback [alt="White is better"]'));
+    assert.equal(requests.length, 2);
   } finally {
+    delayed.resolve();
     await act(async () => root.unmount());
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"]) delete globalThis[key];
   }
