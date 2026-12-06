@@ -130,7 +130,7 @@ mod tests {
             anyhow::bail!("expected a new archived game");
         };
         let dataset = db::dataset(&writer)?;
-        let check = |repertoire: &str, known_basis: Option<String>, allow_routes| -> Result<Value> {
+        let check = |repertoire: &str, known_basis: Option<String>, allow_routes: bool| -> Result<Value> {
             let mut reader = Database::read(&path)?;
             reader.authorizer(Some(move |context: AuthContext<'_>| match context.action {
                 AuthAction::Read {
