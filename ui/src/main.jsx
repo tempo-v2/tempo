@@ -71,6 +71,14 @@ function App({ privateAccess }) {
   const openingStudyCommand = useRef(null);
   const openingStudyDelivery = useRef(null);
 
+  function chooseOpeningStudy(opening) {
+    openingStudyCommand.current = null;
+    setOpeningStudy(opening);
+    setOpeningStudyMode(null);
+    setOpeningStudyError(null);
+    setPage("Opening study");
+  }
+
   async function startOpeningIntroductions() {
     if (!openingStudy || openingStudyDelivery.current) return;
     const { dataset, repertoire, color, line } = openingStudy;
@@ -272,7 +280,7 @@ function App({ privateAccess }) {
           playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />
         : <section>
           <h1>{openingStudy.name}</h1>
-          <button onClick={() => setPage("Openings")} disabled={openingStudyMode === "starting"}>Back to Library</button>
+          <button onClick={() => setPage("Openings")} disabled={openingStudyMode === "starting"}>Back to Openings</button>
           {openingStudyError && <p role="alert">{openingStudyError}</p>}
           <div className="controls">
             <button disabled={openingStudyMode === "starting"} onClick={() => setOpeningStudyMode("recall")}>Recall learned moves</button>
@@ -310,18 +318,12 @@ function App({ privateAccess }) {
       }}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Browse" && <OpeningBrowser
         sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
-        readParkedDraft={readParkedDraft} />}
+        readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy} />}
       {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
-        onStudyOpening={opening => {
-          openingStudyCommand.current = null;
-          setOpeningStudy(opening);
-          setOpeningStudyMode(null);
-          setOpeningStudyError(null);
-          setPage("Opening study");
-        }}
+        onStudyOpening={chooseOpeningStudy}
         onContinuationDraft={isContinuationDraft(draft) ? parkDraft : undefined}
         onDiscardContinuation={expected => updateParkedContinuation(expected, () => null)}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}
