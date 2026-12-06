@@ -4,7 +4,9 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 71;
+pub(crate) const SCHEMA: i32 = 72;
+pub(crate) const STUDY_SUMMARY_BUCKET: &str =
+    "ALTER TABLE attempts ADD COLUMN summary_bucket TEXT;";
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
 const OPENING_PATTERNS: &str = include_str!("opening_patterns.sql");
 const OPENING_STUDY_PLAY: &str = include_str!("opening_study_play.sql");
@@ -165,6 +167,7 @@ impl Database {
     /// The predecessor treated all fixture tactics as ordinary daily work.
     #[cfg(test)]
     pub(crate) fn add_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(STUDY_SUMMARY_BUCKET)?;
         db.execute_batch(
             "ALTER TABLE prepared_queue ADD COLUMN tactic_source TEXT;
              ALTER TABLE prepared_queue ADD COLUMN tactic_hold_until TEXT;
@@ -183,7 +186,8 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(
-            "DROP INDEX prepared_immediate_tactic;
+            "ALTER TABLE attempts DROP COLUMN summary_bucket;
+             DROP INDEX prepared_immediate_tactic;
              DROP INDEX prepared_immediate_game;
              DROP TABLE game_puzzle_day;
              ALTER TABLE prepared_queue DROP COLUMN game_played_day;
@@ -356,6 +360,9 @@ impl Database {
             db.execute_batch(include_str!("game_puzzle_recency.sql"))?;
         }
         if version >= 71 {
+            db.execute_batch(STUDY_SUMMARY_BUCKET)?;
+        }
+        if version >= 72 {
             db.execute_batch(include_str!("opening_study_branches.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -585,6 +592,9 @@ impl Database {
             if version < 70 {
                 upgrade_game_puzzle_recency(&tx)?;
             }
+            if version < 71 {
+                tx.execute_batch(STUDY_SUMMARY_BUCKET)?;
+            }
             tx.execute_batch(include_str!("opening_study_branches.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -691,6 +701,7 @@ impl Database {
         upgrade_fork_capture_precedence(&tx)?;
         tx.execute_batch(include_str!("immediate_tactics.sql"))?;
         upgrade_game_puzzle_recency(&tx)?;
+        tx.execute_batch(STUDY_SUMMARY_BUCKET)?;
         tx.execute_batch(include_str!("opening_study_branches.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;

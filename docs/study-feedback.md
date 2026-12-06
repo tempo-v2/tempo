@@ -52,6 +52,30 @@ insufficient.
   Leave when the accepted result is still available. Study exit or dataset
   invalidation dismisses it. Display adds zero reads, commands or durable state.
 
+## Current card in the queue summary
+
+The Study heading underlines New, Reviews, or Captured or game puzzles due
+for the issued scheduled card. Queue classifies its addressed lease through
+the same schedule and personal-puzzle facts as the summary: a Learning
+schedule means Reviews, an unscheduled personal puzzle contributes to
+immediate puzzles, and other unscheduled work contributes to New. Retry
+placement and plan state have no display authority.
+
+The application reads at most one lease and its keyed Queue projection when
+issuing an attempt. Study saves the display category with that attempt in
+the existing insert. Study reads the optional scalar by scheduled attempt ID
+when projecting a view. Opening lead-ins, corrections and feedback share the
+scheduled attempt's category until issuance of the next scheduled target.
+Tactic Answer, puzzle Move, exact replay and counts require no new reads or
+writes for the indicator. The
+category has no authority over grading, progression or preparation. A failed
+category lookup omits the underline while issuance and acceptance continue.
+
+Schema 71 adds a nullable attempt field without rewriting retained rows or
+receipts. For a missing value, an unplayable opening or an absent matching
+count, the heading shows no underline. The browser displays this field from
+its current validated card and existing counts without a new query.
+
 ## Lichess analysis
 
 Local desktop Study shows **Analyze on Lichess** for a visible, accepted tactic

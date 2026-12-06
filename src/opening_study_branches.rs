@@ -441,7 +441,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("branches.sqlite");
             let mut db = if preseason {
-                db::Database::predecessor(&path, 70)?
+                db::Database::predecessor(&path, 71)?
             } else {
                 db::Database::init(&path)?
             };

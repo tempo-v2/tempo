@@ -410,26 +410,53 @@ fn covered(db: &Connection, exercise: &Exercise, index: usize, day: &str) -> Res
     )?)
 }
 
-fn insert_attempt(db: &Connection, content: &Content) -> Result<i64> {
+#[derive(Clone, Copy)]
+pub(crate) struct Issuance {
+    pub work: i64,
+    pub summary_bucket: Option<crate::study_summary::SummaryBucket>,
+}
+
+fn insert_attempt(
+    db: &Connection,
+    content: &Content,
+    summary_bucket: Option<crate::study_summary::SummaryBucket>,
+) -> Result<i64> {
     db.execute(
-        "INSERT INTO attempts(card_id,issued_answers) VALUES(?1,?2)",
-        (&content.card, serde_json::to_string(&content.answers)?),
+        "INSERT INTO attempts(card_id,issued_answers,summary_bucket) VALUES(?1,?2,?3)",
+        (
+            &content.card,
+            serde_json::to_string(&content.answers)?,
+            summary_bucket.map(crate::study_summary::SummaryBucket::as_str),
+        ),
     )?;
     Ok(db.last_insert_rowid())
 }
 
 #[cfg(test)]
 pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review> {
-    start_pass(db, card, work, now, None)
+    start_pass(
+        db,
+        card,
+        Issuance {
+            work,
+            summary_bucket: None,
+        },
+        now,
+        None,
+    )
 }
 
 pub(crate) fn start_pass(
     db: &Connection,
     card: &str,
-    work: i64,
+    issued: Issuance,
     now: i64,
     pass: Option<PassContent>,
 ) -> Result<Review> {
+    let Issuance {
+        work,
+        summary_bucket,
+    } = issued;
     ensure!(
         !db.is_autocommit(),
         "Opening start requires the application transaction"
@@ -461,6 +488,7 @@ pub(crate) fn start_pass(
             .flatten()
             .find(|content| content.card == card)
             .ok_or(ContextUnavailable)?,
+        summary_bucket,
     )?;
     db.execute(
         "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,issued_repertoire_label)
@@ -604,6 +632,7 @@ fn project(db: &Connection, run: Run, arrival: Option<chess::Route>) -> Result<R
         kind: "opening".into(),
         editable: true,
         study_day: run.day,
+        summary_bucket: crate::study_summary_store::read(db, run.attempt),
         // The opening board uses the separately bounded repertoire label.
         title: String::new(),
         color: run.exercise.color,
@@ -1013,7 +1042,7 @@ pub fn apply(
     input: Command,
     now: i64,
     assess: fn(&Connection, Assessment, i64) -> Result<()>,
-    next_work: Option<Option<i64>>,
+    next_work: Option<Option<Issuance>>,
 ) -> Result<Applied> {
     ensure!(
         !db.is_autocommit(),
@@ -1040,7 +1069,7 @@ pub fn apply(
         || run.day == day
             && next < run.exercise.steps.len()
             && content_current(db, &run, next)?
-            && next_work != Some(None);
+            && !matches!(next_work, Some(None));
     if !valid {
         run.state.changed();
         run.assessment = None;
@@ -1049,12 +1078,16 @@ pub fn apply(
             run.settled = true;
         }
     } else {
-        if let Some(Some(work)) = next_work {
+        if let Some(Some(Issuance {
+            work,
+            summary_bucket,
+        })) = next_work
+        {
             let content = run.exercise.content[next]
                 .as_ref()
                 .ok_or(Conflict::Attempt)?;
             run.work = work;
-            run.attempt = insert_attempt(db, content)?;
+            run.attempt = insert_attempt(db, content, summary_bucket)?;
             run.target.clone_from(&content.card);
             remember_pass_target(db, run.id, run.state.revision + 1, content)?;
             run.settled = false;
@@ -1097,7 +1130,7 @@ pub fn apply(
             let attempt = if step.target {
                 run.attempt
             } else {
-                insert_attempt(db, content)?
+                insert_attempt(db, content, None)?
             };
             let answer_action = match &action {
                 Action::Play { movement, .. } => AnswerAction::Play(movement.clone()),

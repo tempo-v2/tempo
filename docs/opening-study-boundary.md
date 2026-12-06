@@ -74,7 +74,7 @@ assessment, coverage, obligation, lease completion or additional allowance.
 A correct retry receives the usual Good for scheduled review or exact coverage
 for recall. Another miss or Reveal follows the usual Again path.
 
-Schema 71 adds disposable Catalog projection tables. Changes to authored route,
+Schema 72 adds disposable Catalog projection tables. Changes to authored route,
 reply or variant revisions invalidate the current index. A coalesced Catalog
 worker runs after startup and checks for changes at five-second intervals. It
 uses one worker slot, zero read lock wait, a 60-second look-up, preparation and

@@ -68,6 +68,8 @@ mod scanner;
 mod study;
 mod study_card_actions;
 mod study_store;
+mod study_summary;
+mod study_summary_store;
 mod tactic_audit;
 mod tactic_capture;
 mod tactic_import;
