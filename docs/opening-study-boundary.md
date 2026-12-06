@@ -214,7 +214,8 @@ exact receipts before route validation.
 
 The same canonical source supplies Games opening review, Opening Patterns,
 Coverage, Library replay and draft conflict witnesses. An unavailable witness
-preserves the identified saved and proposed moves. The schema-74 migration
-replaces the four published views without rewriting route, Study or Learning
-rows. The original payload remains available to the stopped historical identity
+preserves the identified saved and proposed moves. The schema-75 migration
+replaces the four published views and invalidates the derived opening preparation
+basis and current prepared order through the existing clock. It preserves route,
+Study and Learning rows. The original payload remains available to the stopped historical identity
 migration.

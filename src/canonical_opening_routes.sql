@@ -45,3 +45,8 @@ SELECT o.id,o.repertoire_id,o.name,o.color,o.canonical_route AS route,o.start_at
 FROM published_opening_payloads o
 LEFT JOIN opening_catalog_head h ON (h.repertoire,h.color)=(o.repertoire_id,o.color)
 LEFT JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,o.id);
+
+-- Rebuild opening readiness and forecasts from the new publication contract.
+-- The existing study_order_clock trigger fences any current order revision.
+-- Committed work, issued passes, Learning and receipts remain unchanged.
+UPDATE daily_clock SET openings=openings+1,authoring=authoring+1 WHERE singleton=1;

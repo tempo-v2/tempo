@@ -1925,7 +1925,8 @@ mod tests {
     #[test]
     fn retained_opening_order_uses_only_published_route_availability() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut db = Database::init(&root.path().join("retained-order.sqlite3"))?;
+        let path = root.path().join("retained-order.sqlite3");
+        let mut db = Database::predecessor(&path, 74)?;
         let now = Utc::now().timestamp();
         let key = day_at(now)?;
         save_test_opening(&db, "Fixture", "e2e4")?;
@@ -1944,12 +1945,28 @@ mod tests {
         };
         assert_eq!(read_order(&db)?, (false, 1, 1));
 
-        // Keep the prepared commitments and underlying route intact.
+        // Model a retained order already published before Catalog made
+        // canonical availability authoritative for all consumers.
+        db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+        let tactic_version = day(&db, &key)?.unwrap().tactics;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        let retained_day = day(&db, &key)?.unwrap();
+        assert!(!retained_day.openings_ready(&clock(&db)?));
+        assert_eq!(retained_day.tactics, tactic_version);
+        assert!(matches!(queue_store::select(&db, now), Err(error) if error.is::<Preparing>()));
+
+        // A publication substitution holds the underlying canonical value fixed
+        // and leaves only the published route unavailable.
+        db.execute(
+            "UPDATE openings SET canonical_route=route WHERE canonical_route IS NULL",
+            [],
+        )?;
         db.execute_batch(
             "CREATE TEMP VIEW active_opening_routes AS
              SELECT id,repertoire_id,color,NULL AS route,start_at
-             FROM main.active_opening_routes;
-             UPDATE study_order_state SET basis=NULL,revision=revision+1;",
+             FROM main.active_opening_routes;",
         )?;
         order::prepare_test(&mut db, now)?;
         assert_eq!(read_order(&db)?, (true, 0, 1));

@@ -432,9 +432,11 @@ pub(crate) fn conflict(
         let Some(encoded) = row.get::<_, Option<String>>(1)? else {
             continue;
         };
-        let route: chess::Route = serde_json::from_str(&encoded)?;
+        let Ok(route) = serde_json::from_str::<chess::Route>(&encoded) else {
+            continue;
+        };
         let mut index_of_move = None;
-        chess::visit_route(&route, |index, board, movement| {
+        let visited = chess::visit_route(&route, |index, board, movement| {
             ensure!(!stopped(), Unavailable);
             if index >= start_at
                 && chess::uci(movement) == saved
@@ -443,7 +445,11 @@ pub(crate) fn conflict(
                 index_of_move.get_or_insert(index);
             }
             Ok(())
-        })?;
+        });
+        if visited.is_err() {
+            ensure!(!stopped(), Unavailable);
+            continue;
+        }
         if let Some(ply) = index_of_move {
             let name = tx
                 .query_row(
@@ -583,14 +589,16 @@ mod tests {
             now_covered["books"][0]["lines"][0]["name"],
             "Caro-Kann after Nf6"
         );
-        writer.execute(
-            "UPDATE openings SET canonical_route=NULL WHERE id=?1",
-            [line],
-        )?;
-        let missing_witness = conflict_lookup()?;
-        assert_eq!(missing_witness["saved"], "f1b5");
-        assert_eq!(missing_witness["proposed"], "c2c4");
-        assert!(missing_witness["witness"].is_null());
+        for route in [None, Some(r#"{"fen":"invalid","moves":["e2e4"]}"#)] {
+            writer.execute(
+                "UPDATE openings SET canonical_route=?2 WHERE id=?1",
+                (line, route),
+            )?;
+            let missing_witness = conflict_lookup()?;
+            assert_eq!(missing_witness["saved"], "f1b5");
+            assert_eq!(missing_witness["proposed"], "c2c4");
+            assert!(missing_witness["witness"].is_null());
+        }
         Ok(())
     }
 }

@@ -49,6 +49,7 @@ case "${1:-develop}" in
     check_boundary jobs::tests::mate_maintenance_leaves_a_ready_window_at_saturated_tactic_allowance
     check_boundary jobs::tests::mate_maintenance_can_advance_while_opening_projection_stays_unavailable
     check_boundary opening_browser::tests::published_path_and_conflict_use_only_addressed_openings
+    check_boundary opening_edit::tests::shared_reply_locates_one_current_authored_route
     check_boundary explorer_provider::tests::credential_is_private_and_exposes_only_connection_status
     check_boundary explorer_provider::tests::credential_profiles_and_reserved_paths_cannot_alias
     check_boundary explorer_provider::tests::credentials_require_observed_profile_and_active_dataset
@@ -88,6 +89,8 @@ case "${1:-develop}" in
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary opening_study_branches::tests::repertoire_branch_proof_through_study_and_receipts
     check_boundary review::tests::evans_gambit_introductions_share_the_saved_prefix_and_continuation
+    check_boundary review::tests::schema_74_fences_prepared_order_and_resumes_issued_pass
+    check_boundary review::tests::study_recovers_a_pass_that_references_an_already_consumed_retry
     check_boundary review::tests::italian_reviews_and_introduction_share_one_authored_pass
     check_boundary review::tests::same_day_opening_success_keeps_tomorrow_obligation_until_a_later_day
     check_boundary review::tests::schema_70_retained_study_attempt_resumes_without_a_summary_bucket

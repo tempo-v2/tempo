@@ -122,11 +122,14 @@ pub(crate) fn locate(tx: &Connection, input: Locate) -> Result<Located> {
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(1)?,
                 row.get::<_, usize>(2)?,
             ))
         },
     )?;
+    let Some(route) = route else {
+        return Ok(Located::Unavailable);
+    };
     let route: chess::Route = serde_json::from_str(&route)?;
     ensure!(
         route.moves.len() <= chess::MAX_PLIES,
@@ -206,7 +209,7 @@ impl Edit {
         let command = self.command_id("saved-line-route-edit-v2")?;
         let (repertoire, name, color, route, start_at) = db
             .query_row(
-                "SELECT repertoire_id,name,color,route,start_at FROM saved_opening_versions WHERE id=?1",
+                "SELECT repertoire_id,name,color,route,start_at FROM saved_opening_versions WHERE id=?1 AND route IS NOT NULL",
                 [&self.line_id],
                 |row| {
                     Ok((
@@ -417,8 +420,8 @@ mod tests {
         let Located::Editable { id, ply, .. } = locate(
             &mut db,
             Locate {
-                dataset,
-                card,
+                dataset: dataset.clone(),
+                card: card.clone(),
                 version: None,
             },
         )?
@@ -427,6 +430,13 @@ mod tests {
         };
         assert_eq!(id, root.min(sibling));
         assert_eq!(ply, 0);
+        db.execute("UPDATE openings SET canonical_route=NULL WHERE id=?1", [&id])?;
+        let writes = db.total_changes();
+        assert!(matches!(
+            locate(&db, Locate { dataset, card, version: None })?,
+            Located::Unavailable
+        ));
+        assert_eq!(db.total_changes(), writes);
         Ok(())
     }
 

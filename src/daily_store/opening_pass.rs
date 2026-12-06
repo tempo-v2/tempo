@@ -306,6 +306,11 @@ fn prepare_scope(
                 if *learned {
                     introduced.insert(card);
                 }
+                // When this entry reaches the head, earlier entries have
+                // already been issued. Their captured work cannot be reused.
+                if ranks.get(card).is_some_and(|rank| *rank < index) {
+                    continue;
+                }
                 if let Some(work) = work
                     && (work.member.anchor(anchor)
                         || work.member.pending_after.map_or_else(

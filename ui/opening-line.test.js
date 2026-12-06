@@ -76,7 +76,7 @@ function italianCommands(title, miss, nudge, label) {
   return { initial, steps };
 }
 
-test("mounted Study delivers the same opening commands and effects for every title", { timeout: 30000 }, async t => {
+test("mounted Study delivers the same opening commands and effects for every title", { timeout: 40000 }, async t => {
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";',
@@ -101,7 +101,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
                      (decision && (entry.intent.run !== decision.run || entry.intent.revision !== decision.revision))) return null;
                  return entry;
                };
-               export const savedOpeningLeave = async () => globalThis.openingJournal.leave;
+               export const savedOpeningLeave = async () => {
+                 if (globalThis.openingJournal.invalidate) globalThis.openingJournal.invalidate();
+                 return globalThis.openingJournal.leave;
+               };
                export const saveOpeningAction = entry => globalThis.openingJournal.save(entry);
                export const resolveOpeningAction = intent => globalThis.openingJournal.resolve(intent);
                export const hasPendingOpeningLeave = async () => !!globalThis.openingJournal.pending;
@@ -116,12 +119,14 @@ test("mounted Study delivers the same opening commands and effects for every tit
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
+  window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
-    openingJournal: null,
+    openingJournal: null, sessionStorage: { getItem: () => null },
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
@@ -138,8 +143,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
     assert.ok(button(name) && !button(name).disabled, name);
     button(name).dispatchEvent(new window.Event("click", { bubbles: true }));
   }
-  async function until(predicate, label) {
-    for (let tick = 0; tick < 180 && !predicate(); tick += 1) {
+  async function until(predicate, label, ticks = 180) {
+    for (let tick = 0; tick < ticks && !predicate(); tick += 1) {
       await act(() => new Promise(resolve => setTimeout(resolve, 10)));
     }
     assert.ok(predicate(), label);
@@ -358,6 +363,96 @@ test("mounted Study delivers the same opening commands and effects for every tit
         await act(async () => root.unmount());
         http.mock.restore();
       }
+    }
+    const module = { exports: {} };
+    new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+    const { Study, Notifications } = module.exports;
+    globalThis.openingJournal = { pending: null, leave: null };
+    const chess = new Chess();
+    const accepted = {
+      dataset, attempt: 19, kind: "tactic", activity_mode: "single_answer", color: "white",
+      fen: chess.fen(), legal: chess.moves({ verbose: true }).map(move => move.lan),
+      result: { rating: "Good", answers: ["e2e4"], display_move: "e2e4" }, title: "Completed tactic",
+    };
+    let deliveries = 0;
+    let deferFirstNext = null;
+    let exerciseExpiry = false;
+    let replacement = false;
+    const http = t.mock.method(globalThis, "fetch", async (path, options) => {
+      switch (new URL(path, "http://tempo.test").pathname) {
+        case "/api/study": return Response.json(replacement
+          ? { ...accepted, dataset: "replacement", attempt: 21, result: null }
+          : accepted);
+        case "/api/study/counts":
+          return Response.json({ dataset, day, reviews: 1, new: 0, preparing: deliveries < 5 });
+        case "/api/study/card-notes": return Response.json(null);
+        case "/api/study/notes/19/address": return Response.json({ game: "game", ply: 1 });
+        case "/api/study/notes/19": return Response.json({ game: "game", ply: 1, revision: 0, text: "" });
+        case "/api/study/next":
+          assert.deepEqual(JSON.parse(options.body), { dataset, after: accepted.attempt });
+          deliveries += 1;
+          if (exerciseExpiry && deliveries === 1) await deferFirstNext.promise;
+          if (deliveries < (exerciseExpiry ? 2 : 5)) {
+            return Response.json({ code: "study_preparing", error: "Preparing Study" }, { status: 503 });
+          }
+          return Response.json({ ...accepted, attempt: 20, result: null, title: "Next tactic" });
+        default: assert.fail("Unexpected Study request " + path);
+      }
+    });
+    const root = createRoot(document.querySelector("main"));
+    try {
+      const sounds = { play() {}, cancel() {} };
+      await act(async () => root.render(createElement(Notifications, null, createElement(Study, { sounds }))));
+      await until(() => deliveries === 4, "all three quick retries reached the preparing queue", 500);
+      assert.match(document.querySelector("main").textContent, /Good/);
+      await act(async () => click("Add note"));
+      await act(() => new Promise(resolve => setTimeout(resolve, 2100)));
+      assert.equal(deliveries, 4, "Next stays paused while the position note covers Study");
+      await act(async () => click("Close"));
+      await until(() => button("Reveal answer") && !document.querySelector("main").textContent.includes("Completed tactic"),
+        "Study continues automatically after the quick retries", 300);
+      assert.equal(deliveries, 5);
+
+      deliveries = 0;
+      exerciseExpiry = true;
+      deferFirstNext = Promise.withResolvers();
+      const renderExpiry = overlayOpen => root.render(createElement(Notifications, null,
+        createElement(Study, { key: "expiry", sounds, overlayOpen })));
+      await act(async () => renderExpiry(false));
+      await until(() => deliveries === 1, "first automatic Next is in flight");
+      await act(async () => renderExpiry(true));
+      let now = performance.now();
+      const clock = t.mock.method(performance, "now", () => now);
+      try {
+        await act(async () => deferFirstNext.resolve());
+        await until(() => button("Retry next card"), "Preparing response arrives under the overlay");
+        now += 61_000;
+        await act(async () => renderExpiry(false));
+        await act(() => new Promise(resolve => setTimeout(resolve, 400)));
+        assert.equal(deliveries, 1, "uncovering cannot start a new automatic retry window");
+        await act(async () => click("Retry next card"));
+        assert.equal(deliveries, 2, "manual Next still works after the deadline");
+      } finally {
+        clock.mock.restore();
+      }
+
+      deliveries = 0;
+      exerciseExpiry = false;
+      await act(async () => root.render(createElement(Notifications, null,
+        createElement(Study, { key: "dataset-change", sounds }))));
+      await until(() => deliveries === 1 && button("Retry next card"), "old dataset is preparing");
+      globalThis.openingJournal.invalidate = () => {
+        delete globalThis.openingJournal.invalidate;
+        replacement = true;
+        throw Object.assign(new Error("The dataset changed"), { code: "stale_dataset" });
+      };
+      await act(async () => window.dispatchEvent(new window.Event("focus")));
+      await until(() => button("Reveal answer"), "command recovery refreshes Study on dataset change");
+      await act(() => new Promise(resolve => setTimeout(resolve, 400)));
+      assert.equal(deliveries, 1, "the old Next is retired when its dataset is invalidated");
+    } finally {
+      await act(async () => root.unmount());
+      http.mock.restore();
     }
   } finally {
     for (const [key, value] of Object.entries(previous)) {

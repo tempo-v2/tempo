@@ -100,7 +100,7 @@ fn opening_page(
             r.get(2)?,
             r.get(3)?,
             r.get(4)?,
-            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(5)?,
             r.get(6)?,
             r.get(7)?,
             r.get(8)?,
@@ -126,7 +126,7 @@ fn opening_page(
             repertoire_example,
             name,
             color,
-            route: serde_json::from_str(&route)?,
+            route: serde_json::from_str(&route.ok_or(crate::optional_read::Unavailable)?)?,
             start_at,
         })
     })
@@ -557,7 +557,11 @@ pub fn reply_contexts_until(
             break;
         }
         checked += 1;
-        let route: Route = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let Some(route) = row.get::<_, Option<String>>(0)? else {
+            found.limited = true;
+            continue;
+        };
+        let route: Route = serde_json::from_str(&route)?;
         let start_at: usize = row.get(1)?;
         let Some(remaining) = moves_left.checked_sub(route.moves.len()) else {
             found.limited = true;

@@ -346,7 +346,13 @@ fn next_with_source(
     };
     let selected = match source {
         Some(source) => queue_store::select_tactic(&tx, now, source)?,
-        None => queue_store::select(&tx, now)?,
+        None => match queue_store::select(&tx, now) {
+            Err(error) if error.is::<queue_store::RejectedPublishedHead>() => {
+                tx.commit()?;
+                return Err(Preparing.into());
+            }
+            result => result?,
+        },
     };
     let view = match selected {
         Some(target) if target.kind == "opening" => {
@@ -2022,6 +2028,7 @@ mod tests {
         PoisonedContext,
         PendingTail,
         SavedContinuation,
+        Schema73,
     }
 
     #[derive(Clone, Copy)]
@@ -2241,7 +2248,7 @@ mod tests {
         use serde_json::json;
         let fixture = tempfile::tempdir()?;
         let path = fixture.path().join("grouped-study-route.sqlite3");
-        let mut db = db::Database::predecessor(&path, 73)?;
+        let mut db = db::Database::predecessor(&path, 74)?;
         let now = Utc::now().timestamp();
         prepare_evans(&mut db, now, EvansPrefix::Exact)?;
         let first = evans_next(&mut db, now)?;
@@ -2369,6 +2376,124 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn study_recovers_a_pass_that_references_an_already_consumed_retry() -> Result<()> {
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("stale-pass.sqlite3"))?;
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Two retries".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('tactic','tactic','Tactic','white',?1,'tactic',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        let now = Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards WHERE kind='opening'",
+            (now - 172800, now + 86400),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        db.execute(
+            "UPDATE prepared_queue SET tactic_source='captured' WHERE card_id='tactic'",
+            [],
+        )?;
+        daily_store::prepare_test_day(&mut db, now)?;
+        db.execute(
+            "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+             SELECT p.card_id,p.kind,p.availability_version,0,
+                    CASE c.answers WHEN json_array('e2e4') THEN ?1-1 ELSE ?1 END,NULL
+             FROM prepared_queue p JOIN cards c ON c.id=p.card_id WHERE p.kind='opening'",
+            [now],
+        )?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        let day = daily_store::day_at(now)?;
+        let mut legacy: Value = serde_json::from_str(
+            &daily_store::order::head(&db, &day)?
+                .unwrap()
+                .opening_pass
+                .unwrap(),
+        )?;
+        legacy["members"][1]["pending_after"] = json!(2);
+        db.execute(
+            "UPDATE queue_pending SET available_after=2 WHERE accepted_at=?1",
+            [now],
+        )?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        let tail: Option<String> = db.query_row(
+            "SELECT e.opening_pass FROM study_order_state s JOIN study_order_entry e
+               ON e.generation=s.head AND e.ordinal=2",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(
+            tail.is_none(),
+            "the pass must exclude the earlier reserved retry"
+        );
+        // Model a retained order produced by the old grouping rule.
+        db.execute(
+            "UPDATE study_order_entry SET opening_pass=?1
+             WHERE generation=(SELECT head FROM study_order_state) AND ordinal=2",
+            [serde_json::to_string(&legacy)?],
+        )?;
+        let opening = evans_next(&mut db, now)?;
+        let completed = opening_command_at(
+            &mut db,
+            evans_command(&opening, json!({"kind":"play","movement":"e2e4"}))?,
+            now,
+        )?;
+        assert_eq!(completed["view"]["opening"]["phase"], "complete");
+        opening_command_at(
+            &mut db,
+            evans_command(&completed["view"], json!({"kind":"leave"}))?,
+            now,
+        )?;
+        let tactic = evans_next(&mut db, now)?;
+        let answer_intent = || AnswerIntentV1 {
+            dataset: tactic["dataset"].as_str().unwrap().into(),
+            attempt: tactic["attempt"].as_i64().unwrap(),
+            action: AnswerAction::Play("e2e4".into()),
+        };
+        answer(&mut db, answer_intent())?;
+        let next_input = || Next {
+            dataset: Some(answer_intent().dataset),
+            after: Some(answer_intent().attempt),
+        };
+        let before = db.total_changes();
+        assert!(
+            matches!(next_at(&mut db, next_input(), now), Err(error) if error.is::<Preparing>())
+        );
+        assert_eq!(
+            db.total_changes() - before,
+            1,
+            "only the dirty marker commits"
+        );
+        let before = db.total_changes();
+        answer(&mut db, answer_intent())?;
+        assert_eq!(
+            db.total_changes(),
+            before,
+            "receipt replay never applies effects"
+        );
+        daily_store::order::prepare_test(&mut db, now)?;
+        let next = serde_json::to_value(next_at(&mut db, next_input(), now)?)?;
+        assert_eq!(next["activity_mode"], "opening_line");
+        Ok(())
+    }
+
+    #[test]
+    fn schema_74_fences_prepared_order_and_resumes_issued_pass() -> Result<()> {
+        italian_pass("c2c3", false, ItalianFixture::Schema73)
     }
 
     #[test]
@@ -2817,8 +2942,27 @@ mod tests {
                 let reply = act(&mut db, &view, action.clone())?;
                 assert_eq!(reply["summary_bucket"], bucket);
                 if movement == "c2c3" {
+                    if fixture == ItalianFixture::Schema73 {
+                        db.pragma_update(None, "user_version", 73)?;
+                        db.execute("UPDATE study_order_state SET basis=revision", [])?;
+                    }
                     drop(db);
+                    if fixture == ItalianFixture::Schema73 {
+                        db::Database::migrate_games(&path)?;
+                    }
                     db = db::Database::init(&path)?;
+                    if fixture == ItalianFixture::Schema73 {
+                        assert!(db.query_row(
+                            "SELECT basis IS NULL AND captured_revision IS NULL FROM study_order_state",
+                            [],
+                            |row| row.get::<_, bool>(0),
+                        )?);
+                        let resumed = open(&mut db)?;
+                        for key in ["run", "revision", "phase", "assessment"] {
+                            assert_eq!(resumed["opening"][key], reply["opening"][key], "{key}");
+                        }
+                        assert_eq!(resumed["fen"], reply["fen"]);
+                    }
                 }
                 if role == "scheduled" || role == "teach" {
                     assert_eq!(reply["opening"]["feedback"]["rating"], "Good");

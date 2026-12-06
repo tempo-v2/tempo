@@ -27,6 +27,8 @@ import { GameTacticComparison, useGameTacticFeedback } from "./game_tactic_feedb
 import { PositionNote, checkStudyNoteAddress } from "./position_note.jsx";
 
 const preparationRetryDelays = [300, 900, 1800];
+const nextPreparationRetryMs = 2000;
+const nextPreparationLimitMs = 60000;
 const recoveryPage = 8;
 const openingConfirmationMs = 5000;
 
@@ -330,7 +332,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const [submitted, setSubmitted] = useState(null);
   const waiting = useRef(false);
   const retry = useRef(null);
-  const preparationRetries = useRef({ identity: null, count: 0 });
+  const preparationRetries = useRef({ identity: null, count: 0, deadline: 0 });
   const nextButton = useRef(null);
   const currentRead = useRef(null);
   async function loadCurrent() {
@@ -370,23 +372,33 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     }
     finally { waiting.current = false; setPending(false); }
   }
-  const retryPreparation = useEffectEvent(() => { void run(retry.current); });
+  const retryPreparation = useEffectEvent(op => { void run(op); });
   const preparingNext = error?.studyNext && error.code === "study_preparing";
   const preparationIdentity = preparingNext && JSON.stringify(error.studyNext);
   useEffect(() => {
-    if (!preparationIdentity || pending || overlayOpen) return;
-    if (preparationRetries.current.identity !== preparationIdentity) {
-      preparationRetries.current = { identity: preparationIdentity, count: 0 };
+    if (!preparationIdentity) {
+      preparationRetries.current.identity = null;
+      return;
     }
+    if (preparationRetries.current.identity !== preparationIdentity) {
+      preparationRetries.current = {
+        identity: preparationIdentity, count: 0, deadline: performance.now() + nextPreparationLimitMs,
+      };
+    }
+    const dataset = error.studyNext.dataset;
+    const op = retry.current;
+    if (pending || studyCovered || staleDataset || dataset !== recoveryDataset || !op) return;
     let timer;
     function schedule() {
       clearTimeout(timer);
-      const delay = preparationRetryDelays[preparationRetries.current.count];
-      if (document.hidden || delay === undefined) return;
+      const { count, deadline } = preparationRetries.current;
+      const delay = preparationRetryDelays[count] ?? nextPreparationRetryMs;
+      if (document.hidden || performance.now() + delay > deadline) return;
       timer = setTimeout(() => {
-        if (document.hidden || covered.current || waiting.current) return;
+        if (document.hidden || covered.current || waiting.current || performance.now() > deadline ||
+            retry.current !== op || !hasCurrentDataset(dataset)) return;
         preparationRetries.current.count += 1;
-        retryPreparation();
+        retryPreparation(op);
       }, delay);
     }
     schedule();
@@ -395,7 +407,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [error, preparationIdentity, pending, overlayOpen]);
+  }, [error, preparationIdentity, pending, studyCovered, staleDataset, recoveryDataset]);
   function dismissStudyNotice() {
     if (noticeId.current === null) return;
     dismiss(noticeId.current);
@@ -871,8 +883,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   useEffect(() => { void run(resumeStudy); }, []);
   const refreshStaleDataset = useEffectEvent(() => { void run(resumeStudy); });
   useEffect(() => {
-    if (staleDataset?.autoRefresh && !pending && !error) refreshStaleDataset();
-  }, [staleDataset, pending, error]);
+    if (staleDataset?.autoRefresh && !pending && (!error || preparingNext)) refreshStaleDataset();
+  }, [staleDataset, pending, error, preparingNext]);
   const correctSingle = card?.result?.rating === "Good";
   useSuccessContinuation(correctSingle ? attemptKey : null, pending || studyCovered || Boolean(error || staleDataset),
     () => next(card.attempt));
