@@ -204,6 +204,8 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
             &answers,
             label,
         )?;
+        let day = crate::games::archived_source_day(tx, game)?;
+        catalog::publish_game_puzzle_day(tx, &id, day)?;
         tx.execute(
             "INSERT INTO game_mate_cards(position_id,card,distance) VALUES (?1,?2,?3)",
             params![finding.position, id, finding.proof.distance],

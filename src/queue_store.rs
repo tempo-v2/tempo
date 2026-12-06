@@ -829,8 +829,9 @@ fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
             "NULL",
             ",CASE WHEN c.tactic_captured=1 THEN 'captured'
                    WHEN c.source_game_id IS NOT NULL AND c.source_ply IS NOT NULL THEN 'games' END,
-             CASE WHEN h.card IS NOT NULL THEN coalesce(h.until_day,'~') END,c.game_played_day",
-            "LEFT JOIN study_card_holds h ON h.card=c.id",
+             CASE WHEN h.card IS NOT NULL THEN coalesce(h.until_day,'~') END,g.played_day",
+            "LEFT JOIN study_card_holds h ON h.card=c.id
+             LEFT JOIN game_puzzle_day g ON g.card=c.id",
         ),
         _ => return Ok(()),
     };
@@ -1046,6 +1047,8 @@ mod tests {
             "UPDATE cards SET source_game_id='archive-address',source_ply=5 WHERE id='game'",
             [],
         )?;
+        let day = crate::games::archived_source_day(&db, "archive-address")?;
+        crate::catalog::publish_game_puzzle_day(&db, "game", day)?;
         prepare(&mut db, now)?;
 
         let measure = |db: &mut Connection, source, other_source, expected, expected_writes| {

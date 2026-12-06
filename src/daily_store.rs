@@ -3373,6 +3373,7 @@ mod tests {
             "UPDATE cards SET source_game_id='held',source_ply=0 WHERE id='held-game'",
             [],
         )?;
+        catalog::publish_game_puzzle_day(&db, "held-game", Some(key.parse()?))?;
         while !queue_store::seed_batch(&mut db)? {}
         prepare_test_day(&mut db, now)?;
 
@@ -3433,6 +3434,8 @@ mod tests {
                 [],
                 |row| row.get::<_, String>(0),
             )?;
+            let day = crate::games::archived_source_day(&tx, "game-occurrence")?;
+            catalog::publish_game_puzzle_day(&tx, &id, day)?;
             tx.commit()?;
             id
         };
@@ -3735,6 +3738,7 @@ mod tests {
                 "UPDATE cards SET source_game_id=?1,source_ply=0 WHERE id=?1",
                 [card],
             )?;
+            catalog::publish_game_puzzle_day(&db, card, Some(day_at(now)?.parse()?))?;
         }
         while !queue_store::seed_batch(&mut db)? {}
         prepare_test_day(&mut db, now)?;
@@ -3806,6 +3810,7 @@ mod tests {
             ("b-unknown", None, None),
             ("c-future", Some(tomorrow.as_str()), None),
             ("d-invalid", Some("2026.02.30"), None),
+            ("d-mixed", Some(&key.replacen('-', ".", 1)), None),
             ("e-boundary", Some(first.as_str()), None),
             ("f-old-review", Some(expired.as_str()), Some(now - 2)),
             ("g-recent-review", Some(key.as_str()), Some(now - 1)),
@@ -3847,7 +3852,7 @@ mod tests {
         db.flush_prepared_statement_cache();
         db.authorizer(Some(|event: AuthContext<'_>| match event.action {
             AuthAction::Read {
-                table_name: "games" | "game_puzzle_chronology",
+                table_name: "games" | "game_puzzle_day",
                 ..
             } => Authorization::Deny,
             _ => Authorization::Allow,
@@ -3873,6 +3878,8 @@ mod tests {
             "UPDATE games SET occurrence='[null,null,null]' WHERE id='e-boundary'",
             [],
         )?;
+        let corrected = crate::games::archived_source_day(&db, "e-boundary")?;
+        catalog::publish_game_puzzle_day(&db, "e-boundary", corrected)?;
         let answer = || AnswerIntentV1 {
             dataset: dataset.clone(),
             attempt: boundary.attempt,
@@ -3916,6 +3923,9 @@ mod tests {
             "UPDATE games SET played_on=replace(?1,'-','.') WHERE id='f-old-review'",
             [&key],
         )?;
+        let corrected = crate::games::archived_source_day(&db, "f-old-review")?;
+        catalog::publish_game_puzzle_day(&db, "f-old-review", corrected)?;
+        assert!(counts(&db, now)?.unwrap()["preparing"].as_bool().unwrap());
         prepare_test_day(&mut db, now)?;
         verify_counts(&db, 0, 1)?;
         assert_eq!(

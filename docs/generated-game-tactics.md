@@ -207,8 +207,9 @@ eligibility. Active attempts and accepted retry obligations retain their
 identity and recovery path. Older game puzzles and their history stay saved
 and can be opened from the puzzle library.
 
-Games supplies the archived date through the Catalog publication and Store
-projection. Queue uses the projected date and its local Study day for
+Games supplies the archived date when Catalog publishes or republishes a
+puzzle. An archive import alone does not rebuild puzzle eligibility. Store
+projects the published date with the puzzle. Queue uses the projected date and its local Study day for
 membership. Daily counts and order use the same window, and a changed date
 fences a staged or published order. Daily Next uses the prepared head and
 the existing addressed issuance path. Explicit Game backlog selection probes

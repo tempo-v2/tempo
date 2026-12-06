@@ -838,6 +838,10 @@ fn publish(
             }
         }
     };
+    if matches!(outcome, "published" | "narrowed") {
+        let day = games::archived_source_day(tx, &work.game)?;
+        catalog::publish_game_puzzle_day(tx, &card, day)?;
+    }
     let encoded = serde_json::to_string(evidence)?;
     if work.kind == FindingKind::Capture {
         tx.execute(

@@ -424,16 +424,20 @@ pub fn miss_origin(db: &Connection, id: &str) -> Result<MissOrigin> {
 
 /// Read the archived source date for cue refresh.
 pub fn archived_source_day(db: &Connection, id: &str) -> Result<Option<NaiveDate>> {
-    let (played_on, utc, date): (Option<String>, Option<String>, Option<String>) = db.query_row(
-        "SELECT substr(played_on,1,64),json_extract(occurrence,'$[0]'),
-                json_extract(occurrence,'$[2]') FROM games WHERE id=?1",
+    let chronology = db.query_row(
+        "SELECT substr(played_on,1,64), CASE WHEN json_valid(occurrence) THEN json_extract(occurrence,'$[0]') END,
+                CASE WHEN json_valid(occurrence) THEN json_extract(occurrence,'$[2]') END
+         FROM games WHERE id=?1",
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    Ok(match utc.or(date) {
-        Some(day) => day.parse().ok(),
-        None => archived_display_date(played_on.as_deref()),
-    })
+        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
+                  row.get::<_, Option<String>>(2)?)),
+    ).optional()?;
+    Ok(
+        chronology.and_then(|(played_on, utc, date)| match utc.or(date) {
+            Some(day) => day.parse().ok(),
+            None => archived_display_date(played_on.as_deref()),
+        }),
+    )
 }
 
 #[cfg(test)]

@@ -380,6 +380,8 @@ mod tests {
                 source: Some(("recorded-game", 0, "d2d4")),
             })?,
         )?;
+        let day = crate::games::archived_source_day(&db, "recorded-game")?;
+        crate::catalog::publish_game_puzzle_day(&db, &game_card, day)?;
         db.execute(
             "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<160)
              INSERT INTO cards(id,kind,title,color,fen,position_id,answers,source_game_id,source_ply)
