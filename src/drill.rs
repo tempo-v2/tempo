@@ -112,6 +112,7 @@ struct StartRequest {
     repertoire_id: Option<String>,
     repertoire_ids: Option<Vec<String>>,
     line: Option<String>,
+    dataset: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +144,7 @@ struct Start {
     scope: Scope,
     color: String,
     line: Option<String>,
+    dataset: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -201,6 +203,7 @@ struct Session {
     root: Option<route::Root>,
     preparing: Option<Search>,
     prefix: Vec<String>,
+    exact_reply: Option<String>,
     board: Chess,
     view: View,
     last_action: Option<Action>,
@@ -282,8 +285,14 @@ struct Read<'a> {
     db: &'a Connection,
 }
 impl Read<'_> {
-    fn current(&self, root: &route::Root) -> Result<bool> {
-        route::current(self.db, &root.repertoire, root)
+    fn current(&self, session: &Session, root: &route::Root) -> Result<bool> {
+        if !route::current(self.db, &root.repertoire, root)? {
+            return Ok(false);
+        }
+        match &session.exact_reply {
+            Some(version) => route::current_reply(self.db, root, &session.board, version),
+            None => Ok(true),
+        }
     }
     fn moves(&self, root: &route::Root, prefix: &[String]) -> Result<Vec<route::Move>> {
         route::moves(self.db, &root.repertoire, root, prefix)
@@ -344,6 +353,7 @@ impl Session {
             root: None,
             preparing: None,
             prefix: Vec::new(),
+            exact_reply: None,
             view: View {
                 incarnation: format!("{:032x}", rand::random::<u128>()),
                 session_id: id,
@@ -473,12 +483,19 @@ impl Session {
     }
     fn offer(&mut self, read: &Read<'_>) -> Result<()> {
         let mut playable = false;
+        self.exact_reply = None;
         if let Some(root) = &self.root {
             let next = read.moves(root, &self.prefix)?;
             if !next.is_empty() {
-                if chess::color_name(self.board.turn()) != self.source.color {
+                let i = if chess::color_name(self.board.turn()) != self.source.color {
                     let i = read.choose(root, &self.prefix, &next)?;
                     self.advance(&next[i].uci)?;
+                    i
+                } else {
+                    0
+                };
+                if self.source.line.is_some() {
+                    self.exact_reply = Some(next[i].answer_version.clone());
                 }
                 playable = true;
             }
@@ -502,7 +519,9 @@ impl Session {
         let replay = self.last_action.as_ref() == Some(&action) && self.last_revision == Some(rev);
         ensure!(replay || rev == self.view.revision, Conflict::Revision);
         let current = match &self.root {
-            Some(root) if replay || !matches!(action, Action::Filter(_)) => read.current(root)?,
+            Some(root) if replay || !matches!(action, Action::Filter(_)) => {
+                read.current(self, root)?
+            }
             _ => false,
         };
         if (current || self.root.is_none()) && replay {
@@ -510,7 +529,7 @@ impl Session {
         }
         self.view.playback = None;
         if let Action::Filter(scope) = &action {
-            ensure!(self.source.line.is_none(), Conflict::Revision);
+            ensure!(self.source.dataset.is_none(), Conflict::Revision);
             self.source.scope = scope.clone();
             self.reset(read, None, false)?;
         } else if action == Action::Continue && self.preparing.is_some() {
@@ -606,10 +625,13 @@ async fn start(
     if input
         .line
         .as_ref()
-        .is_some_and(|line| ids.len() != 1 || line.is_empty() || line.len() > 128)
+        .is_some_and(|line| input.dataset.is_none() || line.is_empty() || line.len() > 128)
+        || input.dataset.as_ref().is_some_and(|dataset| {
+            dataset.is_empty() || dataset.len() > 64 || ids.len() != 1 || ids[0].len() > 128
+        })
     {
         return Err(ApiError(anyhow::anyhow!(
-            "Send an addressed line and one repertoire"
+            "Selected recall requires a dataset and one repertoire"
         )));
     }
     let source = Start {
@@ -617,6 +639,7 @@ async fn start(
         color: input.color,
         scope: Scope::new(ids).map_err(ApiError)?,
         line: input.line,
+        dataset: input.dataset,
     };
     let slot = service.slot(&source.session_id, true).map_err(ApiError)?;
     admission
@@ -626,6 +649,9 @@ async fn start(
             move |db, stopped| {
                 let mut saved = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
                 let tx = db.transaction()?;
+                if let Some(expected) = &source.dataset {
+                    crate::db::check_dataset(&tx, expected)?;
+                }
                 let read = Read {
                     draw: rand::random,
                     db: &tx,
@@ -634,11 +660,12 @@ async fn start(
                     ensure!(
                         existing.initial_scope == source.scope
                             && existing.source.color == source.color
-                            && existing.source.line == source.line,
+                            && existing.source.line == source.line
+                            && existing.source.dataset == source.dataset,
                         Conflict::Revision
                     );
                     if let Some(root) = &existing.root {
-                        if !read.current(root)? {
+                        if !read.current(existing, root)? {
                             let mut next = existing.clone();
                             next.reset(&read, Some(root.repertoire.clone()), false)?;
                             next.view.revision += 1;
@@ -677,6 +704,9 @@ async fn run(
                 );
                 let mut next = saved.clone();
                 let tx = db.transaction()?;
+                if let Some(expected) = &next.source.dataset {
+                    crate::db::check_dataset(&tx, expected)?;
+                }
                 let read = Read {
                     draw: rand::random,
                     db: &tx,
@@ -758,26 +788,37 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("selected-line.sqlite3");
         let conn = crate::db::Database::init(&database)?;
-        let book = catalog::save_opening(
+        fn save(
+            db: &Connection,
+            name: &str,
+            repertoire: Option<&str>,
+            moves: [&str; 7],
+        ) -> Result<String> {
+            catalog::save_opening(
+                db,
+                &serde_json::from_value(json!({
+                    "name":name, "color":"white", "route":{"fen":"", "moves":moves}
+                }))?,
+                repertoire,
+            )
+        }
+        let book = save(
             &conn,
-            &serde_json::from_value(json!({
-                "name":"Other line","color":"white","route":{"fen":"",
-                    "moves":["e2e4","e7e5","g1f3","b8c6","f1c4","g8f6","d2d3"]}
-            }))?,
+            "Other line",
             None,
+            ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3"],
         )?;
-        let line = catalog::save_opening(
+        let line = save(
             &conn,
-            &serde_json::from_value(json!({
-                "name":"Giuoco Piano","color":"white","route":{"fen":"",
-                    "moves":["e2e4","e7e5","g1f3","b8c6","f1c4","f8c5","c2c3"]}
-            }))?,
+            "Giuoco Piano",
             Some(&book),
+            ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3"],
         )?;
         conn.execute(
             "INSERT INTO learning SELECT id,1,1,1,2 FROM active_cards WHERE kind='opening'",
             [],
         )?;
+        let dataset = crate::db::dataset(&conn)?;
         let writer = crate::writer::Writer::start(conn, None)?;
         let app = Arc::new(crate::Runtime::new(database.clone(), writer.clone(), None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -802,36 +843,73 @@ mod tests {
                         .send()
                         .await?;
                     if reply.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE || attempt == 9 {
-                        return Ok::<Value, anyhow::Error>(reply.error_for_status()?.json().await?);
+                        return Ok::<_, anyhow::Error>(reply);
                     }
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
                 unreachable!()
             }
         };
-        let run = async {
-            let mut view = post(
-                "start",
+        let response = |command, body| async move {
+            Ok::<_, anyhow::Error>(
+                post(command, body)
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+            )
+        };
+        let play = |view: &Value, uci| {
+            response(
+                "move",
                 json!({
-                    "session_id":"f0000000000000000000000000000000","color":"white",
-                    "repertoire_ids":[book],"line":line
+                    "session_id":view["session_id"],"incarnation":view["incarnation"],
+                    "revision":view["revision"],"uci":uci
                 }),
             )
-            .await?;
-            for (ply, expected) in [
-                ("e2e4", "e7e5"),
-                ("g1f3", "b8c6"),
-                ("f1c4", "f8c5"),
-                ("c2c3", "c2c3"),
-            ] {
-                view = post(
-                    "move",
-                    json!({
-                        "session_id":view["session_id"],"incarnation":view["incarnation"],
-                        "revision":view["revision"],"uci":ply
-                    }),
-                )
-                .await?;
+        };
+        let selection = json!({
+            "session_id":"f0000000000000000000000000000000","color":"white",
+            "repertoire_ids":[book],"line":line,"dataset":dataset
+        });
+        let mut unbound = selection.clone();
+        unbound.as_object_mut().unwrap().remove("dataset");
+        let run = async {
+            assert_eq!(post("start", unbound).await?.status(), reqwest::StatusCode::BAD_REQUEST);
+            for line in [Value::Null, json!(line)] {
+                let mut stale = selection.clone();
+                stale["line"] = line;
+                stale["dataset"] = json!("other-profile");
+                let result = post("start", stale).await?;
+                assert_eq!(result.status(), reqwest::StatusCode::CONFLICT);
+                assert_eq!(result.json::<Value>().await?["code"], "stale_dataset");
+            }
+            let mut repertoire = selection.clone();
+            repertoire["session_id"] = json!("a0000000000000000000000000000000");
+            repertoire.as_object_mut().unwrap().remove("line");
+            let scoped = response("start", repertoire.clone()).await?;
+            assert_eq!(scoped["status"], "playing");
+            assert_eq!(response("start", repertoire).await?, scoped);
+            assert_eq!(post("filter", json!({
+                "session_id":scoped["session_id"], "incarnation":scoped["incarnation"],
+                "revision":scoped["revision"], "repertoire_ids":[]
+            })).await?.status(), reqwest::StatusCode::CONFLICT);
+
+            let mut view = response("start", selection.clone()).await?;
+            view = play(&view, "e2e4").await?;
+            assert_eq!(view["last_move"], "e7e5");
+            let book_for_save = book.clone();
+            writer.foreground(move |db| {
+                let tx = db.transaction()?;
+                save(&tx, "New sibling", Some(&book_for_save), ["e2e4","c7c5","g1f3","d7d6","d2d4","c5d4","f3d4"])?;
+                tx.commit()?;
+                Ok(())
+            }).await?;
+            view = play(&view, "g1f3").await?;
+            assert_eq!(view["last_move"], "b8c6");
+            assert_eq!(response("start", selection.clone()).await?, view);
+            for (ply, expected) in [("f1c4", "f8c5"), ("c2c3", "c2c3")] {
+                view = play(&view, ply).await?;
                 assert_eq!(view["last_move"], expected);
             }
             assert_eq!(view["status"], "complete");
@@ -844,6 +922,49 @@ mod tests {
             let attempts: i64 =
                 read.query_row("SELECT count(*) FROM attempts", [], |r| r.get(0))?;
             assert_eq!((changed, attempts), (0, 0));
+
+            let cursor = |view: &Value| json!({
+                "session_id":view["session_id"], "incarnation":view["incarnation"],
+                "revision":view["revision"]
+            });
+            view = response("restart", cursor(&view)).await?;
+            view = play(&view, "e2e4").await?;
+            writer.foreground(|db| {
+                db.execute("UPDATE metadata SET dataset='other-profile'", [])?;
+                Ok(())
+            }).await?;
+            let move_result = post("move", json!({
+                "session_id":view["session_id"], "incarnation":view["incarnation"],
+                "revision":view["revision"], "uci":"g1f3"
+            })).await?;
+            assert_eq!(move_result.status(), reqwest::StatusCode::CONFLICT);
+            assert_eq!(move_result.json::<Value>().await?["code"], "stale_dataset");
+            assert_eq!(post("start", selection.clone()).await?.status(), reqwest::StatusCode::CONFLICT);
+
+            let restore_dataset = dataset.clone();
+            let current_position = chess::position_id(&chess::position(view["fen"].as_str().unwrap())?);
+            writer.foreground(move |db| {
+                let tx = db.transaction()?;
+                tx.execute("UPDATE metadata SET dataset=?1", [&restore_dataset])?;
+                let card = tx.query_row(
+                    "SELECT id FROM active_opening_position WHERE (repertoire_id,color,position_id)=(?1,'white',?2)",
+                    (&book, current_position),
+                    |row| row.get::<_, String>(0),
+                )?;
+                // Withdraw the issued reply while the exact path and its prefix remain published.
+                crate::opening_catalog::retire_reply(&tx, &card)?;
+                tx.commit()?;
+                Ok(())
+            }).await?;
+            view = play(&view, "g1f3").await?;
+            assert_eq!(view["status"], "reset");
+            assert_eq!(view["playback"]["moves"], json!([]));
+
+            writer.foreground(move |db| crate::opening_catalog::archive_line(db, &line)).await?;
+            view = play(&view, "e2e4").await?;
+            assert_eq!(view["status"], "empty");
+            assert!(view["legal_moves"].as_array().unwrap().is_empty());
+
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -991,6 +1112,12 @@ mod tests {
                 .await?.error_for_status()?.json().await?).await?;
             let hint: Value = post("reveal", cursor(&view)).await?.error_for_status()?.json().await?;
             assert_eq!(hint["revealed_uci"], "d2d4");
+            let recovered = wait(post("start", json!({
+                "session_id":"30000000000000000000000000000000","color":"white",
+                "repertoire_ids":[london]
+            })).await?.error_for_status()?.json().await?).await?;
+            let hint: Value = post("reveal", cursor(&recovered)).await?.error_for_status()?.json().await?;
+            assert_eq!(hint["revealed_uci"], "d2d4");
             let current = crate::db::Database::read(&path)?
                 .query_row("SELECT count(*) FROM learning", [], |row| row.get::<_, u64>(0))?;
             assert_eq!(current, before);
@@ -1061,6 +1188,7 @@ mod tests {
             session_id: "test".into(),
             scope: Scope::new(vec![])?,
             line: None,
+            dataset: None,
             color: "white".into(),
         };
         let mut s = Session::new(&read, src, "test".into())?;
@@ -1139,6 +1267,7 @@ mod tests {
                         color: "white".into(),
                         scope: Scope::new(vec![rep.clone()])?,
                         line: None,
+                        dataset: None,
                         session_id: "test".into(),
                     };
                     let mut session = Session::new(&read, start, "test".into())?;
@@ -1211,6 +1340,7 @@ mod tests {
         let start = Start {
             scope: Scope::new(vec![repertoire.clone()])?,
             line: None,
+            dataset: None,
             color: "white".into(),
             session_id: "test".into(),
         };
