@@ -384,6 +384,50 @@ fn replacements(db: &Connection, variant: &str) -> Result<Vec<Replacement>> {
     Ok(replacements.into_values().collect())
 }
 
+/// Emit only effective, explicitly published overrides through their exact route prefixes.
+pub(crate) fn visit_study_overrides(
+    db: &Connection,
+    base: &str,
+    color: &str,
+    stopped: &dyn Fn() -> bool,
+    mut visit: impl FnMut(&str, chess::Route, usize) -> Result<()>,
+) -> Result<()> {
+    let mut query = db.prepare(
+        "SELECT id FROM opening_variant WHERE base=?1 AND color=?2 ORDER BY id LIMIT 129",
+    )?;
+    let variants = query
+        .query_map((base, color), |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(variants.len() <= 128, "Opening branch variant limit");
+    for variant in variants {
+        ensure!(!stopped(), "Opening branch preparation expired");
+        let variant_lines = lines(db, &variant)?;
+        let anchors = explicit_replies(color, &variant_lines)?;
+        if anchors.is_empty() {
+            continue;
+        }
+        let Ok(book) = resolve_lines(db, base, color, &variant_lines, &anchors, stopped) else {
+            // A later base edit can make a previously published override unavailable.
+            continue;
+        };
+        for line in variant_lines.into_iter().filter(|line| line.replaces) {
+            let mut route = line.route;
+            let ply = line.start_at;
+            route.moves.truncate(ply + 1);
+            let position = chess::position_id(&chess::board_at(&route, ply)?);
+            if book
+                .replies
+                .get(&position)
+                .is_some_and(|reply| reply.movement == route.moves[ply])
+                && !matches!(book.scope(&route, color), Ok(Scope::Unowned) | Err(_))
+            {
+                visit(&variant, route, ply)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn list_replacements(database: std::path::PathBuf, variant: String) -> crate::ViewResult {
     crate::optional_read::read(
         crate::optional_read::Reader::VariantReplacements,
@@ -685,7 +729,7 @@ mod tests {
         let before = db.total_changes();
         let (line, _) = prepare_line(&db, &base, "white", "ruy", line, &|| false)?;
         insert_line(&db, "ruy", &line)?;
-        assert_eq!(db.total_changes() - before, 2);
+        assert_eq!(db.total_changes() - before, 3); // Line, variant revision, branch dirtiness.
         let book = resolve(&db, &base, "white", "ruy", &|| false)?;
         let fork = canonical("1. e4 e5 2. Nf3 Nc6")?;
         assert_eq!(book.replies[&fork].movement, "f1b5");

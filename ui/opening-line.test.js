@@ -12,7 +12,7 @@ const dataset = "italian";
 const run = 7;
 const day = "2026-12-03";
 
-function italianCommands(title, miss) {
+function italianCommands(title, miss, nudge, label) {
   const chess = new Chess();
   for (const move of ["e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5"]) chess.move(move);
   const beforeReview = chess.fen();
@@ -28,7 +28,7 @@ function italianCommands(title, miss) {
       activity_mode: "opening_line", kind: "opening", result: null, editable: true,
       dataset, attempt: run, color: "white", study_day: day, fen, legal,
       ...(label === undefined ? {} : { title: label }),
-      opening: { run, prompts: 6, repertoire_label: "Italian repertoire",
+      opening: { run, prompts: 6, ...(label ? { repertoire_label: label } : {}),
         assessment: null, feedback: null, ...opening },
     };
   }
@@ -45,6 +45,9 @@ function italianCommands(title, miss) {
 
   const steps = [];
   let revision = 6;
+  if (nudge) steps.push([{ kind: "play", movement: "d2d4" }, card(beforeReview, reviewLegal, {
+    revision: ++revision, index: 3, phase: "prompt", role: "scheduled", repertoire_nudge: true,
+  })]);
   if (miss) steps.push([{ kind: "reveal" }, card(beforeReview, reviewLegal, {
     revision: ++revision, index: 3, phase: "correction", role: null, guide: "c2c3",
     assessment: 21, feedback: { ...reviewFeedback, moves: [] },
@@ -148,7 +151,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
   }
 
   try {
-    for (const miss of [false, true]) {
+    for (const { miss, nudge } of [{}, { miss: true }, { nudge: true }]) {
       let baseline;
       for (const title of [
         () => "Italian opening",
@@ -158,7 +161,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
         const module = { exports: {} };
         new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
         const { Study, Notifications } = module.exports;
-        const { initial, steps } = italianCommands(title, miss);
+        const label = title(6) ? "Italian repertoire" : null;
+        const { initial, steps } = italianCommands(title, miss, nudge, label);
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let lostReviewReceipt;
@@ -191,7 +195,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             case "/api/study": return Response.json(current);
             case "/api/study/counts":
               return Response.json({ dataset, day, reviews: 1, new: 1, preparing: false });
-            case "/api/study/opening-label": return Response.json("Italian repertoire");
+            case "/api/study/opening-label": return Response.json(label);
             case "/api/study/card-notes":
             case "/api/study/game-departure": return Response.json(null);
             case "/api/study/next": {
@@ -209,13 +213,14 @@ test("mounted Study delivers the same opening commands and effects for every tit
                 assert.deepEqual(intent, trace.commands[0], "recover the original unanswered delivery");
                 return Response.json(lostReviewReceipt);
               }
-              const [action, view, effect] = steps[trace.commands.length];
+              const [expected, view, effect] = steps[trace.commands.length];
+              const action = expected.kind === "play" ? { ...expected, repertoire_retry: true } : expected;
               assert.deepEqual(intent, { dataset, run, revision: current.opening.revision, action });
               trace.commands.push(intent);
               if (effect) trace.effects.push(effect);
               current = view;
               const receipt = { ...intent, view };
-              if (miss && action.kind === "reveal") {
+              if ((miss && action.kind === "reveal") || (nudge && view?.opening.repertoire_nudge)) {
                 lostReviewReceipt = receipt;
                 throw new TypeError("Assessment receipt lost after acceptance");
               }
@@ -244,6 +249,18 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.match(document.querySelector("main").textContent, /Marked for review/);
             await act(async () => click("Play shown move"));
           } else {
+            if (nudge) {
+              await move(["ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
+              const reminder = () => document.querySelector("main").textContent.includes(
+                `Try the move for ${label ?? "this repertoire"}.`);
+              await until(() => button("Retry") || reminder(), "uncertain nudge can recover");
+              if (!reminder()) await act(async () => click("Retry"));
+              await until(reminder,
+                "the restored prompt shows a repertoire reminder");
+              assert.equal(button("Play shown move"), undefined);
+              assert.ok(button("Reveal answer"));
+              assert.deepEqual(trace.effects, []);
+            }
             await move(["ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "Enter"]);
           }
           await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
@@ -259,7 +276,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.deepEqual(trace.effects, [[21, miss ? "Again" : "Good"], [22, "Good"]]);
           assert.deepEqual(trace.resolved, trace.commands);
           assert.deepEqual(trace.saved.map(entry => entry.intent), trace.commands);
-          assert.deepEqual(trace.posted, miss ? [trace.commands[0], ...trace.commands] : trace.commands);
+          assert.deepEqual(trace.posted, miss || nudge ? [trace.commands[0], ...trace.commands] : trace.commands);
           const beforeNextRetry = trace.posted.length;
           await act(async () => click("Retry"));
           await until(() => trace.next.length === 2 && !globalThis.openingJournal.leave,

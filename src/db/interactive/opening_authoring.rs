@@ -17,7 +17,7 @@ fn reply_writes(
     Ok(match publication {
         ReplyPublication::New => OPENING_REPLY_WRITES,
         ReplyPublication::Current => 0,
-        ReplyPublication::Restored => 15 + queue_store::cancellation_write_cost(db, card, left)?,
+        ReplyPublication::Restored => 16 + queue_store::cancellation_write_cost(db, card, left)?,
     })
 }
 
@@ -434,6 +434,24 @@ mod tests {
                         table_name: "opening_catalog_head",
                         column_name: "study_label"
                     }
+            ),
+            Some(
+                "opening_study_branches_new_replies"
+                | "opening_study_branches_changed_replies"
+                | "opening_study_branches_new_routes"
+                | "opening_study_branches_changed_routes",
+            ) => matches!(
+                context.action,
+                Read {
+                    table_name: "opening_line_revision" | "coverage_revision",
+                    column_name: "revision",
+                } | Read {
+                    table_name: "opening_study_branch_basis",
+                    column_name: "source",
+                } | Update {
+                    table_name: "opening_study_branch_basis",
+                    column_name: "source",
+                }
             ),
             Some(trigger) => {
                 let tables: &[&str] = match trigger {
