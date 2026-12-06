@@ -36,11 +36,21 @@ test("mounted Opening study settles the original start before starting a differe
     { label: "superseded Study day and revision", rollDay: true, names: ["Line A", "Line B"] },
     { label: "profile replacement and scoped Recall recovery", replace: true, names: ["Old profile line", "New profile line"] },
     { label: "navigation during recovery prevents a fresh start", leave: true, names: ["Line A", "Line B"] },
+    { label: "an external publication refreshes availability at the same queue basis", availability: true,
+      names: ["First line", "Second line"] },
+    { label: "reload restores only the label for the current dataset and request", reload: true,
+      names: ["First line", "Second line"] },
+    { label: "issued Study ignores another dataset's focus when counts fail", foreignFocus: true },
+    { label: "legacy ordinary addition waits for its dataset without blocking a focused addition",
+      legacy: true, names: ["First line", "Second line"] },
   ]) {
     await t.test(scenario.label, async t => {
       const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
       window.matchMedia = () => ({ matches: true });
       const session = new Map();
+      const legacyKey = "tempo.study.add-new";
+      const savedLegacy = { request: "a".repeat(32), dataset: "replacement", day: firstDay, kind: "opening", quantity: 2 };
+      if (scenario.legacy) session.set(legacyKey, JSON.stringify(savedLegacy));
       const storage = values => ({
         getItem: key => values.get(key) ?? null,
         setItem: (key, value) => values.set(key, value),
@@ -66,6 +76,12 @@ test("mounted Opening study settles the original start before starting a differe
       let oldDeliveries = 0;
       let recallDeliveries = 0;
       let failFocusStatus = false;
+      let availability = scenario.availability ? false : true;
+      let availabilityReads = 0;
+      let countsDataset = scenario.foreignFocus ? null : dataset;
+      let statusDataset = scenario.foreignFocus ? "replacement" : null;
+      let contextDataset = null;
+      let activeStudy = scenario.foreignFocus;
       const recovery = Promise.withResolvers();
       let replayHeld = false;
       const trace = [];
@@ -73,8 +89,16 @@ test("mounted Opening study settles the original start before starting a differe
       const additions = [];
       const drills = [];
       const stops = [];
+      const nexts = [];
+      const countsReads = [];
       const unexpected = [];
-      const route = { fen: new Chess().fen(), moves: ["e2e4", "e7e5", "g1f3"] };
+      const chess = new Chess();
+      const route = { fen: chess.fen(), moves: ["e2e4", "e7e5", "g1f3"] };
+      const current = {
+        dataset: "original", attempt: 91, kind: "tactic", activity_mode: "single_answer", color: "white",
+        fen: chess.fen(), legal: chess.moves({ verbose: true }).map(move => move.lan),
+        result: { rating: "Again", answers: ["e2e4"], display_move: "e2e4" },
+      };
       const stale = () => Response.json({ code: "stale_dataset", error: "The Study dataset changed." }, { status: 409 });
       const accept = intent => {
         revision += 1;
@@ -86,11 +110,25 @@ test("mounted Opening study settles the original start before starting a differe
       t.mock.method(globalThis, "fetch", async (path, options) => {
         const url = new URL(path, "http://tempo.test");
         switch (url.pathname) {
-          case "/api/context": return Response.json({ dataset });
+          case "/api/context": return Response.json({ dataset: contextDataset ?? dataset });
           case "/api/settings/opening-playback": return Response.json({ delay_ms: 100 });
-          case "/api/study": return Response.json(null);
-          case "/api/study/counts": return Response.json({ dataset, day, reviews: 0, new: 0, preparing: false });
-          case "/api/study/next": return Response.json(null);
+          case "/api/study": return Response.json(activeStudy ? current : null);
+          case "/api/study/counts": {
+            const fromDataset = scenario.foreignFocus ? countsDataset : dataset;
+            countsReads.push(fromDataset);
+            return fromDataset ? Response.json({ dataset: fromDataset, day, reviews: 0, new: 0, preparing: false })
+              : Response.json({}, { status: 503 });
+          }
+          case "/api/study/card-notes":
+          case "/api/study/tactic-title":
+          case "/api/study/tactic-feedback/91":
+            return Response.json(null);
+          case "/api/study/notes/91/address": return Response.json(null);
+          case "/api/study/next": {
+            nexts.push(JSON.parse(options.body));
+            activeStudy = false;
+            return Response.json(null);
+          }
           case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
           case "/api/openings/repertoires": return Response.json([repertoire]);
           case "/api/openings/repertoires/italian/white/lines":
@@ -103,7 +141,10 @@ test("mounted Opening study settles the original start before starting a differe
               trace.push({ revision, day });
               return failFocusStatus
                 ? Response.json({ code: "view_unavailable" }, { status: 503 })
-                : Response.json({ revision, day, focus });
+                : Response.json({ revision, day, focus: statusDataset ? {
+                  dataset: statusDataset, request: "foreign", day, scope: { ...repertoire, line: null },
+                  paused: false, remaining_slots: 0,
+                } : focus });
             }
             const intent = JSON.parse(options.body);
             if (intent.action === "stop") {
@@ -140,14 +181,16 @@ test("mounted Opening study settles the original start before starting a differe
             failFocusStatus = Boolean(scenario.failStatus);
             return Response.json({ request: intent.request, active: true });
           }
-          case scopePath + "/availability": return scenario.failStatus
-            ? Response.json({ code: "view_unavailable" }, { status: 503 })
-            : Response.json({ request: focus?.request, unseen: true });
+          case scopePath + "/availability":
+            availabilityReads += 1;
+            return scenario.failStatus || availability === null
+              ? Response.json({ code: "view_unavailable" }, { status: 503 })
+              : Response.json({ request: focus?.request, unseen: availability });
           case "/api/study/add-new": {
             const intent = JSON.parse(options.body);
-            assert.equal(intent.opening_focus, focus.request);
+            assert.equal(intent.opening_focus, focus?.request);
             additions.push(intent);
-            focus = { ...focus, remaining_slots: 1 };
+            if (focus) focus = { ...focus, remaining_slots: 1 };
             return Response.json({ status: "added", added: 1 });
           }
           case "/api/drill/start": {
@@ -195,8 +238,45 @@ test("mounted Opening study settles the original start before starting a differe
       new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
       const { App, Notifications } = module.exports;
       const root = createRoot(document.querySelector("#root"));
+      const mount = key => act(async () => root.render(createElement(Notifications, null, createElement(App, { key }))));
+      const focusHeading = () => document.querySelector('[aria-label="Focused opening study"] h2')?.textContent;
+      const addSlot = "Add 1 opening slot for today";
       try {
-        await act(async () => root.render(createElement(Notifications, null, createElement(App, {}))));
+        await mount("app");
+        if (scenario.foreignFocus) {
+          await until(() => button("Next card"), "A's issued result is usable");
+          assert.equal(button("End focused study"), undefined, "B cannot stop focus from A's issued Study");
+          assert.equal(button(addSlot), undefined, "B cannot add slots from A's issued Study");
+          const retryStatus = "Retry focused study status";
+          await until(() => button(retryStatus), "the foreign status can be retried");
+          assert.equal(availabilityReads, 0);
+          assert.deepEqual(trace.filter(item => item.action), []);
+          assert.deepEqual(stops, []);
+          assert.deepEqual(additions, []);
+
+          contextDataset = "replacement";
+          const statusesBefore = trace.length;
+          await click(retryStatus);
+          assert.equal(trace.length, statusesBefore, "a context mismatch fences the dependent status read");
+          assert.equal(button("End focused study"), undefined);
+          assert.equal(button(addSlot), undefined);
+
+          contextDataset = "original";
+          statusDataset = null;
+          countsDataset = "replacement";
+          await act(async () => window.dispatchEvent(new window.Event("focus")));
+          assert.ok(countsReads.includes("replacement"), "the server delivered counts for another dataset");
+          focus = { dataset, request: "current", day, scope: { repertoire: "italian", color: "white", line: "second" },
+            paused: false, remaining_slots: 0 };
+          await click(retryStatus);
+          await until(() => button("End focused study"), "a matching focus appears with stale counts");
+          assert.equal(focusHeading(), "Learning new moves from a saved line");
+          assert.ok(button(addSlot));
+          await click("Next card");
+          assert.deepEqual(nexts, [{ dataset: "original", after: 91 }]);
+          assert.deepEqual(unexpected, []);
+          return;
+        }
         await chooseLine(scenario.names[0]);
         trace.length = 0;
         await click("Learn new moves");
@@ -282,11 +362,50 @@ test("mounted Opening study settles the original start before starting a differe
         ]);
         assert.equal(session.has(journalKey), Boolean(scenario.replace));
         assert.deepEqual(additions, [], "starting a focus never adds a slot");
+        if (scenario.availability) {
+          const fullyLearned = () => document.querySelector("main").textContent.includes("You’ve learned the available moves");
+          await until(fullyLearned, "the server can report that no unseen moves remain");
+          assert.equal(button(addSlot), undefined);
+          const readsBefore = availabilityReads;
+          availability = null;
+          await click("Check again");
+          await until(() => button(addSlot), "failed revalidation restores the optional Add control");
+          assert.ok(availabilityReads > readsBefore);
+          const readsBeforePublication = availabilityReads;
+          availability = true;
+          await click("Check again");
+          await until(() => availabilityReads > readsBeforePublication, "Check again refreshes the unchanged focus");
+          assert.equal(fullyLearned(), false);
+          assert.equal(focus.request, started.request);
+          assert.ok(nexts.every(intent => intent.dataset === dataset && intent.after === null));
+        }
+        if (scenario.reload) {
+          assert.equal(focusHeading(), "Learning new moves from Second line");
+          await mount("reload");
+          await until(() => button("End focused study"), "reloaded Study finds the accepted focus");
+          assert.equal(focusHeading(), "Learning new moves from Second line");
+          focus = { ...focus, request: "another-focus", scope: { ...focus.scope, line: null } };
+          await mount("external-focus");
+          await until(() => button("End focused study"), "reloaded Study finds another selection");
+          assert.equal(focusHeading(), "Learning new moves from a repertoire");
+          assert.deepEqual(additions, []);
+          assert.deepEqual(unexpected, []);
+          return;
+        }
         if (!scenario.replace) {
-          await click("Add 1 opening slot for today");
+          await click(addSlot);
           assert.equal(additions.length, 1);
           assert.deepEqual(additions[0], { request: additions[0].request, dataset, day,
             kind: "opening", quantity: 1, opening_focus: started.request });
+        }
+        if (scenario.legacy) {
+          assert.equal(session.get(legacyKey), JSON.stringify(savedLegacy));
+          dataset = "replacement";
+          focus = null;
+          await mount("legacy-profile");
+          await until(() => additions.length === 2, "the original ordinary addition replays on its own dataset");
+          assert.deepEqual(additions[1], savedLegacy);
+          assert.equal(session.has(legacyKey), false);
         }
         if (scenario.failStatus) {
           await click("End focused study");

@@ -305,6 +305,13 @@ async function readRequiredView(path, signal, availability, consume) {
   }
 }
 
+const openingFocusLabelKey = "tempo.opening-focus-label";
+
+function readOpeningFocusLabel() {
+  try { return JSON.parse(sessionStorage.getItem(openingFocusLabelKey)); }
+  catch { return null; }
+}
+
 export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
   const { notify, dismiss } = useNotifications();
   const [card, setCard] = useState(null);
@@ -330,46 +337,97 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
-  const [counts, invalidateCounts] = useStudyCounts(card?.dataset ?? editedReturn.current, !tacticBacklog);
+  const [counts, invalidateCounts] = useStudyCounts(recoveryDataset, !tacticBacklog);
   const confirmedCounts = counts?.ready;
   const freshCounts = counts?.fresh ? counts.latest : null;
-  const [focus, setFocus] = useState(null);
+  const [observedFocus, setObservedFocus] = useState(null);
+  const focusBasis = useRef(null);
+  const focusContextBasis = useRef(null);
+  const focus = !staleDataset && recoveryDataset && observedFocus?.dataset === recoveryDataset &&
+    (!card || card.dataset === recoveryDataset) ? observedFocus : null;
+  function rememberFocus(value) {
+    focusBasis.current = value;
+    setObservedFocus(value);
+  }
   const [focusStatusFailed, setFocusStatusFailed] = useState(false);
   const [focusStatusAttempt, setFocusStatusAttempt] = useState(0);
   const [focusError, setFocusError] = useState(null);
   const [stoppingFocus, setStoppingFocus] = useState(false);
-  const focusDataset = counts?.latest.dataset;
   const focusDay = counts?.latest.day;
   const focusNewCount = counts?.latest.new;
   useEffect(() => {
-    if (tacticBacklog || studyCovered) return;
+    if (!recoveryDataset || staleDataset || tacticBacklog || studyCovered) return;
     return visibleRead(async signal => {
       try {
+        const context = await readView("context", signal);
+        if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
+        if (context?.dataset !== recoveryDataset) {
+          focusContextBasis.current = null;
+          rememberFocus(null);
+          setFocusStatusFailed(true);
+          return;
+        }
+        focusContextBasis.current = context.dataset;
         const { focus: value } = await readView("study/opening-focus", signal);
-        if (signal.aborted) return;
-        if (!value || !focusDataset || focusDataset === value.dataset) setFocus(value);
+        if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
+        if (value && value.dataset !== recoveryDataset) {
+          rememberFocus(null);
+          setFocusStatusFailed(true);
+          return;
+        }
+        rememberFocus(value);
         setFocusStatusFailed(false);
       } catch {
-        if (!signal.aborted) setFocusStatusFailed(true);
+        if (!signal.aborted && hasCurrentDataset(recoveryDataset)) setFocusStatusFailed(true);
       }
     }, focus?.request ? 5000 : 0, { refreshOnReturn: true });
-  }, [tacticBacklog, studyCovered, focus?.request, focusDataset, focusDay, focusNewCount, card?.attempt, card?.opening?.run, focusStatusAttempt]);
+  }, [recoveryDataset, staleDataset, tacticBacklog, studyCovered, focus?.request, focusDay, focusNewCount,
+    card?.attempt, card?.opening?.run, focusStatusAttempt]);
   const [focusAvailability, setFocusAvailability] = useState(null);
+  const [focusAvailabilityAttempt, setFocusAvailabilityAttempt] = useState(0);
   useEffect(() => {
     if (!focus?.request || studyCovered) return;
-    const request = focus.request;
+    const { dataset, request } = focus;
     return visibleRead(async signal => {
+      let availability = null;
       try {
-        const availability = await readView("study/opening-focus/availability", signal);
-        if (!signal.aborted && availability?.request === request) setFocusAvailability(availability);
-      } catch { /* Keep the focus controls usable when availability is unknown. */ }
-    }, 0, { refreshOnReturn: true });
-  }, [focus?.request, studyCovered, focusNewCount, card?.attempt, card?.opening?.run]);
-  const focusName = focus?.request && focus.request === openingFocusSelection?.focusRequest
-    ? openingFocusSelection.name : null;
-  const scopeUnseen = focusAvailability?.request === focus?.request ? focusAvailability?.unseen : null;
+        const reply = await readView("study/opening-focus/availability", signal);
+        if (reply?.request === request && typeof reply.unseen === "boolean") availability = { ...reply, dataset };
+      } catch { /* Failed optional reads leave availability unknown. */ }
+      if (!signal.aborted && hasCurrentDataset(dataset)) setFocusAvailability(availability);
+    }, 5000, { refreshOnReturn: true });
+  }, [focus?.request, focus?.dataset, studyCovered, focusNewCount, card?.attempt, card?.opening?.run,
+    focusAvailabilityAttempt]);
+  const [savedFocusLabel] = useState(readOpeningFocusLabel);
+  const selectionMatchesFocus = focus?.request && focus.request === openingFocusSelection?.focusRequest &&
+    focus.dataset === openingFocusSelection.dataset;
+  const selectedFocusName = selectionMatchesFocus ? openingFocusSelection.name : null;
+  useEffect(() => {
+    if (typeof selectedFocusName !== "string" || !selectedFocusName) return;
+    try {
+      sessionStorage.setItem(openingFocusLabelKey, JSON.stringify({
+        request: focus.request, dataset: focus.dataset, name: selectedFocusName,
+      }));
+    } catch { /* A display name never gates opening Study. */ }
+  }, [focus?.request, focus?.dataset, selectedFocusName]);
+  const savedLabelMatchesFocus = focus?.request && focus.request === savedFocusLabel?.request &&
+    focus.dataset === savedFocusLabel.dataset && typeof savedFocusLabel.name === "string";
+  const focusName = selectedFocusName ?? (savedLabelMatchesFocus ? savedFocusLabel.name : null);
+  const scopeUnseen = focusAvailability?.request === focus?.request && focusAvailability?.dataset === focus?.dataset
+    ? focusAvailability?.unseen : null;
+  function matchesStudyDataset(dataset) {
+    return Boolean(dataset) && mounted.current && hasCurrentDataset(dataset) &&
+      (!shownCard.current || shownCard.current.dataset === dataset);
+  }
+  function matchesFocus() {
+    return Boolean(focus && matchesStudyDataset(focus.dataset) && focusContextBasis.current === focus.dataset &&
+      focusBasis.current?.request === focus.request && focusBasis.current.dataset === focus.dataset);
+  }
+  function canChangeFocus() {
+    return matchesFocus() && !covered.current;
+  }
   async function stopOpeningFocus() {
-    if (!focus || stoppingFocus) return;
+    if (!canChangeFocus() || stoppingFocus) return;
     setStoppingFocus(true);
     setFocusError(null);
     try {
@@ -378,11 +436,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (receipt?.request !== focus.request || receipt.active !== false) {
         throw new Error("Could not confirm the end of focused study.");
       }
-      setFocus(current => current?.request === focus.request ? null : current);
-      invalidateCounts.current?.();
-      onOpeningFocusStop?.();
+      if (matchesFocus()) {
+        rememberFocus(null);
+        invalidateCounts.current?.();
+        onOpeningFocusStop?.();
+      }
     } catch (problem) {
-      setFocusError(problem.message);
+      if (matchesFocus()) setFocusError(problem.message);
     } finally {
       setStoppingFocus(false);
     }
@@ -504,6 +564,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     if (known?.dataset === dataset && (!autoRefresh || known.autoRefresh)) return;
     const stale = { dataset, autoRefresh };
     staleBasis.current = stale;
+    focusContextBasis.current = null;
+    rememberFocus(null);
+    setFocusAvailability(null);
+    setFocusStatusFailed(false);
     dismissStudyNotice();
     setStaleDataset(stale);
     setLastTactic(null);
@@ -519,6 +583,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     clearStaleDataset();
     dismissStudyNotice();
     recoveryBasis.current = dataset;
+    focusContextBasis.current = null;
+    rememberFocus(null);
+    setFocusAvailability(null);
+    setFocusStatusFailed(false);
     setLastTactic(null);
     setLastTacticNote(null);
     setNoteAddress(null);
@@ -1175,8 +1243,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           <span aria-current={summaryBucket === "reviews" || undefined}>{formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>
           {confirmedCounts.immediate ? <>{" · "}<span aria-current={summaryBucket === "immediate" || undefined}>{formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due</span></> : null}
         </span>}
-        {!focus && !editedReturn.current && <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset}
-          ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
+        {!focus && !editedReturn.current && <StudyAddNew key={recoveryDataset} day={counts?.latest.day} dataset={recoveryDataset}
+          ready={!staleDataset && Boolean(freshCounts)}
+          canSubmit={() => matchesStudyDataset(recoveryDataset) && !covered.current}
+          refreshCounts={invalidateCounts} />}
         {onMarkedCards && <button disabled={pending || overlayOpen || !recoveryDataset}
           onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</button>}
       </div>}
@@ -1196,13 +1266,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {focusStatusFailed && <p role="status">Could not check focused Study.{" "}
       <button onClick={() => setFocusStatusAttempt(attempt => attempt + 1)}>Retry focused study status</button></p>}
     {focus && <section className="study-action" aria-label="Focused opening study">
-      <h2>{focusName ? `Learning new moves from ${focusName}` : "Focused opening study"}</h2>
+      <h2>{focusName ? `Learning new moves from ${focusName}`
+        : focus.scope?.line ? "Learning new moves from a saved line" : "Learning new moves from a repertoire"}</h2>
       {focusError && <p role="alert">{focusError}</p>}
       {focus.paused && <p>New opening moves are paused in Settings.</p>}
       {!focus.paused && !focus.remaining_slots && scopeUnseen !== false &&
         <p>Today’s new-opening allowance is used. Add a slot to continue.</p>}
       <div className="controls">
-        <StudyAddNew day={focus.day} dataset={focus.dataset} ready refreshCounts={invalidateCounts}
+        <StudyAddNew key={focus.dataset} day={focus.day} dataset={focus.dataset} ready canSubmit={canChangeFocus} refreshCounts={invalidateCounts}
           focusRequest={focus.request} needsSlot={!focus.paused && !focus.remaining_slots && scopeUnseen !== false}
           onAdded={count => { if (count > 0 && !shownCard.current) void next(); }} />
         <button onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</button>
@@ -1280,7 +1351,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             : "No study cards are ready now."
           : "Check whether study cards are ready."}</p>
       <div className="controls">
-        <button onClick={() => next()} disabled={pending || Boolean(staleDataset)}>Check again</button>
+        <button onClick={() => {
+          if (focus) setFocusAvailabilityAttempt(attempt => attempt + 1);
+          void next();
+        }} disabled={pending || Boolean(staleDataset)}>Check again</button>
         {onAddOpening && <button onClick={onAddOpening}>Add an opening</button>}
         {onBrowseTactics && <button onClick={onBrowseTactics}>Browse tactics</button>}
         {onCapture && <button onClick={onCapture}>Capture puzzle</button>}

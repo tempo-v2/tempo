@@ -2,33 +2,39 @@ import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { api, readView } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 
-const journalKey = "tempo.study.add-new";
+const legacyJournalKey = "tempo.study.add-new";
+const journalFor = dataset => legacyJournalKey + ":" + dataset;
 const labels = { opening: "opening moves", tactic: "tactics" };
 
-function readPending() {
-  try {
-    const command = JSON.parse(sessionStorage.getItem(journalKey));
-    return /^[0-9a-f]{32}$/.test(command?.request) && Object.hasOwn(labels, command.kind)
-      ? command : null;
-  } catch {
-    return null;
+function readPending(dataset) {
+  if (!dataset) return null;
+  for (const key of [journalFor(dataset), legacyJournalKey]) {
+    try {
+      const saved = sessionStorage.getItem(key);
+      const command = JSON.parse(saved);
+      if (command?.dataset === dataset && /^[0-9a-f]{32}$/.test(command.request) && Object.hasOwn(labels, command.kind)) {
+        return { command, key, saved };
+      }
+    } catch { /* Check the other supported journal key. */ }
   }
+  return null;
 }
 
-export function StudyAddNew({ day, dataset, ready, refreshCounts, focusRequest, needsSlot = false, onAdded }) {
+export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, focusRequest, needsSlot = false, onAdded }) {
   const { notify } = useNotifications();
   const [open, setOpen] = useState(false);
   const [kind, setKind] = useState("opening");
   const [quantity, setQuantity] = useState("5");
-  const [command, setCommand] = useState(readPending);
+  const [entry, setEntry] = useState(() => readPending(dataset));
+  const command = entry?.command;
   const [retry, setRetry] = useState(0);
   const [failed, setFailed] = useState(false);
   const [status, setStatus] = useState("");
-  const current = useRef(command);
+  const current = useRef(entry);
   const reportAdded = useEffectEvent(added => onAdded?.(added));
 
   useEffect(() => {
-    if (!command) return;
+    if (!command || command.dataset !== dataset) return;
     const controller = new AbortController();
     let timer;
     let inFlight = false;
@@ -37,9 +43,11 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts, focusRequest, 
 
     function complete(message = "") {
       // The receipt is terminal. A later form submission gets a fresh identity.
-      try { sessionStorage.removeItem(journalKey); } catch { /* The receipt already settled. */ }
+      try {
+        if (sessionStorage.getItem(entry.key) === entry.saved) sessionStorage.removeItem(entry.key);
+      } catch { /* The receipt already settled. */ }
       current.current = null;
-      setCommand(null);
+      setEntry(null);
       setFailed(false);
       setStatus(message);
       refreshCounts.current?.();
@@ -104,26 +112,27 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts, focusRequest, 
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [command, notify, retry, refreshCounts]);
+  }, [entry, command, dataset, notify, retry, refreshCounts]);
 
   function submit(event, oneOpening = false) {
     event.preventDefault();
-    if (current.current || !day || !dataset || !ready) return;
+    if (current.current || !day || !dataset || !ready || !canSubmit()) return;
     const amount = oneOpening ? 1 : Number(quantity);
     if (!Number.isInteger(amount) || amount < 1 || amount > 4294967295) return;
     const request = crypto.randomUUID().replaceAll("-", "");
     const intent = { request, dataset, day, kind: oneOpening ? "opening" : kind, quantity: amount,
       ...(oneOpening ? { opening_focus: focusRequest } : {}) };
+    const entry = { command: intent, key: journalFor(dataset), saved: JSON.stringify(intent) };
     try {
-      sessionStorage.setItem(journalKey, JSON.stringify(intent));
+      sessionStorage.setItem(entry.key, entry.saved);
     } catch {
       setStatus("Tempo could not save this request for retry.");
       return;
     }
-    current.current = intent;
+    current.current = entry;
     setStatus("Preparing additional cards…");
     setFailed(false);
-    setCommand(intent);
+    setEntry(entry);
     setOpen(false);
   }
 
