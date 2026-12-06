@@ -188,6 +188,7 @@ pub(crate) async fn project_before<T: 'static, U: Send + 'static>(
     admission.project(database, sql_steps, work, project).await
 }
 
+#[derive(Debug)]
 pub(super) struct ReadDiagnostic {
     reader: Reader,
     stage: &'static str,
