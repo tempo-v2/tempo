@@ -168,14 +168,15 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       document.removeEventListener("visibilitychange", schedule);
     };
   }, [view, command, busy, failure, motion.held, motion.moving, opening?.line]);
+  function playMove(uci) {
+    if (!locked && !active.current && motion.preview(uci)) command("move", { uci });
+  }
   let board;
   if (motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
     board = <ChessBoard key={key} {...boardProps} orientation={view.color} legal={view.legal_moves}
       shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked}
-      onMove={locked ? undefined : uci => {
-        if (!active.current && motion.preview(uci)) command("move", { uci });
-      }} />;
+      onMove={locked ? undefined : playMove} />;
   }
   function retry() {
     if (["drill_session_expired", "drill_revision_conflict"].includes(failure.code)) {
@@ -204,7 +205,9 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
         wrong: "Try again.", reset: "Repertoire changed. Starting again.",
         playing: opening ? "Your move. Select a piece and its destination." : "Your move." }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
-      {playing && <button disabled={locked || !!view.revealed_uci} onClick={() => command("reveal")}>Show move</button>}
+      {playing && (opening && view.revealed_uci
+        ? <button disabled={locked} onClick={() => playMove(view.revealed_uci)}>Play shown move</button>
+        : <button disabled={locked || !!view.revealed_uci} onClick={() => command("reveal")}>Show move</button>)}
       {view && view.status !== "preparing" && <button disabled={busy || !!failure || motion.held || motion.moving}
         onClick={() => command("restart")}>
         {view.status === "complete" ? opening?.line ? "Practice again" : "Next line" : view.status === "empty" ? "Try again" : "Restart line"}
