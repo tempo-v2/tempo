@@ -753,9 +753,9 @@ impl std::error::Error for OverBudget {}
 
 pub const ONLINE_WRITE_LIMIT: usize = 128;
 // Reply, catalog membership, prepared membership, availability stamp, and revisions.
-pub const OPENING_REPLY_WRITES: usize = 6;
+pub const OPENING_REPLY_WRITES: usize = 7;
 // Route payload, catalog membership, line and daily revisions, and a restored label.
-pub const OPENING_LINE_WRITES: usize = 5;
+pub const OPENING_LINE_WRITES: usize = 6;
 
 pub fn check_opening_write_budget(db: &Connection, before: u64) -> Result<()> {
     ensure!(

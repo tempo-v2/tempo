@@ -12,8 +12,9 @@ first learner decision on its published route and stops after the selected
 target. Introduced prefix decisions are recalled on their first encounter that
 day. Exact position/version/move context already covered that day replays;
 unintroduced prefix moves are shown without assessment or recall coverage.
-An incorrect qualifying recall receives Again. Correct incidental recall does
-not advance its schedule. The backend supplies the authoritative assessment.
+A qualifying repertoire mix-up gets one ungraded retry. Other incorrect blind
+recall receives Again. Correct incidental recall does not advance its schedule.
+The backend supplies the authoritative assessment.
 
 Ordinary single-answer Study accepts tactics only. Published full-line tactics
 use the same puzzle controller as Tactics pack play. An opening-shaped ordinary
