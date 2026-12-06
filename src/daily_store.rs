@@ -3700,7 +3700,10 @@ mod tests {
             }))?,
             now,
         )?;
-        assert_eq!(serde_json::to_value(replay)?, json!({"request":request,"active":true}));
+        assert_eq!(
+            serde_json::to_value(replay)?,
+            json!({"request":request,"active":true})
+        );
         let focus_revision = serde_json::to_value(focus::status(&db, now)?)?["revision"].clone();
         let rejected = focus::apply(
             &mut db,
@@ -3754,6 +3757,140 @@ mod tests {
             }))?,
             now,
         )?;
+        assert!(focus::current(&db, now)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn focused_availability_bounds_the_exact_lead_in_witness() -> Result<()> {
+        use pgn_reader::shakmaty::Position;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("focus-prefix-bound.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let save = |db: &Connection, moves: Vec<String>, start_at, repertoire| {
+            catalog::save_opening(
+                db,
+                &catalog::OpeningInput {
+                    name: "Exact lead-in".into(),
+                    color: "white".into(),
+                    route: chess::Route {
+                        fen: String::new(),
+                        moves,
+                    },
+                    start_at,
+                },
+                repertoire,
+            )
+        };
+        let book = save(&db, vec!["e2e4".into()], 0, None)?;
+        let focused = save(
+            &db,
+            vec!["e2e4".into(), "e7e5".into(), "g1f3".into()],
+            2,
+            Some(&book),
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,?1,?2 FROM active_opening_position
+             WHERE repertoire_id=?3 AND answers=json_array('g1f3')",
+            (now, now + 86_400, &book),
+        )?;
+        prepare_test_day(&mut db, now)?;
+        let dataset = db::dataset(&db)?;
+        let request = "f1000000000000000000000000000009";
+        focus::apply(
+            &mut db,
+            focus::Command::Start {
+                dataset: dataset.clone(),
+                request: request.into(),
+                day: day_at(now)?,
+                expected: 0,
+                scope: focus::Scope {
+                    repertoire: book.clone(),
+                    color: "white".into(),
+                    line: Some(focused),
+                },
+            },
+            now,
+        )?;
+        let unseen = || -> Result<Value> {
+            Ok(serde_json::to_value(focus::unseen(&db, now)?)?["unseen"].clone())
+        };
+        assert_eq!(unseen()?, true);
+        crate::opening_catalog::archive_line(&db, &book)?;
+        assert_eq!(unseen()?, false);
+
+        // Vary only opponent moves. All these real published lines share
+        // the lead-in, and each authors its learner move only after it.
+        let mut board = chess::position("")?;
+        let opening_move = chess::parse_move(&board, "e2e4")?;
+        board.play_unchecked(opening_move);
+        let mut alternatives = Vec::new();
+        for opponent in board.legal_moves() {
+            let mut continuation = board.clone();
+            continuation.play_unchecked(opponent);
+            let learner = chess::parse_move(&continuation, "g1f3")?;
+            continuation.play_unchecked(learner);
+            for reply in continuation.legal_moves() {
+                alternatives.push(vec![
+                    "e2e4".into(),
+                    chess::uci(opponent),
+                    "g1f3".into(),
+                    chess::uci(reply),
+                ]);
+            }
+        }
+        let steps = Arc::new(AtomicUsize::new(0));
+        let meter = steps.clone();
+        db.progress_handler(
+            1,
+            Some(move || {
+                meter.fetch_add(1, Relaxed);
+                false
+            }),
+        );
+        let mut measured = Vec::new();
+        for (index, moves) in alternatives.into_iter().take(249).enumerate() {
+            save(&db, moves, 2, Some(&book))?;
+            match index + 2 {
+                128 => assert_eq!(unseen()?, false),
+                129 | 250 => {
+                    steps.store(0, Relaxed);
+                    assert!(
+                        matches!(unseen(), Err(error) if error.is::<catalog::RouteUnavailable>())
+                    );
+                    measured.push(steps.load(Relaxed));
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(measured.len(), 2);
+        assert!(
+            measured[1] <= measured[0] + 128,
+            "Focus prefix overflow SQL work grew from {} to {} VM steps",
+            measured[0],
+            measured[1]
+        );
+        assert_eq!(
+            serde_json::to_value(focus::current(&db, now)?)?["request"],
+            request
+        );
+        let stopped = focus::apply(
+            &mut db,
+            focus::Command::Stop {
+                dataset,
+                request: request.into(),
+            },
+            now,
+        )?;
+        assert_eq!(
+            serde_json::to_value(stopped)?,
+            json!({"request":request,"active":false})
+        );
         assert!(focus::current(&db, now)?.is_none());
         Ok(())
     }

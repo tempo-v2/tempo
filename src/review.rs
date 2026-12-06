@@ -2323,17 +2323,19 @@ mod tests {
             db.execute_batch("ALTER TABLE study_order_state DROP COLUMN authored_prefix_ready;")?;
             let read_order = |db: &Connection| {
                 db.query_row(
-                    "SELECT head,generation,basis,revision,cursor,size,grouped_ready FROM study_order_state",
+                    "SELECT head,generation,basis,revision,cursor,size,grouped_ready,captured_revision
+                     FROM study_order_state",
                     [],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?,
                         r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
-                        r.get::<_, i64>(6)?)),
+                        r.get::<_, i64>(6)?, r.get::<_, Option<i64>>(7)?)),
                 )
             };
             let old_order = read_order(&db)?;
             if !issue_before_migration {
                 assert_eq!(
-                    old_order.2, old_order.3,
+                    old_order.2,
+                    Some(old_order.3),
                     "predecessor plan must have a coherent basis"
                 );
             }
@@ -2342,7 +2344,19 @@ mod tests {
 
             db::Database::migrate_games(&path)?;
             let mut db = db::Database::init(&path)?;
-            assert_eq!(read_order(&db)?, old_order);
+            assert_eq!(
+                read_order(&db)?,
+                (
+                    old_order.0,
+                    old_order.1,
+                    None,
+                    old_order.3 + 1,
+                    old_order.4,
+                    old_order.5,
+                    old_order.6,
+                    None
+                )
+            );
             assert!(matches!(daily_store::order::head(&db, &day),
                 Err(error) if error.is::<daily_store::Preparing>()));
             if let Some((first, action, receipt, retained_view)) = issued {
@@ -2707,22 +2721,28 @@ mod tests {
         assert_eq!(seen["view"]["opening"]["feedback"]["rating"], "Good");
         let day = daily_store::day_at(now)?;
         db.execute(
-            "UPDATE study_order_state SET head=5,generation=5,basis=revision,day=?1,complete=1",
+            "UPDATE study_order_state SET head=5,generation=5,basis=revision,
+             captured_revision=revision,day=?1,complete=1",
             [&day],
         )?;
-        let old_order = |db: &Connection| -> Result<(i64, i64, i64)> {
+        let old_order = |db: &Connection| -> Result<(i64, Option<i64>, Option<i64>, i64)> {
             Ok(db.query_row(
-                "SELECT head,basis,revision FROM study_order_state",
+                "SELECT head,basis,captured_revision,revision FROM study_order_state",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?)
         };
         let retained_order = old_order(&db)?;
+        assert_eq!(retained_order.1, Some(retained_order.3));
+        assert_eq!(retained_order.2, Some(retained_order.3));
         db.execute_batch("ALTER TABLE attempts DROP COLUMN summary_bucket;")?;
         drop(db);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
-        assert_eq!(old_order(&db)?, retained_order);
+        assert_eq!(
+            old_order(&db)?,
+            (retained_order.0, None, None, retained_order.3 + 1)
+        );
         assert!(
             daily_store::order::head(&db, &day)
                 .unwrap_err()
