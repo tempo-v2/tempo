@@ -101,7 +101,7 @@ mod tests {
     fn review_reads_only_the_addressed_game_and_live_authored_routes() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("review.sqlite");
-        let writer = Database::init(&path)?;
+        let writer = Database::predecessor(&path, 76)?;
         let opening = |fen: &str, moves: &[&str]| catalog::OpeningInput {
             name: "Test book".into(),
             color: "white".into(),
@@ -130,9 +130,8 @@ mod tests {
             anyhow::bail!("expected a new archived game");
         };
         let dataset = db::dataset(&writer)?;
-        let check = |repertoire: &str, known_basis: Option<String>| -> Result<Value> {
+        let check = |repertoire: &str, known_basis: Option<String>, allow_routes: bool| -> Result<Value> {
             let mut reader = Database::read(&path)?;
-            let allow_routes = known_basis.is_none();
             reader.authorizer(Some(move |context: AuthContext<'_>| match context.action {
                 AuthAction::Read {
                     table_name: "games",
@@ -164,7 +163,7 @@ mod tests {
                 }
                 | AuthAction::Read {
                     table_name: "openings",
-                    column_name: "route" | "canonical_route" | "id",
+                    column_name: "canonical_route" | "id",
                 }
                 | AuthAction::Read {
                     table_name: "opening_catalog_line",
@@ -177,7 +176,7 @@ mod tests {
                 | AuthAction::Select
                 | AuthAction::Transaction { .. }
                 | AuthAction::Function {
-                    function_name: "length" | "coalesce",
+                    function_name: "length" | "octet_length" | "coalesce",
                 } => Authorization::Allow,
                 _ => Authorization::Deny,
             }));
@@ -196,20 +195,51 @@ mod tests {
             assert_eq!(reader.total_changes(), 0);
             Ok(serde_json::to_value(view)?)
         };
-        let first = check(&repertoire, None)?;
+        let first = check(&repertoire, None, true)?;
         let basis = first["basis"].as_str().unwrap().to_owned();
         let expected = json!({
             "game": game, "repertoire": repertoire, "basis": basis, "outcome": "departure",
             "ply": 3, "move_number": 2, "color": "black", "played": "Nf6", "prepared": ["Nc6"]
         });
         assert_eq!(first, expected);
-        assert_eq!(check(&other_root, None)?["outcome"], "no_matching_line");
+        assert_eq!(check(&other_root, None, true)?["outcome"], "no_matching_line");
         writer.execute(
             "UPDATE openings SET name='Display title changed' WHERE repertoire_id=?1",
             [&repertoire],
         )?;
-        assert_eq!(check(&repertoire, None)?, expected);
-        assert_eq!(check(&repertoire, Some(basis))?["outcome"], "unchanged");
+        assert_eq!(check(&repertoire, None, true)?, expected);
+        assert_eq!(check(&repertoire, Some(basis.clone()), false)?["outcome"], "unchanged");
+        let mut oversized: String = writer.query_row(
+            "SELECT canonical_route FROM openings WHERE id=?1",
+            [&repertoire],
+            |row| row.get(0),
+        )?;
+        oversized.push_str(&" ".repeat(16 * 1024));
+        for unavailable in [None, Some(oversized)] {
+            writer.execute(
+                "UPDATE openings SET canonical_route=?2 WHERE id=?1",
+                (&repertoire, unavailable),
+            )?;
+            assert!(
+                check(&repertoire, None, true)
+                    .expect_err(
+                        "missing or oversized published route must make the review unavailable"
+                    )
+                    .is::<Unavailable>()
+            );
+        }
+        writer.execute(
+            "UPDATE openings SET canonical_route=NULL WHERE id=?1",
+            [&repertoire],
+        )?;
+        let healthy = check(&other_root, None, true)?;
+        drop(writer);
+        Database::migrate_games(&path)?;
+        assert!(matches!(
+            check(&repertoire, Some(basis), true),
+            Err(error) if error.is::<Unavailable>()
+        ));
+        assert_eq!(check(&other_root, None, true)?, healthy);
         Ok(())
     }
 }

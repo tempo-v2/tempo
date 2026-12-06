@@ -400,10 +400,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if let Some(unavailable) = self.0.downcast_ref::<optional_read::Unavailable>() {
+        let unavailable = self.0.downcast_ref::<optional_read::Unavailable>()
+            .map(ToString::to_string)
+            .or_else(|| self.0.downcast_ref::<catalog::RouteUnavailable>().map(ToString::to_string));
+        if let Some(unavailable) = unavailable {
             return self.read_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                json!({"code":"view_unavailable","error":unavailable.to_string()}),
+                json!({"code":"view_unavailable","error":unavailable}),
             );
         }
         if self.0.is::<writer::Unavailable>() {
@@ -3262,6 +3265,9 @@ mod preview_tests {
             let first: Value = post(&edit).await?.error_for_status()?.json().await?;
             assert_eq!(first["kind"], "route_edited");
             assert_eq!(first["repertoire"], json!({"id":line,"color":"white"}));
+            let fixture = db::Database::open(&database)?;
+            fixture.execute("UPDATE openings SET canonical_route=NULL WHERE id=?1", [&line])?;
+            drop(fixture);
             assert_eq!(post(&edit).await?.error_for_status()?.json::<Value>().await?, first);
             for (moves, receipt) in &historical {
                 let old = json!({"dataset":dataset,"line_id":line,"revision":revision,"moves":moves});

@@ -7,7 +7,9 @@ use std::{path::Path, time::Duration};
 pub(crate) const CAPTURE_ANSWER_SCHEMA: i32 = 72;
 const STUDY_ORDER_FENCE_SCHEMA: i32 = 74;
 const OPENING_STUDY_FOCUS_SCHEMA: i32 = 75;
-pub(crate) const SCHEMA: i32 = 76;
+const MOVE_GLYPH_SCHEMA: i32 = 76;
+const CANONICAL_OPENING_ROUTE_SCHEMA: i32 = 77;
+pub(crate) const SCHEMA: i32 = CANONICAL_OPENING_ROUTE_SCHEMA;
 pub(crate) const STUDY_SUMMARY_BUCKET: &str =
     "ALTER TABLE attempts ADD COLUMN summary_bucket TEXT;";
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
@@ -117,6 +119,13 @@ impl Database {
                 SELECT id,repertoire_id,color,route,start_at FROM authored_openings;",
             )?;
         }
+        // Current fixture authoring also checks reuse eligibility while the
+        // real predecessor remains unchanged for stopped migration.
+        db.execute_batch(
+            "CREATE TEMP VIEW opening_drill_path_input AS
+             SELECT id,coalesce(octet_length(canonical_route)<=32768,0) AS available
+             FROM openings;",
+        )?;
         Ok(db)
     }
 
@@ -399,8 +408,11 @@ impl Database {
         if version >= OPENING_STUDY_FOCUS_SCHEMA {
             db.execute_batch(include_str!("opening_study_focus.sql"))?;
         }
-        if version >= 76 {
+        if version >= MOVE_GLYPH_SCHEMA {
             db.execute_batch(include_str!("move_glyphs.sql"))?;
+        }
+        if version >= CANONICAL_OPENING_ROUTE_SCHEMA {
+            db.execute_batch(include_str!("canonical_opening_routes.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -644,7 +656,10 @@ impl Database {
             if version < OPENING_STUDY_FOCUS_SCHEMA {
                 tx.execute_batch(include_str!("opening_study_focus.sql"))?;
             }
-            tx.execute_batch(include_str!("move_glyphs.sql"))?;
+            if version < MOVE_GLYPH_SCHEMA {
+                tx.execute_batch(include_str!("move_glyphs.sql"))?;
+            }
+            tx.execute_batch(include_str!("canonical_opening_routes.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -756,6 +771,7 @@ impl Database {
         tx.execute_batch(include_str!("fence_study_order.sql"))?;
         tx.execute_batch(include_str!("opening_study_focus.sql"))?;
         tx.execute_batch(include_str!("move_glyphs.sql"))?;
+        tx.execute_batch(include_str!("canonical_opening_routes.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;

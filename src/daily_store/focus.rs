@@ -1,11 +1,11 @@
 //! Explicit Study scope for today's prepared introduction order.
 use super::{Preparing, charged, day, day_at};
-use crate::{chess, db};
+use crate::{catalog, chess, db};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct Scope {
@@ -158,6 +158,10 @@ pub(crate) fn unseen(db: &Connection, now: i64) -> Result<Option<Availability>> 
         }
         unseen
     } else {
+        ensure!(
+            !catalog::published_scope_is_incomplete(db, &scope.repertoire, &scope.color)?,
+            catalog::RouteUnavailable
+        );
         db.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM active_opening_position c WHERE (c.repertoire_id,c.color)=(?1,?2)
@@ -218,15 +222,22 @@ pub(crate) fn apply(db: &mut Connection, command: Command, now: i64) -> Result<D
                 |row| row.get(0),
             )?;
             ensure!(!additions_pending, crate::writer::Unavailable);
-            let exists: bool = tx.query_row(
-                "SELECT CASE WHEN ?3 IS NULL THEN EXISTS(SELECT 1 FROM repertoire_choices
-                    WHERE repertoire_id=?1 AND color=?2)
-                 ELSE EXISTS(SELECT 1 FROM active_opening_routes WHERE id=?3 AND repertoire_id=?1 AND color=?2)
-                 END",
-                (&scope.repertoire, &scope.color, &scope.line),
-                |row| row.get(0),
-            )?;
-            ensure!(exists, "This opening is no longer available");
+            if let Some(line) = &scope.line {
+                let available: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM active_opening_routes
+                     WHERE (id,repertoire_id,color)=(?1,?2,?3) AND octet_length(route)<=?4)",
+                    (
+                        line,
+                        &scope.repertoire,
+                        &scope.color,
+                        catalog::MAX_PUBLISHED_ROUTE_BYTES,
+                    ),
+                    |row| row.get(0),
+                )?;
+                ensure!(available, catalog::RouteUnavailable);
+            } else {
+                catalog::existing_repertoire(&tx, &scope.repertoire, &scope.color)?;
+            }
             tx.execute("UPDATE opening_study_focus SET active=0 WHERE active=1", [])?;
             let changed = tx.execute(
                 "INSERT INTO opening_study_focus VALUES(?1,?2,?3,?4,?5,1)",
@@ -265,25 +276,26 @@ pub(super) struct FocusCard {
 impl Scope {
     pub(super) fn cards(&self, db: &Connection) -> Result<Vec<FocusCard>> {
         if let Some(line) = &self.line {
-            let content = db.query_row(
-                "SELECT CASE WHEN octet_length(o.canonical_route)<=32768 THEN o.canonical_route
-                         WHEN o.canonical_route IS NULL AND octet_length(o.route)<=32768 THEN o.route END,
-                        o.start_at
-                 FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
-                   ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-                 CROSS JOIN openings o ON o.id=m.line
-                 WHERE (h.repertoire,h.color,m.line)=(?2,?3,?1)",
-                (line, &self.repertoire, &self.color),
-                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, usize>(1)?)),
-            ).optional()?;
+            let content = db
+                .query_row(
+                    "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at
+                 FROM active_opening_routes WHERE (id,repertoire_id,color)=(?1,?2,?3)",
+                    (
+                        line,
+                        &self.repertoire,
+                        &self.color,
+                        catalog::MAX_PUBLISHED_ROUTE_BYTES,
+                    ),
+                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, usize>(1)?)),
+                )
+                .optional()?;
             let Some((route, start_at)) = content else {
                 return Ok(Vec::new());
             };
             let route = route.ok_or(Preparing)?;
             let mut remaining = super::CAPTURE_BYTES - route.len();
             let route: chess::Route = serde_json::from_str(&route)?;
-            let mut cards = Vec::new();
-            let mut unique = HashSet::new();
+            let mut occurrences = HashMap::new();
             let mut complete = true;
             let mut reply = db.prepare_cached(
                 "SELECT c.id,CASE WHEN octet_length(c.answers)<=?5 THEN
@@ -323,24 +335,36 @@ impl Scope {
                     })
                     .transpose()?;
                 match current {
-                    Some((card, true)) if unique.insert(card.clone()) => {
-                        let teachable = ply >= start_at
-                            || super::opening_pass::authored_prefix(
+                    Some((card, true)) => {
+                        let occurrence = occurrences.entry(card).or_insert((ply, false));
+                        if occurrence.1 {
+                            return Ok(());
+                        }
+                        if ply >= start_at
+                            || catalog::published_authorizes_prefix(
                                 db,
                                 &self.repertoire,
                                 &self.color,
-                                &route,
-                                ply,
-                            )?;
-                        cards.push(FocusCard { card, teachable });
+                                &route.fen,
+                                &route.moves[..=ply],
+                            )?
+                        {
+                            *occurrence = (ply, true);
+                        }
                     }
-                    Some((_, true)) => (),
                     Some((_, false)) => complete = false,
                     None => complete = ply < start_at,
                 }
                 Ok(())
             })?;
-            Ok(cards)
+            // Keep the first authorized occurrence in route order. A card with
+            // no authorized occurrence keeps its first place as a prerequisite.
+            let mut ordered: Vec<_> = occurrences.into_iter().collect();
+            ordered.sort_unstable_by_key(|(_, (ply, _))| *ply);
+            Ok(ordered
+                .into_iter()
+                .map(|(card, (_, teachable))| FocusCard { card, teachable })
+                .collect())
         } else {
             let mut cards = db.prepare(
                 "SELECT id FROM active_opening_position WHERE (repertoire_id,color)=(?1,?2) ORDER BY id",

@@ -7,6 +7,9 @@ use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+// Canonical UCI for one saved route is bounded before crossing a read boundary.
+pub(crate) const MAX_PUBLISHED_ROUTE_BYTES: usize = 32 * 1024;
+
 #[derive(Debug)]
 pub struct Stale;
 impl std::fmt::Display for Stale {
@@ -15,6 +18,15 @@ impl std::fmt::Display for Stale {
     }
 }
 impl std::error::Error for Stale {}
+
+#[derive(Debug)]
+pub(crate) struct RouteUnavailable;
+impl std::fmt::Display for RouteUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The published opening route is unavailable.")
+    }
+}
+impl std::error::Error for RouteUnavailable {}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct OpeningInput {
@@ -83,7 +95,8 @@ fn opening_page(
         ""
     };
     let mut q = db.prepare_cached(&format!(
-        "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,o.route,o.start_at,
+        "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,
+                CASE WHEN octet_length(o.route)<={MAX_PUBLISHED_ROUTE_BYTES} THEN o.route END,o.start_at,
                 coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=o.repertoire_id),0),(SELECT dataset FROM metadata)
          FROM authored_openings o CROSS JOIN repertoire_choices r
          ON r.repertoire_id=o.repertoire_id AND r.color=o.color
@@ -100,7 +113,7 @@ fn opening_page(
             r.get(2)?,
             r.get(3)?,
             r.get(4)?,
-            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(5)?,
             r.get(6)?,
             r.get(7)?,
             r.get(8)?,
@@ -126,7 +139,7 @@ fn opening_page(
             repertoire_example,
             name,
             color,
-            route: serde_json::from_str(&route)?,
+            route: serde_json::from_str(&route.ok_or(RouteUnavailable)?)?,
             start_at,
         })
     })
@@ -544,10 +557,10 @@ pub fn reply_contexts_until(
         return Ok(found);
     }
     let mut query = db.prepare(
-        "SELECT route,start_at FROM active_opening_routes
+        "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at FROM active_opening_routes
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
-    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
+    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1, MAX_PUBLISHED_ROUTE_BYTES))?;
     let mut moves_left = 100_000usize;
     let mut checked = 0;
     while let Some(row) = rows.next()? {
@@ -557,7 +570,11 @@ pub fn reply_contexts_until(
             break;
         }
         checked += 1;
-        let route: Route = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let Some(route) = row.get::<_, Option<String>>(0)? else {
+            found.limited = true;
+            continue;
+        };
+        let route: Route = serde_json::from_str(&route)?;
         let start_at: usize = row.get(1)?;
         let Some(remaining) = moves_left.checked_sub(route.moves.len()) else {
             found.limited = true;
@@ -641,8 +658,8 @@ fn visit_bounded_routes(
         "0"
     };
     let mut query = db.prepare(&format!(
-        "SELECT CASE WHEN length(CAST(coalesce(o.canonical_route,o.route) AS BLOB))<=16384
-                    THEN coalesce(o.canonical_route,o.route) END,{start_at}
+        "SELECT CASE WHEN octet_length(o.canonical_route)<=16384
+                    THEN o.canonical_route END,{start_at}
          FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          CROSS JOIN openings o ON o.id=m.line
@@ -670,6 +687,60 @@ fn visit_bounded_routes(
         visit(route, row.get(1)?)?;
     }
     Ok(false)
+}
+
+/// Check the current scope's Catalog-owned path index for unavailable routes.
+pub(crate) fn published_scope_is_incomplete(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM opening_catalog_head h
+            CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+              ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+            WHERE (h.repertoire,h.color)=(?1,?2) AND m.drill_root IS NULL
+        )",
+        (repertoire, color),
+        |row| row.get(0),
+    )?)
+}
+
+/// Check the indexed, exact prefix through the target move on a published line.
+pub(crate) fn published_authorizes_prefix(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    root: &str,
+    prefix: &[String],
+) -> Result<bool> {
+    let Some(ply) = prefix.len().checked_sub(1) else {
+        return Ok(false);
+    };
+    let mut lower = serde_json::to_string(prefix)?;
+    lower.pop();
+    let upper = format!("{lower}~");
+    const WITNESSES: usize = 128;
+    let (checked, authorized): (usize, bool) = db
+        .prepare_cached(
+            "WITH candidates AS MATERIALIZED (
+                SELECT m.line FROM opening_catalog_head h
+                CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+                    ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+                WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
+                  AND m.drill_path>=?4 AND m.drill_path<?5
+                LIMIT ?7
+            )
+            SELECT count(*),coalesce(max(o.start_at<=?6),0)
+            FROM candidates CROSS JOIN openings o ON o.id=candidates.line",
+        )?
+        .query_row(
+            (repertoire, color, root, lower, upper, ply, WITNESSES + 1),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+    ensure!(authorized || checked <= WITNESSES, RouteUnavailable);
+    Ok(authorized)
 }
 
 pub fn authored_reply_revision(c: &Connection, rep: &str) -> Result<i64> {
@@ -1066,16 +1137,20 @@ pub(super) fn opening_destination(
         };
         root
     };
-    let id: Option<String> = db
+    let existing = db
         .query_row(
-            "SELECT id FROM openings
-         WHERE repertoire_id=?1 AND color=?2 AND line_key=?3 AND alias_of IS NULL",
+            "SELECT o.id,p.available FROM openings o
+             CROSS JOIN opening_drill_path_input p ON p.id=o.id
+             WHERE (o.repertoire_id,o.color,o.line_key)=(?1,?2,?3) AND o.alias_of IS NULL",
             (&repertoire, &plan.color, &plan.line_key),
-            |row| row.get(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?;
-    let id =
-        id.unwrap_or_else(|| chess::id(&["opening-in-repertoire-v2", &repertoire, &plan.line_key]));
+    let id = match existing {
+        Some((id, true)) => id,
+        Some((_, false)) => return Err(RouteUnavailable.into()),
+        None => chess::id(&["opening-in-repertoire-v2", &repertoire, &plan.line_key]),
+    };
     Ok((id, repertoire))
 }
 

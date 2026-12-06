@@ -2248,6 +2248,39 @@ mod tests {
     }
 
     #[test]
+    fn grouped_study_requires_the_canonical_route_but_replays_accepted_commands() -> Result<()> {
+        use serde_json::json;
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("grouped-study-route.sqlite3");
+        let mut db = db::Database::predecessor(&path, 76)?;
+        let now = Utc::now().timestamp();
+        prepare_evans(&mut db, now, EvansPrefix::Exact)?;
+        let first = evans_next(&mut db, now)?;
+        let action = json!({"kind":"play","movement":"e7e5"});
+        let receipt = opening_command_at(&mut db, evans_command(&first, action.clone())?, now)?;
+        let retained = evans_next(&mut db, now)?;
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        assert_eq!(evans_next(&mut db, now)?, retained);
+        // The underlying route is still present, but Catalog no longer
+        // supplies it through the published contract.
+        db.execute_batch(
+            "CREATE TEMP VIEW active_opening_routes AS
+             SELECT id,repertoire_id,color,NULL AS route,start_at
+             FROM main.active_opening_routes;",
+        )?;
+        let before = db.total_changes();
+        assert_eq!(evans_next(&mut db, now)?["opening"]["phase"], "changed");
+        assert_eq!(
+            opening_command_at(&mut db, evans_command(&first, action)?, now)?,
+            receipt
+        );
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
     fn schema_59_evans_prepared_order_rebuilds_and_issued_run_stays_pinned() -> Result<()> {
         use serde_json::json;
         for issue_before_migration in [false, true] {
@@ -2290,17 +2323,19 @@ mod tests {
             db.execute_batch("ALTER TABLE study_order_state DROP COLUMN authored_prefix_ready;")?;
             let read_order = |db: &Connection| {
                 db.query_row(
-                    "SELECT head,generation,basis,revision,cursor,size,grouped_ready FROM study_order_state",
+                    "SELECT head,generation,basis,revision,cursor,size,grouped_ready,captured_revision
+                     FROM study_order_state",
                     [],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?,
                         r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
-                        r.get::<_, i64>(6)?)),
+                        r.get::<_, i64>(6)?, r.get::<_, Option<i64>>(7)?)),
                 )
             };
             let old_order = read_order(&db)?;
             if !issue_before_migration {
                 assert_eq!(
-                    old_order.2, old_order.3,
+                    old_order.2,
+                    Some(old_order.3),
                     "predecessor plan must have a coherent basis"
                 );
             }
@@ -2309,7 +2344,19 @@ mod tests {
 
             db::Database::migrate_games(&path)?;
             let mut db = db::Database::init(&path)?;
-            assert_eq!(read_order(&db)?, old_order);
+            assert_eq!(
+                read_order(&db)?,
+                (
+                    old_order.0,
+                    old_order.1,
+                    None,
+                    old_order.3 + 1,
+                    old_order.4,
+                    old_order.5,
+                    old_order.6,
+                    None
+                )
+            );
             assert!(matches!(daily_store::order::head(&db, &day),
                 Err(error) if error.is::<daily_store::Preparing>()));
             if let Some((first, action, receipt, retained_view)) = issued {
@@ -2335,7 +2382,9 @@ mod tests {
                     Err(error) if error.is::<daily_store::Preparing>()
                 ));
                 assert_eq!(db.total_changes(), before);
-                daily_store::order::prepare_test(&mut db, now)?;
+                // Schema migration also fenced the day's opening lane. The worker
+                // publishes that lane before building a new prepared order.
+                daily_store::prepare_test_day(&mut db, now)?;
                 assert_ne!(
                     daily_store::order::head(&db, &day)?.unwrap().generation,
                     old_order.0
@@ -2674,22 +2723,28 @@ mod tests {
         assert_eq!(seen["view"]["opening"]["feedback"]["rating"], "Good");
         let day = daily_store::day_at(now)?;
         db.execute(
-            "UPDATE study_order_state SET head=5,generation=5,basis=revision,day=?1,complete=1",
+            "UPDATE study_order_state SET head=5,generation=5,basis=revision,
+             captured_revision=revision,day=?1,complete=1",
             [&day],
         )?;
-        let old_order = |db: &Connection| -> Result<(i64, i64, i64)> {
+        let old_order = |db: &Connection| -> Result<(i64, Option<i64>, Option<i64>, i64)> {
             Ok(db.query_row(
-                "SELECT head,basis,revision FROM study_order_state",
+                "SELECT head,basis,captured_revision,revision FROM study_order_state",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?)
         };
         let retained_order = old_order(&db)?;
+        assert_eq!(retained_order.1, Some(retained_order.3));
+        assert_eq!(retained_order.2, Some(retained_order.3));
         db.execute_batch("ALTER TABLE attempts DROP COLUMN summary_bucket;")?;
         drop(db);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
-        assert_eq!(old_order(&db)?, retained_order);
+        assert_eq!(
+            old_order(&db)?,
+            (retained_order.0, None, None, retained_order.3 + 1)
+        );
         assert!(
             daily_store::order::head(&db, &day)
                 .unwrap_err()
@@ -2946,6 +3001,11 @@ mod tests {
                     let writes = db.total_changes();
                     assert_eq!(act(&mut db, &view, action)?, reply);
                     assert_eq!(db.total_changes(), writes);
+                }
+                if fixture == ItalianFixture::Schema73 && movement == "c2c3" {
+                    // The issued prompt and accepted receipt survived above.
+                    // Rebuild independently before offering later work.
+                    daily_store::prepare_test_day(&mut db, now)?;
                 }
                 view = reply;
                 if index + 1 < expected.len() {

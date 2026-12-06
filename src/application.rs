@@ -373,16 +373,18 @@ impl EditOpeningOperation {
                 Ok(Json(receipt).into_response())
             }
             OpeningEditInput::Current(OpeningEdit::EditRoute(input)) => {
-                let prepared = prepare(&self.content_preparation, busy, move || {
+                use crate::opening_edit::{RouteEditDelivery, route_edit_receipt};
+                let delivery = prepare(&self.content_preparation, busy, move || {
                     self.source.execute(input)
                 })
                 .await?;
-                let repertoire = serde_json::json!(prepared.repertoire_scope());
-                let mut receipt = self.save.execute(prepared).await.map_err(ApiError)?;
-                if let Some(fields) = receipt.as_object_mut() {
-                    fields.insert("kind".into(), "route_edited".into());
-                    fields.insert("repertoire".into(), repertoire);
-                }
+                let receipt = match delivery {
+                    RouteEditDelivery::Replay(receipt) => receipt,
+                    RouteEditDelivery::Prepared(prepared) => {
+                        let scope = prepared.repertoire_scope();
+                        route_edit_receipt(self.save.execute(prepared).await.map_err(ApiError)?, scope)
+                    }
+                };
                 Ok(Json(receipt).into_response())
             }
             OpeningEditInput::Current(OpeningEdit::ReplaceReply(input)) => {

@@ -798,30 +798,26 @@ fn authored_rows(
     let basis = format!("{}:{}:{}", db::dataset(db)?, day.key, clock.authoring);
     let mut bytes = 0;
     let mut lines = Vec::new();
-    // The published route view decides membership. Measure the underlying
-    // column directly so SQLite need not materialize the view's COALESCE.
+    // Keep the selected scope indexed and measure the published text before loading it.
     let route_filter = if scope.is_some() {
         " WHERE (a.repertoire_id,a.color)=(?1,?2)"
     } else {
         ""
     };
     let mut stmt = db.prepare(&format!(
-        "SELECT a.id,a.repertoire_id,a.color,a.start_at,
-             CASE WHEN o.canonical_route IS NULL THEN octet_length(o.route)
-                  ELSE octet_length(o.canonical_route) END
-         FROM active_opening_routes a JOIN openings o ON o.id=a.id{route_filter} ORDER BY a.id",
+        "SELECT a.id,a.repertoire_id,a.color,a.start_at,octet_length(a.route)
+         FROM active_opening_routes a{route_filter} ORDER BY a.id",
     ))?;
     let mut load_route = db.prepare_cached(
-        "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route
-                     WHEN canonical_route IS NULL AND octet_length(route)<=?2 THEN route END
-         FROM openings WHERE id=?1",
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+         FROM active_opening_routes WHERE id=?1",
     )?;
     let mut rows = match scope {
         Some(scope) => stmt.query((&scope.repertoire, &scope.color))?,
         None => stmt.query([])?,
     };
     while let Some(r) = rows.next()? {
-        let route_bytes: usize = r.get(4)?;
+        let route_bytes: usize = r.get::<_, Option<_>>(4)?.ok_or(Preparing)?;
         bytes += route_bytes + r.get_ref(1)?.as_str()?.len() + std::mem::size_of::<SavedLine>();
         ensure!(bytes <= CAPTURE_BYTES, Preparing);
         let id = r.get_ref(0)?.as_str()?;
@@ -2054,6 +2050,106 @@ mod tests {
                 (card, due_at),
             )?;
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_preparation_requires_canonical_routes_only_for_the_opening_lane() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        for canonical in [true, false] {
+            let path = root.path().join(format!("canonical-{canonical}.sqlite3"));
+            let mut db = Database::init(&path)?;
+            save_test_opening(&db, "Fixture", "e2e4")?;
+            tactic(&db, "independent-tactic", None)?;
+            if !canonical {
+                db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+            } else {
+                db.execute("UPDATE openings SET route='unused historical payload'", [])?;
+            }
+            while !queue_store::seed_batch(&mut db)? {}
+            open_day(&mut db, &key, now)?;
+            let writer = Writer::start(db, None)?;
+            let mut priority = None;
+            let opening = tokio::task::block_in_place(|| {
+                turn(&path, &writer, now, Lane::Openings, &mut priority)
+            });
+            if canonical {
+                assert!(opening?);
+            } else {
+                assert!(
+                    opening
+                        .expect_err("original route must not prepare openings")
+                        .is::<Preparing>()
+                );
+            }
+            assert!(tokio::task::block_in_place(|| {
+                turn(&path, &writer, now, Lane::Tactics, &mut priority)
+            })?);
+            let db = Database::read(&path)?;
+            let day = day(&db, &key)?.context("Missing current Study day")?;
+            let clock = clock(&db)?;
+            assert_eq!(day.openings_ready(&clock), canonical);
+            assert_eq!(day.tactics, Some(clock.tactics));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_opening_order_uses_only_published_route_availability() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("retained-order.sqlite3");
+        let mut db = Database::predecessor(&path, 76)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        save_test_opening(&db, "Fixture", "e2e4")?;
+        tactic(&db, "independent-tactic", Some(now - 60))?;
+        db.execute(
+            "INSERT INTO learning
+             SELECT id,5,3,?1,?2 FROM active_cards WHERE kind='opening'",
+            (now - 86400, now - 60),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let read_order = |db: &Connection| -> Result<(bool, i64, i64)> {
+            Ok(db.query_row(
+                "SELECT opening_unavailable,
+                        (SELECT COUNT(*) FROM study_order_entry WHERE generation=s.head AND kind='opening'),
+                        (SELECT COUNT(*) FROM study_order_entry WHERE generation=s.head AND kind='tactic')
+                 FROM study_order_state s",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        };
+        assert_eq!(read_order(&db)?, (false, 1, 1));
+
+        // Model a retained order already published before Catalog made
+        // canonical availability authoritative for all consumers.
+        db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+        let tactic_version = day(&db, &key)?.unwrap().tactics;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        let retained_day = day(&db, &key)?.unwrap();
+        assert!(!retained_day.openings_ready(&clock(&db)?));
+        assert_eq!(retained_day.tactics, tactic_version);
+        assert!(matches!(queue_store::select(&db, now), Err(error) if error.is::<Preparing>()));
+
+        // A publication substitution holds the underlying canonical value fixed
+        // and leaves only the published route unavailable.
+        db.execute(
+            "UPDATE openings SET canonical_route=route WHERE canonical_route IS NULL",
+            [],
+        )?;
+        db.execute_batch(
+            "CREATE TEMP VIEW active_opening_routes AS
+             SELECT id,repertoire_id,color,NULL AS route,start_at
+             FROM main.active_opening_routes;",
+        )?;
+        order::prepare_test(&mut db, now)?;
+        assert_eq!(read_order(&db)?, (true, 0, 1));
+        assert_eq!(order::head(&db, &key)?.unwrap().card, "independent-tactic");
         Ok(())
     }
 
@@ -3588,6 +3684,61 @@ mod tests {
             serde_json::to_value(focus::unseen(&db, now)?)?["unseen"],
             true
         );
+        let canonical: String = db.query_row(
+            "UPDATE openings SET canonical_route=NULL WHERE id=?1 RETURNING route",
+            [&book],
+            |row| row.get(0),
+        )?;
+        let before = db.total_changes();
+        assert!(matches!(focus::unseen(&db, now), Err(error) if error.is::<Preparing>()));
+        assert!(focus::current(&db, now)?.is_some());
+        let replay = focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":day_at(now)?,"request":request,
+                "expected":0,"repertoire":book,"line":book,"color":"white"
+            }))?,
+            now,
+        )?;
+        assert_eq!(
+            serde_json::to_value(replay)?,
+            json!({"request":request,"active":true})
+        );
+        let focus_revision = serde_json::to_value(focus::status(&db, now)?)?["revision"].clone();
+        let rejected = focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":day_at(now)?,
+                "request":"f1000000000000000000000000000007","expected":focus_revision,
+                "repertoire":book,"line":book,"color":"white"
+            }))?,
+            now,
+        );
+        assert!(matches!(rejected, Err(error) if error.is::<catalog::RouteUnavailable>()));
+        assert_eq!(db.total_changes(), before);
+        // The existing focus may end even while its route is unavailable.
+        focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"stop","dataset":dataset,"request":request
+            }))?,
+            now,
+        )?;
+        assert!(focus::current(&db, now)?.is_none());
+        db.execute(
+            "UPDATE openings SET canonical_route=?2 WHERE id=?1",
+            (&book, canonical),
+        )?;
+        let request = "f1000000000000000000000000000008";
+        let focus_revision = serde_json::to_value(focus::status(&db, now)?)?["revision"].clone();
+        focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":day_at(now)?,"request":request,
+                "expected":focus_revision,"repertoire":book,"line":book,"color":"white"
+            }))?,
+            now,
+        )?;
         db.execute("UPDATE openings SET archived=1 WHERE id=?1", [&book])?;
         assert!(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM opening_reply_line link JOIN active_opening_position c
@@ -3606,6 +3757,178 @@ mod tests {
             }))?,
             now,
         )?;
+        assert!(focus::current(&db, now)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn focused_availability_and_issuance_include_a_later_authored_occurrence() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("repeated-focus.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let line = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Knight return","color":"white","start_at":4,
+                "route":{"fen":"","moves":["g1f3","g8f6","f3g1","f6g8","g1f3"]}
+            }))?,
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let dataset = db::dataset(&db)?;
+        let request = "f1000000000000000000000000000010";
+        let started = focus::apply(
+            &mut db,
+            serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":day_at(now)?,"request":request,
+                "expected":0,"repertoire":line,"line":line,"color":"white"
+            }))?,
+            now,
+        )?;
+        assert_eq!(serde_json::to_value(started)?["active"], true);
+        assert_eq!(
+            serde_json::to_value(focus::unseen(&db, now)?)?["unseen"],
+            true
+        );
+        prepare_test_day(&mut db, now)?;
+        let issued = open_study(&mut db)?.expect("introduction at the authored occurrence");
+        let view = serde_json::to_value(issued)?;
+        assert_eq!(view["opening"]["index"], 2);
+        assert_eq!(introduction(&view), "g1f3");
+        Ok(())
+    }
+
+    #[test]
+    fn focused_availability_bounds_the_exact_lead_in_witness() -> Result<()> {
+        use pgn_reader::shakmaty::Position;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("focus-prefix-bound.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let save = |db: &Connection, moves: Vec<String>, start_at, repertoire| {
+            catalog::save_opening(
+                db,
+                &catalog::OpeningInput {
+                    name: "Exact lead-in".into(),
+                    color: "white".into(),
+                    route: chess::Route {
+                        fen: String::new(),
+                        moves,
+                    },
+                    start_at,
+                },
+                repertoire,
+            )
+        };
+        let book = save(&db, vec!["e2e4".into()], 0, None)?;
+        let focused = save(
+            &db,
+            vec!["e2e4".into(), "e7e5".into(), "g1f3".into()],
+            2,
+            Some(&book),
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,?1,?2 FROM active_opening_position
+             WHERE repertoire_id=?3 AND answers=json_array('g1f3')",
+            (now, now + 86_400, &book),
+        )?;
+        prepare_test_day(&mut db, now)?;
+        let dataset = db::dataset(&db)?;
+        let request = "f1000000000000000000000000000009";
+        focus::apply(
+            &mut db,
+            focus::Command::Start {
+                dataset: dataset.clone(),
+                request: request.into(),
+                day: day_at(now)?,
+                expected: 0,
+                scope: focus::Scope {
+                    repertoire: book.clone(),
+                    color: "white".into(),
+                    line: Some(focused),
+                },
+            },
+            now,
+        )?;
+        let unseen = || -> Result<Value> {
+            Ok(serde_json::to_value(focus::unseen(&db, now)?)?["unseen"].clone())
+        };
+        assert_eq!(unseen()?, true);
+        crate::opening_catalog::archive_line(&db, &book)?;
+        assert_eq!(unseen()?, false);
+
+        // Vary only opponent moves. All these real published lines share
+        // the lead-in, and each authors its learner move only after it.
+        let mut board = chess::position("")?;
+        let opening_move = chess::parse_move(&board, "e2e4")?;
+        board.play_unchecked(opening_move);
+        let mut alternatives = Vec::new();
+        for opponent in board.legal_moves() {
+            let mut continuation = board.clone();
+            continuation.play_unchecked(opponent);
+            let learner = chess::parse_move(&continuation, "g1f3")?;
+            continuation.play_unchecked(learner);
+            for reply in continuation.legal_moves() {
+                alternatives.push(vec![
+                    "e2e4".into(),
+                    chess::uci(opponent),
+                    "g1f3".into(),
+                    chess::uci(reply),
+                ]);
+            }
+        }
+        let steps = Arc::new(AtomicUsize::new(0));
+        let meter = steps.clone();
+        db.progress_handler(
+            1,
+            Some(move || {
+                meter.fetch_add(1, Relaxed);
+                false
+            }),
+        );
+        let mut measured = Vec::new();
+        for (index, moves) in alternatives.into_iter().take(249).enumerate() {
+            save(&db, moves, 2, Some(&book))?;
+            match index + 2 {
+                128 => assert_eq!(unseen()?, false),
+                129 | 250 => {
+                    steps.store(0, Relaxed);
+                    assert!(
+                        matches!(unseen(), Err(error) if error.is::<catalog::RouteUnavailable>())
+                    );
+                    measured.push(steps.load(Relaxed));
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(measured.len(), 2);
+        assert!(
+            measured[1] <= measured[0] + 128,
+            "Focus prefix overflow SQL work grew from {} to {} VM steps",
+            measured[0],
+            measured[1]
+        );
+        assert_eq!(
+            serde_json::to_value(focus::current(&db, now)?)?["request"],
+            request
+        );
+        let stopped = focus::apply(
+            &mut db,
+            focus::Command::Stop {
+                dataset,
+                request: request.into(),
+            },
+            now,
+        )?;
+        assert_eq!(
+            serde_json::to_value(stopped)?,
+            json!({"request":request,"active":false})
+        );
         assert!(focus::current(&db, now)?.is_none());
         Ok(())
     }

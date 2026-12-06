@@ -190,35 +190,6 @@ struct Candidate {
     line: String,
 }
 
-/// A lead-in can be introduced only if an active line authors this exact
-/// canonical prefix at the learner occurrence.
-pub(super) fn authored_prefix(
-    db: &Connection,
-    repertoire: &str,
-    color: &str,
-    route: &chess::Route,
-    ply: usize,
-) -> Result<bool> {
-    let mut lower = serde_json::to_string(&route.moves[..=ply])?;
-    lower.pop();
-    let upper = format!("{lower}~");
-    let mut query = db.prepare_cached(
-        "SELECT EXISTS(
-            SELECT 1 FROM opening_catalog_head h
-            CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
-                ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-            CROSS JOIN openings o ON o.id=m.line
-            WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
-              AND m.drill_path>=?4 AND m.drill_path<?5 AND o.start_at<=?6
-        )",
-    )?;
-    Ok(
-        query.query_row((repertoire, color, &route.fen, lower, upper, ply), |row| {
-            row.get(0)
-        })?,
-    )
-}
-
 fn prepare_scope(
     db: &Connection,
     day: &Day,
@@ -240,17 +211,14 @@ fn prepare_scope(
     };
     let exact_line = focus.and_then(|scope| scope.line.as_deref());
     let route_filter = if exact_line.is_some() {
-        " AND m.line=?3"
+        " AND id=?3"
     } else {
         ""
     };
     let mut stmt = db.prepare_cached(&format!(
-        "SELECT m.line,octet_length(o.canonical_route),o.start_at
-         FROM opening_catalog_head h
-         CROSS JOIN opening_catalog_line m ON
-             (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-         CROSS JOIN openings o ON o.id=m.line
-         WHERE (h.repertoire,h.color)=(?1,?2){route_filter}",
+        "SELECT id,octet_length(route),start_at
+         FROM active_opening_routes
+         WHERE (repertoire_id,color)=(?1,?2){route_filter}",
     ))?;
     let mut rows = if let Some(line) = exact_line {
         stmt.query((repertoire, color, line))?
@@ -260,8 +228,8 @@ fn prepare_scope(
     // Read only route metadata from the scope cursor. The addressed projection
     // below uses the remaining budget after processing each preceding route.
     let mut load_route = db.prepare_cached(
-        "SELECT CASE WHEN octet_length(canonical_route)<=?2 THEN canonical_route END
-         FROM openings WHERE id=?1",
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+         FROM active_opening_routes WHERE id=?1",
     )?;
     let mut best = HashMap::<usize, Candidate>::new();
     let anchor_ids: HashSet<_> = anchors.iter().map(|&i| entries[i].card.as_str()).collect();
@@ -273,9 +241,7 @@ fn prepare_scope(
     )?;
     while let Some(row) = rows.next()? {
         ensure!(Instant::now() < deadline, Preparing);
-        let Some(route_bytes) = row.get::<_, Option<usize>>(1)? else {
-            continue;
-        };
+        let route_bytes = row.get::<_, Option<usize>>(1)?.ok_or(Preparing)?;
         let allowance = MAX_ROUTE_BYTES.min(*remaining);
         ensure!(route_bytes <= allowance, Preparing);
         let line: String = row.get(0)?;
@@ -314,7 +280,11 @@ fn prepare_scope(
                 let authored = if ply >= start_at {
                     true
                 } else {
-                    authored_prefix(db, repertoire, color, &route, ply)?
+                    // Match complete canonical move tokens from the same root.
+                    // A matching position reached by another path is insufficient.
+                    crate::catalog::published_authorizes_prefix(
+                        db, repertoire, color, &route.fen, &route.moves[..=ply],
+                    )?
                 };
                 if authored && seen.insert(card.clone()) {
                     occurrences.push((ply, card, learned));
