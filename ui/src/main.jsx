@@ -8,6 +8,7 @@ import { StudyOpeningEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
 import { OpeningBrowser } from "./opening_browser.jsx";
+import { isContinuationDraft } from "./opening_continuation.js";
 import { Openings, Tactics } from "./library.jsx";
 import { Games } from "./games.jsx";
 import { Settings } from "./settings.jsx";
@@ -24,25 +25,25 @@ import { RepertoireConsistency } from "./repertoire_consistency.jsx";
 const openingDraftKey = "tempo-opening-browser-draft";
 const lastOpeningDraftKey = openingDraftKey + ":last";
 const openingDraftFor = dataset => openingDraftKey + ":dataset:" + dataset;
-const sameContinuation = (left, right) => left?.source === "browser" && right?.source === "browser" &&
-  left.dataset === right.dataset && left.continuationId === right.continuationId;
+const sameContinuation = (left, right) => isContinuationDraft(left) && isContinuationDraft(right) &&
+  left.source === right.source && left.dataset === right.dataset && left.continuationId === right.continuationId;
 const sameSaveRequest = (left, right) => JSON.stringify(left.saveRequest ?? null) === JSON.stringify(right.saveRequest ?? null);
 const sameReplacementRequest = (left, right) => JSON.stringify(left.replacementEntry?.command ?? null) ===
   JSON.stringify(right.replacementEntry?.command ?? null);
 
-function readBrowserDraft(key) {
+function readParkedContinuation(key) {
   try { return JSON.parse(sessionStorage.getItem(key)); }
   catch { return null; }
 }
 
-function hasParkedBrowserDraft() {
+function hasParkedContinuation() {
   try { return Boolean(sessionStorage.getItem(lastOpeningDraftKey) || sessionStorage.getItem(openingDraftKey)); }
   catch { return false; }
 }
 
-function savedBrowserDraft(dataset) {
-  const saved = readBrowserDraft(openingDraftFor(dataset)) ?? readBrowserDraft(openingDraftKey);
-  return saved?.source === "browser" && saved.dataset === dataset ? saved : null;
+function savedContinuation(dataset) {
+  const saved = readParkedContinuation(openingDraftFor(dataset)) ?? readParkedContinuation(openingDraftKey);
+  return isContinuationDraft(saved) && saved.dataset === dataset ? saved : null;
 }
 
 const tabs = ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"];
@@ -50,7 +51,7 @@ const tabs = ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"];
 function App({ privateAccess }) {
   const { showOn } = useNotifications();
   const [sounds] = useState(createBoardSounds);
-  const [page, setPage] = useState(() => hasParkedBrowserDraft() ? "Openings" : "Study");
+  const [page, setPage] = useState(() => hasParkedContinuation() ? "Openings" : "Study");
   const [navigationOpen, setNavigationOpen] = useState(false);
   const navigationToggle = useRef(null);
   function closeNavigation() {
@@ -69,26 +70,29 @@ function App({ privateAccess }) {
   const [game, setGame] = useState(null);
   const [createOpening, setCreateOpening] = useState(false);
   const [draft, setDraft] = useState(null);
-  const [browserSettlement, setBrowserSettlement] = useState(null);
+  const [continuationSettlement, setContinuationSettlement] = useState(null);
   const parkedDrafts = useRef(new Map());
   const openingView = useRef({ page, openingTab, draft });
   useLayoutEffect(() => { openingView.current = { page, openingTab, draft }; }, [page, openingTab, draft]);
   const [openingSettings, setOpeningSettings] = useState(false);
   function readParkedDraft(dataset) {
-    return parkedDrafts.current.get(dataset) ?? savedBrowserDraft(dataset);
+    return parkedDrafts.current.get(dataset) ?? savedContinuation(dataset);
   }
   function parkDraft(value) {
-    openingView.current = { ...openingView.current, draft: value };
-    setDraft(value);
+    const current = openingView.current;
+    if (current.page === "Openings" && current.openingTab === "Library" && sameContinuation(current.draft, value)) {
+      openingView.current = { ...current, draft: value };
+      setDraft(draft => sameContinuation(draft, value) ? value : draft);
+    }
     parkedDrafts.current.set(value.dataset, value);
     sessionStorage.setItem(openingDraftFor(value.dataset), JSON.stringify(value));
     sessionStorage.setItem(lastOpeningDraftKey, value.dataset);
-    const legacy = readBrowserDraft(openingDraftKey);
+    const legacy = readParkedContinuation(openingDraftKey);
     if (sameContinuation(legacy, value) && (!legacy.saveRequest || sameSaveRequest(legacy, value))) {
       sessionStorage.removeItem(openingDraftKey);
     }
   }
-  function updateParkedBrowserDraft(expected, update, matchesRequest = sameSaveRequest) {
+  function updateParkedContinuation(expected, update, matchesRequest = sameSaveRequest) {
     const matches = value => sameContinuation(value, expected) && matchesRequest(value, expected);
     const { dataset } = expected;
     if (matches(openingView.current.draft)) openingView.current = { ...openingView.current, draft: update(openingView.current.draft) };
@@ -100,46 +104,50 @@ function App({ privateAccess }) {
       else parkedDrafts.current.delete(dataset);
     }
     for (const key of [openingDraftFor(dataset), openingDraftKey]) {
-      const current = readBrowserDraft(key);
+      const current = readParkedContinuation(key);
       if (!matches(current)) continue;
       const next = update(current);
       if (next) sessionStorage.setItem(key, JSON.stringify(next));
       else sessionStorage.removeItem(key);
     }
-    if (sessionStorage.getItem(lastOpeningDraftKey) === dataset && !savedBrowserDraft(dataset)) {
+    if (sessionStorage.getItem(lastOpeningDraftKey) === dataset && !savedContinuation(dataset)) {
       sessionStorage.removeItem(lastOpeningDraftKey);
     }
   }
-  function browserSaveSettled(expected, { accepted, originActive, error }) {
+  function continuationSaveSettled(expected, { accepted, originActive, error }) {
     const active = openingView.current;
     const currentEditor = active.page === "Openings" && active.openingTab === "Library" &&
       sameContinuation(active.draft, expected) && sameSaveRequest(active.draft, expected);
-    if (currentEditor) setBrowserSettlement({ dataset: expected.dataset, continuationId: expected.continuationId,
+    if (currentEditor) setContinuationSettlement({ dataset: expected.dataset, continuationId: expected.continuationId,
       saveRequest: expected.saveRequest, accepted, error });
-    updateParkedBrowserDraft(expected, current => accepted ? null : { ...current, saveRequest: null });
-    if (currentEditor && accepted && originActive) openBoard();
+    updateParkedContinuation(expected, current => accepted ? null : { ...current, saveRequest: null });
+    if (currentEditor && accepted) {
+      if (expected.source === "game") setCreateOpening(false);
+      if (expected.source === "browser" && originActive) openBoard();
+    }
   }
   function browserReplacementSettled(expected, { accepted, error }) {
     const active = openingView.current;
     if (active.page === "Openings" && active.openingTab === "Library" &&
       sameContinuation(active.draft, expected) && sameReplacementRequest(active.draft, expected)) {
-      setBrowserSettlement({ dataset: expected.dataset, continuationId: expected.continuationId,
+      setContinuationSettlement({ dataset: expected.dataset, continuationId: expected.continuationId,
         replacementCommand: expected.replacementEntry.command, accepted, error });
     }
-    updateParkedBrowserDraft(expected, current => ({
+    updateParkedContinuation(expected, current => ({
       ...current, replacementEntry: null, replacementSaved: accepted || current.replacementSaved,
     }), sameReplacementRequest);
   }
   function backToBoard() {
-    try { updateParkedBrowserDraft(draft, () => null); } catch { /* Explicitly leaving the editor. */ }
+    try { updateParkedContinuation(draft, () => null); } catch { /* Explicitly leaving the editor. */ }
     openBoard();
   }
   function openBoard() {
     setOpeningTab("Browse");
     setPage("Openings");
   }
-  function editBrowserDraft(route) {
-    try { parkDraft(route); } catch { setDraft(route); }
+  function openContinuation(route) {
+    try { parkDraft(route); } catch { /* The editor can still open. */ }
+    setDraft({ ...route, resumed: true });
     setOpeningTab("Library");
   }
   function openExplorerSettings() {
@@ -171,7 +179,12 @@ function App({ privateAccess }) {
     setCaptureOpener(null);
     setPage("Tactics");
   }
-  function addOpening(route) { setCreateOpening(true); setOpeningTab("Library"); setDraft(route); setPage("Openings"); }
+  function addOpening(route) {
+    setCreateOpening(true);
+    setOpeningTab("Library");
+    setDraft(route?.source === "game" ? { ...route, continuationId: crypto.randomUUID() } : route);
+    setPage("Openings");
+  }
   function editCard(target) {
     setOpeningEdited(null);
     setOpeningEdit(target);
@@ -224,20 +237,21 @@ function App({ privateAccess }) {
         onAddOpening={() => addOpening(null)}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}
       {page === "Openings" && <nav aria-label="Openings">{["Browse","Library","Opening Patterns","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=> {
-        if (t === "Library" && openingTab !== t && draft?.source === "browser") setDraft(null);
+        if (t === "Library" && openingTab !== t && isContinuationDraft(draft)) setDraft(null);
         setOpeningTab(t);
       }}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Browse" && <OpeningBrowser
-        sounds={sounds} onDraft={editBrowserDraft} onSettings={openExplorerSettings}
+        sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
         readParkedDraft={readParkedDraft} />}
       {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
-        onBrowserDraft={draft?.source === "browser" ? parkDraft : undefined}
+        onContinuationDraft={isContinuationDraft(draft) ? parkDraft : undefined}
+        onDiscardContinuation={expected => updateParkedContinuation(expected, () => null)}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}
         onBrowserReplacementSettled={browserReplacementSettled}
-        browserSettlement={browserSettlement} onBrowserSaveSettled={browserSaveSettled} onSaved={() => setDraft(null)} />}
+        continuationSettlement={continuationSettlement} onContinuationSaveSettled={continuationSaveSettled} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
         openGame={openGame} openCapture={openCapture} captured={captured}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}

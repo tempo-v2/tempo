@@ -136,17 +136,49 @@ Pending commands resume with their original payload. Once the journal settles
 the command, Browse resumes edits saved in that tab for the same dataset and
 continuation, keeping the journal's replacement outcome.
 
-The browser retains the exact add command, including its resolved anchor,
-before delivery. Browser commands carry a dataset and UUID through the ordinary
-authoring entry point. The Store checks the exact versioned acceptance receipt
-before applying freshness or Catalog effects and records it in the same
+In Games, **Add line from board position** and **Add line for [reply]** both
+open a Library draft at the addressed game prefix. The former starts without a
+destination. The latter preselects the reviewed repertoire and labels the
+opening position with the uncovered reply. The Library uses the game origin,
+draft position and verified dataset to offer Stockfish, including when the
+draft has no reply label or repertoire selected. The equivalent gap draft from
+Opening Patterns uses the same authoring path. Drafts for another profile and
+drafts pending a Save have no Stockfish controls.
+
+The Library owns the draft, and Stockfish supplies optional position evidence.
+Opening a draft makes no engine request. Explicitly asking for scored moves or
+previewing a continuation sends the current FEN to `POST /api/openings/engine-moves`.
+Scored moves use one request with a 5.5-second client deadline. A continuation
+issues one request at a time for at most 16 plies across eight full moves, with
+a seven-second dispatch window and a twelve-second total client deadline. A
+position with no legal moves offers no analysis. Busy or unavailable results
+leave manual authoring available. Hiding the page or leaving the originating
+draft cancels pending reads. Changing the draft position or losing the
+verified profile removes its optional results. Preview writes no persistent
+data. **Use this continuation** appends the preview to the draft only, and the
+separate Save action publishes the selected line.
+
+The shared browser journal retains one exact add command per dataset, including
+its resolved anchor, before delivery from Browse or Games. Commands carry the
+dataset and a UUID through the ordinary authoring entry point. A competing
+continuation cannot deliver while the first command is unresolved. Initial
+delivery and retry both check the exact continuation and command under the
+same per-dataset lock used for retention and settlement. The browser starts
+the request inside that lock and releases it before waiting for the response.
+If another tab has settled or replaced the command, the old editor makes no
+request and directs the user to Browse for the currently retained draft. The Store
+checks the exact versioned acceptance receipt before applying freshness or
+Catalog effects and records it in the same
 transaction as publication. One receipt write counts toward the existing
 128-write limit. An accepted retry returns its original result even if
 a later edit archived the line. A changed payload using the same UUID is
 rejected. The browser requires the saved line and repertoire from the accepted
 response before it clears the exact request. An incomplete response preserves
-the frozen request for retry. A typed authoring rejection releases that exact
-request so the user can correct the draft. A reopened form drops its pending
-controls when its exact request settles. A result received after leaving
+the frozen request for an explicit retry. After navigation or reload, Browse
+offers the original draft for the verified dataset. A typed authoring rejection
+releases that exact request so the user can correct the draft. In Browse and
+Games, the resumed editor preserves same-tab corrections after rejection, and
+the shared journal takes precedence for an unresolved request. A reopened form
+drops its pending controls when its exact request settles. A result received after leaving
 the form leaves the active view in place. Existing no-request callers continue
 to use the existing line authoring contract.

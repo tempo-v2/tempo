@@ -120,7 +120,7 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
     assert.equal(gameReads[1].dataset, replay.dataset);
     await act(async () => { gameReads[1].resolve(Response.json(replay)); });
     assert.deepEqual(draft, { ...replay.route, dataset: replay.dataset,
-      start_at: 4, color: "white", destination: book, uncoveredReply: "Nf6" });
+      start_at: 4, color: "white", destination: book, source: "game", uncoveredReply: "Nf6" });
     await act(async () => {
       [...document.querySelectorAll(".pattern-row")].find(button => button.textContent.includes("Nf3")).click();
     });

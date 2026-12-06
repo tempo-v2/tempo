@@ -43,7 +43,7 @@ export function GameFeedback(props) {
   </section>;
 }
 
-function FeedbackForGame({ game, ply, onPly, retained, onSelect, onAddLine }) {
+function FeedbackForGame({ game, ply, onPly, retained, onSelect, onAddLine, onAnalyze }) {
   const initialSelection = useRef(retained?.color === game.learner_color ? retained.id : undefined);
   const [selected, setSelected] = useState(null);
   const [query, setQuery] = useState({ after: "" });
@@ -110,7 +110,7 @@ function FeedbackForGame({ game, ply, onPly, retained, onSelect, onAddLine }) {
     {available.length > 0 && !selected && <p>Choose a repertoire to see where the game first departed from it.</p>}
     {selected && <React.Fragment key={selected.id}>
       <OpeningReview game={game} repertoire={selected} ply={ply} onPly={onPly} onAddLine={onAddLine}
-        onDatasetChanged={setDatasetChanged} />
+        onAnalyze={onAnalyze} onDatasetChanged={setDatasetChanged} />
       <PositionComparison game={game} repertoire={selected.id} ply={ply} onPly={onPly}
         onDatasetChanged={setDatasetChanged} />
     </React.Fragment>}
@@ -125,7 +125,7 @@ function PositionComparison(props) {
   </details>;
 }
 
-function OpeningReview({ game, repertoire, ply, onPly, onAddLine, onDatasetChanged }) {
+function OpeningReview({ game, repertoire, ply, onPly, onAddLine, onAnalyze, onDatasetChanged }) {
   const [view, setView] = useState(null);
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -193,6 +193,9 @@ function OpeningReview({ game, repertoire, ply, onPly, onAddLine, onDatasetChang
       <button className="primary" onClick={() => onPly(target)}>
         {learner ? "Review missed move" : "Review uncovered reply"}
       </button>
+      {onAnalyze && target < game.route.moves.length && <button type="button" onClick={() => onAnalyze(target)}>
+        Analyze your move with Stockfish
+      </button>}
       {continuation === true && <button onClick={() => onAddLine(target, repertoire, played)}>
         Add line for {view.played}
       </button>}

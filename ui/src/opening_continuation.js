@@ -7,10 +7,14 @@ export function readContinuation(dataset) {
   return localStorage.getItem(key(dataset));
 }
 
+export function isContinuationDraft(draft) {
+  return draft?.source === "browser" || draft?.source === "game";
+}
+
 export function decodeContinuation(raw, dataset) {
   if (!raw) return null;
   const draft = JSON.parse(raw);
-  if (draft.source !== "browser" || draft.dataset !== dataset ||
+  if (!isContinuationDraft(draft) || draft.dataset !== dataset ||
     typeof draft.continuationId !== "string" || !Array.isArray(draft.moves) ||
     (draft.replacementEntry && draft.replacementEntry.command.dataset !== dataset) ||
     (draft.saveRequest && draft.saveRequest.dataset !== dataset)) {
@@ -55,6 +59,19 @@ export function retainContinuation(draft) {
       throw new Error("Resume the retained opening continuation before starting another save.");
     }
     return draft;
+  });
+}
+
+export function startLineSave(id, command, deliver) {
+  return navigator.locks.request(key(command.dataset), () => {
+    const current = decodeContinuation(readContinuation(command.dataset), command.dataset);
+    if (!current || current.continuationId !== id || current.replacementEntry ||
+        JSON.stringify(current.saveRequest) !== JSON.stringify(command)) return null;
+    const response = deliver();
+    // Fetch can reject before the lock promise returns the started request.
+    response?.catch(() => {});
+    // Start delivery while the journal still owns the command. Release the lock before its response.
+    return { response };
   });
 }
 
