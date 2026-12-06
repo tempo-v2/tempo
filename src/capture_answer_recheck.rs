@@ -2,9 +2,9 @@
 use super::{
     Candidate, Evidence, GameTacticQualification, InvalidEvidence, PreparedMaterial, catalog,
     checked_position, chess, fork_reports_mate, game_mates, games, params,
-    publish_capture_feedback, tactic_qualification,
+    publish_capture_feedback, saved_opposite_mate, tactic_qualification,
 };
-use crate::{db::Database, writer::Unavailable};
+use crate::{db::Database, tactic_worker_protocol::FindingKind, writer::Unavailable};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{Value, json};
@@ -96,8 +96,23 @@ pub(super) fn apply(
             | game_mates::MaterialClaim::AwaitingCapture => {
                 return Err(super::PendingMateAudit.into());
             }
-            game_mates::MaterialClaim::Open if !fork_reports_mate(tx, &work.game, work.ply)? => {
-                apply_qualified(tx, candidate, evidence, answers, admit)?
+            game_mates::MaterialClaim::Open => {
+                let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
+                if fork_reports_mate(tx, &work.game, work.ply)?
+                    || saved_opposite_mate(
+                        tx,
+                        FindingKind::Fork,
+                        &work.game,
+                        work.ply,
+                        &work.fen,
+                        &candidate.played,
+                        &board,
+                    )?
+                {
+                    "kept"
+                } else {
+                    apply_qualified(tx, candidate, evidence, answers, admit)?
+                }
             }
             _ => "kept",
         }
@@ -216,14 +231,16 @@ mod tests {
 
     #[test]
     fn schema_70_recheck_preserves_receipts_and_permanent_study_holds() -> Result<()> {
-        for (hold, mate_first, recheck_first, already_current) in [
-            (false, false, false, false),
-            (true, false, false, false),
-            (false, true, false, false),
-            (false, false, true, false),
-            (false, false, false, true),
+        for (hold, mate_first, recheck_first, already_current, saved_fork_mate) in [
+            (false, false, false, false, false),
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, true, false, false, true),
+            (false, false, true, false, true),
         ] {
-            let missing_evidence = hold || mate_first || recheck_first;
+            let missing_evidence = hold || (mate_first || recheck_first) && !saved_fork_mate;
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("db");
             let mut db = Database::predecessor(&path, 70)?;
@@ -303,6 +320,26 @@ mod tests {
                 catalog::retire_unverified_game_tactic(&db, &card)?;
                 db.execute("INSERT INTO game_mate_audit(card) VALUES (?1)", [&card])?;
             }
+            if saved_fork_mate {
+                let mut fork_evidence: Evidence = serde_json::from_str(&encoded)?;
+                let Evidence::Evaluated { lines, .. } = &mut fork_evidence else {
+                    unreachable!()
+                };
+                lines[0].score = Score::Mate {
+                    winner: crate::tactic_worker_protocol::Side::White,
+                    moves: 3,
+                };
+                let fork_roots = [chess::forks::ForkRoot {
+                    movement: "c3b5".into(),
+                    piece: chess::forks::ForkPiece::Knight,
+                    targets: ["a7".into(), "c7".into()],
+                }];
+                db.execute(
+                    "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots,outcome,evidence,learner_mate)
+                     VALUES(?1,0,1,?2,?3,?4,?5,'best_outside_candidates',?6,0)",
+                    params![game, chess::position_id(&board), PLAYED, FEN, serde_json::to_string(&fork_roots)?, serde_json::to_string(&fork_evidence)?],
+                )?;
+            }
             drop(db);
 
             Database::migrate_games(&path)?;
@@ -340,7 +377,14 @@ mod tests {
             if mate_first || recheck_first {
                 settle_mate_audit(&mut db)?;
             }
-            if already_current {
+            if saved_fork_mate {
+                assert_eq!(
+                    capture_publication::submit(&mut db, &recheck, &evidence, deadline())?,
+                    "kept"
+                );
+                assert_eq!(status(&db)?.unwrap()["kept"], 1);
+                assert!(catalog::retired_game_tactic(&db, &card)?);
+            } else if already_current {
                 let tx = db.transaction()?;
                 let answers = [BEST.to_owned(), OTHER.to_owned()];
                 assert!(matches!(
@@ -416,10 +460,12 @@ mod tests {
                 db.query_row("SELECT answers FROM cards WHERE id=?1", [&card], |row| {
                     row.get(0)
                 })?;
-            assert_eq!(
-                serde_json::from_str::<Value>(&answers)?,
+            let expected = if saved_fork_mate {
+                json!([BEST])
+            } else {
                 json!([BEST, OTHER])
-            );
+            };
+            assert_eq!(serde_json::from_str::<Value>(&answers)?, expected);
             assert_eq!(
                 serde_json::to_value(review::answer(&mut db, old())?)?,
                 receipt
