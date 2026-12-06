@@ -1169,10 +1169,18 @@ mod tests {
         let path = temp.path().join("retained-reply-repair.sqlite3");
         let mut predecessor = Database::predecessor(&path, version)?;
         Database::add_card_action_fixture(&predecessor)?;
-        // The current publication worker seeds an addressed Queue row. Borrow
-        // its projection column while preparing the predecessor's saved work.
-        predecessor
-            .execute_batch("ALTER TABLE prepared_queue ADD COLUMN opening_due_at INTEGER;")?;
+        // The current worker seeds the predecessor's real saved receipt. Its
+        // independent reader and writer both need these fixture-only capabilities.
+        predecessor.execute_batch(
+            "ALTER TABLE prepared_queue ADD COLUMN opening_due_at INTEGER;
+             DROP VIEW temp.opening_drill_path_input;
+             CREATE VIEW opening_drill_path_input AS
+             SELECT id,repertoire_id,color,
+                    coalesce(octet_length(canonical_route)<=32768,0) AS available,
+                    CASE WHEN octet_length(canonical_route)<=32768 THEN drill_root END AS drill_root,
+                    CASE WHEN octet_length(canonical_route)<=32768 THEN drill_path END AS drill_path
+             FROM openings;",
+        )?;
         let original = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"]
             .map(String::from)
             .to_vec();
@@ -1204,8 +1212,12 @@ mod tests {
         let writer = Writer::start(predecessor, None)?;
         assert!(run_worker(path.clone(), writer.clone()).await?);
         let old = Database::read(&path)?;
-        let Status::Saved { receipt } = read_status(&old, &command)? else {
-            panic!("Replacement did not publish on its predecessor");
+        let status = read_status(&old, &command)?;
+        let Status::Saved { receipt } = status else {
+            anyhow::bail!(
+                "Replacement did not publish on schema {version}: {}",
+                serde_json::to_string(&status)?
+            );
         };
         let replacement = card(&old, &root, "d2d4")?;
         let mut seed = Database::open(&path)?;
@@ -1258,7 +1270,10 @@ mod tests {
         queue_store::requeue_corrected_opening(&seed, &replacement, false, now)?;
         while !queue_store::seed_batch(&mut seed)? {}
         Database::remove_card_action_fixture(&seed)?;
-        seed.execute_batch("ALTER TABLE prepared_queue DROP COLUMN opening_due_at;")?;
+        seed.execute_batch(
+            "ALTER TABLE prepared_queue DROP COLUMN opening_due_at;
+             DROP VIEW opening_drill_path_input;",
+        )?;
         drop(seed);
         drop(old);
         drop(writer);
