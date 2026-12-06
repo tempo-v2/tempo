@@ -1931,6 +1931,11 @@ mod tests {
         let key = day_at(now)?;
         save_test_opening(&db, "Fixture", "e2e4")?;
         tactic(&db, "independent-tactic", Some(now - 60))?;
+        db.execute(
+            "INSERT INTO learning
+             SELECT id,5,3,?1,?2 FROM active_cards WHERE kind='opening'",
+            (now - 86400, now - 60),
+        )?;
         while !queue_store::seed_batch(&mut db)? {}
         prepare_test_day(&mut db, now)?;
         let read_order = |db: &Connection| -> Result<(bool, i64, i64)> {
