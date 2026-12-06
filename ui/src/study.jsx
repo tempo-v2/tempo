@@ -313,6 +313,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const confirmedCounts = counts?.ready;
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [focus, setFocus] = useState(null);
+  const [focusStatusFailed, setFocusStatusFailed] = useState(false);
+  const [focusStatusAttempt, setFocusStatusAttempt] = useState(0);
   const [focusError, setFocusError] = useState(null);
   const [stoppingFocus, setStoppingFocus] = useState(false);
   const focusDataset = counts?.latest.dataset;
@@ -323,10 +325,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     return visibleRead(async signal => {
       try {
         const { focus: value } = await readView("study/opening-focus", signal);
-        if (!signal.aborted && (!value || !focusDataset || focusDataset === value.dataset)) setFocus(value);
-      } catch { /* An unavailable status must leave the current card usable. */ }
+        if (signal.aborted) return;
+        if (!value || !focusDataset || focusDataset === value.dataset) setFocus(value);
+        setFocusStatusFailed(false);
+      } catch {
+        if (!signal.aborted) setFocusStatusFailed(true);
+      }
     }, focus?.request ? 5000 : 0, { refreshOnReturn: true });
-  }, [tacticBacklog, studyCovered, focus?.request, focusDataset, focusDay, focusNewCount, card?.attempt, card?.opening?.run]);
+  }, [tacticBacklog, studyCovered, focus?.request, focusDataset, focusDay, focusNewCount, card?.attempt, card?.opening?.run, focusStatusAttempt]);
   const [focusAvailability, setFocusAvailability] = useState(null);
   useEffect(() => {
     if (!focus?.request || studyCovered) return;
@@ -1152,19 +1158,23 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         onClick={() => { recoveryCursors.current.retryRequested = true; void recoverOtherCommands(); }}>Retry saved command</button>
     </div>}
   </>;
-  const focusControls = focus && <section className="study-action" aria-label="Focused opening study">
-    <h2>{focusName ? `Learning new moves from ${focusName}` : "Focused opening study"}</h2>
-    {focusError && <p role="alert">{focusError}</p>}
-    {focus.paused && <p>New opening moves are paused in Settings.</p>}
-    {!focus.paused && !focus.remaining_slots && scopeUnseen !== false &&
-      <p>Today’s new-opening allowance is used. Add a slot to continue.</p>}
-    <div className="controls">
-      <StudyAddNew day={focus.day} dataset={focus.dataset} ready refreshCounts={invalidateCounts}
-        focusRequest={focus.request} needsSlot={!focus.paused && !focus.remaining_slots && scopeUnseen !== false}
-        onAdded={count => { if (count > 0 && !shownCard.current) void next(); }} />
-      <button onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</button>
-    </div>
-  </section>;
+  const focusControls = <>
+    {focusStatusFailed && <p role="status">Could not check focused Study.{" "}
+      <button onClick={() => setFocusStatusAttempt(attempt => attempt + 1)}>Retry focused study status</button></p>}
+    {focus && <section className="study-action" aria-label="Focused opening study">
+      <h2>{focusName ? `Learning new moves from ${focusName}` : "Focused opening study"}</h2>
+      {focusError && <p role="alert">{focusError}</p>}
+      {focus.paused && <p>New opening moves are paused in Settings.</p>}
+      {!focus.paused && !focus.remaining_slots && scopeUnseen !== false &&
+        <p>Today’s new-opening allowance is used. Add a slot to continue.</p>}
+      <div className="controls">
+        <StudyAddNew day={focus.day} dataset={focus.dataset} ready refreshCounts={invalidateCounts}
+          focusRequest={focus.request} needsSlot={!focus.paused && !focus.remaining_slots && scopeUnseen !== false}
+          onAdded={count => { if (count > 0 && !shownCard.current) void next(); }} />
+        <button onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</button>
+      </div>
+    </section>}
+  </>;
   const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;
   if (pending && returningFromEdit(card)) return withNote(<ExerciseLayout label="Study" top={heading}>
     {focusControls}

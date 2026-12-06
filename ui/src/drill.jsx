@@ -79,7 +79,7 @@ function drillPlayback(view, operation, body, issued) {
 function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
-  const startSelection = useRef(opening ? [opening.repertoire] : []);
+  const startSelection = useRef([]);
   const [response, show] = useState(null);
   const view = response?.view;
   const [busy, setBusy] = useState(true);
@@ -123,8 +123,10 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   }, []);
   const start = useCallback(() => {
     const ids = startSelection.current;
-    return send("start", { session_id: sessionId, color, ...(ids.length ? { repertoire_ids: ids } : {}), ...(opening?.line ? { line: opening.line } : {}) });
-  }, [send, color, opening?.line, sessionId]);
+    const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
+      : ids.length ? { repertoire_ids: ids } : {};
+    return send("start", { session_id: sessionId, color, ...scope });
+  }, [send, color, opening, sessionId]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
@@ -198,7 +200,8 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       pending={busy} failed={!!failure} rejected={filterRejected}
       apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
     {!filterOpen && filterRejected && <p role="alert">{filterTooLarge}</p>}
-    {failure && <div role="alert">{failure.message} <button onClick={retry}>Retry</button></div>}
+    {failure && <div role="alert">{failure.message}{failure.code !== "stale_dataset" &&
+      <> <button onClick={retry}>Retry</button></>}</div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Shown move" />
       : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No introduced lines match this drill.",

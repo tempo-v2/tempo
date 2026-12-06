@@ -47,6 +47,26 @@ function savedContinuation(dataset) {
   return isContinuationDraft(saved) && saved.dataset === dataset ? saved : null;
 }
 
+const sameOpeningScope = (left, right) => left.dataset === right.dataset && left.repertoire === right.repertoire &&
+  left.color === right.color && (left.line ?? null) === (right.line ?? null);
+
+async function settleOpeningStart(journal, saved, intent) {
+  let receipt;
+  try {
+    receipt = await api("study/opening-focus", intent, AbortSignal.timeout(3000), { requireJson: true });
+  } catch (error) {
+    // A dataset change cannot resolve what happened in the original dataset.
+    if (error.code === "stale_dataset" || ![400, 409, 422].includes(error.status)) throw error;
+    if (sessionStorage.getItem(journal) === saved) sessionStorage.removeItem(journal);
+    return { rejection: error };
+  }
+  if (receipt?.request !== intent.request || typeof receipt.active !== "boolean") {
+    throw new Error("Could not confirm focused study.");
+  }
+  if (sessionStorage.getItem(journal) === saved) sessionStorage.removeItem(journal);
+  return { receipt };
+}
+
 const tabs = ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"];
 
 function App({ privateAccess }) {
@@ -69,62 +89,71 @@ function App({ privateAccess }) {
   const [openingStudyBook, setOpeningStudyBook] = useState(null);
   const [openingStudyMode, setOpeningStudyMode] = useState(null);
   const [openingStudyError, setOpeningStudyError] = useState(null);
-  const openingStudyCommand = useRef(null);
+  const openingStudySelection = useRef(null);
   const openingStudyDelivery = useRef(null);
+  useEffect(() => () => openingStudyDelivery.current?.abort(), []);
 
   function chooseOpeningStudy(opening) {
-    openingStudyCommand.current = null;
+    openingStudyDelivery.current?.abort();
+    openingStudySelection.current = opening;
     setOpeningStudy(opening);
     setOpeningStudyBook(null);
-    setOpeningStudyMode(null);
+    setOpeningStudyMode(openingStudyDelivery.current ? "starting" : null);
     setOpeningStudyError(null);
     setPage("Opening study");
   }
 
   async function startOpeningIntroductions() {
-    if (!openingStudy || openingStudyDelivery.current) return;
-    const { dataset, repertoire, color, line } = openingStudy;
+    const selection = openingStudySelection.current;
+    if (!selection || openingStudyDelivery.current) return;
+    const { dataset, repertoire, color, line } = selection;
     const journal = "tempo.opening-focus:" + dataset;
-    const sameScope = value => value?.dataset === dataset && value.repertoire === repertoire &&
-      value.color === color && value.line === line;
     const delivery = new AbortController();
+    const stillSelected = () => !delivery.signal.aborted && openingStudySelection.current === selection;
+    function showOutcome({ receipt, rejection }) {
+      if (!stillSelected()) return;
+      if (rejection) throw rejection;
+      if (!receipt.active) {
+        setOpeningStudyError("The selected Study scope changed. Choose Learn new moves again.");
+        return;
+      }
+      setOpeningStudy(current => ({ ...current, focusRequest: receipt.request }));
+      setPage("Study");
+    }
+
     openingStudyDelivery.current = delivery;
     setOpeningStudyMode("starting");
     setOpeningStudyError(null);
     try {
-      let intent = JSON.parse(sessionStorage.getItem(journal));
-      if (intent && !sameScope(intent)) {
-        throw new Error("Return to the previous opening to confirm its Study request.");
+      const saved = sessionStorage.getItem(journal);
+      if (saved !== null) {
+        const previous = JSON.parse(saved);
+        if (previous?.action !== "start" || previous.dataset !== dataset) {
+          throw new Error("Could not recover the saved Study request.");
+        }
+        const outcome = await settleOpeningStart(journal, saved, previous);
+        if (sameOpeningScope(previous, selection)) {
+          showOutcome(outcome);
+          return;
+        }
+        if (!stillSelected()) return;
       }
-      if (!intent) {
-        const previous = await readView("study/opening-focus", AbortSignal.timeout(3000));
-        intent = { action: "start", request: crypto.randomUUID().replaceAll("-", ""),
-          dataset, repertoire, color, line, expected: previous.revision, day: previous.day };
-        sessionStorage.setItem(journal, JSON.stringify(intent));
-      }
-      openingStudyCommand.current = intent;
-      const receipt = await api("study/opening-focus", intent, AbortSignal.timeout(3000), { requireJson: true });
-      if (receipt?.request !== intent.request || typeof receipt.active !== "boolean") {
-        throw new Error("Could not confirm focused study.");
-      }
-      sessionStorage.removeItem(journal);
-      if (openingStudyCommand.current !== intent) return;
-      openingStudyCommand.current = null;
-      if (receipt.active) {
-        setOpeningStudy(current => current && { ...current, focusRequest: receipt.request });
-        setPage("Study");
-      }
-      else setOpeningStudyError("The selected Study scope changed. Choose Learn new moves again.");
+
+      const context = await readView("context", delivery.signal);
+      if (!stillSelected()) return;
+      if (context?.dataset !== dataset) throw new Error("The Study dataset changed. Choose the opening again.");
+      const basis = await readView("study/opening-focus", delivery.signal);
+      if (!stillSelected()) return;
+      const intent = { action: "start", request: crypto.randomUUID().replaceAll("-", ""),
+        dataset, repertoire, color, line, expected: basis.revision, day: basis.day };
+      const envelope = JSON.stringify(intent);
+      sessionStorage.setItem(journal, envelope);
+      showOutcome(await settleOpeningStart(journal, envelope, intent));
     } catch (problem) {
-      if (problem.status >= 400 && problem.status < 500 && problem.status !== 408) {
-        sessionStorage.removeItem(journal);
-      }
-      setOpeningStudyError(problem.message);
+      if (stillSelected()) setOpeningStudyError(problem.message);
     } finally {
-      if (openingStudyDelivery.current === delivery) {
-        openingStudyDelivery.current = null;
-        setOpeningStudyMode(null);
-      }
+      openingStudyDelivery.current = null;
+      setOpeningStudyMode(current => current === "starting" ? null : current);
     }
   }
   const [captureOpener, setCaptureOpener] = useState(null);
@@ -272,7 +301,7 @@ function App({ privateAccess }) {
       <span aria-hidden="true">☰</span>
     </button>
     <nav id="main-navigation" className={navigationOpen ? "navigation-open" : undefined} aria-label="Main navigation">
-      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); openingStudyCommand.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyBook(null); setOpeningStudyMode(null); if (tab === "Openings")
+      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); openingStudyDelivery.current?.abort(); openingStudySelection.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyBook(null); setOpeningStudyMode(null); if (tab === "Openings")
         setOpeningTab("Browse"); setCreateOpening(false); setOpeningEdit(null); setMarked(null); setOpeningEdited(null); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
