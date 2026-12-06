@@ -119,6 +119,8 @@ case "${1:-develop}" in
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
     check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
     check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name
+    check_boundary preview_tests::routed_required_reads_survive_optional_dispatch_deadline
+    check_boundary preview_tests::study_current_and_opening_label_have_independent_admission
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
     check_boundary opening_line::tests::prepared_opening_and_receipt_do_not_depend_on_card_titles
     check_boundary opening_line::tests::singleton_context_caps_authoritative_payload_on_issue_and_resume

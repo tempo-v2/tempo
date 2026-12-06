@@ -62,12 +62,6 @@ function answerDecision(card, intent) {
     card.attempt === intent.attempt && !card.result;
 }
 
-async function studyDataset() {
-  const context = await readView("context");
-  if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Study context was unavailable. Retry.");
-  return context.dataset;
-}
-
 function validStudyCount(value) {
   return (Number.isSafeInteger(value) && value >= 0) ||
     (Number.isSafeInteger(value?.at_least) && value.at_least > 0);
@@ -242,44 +236,71 @@ async function deliverAnswer(intent, fen, onStaleDataset) {
   return result;
 }
 
-function waitForCurrent(signal, delay) {
+function watchStudyAvailability(coverChanges, notify) {
+  document.addEventListener("visibilitychange", notify);
+  coverChanges.addEventListener("change", notify);
+  return () => {
+    document.removeEventListener("visibilitychange", notify);
+    coverChanges.removeEventListener("change", notify);
+  };
+}
+
+function waitForStudyRead(signal, availability, delay) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const timer = delay === undefined ? undefined : setTimeout(finish, delay);
+    const stopWatching = delay === undefined ? availability.watch(() => {
+      if (availability.visible()) finish();
+    }) : undefined;
     function finish() {
-      signal.removeEventListener("abort", cancel);
-      document.removeEventListener("visibilitychange", visible);
+      signal.removeEventListener("abort", finish);
+      stopWatching?.();
       clearTimeout(timer);
       if (signal.aborted) reject(signal.reason);
       else resolve();
     }
-    function cancel() { finish(); }
-    function visible() { if (!document.hidden) finish(); }
-    signal.addEventListener("abort", cancel, { once: true });
-    if (timer === undefined) document.addEventListener("visibilitychange", visible);
+    signal.addEventListener("abort", finish, { once: true });
   });
 }
 
-async function readCurrent(signal) {
+const requiredReadRetryDelays = [300, 900, 1800];
+const requiredReadTimeoutMs = 2000;
+
+async function readRequiredView(path, signal, availability, consume) {
+  let retries = 0;
+  let retryDelay;
   for (;;) {
-    if (document.hidden) await waitForCurrent(signal);
+    while (!availability.visible()) await waitForStudyRead(signal, availability);
     signal.throwIfAborted();
     const visibility = new AbortController();
     const visibleSignal = AbortSignal.any([signal, visibility.signal]);
-    const onVisibility = () => { if (document.hidden) visibility.abort(); };
-    document.addEventListener("visibilitychange", onVisibility);
+    const stopWatching = availability.watch(() => {
+      if (!availability.visible()) visibility.abort();
+    });
     try {
-      try {
-        return await readView("study", visibleSignal);
-      } catch (error) {
-        if (visibleSignal.aborted || error.status !== 503 || error.code !== "view_unavailable") throw error;
+      for (;;) {
+        if (retryDelay !== undefined) {
+          await waitForStudyRead(visibleSignal, availability, retryDelay);
+          visibleSignal.throwIfAborted();
+          retries += 1;
+          retryDelay = undefined;
+        }
+        let payload;
+        try {
+          payload = await readView(path, visibleSignal, requiredReadTimeoutMs);
+        } catch (error) {
+          if (visibleSignal.aborted || error.status !== 503 || error.code !== "view_unavailable"
+              || retries === requiredReadRetryDelays.length) throw error;
+          retryDelay = requiredReadRetryDelays[retries];
+          continue;
+        }
+        visibleSignal.throwIfAborted();
+        return consume(payload);
       }
-      await waitForCurrent(visibleSignal, 300);
-      return await readView("study", visibleSignal);
     } catch (error) {
       if (!visibility.signal.aborted || signal.aborted) throw error;
     } finally {
-      document.removeEventListener("visibilitychange", onVisibility);
+      stopWatching();
     }
   }
 }
@@ -334,30 +355,40 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const retry = useRef(null);
   const preparationRetries = useRef({ identity: null, count: 0, deadline: 0 });
   const nextButton = useRef(null);
-  const currentRead = useRef(null);
-  async function loadCurrent() {
-    currentRead.current?.abort();
+  const requiredRead = useRef(null);
+  const [coverChanges] = useState(() => new EventTarget());
+  async function loadRequiredView(path, consume) {
+    requiredRead.current?.abort();
     const request = new AbortController();
-    currentRead.current = request;
-    const staleAtStart = staleBasis.current;
+    requiredRead.current = request;
     try {
-      const payload = await readCurrent(request.signal);
-      request.signal.throwIfAborted();
+      return await readRequiredView(path, request.signal, {
+        visible: () => !document.hidden && !covered.current,
+        watch: notify => watchStudyAvailability(coverChanges, notify),
+      }, consume);
+    } finally {
+      if (requiredRead.current === request) requiredRead.current = null;
+    }
+  }
+  async function loadCurrent() {
+    const staleAtStart = staleBasis.current;
+    return loadRequiredView("study", payload => {
       if (payload?.dataset) requireEditedDataset(payload.dataset);
       const view = decodeStudyReply(payload);
       if (view && mounted.current) confirmDataset(view.dataset, staleAtStart);
       return view;
-    } finally {
-      if (currentRead.current === request) currentRead.current = null;
-    }
+    });
   }
   const [epoch, setEpoch] = useState(0);
   const [queuedNext, setQueuedNext] = useState(null);
   const mounted = useRef(true);
-  const covered = useRef(overlayOpen);
+  const covered = useRef(studyCovered);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
-  useLayoutEffect(() => { covered.current = studyCovered; }, [studyCovered]);
+  useLayoutEffect(() => {
+    covered.current = studyCovered;
+    coverChanges.dispatchEvent(new Event("change"));
+  }, [studyCovered, coverChanges]);
   async function run(op) {
     if (!op || waiting.current) return;
     waiting.current = true;
@@ -481,10 +512,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
   async function refreshDataset() {
     const staleAtStart = staleBasis.current;
-    const dataset = await studyDataset();
-    requireEditedDataset(dataset);
-    if (mounted.current) confirmDataset(dataset, staleAtStart);
-    return dataset;
+    return loadRequiredView("context", payload => {
+      const dataset = payload?.dataset;
+      if (typeof dataset !== "string" || !dataset) throw new Error("Study context was unavailable. Retry.");
+      requireEditedDataset(dataset);
+      if (mounted.current) confirmDataset(dataset, staleAtStart);
+      return dataset;
+    });
   }
   async function refreshOpening(resolvedDecision) {
     const view = await loadCurrent();
@@ -877,7 +911,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     mounted.current = true;
     return () => {
       mounted.current = false;
-      currentRead.current?.abort();
+      requiredRead.current?.abort();
     };
   }, []);
   useEffect(() => { void run(resumeStudy); }, []);
