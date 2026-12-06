@@ -3275,6 +3275,11 @@ mod tests {
                 crate::daily_store::prepare_test_day(&mut db, now)?;
             }
             assert_eq!(review::counts(&mut db)?.unwrap()["preparing"], false);
+            // The predecessor did not persist the display category.
+            db.execute(
+                "UPDATE attempts SET summary_bucket=NULL WHERE id=?1",
+                [issued.attempt],
+            )?;
             let before = serde_json::to_value(review::next(&mut db, current())?)?;
             assert_eq!(
                 db.query_row(

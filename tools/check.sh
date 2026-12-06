@@ -37,7 +37,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers
     check_boundary capture_publication::tests::material_audit_uses_committed_capture_answers_and_does_not_requalify_legacy_scores
-    check_boundary capture_publication::answer_recheck::tests::schema_70_recheck_preserves_receipts_and_permanent_study_holds
+    check_boundary capture_publication::answer_recheck::tests::schema_71_recheck_preserves_receipts_and_permanent_study_holds
     check_boundary capture_publication::tests::next_work_reads_the_finding_without_catalog_access
     check_boundary capture_publication::tests::saved_longer_mate_outweighs_material_in_both_submission_orders
     check_boundary capture_publication::tests::late_capture_mate_supersedes_a_retained_fork_in_either_order
@@ -84,6 +84,10 @@ case "${1:-develop}" in
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary review::tests::evans_gambit_introductions_share_the_saved_prefix_and_continuation
     check_boundary review::tests::italian_reviews_and_introduction_share_one_authored_pass
+    check_boundary review::tests::same_day_opening_success_keeps_tomorrow_obligation_until_a_later_day
+    check_boundary review::tests::schema_70_retained_study_attempt_resumes_without_a_summary_bucket
+    check_boundary review::tests::opening_acceptance_survives_an_unavailable_summary_bucket
+    check_boundary review::tests::next_consumes_the_published_target_without_reading_mix_inputs
     check_boundary daily_store::opening_pass::tests::planner_prerequisites_are_metered_and_recover_on_the_same_slot
     check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available
     check_boundary daily_store::tests::failed_forecast_capture_consumes_only_the_optional_daily_claim

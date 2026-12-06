@@ -4,14 +4,18 @@ use super::{
     checked_position, chess, fork_reports_mate, game_mates, games, params,
     publish_capture_feedback, saved_opposite_mate, tactic_qualification,
 };
-use crate::{db::Database, tactic_worker_protocol::FindingKind, writer::Unavailable};
+use crate::{
+    db::{CAPTURE_ANSWER_SCHEMA, Database},
+    tactic_worker_protocol::FindingKind,
+    writer::Unavailable,
+};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{Value, json};
 use std::time::Instant;
 
 pub(super) fn available(db: &Connection) -> Result<bool> {
-    Ok(Database::version(db)? >= 71)
+    Ok(Database::version(db)? >= CAPTURE_ANSWER_SCHEMA)
 }
 
 pub(super) fn state(db: &Connection, game: &str, ply: usize) -> Result<Option<Option<String>>> {
@@ -230,7 +234,7 @@ mod tests {
     const PLAYED: &str = "d2d1";
 
     #[test]
-    fn schema_70_recheck_preserves_receipts_and_permanent_study_holds() -> Result<()> {
+    fn schema_71_recheck_preserves_receipts_and_permanent_study_holds() -> Result<()> {
         for (hold, mate_first, recheck_first, already_current, saved_fork_mate) in [
             (false, false, false, false, false),
             (true, false, false, false, false),
@@ -243,7 +247,7 @@ mod tests {
             let missing_evidence = hold || (mate_first || recheck_first) && !saved_fork_mate;
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("db");
-            let mut db = Database::predecessor(&path, 70)?;
+            let mut db = Database::predecessor(&path, 71)?;
             let pgn = format!(
                 "[White \"Learner\"]\n[Black \"Other\"]\n[Date \"2026.12.06\"]\n[FEN \"{FEN}\"]\n\n28. Kd1 0-1"
             );

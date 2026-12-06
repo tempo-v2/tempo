@@ -65,7 +65,7 @@ rule governs cases outside this exception.
 
 Study issues one versioned set and accepts any member. The learner sees the
 accepted captures and any optional engine preference only after answering.
-Schema 71 rechecks the previously committed capture cohort in bounded worker
+Schema 72 rechecks the previously committed capture cohort in bounded worker
 turns. Complete stored scores skip engine admission. The existing search
 budget covers missing or invalid scores. The new verdict and any Catalog
 change commit together. Prior worker receipts, attempts, grading and
