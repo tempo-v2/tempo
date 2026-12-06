@@ -80,6 +80,10 @@ case "${1:-develop}" in
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary review::tests::evans_gambit_introductions_share_the_saved_prefix_and_continuation
     check_boundary review::tests::italian_reviews_and_introduction_share_one_authored_pass
+    check_boundary review::tests::same_day_opening_success_keeps_tomorrow_obligation_until_a_later_day
+    check_boundary review::tests::schema_70_retained_study_attempt_resumes_without_a_summary_bucket
+    check_boundary review::tests::opening_acceptance_survives_an_unavailable_summary_bucket
+    check_boundary review::tests::next_consumes_the_published_target_without_reading_mix_inputs
     check_boundary daily_store::opening_pass::tests::planner_prerequisites_are_metered_and_recover_on_the_same_slot
     check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available
     check_boundary daily_store::tests::failed_forecast_capture_consumes_only_the_optional_daily_claim
