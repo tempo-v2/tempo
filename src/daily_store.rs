@@ -3232,8 +3232,11 @@ mod tests {
             let view = serde_json::to_value(&offer)?;
             assert_eq!(introduction(&view), "c2c3");
             let accepted = opening_action(db, &view, json!({"kind":"play","movement":"c2c3"}))?;
-            assert_eq!(accepted["opening"]["rating"], "Good");
-            opening_action(db, &accepted, json!({"kind":"advance"}))?;
+            assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+            assert_eq!(
+                opening_action(db, &view, json!({"kind":"play","movement":"c2c3"}))?,
+                accepted,
+            );
             let moves = db.prepare(
                 "SELECT answers FROM cards JOIN learning ON learning.card_id=cards.id ORDER BY answers",
             )?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
