@@ -85,12 +85,12 @@ function comparisonText(score, best, color) {
   return `${value} (${(loss / 100).toFixed(2)} pawns worse)`;
 }
 
-export function GameTacticComparison({ feedback }) {
+export function GameTacticComparison({ feedback, multipleAnswers = false }) {
   if (!feedback) return null;
   const { best, game, tried, color, depth } = feedback;
   return <div className="feedback">
     <p>Stockfish · depth {depth}</p>
-    <p>Best move · {best.san} · {scoreText(best.score, color)}</p>
+    <p>{multipleAnswers ? "Engine preference" : "Best move"} · {best.san} · {scoreText(best.score, color)}</p>
     <p>Played in your game · {game.san} · {comparisonText(game.score, best.score, color)}</p>
     {tried && <p>Tried in Study · {tried.san} · {comparisonText(tried.score, best.score, color)}</p>}
   </div>;
