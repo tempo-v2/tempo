@@ -236,49 +236,70 @@ async function deliverAnswer(intent, fen, onStaleDataset) {
   return result;
 }
 
-function waitForCurrent(signal, delay) {
+function watchStudyAvailability(coverChanges, notify) {
+  document.addEventListener("visibilitychange", notify);
+  coverChanges.addEventListener("change", notify);
+  return () => {
+    document.removeEventListener("visibilitychange", notify);
+    coverChanges.removeEventListener("change", notify);
+  };
+}
+
+function waitForStudyRead(signal, availability, delay) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const timer = delay === undefined ? undefined : setTimeout(finish, delay);
+    const stopWatching = delay === undefined ? availability.watch(() => {
+      if (availability.visible()) finish();
+    }) : undefined;
     function finish() {
-      signal.removeEventListener("abort", cancel);
-      document.removeEventListener("visibilitychange", visible);
+      signal.removeEventListener("abort", finish);
+      stopWatching?.();
       clearTimeout(timer);
       if (signal.aborted) reject(signal.reason);
       else resolve();
     }
-    function cancel() { finish(); }
-    function visible() { if (!document.hidden) finish(); }
-    signal.addEventListener("abort", cancel, { once: true });
-    if (timer === undefined) document.addEventListener("visibilitychange", visible);
+    signal.addEventListener("abort", finish, { once: true });
   });
 }
 
 const requiredReadRetryDelays = [300, 900, 1800];
 
-async function readRequiredView(path, signal) {
+async function readRequiredView(path, signal, availability, consume) {
   let retries = 0;
+  let retryDelay;
   for (;;) {
-    if (document.hidden) await waitForCurrent(signal);
+    while (!availability.visible()) await waitForStudyRead(signal, availability);
     signal.throwIfAborted();
     const visibility = new AbortController();
     const visibleSignal = AbortSignal.any([signal, visibility.signal]);
-    const onVisibility = () => { if (document.hidden) visibility.abort(); };
-    document.addEventListener("visibilitychange", onVisibility);
+    const stopWatching = availability.watch(() => {
+      if (!availability.visible()) visibility.abort();
+    });
     try {
       for (;;) {
+        if (retryDelay !== undefined) {
+          await waitForStudyRead(visibleSignal, availability, retryDelay);
+          visibleSignal.throwIfAborted();
+          retries += 1;
+          retryDelay = undefined;
+        }
+        let payload;
         try {
-          return await readView(path, visibleSignal);
+          payload = await readView(path, visibleSignal);
         } catch (error) {
           if (visibleSignal.aborted || error.status !== 503 || error.code !== "view_unavailable"
               || retries === requiredReadRetryDelays.length) throw error;
+          retryDelay = requiredReadRetryDelays[retries];
+          continue;
         }
-        await waitForCurrent(visibleSignal, requiredReadRetryDelays[retries++]);
+        visibleSignal.throwIfAborted();
+        return consume(payload);
       }
     } catch (error) {
       if (!visibility.signal.aborted || signal.aborted) throw error;
     } finally {
-      document.removeEventListener("visibilitychange", onVisibility);
+      stopWatching();
     }
   }
 }
@@ -334,14 +355,16 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const preparationRetries = useRef({ identity: null, count: 0, deadline: 0 });
   const nextButton = useRef(null);
   const requiredRead = useRef(null);
+  const [coverChanges] = useState(() => new EventTarget());
   async function loadRequiredView(path, consume) {
     requiredRead.current?.abort();
     const request = new AbortController();
     requiredRead.current = request;
     try {
-      const payload = await readRequiredView(path, request.signal);
-      request.signal.throwIfAborted();
-      return consume(payload);
+      return await readRequiredView(path, request.signal, {
+        visible: () => !document.hidden && !covered.current,
+        watch: notify => watchStudyAvailability(coverChanges, notify),
+      }, consume);
     } finally {
       if (requiredRead.current === request) requiredRead.current = null;
     }
@@ -358,10 +381,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const [epoch, setEpoch] = useState(0);
   const [queuedNext, setQueuedNext] = useState(null);
   const mounted = useRef(true);
-  const covered = useRef(overlayOpen);
+  const covered = useRef(studyCovered);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
-  useLayoutEffect(() => { covered.current = studyCovered; }, [studyCovered]);
+  useLayoutEffect(() => {
+    covered.current = studyCovered;
+    coverChanges.dispatchEvent(new Event("change"));
+  }, [studyCovered, coverChanges]);
   async function run(op) {
     if (!op || waiting.current) return;
     waiting.current = true;
