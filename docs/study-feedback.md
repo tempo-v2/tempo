@@ -198,6 +198,11 @@ remaining allowance. Navigation and replacement cancel obsolete deliveries.
 Invalid responses and other error codes go directly to the existing error
 handling. These reads create no attempts, grades, or receipt effects.
 
+Typed required-read failures carry a small `X-Tempo-Read-Diagnostic`
+response header with the reader, failure stage, elapsed time, sampled SQL
+steps, SQLite error code when available, and observed slot occupancy. The
+browser bases retry decisions on the existing HTTP status and response code.
+
 The opening heading displays the addressed repertoire name carried by Current
 or Next before input, alongside the issued practice color. A view without an
 inline name may read the optional label for that visible run. It defaults to
