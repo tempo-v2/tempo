@@ -397,12 +397,16 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       case "/api/study/tactic-feedback/23":
       case "/api/study/tactic-feedback/21":
         return Response.json(null);
+      case "/api/move-glyphs/study/21":
+        return Response.json(null);
+      case "/api/move-glyphs/study/24":
+        return Response.json({ move: [], played: ["white_better", "white_winning"] });
       case "/api/study/tactic-feedback/24":
         captureFeedbackReads += 1;
         return Response.json({ depth: 10, best: "f1h3", targets: [],
           best_score: { kind: "centipawns", white: 652 }, game: {
-            first_move: "d2d1", score: { kind: "centipawns", white: -970 },
-          } });
+            first_move: "d2d1", score: { kind: "centipawns", white: 200 },
+          }, game_glyphs: ["white_better"], submitted_is_game: true });
       case "/api/study/notes/23/address":
       case "/api/study/notes/21/address":
       case "/api/study/notes/24/address":
@@ -605,6 +609,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     await remount();
     assert.match(studyText(), /Answer: Bxh3 or Qxh3/);
     assert.match(studyText(), /Engine preference · Bxh3 · \+6\.52/);
+    const submitted = [...document.querySelectorAll("p.feedback")].find(row => row.textContent.includes("Played in Study"));
+    assert.deepEqual([...submitted.querySelectorAll("img")].map(node => node.alt), ["White is winning"]);
     assert.equal(captureFeedbackReads, 1);
   } finally {
     await act(async () => { root.unmount(); });

@@ -1086,11 +1086,35 @@ fn departure_disclosure_distinguishes_answered_prefix_from_show_and_replay() -> 
         assert_eq!(accepted["view"]["opening"]["phase"], "accepted");
         let restored = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
         assert_eq!(restored, accepted["view"]);
-        assert_eq!(f.command(command)?.reply, accepted);
+        assert_eq!(
+            restored["opening"]["settled_feedback"].as_bool(),
+            (role == "recall").then_some(true),
+            "{role}"
+        );
+        assert_eq!(f.command(command.clone())?.reply, accepted);
         let step: StepQuery = serde_json::from_value(json!({
             "dataset":restored["dataset"],"run":restored["opening"]["run"],
             "revision":restored["opening"]["revision"]
         }))?;
+        assert_eq!(
+            glyph_move(&f.db, step.run, step.revision)?.is_some(),
+            role == "recall",
+            "{role}"
+        );
+        // Predecessor receipts lack this disclosure field. Replay the exact
+        // serialized view while Current can still recover its action fact.
+        let mut predecessor = accepted;
+        predecessor["view"]["opening"]
+            .as_object_mut()
+            .unwrap()
+            .remove("settled_feedback");
+        f.db.execute(
+            "UPDATE opening_session_receipt SET reply=?3 WHERE run=?1 AND revision=?2",
+            (step.run, step.revision - 1, predecessor.to_string()),
+        )?;
+        assert_eq!(f.command(command)?.reply, predecessor);
+        let resumed = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+        assert_eq!(resumed, restored);
         assert_eq!(
             disclosed_step(&f.db, step)?.is_some(),
             role == "recall",

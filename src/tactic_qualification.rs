@@ -2,14 +2,13 @@
 use crate::chess;
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Position};
-use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, collections::HashSet};
 
 pub const DEPTH: u8 = 10;
 const EQUIVALENT_CP: i64 = 30;
 const DECISIVE_CAPTURE_CP: i64 = 300;
 
-use crate::tactic_worker_protocol::Side;
+pub use crate::tactic_evidence::Evidence;
+pub(crate) use crate::tactic_evidence::validated_roots;
 pub use crate::tactic_worker_protocol::{Root, Score};
 
 impl Score {
@@ -22,17 +21,6 @@ impl Score {
             _ => false,
         }
     }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum Evidence {
-    Evaluated {
-        engine: String,
-        depth: u8,
-        lines: Vec<Root>,
-    },
-    Terminal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,56 +114,6 @@ fn unique_decision<'a>(candidates: &[String], lines: &'a [Root]) -> Decision<'a>
     Decision::Unique(&best.first_move)
 }
 
-/// Validate an exact common-depth frame, including coverage and mover-relative order.
-pub(crate) fn validated_roots<'a>(
-    board: &Chess,
-    expected: &[String],
-    expected_depth: u8,
-    evidence: &'a Evidence,
-) -> Result<&'a [Root]> {
-    let legal: HashSet<_> = expected.iter().map(String::as_str).collect();
-    let Evidence::Evaluated {
-        engine,
-        depth,
-        lines,
-    } = evidence
-    else {
-        anyhow::bail!("No complete tactic evaluation")
-    };
-    ensure!(
-        *depth == expected_depth && !engine.is_empty() && engine.len() <= 128,
-        "Unexpected tactic evaluation identity"
-    );
-    ensure!(
-        lines
-            .iter()
-            .all(|root| !matches!(root.score, Score::Mate { moves: 0, .. })),
-        "Invalid mate score"
-    );
-    let scored = lines
-        .iter()
-        .map(|line| line.first_move.as_str())
-        .collect::<HashSet<_>>();
-    ensure!(
-        scored.len() == lines.len()
-            && scored.len() == legal.len()
-            && scored.iter().all(|root| legal.contains(*root)),
-        "Incomplete tactic root coverage"
-    );
-    let side = match board.turn() {
-        Color::White => Side::White,
-        Color::Black => Side::Black,
-    };
-    ensure!(!lines.is_empty(), "No legal tactic roots");
-    ensure!(
-        lines.windows(2).all(
-            |pair| pair[0].score.order(side).cmp(&pair[1].score.order(side)) != Ordering::Less
-        ),
-        "Tactic roots are out of order"
-    );
-    Ok(lines)
-}
-
 pub(crate) fn leads_by_clear_margin(lines: &[Root], movement: &str) -> bool {
     lines.first().is_some_and(|best| {
         best.first_move == movement
@@ -188,6 +126,7 @@ pub(crate) fn leads_by_clear_margin(lines: &[Root], movement: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tactic_worker_protocol::Side;
 
     fn roots(
         fen: &str,

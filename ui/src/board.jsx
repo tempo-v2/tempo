@@ -1,3 +1,4 @@
+import { BoardGlyphs } from "./move_glyphs.jsx";
 import React, { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Board } from "@tempo-v2/core-components";
 import { createPortal } from "react-dom";
@@ -145,7 +146,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
 }
 
 export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes,
-  drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs }) {
+  drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const ref = useRef(null);
@@ -209,6 +210,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   </div>;
   return <div className="board-shell">
     <Board ref={ref} className="board-display" animationDurationMs={animationDurationMs ?? pieceGlideMs} positionIdentity={key} positionRevision={0} fen={fen}
+      surfaceOverlay={badges?.glyphs.length ? <BoardGlyphs {...badges} orientation={orientation} /> : undefined}
       orientation={orientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
       drawnShapes={drawnShapes} lockedDrawingBrush={onDrawingChange ? "blue" : undefined}
       drawingEnabled={drawnShapes ? Boolean(onDrawingChange) : undefined}

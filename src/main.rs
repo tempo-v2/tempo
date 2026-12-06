@@ -46,6 +46,8 @@ mod opening_study_branches;
 mod study_marks;
 use opening_study as opening_session;
 mod game_tactic_feedback;
+mod move_glyph_batch;
+mod move_glyphs;
 mod opening_miss;
 mod opening_playback;
 mod opening_priority;
@@ -73,6 +75,7 @@ mod study_summary_store;
 mod tactic_audit;
 mod tactic_capture;
 mod tactic_import;
+mod tactic_evidence;
 mod tactic_qualification;
 mod tactic_worker_protocol;
 mod tactic_worker_socket;
@@ -923,6 +926,14 @@ async fn read_tactic_feedback(
     Query(query): Query<db::interactive::tactic_feedback::Request>,
 ) -> ViewResult {
     api.read(query.dataset, attempt).await
+}
+
+async fn read_move_glyphs(
+    State(api): State<application::ReadMoveGlyphs>,
+    UrlPath((kind, id)): UrlPath<(db::interactive::move_glyphs::Kind, i64)>,
+    Query(address): Query<db::interactive::move_glyphs::Address>,
+) -> ViewResult {
+    api.read((kind, id, address)).await
 }
 
 async fn read_study_note(
@@ -1933,6 +1944,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
+        .route("/api/move-glyphs/{kind}/{id}", get(read_move_glyphs))
         .route(
             "/api/study/tactic-feedback/{attempt}",
             get(read_tactic_feedback),

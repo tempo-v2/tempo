@@ -3704,19 +3704,20 @@ mod tests {
                 "Good"
             );
             assert!(
-                study_store::missed_tactic_root(&db, study_store::state(&db)?.unwrap())?.is_none()
+                study_store::settled_tactic_root(&db, study_store::state(&db)?.unwrap())?
+                    .is_some_and(|root| root.tried.is_none())
             );
             let (new_attempt, new_play) = issue(&db)?;
             let miss = answer(&mut db, new_play, played)?;
             assert_eq!(miss.view.result.as_ref().unwrap().rating.label(), "Again");
-            let disclosure = study_store::missed_tactic_root(&db, new_attempt)?.unwrap();
+            let disclosure = study_store::settled_tactic_root(&db, new_attempt)?.unwrap();
             let feedback = serde_json::to_value(game_tactic_feedback::read(
                 &db,
                 &disclosure.card,
                 &disclosure.fen,
                 &disclosure.best,
                 &disclosure.version,
-                &disclosure.tried,
+                disclosure.tried.as_deref(),
             )?)?;
             assert_eq!(feedback["best"], best);
             assert_eq!(feedback["game"]["first_move"], played);
@@ -3972,7 +3973,12 @@ mod tests {
             };
             let comparison = |db: &Connection, answer, version| {
                 Ok::<_, anyhow::Error>(serde_json::to_value(game_tactic_feedback::read(
-                    db, &card, fen, answer, version, played,
+                    db,
+                    &card,
+                    fen,
+                    answer,
+                    version,
+                    Some(played),
                 )?)?)
             };
             let audit_state = |db: &Connection| {
@@ -4288,7 +4294,7 @@ mod tests {
                 view.activity,
                 crate::study::Activity::SingleAnswer { result: None, .. }
             ));
-            assert!(study_store::missed_tactic_root(&db, view.attempt)?.is_none());
+            assert!(study_store::settled_tactic_root(&db, view.attempt)?.is_none());
             let answer = || AnswerIntentV1 {
                 attempt: view.attempt,
                 dataset: view.dataset.clone(),
@@ -4299,7 +4305,7 @@ mod tests {
             assert_eq!(accepted["answers"], json!([best, alternate]));
             let display = if rating == "Good" { movement } else { best };
             assert_eq!(accepted["display_move"], display);
-            let miss = study_store::missed_tactic_root(&db, view.attempt)?;
+            let miss = study_store::settled_tactic_root(&db, view.attempt)?;
             if rating == "Again" {
                 let miss = miss.unwrap();
                 let feedback = game_tactic_feedback::read(
@@ -4308,13 +4314,13 @@ mod tests {
                     &miss.fen,
                     &miss.best,
                     &miss.version,
-                    &miss.tried,
+                    miss.tried.as_deref(),
                 )?;
                 let feedback = serde_json::to_value(feedback.unwrap())?;
                 assert_eq!(feedback["best"], best);
                 assert_eq!(feedback["game"]["first_move"], played);
             } else {
-                assert!(miss.is_none());
+                assert!(miss.is_some_and(|root| root.tried.is_none()));
             }
             let writes = db.total_changes();
             assert_eq!(

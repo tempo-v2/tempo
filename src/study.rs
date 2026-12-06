@@ -303,10 +303,10 @@ pub(crate) fn should_select(active: Option<i64>, accepted: bool, after: Option<i
     }
 }
 
-pub(crate) struct TacticMiss {
+pub(crate) struct SettledTacticRoot {
     pub card: String,
     pub fen: String,
     pub best: String,
     pub version: String,
-    pub tried: String,
+    pub tried: Option<String>,
 }
