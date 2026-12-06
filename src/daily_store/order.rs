@@ -86,6 +86,15 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
     Ok(Some(entry))
 }
 
+pub(crate) fn invalidate_head(db: &Connection, entry: &Entry) -> Result<()> {
+    db.execute(
+        "UPDATE study_order_state SET basis=NULL,revision=revision+1
+         WHERE singleton=1 AND head=?1 AND cursor=?2 AND basis=revision",
+        (entry.generation, entry.ordinal),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn advance(db: &Connection, key: &str, entry: &Entry) -> Result<()> {
     // The exact effects of this head were included in the published successors.
     // This runs in the same writer transaction as committing the slot and lease.

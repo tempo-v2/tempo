@@ -302,11 +302,24 @@ fn issue(db: &Connection, entry: &daily_store::order::Entry, now: i64) -> Result
     })
 }
 
+/// Queue rejected a published head and recorded a rebuild marker. The caller
+/// must commit the marker while returning Preparing to Study.
+#[derive(Debug)]
+pub(crate) struct RejectedPublishedHead;
+
+impl std::fmt::Display for RejectedPublishedHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Rejected published Study queue head")
+    }
+}
+impl std::error::Error for RejectedPublishedHead {}
+
 /// Select one actual target and acquire its lease atomically. Every source uses
 /// this same return type and consumer path: fresh work, released work, or retry.
 /// A stale daily plan is Preparing, never an invitation to query Study state.
 pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
     db.execute_batch("SAVEPOINT queue_select")?;
+    let mut rejected_head = None;
     let selected = (|| {
         if let Some(current) = current(db)? {
             return Ok(Some(current));
@@ -321,8 +334,14 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
         };
         if let Some(data) = &entry.opening_pass {
             let pass: opening_pass::Pass = serde_json::from_str(data)?;
-            let first = pass.members.first().ok_or(Preparing)?;
-            let mut selected = issue_pass_member(db, &key, first, now)?.ok_or(Preparing)?;
+            let selected = match pass.members.first() {
+                Some(first) => issue_pass_member(db, &key, first, now)?,
+                None => None,
+            };
+            let Some(mut selected) = selected else {
+                rejected_head = Some(entry);
+                return Err(Preparing.into());
+            };
             db.execute(
                 "INSERT INTO queue_opening_pass VALUES(1,?1,?2,?3,1)
                  ON CONFLICT(singleton) DO UPDATE SET day=excluded.day,work=excluded.work,
@@ -352,6 +371,10 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
         }
         Err(error) => {
             db.execute_batch("ROLLBACK TO queue_select; RELEASE queue_select")?;
+            if let Some(entry) = rejected_head {
+                daily_store::order::invalidate_head(db, &entry)?;
+                return Err(RejectedPublishedHead.into());
+            }
             Err(error)
         }
     }

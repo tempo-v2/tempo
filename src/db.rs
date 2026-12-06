@@ -5,7 +5,8 @@ use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
 pub(crate) const CAPTURE_ANSWER_SCHEMA: i32 = 72;
-pub(crate) const SCHEMA: i32 = 74;
+const STUDY_ORDER_FENCE_SCHEMA: i32 = 74;
+pub(crate) const SCHEMA: i32 = 75;
 pub(crate) const STUDY_SUMMARY_BUCKET: &str =
     "ALTER TABLE attempts ADD COLUMN summary_bucket TEXT;";
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
@@ -369,7 +370,10 @@ impl Database {
         if version >= 73 {
             db.execute_batch(include_str!("opening_study_branches.sql"))?;
         }
-        if version >= 74 {
+        if version >= STUDY_ORDER_FENCE_SCHEMA {
+            db.execute_batch(include_str!("fence_study_order.sql"))?;
+        }
+        if version >= 75 {
             db.execute_batch(include_str!("move_glyphs.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -608,6 +612,9 @@ impl Database {
             if version < 73 {
                 tx.execute_batch(include_str!("opening_study_branches.sql"))?;
             }
+            if version < STUDY_ORDER_FENCE_SCHEMA {
+                tx.execute_batch(include_str!("fence_study_order.sql"))?;
+            }
             tx.execute_batch(include_str!("move_glyphs.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -717,6 +724,7 @@ impl Database {
         tx.execute_batch(STUDY_SUMMARY_BUCKET)?;
         tx.execute_batch(include_str!("capture_answer_recheck.sql"))?;
         tx.execute_batch(include_str!("opening_study_branches.sql"))?;
+        tx.execute_batch(include_str!("fence_study_order.sql"))?;
         tx.execute_batch(include_str!("move_glyphs.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
