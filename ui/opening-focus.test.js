@@ -231,7 +231,7 @@ test("mounted Opening study settles the original start before starting a differe
         await click(browse);
         const study = "Study line " + name;
         await until(() => button(study), "selected saved line is available");
-        if (withdrawn) assert.equal(button("Study line " + scenario.names[0]), undefined, "the old line was withdrawn");
+        if (withdrawn) assert.equal(Boolean(button("Study line " + scenario.names[0])), false, "the old line was withdrawn");
         await click(study);
       }
       const module = { exports: {} };
@@ -245,8 +245,8 @@ test("mounted Opening study settles the original start before starting a differe
         await mount("app");
         if (scenario.foreignFocus) {
           await until(() => button("Next card"), "A's issued result is usable");
-          assert.equal(button("End focused study"), undefined, "B cannot stop focus from A's issued Study");
-          assert.equal(button(addSlot), undefined, "B cannot add slots from A's issued Study");
+          assert.equal(Boolean(button("End focused study")), false, "B cannot stop focus from A's issued Study");
+          assert.equal(Boolean(button(addSlot)), false, "B cannot add slots from A's issued Study");
           const retryStatus = "Retry focused study status";
           await until(() => button(retryStatus), "the foreign status can be retried");
           assert.equal(availabilityReads, 0);
@@ -258,8 +258,8 @@ test("mounted Opening study settles the original start before starting a differe
           const statusesBefore = trace.length;
           await click(retryStatus);
           assert.equal(trace.length, statusesBefore, "a context mismatch fences the dependent status read");
-          assert.equal(button("End focused study"), undefined);
-          assert.equal(button(addSlot), undefined);
+          assert.equal(Boolean(button("End focused study")), false);
+          assert.equal(Boolean(button(addSlot)), false);
 
           contextDataset = "original";
           statusDataset = null;
@@ -341,7 +341,7 @@ test("mounted Opening study settles the original start before starting a differe
         if (scenario.replace || scenario.uncertain) await click("Learn new moves");
         if (scenario.failStatus) {
           await until(() => button("Retry focused study status"), "Study status failure has a bounded recovery action");
-          assert.equal(button("End focused study"), undefined);
+          assert.equal(Boolean(button("End focused study")), false);
           const commandsBeforeRetry = trace.filter(item => item.action);
           failFocusStatus = false;
           await click("Retry focused study status");
@@ -365,7 +365,7 @@ test("mounted Opening study settles the original start before starting a differe
         if (scenario.availability) {
           const fullyLearned = () => document.querySelector("main").textContent.includes("You’ve learned the available moves");
           await until(fullyLearned, "the server can report that no unseen moves remain");
-          assert.equal(button(addSlot), undefined);
+          assert.equal(Boolean(button(addSlot)), false);
           const readsBefore = availabilityReads;
           availability = null;
           await click("Check again");
