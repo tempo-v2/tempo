@@ -75,9 +75,15 @@ fn saved_lines(
     color: &str,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<SavedLine>> {
+    const ROUTE_BUDGET: usize = 4 * 1024 * 1024;
+    let mut remaining = ROUTE_BUDGET;
     let mut query = db.prepare(
-        "SELECT id,name,route,start_at FROM authored_openings
+        "SELECT id,name,octet_length(route),start_at FROM authored_openings
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT 2001",
+    )?;
+    let mut payload = db.prepare_cached(
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+         FROM authored_openings WHERE id=?1",
     )?;
     let mut rows = query.query((repertoire, color))?;
     let mut lines = Vec::new();
@@ -85,16 +91,22 @@ fn saved_lines(
     let mut expanded_work = 0;
     while let Some(row) = rows.next()? {
         check()?;
-        let route = row.get::<_, Option<String>>(2)?.ok_or(catalog::RouteUnavailable)?;
-        let route: chess::Route = serde_json::from_str(&route)?;
+        ensure!(lines.len() < 2000, PreviewUnavailable::WorkLimit);
+        let id: String = row.get(0)?;
+        let size = row.get::<_, Option<usize>>(2)?.ok_or(catalog::RouteUnavailable)?;
+        ensure!(size <= remaining, PreviewUnavailable::WorkLimit);
+        let mut addressed = payload.query((&id, remaining))?;
+        let source = addressed.next()?.ok_or(catalog::RouteUnavailable)?;
+        let route: chess::Route = serde_json::from_str(source.get_ref(0)?.as_str()?)?;
+        remaining -= size;
         moves += route.moves.len();
         expanded_work += route.moves.len().pow(2);
         ensure!(
-            lines.len() < 2000 && moves <= 100_000 && expanded_work <= 8_000_000,
+            moves <= 100_000 && expanded_work <= 8_000_000,
             PreviewUnavailable::WorkLimit
         );
         lines.push(SavedLine {
-            id: row.get(0)?,
+            id,
             input: catalog::OpeningInput {
                 name: row.get(1)?,
                 color: color.into(),

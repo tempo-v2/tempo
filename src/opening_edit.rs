@@ -235,16 +235,19 @@ impl Edit {
     pub fn prepare_route(self, db: &Connection) -> Result<Prepared> {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
         let command = self.command_id("saved-line-route-edit-v2")?;
+        const MAX_SAVED_ROUTE_BYTES: usize = 32 * 1024;
         let (repertoire, name, color, route, start_at) = db
             .query_row(
-                "SELECT repertoire_id,name,color,route,start_at FROM saved_opening_versions WHERE id=?1 AND route IS NOT NULL",
-                [&self.line_id],
+                "SELECT repertoire_id,name,color,
+                        CASE WHEN octet_length(route)<=?2 THEN route END,start_at
+                 FROM saved_opening_versions WHERE id=?1",
+                (&self.line_id, MAX_SAVED_ROUTE_BYTES),
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(3)?,
                         row.get::<_, usize>(4)?,
                     ))
                 },
@@ -254,7 +257,7 @@ impl Edit {
         let mut input = catalog::OpeningInput {
             name,
             color,
-            route: serde_json::from_str(&route)?,
+            route: serde_json::from_str(&route.ok_or(catalog::RouteUnavailable)?)?,
             start_at,
         };
         ensure!(

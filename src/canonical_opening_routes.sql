@@ -46,6 +46,9 @@ FROM published_opening_payloads o
 LEFT JOIN opening_catalog_head h ON (h.repertoire,h.color)=(o.repertoire_id,o.color)
 LEFT JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,o.id);
 
+CREATE VIEW IF NOT EXISTS opening_available_paths AS
+SELECT id FROM openings WHERE canonical_route IS NOT NULL;
+
 -- Fence retained prepared and in-progress orders before the clock and
 -- addressed Catalog revisions advance. These rows are disposable projections.
 UPDATE study_order_state SET basis=NULL,captured_revision=NULL,revision=revision+1

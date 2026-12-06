@@ -897,7 +897,15 @@ mod tests {
             }
             | AuthAction::Read {
                 table_name: "opening_catalog_line",
-                column_name: "repertoire" | "color" | "generation" | "drill_root" | "drill_path",
+                column_name: "repertoire" | "color" | "generation" | "line" | "drill_root" | "drill_path",
+            }
+            | AuthAction::Read {
+                table_name: "opening_available_paths",
+                column_name: "id",
+            }
+            | AuthAction::Read {
+                table_name: "openings",
+                column_name: "id" | "canonical_route",
             }
             | AuthAction::Read {
                 table_name: "opening_catalog_reply",
