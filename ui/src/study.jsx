@@ -27,6 +27,8 @@ import { GameTacticComparison, useGameTacticFeedback } from "./game_tactic_feedb
 import { PositionNote, checkStudyNoteAddress } from "./position_note.jsx";
 
 const preparationRetryDelays = [300, 900, 1800];
+const nextPreparationRetryMs = 2000;
+const nextPreparationLimitMs = 60000;
 const recoveryPage = 8;
 const openingConfirmationMs = 5000;
 
@@ -330,7 +332,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const [submitted, setSubmitted] = useState(null);
   const waiting = useRef(false);
   const retry = useRef(null);
-  const preparationRetries = useRef({ identity: null, count: 0 });
+  const preparationRetries = useRef({ identity: null, count: 0, deadline: 0 });
   const nextButton = useRef(null);
   const currentRead = useRef(null);
   async function loadCurrent() {
@@ -374,17 +376,24 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const preparingNext = error?.studyNext && error.code === "study_preparing";
   const preparationIdentity = preparingNext && JSON.stringify(error.studyNext);
   useEffect(() => {
-    if (!preparationIdentity || pending || overlayOpen) return;
-    if (preparationRetries.current.identity !== preparationIdentity) {
-      preparationRetries.current = { identity: preparationIdentity, count: 0 };
+    if (!preparationIdentity) {
+      preparationRetries.current.identity = null;
+      return;
     }
+    if (preparationRetries.current.identity !== preparationIdentity) {
+      preparationRetries.current = {
+        identity: preparationIdentity, count: 0, deadline: performance.now() + nextPreparationLimitMs,
+      };
+    }
+    if (pending || studyCovered) return;
     let timer;
     function schedule() {
       clearTimeout(timer);
-      const delay = preparationRetryDelays[preparationRetries.current.count];
-      if (document.hidden || delay === undefined) return;
+      const { count, deadline } = preparationRetries.current;
+      const delay = preparationRetryDelays[count] ?? nextPreparationRetryMs;
+      if (document.hidden || performance.now() + delay > deadline) return;
       timer = setTimeout(() => {
-        if (document.hidden || covered.current || waiting.current) return;
+        if (document.hidden || covered.current || waiting.current || performance.now() > deadline) return;
         preparationRetries.current.count += 1;
         retryPreparation();
       }, delay);
@@ -395,7 +404,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [error, preparationIdentity, pending, overlayOpen]);
+  }, [error, preparationIdentity, pending, studyCovered]);
   function dismissStudyNotice() {
     if (noticeId.current === null) return;
     dismiss(noticeId.current);

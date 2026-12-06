@@ -86,6 +86,8 @@ case "${1:-develop}" in
     check_boundary db::interactive::position_notes::tests::game_and_answered_study_share_only_the_addressed_private_note
     check_boundary opening_study_branches::tests::repertoire_branch_proof_through_study_and_receipts
     check_boundary review::tests::evans_gambit_introductions_share_the_saved_prefix_and_continuation
+    check_boundary review::tests::schema_74_fences_prepared_order_and_resumes_issued_pass
+    check_boundary review::tests::study_recovers_a_pass_that_references_an_already_consumed_retry
     check_boundary review::tests::italian_reviews_and_introduction_share_one_authored_pass
     check_boundary review::tests::same_day_opening_success_keeps_tomorrow_obligation_until_a_later_day
     check_boundary review::tests::schema_70_retained_study_attempt_resumes_without_a_summary_bucket
