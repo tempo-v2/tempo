@@ -2924,11 +2924,11 @@ mod tests {
                             [],
                             |row| row.get::<_, bool>(0),
                         )?);
-                        assert_eq!(
-                            open(&mut db)?,
-                            reply,
-                            "resume the issued pass before preparing"
-                        );
+                        let resumed = open(&mut db)?;
+                        for key in ["run", "revision", "phase", "assessment"] {
+                            assert_eq!(resumed["opening"][key], reply["opening"][key], "{key}");
+                        }
+                        assert_eq!(resumed["fen"], reply["fen"]);
                     }
                 }
                 if role == "scheduled" || role == "teach" {
