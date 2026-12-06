@@ -132,12 +132,12 @@ pub fn record_rating(
     db: &Connection,
     card: &str,
     attempt: i64,
-    previous: Option<&str>,
+    _previous: Option<&str>,
     rating: Rating,
     now: i64,
     first_due: Option<(i64, String)>,
 ) -> Result<(RepeatDisposition, Option<String>)> {
-    let (repeat, day) = apply_rating(db, card, attempt, previous, rating, now, first_due, None)?;
+    let (repeat, day) = apply_rating(db, card, attempt, None, rating, now, first_due, None)?;
     Ok((repeat_view(repeat), day))
 }
 
@@ -153,7 +153,7 @@ pub fn external_again(
     db: &Connection,
     card: &str,
     attempt: i64,
-    previous: Option<&str>,
+    _previous: Option<&str>,
     now: i64,
     write_budget: u64,
 ) -> Result<queue_store::RepeatOutcome> {
@@ -161,7 +161,7 @@ pub fn external_again(
         db,
         card,
         attempt,
-        previous,
+        None,
         Rating::Again,
         now,
         None,
@@ -175,7 +175,7 @@ fn apply_rating(
     db: &Connection,
     card: &str,
     attempt: i64,
-    _previous: Option<&str>,
+    opening_work: Option<i64>,
     rating: Rating,
     now: i64,
     first_due: Option<(i64, String)>,
@@ -197,7 +197,10 @@ fn apply_rating(
         daily_store::refresh_parent(db, card, now)?;
     }
     let repeat = if matches!(rating, Rating::Again) {
-        queue_store::admit_repeat(db, card, attempt, now)?
+        match opening_work {
+            Some(work) => queue_store::admit_opening_repeat(db, card, attempt, work, now)?,
+            None => queue_store::admit_repeat(db, card, attempt, now)?,
+        }
     } else {
         queue_store::RepeatOutcome::None
     };
@@ -225,13 +228,14 @@ fn opening_assessment(
         )?,
         Conflict::Attempt
     );
-    let (repeat, _) = record_rating(
+    let (repeat, _) = apply_rating(
         db,
         &assessment.card,
         assessment.attempt,
-        Some("opening"),
+        assessment.work,
         assessment.rating,
         now,
+        None,
         None,
     )?;
     match assessment.rating {
@@ -255,7 +259,7 @@ fn opening_assessment(
             feedback_title: None,
             action: assessment.action,
             rating: assessment.rating,
-            repeat,
+            repeat: repeat_view(repeat),
             answers: assessment.answers,
         },
     };
@@ -2248,7 +2252,7 @@ mod tests {
         use serde_json::json;
         let fixture = tempfile::tempdir()?;
         let path = fixture.path().join("grouped-study-route.sqlite3");
-        let mut db = db::Database::predecessor(&path, 74)?;
+        let mut db = db::Database::predecessor(&path, 75)?;
         let now = Utc::now().timestamp();
         prepare_evans(&mut db, now, EvansPrefix::Exact)?;
         let first = evans_next(&mut db, now)?;
@@ -2943,6 +2947,16 @@ mod tests {
                 assert_eq!(reply["summary_bucket"], bucket);
                 if movement == "c2c3" {
                     if fixture == ItalianFixture::Schema73 {
+                        // This fixture creates current-schema issued state first,
+                        // then models a predecessor just before the stopped upgrade.
+                        db.execute_batch(
+                            "DROP TABLE opening_study_focus;
+                             DROP INDEX queue_opening_focus_pending;
+                             DROP TRIGGER queue_pending_replaced_focus;
+                             ALTER TABLE queue_issued DROP COLUMN opening_focus;
+                             ALTER TABLE queue_pending DROP COLUMN opening_focus;
+                             ALTER TABLE study_add_new DROP COLUMN opening_focus;",
+                        )?;
                         db.pragma_update(None, "user_version", 73)?;
                         db.execute("UPDATE study_order_state SET basis=revision", [])?;
                     }

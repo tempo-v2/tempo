@@ -470,6 +470,9 @@ mod tests {
             } else {
                 db::Database::init(&path)?
             };
+            if preseason {
+                db::Database::add_opening_focus_fixture(&db)?;
+            }
             let tested_id = save(&db, "Tested", color, tested)?;
             if color == "white" {
                 save(&db, "Transposed", color, "1. d4 Nf6 2. Nf3 d5 3. Bf4")?;
@@ -519,6 +522,9 @@ mod tests {
             } else {
                 None
             };
+            if preseason {
+                db::Database::remove_opening_focus_fixture(&db)?;
+            }
             drop(db);
             if preseason {
                 db::Database::migrate_games(&path)?;

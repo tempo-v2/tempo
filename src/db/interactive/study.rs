@@ -16,6 +16,41 @@ pub(crate) fn next(
     }
 }
 
+pub(crate) fn opening_focus(
+    writer: Writer,
+) -> Command<daily_store::focus::Command, daily_store::focus::Delivery> {
+    Command {
+        writer,
+        apply: |db, input| daily_store::focus::apply(db, input, chrono::Utc::now().timestamp()),
+    }
+}
+
+pub(crate) fn opening_focus_status(database: PathBuf) -> Query<String, daily_store::focus::Status> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningStudyFocus,
+        read: |db, dataset| {
+            let tx = db.transaction()?;
+            crate::db::check_dataset(&tx, &dataset)?;
+            daily_store::focus::status(&tx, chrono::Utc::now().timestamp())
+        },
+    }
+}
+
+pub(crate) fn opening_focus_unseen(
+    database: PathBuf,
+) -> Query<String, Option<daily_store::focus::Availability>> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningStudyFocusAvailability,
+        read: |db, dataset| {
+            let tx = db.transaction()?;
+            crate::db::check_dataset(&tx, &dataset)?;
+            daily_store::focus::unseen(&tx, chrono::Utc::now().timestamp())
+        },
+    }
+}
+
 pub(crate) fn answer(writer: Writer) -> Command<AnswerIntentV1, AcceptedView> {
     Command {
         writer,
@@ -138,11 +173,16 @@ pub(crate) fn counts(database: PathBuf) -> Query<(), Option<Value>> {
     }
 }
 
-pub(crate) fn addition_status(database: PathBuf) -> Query<String, daily_store::add_new::Reply> {
+pub(crate) fn addition_status(
+    database: PathBuf,
+) -> Query<(String, String), daily_store::add_new::Reply> {
     Query {
         database,
         slot: optional_read::Reader::StudyAddition,
-        read: |db, request| daily_store::add_new::status(db, &request),
+        read: |db, (request, dataset)| {
+            let snapshot = db.transaction()?;
+            daily_store::add_new::status(&snapshot, &request, &dataset)
+        },
     }
 }
 

@@ -14,21 +14,39 @@ pub(crate) struct Root {
     basis: Basis,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum Basis {
+    Repertoire(RepertoireBasis),
+    Exact {
+        line: String,
+        path: Vec<String>,
+        resets: i64,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-struct Basis {
+struct RepertoireBasis {
     authored_lines: i64,
     authored_replies: i64,
     resets: i64,
 }
 
-fn basis(db: &Connection, repertoire: &str) -> Result<Basis> {
+fn resets(db: &Connection, repertoire: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT revision FROM opening_introduction_resets WHERE repertoire=?1),0)",
+        [repertoire],
+        |row| row.get(0),
+    )?)
+}
+
+fn repertoire_basis(db: &Connection, repertoire: &str) -> Result<RepertoireBasis> {
     let (authored_lines, resets) = db.query_row(
         "SELECT coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=?1),0),
                 coalesce((SELECT revision FROM opening_introduction_resets WHERE repertoire=?1),0)",
         [repertoire],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok(Basis {
+    Ok(RepertoireBasis {
         authored_lines,
         authored_replies: crate::catalog::authored_reply_revision(db, repertoire)?,
         resets,
@@ -37,7 +55,7 @@ fn basis(db: &Connection, repertoire: &str) -> Result<Basis> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct RootCursor {
-    basis: Basis,
+    basis: RepertoireBasis,
     last_fen: String,
     introduced_through: i64,
     eligible: u64,
@@ -58,7 +76,7 @@ pub(crate) fn root_page(
     cursor: Option<RootCursor>,
 ) -> Result<RootPage> {
     const STARTS_PER_PAGE: usize = 4;
-    let basis = basis(db, repertoire)?;
+    let basis = repertoire_basis(db, repertoire)?;
     let mut cursor = match cursor {
         Some(cursor) if cursor.basis == basis => cursor,
         _ => RootCursor {
@@ -93,7 +111,7 @@ pub(crate) fn root_page(
             repertoire: repertoire.to_owned(),
             fen,
             color: color.to_owned(),
-            basis: cursor.basis.clone(),
+            basis: Basis::Repertoire(cursor.basis.clone()),
             introduced_through: cursor.introduced_through,
         };
         if !moves(db, repertoire, &root, &[])?.is_empty() {
@@ -106,13 +124,97 @@ pub(crate) fn root_page(
     Ok(RootPage::More(cursor))
 }
 
+/// Read one published canonical path by its owning repertoire, color and saved line.
+fn exact_path(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    line: &str,
+) -> Result<Option<(String, Vec<String>)>> {
+    let content = db
+        .query_row(
+            "SELECT m.drill_root,m.drill_path FROM opening_catalog_head h
+             CROSS JOIN opening_catalog_line m
+             ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+             WHERE (h.repertoire,h.color,m.line)=(?1,?2,?3)
+               AND m.drill_root IS NOT NULL AND octet_length(m.drill_path)<=?4
+               AND EXISTS(SELECT 1 FROM opening_available_paths p WHERE p.id=m.line)",
+            (repertoire, color, line, chess::MAX_PLIES * 8 + 2),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((fen, path)) = content else {
+        return Ok(None);
+    };
+    let path: Vec<String> = serde_json::from_str(&path)?;
+    ensure!(path.len() <= chess::MAX_PLIES, "Invalid drill route");
+    Ok(Some((fen, path)))
+}
+
+pub(crate) fn exact_root(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    line: &str,
+) -> Result<Option<Root>> {
+    let Some((fen, path)) = exact_path(db, repertoire, color, line)? else {
+        return Ok(None);
+    };
+    let root = Root {
+        repertoire: repertoire.to_owned(),
+        color: color.to_owned(),
+        fen,
+        introduced_through: db.query_row(
+            "SELECT coalesce(max(sequence),0) FROM opening_introduction_order",
+            [],
+            |row| row.get(0),
+        )?,
+        basis: Basis::Exact {
+            line: line.to_owned(),
+            path,
+            resets: resets(db, repertoire)?,
+        },
+    };
+    Ok((!moves(db, repertoire, &root, &[])?.is_empty()).then_some(root))
+}
+
 pub(crate) fn current(db: &Connection, repertoire: &str, issued: &Root) -> Result<bool> {
-    Ok(basis(db, repertoire)? == issued.basis)
+    match &issued.basis {
+        Basis::Repertoire(basis) => Ok(&repertoire_basis(db, repertoire)? == basis),
+        Basis::Exact {
+            line,
+            path,
+            resets: issued_resets,
+        } => Ok(resets(db, repertoire)? == *issued_resets
+            && exact_path(db, repertoire, &issued.color, line)?
+                .is_some_and(|(fen, active_path)| fen == issued.fen && active_path == *path)),
+    }
+}
+
+pub(crate) fn current_reply(
+    db: &Connection,
+    root: &Root,
+    board: &Chess,
+    version: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM active_opening_position c
+            JOIN opening_introduction_order i ON i.card=c.id AND i.version=c.answer_version AND i.repertoire=c.repertoire_id
+            WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)
+              AND i.sequence<=?4 AND c.answer_version=?5
+        )",
+        (&root.repertoire, &root.color, chess::position_id(board), root.introduced_through, version),
+        |row| row.get(0),
+    )?)
 }
 
 // Canonical UCI tokens contain no JSON escapes. All paths that start with
 // this exact token end here (']') or continue (',') after its closing quote.
 fn has_prefix(db: &Connection, repertoire: &str, root: &Root, path: &[String]) -> Result<bool> {
+    if let Basis::Exact { path: exact, .. } = &root.basis {
+        return Ok(exact.starts_with(path));
+    }
     let mut key = serde_json::to_string(path)?;
     key.pop();
     let upper = format!("{key}~");

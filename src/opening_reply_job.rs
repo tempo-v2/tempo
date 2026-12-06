@@ -1238,7 +1238,7 @@ mod tests {
             (&command, &withdrawn),
         )?;
         seed.execute(
-            "INSERT INTO queue_pending
+            "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
              SELECT card_id,kind,availability_version,0,0,NULL FROM prepared_queue WHERE card_id=?1",
             [&reserved],
         )?;

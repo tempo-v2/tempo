@@ -1,0 +1,537 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { Chess } from "chess.js";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+
+const scopePath = "/api/study/opening-focus";
+const journalKey = "tempo.opening-focus:original";
+const repertoire = { id: "italian", color: "white", example_line: "Italian", name_revision: 1 };
+const firstDay = "2026-12-01";
+const laterDay = "2026-12-02";
+
+test("mounted Opening study settles the original start before starting a different selection", async t => {
+  const dir = fileURLToPath(new URL("./src", import.meta.url));
+  const source = await readFile(new URL("./src/main.jsx", import.meta.url), "utf8");
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: dir,
+    stdin: { contents: source.slice(0, source.indexOf('\nconst root = document.getElementById("root")')) +
+      "\nexport { App, Notifications };", resolveDir: dir, loader: "jsx" },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
+    loader: { ".css": "empty" }, write: false,
+  });
+  for (const scenario of [
+    { label: "accepted start with a lost reply and an unavailable Study status", accepted: true,
+      failStatus: true, names: ["First line", "Second line"] },
+    { label: "accepted start with renamed display labels", accepted: true, names: ["Former line title", "Renamed line"] },
+    { label: "accepted start with an absent display label", accepted: true, names: ["First line", undefined] },
+    { label: "an uncertain replay leaves the original command in the journal", accepted: true,
+      uncertain: true, names: ["First line", "Second line"] },
+    { label: "a withdrawn line that never accepted the original start", names: ["First line", "Second line"] },
+    { label: "superseded Study day and revision", rollDay: true, names: ["Line A", "Line B"] },
+    { label: "profile replacement and scoped Recall recovery", replace: true, names: ["Old profile line", "New profile line"] },
+    { label: "navigation during recovery prevents a fresh start", leave: true, names: ["Line A", "Line B"] },
+    { label: "an external publication refreshes availability at the same queue basis", availability: true,
+      names: ["First line", "Second line"] },
+    { label: "reload restores only the label for the current dataset and request", reload: true,
+      names: ["First line", "Second line"] },
+    { label: "issued Study ignores another dataset's focus when counts fail", foreignFocus: true },
+    { label: "legacy ordinary addition waits for its dataset without blocking a focused addition",
+      legacy: true, names: ["First line", "Second line"] },
+    { label: "an accepted addition with a lost reply survives a wrong-profile POST",
+      recoverAddition: "post", names: ["First line", "Second line"] },
+    { label: "an admitted addition retains its journal when a receipt poll crosses profiles",
+      recoverAddition: "poll", names: ["First line", "Second line"] },
+    { label: "a conflict from the owning dataset settles the addition",
+      recoverAddition: "conflict", names: ["First line", "Second line"] },
+    { label: "a profile switch during the start basis read cannot journal or start a new focus",
+      switchDuringBasis: true, names: ["First line", "Second line"] },
+  ]) {
+    await t.test(scenario.label, async t => {
+      const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
+      window.matchMedia = () => ({ matches: true });
+      const session = new Map();
+      const legacyKey = "tempo.study.add-new";
+      const savedLegacy = { request: "a".repeat(32), dataset: "replacement", day: firstDay, kind: "opening", quantity: 2 };
+      if (scenario.legacy) session.set(legacyKey, JSON.stringify(savedLegacy));
+      const storage = values => ({
+        getItem: key => values.get(key) ?? null,
+        setItem: (key, value) => values.set(key, value),
+        removeItem: key => values.delete(key),
+      });
+      const globals = {
+        window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+        requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+        getComputedStyle: () => ({ getPropertyValue: () => "" }),
+        ResizeObserver: class { observe() {} disconnect() {} },
+        sessionStorage: storage(session), localStorage: storage(new Map([["tempo-v2-board-sounds", "false"]])),
+      };
+      const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+      for (const [key, value] of Object.entries(globals)) {
+        Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+      }
+
+      let dataset = "original";
+      let day = firstDay;
+      let revision = 0;
+      let focus = null;
+      let withdrawn = false;
+      let oldDeliveries = 0;
+      let recallDeliveries = 0;
+      let failFocusStatus = false;
+      let availability = scenario.availability ? false : true;
+      let availabilityReads = 0;
+      let countsDataset = scenario.foreignFocus ? null : dataset;
+      let statusDataset = scenario.foreignFocus ? "replacement" : null;
+      let contextDataset = null;
+      let switchDuringBasis = false;
+      let additionDataset = "original";
+      let additionReceipt = null;
+      let activeStudy = scenario.foreignFocus;
+      const recovery = Promise.withResolvers();
+      let replayHeld = false;
+      const trace = [];
+      const scopeReads = [];
+      const availabilityDatasets = [];
+      const scopeEffects = [];
+      const additions = [];
+      const additionDeliveries = [];
+      const drills = [];
+      const stops = [];
+      const nexts = [];
+      const countsReads = [];
+      const unexpected = [];
+      const chess = new Chess();
+      const route = { fen: chess.fen(), moves: ["e2e4", "e7e5", "g1f3"] };
+      const current = {
+        dataset: "original", attempt: 91, kind: "tactic", activity_mode: "single_answer", color: "white",
+        fen: chess.fen(), legal: chess.moves({ verbose: true }).map(move => move.lan),
+        result: { rating: "Again", answers: ["e2e4"], display_move: "e2e4" },
+      };
+      const stale = () => Response.json({ code: "stale_dataset", error: "The Study dataset changed." }, { status: 409 });
+      const accept = intent => {
+        revision += 1;
+        const { repertoire, color, line } = intent;
+        focus = { request: intent.request, dataset, day, scope: { repertoire, color, line }, remaining_slots: 0, paused: false };
+        scopeEffects.push({ line, dataset, day });
+      };
+
+      t.mock.method(globalThis, "fetch", async (path, options) => {
+        const url = new URL(path, "http://tempo.test");
+        switch (url.pathname) {
+          case "/api/context": return Response.json({ dataset: contextDataset ?? dataset });
+          case "/api/settings/opening-playback": return Response.json({ delay_ms: 100 });
+          case "/api/study": return Response.json(activeStudy ? current : null);
+          case "/api/study/counts": {
+            const fromDataset = scenario.foreignFocus ? countsDataset : dataset;
+            countsReads.push(fromDataset);
+            return fromDataset ? Response.json({ dataset: fromDataset, day, reviews: 0, new: 0, preparing: false })
+              : Response.json({}, { status: 503 });
+          }
+          case "/api/study/card-notes":
+          case "/api/study/tactic-title":
+          case "/api/study/tactic-feedback/91":
+            return Response.json(null);
+          case "/api/study/notes/91/address": return Response.json(null);
+          case "/api/study/next": {
+            nexts.push(JSON.parse(options.body));
+            activeStudy = false;
+            return Response.json(null);
+          }
+          case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
+          case "/api/openings/repertoires": return Response.json([repertoire]);
+          case "/api/openings/repertoires/italian/white/lines":
+            return Response.json((withdrawn ? ["second"] : ["first"]).map(id => ({
+              dataset, id, repertoire_id: repertoire.id, color: repertoire.color, route, start_at: 0,
+              name: scenario.names[id === "first" ? 0 : 1],
+            })));
+          case scopePath: {
+            if (options.method !== "POST") {
+              if (switchDuringBasis) {
+                switchDuringBasis = false;
+                dataset = "replacement";
+              }
+              const addressDataset = url.searchParams.get("dataset");
+              scopeReads.push({ addressDataset, dataset });
+              if (addressDataset !== dataset) return stale();
+              trace.push({ revision, day });
+              return failFocusStatus
+                ? Response.json({ code: "view_unavailable" }, { status: 503 })
+                : Response.json({ revision, day, focus: statusDataset ? {
+                  dataset: statusDataset, request: "foreign", day, scope: { ...repertoire, line: null },
+                  paused: false, remaining_slots: 0,
+                } : focus });
+            }
+            const intent = JSON.parse(options.body);
+            if (intent.action === "stop") {
+              assert.equal(intent.dataset, dataset);
+              assert.equal(intent.request, focus?.request);
+              stops.push(intent);
+              focus = null;
+              revision += 1;
+              return Response.json({ request: intent.request, active: false });
+            }
+            trace.push(intent);
+            assert.equal(session.get("tempo.opening-focus:" + intent.dataset), options.body, "send the journaled command");
+            if (intent.dataset !== dataset) return stale();
+            if (intent.line === "first") {
+              oldDeliveries += 1;
+              if (oldDeliveries === 1) {
+                if (scenario.accepted) accept(intent);
+                throw new TypeError("Start reply lost");
+              }
+              if (scenario.uncertain && oldDeliveries === 2) return Response.json({ active: true, request: "unrelated" });
+              if (scenario.leave) {
+                replayHeld = true;
+                await recovery.promise;
+              }
+              if (focus?.request === intent.request) return Response.json({ request: intent.request, active: true });
+            }
+            if (intent.day !== day || intent.expected !== revision) {
+              return Response.json({ request: intent.request, active: false });
+            }
+            if (intent.line === "first" && withdrawn) {
+              return Response.json({ error: "This opening is no longer available" }, { status: 400 });
+            }
+            accept(intent);
+            failFocusStatus = Boolean(scenario.failStatus);
+            return Response.json({ request: intent.request, active: true });
+          }
+          case scopePath + "/availability": {
+            const addressDataset = url.searchParams.get("dataset");
+            availabilityDatasets.push(addressDataset);
+            availabilityReads += 1;
+            if (addressDataset !== dataset || availability === null) return stale();
+            return scenario.failStatus ? Response.json({ code: "view_unavailable" }, { status: 503 })
+              : Response.json({ request: focus?.request, unseen: availability });
+          }
+          case "/api/study/add-new": {
+            const intent = JSON.parse(options.body);
+            assert.equal(intent.opening_focus, focus?.request);
+            if (scenario.recoverAddition) {
+              additionDeliveries.push({ method: "POST", body: options.body, servedBy: additionDataset });
+              if (intent.dataset !== additionDataset) return stale();
+              if (scenario.recoverAddition === "conflict") return Response.json({ status: "conflict" });
+              if (additionReceipt) {
+                assert.equal(options.body, additionReceipt.body);
+                return Response.json(additionReceipt.reply);
+              }
+              additions.push(intent);
+              additionReceipt = { body: options.body, reply: { status: "added", added: 1 } };
+              additionDataset = "replacement";
+              if (scenario.recoverAddition === "post") throw new TypeError("Addition committed, reply lost");
+              return Response.json({ status: "pending" });
+            }
+            additions.push(intent);
+            if (focus) focus = { ...focus, remaining_slots: 1 };
+            return Response.json({ status: "added", added: 1 });
+          }
+          case "/api/drill/start": {
+            const intent = JSON.parse(options.body);
+            drills.push(intent);
+            if (intent.dataset !== dataset) return stale();
+            recallDeliveries += 1;
+            return Response.json({ session_id: intent.session_id, incarnation: "issued", color: "white",
+              revision: 0, status: "empty", fen: "", legal_moves: [] });
+          }
+          case "/api/drill/restart":
+            return Response.json({ code: "drill_session_expired", error: "Session expired." }, { status: 409 });
+          case "/api/drill/stop": return Response.json(null);
+          default:
+            if (url.pathname.startsWith("/api/study/add-new/") && scenario.recoverAddition === "poll") {
+              const addressDataset = url.searchParams.get("dataset");
+              additionDeliveries.push({ method: "GET", path, servedBy: additionDataset });
+              const request = JSON.parse(additionReceipt.body).request;
+              assert.equal(url.pathname, "/api/study/add-new/" + request);
+              if (addressDataset && addressDataset !== additionDataset) return stale();
+              // Both profiles may have the same request ID. The unscoped URL would read B's row.
+              return Response.json(additionReceipt.reply);
+            }
+            unexpected.push(path);
+            return Response.json({ error: "Unexpected request" }, { status: 404 });
+        }
+      });
+
+      const button = name => [...document.querySelectorAll("button")].find(element =>
+        element.textContent.trim() === name || element.getAttribute("aria-label") === name);
+      const click = name => act(async () => {
+        const target = button(name);
+        assert.ok(target && !target.disabled, name);
+        target.click();
+      });
+      const until = async (predicate, label) => {
+        for (let tick = 0; tick < 70 && !predicate(); tick += 1) {
+          await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+        }
+        assert.ok(predicate(), label);
+      };
+      async function chooseLine(name) {
+        await click("Openings");
+        await click("Library");
+        const browse = "Browse moves in Italian (white)";
+        await until(() => button(browse), "repertoire choices are available");
+        await click(browse);
+        const study = "Study line " + name;
+        await until(() => button(study), "selected saved line is available");
+        if (withdrawn) assert.equal(Boolean(button("Study line " + scenario.names[0])), false, "the old line was withdrawn");
+        await click(study);
+      }
+      const module = { exports: {} };
+      new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+      const { App, Notifications } = module.exports;
+      const root = createRoot(document.querySelector("#root"));
+      const mount = key => act(async () => root.render(createElement(Notifications, null, createElement(App, { key }))));
+      const focusHeading = () => document.querySelector('[aria-label="Focused opening study"] h2')?.textContent;
+      const addSlot = "Add 1 opening slot for today";
+      try {
+        await mount("app");
+        if (scenario.foreignFocus) {
+          await until(() => button("Next card"), "A's issued result is usable");
+          assert.equal(Boolean(button("End focused study")), false, "B cannot stop focus from A's issued Study");
+          assert.equal(Boolean(button(addSlot)), false, "B cannot add slots from A's issued Study");
+          const retryStatus = "Retry focused study status";
+          await until(() => button(retryStatus), "the foreign status can be retried");
+          assert.equal(availabilityReads, 0);
+          assert.deepEqual(trace.filter(item => item.action), []);
+          assert.deepEqual(stops, []);
+          assert.deepEqual(additions, []);
+
+          contextDataset = "replacement";
+          statusDataset = null;
+          focus = { dataset, request: "current", day, scope: { repertoire: "italian", color: "white", line: "second" },
+            paused: false, remaining_slots: 0 };
+          const statusesBefore = trace.length;
+          await click(retryStatus);
+          assert.equal(trace.length, statusesBefore + 1, "an active focus is checked against the current context");
+          assert.equal(Boolean(button("End focused study")), false);
+          assert.equal(Boolean(button(addSlot)), false);
+
+          contextDataset = "original";
+          countsDataset = "replacement";
+          await act(async () => window.dispatchEvent(new window.Event("focus")));
+          assert.ok(countsReads.includes("replacement"), "the server delivered counts for another dataset");
+          await click(retryStatus);
+          await until(() => button("End focused study"), "a matching focus appears with stale counts");
+          assert.equal(focusHeading(), "Learning new moves from a saved line");
+          assert.ok(button(addSlot));
+          await click("Next card");
+          assert.deepEqual(nexts, [{ dataset: "original", after: 91 }]);
+          assert.deepEqual(unexpected, []);
+          return;
+        }
+        await chooseLine(scenario.names[0]);
+        trace.length = 0;
+        if (scenario.switchDuringBasis) {
+          switchDuringBasis = true;
+          await click("Learn new moves");
+          assert.deepEqual(scopeReads.at(-1), { addressDataset: "original", dataset: "replacement" });
+          assert.match(document.querySelector("[role=alert]").textContent, /dataset changed/);
+          assert.equal(session.has(journalKey), false, "the foreign revision did not create a local command");
+          assert.deepEqual(trace, [], "the stale basis did not deliver a start");
+          assert.deepEqual(scopeEffects, []);
+          return;
+        }
+        await click("Learn new moves");
+        assert.match(document.querySelector("[role=alert]").textContent, /Start reply lost/);
+        const original = JSON.parse(session.get(journalKey));
+        assert.deepEqual(trace, [{ revision: 0, day: firstDay }, original]);
+        assert.deepEqual(original, { action: "start", request: original.request, dataset: "original",
+          repertoire: "italian", color: "white", line: "first", expected: 0, day: firstDay });
+        withdrawn = true;
+        if (scenario.rollDay) {
+          day = laterDay;
+          revision = 14;
+        }
+        await chooseLine(scenario.names[1]);
+        trace.length = 0;
+        if (scenario.replace) dataset = "replacement";
+        await click("Learn new moves");
+
+        if (scenario.replace) {
+          assert.deepEqual(trace, [original]);
+          assert.match(document.querySelector("[role=alert]").textContent, /dataset changed/);
+          assert.deepEqual(JSON.parse(session.get(journalKey)), original);
+          await click("Recall learned moves");
+          assert.match(document.querySelector("[role=alert]").textContent, /dataset changed/);
+          assert.equal(recallDeliveries, 0);
+          assert.deepEqual(drills[0], { session_id: drills[0].session_id, color: "white",
+            repertoire_ids: ["italian"], line: "second", dataset: "original" });
+
+          await chooseLine(scenario.names[1]);
+          await click("Recall learned moves");
+          assert.equal(recallDeliveries, 1);
+          assert.equal(drills[1].dataset, "replacement");
+          await click("Try again");
+          assert.match(document.querySelector("[role=alert]").textContent, /Session expired/);
+          dataset = "original";
+          await click("Retry");
+          assert.match(document.querySelector("[role=alert]").textContent, /dataset changed/);
+          assert.equal(recallDeliveries, 1);
+          assert.notEqual(drills[2].session_id, drills[1].session_id);
+          assert.deepEqual(drills[2], { ...drills[1], session_id: drills[2].session_id });
+
+          dataset = "replacement";
+          await chooseLine(scenario.names[1]);
+          trace.length = 0;
+        } else if (scenario.leave) {
+          await until(() => replayHeld, "the original delivery is in flight");
+          await click("Openings");
+          await act(async () => recovery.resolve());
+          assert.deepEqual(trace, [original]);
+          assert.equal(session.has(journalKey), false);
+          assert.equal(button("Openings").getAttribute("aria-current"), "page");
+          assert.deepEqual(scopeEffects, []);
+          assert.deepEqual(unexpected, []);
+          return;
+        } else if (scenario.uncertain) {
+          assert.deepEqual(trace, [original], "no new revision read or replacement start while the original delivery is uncertain");
+          assert.deepEqual(JSON.parse(session.get(journalKey)), original);
+          assert.match(document.querySelector("[role=alert]").textContent, /Could not confirm/);
+          trace.length = 0;
+        }
+
+        if (scenario.replace || scenario.uncertain) await click("Learn new moves");
+        if (scenario.failStatus) {
+          await until(() => button("Retry focused study status"), "Study status failure has a bounded recovery action");
+          assert.equal(Boolean(button("End focused study")), false);
+          const commandsBeforeRetry = trace.filter(item => item.action);
+          failFocusStatus = false;
+          await click("Retry focused study status");
+          assert.deepEqual(trace.filter(item => item.action), commandsBeforeRetry, "status Retry does not repeat the accepted start");
+        }
+        await until(() => button("End focused study"), "settled selection enters Study");
+        const expected = scenario.rollDay ? 14 : Number(Boolean(scenario.accepted));
+        const offset = Number(!scenario.replace);
+        assert.deepEqual(trace.slice(0, offset), scenario.replace ? [] : [original]);
+        assert.deepEqual(trace[offset], { revision: expected, day });
+        const started = trace[offset + 1];
+        assert.deepEqual(started, { action: "start", request: started.request, dataset,
+          repertoire: "italian", color: "white", line: "second", expected, day });
+        assert.notEqual(started.request, original.request);
+        assert.deepEqual(scopeEffects, [
+          ...(scenario.accepted ? [{ line: "first", dataset, day: firstDay }] : []),
+          { line: "second", dataset, day },
+        ]);
+        assert.equal(session.has(journalKey), Boolean(scenario.replace));
+        assert.deepEqual(additions, [], "starting a focus never adds a slot");
+        if (scenario.availability) {
+          const fullyLearned = () => document.querySelector("main").textContent.includes("You’ve learned the available moves");
+          await until(fullyLearned, "the server can report that no unseen moves remain");
+          assert.equal(Boolean(button(addSlot)), false);
+          const readsBefore = availabilityReads;
+          availability = null;
+          await click("Check again");
+          await until(() => button(addSlot), "failed revalidation restores the optional Add control");
+          assert.ok(availabilityReads > readsBefore);
+          assert.equal(availabilityDatasets.at(-1), dataset, "availability sends the focused dataset");
+          const readsBeforePublication = availabilityReads;
+          availability = true;
+          await click("Check again");
+          await until(() => availabilityReads > readsBeforePublication, "Check again refreshes the unchanged focus");
+          assert.equal(fullyLearned(), false);
+          assert.equal(focus.request, started.request);
+          assert.ok(nexts.every(intent => intent.dataset === dataset && intent.after === null));
+        }
+        if (scenario.reload) {
+          assert.equal(focusHeading(), "Learning new moves from Second line");
+          await mount("reload");
+          await until(() => button("End focused study"), "reloaded Study finds the accepted focus");
+          assert.equal(focusHeading(), "Learning new moves from Second line");
+          focus = { ...focus, request: "another-focus", scope: { ...focus.scope, line: null } };
+          await mount("external-focus");
+          await until(() => button("End focused study"), "reloaded Study finds another selection");
+          assert.equal(focusHeading(), "Learning new moves from a repertoire");
+          assert.deepEqual(additions, []);
+          assert.deepEqual(unexpected, []);
+          return;
+        }
+        if (scenario.recoverAddition) {
+          const journal = "tempo.study.add-new:original";
+          const retry = "Retry addition";
+          const recoveryMessage = "Return to the original Study profile to confirm this addition.";
+          const visibilityChange = () => act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          await click(addSlot);
+          if (scenario.recoverAddition === "conflict") {
+            assert.match(document.querySelector("main").textContent, /request no longer matches/);
+            assert.equal(session.has(journal), false);
+            assert.equal(additions.length, 0);
+            return;
+          }
+          const saved = session.get(journal);
+          const intent = JSON.parse(saved);
+          assert.equal(intent.opening_focus, started.request);
+          assert.equal(intent.dataset, "original");
+          if (scenario.recoverAddition === "post") {
+            await until(() => button(retry), "the lost acceptance can be retried");
+            assert.equal(contextDataset, null, "the last observed context still identifies A");
+            await click(retry);
+            assert.deepEqual(additionDeliveries[1], { method: "POST", body: saved, servedBy: "replacement" });
+          } else {
+            await visibilityChange();
+            assert.deepEqual(additionDeliveries[1], { method: "GET",
+              path: "/api/study/add-new/" + intent.request + "?dataset=original", servedBy: "replacement" });
+          }
+          await until(() => document.querySelector("main").textContent.includes(recoveryMessage), "the profile change is shown");
+          assert.equal(session.get(journal), saved, "the other profile cannot settle the original addition");
+          assert.deepEqual(additions, [intent], "the addition committed once in A");
+
+          contextDataset = "replacement";
+          const deliveredBefore = additionDeliveries.length;
+          await visibilityChange();
+          await click(retry);
+          assert.equal(additionDeliveries.length, deliveredBefore, "retry and visibility cannot send A's envelope into known B");
+          assert.equal(session.get(journal), saved);
+          if (scenario.recoverAddition === "poll") {
+            activeStudy = true;
+            await mount("reloaded-pending-addition");
+            await until(() => button(retry), "reload leaves recovery available for A's retained Study card");
+            assert.equal(additionDeliveries.length, deliveredBefore, "reload checks context before recovering from A's journal");
+            assert.equal(session.get(journal), saved);
+          }
+
+          contextDataset = "original";
+          additionDataset = "original";
+          await click(retry);
+          await until(() => !session.has(journal), "A recovers and confirms the original receipt");
+          assert.deepEqual(additionDeliveries.at(-1), { method: "POST", body: saved, servedBy: "original" });
+          assert.deepEqual(additions, [intent], "replaying the accepted addition did not add another slot");
+          assert.deepEqual(unexpected, []);
+          return;
+        }
+        if (!scenario.replace) {
+          await click(addSlot);
+          assert.equal(additions.length, 1);
+          assert.deepEqual(additions[0], { request: additions[0].request, dataset, day,
+            kind: "opening", quantity: 1, opening_focus: started.request });
+        }
+        if (scenario.legacy) {
+          assert.equal(session.get(legacyKey), JSON.stringify(savedLegacy));
+          dataset = "replacement";
+          focus = null;
+          await mount("legacy-profile");
+          await until(() => additions.length === 2, "the original ordinary addition replays on its own dataset");
+          assert.deepEqual(additions[1], savedLegacy);
+          assert.equal(session.has(legacyKey), false);
+        }
+        if (scenario.failStatus) {
+          await click("End focused study");
+          assert.deepEqual(stops, [{ action: "stop", dataset, request: started.request }]);
+          assert.ok(button("Learn new moves"));
+        }
+        assert.deepEqual(unexpected, []);
+      } finally {
+        recovery.resolve();
+        await act(async () => root.unmount());
+        for (const [key, descriptor] of Object.entries(previous)) {
+          if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+          else delete globalThis[key];
+        }
+      }
+    });
+  }
+});
