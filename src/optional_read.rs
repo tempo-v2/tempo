@@ -340,20 +340,23 @@ impl Admission {
         })
         .await;
         result.map_err(|error| {
-            if let Some(trace) = &self.trace
-                && error.is::<Unavailable>()
-            {
-                let reason = if Instant::now() >= self.deadline {
+            let Some(trace) = &self.trace else {
+                return error;
+            };
+            let reason = if error.is::<Unavailable>() {
+                if Instant::now() >= self.deadline {
                     "deadline"
                 } else if trace.steps.load(Ordering::Relaxed) >= sql_steps {
                     "sql_budget"
                 } else {
                     "unavailable"
-                };
-                return error
-                    .context(trace.snapshot(reason, reader.slot().available_permits() == 0));
-            }
-            error
+                }
+            } else if error.is::<rusqlite::Error>() {
+                "work_error"
+            } else {
+                return error;
+            };
+            error.context(trace.snapshot(reason, reader.slot().available_permits() == 0))
         })
     }
 }

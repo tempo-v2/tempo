@@ -110,6 +110,20 @@ use tower_http::services::{ServeDir, ServeFile};
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
 
 struct ApiError(anyhow::Error);
+impl ApiError {
+    fn read_error_response(&self, status: StatusCode, body: Value) -> Response {
+        let mut response = (status, Json(body)).into_response();
+        if let Some(diagnostic) = self.0.downcast_ref::<optional_read::ReadDiagnostic>()
+            && let Ok(value) = axum::http::HeaderValue::from_str(&diagnostic.to_string())
+        {
+            response
+                .headers_mut()
+                .insert("x-tempo-read-diagnostic", value);
+        }
+        response
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if let Some(error) = self.0.downcast_ref::<study_card_actions::Rejected>() {
@@ -384,19 +398,10 @@ impl IntoResponse for ApiError {
                 .into_response();
         }
         if let Some(unavailable) = self.0.downcast_ref::<optional_read::Unavailable>() {
-            let mut response = (
+            return self.read_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"code":"view_unavailable","error":unavailable.to_string()})),
-            )
-                .into_response();
-            if let Some(diagnostic) = self.0.downcast_ref::<optional_read::ReadDiagnostic>()
-                && let Ok(value) = axum::http::HeaderValue::from_str(&diagnostic.to_string())
-            {
-                response
-                    .headers_mut()
-                    .insert("x-tempo-read-diagnostic", value);
-            }
-            return response;
+                json!({"code":"view_unavailable","error":unavailable.to_string()}),
+            );
         }
         if self.0.is::<writer::Unavailable>() {
             return (
@@ -457,7 +462,9 @@ impl IntoResponse for ApiError {
                 .into_response();
         }
         let status = if self.0.downcast_ref::<rusqlite::Error>().is_some() {
-            eprintln!("Tempo database operation failed: {:#}", self.0);
+            if !self.0.is::<optional_read::ReadDiagnostic>() {
+                eprintln!("Tempo database operation failed: {:#}", self.0);
+            }
             StatusCode::INTERNAL_SERVER_ERROR
         } else {
             StatusCode::BAD_REQUEST
@@ -467,7 +474,7 @@ impl IntoResponse for ApiError {
         } else {
             self.0.to_string()
         };
-        (status, Json(json!({"error":message}))).into_response()
+        self.read_error_response(status, json!({"error":message}))
     }
 }
 
@@ -2459,6 +2466,7 @@ mod preview_tests {
 
     #[tokio::test]
     async fn study_preparation_start_failure_leaves_health_and_context_available() -> Result<()> {
+        let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
         let root = tempfile::tempdir()?;
         let database = root.path().join("study.sqlite3");
         let expected_dataset = db::dataset(&Database::init(&database)?)?;
@@ -3458,7 +3466,7 @@ mod preview_tests {
                 let connection = Database::init(&database)?;
                 let dataset = db::dataset(&connection)?;
                 let writer = writer::Writer::start(connection, None)?;
-                let app = Arc::new(Runtime::new(database, writer, None));
+                let app = Arc::new(Runtime::new(database.clone(), writer, None));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
                 let port = listener.local_addr()?.port();
                 let server = tokio::spawn(
@@ -3513,6 +3521,20 @@ mod preview_tests {
                         context.await??.error_for_status()?.json::<Value>().await?,
                         json!({"dataset":dataset})
                     );
+
+                    Database::open(&database)?.execute("DELETE FROM metadata", [])?;
+                    let response = http.get(format!("{origin}/api/context")).send().await?;
+                    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                    let diagnostic = response.headers()["x-tempo-read-diagnostic"].to_str()?;
+                    assert!(
+                        diagnostic.starts_with(
+                            "reader=ApplicationContext stage=query reason=work_error "
+                        )
+                    );
+                    assert_eq!(
+                        response.json::<Value>().await?,
+                        json!({"error":"The database operation failed. Try again."})
+                    );
                     Ok(())
                 }
                 .await;
@@ -3523,6 +3545,7 @@ mod preview_tests {
 
     #[tokio::test]
     async fn capture_context_cannot_occupy_application_context_capacity() -> Result<()> {
+        let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
         let root = tempfile::tempdir()?;
         let database = root.path().join("application-context.sqlite3");
         let connection = Database::init(&database)?;
@@ -3839,6 +3862,7 @@ mod preview_tests {
 
     #[tokio::test]
     async fn private_browser_uses_shared_routes_under_existing_admission() -> Result<()> {
+        let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
         const HOST: &str = "lean.example.ts.net:10000";
         const ORIGIN: &str = "https://lean.example.ts.net:10000";
         const LOGIN: &str = "owner@example.com";
