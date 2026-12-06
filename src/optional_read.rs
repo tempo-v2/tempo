@@ -3,7 +3,9 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, ErrorCode};
 use serde::Serialize;
 use std::{
+    fs::File,
     io::{self, Write},
+    os::fd::AsFd,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -225,8 +227,9 @@ impl ReadTrace {
         }
     }
 
-    fn report(&self, reason: &str, lane_occupied: bool) {
+    fn report(&self, reason: &'static str, lane_occupied: bool) {
         static LAST: [Mutex<Option<Instant>>; 2] = [const { Mutex::new(None) }; 2];
+        static WRITER: Semaphore = Semaphore::const_new(1);
         let Ok(mut last) =
             LAST[usize::from(matches!(self.reader, Reader::CurrentStudy))].try_lock()
         else {
@@ -236,18 +239,35 @@ impl ReadTrace {
         if last.is_some_and(|seen| now.duration_since(seen) < Duration::from_secs(5)) {
             return;
         }
+        let Ok(writer) = WRITER.try_acquire() else {
+            return;
+        };
         *last = Some(now);
         drop(last);
+
+        let reader = self.reader;
         let stage =
             ["dispatch", "open", "query", "encode"][self.stage.load(Ordering::Relaxed) as usize];
-        let _ = writeln!(
-            io::stderr(),
-            "Required read reader={:?} stage={stage} reason={reason} elapsed_ms={} sql_steps_sample={} sqlite_code={} lane_occupied={lane_occupied}",
-            self.reader,
-            now.duration_since(self.started).as_millis(),
-            self.steps.load(Ordering::Relaxed),
-            self.sqlite_code.load(Ordering::Relaxed),
-        );
+        let elapsed_ms = now.duration_since(self.started).as_millis();
+        let steps = self.steps.load(Ordering::Relaxed);
+        let sqlite_code = self.sqlite_code.load(Ordering::Relaxed);
+
+        // Isolate filesystem latency from HTTP responses and runtime shutdown.
+        // Keep the only writer slot until the physical write returns.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _writer = writer;
+            let Ok(fd) = io::stderr().as_fd().try_clone_to_owned() else {
+                return;
+            };
+            let mut sink = File::from(fd);
+            if !sink.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                return;
+            }
+            let line = format!(
+                "Required read reader={reader:?} stage={stage} reason={reason} elapsed_ms={elapsed_ms} sql_steps_sample={steps} sqlite_code={sqlite_code} lane_occupied={lane_occupied}\n",
+            );
+            let _ = sink.write_all(line.as_bytes());
+        });
     }
 }
 
