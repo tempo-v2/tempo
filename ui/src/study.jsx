@@ -1135,17 +1135,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           <span aria-current={summaryBucket === "reviews" || undefined}>{formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>
           {confirmedCounts.immediate ? <>{" · "}<span aria-current={summaryBucket === "immediate" || undefined}>{formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due</span></> : null}
         </span>}
-        {focus && <div>
-          <strong>{focusName ? `Learning new moves from ${focusName}` : "Focused opening study"}</strong>
-          <button onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</button>
-          {focusError && <p role="alert">{focusError}</p>}
-          {focus.paused && <p>New opening moves are paused in Settings.</p>}
-          {!focus.paused && !focus.remaining_slots && scopeUnseen !== false &&
-            <p>Today’s new-opening allowance is used. Add a slot to continue.</p>}
-        </div>}
-        {!editedReturn.current && <StudyAddNew day={focus?.day ?? counts?.latest.day} dataset={focus?.dataset ?? counts?.latest.dataset}
-          ready={Boolean(focus ?? freshCounts)} refreshCounts={invalidateCounts} focusRequest={focus?.request}
-          needsSlot={Boolean(focus && !focus.paused && !focus.remaining_slots && scopeUnseen !== false)} />}
+        {!focus && !editedReturn.current && <StudyAddNew day={counts?.latest.day} dataset={counts?.latest.dataset}
+          ready={Boolean(freshCounts)} refreshCounts={invalidateCounts} />}
         {onMarkedCards && <button disabled={pending || overlayOpen || !recoveryDataset}
           onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</button>}
       </div>}
@@ -1161,8 +1152,21 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         onClick={() => { recoveryCursors.current.retryRequested = true; void recoverOtherCommands(); }}>Retry saved command</button>
     </div>}
   </>;
+  const focusControls = focus && <section className="study-action" aria-label="Focused opening study">
+    <h2>{focusName ? `Learning new moves from ${focusName}` : "Focused opening study"}</h2>
+    {focusError && <p role="alert">{focusError}</p>}
+    {focus.paused && <p>New opening moves are paused in Settings.</p>}
+    {!focus.paused && !focus.remaining_slots && scopeUnseen !== false &&
+      <p>Today’s new-opening allowance is used. Add a slot to continue.</p>}
+    <div className="controls">
+      <StudyAddNew day={focus.day} dataset={focus.dataset} ready refreshCounts={invalidateCounts}
+        focusRequest={focus.request} needsSlot={!focus.paused && !focus.remaining_slots && scopeUnseen !== false} />
+      <button onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</button>
+    </div>
+  </section>;
   const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;
   if (pending && returningFromEdit(card)) return withNote(<ExerciseLayout label="Study" top={heading}>
+    {focusControls}
     <p role="status">Returning to Study…</p>
   </ExerciseLayout>);
   if (card?.activity_mode === "opening_line") return withNote(<OpeningLineBoard
@@ -1174,6 +1178,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
     cardActions={cardActions}
     send={action => run(() => applyOpeningAction(card, action))}>
+    {focusControls}
+    {focus && card.opening.role === "teach" && card.opening.phase === "prompt" &&
+      <p>Select a piece and its destination on the board.</p>}
     {error && <div role="alert">{error.message} {retryControl}</div>}
     {annotations}
   </OpeningLineBoard>);
@@ -1214,6 +1221,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
   return withNote(<ExerciseLayout label="Study" board={board} top={heading} detailIdentity={card?.attempt}>
+    {focusControls}
     {error && <div className="error" role={error.code === "study_preparing" ? "status" : "alert"}>{error.message} {retryControl}</div>}
     {!loaded && !error && <p role="status">{pending ? "Checking for study cards…" : "Loading Study…"}</p>}
     {loaded && !card && !error && <div className="study-action">
