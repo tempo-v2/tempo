@@ -662,13 +662,7 @@ mod tests {
                     "daily_clock" => column_name == "due_generation",
                     "prepared_queue" => matches!(
                         column_name,
-                        "card_id"
-                            | "kind"
-                            | "active"
-                            | "availability_version"
-                            | "schedule_version"
-                            | "due_at"
-                            | "tactic_source"
+                        "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
                     ),
                     "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
                     // SQLite checks these keys when preparing the issued attempt
