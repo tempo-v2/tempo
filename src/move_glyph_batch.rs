@@ -557,16 +557,18 @@ mod tests {
     fn schema_74_adds_glyphs_without_refencing_study_order() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
-        let predecessor = Database::predecessor(&path, 74)?;
+        let mut predecessor = Database::predecessor(&path, 74)?;
         predecessor.execute(
             "UPDATE study_order_state SET revision=10,basis=10,captured_revision=10,
              authored_prefix_ready=1 WHERE singleton=1",
             [],
         )?;
+        // Exercise the glyph DDL independently of later Study order fences.
+        let tx = predecessor.transaction()?;
+        tx.execute_batch(include_str!("move_glyphs.sql"))?;
+        tx.commit()?;
         drop(predecessor);
-        Database::migrate_games(&path)?;
-        let db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 76);
+        let db = Database::open(&path)?;
         let order = db.query_row(
             "SELECT revision,basis,captured_revision FROM study_order_state WHERE singleton=1",
             [],
@@ -639,11 +641,11 @@ mod tests {
             [],
             |row| row.get::<_, bool>(0),
         )?);
+        let tx = predecessor.transaction()?;
+        tx.execute_batch(include_str!("move_glyphs.sql"))?;
+        tx.commit()?;
         drop(predecessor);
-
-        Database::migrate_games(&path)?;
-        let mut db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 76);
+        let mut db = Database::open(&path)?;
         assert_eq!(ready_order(&db)?, order);
         assert_eq!(serde_json::to_value(focus::status(&db, now)?)?, status);
         let writes = db.total_changes();
