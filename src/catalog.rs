@@ -16,6 +16,15 @@ impl std::fmt::Display for Stale {
 }
 impl std::error::Error for Stale {}
 
+#[derive(Debug)]
+pub(crate) struct RouteUnavailable;
+impl std::fmt::Display for RouteUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The published opening route is unavailable.")
+    }
+}
+impl std::error::Error for RouteUnavailable {}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct OpeningInput {
     pub name: String,
@@ -126,7 +135,7 @@ fn opening_page(
             repertoire_example,
             name,
             color,
-            route: serde_json::from_str(&route.ok_or(crate::optional_read::Unavailable)?)?,
+            route: serde_json::from_str(&route.ok_or(RouteUnavailable)?)?,
             start_at,
         })
     })
