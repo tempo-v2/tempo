@@ -996,10 +996,35 @@ mod tests {
         };
         writer.execute("UPDATE openings SET canonical_route=NULL WHERE id=?1", [&repertoire])?;
         let mut available = restart()?;
+        let prefix = ["e2e4".to_owned()];
+        let moves = route::moves(&db, &repertoire, available.root.as_ref().unwrap(), &prefix)?;
+        assert_eq!(moves.iter().map(|movement| movement.uci.as_str()).collect::<Vec<_>>(), ["c7c5"]);
         available.execute(&read, 0, Action::Move("e2e4".into()))?;
         assert_eq!(available.view.last_move.as_deref(), Some("c7c5"));
 
+        // More unavailable starts than one discovery page. Having the later
+        // prefix check reject each start cannot mask an unfiltered root scan.
+        for opening in ["a3", "b3", "c3", "d3", "h3"] {
+            let setup = chess::parse_gap_pgn(&format!("1. {opening} e5 *"))?.main;
+            crate::catalog::save_opening(
+                &writer,
+                &crate::catalog::OpeningInput {
+                    name: opening.into(),
+                    route: chess::Route {
+                        fen: chess::fen(&chess::board_at(&setup, 2)?),
+                        moves: vec!["g1f3".into()],
+                    },
+                    start_at: 0,
+                    color: "white".into(),
+                },
+                Some(&repertoire),
+            )?;
+        }
         writer.execute("UPDATE openings SET canonical_route=NULL WHERE repertoire_id=?1", [&repertoire])?;
+        assert!(matches!(
+            route::root_page(&db, &repertoire, "white", None)?,
+            route::RootPage::Done(None)
+        ));
         assert_eq!(restart()?.view.status, "empty");
 
         writer.execute("DELETE FROM learning", [])?;
