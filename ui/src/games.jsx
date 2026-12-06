@@ -212,7 +212,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     if (variation) return;
     addOpening({
       fen: game.route.fen, moves: game.route.moves.slice(0, at), start_at: at,
-      dataset: game.dataset, color: game.learner_color, destination, uncoveredReply,
+      source: "game", dataset: game.dataset, color: game.learner_color, destination, uncoveredReply,
     });
   }
   async function job(path, body) {

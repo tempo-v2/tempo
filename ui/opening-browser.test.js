@@ -232,6 +232,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let confirmContext;
   let switchAfterPatternGame = false;
   let staleFeedbackRead;
+  let uncoveredMoveLabel = "Nf6";
+  let chooseGameRepertoire = true;
   const gameRoute = { fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
     moves: ["e2e4", "e7e5", "g1f3", "g8f6"] };
   const deliveries = [];
@@ -375,14 +377,14 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         feedbackRequests.push({ operation: "choices", dataset: expected });
         if (expected !== dataset || staleFeedbackRead === "choices") return staleFeedback();
         return Response.json({ game: "pattern-game", learner_color: "white", more: false,
-          choices: [{ id: "saved", color: "white", example_line: "A repertoire" }] });
+          choices: chooseGameRepertoire ? [{ id: "saved", color: "white", example_line: "A repertoire" }] : [] });
       }
       case "/api/games/archive/pattern-game/opening-review/saved": {
         const expected = url.searchParams.get("dataset");
         feedbackRequests.push({ operation: "opening review", dataset: expected });
         if (expected !== dataset || staleFeedbackRead === "opening review") return staleFeedback();
         return Response.json({ game: "pattern-game", repertoire: "saved", basis: "a".repeat(64), outcome: "departure",
-          color: "black", ply: 3, move_number: 2, played: "Nf6", prepared: ["Nc6"] });
+          color: "black", ply: 3, move_number: 2, played: uncoveredMoveLabel, prepared: ["Nc6"] });
       }
       case "/api/games/archive/pattern-game/feedback/saved": {
         if (request.method === "POST") {
@@ -549,6 +551,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await openPatternEvidence();
     switchAfterPatternGame = true;
     const readsBeforeSwitch = repertoireReads.length;
+    const engineBeforeSwitch = engineRequests.length;
     const writesBeforeSwitch = deliveries.length;
     await click("Add line");
     await playA3();
@@ -557,6 +560,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.doesNotMatch(document.body.textContent, /B repertoire/);
     assert.equal(repertoireReads.length, readsBeforeSwitch, "foreign Library cannot query destination choices");
     assert.equal(button("Find similar moves").disabled, true);
+    assert.equal(Boolean(button("Build a line with Stockfish")), false);
+    assert.equal(engineRequests.length, engineBeforeSwitch, "a foreign draft cannot query its position");
     assert.equal(button("Add line").disabled, true);
     await act(async () => button("Add line").closest("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
     assert.equal(deliveries.length, writesBeforeSwitch, "the submit handler fences a foreign profile too");
@@ -572,9 +577,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(deliveries.at(-1).dataset, "A", "the endpoint sees the draft address even after Library verified A");
     assert.match(document.body.textContent, /Return to the original Tempo profile/);
     dataset = "A";
-    await submit("Add line");
+    await submit("Retry save");
+    assert.equal(deliveries.at(-1).request, deliveries.at(-2).request);
     assert.deepEqual(deliveries.at(-1), { dataset: "A", name: "", color: "white", start_at: 4,
-      route: { ...gameRoute, moves: [...gameRoute.moves, "a2a3"] }, destination: { kind: "existing", repertoire_id: "saved" } });
+      request: deliveries.at(-2).request, route: { ...gameRoute, moves: [...gameRoute.moves, "a2a3"] },
+      destination: { kind: "existing", repertoire_id: "saved" } });
 
     await openPatternEvidence();
     await click("Replay game");
@@ -633,8 +640,33 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.match(document.body.textContent, /Nxe5 · \+1\.18 · Best move/);
     assert.match(document.body.textContent, /a3 · -0\.24 · Played/);
 
-    await click("Add line for Nf6");
+    const path = new Chess(address.fen());
+    const expectedPositions = suggestedLine.map(move => {
+      const fen = path.fen();
+      path.move(move);
+      return { fen };
+    });
+
+    chooseGameRepertoire = false;
+    await openPatternEvidence();
+    await click("Replay game");
+    await click("Add line from board position");
+    assert.match(document.body.textContent, /New line from game/);
+    assert.equal(button("Save opening").disabled, true, "no repertoire has been selected");
     assert.equal(engineRequests.length, beforeEngine + 2, "opening the draft makes no engine request");
+    await click("Build a line with Stockfish");
+    await click("Preview Stockfish continuation");
+    assert.deepEqual(engineRequests.slice(beforeEngine + 2), expectedPositions);
+    assert.equal(deliveries.length, beforeOpeningSave, "preview performs no durable write");
+    assert.equal(local.has(journalKey), false, "preview performs no journal write");
+    await click("Discard line draft");
+
+    chooseGameRepertoire = true;
+    uncoveredMoveLabel = "edited move label";
+    await openPatternEvidence();
+    await click("Replay game");
+    await click("Add line for edited move label");
+    assert.match(document.body.textContent, /New line after 2\.\.\. edited move label/);
     await playA3();
     assert.equal(button("Add line").disabled, false, "manual authoring remains available");
     await click("Undo");
@@ -643,22 +675,84 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.ok(moveLimit);
     assert.equal(Boolean(moveLimit.closest("form")), false, "optional preview validation cannot gate the durable save form");
     await click("Preview Stockfish continuation");
-    const path = new Chess(address.fen());
-    const expectedPositions = suggestedLine.map(move => {
-      const fen = path.fen();
-      path.move(move);
-      return { fen };
-    });
-    assert.deepEqual(engineRequests.slice(beforeEngine + 2), expectedPositions);
-    assert.equal(deliveries.length, beforeOpeningSave, "preview performs no durable write");
+    assert.deepEqual(engineRequests.slice(beforeEngine + 2 + expectedPositions.length), expectedPositions);
+    assert.equal(deliveries.length, beforeOpeningSave);
     assert.equal(button("Add line").disabled, true, "preview has not edited the draft");
     await click("Use this continuation");
     assert.match(document.body.textContent, /Line through 8\.\.\.c6/);
+
+    saveOpeningReply = command => {
+      assert.deepEqual(JSON.parse(local.get(journalKey)).saveRequest, command, "persist before sending");
+      return new Response("{", { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const successNotices = () => (document.body.textContent.match(/Line is in your repertoire/g) ?? []).length;
+    const previousSuccesses = successNotices();
     await submit("Add line");
-    assert.deepEqual(deliveries.at(-1), { dataset: "A", name: "", color: "white", start_at: 4,
+    const gameSave = deliveries.at(-1);
+    assert.match(gameSave.request, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(gameSave, { dataset: "A", name: "", color: "white", start_at: 4, request: gameSave.request,
       route: { ...gameRoute, moves: [...gameRoute.moves, ...suggestedLine] }, destination: { kind: "existing", repertoire_id: "saved" } });
-    assert.equal(deliveries.length, beforeOpeningSave + 1);
+    assert.match(document.body.textContent, /save could not be confirmed/);
+    assert.equal(successNotices(), previousSuccesses, "an incomplete response does not announce acceptance");
+    assert.equal(button("Undo").disabled, true);
+    assert.equal(button("Discard line draft").disabled, true);
+    assert.equal(Boolean(button("Build a line with Stockfish")), false);
+    assert.equal(JSON.parse(local.get(journalKey)).source, "game");
+    const retainedGameSave = local.get(journalKey);
+
+    await openPatternEvidence();
+    await click("Replay game");
+    await click("Add line for edited move label");
+    await playA3();
+    await submit("Add line");
+    assert.match(document.body.textContent, /Resume the retained opening continuation/);
+    assert.equal(deliveries.length, beforeOpeningSave + 1, "another draft cannot deliver over the pending save");
+    assert.equal(local.get(journalKey), retainedGameSave);
+
+    await act(async () => root.unmount());
+    await mount();
+    assert.equal(document.querySelector("h1").textContent, "Browse openings");
+    await click("Resume line draft");
+    saveOpeningReply = () => Response.json({ id: "incomplete-opening" });
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), gameSave);
+    assert.equal(local.get(journalKey), retainedGameSave, "a receipt without repertoire scope does not settle the save");
+    saveOpeningReply = undefined;
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), gameSave);
+    assert.equal(deliveries.length, beforeOpeningSave + 3);
+    assert.equal(local.has(journalKey), false);
+    assert.equal(session.has(parkedA), false);
     assert.equal(Boolean(button("Resume line draft")), false);
+    assert.equal(Boolean(button("Retry save")), false);
+
+    await openPatternEvidence();
+    await click("Replay game");
+    await click("Add line for edited move label");
+    await playA3();
+    saveOpeningReply = () => Response.json({ code: "invalid_opening_save", error: "Correct the authored line." }, { status: 400 });
+    await submit("Add line");
+    const rejectedSave = deliveries.at(-1);
+    assert.deepEqual(rejectedSave.route.moves, [...gameRoute.moves, "a2a3"]);
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null);
+    assert.match(document.body.textContent, /Correct the authored line/);
+    assert.equal(button("Undo").disabled, false);
+    await click("Undo");
+    engineUnavailable = true;
+    await click("Suggest moves with Stockfish");
+    assert.match(document.body.textContent, /Stockfish is unavailable/);
+    await playA3();
+    assert.equal(button("Add line").disabled, false, "engine failure leaves hand-played moves saveable");
+    await click("Undo");
+    engineUnavailable = false;
+    await click("Suggest moves with Stockfish");
+    await click("Play Nxe5");
+    saveOpeningReply = undefined;
+    await submit("Add line");
+    assert.notEqual(deliveries.at(-1).request, rejectedSave.request);
+    assert.deepEqual(deliveries.at(-1).route.moves, [...gameRoute.moves, "f3e5"]);
+    assert.equal(local.has(journalKey), false);
+    assert.equal(Boolean(button("Retry save")), false);
     engineFixture = false;
 
     async function openLibrary() {
@@ -812,9 +906,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(document.querySelector("h1").textContent, "Opening Patterns", "detached acceptance cannot navigate");
     assert.equal(session.get(parkedA), JSON.stringify(newerDraft), "a newer parked request for the same continuation survives");
 
-    await click("Add line");
+    await click("Library");
+    await click("Create a line");
     await playA3();
-    await submit("Add line");
+    await submit("Save opening");
     assert.equal(deliveries.at(-1).request, undefined);
     await click("Browse");
     await click("Resume line draft");

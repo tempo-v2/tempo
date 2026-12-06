@@ -87,7 +87,7 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatas
       }
       onDraft({ dataset: scope.dataset, fen: game.route.fen, moves: game.route.moves.slice(0, example.ply),
         start_at: example.ply, color: book.color, destination: book,
-        ...(row.kind === "gap" ? { uncoveredReply: example.played } : {}) });
+        ...(row.kind === "gap" ? { source: "game", uncoveredReply: example.played } : {}) });
     } catch (failure) {
       if (!controller.signal.aborted && !document.hidden) {
         if (failure.code === "game_dataset_changed") onDatasetChanged(scope.dataset);

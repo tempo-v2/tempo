@@ -7,10 +7,14 @@ export function readContinuation(dataset) {
   return localStorage.getItem(key(dataset));
 }
 
+export function isContinuationDraft(draft) {
+  return draft?.source === "browser" || draft?.source === "game";
+}
+
 export function decodeContinuation(raw, dataset) {
   if (!raw) return null;
   const draft = JSON.parse(raw);
-  if (draft.source !== "browser" || draft.dataset !== dataset ||
+  if (!isContinuationDraft(draft) || draft.dataset !== dataset ||
     typeof draft.continuationId !== "string" || !Array.isArray(draft.moves) ||
     (draft.replacementEntry && draft.replacementEntry.command.dataset !== dataset) ||
     (draft.saveRequest && draft.saveRequest.dataset !== dataset)) {
