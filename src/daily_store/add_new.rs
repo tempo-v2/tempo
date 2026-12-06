@@ -62,7 +62,8 @@ fn receipt(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Reply> {
     })
 }
 
-pub fn status(db: &Connection, request: &str) -> Result<Reply> {
+pub fn status(db: &Connection, request: &str, dataset: &str) -> Result<Reply> {
+    db::check_dataset(db, dataset)?;
     ensure!(valid_request(request), "Invalid Study addition request ID");
     Ok(db
         .query_row(
@@ -81,9 +82,7 @@ pub fn submit(db: &mut Connection, command: Command, now: i64) -> Result<Reply> 
     );
     ensure!(command.quantity > 0, "Enter a positive number of cards");
     let tx = db.transaction_with_behavior(Immediate)?;
-    if db::dataset(&tx)? != command.dataset {
-        return Ok(Reply::Conflict);
-    }
+    db::check_dataset(&tx, &command.dataset)?;
     if let Some(existing) = tx
         .query_row(
             "SELECT day,kind,quantity,outcome,added,opening_focus FROM study_add_new WHERE request=?1",

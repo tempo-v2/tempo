@@ -1596,13 +1596,17 @@ impl AddStudyNew {
     }
 }
 
-store_capability!(StudyAddNewStatus, study_storage::Query<String, daily_store::add_new::Reply>, study_storage::addition_status, database);
+store_capability!(StudyAddNewStatus, study_storage::Query<(String, String), daily_store::add_new::Reply>, study_storage::addition_status, database);
 
 impl StudyAddNewStatus {
-    pub(super) async fn study_add_new_status(&self, request: String) -> axum::response::Response {
+    pub(super) async fn study_add_new_status(
+        &self,
+        request: String,
+        dataset: String,
+    ) -> axum::response::Response {
         let response = self
             .0
-            .execute(request)
+            .execute((request, dataset))
             .await
             .map(json_view)
             .map_err(ApiError)

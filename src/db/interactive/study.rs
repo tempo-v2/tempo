@@ -171,11 +171,16 @@ pub(crate) fn counts(database: PathBuf) -> Query<(), Option<Value>> {
     }
 }
 
-pub(crate) fn addition_status(database: PathBuf) -> Query<String, daily_store::add_new::Reply> {
+pub(crate) fn addition_status(
+    database: PathBuf,
+) -> Query<(String, String), daily_store::add_new::Reply> {
     Query {
         database,
         slot: optional_read::Reader::StudyAddition,
-        read: |db, request| daily_store::add_new::status(db, &request),
+        read: |db, (request, dataset)| {
+            let snapshot = db.transaction()?;
+            daily_store::add_new::status(&snapshot, &request, &dataset)
+        },
     }
 }
 

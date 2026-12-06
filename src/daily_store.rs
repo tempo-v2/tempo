@@ -3263,7 +3263,7 @@ mod tests {
             20
         );
         assert!(matches!(
-            add_new::status(&readback, &format!("{:032x}", 1))?,
+            add_new::status(&readback, &format!("{:032x}", 1), &db::dataset(&readback)?)?,
             add_new::Reply::Added { added: 5 }
         ));
         Ok(())
@@ -3442,7 +3442,7 @@ mod tests {
         }
         tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Order, &mut pass))?;
         writer.foreground(move |db| {
-            let granted = [1, 2].map(|index| add_new::status(db, &addition_id(index)));
+            let granted = [1, 2].map(|index| add_new::status(db, &addition_id(index), &dataset));
             let added = granted.into_iter().map(|reply| match reply? {
                 add_new::Reply::Added { added } => Ok(added),
                 _ => anyhow::bail!("Missing focused addition receipt"),
@@ -3808,7 +3808,7 @@ mod tests {
         .await??;
         let mut db = Database::open(&path)?;
         assert!(matches!(
-            add_new::status(&db, "aabbccddeeff0123aabbccddeeff0123")?,
+            add_new::status(&db, "aabbccddeeff0123aabbccddeeff0123", &db::dataset(&db)?)?,
             add_new::Reply::Added { added: 3 }
         ));
         assert_eq!(day(&db, &today)?.unwrap().opening_limit, 3);
@@ -3889,7 +3889,7 @@ mod tests {
         assert_eq!(prefix.len(), 3);
         assert_eq!(prefix[2].card, target);
         assert!(matches!(
-            add_new::status(&db, "0123456789abcdef0123456789abcdef")?,
+            add_new::status(&db, "0123456789abcdef0123456789abcdef", &db::dataset(&db)?)?,
             add_new::Reply::Added { added: 3 }
         ));
         let current = day(&db, &today)?.unwrap();

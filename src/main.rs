@@ -1165,11 +1165,17 @@ async fn add_study_new(
 ) -> ApiResult {
     api.add_study_new(command).await
 }
+#[derive(Deserialize)]
+struct StudyAdditionDataset {
+    dataset: String,
+}
+
 async fn study_add_new_status(
     State(api): State<application::StudyAddNewStatus>,
     UrlPath(request): UrlPath<String>,
+    Query(query): Query<StudyAdditionDataset>,
 ) -> impl IntoResponse {
-    api.study_add_new_status(request).await
+    api.study_add_new_status(request, query.dataset).await
 }
 async fn change_opening_focus(
     State(api): State<application::OpeningStudyFocus>,
@@ -2633,6 +2639,140 @@ mod preview_tests {
         let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
         result?;
         stopped
+    }
+
+    #[tokio::test]
+    async fn study_addition_receipts_stay_with_the_original_dataset() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let now = chrono::Utc::now().timestamp();
+        let yesterday = now - 86_400;
+        let mut previous = Database::init(&root.path().join("previous.sqlite3"))?;
+        let previous_dataset = db::dataset(&previous)?;
+        let repertoire = catalog::save_opening(
+            &previous,
+            &catalog::OpeningInput {
+                name: "Previous repertoire".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut previous)? {}
+        daily_store::prepare_test_day(&mut previous, yesterday)?;
+
+        let request = "f1000000000000000000000000000010";
+        let focus = "f1000000000000000000000000000011";
+        let old_day = daily_store::day_at(yesterday)?;
+        daily_store::focus::apply(
+            &mut previous,
+            serde_json::from_value(json!({
+                "action":"start", "dataset":previous_dataset, "request":focus, "day":old_day,
+                "expected":0, "repertoire":repertoire, "line":repertoire, "color":"white"
+            }))?,
+            yesterday,
+        )?;
+        let saved = json!({
+            "dataset":previous_dataset, "day":old_day, "request":request,
+            "kind":"opening", "quantity":1, "opening_focus":focus
+        });
+        let settled = serde_json::to_value(daily_store::add_new::submit(
+            &mut previous,
+            serde_json::from_value(saved.clone())?,
+            yesterday,
+        )?)?;
+        assert_eq!(settled, json!({"status":"added","added":0}));
+
+        let database = root.path().join("active.sqlite3");
+        let active = Database::init(&database)?;
+        let active_dataset = db::dataset(&active)?;
+        assert_ne!(previous_dataset, active_dataset);
+        let writer = writer::Writer::start(active, None)?;
+        let app = Arc::new(Runtime::new(database, writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let origin = format!("http://127.0.0.1:{port}");
+            let submit = format!("{origin}/api/study/add-new");
+            let receipt = format!("{submit}/{request}");
+            let post = |input: &Value| client.post(&submit).header("Origin", &origin).json(input);
+            let get = |dataset: &str| client.get(&receipt).query(&[("dataset", dataset)]);
+            let active_command = json!({
+                "dataset":active_dataset, "day":daily_store::day_at(now)?,
+                "request":request, "kind":"tactic", "quantity":1
+            });
+            let pending: Value = post(&active_command)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(pending, json!({"status":"pending"}));
+
+            for response in [
+                post(&saved).send().await?,
+                get(&previous_dataset).send().await?,
+            ] {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                assert_eq!(response.json::<Value>().await?["code"], "stale_dataset");
+            }
+            let unfenced = client.get(&receipt).send().await?;
+            assert_eq!(unfenced.status(), StatusCode::BAD_REQUEST);
+
+            let response = get(&active_dataset).send().await?.error_for_status()?;
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.json::<Value>().await?, pending);
+            let mut collision = active_command.clone();
+            collision["quantity"] = json!(2);
+            assert_eq!(
+                post(&collision)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                json!({"status":"conflict"}),
+            );
+            assert_eq!(
+                get(&active_dataset)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?,
+                pending,
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        writer.close();
+        result?;
+
+        let before_replay = previous.total_changes();
+        assert_eq!(
+            serde_json::to_value(daily_store::add_new::status(
+                &previous,
+                request,
+                &previous_dataset,
+            )?)?,
+            settled
+        );
+        assert_eq!(
+            serde_json::to_value(daily_store::add_new::submit(
+                &mut previous,
+                serde_json::from_value(saved)?,
+                now,
+            )?)?,
+            settled
+        );
+        assert_eq!(previous.total_changes(), before_replay);
+        Ok(())
     }
 
     #[tokio::test]
