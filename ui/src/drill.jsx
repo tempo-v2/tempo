@@ -92,7 +92,14 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const send = useCallback(async (operation, body) => {
     if (active.current) return;
     const issued = latest.current;
-    const delivery = api("drill/" + operation, body, AbortSignal.timeout(2000), { requireJson: true });
+    const signal = AbortSignal.timeout(2000);
+    const request = () => api("drill/" + operation, body, signal, { requireJson: true });
+    const delivery = request().catch(async error => {
+      if (error.status !== 503 || error.code !== "view_unavailable" || !mounted.current) throw error;
+      await new Promise(resolve => setTimeout(resolve, 300));
+      if (!mounted.current || document.hidden || signal.aborted) throw error;
+      return request();
+    });
     active.current = delivery;
     setBusy(true);
     fail(null);

@@ -66,6 +66,7 @@ function App({ privateAccess }) {
   const [openingEdited, setOpeningEdited] = useState(null);
   const [openingTab,setOpeningTab] = useState("Browse");
   const [openingStudy, setOpeningStudy] = useState(null);
+  const [openingStudyBook, setOpeningStudyBook] = useState(null);
   const [openingStudyMode, setOpeningStudyMode] = useState(null);
   const [openingStudyError, setOpeningStudyError] = useState(null);
   const openingStudyCommand = useRef(null);
@@ -74,6 +75,7 @@ function App({ privateAccess }) {
   function chooseOpeningStudy(opening) {
     openingStudyCommand.current = null;
     setOpeningStudy(opening);
+    setOpeningStudyBook(null);
     setOpeningStudyMode(null);
     setOpeningStudyError(null);
     setPage("Opening study");
@@ -270,7 +272,7 @@ function App({ privateAccess }) {
       <span aria-hidden="true">☰</span>
     </button>
     <nav id="main-navigation" className={navigationOpen ? "navigation-open" : undefined} aria-label="Main navigation">
-      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); openingStudyCommand.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyMode(null); if (tab === "Openings")
+      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); openingStudyCommand.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyBook(null); setOpeningStudyMode(null); if (tab === "Openings")
         setOpeningTab("Browse"); setCreateOpening(false); setOpeningEdit(null); setMarked(null); setOpeningEdited(null); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
@@ -280,9 +282,16 @@ function App({ privateAccess }) {
           playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />
         : <section>
           <h1>{openingStudy.name}</h1>
+          <p>{openingStudy.line ? "Saved line" : "Entire repertoire"}</p>
           <button onClick={() => setPage("Openings")} disabled={openingStudyMode === "starting"}>Back to Openings</button>
           {openingStudyError && <p role="alert">{openingStudyError}</p>}
           <div className="controls">
+            {!openingStudy.line && <button disabled={openingStudyMode === "starting"} onClick={() => {
+              setOpeningStudyBook({ id: openingStudy.repertoire, color: openingStudy.color,
+                example_line: openingStudy.name, dataset: openingStudy.dataset });
+              setOpeningTab("Library");
+              setPage("Openings");
+            }}>Choose a saved line</button>}
             <button disabled={openingStudyMode === "starting"} onClick={() => setOpeningStudyMode("recall")}>Recall learned moves</button>
             <button className="primary" disabled={openingStudyMode === "starting"} onClick={startOpeningIntroductions}>
               {openingStudyMode === "starting" ? "Preparing study…" : "Learn new moves"}
@@ -323,7 +332,7 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
-        onStudyOpening={chooseOpeningStudy}
+        onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}
         onContinuationDraft={isContinuationDraft(draft) ? parkDraft : undefined}
         onDiscardContinuation={expected => updateParkedContinuation(expected, () => null)}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}

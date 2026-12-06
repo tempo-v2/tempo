@@ -178,7 +178,7 @@ function decodeOpeningPreview(body) {
 }
 
 export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard,
-  continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening }) {
+  continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, initialRepertoire }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
   const renameView = useRef(0);
@@ -190,7 +190,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       dismiss(renameToast.current);
     };
   }, [dismiss]);
-  const [selectedRepertoire, setSelectedRepertoire] = useState(null);
+  const [selectedRepertoire, setSelectedRepertoire] = useState(() => initialRepertoire
+    ? { ...initialRepertoire, key: repertoireKey(initialRepertoire) } : null);
   const [rename, setRename] = useState(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState("");
