@@ -1109,16 +1109,19 @@ pub(super) fn opening_destination(
         };
         root
     };
-    let id: Option<String> = db
+    let existing = db
         .query_row(
-            "SELECT id FROM openings
-         WHERE repertoire_id=?1 AND color=?2 AND line_key=?3 AND alias_of IS NULL",
+            "SELECT id,canonical_route IS NOT NULL FROM openings
+             WHERE repertoire_id=?1 AND color=?2 AND line_key=?3 AND alias_of IS NULL",
             (&repertoire, &plan.color, &plan.line_key),
-            |row| row.get(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?;
-    let id =
-        id.unwrap_or_else(|| chess::id(&["opening-in-repertoire-v2", &repertoire, &plan.line_key]));
+    let id = match existing {
+        Some((id, true)) => id,
+        Some((_, false)) => return Err(RouteUnavailable.into()),
+        None => chess::id(&["opening-in-repertoire-v2", &repertoire, &plan.line_key]),
+    };
     Ok((id, repertoire))
 }
 

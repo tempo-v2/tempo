@@ -50,6 +50,7 @@ case "${1:-develop}" in
     check_boundary jobs::tests::mate_maintenance_can_advance_while_opening_projection_stays_unavailable
     check_boundary opening_browser::tests::published_path_and_conflict_use_only_addressed_openings
     check_boundary opening_edit::tests::shared_reply_locates_one_current_authored_route
+    check_boundary opening_edit::tests::reactivating_an_archived_route_preserves_the_editing_lines_label
     check_boundary explorer_provider::tests::credential_is_private_and_exposes_only_connection_status
     check_boundary explorer_provider::tests::credential_profiles_and_reserved_paths_cannot_alias
     check_boundary explorer_provider::tests::credentials_require_observed_profile_and_active_dataset

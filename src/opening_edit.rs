@@ -480,6 +480,19 @@ mod tests {
             apply(&mut db, first)?;
             let revision = opening_replacement::revision(&db, &root)?;
             let second = command(&db, &sibling, revision, "e2e4 e7e5")?;
+            let original: String = db.query_row(
+                "UPDATE openings SET canonical_route=NULL WHERE id=?1 RETURNING route",
+                [&root],
+                |row| row.get(0),
+            )?;
+            let before = opening_replacement::revision(&db, &root)?;
+            let blocked = command(&db, &sibling, revision, "e2e4 e7e5")?;
+            assert!(matches!(
+                apply(&mut db, blocked),
+                Err(error) if error.is::<catalog::RouteUnavailable>()
+            ));
+            assert_eq!(opening_replacement::revision(&db, &root)?, before);
+            db.execute("UPDATE openings SET canonical_route=?2 WHERE id=?1", (&root, original))?;
             let receipt = apply(&mut db, second)?;
             assert_eq!(receipt["id"], root);
             let seen = db.total_changes();

@@ -244,21 +244,27 @@ impl ReplaceReply {
         self.validate()?;
         let tx = db.unchecked_transaction()?;
         ensure!(db::dataset(&tx)? == self.dataset, Rejected::OtherDataset);
-        let (repertoire, color, route, start_at) = tx
+        let (repertoire, color, route, route_bytes, start_at) = tx
             .query_row(
-                "SELECT repertoire_id,color,route,start_at FROM authored_openings WHERE id=?1",
-                [&self.line_id],
+                "SELECT repertoire_id,color,
+                        CASE WHEN octet_length(route)<=?2 THEN route END,
+                        octet_length(route),start_at
+                 FROM authored_openings WHERE id=?1",
+                (&self.line_id, MAX_ROUTE_BYTES),
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, Option<String>>(2)?,
-                        row.get::<_, usize>(3)?,
+                        row.get::<_, Option<usize>>(3)?,
+                        row.get::<_, usize>(4)?,
                     ))
                 },
             )
             .optional()?
             .ok_or(Rejected::Stale)?;
+        let route_bytes = route_bytes.ok_or(catalog::RouteUnavailable)?;
+        ensure!(route_bytes <= MAX_ROUTE_BYTES, Rejected::OverBudget);
         let revision = opening_replacement::revision(&tx, &repertoire)?;
         ensure!(revision == self.revision, Rejected::Stale);
         let selected: chess::Route = serde_json::from_str(&route.ok_or(catalog::RouteUnavailable)?)?;
@@ -512,23 +518,29 @@ fn saved_lines(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<SavedLine>> {
     let mut statement = db.prepare(
-        "SELECT id,name,route,start_at FROM authored_openings
+        "SELECT id,name,octet_length(route),start_at FROM authored_openings
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
     let mut rows = statement.query((repertoire, color, MAX_LINES + 1))?;
+    let mut payload = db.prepare_cached(
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+         FROM authored_openings WHERE id=?1",
+    )?;
     let mut lines = Vec::new();
-    let mut bytes = 0;
+    let mut remaining_bytes = MAX_ROUTE_BYTES;
     let mut plies = 0;
     let mut context_work = 0;
     while let Some(row) = rows.next()? {
         check()?;
-        let source = row.get::<_, Option<String>>(2)?.ok_or(catalog::RouteUnavailable)?;
-        bytes += source.len();
-        ensure!(
-            lines.len() < MAX_LINES && bytes <= MAX_ROUTE_BYTES,
-            Rejected::OverBudget
-        );
-        let route: chess::Route = serde_json::from_str(&source)?;
+        ensure!(lines.len() < MAX_LINES, Rejected::OverBudget);
+        let id: String = row.get(0)?;
+        let size = row.get::<_, Option<usize>>(2)?.ok_or(catalog::RouteUnavailable)?;
+        ensure!(size <= remaining_bytes, Rejected::OverBudget);
+        let mut addressed = payload.query((&id, remaining_bytes))?;
+        let source = addressed.next()?.ok_or(catalog::RouteUnavailable)?;
+        let source = source.get_ref(0)?.as_str()?;
+        let route: chess::Route = serde_json::from_str(source)?;
+        remaining_bytes -= size;
         plies += route.moves.len();
         context_work += route.moves.len().pow(2);
         ensure!(
@@ -536,7 +548,7 @@ fn saved_lines(
             Rejected::OverBudget
         );
         lines.push(SavedLine {
-            id: row.get(0)?,
+            id,
             name: row.get(1)?,
             route,
             start_at: row.get(3)?,
