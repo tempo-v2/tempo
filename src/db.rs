@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
-pub(crate) const SCHEMA: i32 = 69;
+pub(crate) const SCHEMA: i32 = 70;
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
 const OPENING_PATTERNS: &str = include_str!("opening_patterns.sql");
 const OPENING_STUDY_PLAY: &str = include_str!("opening_study_play.sql");
@@ -168,6 +168,9 @@ impl Database {
         db.execute_batch(
             "ALTER TABLE prepared_queue ADD COLUMN tactic_source TEXT;
              ALTER TABLE prepared_queue ADD COLUMN tactic_hold_until TEXT;
+             ALTER TABLE prepared_queue ADD COLUMN game_played_day TEXT;
+             CREATE TABLE game_puzzle_day(card TEXT PRIMARY KEY,played_day TEXT);
+             CREATE INDEX prepared_immediate_game ON prepared_queue(game_played_day,availability_version,card_id);
              DROP INDEX prepared_ordinary_tactic;
              CREATE INDEX prepared_ordinary_tactic ON prepared_queue(card_id);
              CREATE INDEX prepared_immediate_tactic ON prepared_queue(card_id);
@@ -181,6 +184,9 @@ impl Database {
     pub(crate) fn remove_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(
             "DROP INDEX prepared_immediate_tactic;
+             DROP INDEX prepared_immediate_game;
+             DROP TABLE game_puzzle_day;
+             ALTER TABLE prepared_queue DROP COLUMN game_played_day;
              DROP INDEX prepared_reserved_regular_new;
              DROP INDEX prepared_ordinary_tactic;
              CREATE INDEX prepared_ordinary_tactic ON prepared_queue(card_id)
@@ -345,6 +351,9 @@ impl Database {
         }
         if version >= 69 {
             db.execute_batch(include_str!("immediate_tactics.sql"))?;
+        }
+        if version >= 70 {
+            db.execute_batch(include_str!("game_puzzle_recency.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -567,7 +576,10 @@ impl Database {
             if version < 68 {
                 upgrade_fork_capture_precedence(&tx)?;
             }
-            tx.execute_batch(include_str!("immediate_tactics.sql"))?;
+            if version < 69 {
+                tx.execute_batch(include_str!("immediate_tactics.sql"))?;
+            }
+            upgrade_game_puzzle_recency(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -672,6 +684,7 @@ impl Database {
         tx.execute_batch(include_str!("tactic_backlog.sql"))?;
         upgrade_fork_capture_precedence(&tx)?;
         tx.execute_batch(include_str!("immediate_tactics.sql"))?;
+        upgrade_game_puzzle_recency(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -706,6 +719,34 @@ fn upgrade_fork_capture_precedence(tx: &rusqlite::Transaction<'_>) -> Result<()>
     while let Some(row) = rows.next()? {
         crate::catalog::retire_unverified_game_tactic(tx, row.get_ref(0)?.as_str()?)?;
     }
+    Ok(())
+}
+
+fn upgrade_game_puzzle_recency(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("game_puzzle_recency.sql"))?;
+    let mut puzzles = tx.prepare(
+        "SELECT id,source_game_id FROM cards
+         WHERE kind='tactic' AND source_game_id IS NOT NULL AND source_ply IS NOT NULL",
+    )?;
+    let mut rows = puzzles.query([])?;
+    while let Some(row) = rows.next()? {
+        let card = row.get_ref(0)?.as_str()?;
+        let game = row.get_ref(1)?.as_str()?;
+        let day = crate::games::archived_source_day(tx, game)?;
+        crate::catalog::publish_game_puzzle_day(tx, card, day)?;
+    }
+    // An undated legacy puzzle cannot trigger a date change but may still
+    // appear in a previously prepared lane. Leave unaffected plans intact.
+    tx.execute_batch(
+        "UPDATE daily_day SET due_head=NULL,due_coverage=NULL
+         WHERE day=(SELECT current_day FROM daily_clock) AND due_head IS NOT NULL
+           AND EXISTS(SELECT 1 FROM prepared_queue
+                      WHERE tactic_source='games' AND active=1 AND reserved=0 AND due_at IS NOT NULL);
+         UPDATE study_order_state SET revision=revision+1
+         WHERE singleton=1 AND (basis=revision OR captured_revision=revision)
+           AND EXISTS(SELECT 1 FROM prepared_queue
+                      WHERE tactic_source='games' AND active=1 AND reserved=0);",
+    )?;
     Ok(())
 }
 

@@ -195,3 +195,24 @@ using a separate 250 ms, 2 million SQL-step, 2 MiB one-reader lane. The mainline
 and archive reads are independent of this view. The panel refreshes while
 visible and discards stale responses. Repertoire feedback and Add line are
 unavailable while the alternate board branch is displayed.
+
+
+## Due puzzles
+
+Daily Study and Tactics → From your games offer unstarted and scheduled game
+puzzles from the current Study day and the preceding 89 calendar days. The
+archived played date determines eligibility. Imported dates with unknown days
+and future dates are excluded. Capture and ordinary tactics use their existing
+eligibility. Active attempts and accepted retry obligations retain their
+identity and recovery path. Older game puzzles and their history stay saved
+and can be opened from the puzzle library.
+
+Games supplies the archived date when Catalog publishes or republishes a
+puzzle. An archive import alone does not rebuild puzzle eligibility. Store
+projects the published date with the puzzle. Queue uses the projected date and its local Study day for
+membership. Daily counts and order use the same window, and a changed date
+fences a staged or published order. Daily Next uses the prepared head and
+the existing addressed issuance path. Explicit Game backlog selection probes
+at most 90 date buckets per lane, preserving due-review priority. Neither
+consumer reads the game archive, launches analysis, or changes a Learning
+schedule to enforce this rule. A stale Daily head follows normal preparation.

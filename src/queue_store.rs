@@ -373,6 +373,12 @@ impl TacticSource {
     }
 }
 
+// Probe each day by equality so an old archive or future review backlog
+// cannot extend the interactive source selection.
+const GAME_PUZZLE_DAYS: &str = "WITH RECURSIVE days(day) AS (
+    VALUES(?1) UNION ALL SELECT date(day,'+1 day') FROM days WHERE day<?2
+)";
+
 // This command uses the current, transactionally maintained Queue projection.
 // It has no access to catalog payloads, Games state or the daily lane policy.
 pub(crate) fn select_tactic(
@@ -385,40 +391,61 @@ pub(crate) fn select_tactic(
     }
     anyhow::ensure!(prepared(db)?, Preparing);
     let day = daily_store::day_at(now)?;
-    let expired: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM prepared_queue INDEXED BY prepared_tactic_source_expiry
-          WHERE tactic_source=?1 AND tactic_hold_until<=?2)",
-        (source.key(), &day),
-        |row| row.get(0),
-    )?;
+    let game_start = daily_store::game_puzzle_start(&day)?;
+    let expired: bool = match source {
+        TacticSource::Captured => db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM prepared_queue INDEXED BY prepared_tactic_source_expiry
+              WHERE tactic_source=?1 AND tactic_hold_until<=?2)",
+            (source.key(), &day),
+            |row| row.get(0),
+        )?,
+        TacticSource::Games => db.query_row(
+            &format!("{GAME_PUZZLE_DAYS}
+                SELECT EXISTS(SELECT 1 FROM days d WHERE EXISTS(
+                  SELECT 1 FROM prepared_queue INDEXED BY prepared_game_hold_expiry
+                  WHERE tactic_source='games' AND game_played_day=d.day AND tactic_hold_until<=?2))"),
+            (&game_start, &day),
+            |row| row.get(0),
+        )?,
+    };
     anyhow::ensure!(!expired, Preparing);
     for (operator, due) in [("<=", Some(now)), ("IS", None)] {
-        let sql = format!(
-            "SELECT card_id,availability_version,schedule_version
-             FROM prepared_queue INDEXED BY prepared_tactic_backlog
-             WHERE tactic_source=?1 AND active=1 AND reserved=0 AND tactic_hold_until IS NULL
-               AND due_at {operator} ?2
-             ORDER BY due_at,card_id LIMIT 1",
-        );
-        let candidate = db
-            .query_row(&sql, (source.key(), due), |row| {
-                Ok(daily_store::order::Entry {
-                    card: row.get(0)?,
-                    kind: "tactic".to_owned(),
-                    availability: row.get(1)?,
-                    schedule: row.get(2)?,
-                    affects_kind_order: due.is_some(),
-                    balance: None,
-                    pending_after: None,
-                    pending_accepted_at: None,
-                    obligation: None,
-                    generation: 0,
-                    ordinal: 0,
-                    opening_pass: None,
-                    mix_before: None,
-                })
+        let entry_from_row = |row: &rusqlite::Row<'_>| {
+            Ok(daily_store::order::Entry {
+                card: row.get(0)?,
+                kind: "tactic".to_owned(),
+                availability: row.get(1)?,
+                schedule: row.get(2)?,
+                affects_kind_order: due.is_some(),
+                balance: None,
+                pending_after: None,
+                pending_accepted_at: None,
+                obligation: None,
+                generation: 0,
+                ordinal: 0,
+                opening_pass: None,
+                mix_before: None,
             })
-            .optional()?;
+        };
+        let candidate = match source {
+            TacticSource::Captured => db.prepare_cached(&format!(
+                "SELECT card_id,availability_version,schedule_version
+                 FROM prepared_queue INDEXED BY prepared_tactic_backlog
+                 WHERE tactic_source=?1 AND active=1 AND reserved=0 AND tactic_hold_until IS NULL
+                   AND due_at {operator} ?2
+                 ORDER BY due_at,card_id LIMIT 1",
+            ))?.query_row((source.key(), due), entry_from_row).optional()?,
+            TacticSource::Games => db.prepare_cached(&format!(
+                "{GAME_PUZZLE_DAYS}
+                 SELECT p.card_id,p.availability_version,p.schedule_version
+                 FROM days d CROSS JOIN prepared_queue p ON p.card_id=(
+                   SELECT card_id FROM prepared_queue INDEXED BY prepared_game_backlog
+                   WHERE tactic_source='games' AND active=1 AND reserved=0 AND tactic_hold_until IS NULL
+                     AND game_played_day=d.day AND due_at {operator} ?3
+                   ORDER BY due_at,card_id LIMIT 1)
+                 ORDER BY p.due_at,p.card_id LIMIT 1",
+            ))?.query_row((&game_start, &day, due), entry_from_row).optional()?,
+        };
         let Some(entry) = candidate else { continue };
         db.execute("DELETE FROM queue_issued", [])?;
         daily_store::commit_slot(db, &entry.card, now)?;
@@ -797,13 +824,14 @@ fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
              LEFT JOIN opening_next_study_day n ON n.card=c.id AND n.version=c.answer_version",
         ),
         Some("tactic") => (
-            ",tactic_source,tactic_hold_until",
+            ",tactic_source,tactic_hold_until,game_played_day",
             "l.due_at",
             "NULL",
             ",CASE WHEN c.tactic_captured=1 THEN 'captured'
                    WHEN c.source_game_id IS NOT NULL AND c.source_ply IS NOT NULL THEN 'games' END,
-             CASE WHEN h.card IS NOT NULL THEN coalesce(h.until_day,'~') END",
-            "LEFT JOIN study_card_holds h ON h.card=c.id",
+             CASE WHEN h.card IS NOT NULL THEN coalesce(h.until_day,'~') END,g.played_day",
+            "LEFT JOIN study_card_holds h ON h.card=c.id
+             LEFT JOIN game_puzzle_day g ON g.card=c.id",
         ),
         _ => return Ok(()),
     };
@@ -912,7 +940,7 @@ mod tests {
     }
 
     fn tactic_selection_access(context: AuthContext<'_>) -> Authorization {
-        use AuthAction::{Delete, Insert, Read, Select, Update};
+        use AuthAction::{Delete, Function, Insert, Read, Recursive, Select, Update};
 
         // The query reads Queue-owned projections, plus Catalog identity and
         // kind for the addressed slot and SQLite foreign-key checks.
@@ -949,6 +977,7 @@ mod tests {
                         "availability_version",
                         "card_id",
                         "due_at",
+                        "game_played_day",
                         "kind",
                         "reserved",
                         "schedule_version",
@@ -987,7 +1016,11 @@ mod tests {
             Insert {
                 table_name: "queue_issued",
             }
-            | Select => true,
+            | Select
+            | Recursive
+            | Function {
+                function_name: "date",
+            } => true,
             _ => false,
         };
         if allowed && matches!(context.database_name, None | Some("main")) {
@@ -1007,12 +1040,15 @@ mod tests {
 
         let (_directory, mut db, now) = fixture()?;
         tactic(&db, "capture", Some(now - 1))?;
+        crate::games::test_puzzle_game(&db, "archive-address", Some(&daily_store::day_at(now)?))?;
         tactic(&db, "game", None)?;
         db.execute("UPDATE cards SET tactic_captured=1 WHERE id='capture'", [])?;
         db.execute(
             "UPDATE cards SET source_game_id='archive-address',source_ply=5 WHERE id='game'",
             [],
         )?;
+        let day = crate::games::archived_source_day(&db, "archive-address")?;
+        crate::catalog::publish_game_puzzle_day(&db, "game", day)?;
         prepare(&mut db, now)?;
 
         let measure = |db: &mut Connection, source, other_source, expected, expected_writes| {

@@ -1516,6 +1516,11 @@ mod tests {
             "UPDATE cards SET source_game_id='past-game',source_ply=0 WHERE id='scheduled-game'",
             [],
         )?;
+        crate::catalog::publish_game_puzzle_day(
+            &db,
+            "scheduled-game",
+            Some(daily_store::day_at(now)?.parse()?),
+        )?;
         db.execute(
             "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
              SELECT 'ordinary','tactic','Ordinary',color,fen,position_id,answers

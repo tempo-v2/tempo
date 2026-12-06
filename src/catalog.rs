@@ -1704,6 +1704,20 @@ fn apply_tactic_intake(
     Ok(plan.id.clone())
 }
 
+pub(crate) fn publish_game_puzzle_day(
+    db: &Connection,
+    card: &str,
+    played_day: Option<chrono::NaiveDate>,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO game_puzzle_day VALUES(?1,?2)
+         ON CONFLICT(card) DO UPDATE SET played_day=excluded.played_day
+         WHERE played_day IS NOT excluded.played_day",
+        (card, played_day.map(|day| day.to_string())),
+    )?;
+    Ok(())
+}
+
 pub enum GameTacticQualification {
     Absent,
     Published,
