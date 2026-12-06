@@ -166,6 +166,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let lostReviewReceipt;
+        let malformedAdvanceReceipt;
         globalThis.openingJournal = {
           pending: null,
           leave: null,
@@ -213,6 +214,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
                 assert.deepEqual(intent, trace.commands[0], "recover the original unanswered delivery");
                 return Response.json(lostReviewReceipt);
               }
+              if (malformedAdvanceReceipt?.revision === intent.revision) {
+                return Response.json(malformedAdvanceReceipt);
+              }
               const [expected, view, effect] = steps[trace.commands.length];
               const action = expected.kind === "play" ? { ...expected, repertoire_retry: true } : expected;
               assert.deepEqual(intent, { dataset, run, revision: current.opening.revision, action });
@@ -223,6 +227,12 @@ test("mounted Study delivers the same opening commands and effects for every tit
               if ((miss && action.kind === "reveal") || (nudge && view?.opening.repertoire_nudge)) {
                 lostReviewReceipt = receipt;
                 throw new TypeError("Assessment receipt lost after acceptance");
+              }
+              if (nudge && action.kind === "advance" && !malformedAdvanceReceipt) {
+                malformedAdvanceReceipt = receipt;
+                return Response.json({ ...receipt, view: {
+                  ...view, opening: { ...view.opening, repertoire_nudge: true },
+                } });
               }
               return Response.json(receipt);
             }
@@ -263,6 +273,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
             }
             await move(["ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "Enter"]);
           }
+          if (nudge) {
+            await until(() => button("Retry"), "Advance cannot report a repertoire nudge");
+            assert.doesNotMatch(document.querySelector("main").textContent, /Try the move for/);
+            await act(async () => click("Retry"));
+          }
           await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
           assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
           await move(["ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
@@ -276,7 +291,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.deepEqual(trace.effects, [[21, miss ? "Again" : "Good"], [22, "Good"]]);
           assert.deepEqual(trace.resolved, trace.commands);
           assert.deepEqual(trace.saved.map(entry => entry.intent), trace.commands);
-          assert.deepEqual(trace.posted, miss || nudge ? [trace.commands[0], ...trace.commands] : trace.commands);
+          const deliveries = trace.commands.flatMap((intent, index) =>
+            (index === 0 && (miss || nudge)) || malformedAdvanceReceipt?.revision === intent.revision
+              ? [intent, intent] : [intent]);
+          assert.deepEqual(trace.posted, deliveries);
           const beforeNextRetry = trace.posted.length;
           await act(async () => click("Retry"));
           await until(() => trace.next.length === 2 && !globalThis.openingJournal.leave,

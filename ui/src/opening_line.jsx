@@ -143,16 +143,16 @@ function openingReceipt(body, { version, intent, issued }) {
     if (line.index !== issued.index || !matchesIssued) throw invalid();
     return view;
   }
-  if (action.kind === "advance") {
-    if (issued.phase !== "accepted" || line.phase !== "prompt" ||
-        line.index !== issued.index + 1 || !sameBoard(view.fen, issued.fen)) throw invalid();
-    return view;
-  }
   if (line.repertoire_nudge) {
     if (action.kind !== "play" || action.repertoire_retry !== true ||
         issued.phase !== "prompt" || issued.repertoireNudge ||
         line.role !== issued.role || line.index !== issued.index ||
         !sameBoard(view.fen, issued.fen)) throw invalid();
+    return view;
+  }
+  if (action.kind === "advance") {
+    if (issued.phase !== "accepted" || line.phase !== "prompt" ||
+        line.index !== issued.index + 1 || !sameBoard(view.fen, issued.fen)) throw invalid();
     return view;
   }
   if (!["play", "reveal", "replay"].includes(action.kind) || line.index !== issued.index ||
