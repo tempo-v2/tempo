@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { api, readView } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 
@@ -15,7 +15,7 @@ function readPending() {
   }
 }
 
-export function StudyAddNew({ day, dataset, ready, refreshCounts, focusRequest, needsSlot = false }) {
+export function StudyAddNew({ day, dataset, ready, refreshCounts, focusRequest, needsSlot = false, onAdded }) {
   const { notify } = useNotifications();
   const [open, setOpen] = useState(false);
   const [kind, setKind] = useState("opening");
@@ -25,6 +25,7 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts, focusRequest, 
   const [failed, setFailed] = useState(false);
   const [status, setStatus] = useState("");
   const current = useRef(command);
+  const reportAdded = useEffectEvent(added => onAdded?.(added));
 
   useEffect(() => {
     if (!command) return;
@@ -65,6 +66,7 @@ export function StudyAddNew({ day, dataset, ready, refreshCounts, focusRequest, 
               : labels[command.kind];
             const count = reply.added === command.quantity ? reply.added : `${reply.added} of ${command.quantity}`;
             complete();
+            reportAdded(reply.added);
             notify(`Added ${count} ${type}.`);
             return;
           }

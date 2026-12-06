@@ -1160,7 +1160,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       <p>Today’s new-opening allowance is used. Add a slot to continue.</p>}
     <div className="controls">
       <StudyAddNew day={focus.day} dataset={focus.dataset} ready refreshCounts={invalidateCounts}
-        focusRequest={focus.request} needsSlot={!focus.paused && !focus.remaining_slots && scopeUnseen !== false} />
+        focusRequest={focus.request} needsSlot={!focus.paused && !focus.remaining_slots && scopeUnseen !== false}
+        onAdded={count => { if (count > 0 && !shownCard.current) void next(); }} />
       <button onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</button>
     </div>
   </section>;
@@ -1179,7 +1180,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     cardActions={cardActions}
     send={action => run(() => applyOpeningAction(card, action))}>
     {focusControls}
-    {focus && card.opening.role === "teach" && card.opening.phase === "prompt" &&
+    {focus && card.opening.phase === "prompt" && card.opening.role === "recall" &&
+      <p>Recall the moves you know to reach the new move.</p>}
+    {focus && card.opening.phase === "prompt" && card.opening.role === "teach" &&
       <p>Select a piece and its destination on the board.</p>}
     {error && <div role="alert">{error.message} {retryControl}</div>}
     {annotations}
