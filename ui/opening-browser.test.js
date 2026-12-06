@@ -8,6 +8,7 @@ import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { retainContinuation, settleLineSave } from "./src/opening_continuation.js";
 
 const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
 const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
@@ -194,6 +195,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let replacementCleanupFails = false;
   let holdContinuationWrite = false;
   let releaseContinuationWrite;
+  let continuationLockHeld = false;
+  let continuationQueue = Promise.resolve();
   let holdLineEditWrite = false;
   let releaseLineEditWrite;
   const storage = values => ({
@@ -210,8 +213,20 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     Event: window.Event, navigator: { locks: { request: async (key, options, callback) => {
       const write = typeof options === "function" ? options : callback;
-      if (key === journalKey && holdContinuationWrite) {
-        return new Promise((resolve, reject) => { releaseContinuationWrite = () => Promise.resolve().then(() => write({})).then(resolve, reject); });
+      if (key === journalKey) {
+        const enqueue = () => {
+          const result = continuationQueue.then(async () => {
+            continuationLockHeld = true;
+            try { return await write({}); }
+            finally { continuationLockHeld = false; }
+          });
+          continuationQueue = result.catch(() => {});
+          return result;
+        };
+        if (holdContinuationWrite) {
+          return new Promise((resolve, reject) => { releaseContinuationWrite = () => enqueue().then(resolve, reject); });
+        }
+        return enqueue();
       }
       if (key === "tempo-line-edit:A" && holdLineEditWrite) {
         return new Promise((resolve, reject) => { releaseLineEditWrite = () => Promise.resolve().then(() => write({})).then(resolve, reject); });
@@ -682,6 +697,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.match(document.body.textContent, /Line through 8\.\.\.c6/);
 
     saveOpeningReply = command => {
+      assert.equal(continuationLockHeld, true, "first delivery starts while the dataset journal is locked");
       assert.deepEqual(JSON.parse(local.get(journalKey)).saveRequest, command, "persist before sending");
       return new Response("{", { status: 200, headers: { "content-type": "application/json" } });
     };
@@ -747,12 +763,50 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     engineUnavailable = false;
     await click("Suggest moves with Stockfish");
     await click("Play Nxe5");
+    await click("Browse");
+    await click("Resume line draft");
     saveOpeningReply = undefined;
     await submit("Add line");
     assert.notEqual(deliveries.at(-1).request, rejectedSave.request);
     assert.deepEqual(deliveries.at(-1).route.moves, [...gameRoute.moves, "f3e5"]);
     assert.equal(local.has(journalKey), false);
     assert.equal(Boolean(button("Retry save")), false);
+
+    const oldDraft = JSON.parse(retainedGameSave);
+    const correctedCommand = { ...oldDraft.saveRequest, request: crypto.randomUUID(), name: "Corrected in the other tab" };
+    const correctedDraft = { ...oldDraft, name: correctedCommand.name, saveRequest: correctedCommand };
+    await act(async () => retainContinuation(oldDraft));
+    await click("Browse");
+    await click("Resume line draft");
+    let retryDispatchedUnderLock;
+    saveOpeningReply = () => {
+      retryDispatchedUnderLock = continuationLockHeld;
+      return new Promise(resolve => { resolveOpeningSave = resolve; });
+    };
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), oldDraft.saveRequest);
+    assert.equal(retryDispatchedUnderLock, true, "retry starts while the dataset journal is locked");
+    await act(async () => {
+      // The other tab receives a conclusive rejection and retains its corrected command while this response is pending.
+      await settleLineSave(oldDraft.dataset, oldDraft.continuationId, oldDraft.saveRequest.request, false);
+      await retainContinuation(correctedDraft);
+    });
+    assert.deepEqual(JSON.parse(local.get(journalKey)).saveRequest, correctedCommand, "transport does not hold the journal lock");
+    await act(async () => resolveOpeningSave(Response.json({}, { status: 502 })));
+    const dispatchesBeforeStaleRetry = deliveries.length;
+    saveOpeningReply = () => Response.json({}, { status: 502 });
+    await submit("Retry save");
+    assert.equal(deliveries.length, dispatchesBeforeStaleRetry, "an already-open stale tab does not deliver over the newer command");
+    assert.deepEqual(JSON.parse(local.get(journalKey)).saveRequest, correctedCommand);
+    assert.match(document.body.textContent, /This save is no longer pending/);
+    assert.equal(Boolean(button("Retry save")), false);
+
+    await click("Browse");
+    await click("Resume line draft");
+    saveOpeningReply = undefined;
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), correctedCommand);
+    assert.equal(local.has(journalKey), false);
     engineFixture = false;
 
     async function openLibrary() {

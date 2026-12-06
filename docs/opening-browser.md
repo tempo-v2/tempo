@@ -161,7 +161,12 @@ separate Save action publishes the selected line.
 The shared browser journal retains one exact add command per dataset, including
 its resolved anchor, before delivery from Browse or Games. Commands carry the
 dataset and a UUID through the ordinary authoring entry point. A competing
-continuation cannot deliver while the first command is unresolved. The Store
+continuation cannot deliver while the first command is unresolved. Initial
+delivery and retry both check the exact continuation and command under the
+same per-dataset lock used for retention and settlement. The browser starts
+the request inside that lock and releases it before waiting for the response.
+If another tab has settled or replaced the command, the old editor makes no
+request and directs the user to Browse for the currently retained draft. The Store
 checks the exact versioned acceptance receipt before applying freshness or
 Catalog effects and records it in the same
 transaction as publication. One receipt write counts toward the existing
@@ -171,8 +176,9 @@ rejected. The browser requires the saved line and repertoire from the accepted
 response before it clears the exact request. An incomplete response preserves
 the frozen request for an explicit retry. After navigation or reload, Browse
 offers the original draft for the verified dataset. A typed authoring rejection
-releases that exact request so the user can correct the draft. A reopened form
-drops its pending
-controls when its exact request settles. A result received after leaving
+releases that exact request so the user can correct the draft. In Browse and
+Games, the resumed editor preserves same-tab corrections after rejection, and
+the shared journal takes precedence for an unresolved request. A reopened form
+drops its pending controls when its exact request settles. A result received after leaving
 the form leaves the active view in place. Existing no-request callers continue
 to use the existing line authoring contract.

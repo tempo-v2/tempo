@@ -147,7 +147,7 @@ function App({ privateAccess }) {
   }
   function openContinuation(route) {
     try { parkDraft(route); } catch { /* The editor can still open. */ }
-    setDraft(route);
+    setDraft({ ...route, resumed: true });
     setOpeningTab("Library");
   }
   function openExplorerSettings() {

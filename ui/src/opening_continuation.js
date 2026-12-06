@@ -62,6 +62,19 @@ export function retainContinuation(draft) {
   });
 }
 
+export function startLineSave(id, command, deliver) {
+  return navigator.locks.request(key(command.dataset), () => {
+    const current = decodeContinuation(readContinuation(command.dataset), command.dataset);
+    if (!current || current.continuationId !== id || current.replacementEntry ||
+        JSON.stringify(current.saveRequest) !== JSON.stringify(command)) return null;
+    const response = deliver();
+    // Fetch can reject before the lock promise returns the started request.
+    response?.catch(() => {});
+    // Start delivery while the journal still owns the command. Release the lock before its response.
+    return { response };
+  });
+}
+
 export function settleReplacement(dataset, id, request, accepted) {
   return update(dataset, current => current?.continuationId === id &&
     current.replacementEntry?.command.request === request

@@ -14,7 +14,7 @@ import { api, fileText, readView, readViewWithRetry, visibleRead } from "./api.j
 import { useNotifications } from "./notifications.jsx";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
-import { isContinuationDraft, retainContinuation, settleLineSave, settleReplacement } from "./opening_continuation.js";
+import { isContinuationDraft, retainContinuation, settleLineSave, settleReplacement, startLineSave } from "./opening_continuation.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 import {
   checkRenameRecovery, deliverRename, repertoirePath, retryRenameCleanup, trimmedRepertoireName, usePendingRename,
@@ -248,6 +248,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [replacementEntry, setReplacementEntry] = useState(fromGame?.replacementEntry ?? null);
   const [replacementSaved, setReplacementSaved] = useState(Boolean(fromGame?.replacementSaved));
   const [saveRequest, setSaveRequest] = useState(fromGame?.saveRequest ?? null);
+  const [saveSuperseded, setSaveSuperseded] = useState(false);
+  const [parkGameEdits, setParkGameEdits] = useState(Boolean(fromGame?.resumed));
   useLayoutEffect(() => {
     if (!continuation || continuationSettlement?.dataset !== continuationDataset ||
       continuationSettlement.continuationId !== continuationId) return;
@@ -265,8 +267,11 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       setContinuation(null);
       setCreating(false);
       setDraftPaused(false);
-    } else setDraftError(continuationSettlement.error);
-  }, [continuation, continuationDataset, continuationId, continuationSettlement, replacementEntry, saveRequest]);
+    } else {
+      if (gameDraft) setParkGameEdits(true);
+      setDraftError(continuationSettlement.error);
+    }
+  }, [continuation, continuationDataset, continuationId, continuationSettlement, gameDraft, replacementEntry, saveRequest]);
   const holdDraft = Boolean(replacementEntry || saveRequest);
   const retainedDestination = fromGame && "retainedDestination" in fromGame ? fromGame.retainedDestination : fromGame?.destination;
   const browserDataset = continuation?.source === "browser" ? continuationDataset : null;
@@ -393,8 +398,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       continuationId, replacementEntry, replacementSaved, saveRequest, retainedDestination,
       possibleReplacement: fromGame?.possibleReplacement, ...overrides };
   }
-  const parkBrowserDraft = useEffectEvent(() => {
-    if (!browserDataset || !onContinuationDraft) return;
+  const parkContinuationDraft = useEffectEvent(() => {
+    if (!onContinuationDraft) return;
     try {
       onContinuationDraft(continuationDraft());
     } catch {
@@ -402,8 +407,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   });
   useEffect(() => {
-    if (drafting && browserDataset) parkBrowserDraft();
-  }, [draft, name, color, destination, replacementEntry, replacementSaved, saveRequest, drafting]);
+    if (drafting && !saveSuperseded && (browserDataset || gameDraft && parkGameEdits && !holdDraft)) parkContinuationDraft();
+  }, [draft, name, color, destination, replacementEntry, replacementSaved, saveRequest, drafting,
+    saveSuperseded, browserDataset, gameDraft, parkGameEdits, holdDraft]);
 
   async function effectiveStart(signal) {
     if (!browserDataset || !saveDestination) return browserDataset && destination === "new" ? 0 : draft.start_at;
@@ -451,7 +457,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
 
   async function save(event) {
     event.preventDefault();
-    if (busy || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) || (browserDataset && replacementEntry)) return;
+    if (busy || saveSuperseded || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) ||
+      (browserDataset && replacementEntry)) return;
     const originActive = captureDraftPresentation();
     cancelSource();
     setDraftError("");
@@ -482,7 +489,21 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
           try { onContinuationDraft(checkpoint); } catch { /* The durable request is already retained. */ }
         }
       }
-      result = await api("openings", request, undefined, { requireJson: Boolean(continuationDataset) });
+      const deliver = () => api("openings", request, undefined, { requireJson: Boolean(continuationDataset) });
+      if (continuationDataset) {
+        const delivery = await startLineSave(continuationId, request, () => originActive() ? deliver() : undefined);
+        if (!delivery) {
+          if (originActive()) {
+            setSaveSuperseded(true);
+            setDraftError("This save is no longer pending. Open Browse to check for a retained draft.");
+            try { onDiscardContinuation(continuationDraft({ saveRequest: request })); }
+            catch { /* This editor cannot send the stale request. */ }
+          }
+          return;
+        }
+        if (!delivery.response) return;
+        result = await delivery.response;
+      } else result = await deliver();
       if (continuationDataset && !isContinuationSaveReceipt(result, request)) {
         throw new Error("The save confirmation was incomplete. Retry this save.");
       }
@@ -1022,10 +1043,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               ? "Play your reply on the board or ask Stockfish for suggestions."
               : "Play a move on the board or use moves from a PGN to start the line."}</p>}
             {replacementSaved && <p role="status">Reply replaced. Your continuation is ready to save.</p>}
-            <button className="primary" disabled={busy || !destination || !canUseDraftProfile || (Boolean(saveDestination) && !canUseLibrary) ||
+            {!saveSuperseded && <button className="primary" disabled={busy || !destination || !canUseDraftProfile || (Boolean(saveDestination) && !canUseLibrary) ||
               draft.moves.length <= draft.start_at || Boolean(browserDataset && replacementEntry)}>
               {saveRequest && !busy ? "Retry save" : replacementSaved ? "Save continuation" : saveDestination ? "Add line" : "Save opening"}
-            </button>
+            </button>}
             <button type="button" disabled={busy || holdDraft} onClick={async () => {
               if (browserDataset) { void discardBrowserDraft(); return; }
               if (!await detachGameDraft()) return;
