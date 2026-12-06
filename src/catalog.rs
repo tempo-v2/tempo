@@ -7,6 +7,9 @@ use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+// Canonical UCI for one saved route is bounded before crossing a read boundary.
+pub(crate) const MAX_PUBLISHED_ROUTE_BYTES: usize = 32 * 1024;
+
 #[derive(Debug)]
 pub struct Stale;
 impl std::fmt::Display for Stale {
@@ -92,7 +95,8 @@ fn opening_page(
         ""
     };
     let mut q = db.prepare_cached(&format!(
-        "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,o.route,o.start_at,
+        "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,
+                CASE WHEN octet_length(o.route)<={MAX_PUBLISHED_ROUTE_BYTES} THEN o.route END,o.start_at,
                 coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=o.repertoire_id),0),(SELECT dataset FROM metadata)
          FROM authored_openings o CROSS JOIN repertoire_choices r
          ON r.repertoire_id=o.repertoire_id AND r.color=o.color
@@ -553,10 +557,10 @@ pub fn reply_contexts_until(
         return Ok(found);
     }
     let mut query = db.prepare(
-        "SELECT route,start_at FROM active_opening_routes
+        "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at FROM active_opening_routes
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
-    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
+    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1, MAX_PUBLISHED_ROUTE_BYTES))?;
     let mut moves_left = 100_000usize;
     let mut checked = 0;
     while let Some(row) = rows.next()? {

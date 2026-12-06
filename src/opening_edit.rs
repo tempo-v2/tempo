@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_SAVED_ROUTE_BYTES: usize = 32 * 1024;
-
 #[derive(Debug)]
 pub enum Rejected {
     OtherDataset,
@@ -121,7 +119,7 @@ pub(crate) fn locate(tx: &Connection, input: Locate) -> Result<Located> {
     let (name, route, start_at) = tx.query_row(
         "SELECT name,CASE WHEN octet_length(route)<=?2 THEN route END,start_at
          FROM authored_openings WHERE id=?1",
-        (&id, MAX_SAVED_ROUTE_BYTES),
+        (&id, catalog::MAX_PUBLISHED_ROUTE_BYTES),
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -243,7 +241,7 @@ impl Edit {
                 "SELECT repertoire_id,name,color,
                         CASE WHEN octet_length(route)<=?2 THEN route END,start_at
                  FROM saved_opening_versions WHERE id=?1",
-                (&self.line_id, MAX_SAVED_ROUTE_BYTES),
+                (&self.line_id, catalog::MAX_PUBLISHED_ROUTE_BYTES),
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -468,7 +466,7 @@ mod tests {
             [&id],
             |row| row.get(0),
         )?;
-        let oversized = route + &" ".repeat(MAX_SAVED_ROUTE_BYTES);
+        let oversized = route + &" ".repeat(catalog::MAX_PUBLISHED_ROUTE_BYTES);
         for unavailable in [None, Some(oversized)] {
             db.execute("UPDATE openings SET canonical_route=?2 WHERE id=?1", (&id, unavailable))?;
             let writes = db.total_changes();

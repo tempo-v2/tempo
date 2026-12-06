@@ -117,16 +117,24 @@ impl Book {
         drop(stmt);
 
         let mut book = Self::default();
-        let mut stmt =
-            db.prepare("SELECT repertoire_id,color,route FROM active_opening_routes ORDER BY id")?;
+        let mut stmt = db.prepare(
+            "SELECT repertoire_id,color,id,octet_length(route) FROM active_opening_routes ORDER BY id",
+        )?;
+        let mut payload = db.prepare_cached(
+            "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+             FROM active_opening_routes WHERE id=?1",
+        )?;
         let mut lines = stmt.query([])?;
         while let Some(row) = lines.next()? {
             let repertoire: String = row.get(0)?;
             let color: String = row.get(1)?;
-            let route = row.get::<_, Option<String>>(2)?.ok_or(crate::catalog::RouteUnavailable)?;
-            bytes += route.len() + repertoire.len() + 128;
+            let id: String = row.get(2)?;
+            let size = row.get::<_, Option<usize>>(3)?.ok_or(crate::catalog::RouteUnavailable)?;
+            bytes += size + repertoire.len() + 128;
             budget(bytes, stopping)?;
-            let route: chess::Route = serde_json::from_str(&route)?;
+            let mut addressed = payload.query((&id, size))?;
+            let route = addressed.next()?.ok_or(crate::catalog::RouteUnavailable)?;
+            let route: chess::Route = serde_json::from_str(route.get_ref(0)?.as_str()?)?;
             book.add_line(&repertoire, &color, route, &replies, &mut bytes, stopping)?;
         }
         Ok(book)
