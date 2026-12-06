@@ -210,7 +210,13 @@ mod tests {
         )?;
         assert_eq!(check(&repertoire, None)?, expected);
         assert_eq!(check(&repertoire, Some(basis))?["outcome"], "unchanged");
-        for unavailable in [None, Some("x".repeat(16 * 1024 + 1))] {
+        let mut oversized: String = writer.query_row(
+            "SELECT canonical_route FROM openings WHERE id=?1",
+            [&repertoire],
+            |row| row.get(0),
+        )?;
+        oversized.push_str(&" ".repeat(16 * 1024));
+        for unavailable in [None, Some(oversized)] {
             writer.execute(
                 "UPDATE openings SET canonical_route=?2 WHERE id=?1",
                 (&repertoire, unavailable),
