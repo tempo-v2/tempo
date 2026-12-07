@@ -2903,7 +2903,9 @@ mod tests {
     // current Catalog routes and Queue eligibility, then changes only its lane.
     // Tactics reads available Queue work and publishes only its introduction lane.
     // Due replaces its addressed generation alongside an Order that can use it.
-    // AddNew checks its receipt/command inbox in this no-request scenario.
+    // Add New reads its inbox and captures the proposed Queue lane. Staging
+    // validates published availability and the final write switches only its
+    // own lane head and allowance while settling the addressed receipt.
     // Order captures its prepared inputs and publishes order rows. Catalog
     // views and SQLite foreign keys account for the named underlying reads.
     fn allowed_worker_read_columns(
@@ -2912,9 +2914,40 @@ mod tests {
         table: &str,
     ) -> &'static [&'static str] {
         match (lane, writer, table) {
-            // Add New can settle only its own addressed request receipt.
-            (Lane::AddNew, true, "study_add_new") => &["outcome", "request"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "study_add_new") => &["outcome", "request"],
             (Lane::AddNew | Lane::TacticAddNew, false, "study_add_new") => &["ROWID", "day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
+            (Lane::AddNew, false, "daily_clock") => &["authoring", "coverage", "current_day", "introduction_reset", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::TacticAddNew, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "new_generation", "openings", "priority", "sequence", "tactics"],
+            (Lane::AddNew | Lane::TacticAddNew, _, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::AddNew | Lane::TacticAddNew, _, "new_opening_settings") => &["paused"],
+            (Lane::AddNew | Lane::TacticAddNew, false, "daily_new") => &["card_id", "committed", "day", "generation"],
+            (Lane::AddNew | Lane::TacticAddNew, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "schedule_version", "tactic_source"],
+            (Lane::AddNew | Lane::TacticAddNew, _, "study_card_holds") => &["card", "until_day"],
+            // Catalog-owned prerequisites and the published Queue availability
+            // of their exact card addresses are needed only for opening intake.
+            (Lane::AddNew, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
+            (Lane::AddNew, false, "json_each") => &["value"],
+            (Lane::AddNew, false, "metadata") => &["dataset"],
+            (Lane::AddNew, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
+            (Lane::AddNew, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire"],
+            (Lane::AddNew, false, "openings") => &["canonical_route", "id", "start_at"],
+            (Lane::AddNew, false, "queue_issued" | "queue_pending") => &["availability", "card_id"],
+            // Slot validation uses active_cards and expands its underlying
+            // Catalog views. Even tactic staging prepares the same statement.
+            (Lane::AddNew, false, "cards") | (Lane::AddNew | Lane::TacticAddNew, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::AddNew, false, "catalog_visible_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::AddNew, false, "active_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "active_cards") => &["id"],
+            (Lane::AddNew, false, "opening_catalog_head") | (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_head") => &["color", "generation", "repertoire"],
+            (Lane::AddNew, false, "opening_catalog_reply") => &["card", "color", "context", "generation", "position", "quarantined", "repertoire", "title"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
+            // Publication checks stage completeness and updates the lane
+            // counters and order revision through the named Queue triggers.
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new") => &["committed", "day", "generation", "kind", "waiting"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_size") => &["day", "generation", "kind", "ready", "total"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_stage") => &["day", "expires", "generation", "kind"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
             (Lane::Day, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
             (Lane::Day, false, "prepared_queue") => &["tactic_hold_until"],
             (Lane::Day, true, "active_cards") => &["id"],
@@ -3081,7 +3114,15 @@ mod tests {
         table: &str,
     ) -> &'static [&'static str] {
         match (lane, writer, table) {
-            (Lane::AddNew, true, "study_add_new") => &["added", "outcome"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "study_add_new") => &["added", "outcome"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_clock") => &["new_generation"],
+            // The shared trigger updates charge counters and the shared
+            // allowance statement uses CASE to leave the other lane intact.
+            (Lane::AddNew, true, "daily_day") => &["opening_charged", "opening_extra", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra"],
+            (Lane::TacticAddNew, true, "daily_day") => &["opening_charged", "opening_extra", "tactic_charged", "tactic_extra", "tactic_new_head", "tactics_version"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_size") => &["ready", "total"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_stage") => &["expires"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "study_order_state") => &["revision"],
             (Lane::Day, true, "daily_clock") => &["current_day"],
             (Lane::Day, true, "daily_day") => &["opening_charged", "tactic_charged"],
             (Lane::Day, true, "daily_new_size") => &["ready", "total"],
@@ -3119,7 +3160,7 @@ mod tests {
                 // its replacement together with the order.
                 let published_content = matches!(
                     (lane, writer, column_name),
-                    (Lane::Openings, false, "answers") | (Lane::Order | Lane::Due, false, "fen")
+                    (Lane::Openings | Lane::AddNew, false, "answers") | (Lane::Order | Lane::Due, false, "fen")
                 );
                 (!direct_catalog_read
                     || published_content
@@ -3138,9 +3179,21 @@ mod tests {
             AuthAction::Update {
                 table_name,
                 column_name,
-            } => allowed_worker_update_columns(lane, writer, table_name).contains(&column_name),
+            } => {
+                let allowed = allowed_worker_update_columns(lane, writer, table_name).contains(&column_name);
+                if !matches!(lane, Lane::AddNew | Lane::TacticAddNew) {
+                    return allowed;
+                }
+                allowed && match (table_name, column_name) {
+                    ("daily_day", "opening_charged" | "tactic_charged") => event.accessor == Some("daily_new_insert"),
+                    ("study_order_state", "revision") => matches!(event.accessor, Some("study_order_lanes" | "study_order_insertion" | "study_order_removal")),
+                    _ => true,
+                }
+            }
             AuthAction::Insert { table_name: name } => match (lane, writer) {
                 (Lane::Day, true) => matches!(name, "daily_day" | "daily_new" | "daily_new_size"),
+                (Lane::AddNew, true) => matches!(name, "daily_new" | "daily_new_parent" | "daily_new_size" | "daily_new_stage"),
+                (Lane::TacticAddNew, true) => matches!(name, "daily_new" | "daily_new_size" | "daily_new_stage"),
                 (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry"),
                 (Lane::Openings, true) => matches!(name, "daily_new" | "daily_new_size"),
                 (Lane::Order, true) => matches!(name, "study_order_entry"),
@@ -3149,7 +3202,7 @@ mod tests {
             },
             AuthAction::Delete { table_name: name } => match (lane, writer) {
                 (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size"),
-                (Lane::Openings, true) => matches!(name, "daily_new"),
+                (Lane::Openings | Lane::AddNew | Lane::TacticAddNew, true) => matches!(name, "daily_new"),
                 (Lane::Order, true) => matches!(name, "study_order_entry"),
                 (Lane::Tactics, true) => matches!(name, "daily_new"),
                 _ => false,
@@ -3160,11 +3213,11 @@ mod tests {
                 (Lane::Day, true) => matches!(name, "coalesce" | "row_number"),
                 (Lane::Due, false) => matches!(name, "coalesce" | "octet_length"),
                 (Lane::Due, true) => matches!(name, "coalesce" | "count"),
-                (Lane::Openings, false) => matches!(name, "coalesce" | "octet_length"),
+                (Lane::Openings | Lane::AddNew, false) => matches!(name, "coalesce" | "octet_length"),
                 (Lane::Openings, true) => matches!(name, "coalesce"),
                 (Lane::Order, false) => matches!(name, "coalesce" | "octet_length"),
                 (Lane::Order, true) => matches!(name, "count"),
-                (Lane::Tactics, true) => matches!(name, "coalesce"),
+                (Lane::Tactics | Lane::AddNew | Lane::TacticAddNew, true) => matches!(name, "coalesce"),
                 _ => false,
             },
             AuthAction::Select | AuthAction::Transaction { .. } => true,
@@ -3252,6 +3305,79 @@ mod tests {
             observed.denied
         );
         result
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_add_new_publishes_opening_and_tactic_allowances_without_study_state() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("guarded-add-new.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        opening(&db, "Two opening moves", &["e2e4", "e7e5", "g1f3"])?;
+        tactic(&db, "additional-tactic", None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let initial = day(&db, &today)?.context("Missing guarded Study day")?;
+        let opening_request = "ad000000000000000000000000000001";
+        let tactic_request = "ad000000000000000000000000000002";
+        for (request, kind, quantity) in [
+            (opening_request, "opening", 2),
+            (tactic_request, "tactic", 1),
+        ] {
+            let command = serde_json::from_value(json!({
+                "dataset":dataset, "day":today, "request":request, "kind":kind, "quantity":quantity
+            }))?;
+            assert!(matches!(add_new::submit(&mut db, command, now)?, add_new::Reply::Pending));
+        }
+        // Exercise the same real staging statement through SQLite's trigger
+        // expansion. A read of a private Study table must be denied even if
+        // no attempt exists and the query would produce no rows.
+        db.execute_batch(
+            "CREATE TRIGGER test_forbidden_study_work AFTER INSERT ON daily_new
+             BEGIN SELECT work FROM study_work WHERE attempt=1; END;",
+        )?;
+        let writer = Writer::start(db, None)?;
+        let negative = WorkerSqlGuard::default();
+        let mut priority = None;
+        let denied = guarded_worker_turn(&path, &writer, now, Lane::AddNew, &mut priority, &negative)
+            .await.expect_err("the real opening stage must reject private Study access");
+        assert!(
+            negative.0.lock().unwrap().denied.iter().any(|event| event.contains("study_work") && event.contains("test_forbidden_study_work")),
+            "expected to reach the forbidden trigger through the opening worker: {denied:#}",
+        );
+
+        let read = Database::read(&path)?;
+        let after_denial = day(&read, &today)?.context("Missing guarded Study day")?;
+        assert_eq!((after_denial.opening_limit, after_denial.tactic_limit), (0, 0));
+        assert_eq!(after_denial.head("opening"), initial.head("opening"));
+        assert!(matches!(add_new::status(&read, opening_request, &dataset)?, add_new::Reply::Pending));
+        writer.foreground(|db| {
+            db.execute_batch("DROP TRIGGER test_forbidden_study_work;")?;
+            Ok(())
+        }).await?;
+
+        let positive = WorkerSqlGuard::default();
+        for (lane, request, kind, quantity, allowances) in [
+            (Lane::AddNew, opening_request, "opening", 2, (2, 0)),
+            (Lane::TacticAddNew, tactic_request, "tactic", 1, (2, 1)),
+        ] {
+            assert!(guarded_worker_turn(&path, &writer, now, lane, &mut priority, &positive).await?);
+            let active = day(&read, &today)?.context("Missing guarded Study day")?;
+            assert_eq!((active.opening_limit, active.tactic_limit), allowances);
+            assert_ne!(active.head(kind), initial.head(kind));
+            assert_eq!(lane_size(&read, &active, kind)?.0, quantity as i64);
+            assert!(matches!(add_new::status(&read, request, &dataset)?, add_new::Reply::Added { added } if added == quantity));
+        }
+        assert_worker_guard(&positive);
+        let observed = positive.0.lock().unwrap();
+        for lane in [Lane::AddNew, Lane::TacticAddNew] {
+            assert!(observed.accessed.contains(&(lane, false)));
+            assert!(observed.accessed.contains(&(lane, true)));
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

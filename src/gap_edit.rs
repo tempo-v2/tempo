@@ -1560,8 +1560,9 @@ mod tests {
             std::env::temp_dir().join(format!("tempo-gap-{:x}", rand::random::<u128>()));
         std::fs::create_dir(&directory)?;
         let result = (|| {
-            test_checkpoints(&directory.join("fixture.db"), false)?;
-            test_checkpoints(&directory.join("archived.db"), true)
+            test_checkpoints(&directory.join("active.db"), RetainedLine::Active)?;
+            test_checkpoints(&directory.join("archived.db"), RetainedLine::Archived)?;
+            test_checkpoints(&directory.join("aliased.db"), RetainedLine::Aliased)
         })();
         std::fs::remove_dir_all(directory)?;
         result
@@ -1830,7 +1831,13 @@ mod tests {
         Ok(())
     }
 
-    fn test_checkpoints(path: &std::path::Path, archived: bool) -> Result<()> {
+    enum RetainedLine {
+        Active,
+        Archived,
+        Aliased,
+    }
+
+    fn test_checkpoints(path: &std::path::Path, retained: RetainedLine) -> Result<()> {
         let previous = Database::predecessor(path, 43)?;
         let opening = |name: &str, moves: &[&str]| catalog::OpeningInput {
             name: name.into(),
@@ -1869,10 +1876,24 @@ mod tests {
             catalog::apply_opening(&previous, &edit.plans[0], Some(&edit.repertoire), true)?;
         let predecessor_id = catalog::legacy_opening_id(&edit.plans[0], Some(&edit.repertoire));
         assert_ne!(current_id, predecessor_id);
-        previous.execute(
-            "UPDATE openings SET id=?1,archived=?2 WHERE id=?3",
-            (&predecessor_id, archived, current_id),
-        )?;
+        let archived = matches!(retained, RetainedLine::Archived);
+        let alias_of = if matches!(retained, RetainedLine::Aliased) {
+            // Historical consolidation keeps the exact completed ID as an
+            // alias. The representative is deliberately a different row.
+            previous.execute(
+                "INSERT INTO openings(id,repertoire_id,name,color,route,start_at,line_key,canonical_route,alias_of)
+                 SELECT ?1,repertoire_id,name,color,route,start_at,line_key,canonical_route,id
+                 FROM openings WHERE id=?2",
+                (&predecessor_id, &current_id),
+            )?;
+            Some(current_id)
+        } else {
+            previous.execute(
+                "UPDATE openings SET id=?1,archived=?2 WHERE id=?3",
+                (&predecessor_id, archived, current_id),
+            )?;
+            None
+        };
         let retained_revision = coverage::revision(&previous, &edit.repertoire)?;
         previous.execute(
             "INSERT INTO gap_batch(command,revision,line,card,total,resolved_lines)
@@ -1886,10 +1907,12 @@ mod tests {
         Database::migrate_games(path)?;
         let c = Database::init(path)?;
         assert_eq!(
-            c.query_row("SELECT archived FROM openings WHERE id=?1", [&predecessor_id], |row| {
-                row.get::<_, bool>(0)
-            })?,
-            archived
+            c.query_row(
+                "SELECT archived,alias_of FROM openings WHERE id=?1",
+                [&predecessor_id],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+            )?,
+            (archived, alias_of)
         );
         assert!(receipt(&c, &edit.command)?.is_none());
         assert_eq!(
