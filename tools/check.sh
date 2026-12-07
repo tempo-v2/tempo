@@ -196,6 +196,8 @@ case "${1:-develop}" in
     check_boundary game_payload_store::tests::sealed_reader_rejects_same_length_change_before_copying_bytes
     check_boundary uploads::tests::reclaimed_output_checks_job_lifecycle_through_its_owner
     check_boundary game_departure::tests::migration_uses_each_verified_games_basis_and_the_latest_compatible_date
+    check_boundary game_departure::tests::queue_reseed_preserves_the_published_book_basis_and_verified_cue
+    check_boundary game_departure::tests::stopped_migration_rejects_unsupported_earlier_candidate_layout
     check_boundary job_store::tests::upload_receipt_migration_preserves_predecessor_jobs_and_inline_payloads
     check_boundary daily_store::tests::daily_worker_rotates_tactics_and_order_during_live_opening_capture
     check_boundary daily_store::tests::daily_worker_rotates_tactics_and_order_during_retained_priority_proof

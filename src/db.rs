@@ -16,7 +16,7 @@ const OPENING_WITNESS_FENCE_SCHEMA: i32 = 81;
 const GAME_PAYLOAD_SCHEMA: i32 = 82;
 // A stopped payload conversion is not a servable schema. Older binaries also
 // reject this sentinel, and no normal read depends on Games-owned state.
-const GAME_PAYLOAD_INCOMPLETE: i32 = 83;
+pub(crate) const GAME_PAYLOAD_INCOMPLETE: i32 = 83;
 pub(crate) const SCHEMA: i32 = GAME_PAYLOAD_SCHEMA;
 pub(crate) const STUDY_SUMMARY_BUCKET: &str =
     "ALTER TABLE attempts ADD COLUMN summary_bucket TEXT;";
@@ -108,6 +108,15 @@ impl Database {
             ensure!(
                 version == SCHEMA,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
+            );
+            ensure!(
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
+                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
             );
             return Ok(db);
         }
@@ -454,6 +463,7 @@ impl Database {
             db.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
             db.execute_batch(include_str!("game_fork_review.sql"))?;
             db.execute_batch(include_str!("game_payload_store.sql"))?;
+            db.execute_batch(include_str!("opening_book_authority.sql"))?;
             db.execute("UPDATE game_payload_migration SET ready=1 WHERE singleton=1", [])?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -474,6 +484,31 @@ impl Database {
             "this Tempo database requires a newer release"
         );
         if version == SCHEMA || version == GAME_PAYLOAD_INCOMPLETE {
+            // Earlier, unpublished candidates could already have created the
+            // payload tables. Fix their owner boundaries before resuming
+            // the same stopped migration, without touching accepted rows.
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            ensure!(
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_payload_migration')
+                       AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_fork_review')
+                       AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='daily_new_priority_ordinal')
+                       AND EXISTS(SELECT 1 FROM pragma_table_info('applied_forecast') WHERE name='cards')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                "this earlier candidate layout is unsupported; use a supported predecessor for stopped migration"
+            );
+            let book_owns_epoch: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !book_owns_epoch {
+                tx.execute_batch(include_str!("opening_book_authority.sql"))?;
+            }
+            tx.execute_batch("DROP TRIGGER IF EXISTS game_output_reclaimed")?;
+            tx.commit()?;
             return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
         }
         if version >= 7 {
@@ -721,6 +756,7 @@ impl Database {
                 tx.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
                 tx.execute_batch(include_str!("game_fork_review.sql"))?;
                 tx.execute_batch(include_str!("game_payload_store.sql"))?;
+                tx.execute_batch(include_str!("opening_book_authority.sql"))?;
             }
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -842,6 +878,7 @@ impl Database {
         tx.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
         tx.execute_batch(include_str!("game_fork_review.sql"))?;
         tx.execute_batch(include_str!("game_payload_store.sql"))?;
+        tx.execute_batch(include_str!("opening_book_authority.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
