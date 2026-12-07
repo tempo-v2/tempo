@@ -249,6 +249,8 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::focused_line_uses_ordinary_intake_and_preserves_competing_moves
     check_boundary daily_store::tests::guarded_daily_worker_rolls_over_an_interrupted_opening_lease
     check_boundary daily_store::tests::guarded_add_new_publishes_opening_and_tactic_allowances_without_study_state
+    check_boundary daily_store::tests::guarded_add_new_publishes_one_slot_for_the_addressed_focus
+    check_boundary daily_store::tests::extra_opening_priority_saves_completion_evidence_before_next
     check_boundary daily_store::tests::guarded_production_scheduler_rolls_over_and_recovers_a_grouped_retry
     check_boundary preview_tests::study_addition_receipts_stay_with_the_original_dataset
     check_boundary preview_tests::opening_focus_reads_require_the_observed_dataset

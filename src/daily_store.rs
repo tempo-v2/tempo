@@ -2918,7 +2918,8 @@ mod tests {
             (Lane::AddNew | Lane::TacticAddNew, false, "study_add_new") => &["ROWID", "day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
             (Lane::AddNew, false, "daily_clock") => &["authoring", "coverage", "current_day", "introduction_reset", "last_order_day", "openings", "priority", "sequence", "tactics"],
             (Lane::TacticAddNew, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
-            (Lane::AddNew | Lane::TacticAddNew, true, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "new_generation", "openings", "priority", "sequence", "tactics"],
+            (Lane::AddNew, true, "daily_clock") => &["authoring", "coverage", "current_day", "introduction_reset", "last_order_day", "new_generation", "openings", "priority", "sequence", "tactics"],
+            (Lane::TacticAddNew, true, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "new_generation", "openings", "priority", "sequence", "tactics"],
             (Lane::AddNew | Lane::TacticAddNew, _, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
             (Lane::AddNew | Lane::TacticAddNew, _, "new_opening_settings") => &["paused"],
             (Lane::AddNew | Lane::TacticAddNew, false, "daily_new") => &["card_id", "committed", "day", "generation"],
@@ -2926,11 +2927,20 @@ mod tests {
             (Lane::AddNew | Lane::TacticAddNew, _, "study_card_holds") => &["card", "until_day"],
             // Catalog-owned prerequisites and the published Queue availability
             // of their exact card addresses are needed only for opening intake.
+            (Lane::AddNew, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
             (Lane::AddNew, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
             (Lane::AddNew, false, "json_each") => &["value"],
-            (Lane::AddNew, false, "metadata") => &["dataset"],
+            (Lane::AddNew, _, "metadata") => &["dataset"],
             (Lane::AddNew, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
-            (Lane::AddNew, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire"],
+            // Focus admits one extra slot only for the addressed current request.
+            (Lane::AddNew, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
+            // Priority uses only the published reply epoch and Queue-owned
+            // goal/completion facts for the proposed allowance.
+            (Lane::AddNew, false, "current_opening_catalog_reply") => &["card", "epoch"],
+            (Lane::AddNew, false, "opening_priority") => &["completion_cards", "id", "reply_epoch", "state", "summary", "target"],
+            (Lane::AddNew, false, "opening_priority_introduction") => &["authoring", "card_id", "introduction_reset", "schedule_version"],
+            (Lane::AddNew, true, "opening_priority") => &["id", "state"],
+            (Lane::AddNew, true, "opening_priority_projection") => &["revision", "singleton"],
             (Lane::AddNew, false, "openings") => &["canonical_route", "id", "start_at"],
             (Lane::AddNew, false, "queue_issued" | "queue_pending") => &["availability", "card_id"],
             // Slot validation uses active_cards and expands its underlying
@@ -2939,7 +2949,7 @@ mod tests {
             (Lane::AddNew, false, "catalog_visible_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
             (Lane::AddNew, false, "active_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "active_cards") => &["id"],
             (Lane::AddNew, false, "opening_catalog_head") | (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_head") => &["color", "generation", "repertoire"],
-            (Lane::AddNew, false, "opening_catalog_reply") => &["card", "color", "context", "generation", "position", "quarantined", "repertoire", "title"],
+            (Lane::AddNew, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
             (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
             (Lane::AddNew | Lane::TacticAddNew, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
             // Publication checks stage completeness and updates the lane
@@ -3123,6 +3133,8 @@ mod tests {
             (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_size") => &["ready", "total"],
             (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_stage") => &["expires"],
             (Lane::AddNew | Lane::TacticAddNew, true, "study_order_state") => &["revision"],
+            (Lane::AddNew, true, "opening_priority") => &["completion_cards", "state", "summary"],
+            (Lane::AddNew, true, "opening_priority_projection") => &["allowance", "commitments", "day", "openings", "paused", "prefix", "prefix_generation", "priority", "processed_through", "revision"],
             (Lane::Day, true, "daily_clock") => &["current_day"],
             (Lane::Day, true, "daily_day") => &["opening_charged", "tactic_charged"],
             (Lane::Day, true, "daily_new_size") => &["ready", "total"],
@@ -3151,6 +3163,11 @@ mod tests {
                 table_name,
                 column_name,
             } => {
+                if (lane, writer, table_name, column_name) == (Lane::AddNew, false, "opening_catalog_head", "study_label") {
+                    // SQLite expands the reply epoch view's unused label.
+                    // The priority query itself is authorized only for card and epoch.
+                    return event.accessor == Some("current_opening_catalog_reply");
+                }
                 // These views expand underlying Catalog columns for SQLite
                 // authorization. A direct read has no view accessor.
                 let direct_catalog_read = table_name == "cards" && event.accessor.is_none();
@@ -3192,7 +3209,7 @@ mod tests {
             }
             AuthAction::Insert { table_name: name } => match (lane, writer) {
                 (Lane::Day, true) => matches!(name, "daily_day" | "daily_new" | "daily_new_size"),
-                (Lane::AddNew, true) => matches!(name, "daily_new" | "daily_new_parent" | "daily_new_size" | "daily_new_stage"),
+                (Lane::AddNew, true) => matches!(name, "daily_new" | "daily_new_parent" | "daily_new_size" | "daily_new_stage" | "opening_priority_projection"),
                 (Lane::TacticAddNew, true) => matches!(name, "daily_new" | "daily_new_size" | "daily_new_stage"),
                 (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry"),
                 (Lane::Openings, true) => matches!(name, "daily_new" | "daily_new_size"),
@@ -7243,7 +7260,51 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_add_new_publishes_one_slot_for_the_addressed_focus() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("guarded-focus-addition.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+        opening(&db, "Early unrelated line", &["d2d4"])?;
+        let repertoire = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Exact focus","color":"white","route":{"fen":"","moves":["e2e4","e7e5","g1f3"]}
+            }))?,
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let focus_request = "ab000000000000000000000000000010";
+        let addition_request = "ab000000000000000000000000000011";
+        focus::apply(&mut db, serde_json::from_value(json!({
+            "action":"start", "dataset":dataset, "day":today, "request":focus_request,
+            "expected":0, "repertoire":repertoire, "line":repertoire, "color":"white"
+        }))?, now)?;
+        prepare_test_day(&mut db, now)?;
+        assert!(matches!(add_new::submit(&mut db, serde_json::from_value(json!({
+            "dataset":dataset, "day":today, "request":addition_request, "kind":"opening",
+            "quantity":1, "opening_focus":focus_request
+        }))?, now)?, add_new::Reply::Pending));
+        let writer = Writer::start(db, None)?;
+        let guard = WorkerSqlGuard::default();
+        assert!(guarded_worker_turn(&path, &writer, now, Lane::AddNew, &mut None, &guard).await?);
+        assert_worker_guard(&guard);
+
+        let mut readback = Database::open(&path)?;
+        let day = day(&readback, &today)?.context("Missing focused Study day")?;
+        assert_eq!(day.opening_limit, 1);
+        assert_eq!(lane_size(&readback, &day, "opening")?, (1, 1));
+        assert!(matches!(add_new::status(&readback, addition_request, &dataset)?, add_new::Reply::Added { added: 1 }));
+        let issued = open_study(&mut readback)?.context("The added slot must offer the addressed focus")?;
+        assert_eq!(introduction(&serde_json::to_value(issued)?), "e2e4");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn extra_opening_priority_saves_completion_evidence_before_next() -> Result<()> {
         use crate::opening_priority::{self, Basis};
         let root = tempfile::tempdir()?;
@@ -7267,6 +7328,10 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let (goal, _) = opening_priority::join(&db, &target, version)?;
+        db.execute_batch(
+            "CREATE TRIGGER test_priority_reads_private_study AFTER UPDATE ON opening_priority
+             BEGIN SELECT work FROM study_work WHERE attempt=1; END;",
+        )?;
         let writer = Writer::start(db, None)?;
         let input = serde_json::from_value::<add_new::Command>(json!({
             "request":"0123456789abcdef0123456789abcdef","day":today,"dataset":dataset,
@@ -7276,12 +7341,31 @@ mod tests {
             .submit(false, move |db| add_new::submit(db, input, now))?
             .wait()
             .await?;
-        let worker_path = path.clone();
-        let worker = writer.clone();
-        tokio::task::spawn_blocking(move || {
-            turn(&worker_path, &worker, now, Lane::AddNew, &mut None)
-        })
-        .await??;
+        let refusal = WorkerSqlGuard::default();
+        let denied = guarded_worker_turn(&path, &writer, now, Lane::AddNew, &mut None, &refusal)
+            .await
+            .expect_err("priority goal publication must reject private Study access");
+        assert!(
+            refusal.0.lock().unwrap().denied.iter().any(|event|
+                event.contains("study_work") && event.contains("test_priority_reads_private_study")),
+            "expected denial in the real priority goal update: {denied:#}",
+        );
+        let probe = Database::read(&path)?;
+        assert!(matches!(
+            add_new::status(&probe, "0123456789abcdef0123456789abcdef", &dataset)?,
+            add_new::Reply::Pending
+        ));
+        assert_eq!(day(&probe, &today)?.unwrap().opening_limit, 0);
+        assert!(opening_priority::published_prefix(&probe, &Basis::current(&probe)?.unwrap())?.is_none());
+        drop(probe);
+        writer.foreground(|db| {
+            db.execute_batch("DROP TRIGGER test_priority_reads_private_study;")?;
+            Ok(())
+        }).await?;
+
+        let guard = WorkerSqlGuard::default();
+        assert!(guarded_worker_turn(&path, &writer, now, Lane::AddNew, &mut None, &guard).await?);
+        assert_worker_guard(&guard);
 
         let mut db = Database::open(&path)?;
         let basis = Basis::current(&db)?.unwrap();
